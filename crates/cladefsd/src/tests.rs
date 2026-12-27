@@ -38,9 +38,23 @@ pub(crate) fn host() {
 
 /// A daemon serving one connection, on a thread, and its client, of the cell at `path`.
 fn connect(path: &Path, capacity: u64) -> (CellClient, JoinHandle<()>) {
+    try_connect(path, capacity).unwrap()
+}
+
+/// [`connect`], or why the daemon didn't open the cell.
+fn try_connect(
+    path: &Path,
+    capacity: u64,
+) -> Result<(CellClient, JoinHandle<()>), cladefs_core::Error> {
     let (stream, server) = UnixStream::pair().unwrap();
     let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
-    (CellClient::over(stream, path, Opening::Create(capacity, Kind::Disk)).unwrap(), served)
+    match CellClient::over(stream, path, Opening::Create(capacity, Kind::Disk)) {
+        Ok(client) => Ok((client, served)),
+        Err(err) => {
+            served.join().unwrap();
+            Err(err.into())
+        }
+    }
 }
 
 /// A commit can arrive partway through a turn or after many idle turns. Drive the

@@ -310,6 +310,21 @@ The disk governor samples each filesystem every 100 ms (`fstatvfs`) and immediat
   Size tenant disk limits for the backlog a slow or unreachable bucket may build up, plus each active cell's open segment and reserve.
   Do **not** use filesystem directory quotas: they refuse background framing/flush writes rather than admitting guest writes up front.
 
+### A disk that fails for a while
+
+A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends nothing that works again once it does: no cell needs opening again, nor `cladefsd` a restart.
+
+- **Commits already answered** are tried again until the disk takes them, for as long as the VM has the disk.
+  A guest's next commits wait meanwhile.
+  Once it is gone, or hung up the disk, those the cell has yet to take are dropped if refused, as in a crash of the host.
+  Another VM's, on a disk that works, don't, though they may go one at a time if what waits takes up the memory for commits.
+- **Opening a cell** that is closing on such a disk fails with the disk's error (`ENOSPC`, `EIO`) until its last commits are made.
+- **Making a version** of a cell with a commit half made on such a disk fails with `EBUSY` until that commit is made.
+- **Uploads** go on once the disk does.
+  A disk failing with `EIO` for more than about a second has what waits for an upload (`SyncCell`, a drain, a commit past its lag) fail with `EIO`; ask again once it works.
+  On a full disk they wait, as uploads are what makes room.
+  A disk that refuses the record of an upload alone holds nothing up at first; past 1024 segments uploaded and not recorded so, uploads wait for it.
+
 ## Multi-node buckets, placements, and fencing tokens
 
 A bucket-backed cell keeps its uploaded state in an object-storage bucket (`[bucket].url`).
@@ -805,7 +820,7 @@ A hand-over takes them all, or fails:
   Until they are, every call that needs the cell, and every VM that opens it, fails with that errno, about a second after the close began.
   Free or repair the disk, then ask again.
   A deletion doesn't wait for them: it has the cell close without them.
-  Commits of a disk image (`BLOCK_COMMIT`) that the cell has yet to take aren't among them: refused as the VM goes, they are dropped, as in a crash of the host, and the cell moves without them.
+  Commits of a VM's disk that the cell has yet to take aren't among them: refused as the VM goes, they are dropped, as in a crash of the host, and the cell moves without them.
 - **If they were lost** (the disk failed for good, or a deletion had the cell close and then failed itself): `StartCellHandover` fails with `DATA_LOSS`, naming the last commit answered and the last the disk holds; pre-copy and work on the closed cell fail with `EIO`; and a drain exits `1`.
   Never resume the VM's memory on such a cell.
   A VM booted on it goes on from what the disk holds, as after a crash of the host, and the cell can be moved again.
