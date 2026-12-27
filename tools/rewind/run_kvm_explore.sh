@@ -82,9 +82,11 @@ fi
 if [ "$FALSIM_REV" = main ] || ! git -C "$FALSIM_REPO" cat-file -e "$FALSIM_REV^{commit}" 2>/dev/null; then
     git -C "$FALSIM_REPO" fetch --quiet origin
 fi
+# Not to the commit it is at already: runs side by side in one workspace, a seed each, would meet at
+# git's lock, and all but one end there.
 if [ "$FALSIM_REV" = main ]; then
     git -C "$FALSIM_REPO" checkout --quiet --detach origin/main
-else
+elif [ "$(git -C "$FALSIM_REPO" rev-parse HEAD)" != "$FALSIM_REV" ]; then
     git -C "$FALSIM_REPO" checkout --quiet --detach "$FALSIM_REV"
 fi
 CUR_REV="$(git -C "$FALSIM_REPO" rev-parse HEAD)"
