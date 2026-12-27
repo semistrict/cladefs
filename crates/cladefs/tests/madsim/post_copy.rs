@@ -2506,13 +2506,14 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
     let level = FsyncLevel::Ordered;
-    let open_on_target = |id: CellId| {
+    // What the target has of the block that the source wrote last.
+    let read_on_target = |cell: u64, sequence: u64| {
         nodes[1].spawn(async move {
             let g = guest().await;
-            g.open_cell(id).await.unwrap();
-            let next = g.next_sequence().await.unwrap();
+            g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+            let read = g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await;
             g.close();
-            next
+            read
         })
     };
 
@@ -2531,8 +2532,8 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
     mgr.spawn(async move { connect(2).await.create_cell(taking).await }).await.unwrap().unwrap();
     for opened in [false, true] {
         if opened {
-            let next = open_on_target(CellId { tenant: 0, id: cell }).await.unwrap();
-            assert!(next <= sequence, "the source's last commit is there");
+            let last = read_on_target(cell, sequence).await.unwrap();
+            assert_eq!(last, Err(cladefs::Errno::ENOENT), "the source alone had it");
         }
         let late = received(&mgr, &offered, 2).await.unwrap_err();
         assert_eq!(errno(&late), Some(cladefs::Errno::ESTALE), "opened: {opened}: {late}");
@@ -2541,9 +2542,11 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
     assert_eq!(abort_of(&mgr, &plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
 
     let (plan, written) = written_plan(&nodes, &mgr, false, level).await;
+    let Written::Persistent { cell, sequence } = written else { unreachable!("asked for one") };
     let offered = offering(&mgr, &plan, 1, &[]).await;
     let moved = received(&mgr, &offered, 2).await.unwrap().answer;
-    open_on_target(written.id()).await.unwrap();
+    let last = read_on_target(cell, sequence).await.unwrap();
+    assert!(last.unwrap() == block_of(77, sequence));
     let again = received(&mgr, &offered, 2).await.unwrap().answer;
     assert_eq!(moved.receipt, again.receipt);
     written.check(&nodes[1]).await;
