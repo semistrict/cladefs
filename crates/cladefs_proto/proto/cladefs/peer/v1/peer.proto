@@ -32,7 +32,6 @@ package cladefs.peer.v1;
 service Peer {
   // A reserved closed cell. The source never accepts a path from the peer.
   rpc ReadCellTail(ReadCellTailRequest) returns (stream CellTailChunk);
-  rpc CheckCellHandover(CheckCellHandoverRequest) returns (CheckCellHandoverResponse);
   // Read a paused guest RAM range. The initial zero-length request checks the
   // entire guest layout and binds one receiver before any vCPU can run.
   rpc ReadGuestRam(ReadGuestRamRequest) returns (ReadGuestRamResponse);
@@ -165,14 +164,6 @@ message CellTailChunk {
   bytes digest = 3;
   uint32 reused = 4; // length of a matching chunk, no payload
 }
-message CheckCellHandoverRequest {
-  string site = 1;
-  uint64 tenant = 2;
-  uint64 cell = 3;
-  uint64 token = 4;
-  bytes receiver = 5;
-}
-message CheckCellHandoverResponse {}
 
 // One own-extent `(sequence, framed_bytes)` carried alongside a Peer WAL commit record.
 message PeerWalOwnExtent {

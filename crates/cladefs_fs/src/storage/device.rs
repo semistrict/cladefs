@@ -62,6 +62,16 @@ pub struct OpenCellDevice {
     unwaited: bool,
 }
 
+/// `error`, for which the cell didn't take a write to `extent` at `offset`, as Fxfs looks for it: one
+/// the cell holds sealed as [`SealedExtent`].
+fn unwritten(extent: ExtentId, offset: u64, error: Error) -> Error {
+    let error = match error.downcast_ref::<Errno>() {
+        Some(&Errno::EPERM) => Error::new(SealedExtent(extent)).context(Errno::EPERM),
+        _ => error,
+    };
+    error.context(BeforeCommit).context(format!("writing {extent:?} at {offset}"))
+}
+
 impl OpenCellDevice {
     /// `cell` as a device, whose commits start passes of `collecting`, if given.
     pub fn new(cell: Arc<OpenCell>, collecting: Option<Arc<Collecting>>) -> Result<Self, Error> {
@@ -130,6 +140,17 @@ impl OpenCellDevice {
     /// SQLite cell of a process holding thousands, board 16889).
     pub fn deferring_durability(self) -> Self {
         Self { unwaited: true, ..self }
+    }
+
+    /// `error`, a commit's that was to set `root`, marked [`BeforeCommit`] if the cell doesn't hold
+    /// that root: it is open, and knows. A cell refuses every commit while its host's disk refuses
+    /// one before it, for a moment maybe, and what commits to it may try again then (board 19753).
+    fn refused(&self, root: Option<&[u8]>, error: Error) -> Error {
+        let unmade = |root| self.cell.root().is_ok_and(|held| held != root);
+        match root {
+            Some(root) if unmade(root) => error.context(BeforeCommit),
+            _ => error,
+        }
     }
 
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
@@ -308,18 +329,11 @@ impl Device for OpenCellDevice {
                         }
                         return Ok(());
                     }
-                    Err((local_cell::WriteCommitPhase::Write, Errno::EPERM)) => {
-                        return Err(Error::new(SealedExtent(extent))
-                            .context(Errno::EPERM)
-                            .context(BeforeCommit))
-                        .with_context(|| format!("writing {extent:?} at {offset}"));
+                    Err((local_cell::WriteCommitPhase::Write, err)) => {
+                        return Err(unwritten(extent, offset, err));
                     }
-                    Err((local_cell::WriteCommitPhase::Write, errno)) => {
-                        return Err(Error::new(errno).context(BeforeCommit))
-                            .with_context(|| format!("writing {extent:?} at {offset}"));
-                    }
-                    Err((local_cell::WriteCommitPhase::Commit, errno)) => {
-                        return Err(Error::new(errno));
+                    Err((local_cell::WriteCommitPhase::Commit, err)) => {
+                        return Err(self.refused(write_opts.root, err));
                     }
                 }
             }
@@ -329,28 +343,22 @@ impl Device for OpenCellDevice {
                     .map_err(|err| err.context(BeforeCommit))?;
             }
             let res = match slices {
-                [a] => self.cell.write(extent, offset, &[VolatileSlice::from(*a)]).await,
+                [a] => self.cell.write_or_say_why(extent, offset, &[VolatileSlice::from(*a)]).await,
                 [a, b] => {
-                    self.cell
-                        .write(extent, offset, &[VolatileSlice::from(*a), VolatileSlice::from(*b)])
-                        .await
+                    let both = [VolatileSlice::from(*a), VolatileSlice::from(*b)];
+                    self.cell.write_or_say_why(extent, offset, &both).await
                 }
                 many => {
                     let v_slices: Vec<VolatileSlice<'_>> =
                         many.iter().map(|s| VolatileSlice::from(*s)).collect();
-                    self.cell.write(extent, offset, &v_slices).await
+                    self.cell.write_or_say_why(extent, offset, &v_slices).await
                 }
             };
-            let written = match res {
-                Ok(()) => Ok(()),
-                Err(Errno::EPERM) => Err(Error::new(SealedExtent(extent))
-                    .context(Errno::EPERM)
-                    .context(BeforeCommit)),
-                Err(errno) => Err(Error::new(errno).context(BeforeCommit)),
-            };
-            written.with_context(|| format!("writing {extent:?} at {offset}"))?;
+            res.map_err(|err| unwritten(extent, offset, err))?;
             if flags.contains(WriteFlags::POST_BARRIER) {
-                self.commit(write_opts.root, write_opts.capacity, Commit::Ordered).await?;
+                self.commit(write_opts.root, write_opts.capacity, Commit::Ordered)
+                    .await
+                    .map_err(|err| self.refused(write_opts.root, err))?;
             }
             if let Some(cb) = on_durable {
                 cb();
@@ -394,6 +402,7 @@ impl Device for OpenCellDevice {
         Box::pin(async move {
             self.commit(Some(root), None, Commit::Ordered)
                 .await
+                .map_err(|err| self.refused(Some(root), err))
                 .context("committing the image's root")
         })
     }
@@ -406,6 +415,7 @@ impl Device for OpenCellDevice {
         Box::pin(async move {
             self.commit(Some(root), Some(capacity), Commit::Ordered)
                 .await
+                .map_err(|err| self.refused(Some(root), err))
                 .context("committing the image's root and capacity")
         })
     }

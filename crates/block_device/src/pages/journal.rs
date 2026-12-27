@@ -650,7 +650,7 @@ impl JournalPlan {
             };
             return written
                 .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
-                .map_err(Failure::from_fused_commit);
+                .map_err(Failure::from_commit);
         }
         let len = self.data.len();
         if len <= TRANSFER_PIECE {
@@ -670,7 +670,7 @@ impl JournalPlan {
                 .await;
             return written
                 .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
-                .map_err(Failure::from_fused_commit);
+                .map_err(Failure::from_commit);
         }
         let pieces: Vec<Range<usize>> = (0..len)
             .step_by(TRANSFER_PIECE)
@@ -693,14 +693,14 @@ impl JournalPlan {
                 )
                 .await;
             written.map_err(|error| match commits {
-                Some(_) => Failure::from_fused_commit(error),
+                Some(_) => Failure::from_commit(error),
                 None => Failure::Writing(
                     error.context(format!("writing {:?} at {}", self.extent, piece.start)),
                 ),
             })?;
         }
         if last.is_none() {
-            device.commit_root(root).await.map_err(Failure::Committing)?;
+            device.commit_root(root).await.map_err(Failure::from_commit)?;
         }
         if let Some(cb) = on_durable {
             cb();
