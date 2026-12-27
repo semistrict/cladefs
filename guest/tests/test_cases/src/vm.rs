@@ -1243,6 +1243,32 @@ impl Firecracker {
         }
     }
 
+    /// Whether the VM exits within `within`, waiting for it no longer than that. Not waited for yet
+    /// if it did: [`Self::wait`] says how it ended.
+    pub fn exits_within(&mut self, within: std::time::Duration) -> anyhow::Result<bool> {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        let Some(exit) = exit_watch(self.child.id())? else { return Ok(true) };
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let mut polled =
+                libc::pollfd { fd: exit.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // Rounded up, so as not to spin on a last part of a millisecond.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let ms = left.as_nanos().div_ceil(1_000_000).min(libc::c_int::MAX as u128);
+            // SAFETY: Polls one descriptor, which outlives the call.
+            match unsafe { libc::poll(&mut polled, 1, ms as libc::c_int) } {
+                0 if ms == 0 => return Ok(false),
+                0 => {}
+                ready if ready > 0 => return Ok(true),
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    ensure!(err.kind() == std::io::ErrorKind::Interrupted, "polling: {err}");
+                }
+            }
+        }
+    }
+
     /// Waits for the VM to end, removes its owned API socket, and returns its exit status and
     /// console.
     pub fn wait(mut self) -> anyhow::Result<(std::process::ExitStatus, PathBuf)> {

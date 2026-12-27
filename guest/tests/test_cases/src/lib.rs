@@ -267,12 +267,23 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "cells-per-host-dax",
             &[Tag::Manual],
-            Box::new(TestCellsPerHost { zygote: false }),
+            Box::new(TestCellsPerHost { zygote: false, soak: false }),
         ),
         TestCase::new(
             "cells-per-host-dax-zygote",
             &[Tag::Manual],
-            Box::new(TestCellsPerHost { zygote: true }),
+            Box::new(TestCellsPerHost { zygote: true, soak: false }),
+        ),
+        // A host held full for hours, its VMs working (board 19927).
+        TestCase::new(
+            "cells-per-host-soak",
+            &[Tag::Manual],
+            Box::new(TestCellsPerHost { zygote: false, soak: true }),
+        ),
+        TestCase::new(
+            "cells-per-host-soak-zygote",
+            &[Tag::Manual],
+            Box::new(TestCellsPerHost { zygote: true, soak: true }),
         ),
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
@@ -782,6 +793,8 @@ mod tests {
             [
                 ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
                 ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
+                ("cells-per-host-soak", LINUX_ONLY_HOST_MEASURES),
+                ("cells-per-host-soak-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("dax-disk-version", "Firecracker KVM read-only pmem slots"),
                 ("dax-disk-post-copy", "post-copy requires Firecracker userfaultfd"),
                 ("pgbench-ext4-loop-writeback", looped),

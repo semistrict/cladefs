@@ -22,4 +22,4 @@ case $CLADEFS_TEST_PARTS in
         ;;
 esac
 # shellcheck disable=SC2086 # EXTRA_ARGS holds optional passthrough flags
-exec scripts/test.sh --no-fail-fast $EXTRA_ARGS
+exec scripts/test.sh --no-fail-fast ${EXTRA_ARGS:-}

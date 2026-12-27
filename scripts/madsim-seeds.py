@@ -82,15 +82,30 @@ def default_bazel_config():
     return os.environ.get("CLADEFS_MADSIM_BAZEL_CONFIG") or "madsim"
 
 
+def regression_entries(text):
+    """The regression entries crates/cladefs/tests/madsim-seeds lists: `(seed, targets)` where
+    `targets` is an optional tuple of exact test names given by a second `@test[,test...]` word,
+    or `None` when the line targets the whole simulated suite."""
+    entries = []
+    for number, line in enumerate(text.splitlines(), 1):
+        words = line.split("#", 1)[0].split()
+        if not words:
+            continue
+        seed = int(words[0])
+        targets = None
+        if len(words) >= 2 and words[1].startswith("@"):
+            names = tuple(name for name in words[1][1:].split(",") if name)
+            if not names:
+                raise ValueError(f"madsim-seeds:{number}: empty @target selector: {line!r}")
+            targets = names
+        entries.append((seed, targets))
+    return entries
+
+
 def regression_seeds(text):
     """The seeds crates/cladefs/tests/madsim-seeds lists: the first word of each line, what
     follows `#` a comment."""
-    seeds = []
-    for line in text.splitlines():
-        words = line.split("#", 1)[0].split()
-        if words:
-            seeds.append(int(words[0]))
-    return seeds
+    return [seed for seed, _ in regression_entries(text)]
 
 
 @dataclass(frozen=True)
@@ -301,6 +316,41 @@ def _kill_process_group(proc):
             pass
 
 
+def _run_test_subprocess(item, env, timeout_secs, active_procs, active_lock, stop_event):
+    """Runs one `(binary_name, path, test_name)` in its own POSIX process group."""
+    binary_name, path, test_name = item
+    if stop_event.is_set():
+        return binary_name, test_name, 0, "", False
+    proc = subprocess.Popen(
+        [str(path), "--exact", "--nocapture", test_name],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    with active_lock:
+        active_procs.add(proc)
+        cancel_now = stop_event.is_set()
+    if cancel_now:
+        _kill_process_group(proc)
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout_secs)
+            return binary_name, test_name, proc.returncode, out or "", False
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            try:
+                out, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                out = ""
+            return binary_name, test_name, -1, out or "", True
+    finally:
+        with active_lock:
+            active_procs.discard(proc)
+
+
 def run_phase(tests, seed, listed, checked=False, jobs=None, timeout_secs=TEST_TIMEOUT_SECS,
               active_procs=None, active_lock=None, stop_event=None):
     """Runs every `(binary_name, path, test_name)` in its own process group and returns all
@@ -313,42 +363,12 @@ def run_phase(tests, seed, listed, checked=False, jobs=None, timeout_secs=TEST_T
     lock = active_lock if active_lock is not None else threading.Lock()
     stopped = stop_event if stop_event is not None else threading.Event()
 
-    def run_one(item):
-        binary_name, path, test_name = item
-        if stopped.is_set():
-            return binary_name, test_name, 0, "", False
-        proc = subprocess.Popen(
-            [str(path), "--exact", "--nocapture", test_name],
-            cwd=ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        )
-        with lock:
-            procs.add(proc)
-            cancel_now = stopped.is_set()
-        if cancel_now:
-            _kill_process_group(proc)
-        try:
-            try:
-                out, _ = proc.communicate(timeout=timeout_secs)
-                return binary_name, test_name, proc.returncode, out or "", False
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc)
-                try:
-                    out, _ = proc.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    out = ""
-                return binary_name, test_name, -1, out or "", True
-        finally:
-            with lock:
-                procs.discard(proc)
-
     failed = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(run_one, item) for item in tests]
+        futures = [
+            pool.submit(_run_test_subprocess, item, env, timeout_secs, procs, lock, stopped)
+            for item in tests
+        ]
         for fut in as_completed(futures):
             binary_name, test_name, rc, output, timed_out = fut.result()
             if stopped.is_set():
@@ -362,6 +382,63 @@ def run_phase(tests, seed, listed, checked=False, jobs=None, timeout_secs=TEST_T
                 )
     failed.sort(key=lambda f: (f.binary, f.test))
     return failed
+
+
+def run_phases(phase_runs, listed, jobs=None, active_procs=None, active_lock=None,
+               stop_event=None, on_phase_done=None):
+    """Pipelines tests from all phases through a single worker pool so slow tests at the tail of
+    one seed never leave other CPUs idle waiting for a per-seed barrier."""
+    workers = max(1, jobs if jobs is not None else (os.cpu_count() or 4))
+    procs = active_procs if active_procs is not None else set()
+    lock = active_lock if active_lock is not None else threading.Lock()
+    stopped = stop_event if stop_event is not None else threading.Event()
+
+    remaining = {}
+    phase_failed = {}
+    phase_meta = {}
+    work = []
+
+    for idx, (seed, is_checked, tests, timeout_secs) in enumerate(phase_runs):
+        phase_failed[idx] = []
+        phase_meta[idx] = (seed, is_checked, len(tests), timeout_secs)
+        if not tests:
+            if on_phase_done is not None:
+                on_phase_done(idx, 0, [])
+            continue
+        remaining[idx] = len(tests)
+        env = phase_env(seed, is_checked)
+        # Schedule heavy `cladefs::madsim` tests before smaller crate tests within each phase so
+        # slow tests never start alone at the very end of the pool.
+        ordered = sorted(tests, key=lambda item: (0 if item[0] == BINARY else 1))
+        for item in ordered:
+            work.append((idx, item, env, timeout_secs))
+
+    all_failed = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_run_test_subprocess, item, env, timeout_secs, procs, lock, stopped): idx
+            for idx, item, env, timeout_secs in work
+        }
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            binary_name, test_name, rc, output, timed_out = fut.result()
+            if stopped.is_set():
+                continue
+            seed, is_checked, total, timeout_secs = phase_meta[idx]
+            if timed_out or rc != 0:
+                phase_failed[idx].append(
+                    classify_failure(
+                        seed, binary_name, test_name, output, rc, timed_out, timeout_secs,
+                        listed, is_checked,
+                    )
+                )
+            remaining[idx] -= 1
+            if remaining[idx] == 0:
+                failed = sorted(phase_failed[idx], key=lambda f: (f.binary, f.test))
+                all_failed.extend(failed)
+                if on_phase_done is not None:
+                    on_phase_done(idx, total, failed)
+    return all_failed
 
 
 def refused(args):
@@ -382,7 +459,8 @@ def refused(args):
         if arg == "--no-fail-fast":
             continue
         return (arg, "unrecognized option (madsim-seeds.py accepts --jobs, --timeout, "
-                     "--search-timeout, --shard, --no-searches, --no-fail-fast)")
+                     "--search-timeout, --shard, --no-searches, --targeted-regressions, "
+                     "--no-fail-fast)")
     return None
 
 
@@ -437,6 +515,9 @@ def main(argv):
     parser.add_argument("--count", type=int, required=True)
     parser.add_argument("--no-searches", action="store_true",
                         help="skip the `*_needs_*` rule searches")
+    parser.add_argument("--targeted-regressions", action="store_true",
+                        help="run each @test-scoped regression seed outside the fresh range only "
+                             "against its listed test(s)")
     parser.add_argument("--shard", help="run only shard K/N of the phases (1-indexed)")
     parser.add_argument("--config", help="Bazel --config override (default: madsim)")
     parser.add_argument("-j", "--jobs", type=int,
@@ -461,25 +542,43 @@ def main(argv):
 
     listed = known(KNOWN.read_text())
     # Deduplicate regression seeds against `first..first+count` so seeds listed in madsim-seeds
-    # don't run twice when the fresh range covers them.
-    seen = set()
+    # don't run twice when the fresh range covers them. A seed that falls in the fresh range always
+    # runs the full simulated suite even when `--targeted-regressions` is set.
+    fresh_range = set(range(options.first, options.first + options.count))
+    target_by_seed = {}
     seeds = []
-    for seed in regression_seeds(REGRESSIONS.read_text()):
-        if seed not in seen:
-            seen.add(seed)
+    for seed, targets in regression_entries(REGRESSIONS.read_text()):
+        effective = None if seed in fresh_range else targets
+        if seed not in target_by_seed:
+            target_by_seed[seed] = effective
             seeds.append(seed)
-    seeds += [seed for seed in range(options.first, options.first + options.count) if seed not in seen]
+        elif target_by_seed[seed] is None or effective is None:
+            target_by_seed[seed] = None
+        else:
+            merged = list(target_by_seed[seed])
+            for name in effective:
+                if name not in merged:
+                    merged.append(name)
+            target_by_seed[seed] = tuple(merged)
+    for seed in range(options.first, options.first + options.count):
+        if seed not in target_by_seed:
+            target_by_seed[seed] = None
+            seeds.append(seed)
     checked = seeds.index(options.first) if options.count > 0 and options.first in seeds else None
 
     once_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
-    phases = [(seed, at == checked, SIMULATED) for at, seed in enumerate(seeds)]
-    phases.append((once_seed, False, ONCE))
+    phases = [
+        (seed, at == checked, SIMULATED,
+         target_by_seed[seed] if options.targeted_regressions else None)
+        for at, seed in enumerate(seeds)
+    ]
+    phases.append((once_seed, False, ONCE, None))
     if not options.no_searches:
-        phases.append((None, False, SEARCHES))
+        phases.append((None, False, SEARCHES, None))
     if shard is not None:
         index, total = shard
         phases = phases[index - 1::total]
-        ran_seeds = [seed for seed, _, sel in phases if sel == SIMULATED]
+        ran_seeds = [seed for seed, _, sel, _ in phases if sel == SIMULATED]
     else:
         ran_seeds = seeds
 
@@ -499,6 +598,32 @@ def main(argv):
         ONCE: select_tests(discovered, ONCE),
         SEARCHES: select_tests(discovered, SEARCHES),
     }
+    by_name = {}
+    for item in (*by_selection[SIMULATED], *by_selection[ONCE]):
+        by_name.setdefault(item[2], []).append(item)
+
+    phase_runs = []
+    phase_labels = []
+    for seed, is_checked, selection, targets in phases:
+        if selection == SIMULATED and targets is not None:
+            tests = []
+            seen_items = set()
+            for name in targets:
+                matches = by_name.get(name)
+                if not matches:
+                    sys.exit(f"madsim: regression seed {seed} names unknown test {name!r}")
+                for item in matches:
+                    if item not in seen_items:
+                        seen_items.add(item)
+                        tests.append(item)
+        else:
+            tests = by_selection[selection]
+        phase_timeout = options.search_timeout if selection == SEARCHES else options.timeout
+        where = "rule searches" if seed is None else (
+            f"tests run once (seed {seed})" if selection == ONCE else f"seed {seed}"
+        )
+        phase_runs.append((seed, is_checked, tests, phase_timeout))
+        phase_labels.append(where)
 
     active_procs = set()
     active_lock = threading.Lock()
@@ -518,29 +643,21 @@ def main(argv):
         for sig in (signal.SIGINT, signal.SIGTERM):
             prev_handlers[sig] = signal.signal(sig, _handle_signal)
 
-    found = []
+    def _report_phase(idx, total, failed):
+        where = phase_labels[idx]
+        print(f"madsim: {where}: {total - len(failed)}/{total} passed", file=sys.stderr)
+        for failure in failed:
+            print(f"madsim: {failure}", file=sys.stderr)
+            if failure.known:
+                annotate("warning", f"madsim: known, board {failure.known.board}", str(failure))
+            else:
+                annotate("error", "madsim: a new failure", str(failure))
+
     try:
-        for seed, is_checked, selection in phases:
-            if stop_event.is_set():
-                break
-            tests = by_selection[selection]
-            phase_timeout = options.search_timeout if selection == SEARCHES else options.timeout
-            failed = run_phase(tests, seed, listed, checked=is_checked, jobs=options.jobs,
-                               timeout_secs=phase_timeout, active_procs=active_procs,
-                               active_lock=active_lock, stop_event=stop_event)
-            if stop_event.is_set():
-                break
-            where = "rule searches" if seed is None else (
-                f"tests run once (seed {seed})" if selection == ONCE else f"seed {seed}"
-            )
-            print(f"madsim: {where}: {len(tests) - len(failed)}/{len(tests)} passed", file=sys.stderr)
-            for failure in failed:
-                print(f"madsim: {failure}", file=sys.stderr)
-                if failure.known:
-                    annotate("warning", f"madsim: known, board {failure.known.board}", str(failure))
-                else:
-                    annotate("error", "madsim: a new failure", str(failure))
-            found += failed
+        found = run_phases(
+            phase_runs, listed, jobs=options.jobs, active_procs=active_procs,
+            active_lock=active_lock, stop_event=stop_event, on_phase_done=_report_phase,
+        )
     finally:
         for sig, handler in prev_handlers.items():
             signal.signal(sig, handler)
