@@ -917,6 +917,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "handover_precopy_left",
         "handover_written_since_precopy",
         "final_ephemeral_verified",
+        "ephemeral_outlived_its_refused_deletion",
         "final_ephemeral_lost",
         "handover_committed",
         "handover_aborted_half_dropped",

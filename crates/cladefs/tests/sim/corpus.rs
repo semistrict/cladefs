@@ -1097,6 +1097,18 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
+    // 2e. Deletions of cells that are reserved so, which their source refuses: each cell is whole
+    //     still, wherever its hand-over ends.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        cfg.buggify = false;
+        let cut_off = Op::NetworkFault { kind: NetFaultKind::Shifting { host_a: 1, host_b: 2 } };
+        let mut ops = hand_overs(Some(cut_off), Op::NetworkFault { kind: NetFaultKind::Heal });
+        ops.extend(EPHEMERAL_CELLS.map(|cell_idx| Op::DeleteCell { cell_idx }));
+        out.push(tape::encode_schedule(&base_schedule(222, cfg, ops)));
+    }
+
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
     {
         let cfg = ClusterConfig::standard_3host();

@@ -389,6 +389,9 @@ impl ExecCtx {
         };
         self.verify_healed(idx, guest).await;
         self.observer().milestone("final_ephemeral_verified");
+        if cell.maybe_deleted {
+            self.observer().milestone("ephemeral_outlived_its_refused_deletion");
+        }
     }
 
     /// Has the deletion of ephemeral cell `idx`, once refused, done at last, as the cell opens not
