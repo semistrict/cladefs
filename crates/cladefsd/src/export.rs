@@ -2198,15 +2198,20 @@ pub(crate) mod testing {
 
     /// A backend of version exports that fail once `fail` is set, as an export's helper exiting
     /// or its guest hanging does: through the live export's health check. It keeps what each
-    /// export held, for a test to see it released.
+    /// export held, for a test to see it released. Once `unclean` is set, an export works until it
+    /// is stopped, and its teardown then fails, as an unmount or its disk's last commit may.
     #[derive(Default)]
     pub(crate) struct Failing {
         pub fail: Arc<std::sync::atomic::AtomicBool>,
+        pub unclean: Arc<std::sync::atomic::AtomicBool>,
         pub versions: Mutex<Vec<std::sync::Weak<cladefs_core::read_only::VersionReader>>>,
         pub sockets: Mutex<Vec<std::path::PathBuf>>,
     }
 
-    struct Failed(Arc<std::sync::atomic::AtomicBool>);
+    struct Failed {
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        unclean: Arc<std::sync::atomic::AtomicBool>,
+    }
 
     impl Backend for Failing {
         fn available(&self, _: Protocol) -> bool {
@@ -2237,7 +2242,10 @@ pub(crate) mod testing {
                 Some(Arc::new(move || {
                     fail.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
                 })),
-                Box::new(Failed(Arc::clone(&self.fail))),
+                Box::new(Failed {
+                    fail: Arc::clone(&self.fail),
+                    unclean: Arc::clone(&self.unclean),
+                }),
                 spec.reaper,
             )
         }
@@ -2245,11 +2253,14 @@ pub(crate) mod testing {
 
     impl real::ExportRuntime for Failed {
         fn check_failed(&self) -> Option<Errno> {
-            self.0.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
+            self.fail.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
         }
 
         /// As a helper that exited: its teardown fails.
         fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
+            if self.unclean.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Errno::EIO);
+            }
             self.check_failed().map_or(Ok(()), Err)
         }
     }

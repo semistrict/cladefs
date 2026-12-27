@@ -49,7 +49,7 @@ fn regions(base: u64) -> Vec<GuestRegion> {
     ]
 }
 
-async fn serving() -> Arc<Daemon> {
+pub(super) async fn serving() -> Arc<Daemon> {
     for _ in 0..6000 {
         if let Some(d) = current_daemon().filter(|d| d.serving()) {
             return d;
@@ -606,7 +606,7 @@ async fn start_at(host: u8, plan: CellHandover) -> ReceiveCellHandoverRequest {
 }
 
 /// [`start_at`], from `mgr`.
-async fn offering(
+pub(super) async fn offering(
     mgr: &madsim::runtime::NodeHandle,
     plan: &CellHandover,
     host: u8,
@@ -616,7 +616,7 @@ async fn offering(
 
 /// A plan, its secret of `secret`s, that moves cell `cell` of tenant 0 from `tokens.0` to `tokens.1`,
 /// its writer quiesced at `barrier`.
-fn placing(
+pub(super) fn placing(
     secret: u8,
     cell: u64,
     (source_token, target_token): (u64, u64),
@@ -652,7 +652,7 @@ fn rehoming(secret: u8, cell: u64, (source, target): (u64, u64)) -> CellHandover
 
 /// What a host answered of the cell it received.
 #[derive(Debug)]
-struct Received {
+pub(super) struct Received {
     answer: ReceiveCellHandoverResponse,
     /// It was asked once: of more, the last found the cell staged, and counts none of its bytes.
     at_once: bool,
@@ -681,7 +681,7 @@ async fn receive_cell_at(
 }
 
 /// [`receive_cell_at`], from `mgr`.
-async fn received(
+pub(super) async fn received(
     mgr: &madsim::runtime::NodeHandle,
     offered: &ReceiveCellHandoverRequest,
     host: u8,
@@ -711,7 +711,11 @@ async fn moved_by(
     received(mgr, &offered, target).await.unwrap();
 }
 
-async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
+pub(super) async fn made_cell(
+    mgr: &madsim::runtime::NodeHandle,
+    kind: CellKind,
+    level: FsyncLevel,
+) -> u64 {
     made_uploading_every(mgr, kind, level, None).await
 }
 
@@ -755,7 +759,7 @@ async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
     barrier
 }
 
-async fn paused_writer(
+pub(super) async fn paused_writer(
     source: &madsim::runtime::NodeHandle,
     cell: u64,
     durability: cladefs::Commit,
@@ -2022,7 +2026,7 @@ async fn written_plan(
 }
 
 /// Arms `fault` on the host `node`, or takes off the one there.
-async fn arm(
+pub(super) async fn arm(
     node: &madsim::runtime::NodeHandle,
     fault: Option<cladefs::cladefsd::migration::TargetFault>,
 ) {
