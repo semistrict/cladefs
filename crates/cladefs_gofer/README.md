@@ -1,6 +1,6 @@
 # `cladefs-gofer`
 
-A per-sandbox gVisor gofer (LISAFS over a Unix socket, `flipcall` channels) that attaches the XFS of a cladefs cell to an unmodified gVisor (`runsc`) sandbox.
+A per-sandbox gVisor gofer (LISAFS over a Unix socket, `flipcall` channels) that attaches the ext4 of a cladefs cell to an unmodified gVisor (`runsc`) sandbox.
 It needs no change to `cladefsd` or to gVisor's Sentry.
 
 ## Architecture
@@ -8,10 +8,10 @@ It needs no change to `cladefsd` or to gVisor's Sentry.
 1. **Tenant boundary and GPL-2.0 isolation, as with Firecracker:** `cladefs-gofer` is a BSD-3-Clause host process, one per sandbox, that spawns the standalone GPL-2.0 helper `cladefs-unkernel-dax` (`//gpl:cladefs-unkernel-dax`, built from `gpl/unkernel` and `gpl/wabt`).
    In the helper, `ExternalDaxDisk` connects to `cladefsd`'s tenant VM socket (`cladefs_wire::CellClient` with a `CustomStage`) and maps the tenant's sealed slab arenas zero-copy into its 1 TiB linear memory (`WASM_RT_DAX`), up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB).
 2. **A fused guest, no initramfs:** the in-guest LISAFS server (`cladefs-guest lisafsd`, Rust compiled for wasm64) is linked into the unkernel kernel and compiled with it by `wasm2c`.
-   The helper boots straight into `cladefs-guest lisafsd --init-xfs /dev/kwdax0` on its CPUs (`--cpus`, each a thread of the helper), mounts the XFS `dax=always`, grows it to `/dev/kwdax0`'s capacity when mounted read-write (as Firecracker guests run `xfs_growfs` on `/dev/vext0`), and serves LISAFS over `AF_VSOCK`.
+   The helper boots straight into `cladefs-guest lisafsd --dax-disk /dev/kwdax0` on its CPUs (`--cpus`, each a thread of the helper), mounts the ext4 `dax=always`, grows it to `/dev/kwdax0`'s capacity when mounted read-write (as Firecracker guests run `resize2fs` on `/dev/vext0`), and serves LISAFS over `AF_VSOCK`.
 3. **Host-side `FIEMAP` direct reads:** the gofer caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode, 131,072 extents (about 4 MiB) at most in all, and serves regular files' `PRead`s from the helper's zero-copy DAX mapping (`--dax-read-fd`) without entering the guest kernel.
-   The XFS in the guest stays the single source of truth for metadata, writes and `fsync`.
-4. **One atomic commit per `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT`, so that `kwdax` coalesces XFS's `REQ_PREFLUSH | REQ_FUA` iclog writes into one `cladefsd` commit per `fsync`.
+   The ext4 in the guest stays the single source of truth for metadata, writes and `fsync`.
+4. **One atomic commit per `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT`, so that `kwdax` coalesces the `REQ_PREFLUSH | REQ_FUA` writes of ext4's journal into one `cladefsd` commit per `fsync`.
 
 ## Building
 
@@ -23,14 +23,14 @@ bazel build --config=release //crates/cladefs_gofer:cladefs-gofer
 git submodule update --init gpl/unkernel gpl/wabt
 bazel build //gpl:cladefs-unkernel-dax
 
-# 3. End-to-end VM test (fails hard if cladefs-unkernel-dax or mkfs.xfs is missing)
+# 3. End-to-end VM test (fails hard if cladefs-unkernel-dax or e2fsprogs is missing)
 bazel test --config=release //crates/cladefs_gofer:gofer_vm_e2e_test
 ```
 
 ## Running
 
 ```sh
-# Serve a cell's XFS over a LISAFS Unix socket (or pass --io-fd N for a pre-connected socketpair)
+# Serve a cell's ext4 over a LISAFS Unix socket (or pass --io-fd N for a pre-connected socketpair)
 cladefs-gofer \
   --vm-socket /run/cladefsd/vm.sock \
   --cell 0000000000000000/cell-id \
@@ -48,7 +48,7 @@ Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest
 
 ## Confinement
 
-The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-guest lisafsd` in a guest that a crafted XFS can take over, and `FIEMAP` extent maps that drive its DAX reads.
+The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-guest lisafsd` in a guest that a crafted ext4 can take over, and `FIEMAP` extent maps that drive its DAX reads.
 So it confines itself, as its helper does, and a compromised gofer reaches neither another tenant's sandbox nor the host:
 
 1. **First, before it opens anything**, it closes every descriptor it was handed except `--io-fd` and the helper's binary, if `--kernel` names it as a descriptor (`/proc/self/fd/N` or `/dev/fd/N`), which it closes once the helper is spawned.

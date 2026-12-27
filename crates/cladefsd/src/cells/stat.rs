@@ -18,14 +18,7 @@ pub(crate) async fn place(
     token: u64,
     require_fsync: Option<bucket_cell::layout::Fsync>,
 ) -> Result<bucket_cell::layout::Fsync, CellError> {
-    let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
-    let key = cell_dir_key(&path);
-    // Serialize against outgoing migrations and promotions in the same lock order as
-    // `delete_alone` (`hold_alone` -> `migration::guard_delete` -> `promote::guard_delete`,
-    // board 15726).
-    let migration_guard = crate::migration::guard_delete(daemon, &key)?;
-    let promote_guard = crate::promote::guard_delete(daemon, &key)?;
-    let _guards = (held, migration_guard, promote_guard);
+    let _held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let host = daemon.host.clone();
     if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
         return Err(Errno::EBUSY.into());

@@ -84,7 +84,7 @@ impl Transfer {
         (self.0.holder, self.0.token)
     }
 
-    /// Destination host incarnation for an ephemeral or promoting cell hand-over.
+    /// Destination host incarnation for an ephemeral cell's hand-over.
     pub fn target_incarnation(&self) -> u64 {
         self.0.holder
     }

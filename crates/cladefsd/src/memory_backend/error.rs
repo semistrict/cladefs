@@ -138,39 +138,6 @@ impl Error {
         }
     }
 
-    /// Clones this error while preserving variant structure, [`Errno`], and diagnostic message
-    /// (for cases such as live-promotion swap where both the control caller and VM loop report the
-    /// same failure).
-    pub(crate) fn clone_diagnostic(&self) -> Self {
-        match self {
-            Self::Protocol(msg) => Self::Protocol(msg.clone()),
-            Self::Io { context, source } => Self::Io {
-                context: context.clone(),
-                source: match source.raw_os_error() {
-                    Some(raw) => std::io::Error::from_raw_os_error(raw),
-                    None => std::io::Error::new(source.kind(), source.to_string()),
-                },
-            },
-            Self::Cell(errno) => Self::Cell(*errno),
-            Self::CellContext { context, errno } => {
-                Self::CellContext { context: context.clone(), errno: *errno }
-            }
-            Self::PeerGone(msg) => Self::PeerGone(msg.clone()),
-            Self::Cancelled(msg) => Self::Cancelled(msg.clone()),
-            Self::Timeout(msg) => Self::Timeout(msg.clone()),
-            Self::Conflict(msg) => Self::Conflict(msg.clone()),
-            Self::Storage(err) => match self.errno() {
-                Some(errno) => Self::CellContext { context: format!("{err:#}").into(), errno },
-                None => Self::Storage(anyhow::anyhow!("{err:#}")),
-            },
-            Self::Core(err) => match err.errno() {
-                Some(errno) => Self::CellContext { context: format!("{err:#}").into(), errno },
-                None => Self::Internal(format!("{err:#}")),
-            },
-            Self::Internal(msg) => Self::Internal(msg.clone()),
-        }
-    }
-
     /// Extracts the underlying OS or cell [`Errno`] if this error carries one.
     pub fn errno(&self) -> Option<Errno> {
         match self {

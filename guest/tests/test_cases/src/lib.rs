@@ -218,11 +218,11 @@ impl Shard {
     }
 }
 
-/// xfstests' wider groups on XFS ([`XfstestsSuite::Broad`]), the `part`th part of
+/// xfstests' wider groups on `fs` ([`XfstestsSuite::Broad`]), the `part`th part of
 /// [`test_dax_xfstests::BROAD_PARTS`].
-fn broad_xfstests(name: &'static str, part: usize) -> TestCase {
+fn broad_xfstests(name: &'static str, fs: XfstestsFs, part: usize) -> TestCase {
     let suite = XfstestsSuite::Broad(Shard::new(part, test_dax_xfstests::BROAD_PARTS));
-    TestCase::new(name, &[Tag::Nightly], Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs, suite }))
+    TestCase::new(name, &[Tag::Nightly], Box::new(TestDaxXfstests { fs, suite }))
 }
 
 pub fn test_cases() -> Vec<TestCase> {
@@ -250,13 +250,17 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4, suite: XfstestsSuite::Dax }),
         ),
         // One after another, so that the nightly's shards, every Nth case each, run them apart.
-        broad_xfstests("dax-disk-xfstests-xfs-broad-1", 1),
-        broad_xfstests("dax-disk-xfstests-xfs-broad-2", 2),
-        broad_xfstests("dax-disk-xfstests-xfs-broad-3", 3),
-        broad_xfstests("dax-disk-xfstests-xfs-broad-4", 4),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-1", XfstestsFs::Xfs, 1),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-2", XfstestsFs::Xfs, 2),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-3", XfstestsFs::Xfs, 3),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-4", XfstestsFs::Xfs, 4),
+        broad_xfstests("dax-disk-xfstests-ext4-broad-1", XfstestsFs::Ext4, 1),
+        broad_xfstests("dax-disk-xfstests-ext4-broad-2", XfstestsFs::Ext4, 2),
+        broad_xfstests("dax-disk-xfstests-ext4-broad-3", XfstestsFs::Ext4, 3),
+        broad_xfstests("dax-disk-xfstests-ext4-broad-4", XfstestsFs::Ext4, 4),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
         TestCase::new("dax-disk-discards", &[Tag::Nightly], Box::new(TestDaxDisk::Discards)),
-        // How many VMs on XFS-DAX forks of one base a host holds (board 5581), each boot's cell work
+        // How many VMs on ext4-DAX forks of one base a host holds (board 5581), each boot's cell work
         // within its budget: scripts/gcs-budgets.sh runs the first against real GCS (board 16307).
         TestCase::new(
             "cells-per-host-dax",
@@ -270,9 +274,18 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
-        TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
-        TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
-        TestCase::new("dax-disk-xfs-cow", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskCow)),
+        TestCase::new("dax-disk-ext4-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeExt4)),
+        TestCase::new("dax-disk-go-link", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
+        TestCase::new(
+            "dax-disk-xfs-cow",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskCow { fs: crash_harness::FsKind::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-ext4-faults",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskCow { fs: crash_harness::FsKind::Ext4 }),
+        ),
         TestCase::new(
             "dax-disk-xfs-reflink",
             &[Tag::E2e, Tag::Nightly],
@@ -313,7 +326,16 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::Manual],
             Box::new(TestDaxDiskZeroes::Profile),
         ),
-        TestCase::new("dax-disk-resize", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskResize)),
+        TestCase::new(
+            "dax-disk-resize",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskResize { fs: crash_harness::FsKind::Ext4 }),
+        ),
+        TestCase::new(
+            "dax-disk-resize-xfs",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskResize { fs: crash_harness::FsKind::Xfs }),
+        ),
         TestCase::new("dax-disk-version", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskVersion)),
         TestCase::new(
             "dax-disk-snapshot",
@@ -342,45 +364,18 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new("dax-disk-lmdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskLmdbCrash)),
         TestCase::new("dax-disk-rocksdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskRocksdbCrash)),
-        TestCase::new("dax-disk-xfs-fsx-hostile", &[Tag::Nightly], Box::new(TestDaxDiskFsx)),
-        TestCase::new(
-            "pgbench-xfs-dax-disk",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk)),
-        ),
-        TestCase::new(
-            "pgbench-xfs-dax-disk-forked",
-            &[Tag::Manual],
-            Box::new(
-                TestPgbench::on(PgbenchStorage::XfsDaxDisk).with_database(PgbenchDatabase::Forked),
-            ),
-        ),
-        TestCase::new(
-            "pgbench-xfs-dax-disk-density",
-            &[Tag::Manual],
-            Box::new(
-                TestPgbench::on(PgbenchStorage::XfsDaxDisk).with_database(PgbenchDatabase::Density),
-            ),
-        ),
-        TestCase::new(
-            "pgbench-xfs-dax-disk-profile",
-            &[Tag::Manual],
-            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Profile)),
-        ),
-        TestCase::new(
-            "pgbench-xfs-dax-disk-locks",
-            &[Tag::Manual],
-            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Locks)),
-        ),
-        TestCase::new(
-            "pgbench-xfs-dax-disk-nofsync",
-            &[Tag::Manual],
-            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk).without_fsync()),
-        ),
+        TestCase::new("dax-disk-fsx-hostile", &[Tag::Nightly], Box::new(TestDaxDiskFsx)),
         TestCase::new(
             "pgbench-ext4-dax-disk",
-            &[Tag::Manual],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-disk-forked",
+            &[Tag::Manual],
+            Box::new(
+                TestPgbench::on(PgbenchStorage::Ext4DaxDisk).with_database(PgbenchDatabase::Forked),
+            ),
         ),
         TestCase::new(
             "pgbench-ext4-dax-disk-density",
@@ -389,6 +384,21 @@ pub fn test_cases() -> Vec<TestCase> {
                 TestPgbench::on(PgbenchStorage::Ext4DaxDisk)
                     .with_database(PgbenchDatabase::Density),
             ),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-disk-profile",
+            &[Tag::Manual],
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxDisk).probed(Probe::Profile)),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-disk-locks",
+            &[Tag::Manual],
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxDisk).probed(Probe::Locks)),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-disk-nofsync",
+            &[Tag::Manual],
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxDisk).without_fsync()),
         ),
         TestCase::new(
             "pgbench-ext4-dax-pmem",
@@ -415,9 +425,9 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4LoopUnsafe)),
         ),
-        // SQLite through libsqlite_cladefs_ext.so on the host against SQLite in a VM on XFS with DAX,
+        // SQLite through libsqlite_cladefs_ext.so on the host against SQLite in a VM on ext4 with DAX,
         // one daemon serving both: a measurement.
-        TestCase::new("sqlite-xfs-dax-disk", &[Tag::Manual], Box::new(TestSqlite)),
+        TestCase::new("sqlite-ext4-dax-disk", &[Tag::Manual], Box::new(TestSqlite)),
         TestCase::new("runner-deadlock", &[Tag::Manual], Box::new(TestRunnerDeadlock)),
         TestCase::new(
             "live-migration-ephemeral-multi-hop",
@@ -763,7 +773,7 @@ mod tests {
                 ("dax-disk-post-copy", "post-copy requires Firecracker userfaultfd"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
-                ("sqlite-xfs-dax-disk", "libsqlite_cladefs_ext.so, Linux's alone"),
+                ("sqlite-ext4-dax-disk", "libsqlite_cladefs_ext.so, Linux's alone"),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
                 ("free-page-reporting-paused", "Firecracker's balloon metrics"),
@@ -784,7 +794,7 @@ mod tests {
         };
         let e2e = select(&[], &[Tag::E2e]).unwrap();
         assert!(e2e.contains(&"dax-disk"));
-        assert!(e2e.contains(&"pgbench-xfs-dax-disk"));
+        assert!(e2e.contains(&"pgbench-ext4-dax-disk"));
         let combined = select(&["runner-deadlock"], &[Tag::E2e]).unwrap();
         assert_eq!(combined.len(), e2e.len() + 1);
         assert!(combined.contains(&"runner-deadlock"));

@@ -266,11 +266,11 @@ pub mod host {
 #[cfg(feature = "guest")]
 pub mod guest {
     use super::FsKind;
+    use crate::guest_dax::{make_ext4, run};
     use nix::libc;
     use std::ffi::{CStr, CString};
     use std::fs;
     use std::path::Path;
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     pub const DEVICE: &str = "/dev/vext0";
@@ -289,17 +289,6 @@ pub mod guest {
             expected_bytes >> 9,
             "/dev/vext0 sector count mismatch"
         );
-    }
-
-    /// Runs `program args...` routing stdout to stderr so guest stdout stays reserved for test
-    /// verdicts.
-    pub fn run_cmd(program: &str, args: &[&str]) {
-        let status = Command::new(program)
-            .args(args)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap_or_else(|err| panic!("spawning {program} {args:?}: {err}"));
-        assert!(status.success(), "{program} {args:?} failed: {status}");
     }
 
     fn mount_raw(fstype: &CStr, options: &str) {
@@ -329,10 +318,8 @@ pub mod guest {
     /// Formats `/dev/vext0` as `fs` (4 KiB blocks; skips full discard on fresh zero cells).
     pub fn mkfs(fs: FsKind) {
         match fs {
-            FsKind::Xfs => run_cmd("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]),
-            FsKind::Ext4 => {
-                run_cmd("mkfs.ext4", &["-q", "-F", "-E", "nodiscard", "-b", "4096", DEVICE])
-            }
+            FsKind::Xfs => run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]),
+            FsKind::Ext4 => make_ext4(DEVICE, None),
         }
     }
 
@@ -345,20 +332,22 @@ pub mod guest {
     }
 
     /// Replays the filesystem journal after an unclean `SIGKILL` crash (mount + clean unmount),
-    /// then runs read-only offline consistency verification (`xfs_repair -n` or `e2fsck -f -n`),
-    /// asserting zero metadata errors.
+    /// then checks it ([`fsck`]).
     pub fn replay_and_fsck(fs: FsKind) {
         match fs {
-            FsKind::Xfs => {
-                mount_raw(c"xfs", "dax=always");
-                umount();
-                run_cmd("xfs_repair", &["-n", DEVICE]);
-            }
-            FsKind::Ext4 => {
-                mount_raw(c"ext4", "");
-                umount();
-                run_cmd("e2fsck", &["-f", "-n", DEVICE]);
-            }
+            FsKind::Xfs => mount_raw(c"xfs", "dax=always"),
+            FsKind::Ext4 => mount_raw(c"ext4", ""),
+        }
+        umount();
+        fsck(fs);
+    }
+
+    /// Checks the unmounted filesystem of `/dev/vext0`, changing nothing (`xfs_repair -n` or
+    /// `e2fsck -f -n`), which must find no error.
+    pub fn fsck(fs: FsKind) {
+        match fs {
+            FsKind::Xfs => run("xfs_repair", &["-n", DEVICE]),
+            FsKind::Ext4 => run("e2fsck", &["-f", "-n", DEVICE]),
         }
     }
 }

@@ -6,7 +6,7 @@
 //! its VMs' RAM, whichever it is of (`governor::reclaim`, board 14532): what it takes goes by when
 //! guests last used it, not by whose it is.
 //!
-//! A VM reads a file on an XFS-DAX disk, whose pages are the daemon's cache, and fills as much RAM
+//! A VM reads a file on an ext4-DAX disk, whose pages are the daemon's cache, and fills as much RAM
 //! of its own; then it keeps using one of the two. The host has plenty of memory: the shortage is
 //! made by memory this process takes under a daemon told to leave a large headroom, and more of it
 //! as reclaim ends the shortage (`Shortage`), since other cold memory goes first, such as what the
@@ -14,9 +14,9 @@
 //! own, so that nothing of others' is taken in their place.
 //!
 //! 1. The file in use, the RAM left alone: the RAM is swapped out, and none of the file evicted, or
-//!    it would be read in again at once. Other parts of the cache may go: nothing uses the file
-//!    system's log, 64 MiB that mkfs.xfs wrote. Asked of the daemon's cgroup alone, the kernel would
-//!    take the file.
+//!    it would be read in again at once. Other parts of the cache may go: nothing uses what the
+//!    file system wrote as it was made, its journal and tables. Asked of the daemon's cgroup alone,
+//!    the kernel would take the file.
 //! 2. The RAM in use, which comes back and makes the shortage anew, the file left alone: the cache
 //!    is swapped out and evicted, and the RAM stays. Asked of each VM's cgroup alone, as until
 //!    2026-12-24, the kernel took the RAM, over and over, and never the cache.
@@ -34,6 +34,8 @@ pub struct TestSharedReclaim;
 const MIB: u64 = 1 << 20;
 /// The file's bytes, in the daemon's cache, and those of the RAM the guest fills.
 const EACH: u64 = 384 * MIB;
+/// The disk's bytes, and those of its DAX window.
+const DISK: u64 = 1024 * MIB;
 /// The vsock port the guest hears on which of the two to use, and says that it does.
 const PORT: u32 = 5090;
 /// Says which VM the guest is: the one that writes the file, or the one that uses it.
@@ -56,7 +58,7 @@ mod host {
 
         fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
             Some(crate::rootfs::Image::new(
-                "FROM alpine:3.22\nRUN apk add --no-cache xfsprogs util-linux\n",
+                "FROM alpine:3.22\nRUN apk add --no-cache e2fsprogs\n",
             ))
         }
 
@@ -94,7 +96,6 @@ mod host {
         use std::path::{Path, PathBuf};
         use std::time::{Duration, Instant};
 
-        const DISK: u64 = 1024 * MIB;
         /// How much the host is short of.
         const SHORT: u64 = 160 * MIB;
         /// The most taken again, to keep it so: all of the one left alone and as much of other cold
@@ -391,14 +392,13 @@ mod host {
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::crash_harness::FsKind;
+    use crate::crash_harness::guest::{mkfs, mount_dax, umount, wait_for_disk};
     use nix::libc;
-    use std::ffi::CString;
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::fd::AsRawFd as _;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt/disk";
     const FILE: &str = "/mnt/disk/file";
     const PAGE: usize = 4096;
 
@@ -454,30 +454,9 @@ mod guest {
     const FILE_SALT: u64 = 0xf11e;
     const RAM_SALT: u64 = 0x4a11;
 
-    fn mount() {
-        std::fs::create_dir_all(MNT).unwrap();
-        let (source, target) = (CString::new(DEVICE).unwrap(), CString::new(MNT).unwrap());
-        // SAFETY: NUL-terminated strings, alive for the call.
-        let ret = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                c"xfs".as_ptr(),
-                0,
-                c"dax=always".as_ptr().cast(),
-            )
-        };
-        assert_eq!(ret, 0, "mounting {DEVICE}: {}", std::io::Error::last_os_error());
-    }
-
     fn write_file() {
-        let made = std::process::Command::new("mkfs.xfs")
-            .args(["-q", "-f", "-b", "size=4096", DEVICE])
-            .stdout(std::io::stderr())
-            .status()
-            .unwrap();
-        assert!(made.success(), "mkfs.xfs: {made}");
-        mount();
+        mkfs(FsKind::Ext4);
+        mount_dax(FsKind::Ext4);
         let mut file = std::fs::File::create(FILE).unwrap();
         let mut chunk = vec![0u8; 256 * PAGE];
         for first in (0..EACH as usize / PAGE).step_by(256) {
@@ -488,10 +467,7 @@ mod guest {
         }
         file.sync_all().unwrap();
         drop(file);
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: a NUL-terminated string, alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
+        umount();
     }
 
     /// Whether the host says something, or hung up, within `wait`.
@@ -506,7 +482,7 @@ mod guest {
     /// Uses one of the two over and over, the one the host said last. One thread does both, so that
     /// a page found wrong, or the host gone, ends the guest, and the host's wait for it.
     fn use_as_told() {
-        mount();
+        mount_dax(FsKind::Ext4);
         let (file, ram) = (Region::file(), Region::ram());
         file.sweep();
         ram.sweep();
@@ -536,11 +512,7 @@ mod guest {
 
     impl Test for TestSharedReclaim {
         fn in_guest(self: Box<Self>) {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !std::path::Path::new("/sys/block/vext0").exists() {
-                assert!(Instant::now() < deadline, "no {DEVICE} 30 s after boot");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait_for_disk(DISK);
             match std::env::var(PHASE_ENV).expect(PHASE_ENV).as_str() {
                 "write" => write_file(),
                 "use" => use_as_told(),

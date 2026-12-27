@@ -8,11 +8,11 @@
 //       Runs deterministic ABI, concurrency, IPC/loopback, errno, and seeded fsx tests on DIR
 //       (default /tmp/diff-abi), emitting canonical output that must match native Linux byte for
 //       byte across 1, 2, and 4 CPUs.
-//   diff_guest --xfs DEV [--seed N] [--ops M]
-//       Mounts XFS on DEV, runs the seeded fsx + reflink (FICLONE/FICLONERANGE) + writable
-//       MAP_SHARED/MAP_PRIVATE mmap + multi-thread workload against an exact byte model, prints
-//       the deterministic digest, and cleanly unmounts.
-//   diff_guest --xfs-verify DEV [--seed N] [--ops M]
+//   diff_guest --ext4 DEV [--seed N] [--ops M]
+//       Mounts ext4 on DEV, runs the seeded fsx workload (zeroed, punched, collapsed and inserted
+//       ranges, copies between files, writable MAP_SHARED/MAP_PRIVATE mmap) against an exact byte
+//       model, prints the deterministic digest, and cleanly unmounts.
+//   diff_guest --ext4-verify DEV [--seed N] [--ops M]
 //       Mounts DEV read-only with norecovery and verifies every file's bytes and sizes match the
 //       exact reference model computed for (seed, ops).
 
@@ -21,7 +21,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/fs.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -35,6 +34,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -53,6 +53,12 @@
 #endif
 #ifndef FALLOC_FL_ZERO_RANGE
 #define FALLOC_FL_ZERO_RANGE 0x10
+#endif
+#ifndef FALLOC_FL_COLLAPSE_RANGE
+#define FALLOC_FL_COLLAPSE_RANGE 0x08
+#endif
+#ifndef FALLOC_FL_INSERT_RANGE
+#define FALLOC_FL_INSERT_RANGE 0x20
 #endif
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1u << 0)
@@ -1335,7 +1341,7 @@ static void test_fs_errnos_and_ops(const char *dir) {
 	       cbuf[2], cbuf[3], cbuf[4], (unsigned long long)dir_hash);
 }
 
-/* ---- 6. Seeded stateful FS + reflink + DAX mmap model (fsx-style) ---- */
+/* ---- 6. Seeded stateful FS + mmap model (fsx-style) ---- */
 
 #define MODEL_NFILES 6
 #define MODEL_MAX_SZ (512u * 1024u)
@@ -1420,7 +1426,7 @@ static void verify_file_against_model(const char *dir, int idx, const struct mod
 	}
 }
 
-static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool allow_ficlone,
+static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool ext4,
                               bool verify_only) {
 	struct model_file mf[MODEL_NFILES];
 	model_init(mf);
@@ -1503,8 +1509,8 @@ static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool allo
 				}
 			}
 		} else if (kind == 4) {
-			/* fallocate ZERO_RANGE (XFS only; Linux tmpfs returns EOPNOTSUPP) */
-			if (allow_ficlone) {
+			/* fallocate ZERO_RANGE (ext4 only; Linux tmpfs returns EOPNOTSUPP) */
+			if (ext4) {
 				size_t len = (size_t)(1 + (xorshift64(&rng) % 12288));
 				size_t off = (size_t)(xorshift64(&rng) % (MODEL_MAX_SZ - len));
 				if (off > mf[f].size)
@@ -1542,7 +1548,7 @@ static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool allo
 				}
 			}
 		} else if (kind == 6) {
-			/* MAP_SHARED write (including on reflinked files when allow_ficlone is true!) */
+			/* MAP_SHARED write (on ext4, also over holes and ranges zeroed but not written) */
 			if (mf[f].size >= 4096) {
 				size_t map_len = mf[f].size & ~(size_t)4095;
 				if (map_len > 65536)
@@ -1564,6 +1570,18 @@ static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool allo
 						failf("fsx munmap");
 				}
 			}
+			/* A store past the file's end, within its last page, is no part of it, however the
+			 * file grows or moves after (ext4; not every kernel's tmpfs zeroes it). */
+			size_t past = mf[f].size % 4096;
+			if (ext4 && !verify_only && past != 0) {
+				uint8_t *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fds[f],
+				                  (off_t)(mf[f].size - past));
+				if (m == MAP_FAILED)
+					failf("fsx MAP_SHARED past the end");
+				memset(m + past, 0xe0 | (op & 0xf), 4096 - past);
+				if (munmap(m, 4096) != 0)
+					failf("fsx munmap past the end");
+			}
 		} else if (kind == 7) {
 			/* MAP_PRIVATE write must leave file untouched */
 			if (!verify_only && mf[f].size >= 4096) {
@@ -1574,19 +1592,25 @@ static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool allo
 				munmap(m, 4096);
 			}
 		} else if (kind == 8) {
-			/* FICLONE whole-file reflink (XFS mode) or fsync */
-			int src = (int)(xorshift64(&rng) % MODEL_NFILES);
-			if (allow_ficlone && src != f && mf[src].exists) {
-				memcpy(mf[f].buf, mf[src].buf, mf[src].size);
-				mf[f].size = mf[src].size;
-				if (!verify_only) {
-					/* Whole-file FICLONE requires dst truncated first when src's size isn't
-					 * block-aligned and dst is longer (otherwise Linux returns EINVAL). */
-					if (ftruncate(fds[f], 0) != 0)
-						failf("fsx FICLONE ftruncate");
-					if (ioctl(fds[f], FICLONE, (long)fds[src]) != 0)
-						failf("fsx FICLONE");
-				}
+			/* Whole blocks cut out of a file or put into it (ext4: its extents move), or fsync */
+			uint64_t shape = xorshift64(&rng);
+			size_t len = 4096u * (size_t)(1 + (shape >> 8) % 4);
+			size_t off = 4096u * (size_t)((shape >> 16) % (mf[f].size / 4096u + 1));
+			bool collapse = (shape & 1) != 0;
+			if (ext4 && collapse && off + len < mf[f].size) {
+				memmove(mf[f].buf + off, mf[f].buf + off + len, mf[f].size - off - len);
+				mf[f].size -= len;
+				if (!verify_only && fallocate(fds[f], FALLOC_FL_COLLAPSE_RANGE, (off_t)off,
+				                              (off_t)len) != 0)
+					failf("fsx collapse_range");
+			} else if (ext4 && !collapse && off < mf[f].size &&
+			           mf[f].size + len <= MODEL_MAX_SZ) {
+				memmove(mf[f].buf + off + len, mf[f].buf + off, mf[f].size - off);
+				memset(mf[f].buf + off, 0, len);
+				mf[f].size += len;
+				if (!verify_only && fallocate(fds[f], FALLOC_FL_INSERT_RANGE, (off_t)off,
+				                              (off_t)len) != 0)
+					failf("fsx insert_range");
 			} else if (!verify_only) {
 				if (fdatasync(fds[f]) != 0)
 					failf("fsx fdatasync");
@@ -1777,14 +1801,14 @@ static void run_hostile_syscalls(uint64_t seed, int ops) {
 	fflush(stdout);
 }
 
-/* ---- 8. Multi-CPU concurrent XFS workload + CoW snapshot crash-oracle fuzzer ---- */
+/* ---- 8. Multi-CPU concurrent ext4 workload + crash-oracle fuzzer ---- */
 
-#define XFS_FUZZ_MAX_THREADS 8
-#define XFS_FUZZ_SEED_LEN (64u * 1024u)
-#define XFS_FUZZ_MAX_LEN (128u * 1024u)
-#define XFS_FUZZ_SNAP_EVERY 25
+#define EXT4_FUZZ_MAX_THREADS 8
+#define EXT4_FUZZ_SEED_LEN (64u * 1024u)
+#define EXT4_FUZZ_MAX_LEN (128u * 1024u)
+#define EXT4_FUZZ_CHECKPOINT_EVERY 25
 
-struct xfs_fuzz_arg {
+struct ext4_fuzz_arg {
 	const char *dir;
 	uint64_t seed;
 	int ops;
@@ -1849,13 +1873,32 @@ static void verify_exact_file(const char *path, const uint8_t *expected, size_t 
 	free(actual);
 }
 
-static void *xfs_fuzz_worker(void *p) {
-	struct xfs_fuzz_arg *a = (struct xfs_fuzz_arg *)p;
-	uint8_t *seed_buf = (uint8_t *)malloc(XFS_FUZZ_SEED_LEN);
-	uint8_t *model = (uint8_t *)calloc(1, XFS_FUZZ_MAX_LEN);
+/* Copies a file that must be len bytes long into an empty one. */
+static void copy_whole_file(int src, int dst, size_t len) {
+	int64_t si = 0, di = 0;
+	struct stat st;
+	if (fstat(src, &st) != 0)
+		failf("copy_whole_file fstat");
+	if ((uint64_t)st.st_size != len) {
+		fprintf(stderr, "copy_whole_file: a file of %lld bytes, expected %zu\n",
+		        (long long)st.st_size, len);
+		exit(1);
+	}
+	while (len > 0) {
+		long n = sys_copy_file_range(src, &si, dst, &di, len, 0);
+		if (n <= 0)
+			failf("copy_whole_file");
+		len -= (size_t)n;
+	}
+}
+
+static void *ext4_fuzz_worker(void *p) {
+	struct ext4_fuzz_arg *a = (struct ext4_fuzz_arg *)p;
+	uint8_t *seed_buf = (uint8_t *)malloc(EXT4_FUZZ_SEED_LEN);
+	uint8_t *model = (uint8_t *)calloc(1, EXT4_FUZZ_MAX_LEN);
 	if (!seed_buf || !model)
-		failf("xfs_fuzz malloc");
-	fill_seed_file_buf(seed_buf, XFS_FUZZ_SEED_LEN, a->seed);
+		failf("ext4_fuzz malloc");
+	fill_seed_file_buf(seed_buf, EXT4_FUZZ_SEED_LEN, a->seed);
 	size_t model_len = 0;
 
 	char seed_path[256], live_path[256];
@@ -1867,10 +1910,10 @@ static void *xfs_fuzz_worker(void *p) {
 	if (!a->verify_only) {
 		seed_fd = open(seed_path, O_RDONLY | O_CLOEXEC);
 		if (seed_fd < 0)
-			failf("xfs_fuzz open seed");
+			failf("ext4_fuzz open seed");
 		live_fd = open(live_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 		if (live_fd < 0)
-			failf("xfs_fuzz open live");
+			failf("ext4_fuzz open live");
 	}
 
 	uint64_t rng = a->seed ^ ((uint64_t)(a->tid + 1) * 0x9e3779b97f4a7c15ULL);
@@ -1880,10 +1923,10 @@ static void *xfs_fuzz_worker(void *p) {
 		uint64_t kind = xorshift64(&rng) % 7u;
 		if (kind == 0 || kind == 1) {
 			/* pwrite random span */
-			size_t off = (size_t)(xorshift64(&rng) % (XFS_FUZZ_MAX_LEN - 4096u));
+			size_t off = (size_t)(xorshift64(&rng) % (EXT4_FUZZ_MAX_LEN - 4096u));
 			size_t len = (size_t)(1u + (xorshift64(&rng) % 8192u));
-			if (off + len > XFS_FUZZ_MAX_LEN)
-				len = XFS_FUZZ_MAX_LEN - off;
+			if (off + len > EXT4_FUZZ_MAX_LEN)
+				len = EXT4_FUZZ_MAX_LEN - off;
 			uint8_t tmp[8192];
 			for (size_t i = 0; i < len; i++)
 				tmp[i] = (uint8_t)(xorshift64(&rng) & 0xffu);
@@ -1894,17 +1937,17 @@ static void *xfs_fuzz_worker(void *p) {
 				model_len = off + len;
 			if (!a->verify_only) {
 				if (pwrite(live_fd, tmp, len, (off_t)off) != (ssize_t)len)
-					failf("xfs_fuzz pwrite");
+					failf("ext4_fuzz pwrite");
 			}
 		} else if (kind == 2) {
 			/* ftruncate */
-			size_t new_len = (size_t)(xorshift64(&rng) % (XFS_FUZZ_MAX_LEN + 1u));
+			size_t new_len = (size_t)(xorshift64(&rng) % (EXT4_FUZZ_MAX_LEN + 1u));
 			if (new_len > model_len)
 				memset(model + model_len, 0, new_len - model_len);
 			model_len = new_len;
 			if (!a->verify_only) {
 				if (ftruncate(live_fd, (off_t)new_len) != 0)
-					failf("xfs_fuzz ftruncate");
+					failf("ext4_fuzz ftruncate");
 			}
 		} else if (kind == 3 && model_len >= 4096u) {
 			/* fallocate PUNCH_HOLE | KEEP_SIZE */
@@ -1916,7 +1959,7 @@ static void *xfs_fuzz_worker(void *p) {
 			if (!a->verify_only) {
 				if (fallocate(live_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off,
 				              (off_t)len) != 0)
-					failf("xfs_fuzz punch_hole");
+					failf("ext4_fuzz punch_hole");
 			}
 		} else if (kind == 4 && model_len >= 4096u) {
 			/* fallocate ZERO_RANGE | KEEP_SIZE */
@@ -1928,17 +1971,18 @@ static void *xfs_fuzz_worker(void *p) {
 			if (!a->verify_only) {
 				if (fallocate(live_fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, (off_t)off,
 				              (off_t)len) != 0)
-					failf("xfs_fuzz zero_range");
+					failf("ext4_fuzz zero_range");
 			}
 		} else if (kind == 5) {
-			/* FICLONE from shared seed.bin (forces CoW on subsequent writes/mmaps!) */
-			memcpy(model, seed_buf, XFS_FUZZ_SEED_LEN);
-			model_len = XFS_FUZZ_SEED_LEN;
+			/* The shared seed.bin over blocks allocated but not written, which every copy converts */
+			memcpy(model, seed_buf, EXT4_FUZZ_SEED_LEN);
+			model_len = EXT4_FUZZ_SEED_LEN;
 			if (!a->verify_only) {
 				if (ftruncate(live_fd, 0) != 0)
-					failf("xfs_fuzz pre-clone truncate");
-				if (ioctl(live_fd, FICLONE, (long)seed_fd) != 0)
-					failf("xfs_fuzz FICLONE");
+					failf("ext4_fuzz pre-copy truncate");
+				if (fallocate(live_fd, 0, 0, EXT4_FUZZ_SEED_LEN) != 0)
+					failf("ext4_fuzz pre-copy fallocate");
+				copy_whole_file(seed_fd, live_fd, EXT4_FUZZ_SEED_LEN);
 			}
 		} else if (model_len >= 4096u) {
 			/* Writable MAP_SHARED over a page-aligned span + msync + munmap */
@@ -1955,33 +1999,30 @@ static void *xfs_fuzz_worker(void *p) {
 				uint8_t *m = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
 				                             live_fd, (off_t)moff);
 				if (m == MAP_FAILED)
-					failf("xfs_fuzz mmap MAP_SHARED");
+					failf("ext4_fuzz mmap MAP_SHARED");
 				memcpy(m + woff, tmp, wlen);
 				if (msync(m, 4096, MS_SYNC) != 0)
-					failf("xfs_fuzz msync");
+					failf("ext4_fuzz msync");
 				if (munmap(m, 4096) != 0)
-					failf("xfs_fuzz munmap");
+					failf("ext4_fuzz munmap");
 			}
 		}
 
-		/* Checkpoint: immutable CoW snapshot + fsync + atomic commit marker! */
-		if ((step % XFS_FUZZ_SNAP_EVERY) == 0 || step == limit) {
-			char snap_path[256];
-			snprintf(snap_path, sizeof(snap_path), "%s/t%d_s%d.bin", a->dir, a->tid, step);
+		/* Checkpoint: a copy never written again + fsync + atomic commit marker! */
+		if ((step % EXT4_FUZZ_CHECKPOINT_EVERY) == 0 || step == limit) {
+			char copy_path[256];
+			snprintf(copy_path, sizeof(copy_path), "%s/t%d_s%d.bin", a->dir, a->tid, step);
 			if (a->verify_only) {
-				verify_exact_file(snap_path, model, model_len, "xfs-fuzz-verify");
+				verify_exact_file(copy_path, model, model_len, "ext4-fuzz-verify");
 			} else {
 				if (fsync(live_fd) != 0)
-					failf("xfs_fuzz fsync live");
-				int sfd = open(snap_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+					failf("ext4_fuzz fsync live");
+				int sfd = open(copy_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 				if (sfd < 0)
-					failf("xfs_fuzz open snap");
-				if (model_len > 0) {
-					if (ioctl(sfd, FICLONE, (long)live_fd) != 0)
-						failf("xfs_fuzz snap FICLONE");
-				}
+					failf("ext4_fuzz open checkpoint");
+				copy_whole_file(live_fd, sfd, model_len);
 				if (fsync(sfd) != 0)
-					failf("xfs_fuzz fsync snap");
+					failf("ext4_fuzz fsync checkpoint");
 				close(sfd);
 				fsync_dir_path(a->dir);
 
@@ -1990,14 +2031,17 @@ static void *xfs_fuzz_worker(void *p) {
 				snprintf(dst_m, sizeof(dst_m), "%s/t%d.commit", a->dir, a->tid);
 				int mfd = open(tmp_m, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
 				if (mfd < 0)
-					failf("xfs_fuzz open commit tmp");
+					failf("ext4_fuzz open commit tmp");
 				int n = snprintf(line, sizeof(line), "%d\n", step);
 				if (write(mfd, line, (size_t)n) != n || fsync(mfd) != 0)
-					failf("xfs_fuzz write commit tmp");
+					failf("ext4_fuzz write commit tmp");
 				close(mfd);
 				if (rename(tmp_m, dst_m) != 0)
-					failf("xfs_fuzz rename commit");
+					failf("ext4_fuzz rename commit");
 				fsync_dir_path(a->dir);
+				/* The crash test kills the guest after so many of these, and holds it to each. */
+				printf("EXT4-FUZZ-COMMITTED t%d %d\n", a->tid, step);
+				fflush(stdout);
 			}
 		}
 	}
@@ -2011,40 +2055,94 @@ static void *xfs_fuzz_worker(void *p) {
 	return NULL;
 }
 
-static void run_xfs_fuzz(const char *dir, uint64_t seed, int ops, int threads, bool verify_only) {
+/* What the threads' files alone never make: a directory of enough names for a hash tree of its
+ * blocks, and a file of extents enough for a block of them outside its inode. The corruption tests
+ * need both. */
+#define EXT4_FUZZ_NAMES 400
+#define EXT4_FUZZ_APART 16
+
+static void ext4_fuzz_shapes(const char *dir, bool verify_only) {
+	char names[256], path[384];
+	uint8_t block[4096];
+	snprintf(names, sizeof(names), "%s/names", dir);
+	if (!verify_only && mkdir(names, 0755) != 0)
+		failf("ext4_fuzz mkdir names");
+	for (int i = 0; i < EXT4_FUZZ_NAMES; i++) {
+		snprintf(path, sizeof(path), "%s/a_name_long_enough_to_fill_blocks_quickly_%04d", names, i);
+		if (verify_only) {
+			struct stat st;
+			if (stat(path, &st) != 0 || st.st_size != 0)
+				failf("ext4_fuzz verify name");
+			continue;
+		}
+		int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+		if (fd < 0)
+			failf("ext4_fuzz create name");
+		close(fd);
+	}
+	snprintf(path, sizeof(path), "%s/apart.bin", dir);
+	int fd = open(path, verify_only ? O_RDONLY | O_CLOEXEC : O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0)
+		failf("ext4_fuzz open apart");
+	for (int i = 0; i < EXT4_FUZZ_APART; i++) {
+		off_t off = (off_t)i * 2 * (off_t)sizeof(block);
+		if (verify_only) {
+			if (pread(fd, block, sizeof(block), off) != (ssize_t)sizeof(block) ||
+			    block[0] != (uint8_t)(i + 1) || block[4095] != (uint8_t)(i + 1))
+				failf("ext4_fuzz verify apart");
+			continue;
+		}
+		memset(block, i + 1, sizeof(block));
+		if (pwrite(fd, block, sizeof(block), off) != (ssize_t)sizeof(block))
+			failf("ext4_fuzz write apart");
+	}
+	if (!verify_only) {
+		if (fsync(fd) != 0)
+			failf("ext4_fuzz fsync apart");
+		fsync_dir_path(names);
+	}
+	close(fd);
+}
+
+static void run_ext4_fuzz(const char *dir, uint64_t seed, int ops, int threads, bool verify_only) {
 	if (threads < 1)
 		threads = 1;
-	if (threads > XFS_FUZZ_MAX_THREADS)
-		threads = XFS_FUZZ_MAX_THREADS;
+	if (threads > EXT4_FUZZ_MAX_THREADS)
+		threads = EXT4_FUZZ_MAX_THREADS;
 
-	uint8_t *seed_buf = (uint8_t *)malloc(XFS_FUZZ_SEED_LEN);
+	uint8_t *seed_buf = (uint8_t *)malloc(EXT4_FUZZ_SEED_LEN);
 	if (!seed_buf)
-		failf("xfs_fuzz seed malloc");
-	fill_seed_file_buf(seed_buf, XFS_FUZZ_SEED_LEN, seed);
+		failf("ext4_fuzz seed malloc");
+	fill_seed_file_buf(seed_buf, EXT4_FUZZ_SEED_LEN, seed);
 
 	char seed_path[256];
 	snprintf(seed_path, sizeof(seed_path), "%s/seed.bin", dir);
 	if (!verify_only) {
+		ext4_fuzz_shapes(dir, false);
 		int fd = open(seed_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 		if (fd < 0)
-			failf("xfs_fuzz create seed.bin");
-		if (pwrite(fd, seed_buf, XFS_FUZZ_SEED_LEN, 0) != (ssize_t)XFS_FUZZ_SEED_LEN ||
+			failf("ext4_fuzz create seed.bin");
+		if (pwrite(fd, seed_buf, EXT4_FUZZ_SEED_LEN, 0) != (ssize_t)EXT4_FUZZ_SEED_LEN ||
 		    fsync(fd) != 0)
-			failf("xfs_fuzz write seed.bin");
+			failf("ext4_fuzz write seed.bin");
 		close(fd);
 		fsync_dir_path(dir);
 	} else {
-		/* Seed file must survive all CoW clones & crash replays untouched. */
-		int fd = open(seed_path, O_RDONLY | O_CLOEXEC);
-		if (fd >= 0) {
-			close(fd);
-			verify_exact_file(seed_path, seed_buf, XFS_FUZZ_SEED_LEN, "xfs-fuzz-seed");
+		/* A thread's commit is made after seed.bin and the shapes were synced. */
+		for (int t = 0; t < threads; t++) {
+			char mp[256];
+			snprintf(mp, sizeof(mp), "%s/t%d.commit", dir, t);
+			if (access(mp, F_OK) != 0)
+				continue;
+			ext4_fuzz_shapes(dir, true);
+			verify_exact_file(seed_path, seed_buf, EXT4_FUZZ_SEED_LEN, "ext4-fuzz-seed");
+			break;
 		}
 	}
 	free(seed_buf);
 
-	pthread_t th[XFS_FUZZ_MAX_THREADS];
-	struct xfs_fuzz_arg args[XFS_FUZZ_MAX_THREADS];
+	pthread_t th[EXT4_FUZZ_MAX_THREADS];
+	struct ext4_fuzz_arg args[EXT4_FUZZ_MAX_THREADS];
 	int verified_commits = 0;
 
 	for (int t = 0; t < threads; t++) {
@@ -2063,37 +2161,50 @@ static void run_xfs_fuzz(const char *dir, uint64_t seed, int ops, int threads, b
 			} else {
 				int committed = 0;
 				if (fscanf(fp, "%d", &committed) != 1 || committed < 0 || committed > ops)
-					failf("xfs_fuzz corrupt commit marker");
+					failf("ext4_fuzz corrupt commit marker");
 				fclose(fp);
 				args[t].max_step = committed;
 				if (committed > 0)
 					verified_commits++;
 			}
 		}
-		if (pthread_create(&th[t], NULL, xfs_fuzz_worker, &args[t]) != 0)
-			failf("xfs_fuzz pthread_create");
+		if (pthread_create(&th[t], NULL, ext4_fuzz_worker, &args[t]) != 0)
+			failf("ext4_fuzz pthread_create");
 	}
-	for (int t = 0; t < threads; t++)
+	for (int t = 0; t < threads; t++) {
 		pthread_join(th[t], NULL);
+		/* What the crash test holds against the last EXT4-FUZZ-COMMITTED of the thread. */
+		if (verify_only)
+			printf("EXT4-FUZZ-FOUND t%d %d\n", t, args[t].max_step);
+	}
 
 	if (verify_only)
-		printf("XFS-FUZZ-VERIFY-OK seed=%llu ops=%d threads=%d committed_threads=%d\n",
+		printf("EXT4-FUZZ-VERIFY-OK seed=%llu ops=%d threads=%d committed_threads=%d\n",
 		       (unsigned long long)seed, ops, threads, verified_commits);
 	else
-		printf("XFS-FUZZ-OK seed=%llu ops=%d threads=%d\n", (unsigned long long)seed, ops,
+		printf("EXT4-FUZZ-OK seed=%llu ops=%d threads=%d\n", (unsigned long long)seed, ops,
 		       threads);
 	fflush(stdout);
 }
 
-/* ---- 9. Corrupted / hostile XFS image probe (host safety & bounded failure) ---- */
+/* ---- 9. Corrupted / hostile ext4 image probe (host safety & bounded failure) ---- */
 
-static void walk_corrupt_dir(const char *path, int depth, int *budget, int *euclean) {
+/* Entries a walk looks at: more than the image holds, bounded where a directory leads to itself. */
+#define CORRUPT_WALK_BUDGET 1024
+
+/* What a program is told of a file it can't have: EUCLEAN, or, of data read through the page cache,
+ * EIO. */
+static bool corrupt_errno(void) {
+	return errno == EUCLEAN || errno == EIO;
+}
+
+static void walk_corrupt_dir(const char *path, int depth, int *budget, int *refused) {
 	if (depth > 6 || *budget <= 0)
 		return;
 	DIR *d = opendir(path);
 	if (!d) {
-		if (errno == EUCLEAN)
-			(*euclean)++;
+		if (corrupt_errno())
+			(*refused)++;
 		return;
 	}
 	struct dirent *de;
@@ -2107,26 +2218,26 @@ static void walk_corrupt_dir(const char *path, int depth, int *budget, int *eucl
 			continue;
 		struct stat st;
 		if (lstat(child, &st) != 0) {
-			if (errno == EUCLEAN)
-				(*euclean)++;
+			if (corrupt_errno())
+				(*refused)++;
 			continue;
 		}
 		if (S_ISDIR(st.st_mode)) {
-			walk_corrupt_dir(child, depth + 1, budget, euclean);
+			walk_corrupt_dir(child, depth + 1, budget, refused);
 		} else if (S_ISREG(st.st_mode)) {
 			int fd = open(child, O_RDONLY | O_CLOEXEC);
 			if (fd < 0) {
-				if (errno == EUCLEAN)
-					(*euclean)++;
+				if (corrupt_errno())
+					(*refused)++;
 				continue;
 			}
 			uint8_t buf[4096];
-			if (pread(fd, buf, sizeof(buf), 0) < 0 && errno == EUCLEAN)
-				(*euclean)++;
+			if (pread(fd, buf, sizeof(buf), 0) < 0 && corrupt_errno())
+				(*refused)++;
 			if (st.st_size > 4096 &&
 			    pread(fd, buf, sizeof(buf), st.st_size - 4096) < 0 &&
-			    errno == EUCLEAN)
-				(*euclean)++;
+			    corrupt_errno())
+				(*refused)++;
 			void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
 			if (m != MAP_FAILED) {
 				volatile uint8_t b = ((const uint8_t *)m)[0];
@@ -2139,61 +2250,70 @@ static void walk_corrupt_dir(const char *path, int depth, int *budget, int *eucl
 	closedir(d);
 }
 
-static void run_xfs_corrupt(const char *dev) {
+/* Puts the kernel's warnings on the console, whose level the host leaves them out by: some of ext4's
+ * checks only warn. */
+static void show_warnings(void) {
+	if (klogctl(8 /* SYSLOG_ACTION_CONSOLE_LEVEL */, NULL, 5) != 0)
+		failf("klogctl");
+}
+
+static void run_ext4_corrupt(const char *dev) {
+	show_warnings();
 	int mounted = 0;
-	if (mount(dev, "/mnt", "xfs", MS_RDONLY, NULL) == 0)
+	if (mount(dev, "/mnt", "ext4", MS_RDONLY, "errors=remount-ro") == 0)
 		mounted = 1;
-	else if (mount(dev, "/mnt", "xfs", MS_RDONLY, "norecovery") == 0)
+	else if (mount(dev, "/mnt", "ext4", MS_RDONLY, "errors=remount-ro,norecovery") == 0)
 		mounted = 1;
 	if (!mounted) {
-		printf("XFS-CORRUPT-REJECTED errno=%d\n", errno);
+		printf("EXT4-CORRUPT-REJECTED errno=%d\n", errno);
 		fflush(stdout);
 		return;
 	}
-	int budget = 128;
-	int euclean = 0;
-	walk_corrupt_dir("/mnt", 0, &budget, &euclean);
+	int budget = CORRUPT_WALK_BUDGET;
+	int refused = 0;
+	walk_corrupt_dir("/mnt", 0, &budget, &refused);
 	(void)umount("/mnt");
-	printf("XFS-CORRUPT-SURVIVED budget_left=%d euclean=%d\n", budget, euclean);
+	printf("EXT4-CORRUPT-SURVIVED budget_left=%d refused=%d\n", budget, refused);
 	fflush(stdout);
 }
 
-static void record_rw_err(int err, int *rw_err, int *euclean) {
+static void record_rw_err(int err, int *rw_err, int *refused) {
 	if (err == EUCLEAN) {
-		(*euclean)++;
+		(*refused)++;
 		*rw_err = EUCLEAN;
 	} else if (*rw_err == 0 && err != 0) {
 		*rw_err = err;
 	}
 }
 
-static void run_xfs_corrupt_rw(const char *dev) {
-	if (mount(dev, "/mnt", "xfs", 0, NULL) != 0) {
-		printf("XFS-CORRUPT-REJECTED errno=%d\n", errno);
+static void run_ext4_corrupt_rw(const char *dev) {
+	show_warnings();
+	if (mount(dev, "/mnt", "ext4", 0, "errors=remount-ro") != 0) {
+		printf("EXT4-CORRUPT-REJECTED errno=%d\n", errno);
 		fflush(stdout);
 		return;
 	}
-	int budget = 128;
-	int euclean = 0;
+	int budget = CORRUPT_WALK_BUDGET;
+	int refused = 0;
 	int rw_err = 0;
-	walk_corrupt_dir("/mnt", 0, &budget, &euclean);
+	walk_corrupt_dir("/mnt", 0, &budget, &refused);
 
 	/*
-	 * Force AGI, AGF, and AGFL reads: create a fragmented file with non-contiguous
-	 * extents (driving bnobt/cntbt/rmapbt splits and AGFL refill/pop) plus several
-	 * new inodes, then truncate and unlink.
+	 * Force reads of the group descriptors and of both bitmaps: create a file of extents apart
+	 * from each other (its extent tree splits out of the inode) plus several new inodes, then
+	 * truncate and unlink.
 	 */
 	int short_writes = 0;
-	int fd = open("/mnt/.ag_probe", O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+	int fd = open("/mnt/.probe", O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0) {
-		record_rw_err(errno, &rw_err, &euclean);
+		record_rw_err(errno, &rw_err, &refused);
 	} else {
 		uint8_t blk[4096];
 		memset(blk, 0x5a, sizeof(blk));
 		for (int i = 0; i < 64; i++) {
 			ssize_t wr = pwrite(fd, blk, sizeof(blk), (off_t)i * 8192);
 			if (wr < 0) {
-				record_rw_err(errno, &rw_err, &euclean);
+				record_rw_err(errno, &rw_err, &refused);
 				break;
 			}
 			if (wr != (ssize_t)sizeof(blk)) {
@@ -2202,37 +2322,37 @@ static void run_xfs_corrupt_rw(const char *dev) {
 			}
 		}
 		if (fsync(fd) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		if (ftruncate(fd, 0) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		if (fsync(fd) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		close(fd);
-		if (unlink("/mnt/.ag_probe") != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+		if (unlink("/mnt/.probe") != 0)
+			record_rw_err(errno, &rw_err, &refused);
 	}
 	for (int i = 0; i < 16; i++) {
 		char p[64];
-		snprintf(p, sizeof(p), "/mnt/.ag_ino_%d", i);
+		snprintf(p, sizeof(p), "/mnt/.probe_ino_%d", i);
 		int ifd = open(p, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 		if (ifd < 0) {
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 			break;
 		}
 		uint8_t b = (uint8_t)i;
 		ssize_t wr = pwrite(ifd, &b, 1, 0);
 		if (wr < 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		else if (wr != 1)
 			short_writes++;
 		close(ifd);
 		if (unlink(p) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 	}
 	sync();
 	(void)umount("/mnt");
-	printf("XFS-CORRUPT-SURVIVED budget_left=%d euclean=%d rw_err=%d short_writes=%d\n",
-	       budget, euclean, rw_err, short_writes);
+	printf("EXT4-CORRUPT-SURVIVED budget_left=%d refused=%d rw_err=%d short_writes=%d\n",
+	       budget, refused, rw_err, short_writes);
 	fflush(stdout);
 }
 
@@ -2562,10 +2682,10 @@ static void run_abi_torture(const char *dir, uint64_t seed, int secs, int nthrea
 	fflush(stdout);
 }
 
-static void run_xfs_exit_flush(const char *dev, bool verify_only) {
+static void run_ext4_exit_flush(const char *dev, bool verify_only) {
 	static const uint8_t want_hdr[8] = {0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe};
-	if (mount(dev, "/mnt", "xfs", 0, NULL) != 0)
-		failf("mount xfs exit-flush");
+	if (mount(dev, "/mnt", "ext4", 0, NULL) != 0)
+		failf("mount ext4 exit-flush");
 	if (!verify_only) {
 		int fd = open("/mnt/exit_flush.bin", O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 		if (fd < 0)
@@ -2582,7 +2702,7 @@ static void run_xfs_exit_flush(const char *dev, bool verify_only) {
 			failf("exit_flush MAP_FIXED");
 		memcpy(m, want_hdr, sizeof(want_hdr));
 		m[4095] = 0x5c;
-		printf("XFS-EXIT-FLUSH-WRITTEN\n");
+		printf("EXT4-EXIT-FLUSH-WRITTEN\n");
 		fflush(stdout);
 		/* Intentionally exit WITHOUT msync, munmap, close, or umount: PID 1 exit must flush
 		 * uk_alloc_list before ksys_sync() + wasm_halt(). */
@@ -2602,7 +2722,7 @@ static void run_xfs_exit_flush(const char *dev, bool verify_only) {
 	}
 	if (umount("/mnt") != 0)
 		failf("exit_flush verify umount");
-	printf("XFS-EXIT-FLUSH-OK\n");
+	printf("EXT4-EXIT-FLUSH-OK\n");
 	fflush(stdout);
 }
 
@@ -2622,32 +2742,32 @@ int main(int argc, char **argv) {
 			mode = "abi-torture";
 		} else if (strcmp(argv[i], "--hostile-syscalls") == 0) {
 			mode = "hostile-syscalls";
-		} else if (strcmp(argv[i], "--xfs") == 0 && i + 1 < argc) {
-			mode = "xfs";
+		} else if (strcmp(argv[i], "--ext4") == 0 && i + 1 < argc) {
+			mode = "ext4";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-verify") == 0 && i + 1 < argc) {
-			mode = "xfs-verify";
+		} else if (strcmp(argv[i], "--ext4-verify") == 0 && i + 1 < argc) {
+			mode = "ext4-verify";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-fuzz") == 0 && i + 1 < argc) {
-			mode = "xfs-fuzz";
+		} else if (strcmp(argv[i], "--ext4-fuzz") == 0 && i + 1 < argc) {
+			mode = "ext4-fuzz";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-replay") == 0 && i + 1 < argc) {
-			mode = "xfs-replay";
+		} else if (strcmp(argv[i], "--ext4-replay") == 0 && i + 1 < argc) {
+			mode = "ext4-replay";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-fuzz-verify") == 0 && i + 1 < argc) {
-			mode = "xfs-fuzz-verify";
+		} else if (strcmp(argv[i], "--ext4-fuzz-verify") == 0 && i + 1 < argc) {
+			mode = "ext4-fuzz-verify";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-exit-flush") == 0 && i + 1 < argc) {
-			mode = "xfs-exit-flush";
+		} else if (strcmp(argv[i], "--ext4-exit-flush") == 0 && i + 1 < argc) {
+			mode = "ext4-exit-flush";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-exit-flush-verify") == 0 && i + 1 < argc) {
-			mode = "xfs-exit-flush-verify";
+		} else if (strcmp(argv[i], "--ext4-exit-flush-verify") == 0 && i + 1 < argc) {
+			mode = "ext4-exit-flush-verify";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-corrupt") == 0 && i + 1 < argc) {
-			mode = "xfs-corrupt";
+		} else if (strcmp(argv[i], "--ext4-corrupt") == 0 && i + 1 < argc) {
+			mode = "ext4-corrupt";
 			dev = argv[++i];
-		} else if (strcmp(argv[i], "--xfs-corrupt-rw") == 0 && i + 1 < argc) {
-			mode = "xfs-corrupt-rw";
+		} else if (strcmp(argv[i], "--ext4-corrupt-rw") == 0 && i + 1 < argc) {
+			mode = "ext4-corrupt-rw";
 			dev = argv[++i];
 		} else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
 			dir = argv[++i];
@@ -2667,10 +2787,10 @@ int main(int argc, char **argv) {
 
 	if (!mode) {
 		fprintf(stderr,
-		        "usage: diff_guest (--abi | --abi-torture | --hostile-syscalls | --xfs DEV | "
-		        "--xfs-verify DEV | --xfs-fuzz DEV | --xfs-replay DEV | --xfs-fuzz-verify DEV | "
-		        "--xfs-exit-flush DEV | --xfs-exit-flush-verify DEV | --xfs-corrupt DEV | "
-		        "--xfs-corrupt-rw DEV) "
+		        "usage: diff_guest (--abi | --abi-torture | --hostile-syscalls | --ext4 DEV | "
+		        "--ext4-verify DEV | --ext4-fuzz DEV | --ext4-replay DEV | --ext4-fuzz-verify DEV | "
+		        "--ext4-exit-flush DEV | --ext4-exit-flush-verify DEV | --ext4-corrupt DEV | "
+		        "--ext4-corrupt-rw DEV) "
 		        "[--seed N] [--ops M] [--threads T] [--secs S]\n");
 		return 2;
 	}
@@ -2709,77 +2829,77 @@ int main(int argc, char **argv) {
 	if (mkdir("/mnt", 0755) != 0 && errno != EEXIST)
 		failf("mkdir /mnt");
 
-	if (strcmp(mode, "xfs") == 0) {
-		if (mount(dev, "/mnt", "xfs", 0, NULL) != 0)
-			failf("mount xfs rw");
+	if (strcmp(mode, "ext4") == 0) {
+		if (mount(dev, "/mnt", "ext4", 0, NULL) != 0)
+			failf("mount ext4 rw");
 		uint64_t digest = run_fsx_model("/mnt", seed, ops, true, false);
 		if (umount("/mnt") != 0)
-			failf("umount xfs rw");
-		printf("xfs seed=%llu ops=%d digest=%016llx\n", (unsigned long long)seed, ops,
+			failf("umount ext4 rw");
+		printf("ext4 seed=%llu ops=%d digest=%016llx\n", (unsigned long long)seed, ops,
 		       (unsigned long long)digest);
-		printf("DIFF-XFS-OK\n");
+		printf("DIFF-EXT4-OK\n");
 		fflush(stdout);
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-verify") == 0) {
-		if (mount(dev, "/mnt", "xfs", MS_RDONLY, "norecovery") != 0)
-			failf("mount xfs ro,norecovery");
+	if (strcmp(mode, "ext4-verify") == 0) {
+		if (mount(dev, "/mnt", "ext4", MS_RDONLY, "norecovery") != 0)
+			failf("mount ext4 ro,norecovery");
 		uint64_t digest = run_fsx_model("/mnt", seed, ops, true, true);
 		if (umount("/mnt") != 0)
-			failf("umount xfs ro");
-		printf("xfs-verify seed=%llu ops=%d digest=%016llx\n", (unsigned long long)seed, ops,
+			failf("umount ext4 ro");
+		printf("ext4-verify seed=%llu ops=%d digest=%016llx\n", (unsigned long long)seed, ops,
 		       (unsigned long long)digest);
-		printf("DIFF-XFS-VERIFY-OK\n");
+		printf("DIFF-EXT4-VERIFY-OK\n");
 		fflush(stdout);
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-fuzz") == 0) {
-		if (mount(dev, "/mnt", "xfs", 0, NULL) != 0)
-			failf("mount xfs fuzz rw");
-		run_xfs_fuzz("/mnt", seed, ops, threads, false);
+	if (strcmp(mode, "ext4-fuzz") == 0) {
+		if (mount(dev, "/mnt", "ext4", 0, NULL) != 0)
+			failf("mount ext4 fuzz rw");
+		run_ext4_fuzz("/mnt", seed, ops, threads, false);
 		if (umount("/mnt") != 0)
-			failf("umount xfs fuzz rw");
+			failf("umount ext4 fuzz rw");
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-replay") == 0) {
-		if (mount(dev, "/mnt", "xfs", 0, NULL) != 0)
-			failf("mount xfs replay rw");
+	if (strcmp(mode, "ext4-replay") == 0) {
+		if (mount(dev, "/mnt", "ext4", 0, NULL) != 0)
+			failf("mount ext4 replay rw");
 		if (umount("/mnt") != 0)
-			failf("umount xfs replay rw");
-		printf("XFS-REPLAY-OK\n");
+			failf("umount ext4 replay rw");
+		printf("EXT4-REPLAY-OK\n");
 		fflush(stdout);
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-fuzz-verify") == 0) {
-		if (mount(dev, "/mnt", "xfs", MS_RDONLY, "norecovery") != 0)
-			failf("mount xfs fuzz ro,norecovery");
-		run_xfs_fuzz("/mnt", seed, ops, threads, true);
+	if (strcmp(mode, "ext4-fuzz-verify") == 0) {
+		if (mount(dev, "/mnt", "ext4", MS_RDONLY, "norecovery") != 0)
+			failf("mount ext4 fuzz ro,norecovery");
+		run_ext4_fuzz("/mnt", seed, ops, threads, true);
 		if (umount("/mnt") != 0)
-			failf("umount xfs fuzz ro");
+			failf("umount ext4 fuzz ro");
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-exit-flush") == 0) {
-		run_xfs_exit_flush(dev, false);
+	if (strcmp(mode, "ext4-exit-flush") == 0) {
+		run_ext4_exit_flush(dev, false);
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-exit-flush-verify") == 0) {
-		run_xfs_exit_flush(dev, true);
+	if (strcmp(mode, "ext4-exit-flush-verify") == 0) {
+		run_ext4_exit_flush(dev, true);
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-corrupt") == 0) {
-		run_xfs_corrupt(dev);
+	if (strcmp(mode, "ext4-corrupt") == 0) {
+		run_ext4_corrupt(dev);
 		return 0;
 	}
 
-	if (strcmp(mode, "xfs-corrupt-rw") == 0) {
-		run_xfs_corrupt_rw(dev);
+	if (strcmp(mode, "ext4-corrupt-rw") == 0) {
+		run_ext4_corrupt_rw(dev);
 		return 0;
 	}
 

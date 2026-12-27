@@ -40,7 +40,7 @@
 //! back from the one after it (`ESTALE`), and its commits fail once a later one takes it. `sync`
 //! returns once every commit of the cell at DIR is durable and in object storage, as before a clean
 //! stop: through the daemon, a cell a VM has open as of then. `import` makes a disk cell at DIR, of
-//! CAPACITY bytes, holding a filesystem (XFS, ext4, or raw image) of the container image IMAGE
+//! CAPACITY bytes, holding a filesystem (ext4 unless `--fs` says XFS or a raw image) of the container image IMAGE
 //! (TASK-39.5), a base for VMs to boot forks of: IMAGE is an OCI image layout, as `skopeo copy`
 //! makes, or `docker save` (whose tarball is one, once extracted), holding the image REF names, or
 //! its only image; or a tar archive of one layer, gzipped or not, as `docker export` makes. Files
@@ -99,14 +99,9 @@
 //! `HOST:PORT`, none without any, all of the daemon's own site (`SetScopedPeers`); with `--bucket
 //! URL`, with or without the daemon, it publishes them to the bucket at URL instead, for every
 //! daemon on it to take, and prints `generation N`, the peer list's new generation.
-//! `migrate-ephemeral` begins the live migration of the ephemeral cell TENANT/CELL to the daemon
-//! whose peer address is PEER, and prints `migration ID` (`MigrateEphemeralCell`);
-//! `hand-over-ephemeral` hands the ephemeral cell over to its migration's target
-//! (`HandOverEphemeralCell`); `wait-ephemeral-hand-over` waits on the target daemon until an
-//! incoming ephemeral hand-over of TENANT/CELL is accepted or fails (`WaitEphemeralHandOver`);
-//! `abort-ephemeral-migration` ends its migration, the cell then free to migrate again
-//! (`AbortEphemeralMigration`). Bucket-backed cells move through the bucket instead (`sync`,
-//! `take`/`place`, `drop`). `memory-limit` limits the memory the daemon holds extents' pages in to
+//! Bucket-backed cells move through the bucket (`sync`, `take`/`place`, `drop`); a VM manager moves
+//! ephemeral ones by the hand-over calls of the control API (`StartCellHandover`).
+//! `memory-limit` limits the memory the daemon holds extents' pages in to
 //! BYTES, or lifts the limit with `none` (`SetMemoryLimit`); `memory-weight` weighs a tenant's
 //! memory against the others' (`SetMemoryWeight`); `in-flight` sets the bytes in flight a tenant's
 //! connections share, or the default with `default` (`SetTenantInFlight`); `shrink-memory` evicts

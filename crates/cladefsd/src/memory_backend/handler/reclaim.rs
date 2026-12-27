@@ -14,7 +14,7 @@ pub(super) const DEFAULT_DISK_PRIVATE_BYTES: u64 = 2 << 30;
 
 /// Maximum private-page bytes verified and reclaimed in one incremental UFFD-WP batch inside
 /// `step_reclaim_disk_private` (board 15790, board 15796, board 16619): keeps each individual
-/// pause to a few milliseconds while `Vm::run` yields to faults, swaps, and commits between
+/// pause to a few milliseconds while `Vm::run` yields to faults and commits between
 /// batches.
 #[cfg(target_os = "linux")]
 pub(super) const MAX_RECLAIM_BYTES_PER_BATCH: u64 = 16 << 20;
@@ -277,7 +277,7 @@ pub(super) struct ReclaimWpState {
 }
 
 /// Top-level asynchronous `F_DISK` reclaim verification job in flight on [`DiskReclaimPool`] for
-/// one disk region while `Vm::run` continues serving faults, swaps, unrelated-disk commits, and
+/// one disk region while `Vm::run` continues serving faults, unrelated-disk commits, and
 /// disjoint same-disk commits (board 16661, board 16673).
 #[cfg(target_os = "linux")]
 pub(super) struct ActiveReclaimVerify {

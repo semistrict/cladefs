@@ -8,25 +8,31 @@ have:
 
 - cladefs-nfsd serves its cell through the kernel's NFS server, which it reaches over TCP on
   loopback: NFSD (v3 and v4).
+- The guests' disks are ext4, whose files' ACLs and security labels both servers serve:
+  EXT4_FS_POSIX_ACL and EXT4_FS_SECURITY.
 - No host network device (KWNET) and no shared pages with the host (KWSHM): a guest talks to its
   host over vsock alone, and the host gives it neither.
 
 ---
- arch/wasm/configs/cladefs_fused.config | 9 +++++++++
- 1 file changed, 9 insertions(+)
+ arch/wasm/configs/cladefs_fused.config | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
  create mode 100644 arch/wasm/configs/cladefs_fused.config
 
 diff --git a/arch/wasm/configs/cladefs_fused.config b/arch/wasm/configs/cladefs_fused.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/cladefs_fused.config
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,13 @@
 +# cladefs's fused guests, on top of kw_unikernel_smp_defconfig.
 +# cladefs-nfsd: the kernel's NFS server, over TCP on loopback.
 +CONFIG_NETWORK_FILESYSTEMS=y
 +CONFIG_NFSD=y
 +CONFIG_NFSD_V4=y
 +CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y
++# The guests' disks are ext4, with files' ACLs and security labels.
++CONFIG_EXT4_FS=y
++CONFIG_EXT4_FS_POSIX_ACL=y
++CONFIG_EXT4_FS_SECURITY=y
 +# A guest's only way to its host is vsock.
 +# CONFIG_KWNET is not set
 +# CONFIG_KWSHM is not set

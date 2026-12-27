@@ -52,7 +52,8 @@ mod index;
 mod memory;
 
 pub use contents::*;
-pub use holders::*;
+pub(crate) use holders::ExtentHolder;
+use holders::*;
 use index::*;
 pub use memory::*;
 
@@ -174,9 +175,6 @@ impl ExtentCache {
         for cached in extents.values() {
             let holders = cached.holders.0.with(Mutex::lock);
             for holder in holders.list.iter() {
-                if holder.swap_hold.is_some() && !holder.is_open() {
-                    continue;
-                }
                 cells.push(holder.cell);
             }
         }
@@ -467,8 +465,7 @@ impl ExtentCache {
     }
 
     /// Evicts and punches cached extents owned by `cell` (`extent.cell == cell.id`) whose sole
-    /// holder is `cell` (excluding shared base extents, extents with other holders, or extents
-    /// protected by a live promotion `SwapHold`; board 15816). Called when an ephemeral cell
+    /// holder is `cell` (excluding shared base extents and extents with other holders; board 15816). Called when an ephemeral cell
     /// closes or any cell is deleted so closed forks' private writes do not linger in
     /// `cladefsd_memory_bytes`.
     pub fn evict_owned_cell(
@@ -545,32 +542,6 @@ impl ExtentCache {
         // Reclaim what is free now. No caller needs the reclaimed count.
         let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
-    }
-
-    /// cladefs: registers a temporary open-holder token for `cell` on every live cache entry
-    /// matching `placed` by identity (`Arc::ptr_eq`), protecting those entries against an unrelated
-    /// cell's `forget()` while `cell`'s `LocalCell` is briefly closed during a live promotion swap
-    /// while still allowing a `forget()` matching `cell` to remove and revoke them (review 300
-    /// finding 1751).
-    pub fn hold_for_swap(&self, cell: crate::CellId, placed: &[Arc<CachedExtent>]) -> SwapHold {
-        let token = Arc::new(());
-        let mut held = Vec::new();
-        let candidates: Vec<&Arc<CachedExtent>> =
-            placed.iter().filter(|cached| !cached.is_revoked()).collect();
-        let extents = self.extents.with(Mutex::lock);
-        for cached in candidates {
-            // Follow `promoted_to` if `cached` was promoted from a tenant arena to the default
-            // arena so swap holds still attach to the live indexed entry (hotbed review 408
-            // #2497).
-            let current = cached.current();
-            if let Some(entry) = extents.get(&(current.arena, current.extent))
-                && Arc::ptr_eq(&entry.extent, &current)
-            {
-                entry.holders.add_swap_hold(cell, &token);
-                held.push(Arc::downgrade(&entry.holders));
-            }
-        }
-        SwapHold { token: Some(token), holders: held }
     }
 
     /// The sealed `extent`, of `len` bytes, in this cache, of `cached_in`'s arena, cached from
@@ -1199,7 +1170,7 @@ pub struct CachedExtent {
     /// 408 #2495, #2498, #2499; review 410 #2519, #2520).
     promoted_from: SharedLock<Mutex<PromotedSources>>,
     /// If this tenant-arena extent was promoted into the default arena, points weakly to the live
-    /// default-arena [`CachedExtent`] so pending `MAP`s, `hold_for_swap`, and live-swap resume
+    /// default-arena [`CachedExtent`] so pending `MAP`s
     /// resolve the current source atomically without forming an `Arc` cycle with
     /// [`Self::promoted_from`] (hotbed review 408 #2496, #2497; review 409 #2503).
     promoted_to: OnceLock<Weak<CachedExtent>>,

@@ -14,7 +14,7 @@
     },
     {
       "cases": [
-        "pgbench-xfs-dax-disk"
+        "pgbench-ext4-dax-disk"
       ],
       "repeats": 1,
       "env": {
@@ -211,7 +211,7 @@
       "abs": 0.0,
       "noise_pct": null
     },
-    "guest-bench/pgbench-xfs-dax-disk/pgbench.tps": {
+    "guest-bench/pgbench-ext4-dax-disk/pgbench.tps": {
       "pct": 4.4,
       "abs": 170.23232800000005,
       "noise_pct": 2.18
