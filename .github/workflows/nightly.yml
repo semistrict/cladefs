@@ -577,6 +577,8 @@ jobs:
         run: |
           base=$(( $(date -u +%Y%m%d) * 10000 ))
           MADSIM_TEST_SEED=$base CLADEFS_MADSIM_SEEDS=50 scripts/sim-coverage.sh madsim
+          # The table alone: the branches not taken are in the artifact.
+          sed '/^## /,$d' target/sim-coverage/madsim/branches.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
