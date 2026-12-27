@@ -554,19 +554,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - name: Install unkernel build and XFS tools
+      - name: Install unkernel build tools
         uses: ./.github/actions/apt-install
         with:
-          packages: clang llvm cmake ninja-build flex bison bc libelf-dev libssl-dev xfsprogs libclang-rt-dev
+          packages: clang llvm cmake ninja-build flex bison bc libelf-dev libssl-dev e2fsprogs libclang-rt-dev
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
           cache-key: unkernel-sanitizers
       - name: The fused guest's tests under TSan
-        run: bazel test --config=unkernel-tsan --test_output=errors //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test
+        run: bazel test --config=unkernel-tsan --test_output=errors //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
       - name: The fused guest's tests under ASan and UBSan
         if: ${{ !cancelled() }}
-        run: bazel test --config=unkernel-asan --test_output=errors //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test
+        run: bazel test --config=unkernel-asan --test_output=errors //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
 
   # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)

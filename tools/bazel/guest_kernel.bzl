@@ -36,6 +36,7 @@ def _guest_linux_kernel_impl(ctx):
     debug = "1" if ctx.attr.debug[BuildSettingInfo].value else "0"
     kasan = "1" if ctx.attr.kasan[BuildSettingInfo].value else "0"
     xfs_debug = "1" if ctx.attr.xfs_debug[BuildSettingInfo].value else "0"
+    ext4_debug = "1" if ctx.attr.ext4_debug[BuildSettingInfo].value else "0"
     lock_stat = "1" if ctx.attr.lock_stat[BuildSettingInfo].value else "0"
     coverage = "1" if ctx.attr.coverage[BuildSettingInfo].value else "0"
 
@@ -62,7 +63,9 @@ for patch in \\
     0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
     0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch \\
     0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch \\
-    0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch; do
+    0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch \\
+    0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch \\
+    0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 
@@ -98,6 +101,10 @@ if [[ "{xfs_debug}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable XFS_DEBUG --enable XFS_ASSERT_FATAL \\
         --enable XFS_ONLINE_SCRUB --enable XFS_ONLINE_REPAIR
 fi
+if [[ "{ext4_debug}" == "1" ]]; then
+    "$src/scripts/config" --file "$src/.config" --enable EXT4_DEBUG --enable JBD2_DEBUG \\
+        --enable DEBUG_LIST
+fi
 if [[ "{lock_stat}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable LOCK_STAT
 fi
@@ -110,10 +117,13 @@ make_args=(LD=ld.lld ARCH="{arch}")
 if [[ "{guestarch}" != "$(uname -m)" ]]; then
     make_args+=(CROSS_COMPILE="{guestarch}-linux-gnu-")
 fi
+if [[ "{ext4_debug}" == "1" ]]; then
+    make_args+=("KCPPFLAGS=-DAGGRESSIVE_CHECK -DDOUBLE_CHECK -DCHECK_BINSEARCH")
+fi
 make -C "$src" "${{make_args[@]}}" olddefconfig
 bash "$configs/check-podman.sh" "$src/.config"
 
-for opt in LD_IS_LLD DEBUG_INFO_BTF VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM \\
+for opt in LD_IS_LLD DEBUG_INFO_BTF VIRTIO_EXTENT VIRTIO_PMEM EXT4_FS QFMT_V2 BLK_DEV_WRITE_MOUNTED XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM \\
     NFS_FS NFS_V4 NFS_V4_1 SUNRPC; do
     grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
 done
@@ -127,6 +137,11 @@ if [[ "{debug}" == "1" || "{kasan}" == "1" ]]; then
 fi
 if [[ "{xfs_debug}" == "1" ]]; then
     for opt in XFS_DEBUG XFS_ASSERT_FATAL XFS_ONLINE_SCRUB XFS_ONLINE_REPAIR; do
+        grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
+    done
+fi
+if [[ "{ext4_debug}" == "1" ]]; then
+    for opt in EXT4_DEBUG JBD2_DEBUG DEBUG_LIST; do
         grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
     done
 fi
@@ -153,6 +168,7 @@ cp "$src/{image_path}" "$root/{out_image}"
         debug = debug,
         kasan = kasan,
         xfs_debug = xfs_debug,
+        ext4_debug = ext4_debug,
         lock_stat = lock_stat,
         coverage = coverage,
         status_file = ctx.info_file.path,
@@ -192,6 +208,7 @@ guest_linux_kernel = rule(
         "debug": attr.label(default = "//guest/linux:debug", providers = [BuildSettingInfo]),
         "kasan": attr.label(default = "//guest/linux:kasan", providers = [BuildSettingInfo]),
         "xfs_debug": attr.label(default = "//guest/linux:xfs_debug", providers = [BuildSettingInfo]),
+        "ext4_debug": attr.label(default = "//guest/linux:ext4_debug", providers = [BuildSettingInfo]),
         "lock_stat": attr.label(default = "//guest/linux:lock_stat", providers = [BuildSettingInfo]),
         "coverage": attr.label(default = "//guest/linux:coverage", providers = [BuildSettingInfo]),
     },

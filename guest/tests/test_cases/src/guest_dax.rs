@@ -35,13 +35,47 @@ pub(crate) fn wait_for_disk() {
     }
 }
 
+/// Runs `program`, what it prints said on standard error: standard output is the test's.
+pub(crate) fn run(program: &str, args: &[&str]) {
+    let status = (std::process::Command::new(program).args(args))
+        .stdout(std::process::Stdio::from(std::io::stderr()))
+        .status()
+        .unwrap_or_else(|err| panic!("running {program} {args:?}: {err}"));
+    assert!(status.success(), "{program} {args:?}: {status}");
+}
+
+/// Makes an ext4 of the block device `device`, laid out as an imported disk's, of its first `bytes`
+/// or of all of it.
+pub(crate) fn make_ext4(device: &str, bytes: Option<u64>) {
+    use std::io::{Seek as _, SeekFrom};
+    let len = fs::File::open(device).unwrap().seek(SeekFrom::End(0)).unwrap();
+    let bytes = bytes.unwrap_or(len);
+    let blocks = (bytes / 4096).to_string();
+    let layout = ext4_layout::mke2fs_args(bytes, 0);
+    let mut args = vec!["-q", "-F"];
+    args.extend(layout.iter().map(String::as_str));
+    args.extend([device, &blocks]);
+    run("mke2fs", &args);
+}
+
+/// The bytes the filesystem mounted on `mount` has for files, used or free.
 pub(crate) fn fs_bytes(mount: &str) -> u64 {
+    let stat = statvfs(mount);
+    stat.f_blocks * stat.f_frsize
+}
+
+/// The inodes the filesystem mounted on `mount` has, used or free.
+pub(crate) fn fs_inodes(mount: &str) -> u64 {
+    statvfs(mount).f_files
+}
+
+fn statvfs(mount: &str) -> libc::statvfs {
     let target = CString::new(mount).unwrap();
     // SAFETY: zeroed `statvfs` filled by kernel for valid C string `target`.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `target` and `stat` are valid for the call.
     assert_eq!(unsafe { libc::statvfs(target.as_ptr(), &mut stat) }, 0, "statvfs");
-    stat.f_blocks * stat.f_frsize
+    stat
 }
 
 /// `FITRIM`: `_IOWR('X', 121, struct fstrim_range)`.
@@ -217,11 +251,23 @@ impl DaxOracleClient {
     /// discard tells the host the block is free: it maps zeros there, so the oracle checks the
     /// blocks in use alone (board 17482).
     pub fn verify_settled(&mut self, label: &str, mounts: &[&str]) {
+        self.settle_and_verify(label, mounts, true);
+    }
+
+    /// [`Self::verify_settled`] of a filesystem that has freed no block since the disk was new, so
+    /// that none holds such stores: its free space isn't discarded.
+    pub fn verify_nothing_freed(&mut self, label: &str, mount: &str) {
+        self.settle_and_verify(label, &[mount], false);
+    }
+
+    fn settle_and_verify(&mut self, label: &str, mounts: &[&str], discard: bool) {
         // SAFETY: a plain system call.
         unsafe { libc::sync() };
         for mount in mounts {
             quiesce(mount);
-            trim(mount).unwrap_or_else(|err| panic!("FITRIM {mount}: {err}"));
+            if discard {
+                trim(mount).unwrap_or_else(|err| panic!("FITRIM {mount}: {err}"));
+            }
             let target = CString::new(*mount).unwrap();
             // SAFETY: a NUL-terminated C string alive for the call.
             let ret = unsafe { libc::umount(target.as_ptr()) };

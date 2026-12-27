@@ -4,14 +4,14 @@
 
 //! `unkernel` guest lifecycle for `cladefs-gofer` (board 16864): spawns the standalone GPL-2.0
 //! `cladefs-unkernel-dax` AOT `wasm2c` subprocess over `cladefsd`'s tenant VM socket, mounts the
-//! XFS cell at `/mnt/cell` with `cladefs-lisafsd --init-xfs --shared-session`, and provides a
+//! cell's ext4 at `/mnt/cell` with `cladefs-lisafsd --dax-disk --shared-session`, and provides a
 //! [`VsockRpcBackend`] for [`crate::transport`] (with `FIEMAP` direct-read bypass over
 //! `--dax-read-fd`).
 
 use crate::external_dax::{
     DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, SubprocessDaxReader,
 };
-use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats, MountCowState};
+use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats};
 use crate::message_limit::NegotiatedLimit;
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail};
@@ -39,7 +39,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_TAIL: usize = 8192;
 
-/// Configuration for booting an XFS cell inside `cladefs-unkernel-dax` and running its fused
+/// Configuration for booting a cell's ext4 inside `cladefs-unkernel-dax` and running its fused
 /// `cladefs-guest lisafsd`.
 #[derive(Clone, Debug)]
 pub struct GoferVmConfig {
@@ -62,8 +62,6 @@ pub struct GoferVmConfig {
     /// setup failures fail hard instead of silently falling back to inline vsock.
     pub enable_shm: bool,
     #[cfg(test)]
-    pub(crate) init_ficlones: Vec<(String, String)>,
-    #[cfg(test)]
     pub(crate) init_extra_args: Vec<String>,
     #[cfg(test)]
     pub(crate) ready_timeout: Option<Duration>,
@@ -81,8 +79,6 @@ impl GoferVmConfig {
             vsock_port: DEFAULT_VSOCK_PORT,
             enable_shm: false,
             #[cfg(test)]
-            init_ficlones: Vec::new(),
-            #[cfg(test)]
             init_extra_args: Vec::new(),
             #[cfg(test)]
             ready_timeout: None,
@@ -98,14 +94,13 @@ pub struct GoferBootStats {
     pub guest_ready_ms: f64,
 }
 
-/// Running `cladefs-unkernel-dax` subprocess mounting an XFS cell and serving `cladefs-lisafsd`
+/// Running `cladefs-unkernel-dax` subprocess mounting a cell's ext4 and serving `cladefs-lisafsd`
 /// over `AF_VSOCK`.
 pub struct GoferVm {
     vm: Arc<W2cProcessVm>,
     vsock_port: u32,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
-    mount_cow: Arc<MountCowState>,
     shm_pool: Option<Arc<ShmSlotPool>>,
     boot_stats: GoferBootStats,
 }
@@ -147,7 +142,6 @@ impl StartingGoferVm {
             vsock_port: self.vsock_port,
             next_generation: Arc::new(AtomicU64::new(1)),
             dax_reader: Some(self.host_reader),
-            mount_cow: MountCowState::new(),
             shm_pool: None,
             boot_stats,
         })
@@ -156,7 +150,7 @@ impl StartingGoferVm {
 
 impl GoferVm {
     /// Spawns `cladefs-unkernel-dax` connected to `cladefsd`'s VM socket at `vm_socket`, opens
-    /// `cell`, mounts XFS, and starts `cladefs-lisafsd --init-xfs --shared-session`.
+    /// `cell`, mounts its ext4, and starts `cladefs-lisafsd --dax-disk --shared-session`.
     pub fn start_external(
         vm_socket: &std::path::Path,
         cell: CellId,
@@ -185,24 +179,15 @@ impl GoferVm {
             cfg.vsock_port
         )));
 
-        let ro_flag = if cfg.read_only { " --read-only" } else { "" };
+        // The cell may have grown since its ext4 was last mounted.
+        let mode = if cfg.read_only { "--read-only" } else { "--grow" };
         let cmdline = format!(
-            "console=hvc0 kw.smp=boot -- lisafsd --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
+            "console=hvc0 kw.smp=boot -- lisafsd --dax-disk /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session {mode}",
             cfg.vsock_port
         );
         #[cfg(test)]
         let cmdline = {
             let mut cmdline = cmdline;
-            for (src, dst) in &cfg.init_ficlones {
-                assert!(
-                    !src.is_empty()
-                        && !dst.is_empty()
-                        && !src.contains([' ', ':', '/'])
-                        && !dst.contains([' ', ':', '/']),
-                    "invalid test init_ficlone spec {src}:{dst}"
-                );
-                cmdline.push_str(&format!(" --ficlone {src}:{dst}"));
-            }
             for extra in &cfg.init_extra_args {
                 cmdline.push(' ');
                 cmdline.push_str(extra);
@@ -283,7 +268,6 @@ impl GoferVm {
             active_client: Arc::new(AtomicBool::new(false)),
             next_generation: Arc::clone(&self.next_generation),
             dax_reader: self.dax_reader.clone(),
-            mount_cow: Arc::clone(&self.mount_cow),
             shm_pool: self.shm_pool.clone(),
             last_fiemap: Mutex::new(None),
         })
@@ -303,7 +287,7 @@ impl GoferVm {
         }
     }
 
-    /// Simulates a sudden crash (`SIGKILL`) of `cladefs-unkernel-dax` without unmounting XFS or
+    /// Simulates a sudden crash (`SIGKILL`) of `cladefs-unkernel-dax` without unmounting its ext4 or
     /// sending `MID_INTERNAL_SHUTDOWN`, leaving only already-fsynced/committed DAX writes on the
     /// cell for journal-replay recovery.
     #[cfg(test)]
@@ -356,7 +340,6 @@ pub struct VsockRpcBackend {
     active_client: Arc<AtomicBool>,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
-    mount_cow: Arc<MountCowState>,
     shm_pool: Option<Arc<ShmSlotPool>>,
     last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
 }
@@ -675,9 +658,7 @@ impl RpcBackend for VsockRpcBackend {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let fiemap = self.dax_reader.as_ref().map(|r| {
-            FiemapSessionState::with_mount_cow(Arc::clone(r), Arc::clone(&self.mount_cow))
-        });
+        let fiemap = self.dax_reader.as_ref().map(|r| FiemapSessionState::new(Arc::clone(r)));
         if let Some(session) = &fiemap {
             *self.last_fiemap.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(session));
         }
@@ -855,8 +836,8 @@ mod tests {
     use block_device::BlockDevice;
     use cladefs_lisafs_guest::wire::{
         CreateCommon, Cursor, Inode, MID_CLOSE, MID_FSTAT_FS, MID_FSYNC, MID_MOUNT, MID_OPEN_AT,
-        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_UNLINK_AT, MID_WALK, MountResp, NO_GID,
-        NO_UID, SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
+        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_WALK, MountResp, NO_GID, NO_UID,
+        SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
     };
     use cladefs_wire::{DaemonConnection, DaemonDevice};
     use extent_device::DeviceHolder;
@@ -922,9 +903,54 @@ mod tests {
         ])
     }
 
-    fn seed_xfs_image_into_cell(
+    /// A tool of e2fsprogs's, which a user's `PATH` may leave out.
+    fn e2fs_tool(name: &str) -> Option<PathBuf> {
+        ["", "/sbin/", "/usr/sbin/"]
+            .into_iter()
+            .map(|dir| format!("{dir}{name}"))
+            .find(|bin| Command::new(bin).arg("-V").output().is_ok())
+            .map(PathBuf::from)
+    }
+
+    /// The artifacts of an end-to-end test, or nothing where it may skip itself for want of one:
+    /// anywhere but where `CLADEFS_REQUIRE_GOFER_E2E=1`.
+    fn e2e_artifacts<const N: usize>(
+        artifacts: [(&str, Option<PathBuf>); N],
+    ) -> Option<[PathBuf; N]> {
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
+        for (name, found) in &artifacts {
+            if found.is_none() {
+                assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but {name} not found");
+                eprintln!("skipping a gofer VM's end-to-end test: {name} not found");
+                return None;
+            }
+        }
+        Some(artifacts.map(|(_, found)| found.expect("each was found")))
+    }
+
+    /// Makes a cell with an empty ext4 of `initial_size`, laid out as a tenant's disk, and grows
+    /// the cell to `grown_size`, as a `ResizeCell` before the gofer mounts it does.
+    fn make_ext4_cell(
         vm_sock: &std::path::Path,
-        xfs_img: &std::path::Path,
+        mke2fs: &std::path::Path,
+        initial_size: u64,
+        grown_size: u64,
+    ) -> CellId {
+        let img = tempfile::NamedTempFile::new().unwrap();
+        img.as_file().set_len(initial_size).unwrap();
+        let status = Command::new(mke2fs)
+            .args(["-q", "-F"])
+            .args(ext4_layout::mke2fs_args(initial_size, 0))
+            .arg(img.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mke2fs failed: {status}");
+        seed_image_into_cell(vm_sock, img.path(), initial_size, grown_size)
+    }
+
+    fn seed_image_into_cell(
+        vm_sock: &std::path::Path,
+        img: &std::path::Path,
         initial_size: u64,
         grown_size: u64,
     ) -> CellId {
@@ -939,7 +965,7 @@ mod tests {
             )
             .unwrap();
             blocks.resize(initial_size).unwrap();
-            let mut f = std::fs::File::open(xfs_img).unwrap();
+            let mut f = std::fs::File::open(img).unwrap();
             let mut buf = vec![0u8; 1024 * 1024];
             let mut off = 0u64;
             while off < initial_size {
@@ -952,7 +978,6 @@ mod tests {
                 }
                 off += n as u64;
             }
-            // Simulate host `ResizeCell` growing a forked snapshot cell before gofer mount.
             blocks.resize(grown_size).unwrap();
             blocks.flush().unwrap();
             blocks.close().unwrap();
@@ -961,46 +986,30 @@ mod tests {
     }
 
     /// End-to-end verification of boards 17006, 17007 and 17008 against a real `cladefsd`
-    /// VM socket, real `unkernel` DAX kernel, and real `cladefs-lisafsd --init-xfs`:
-    /// - 17006: 320 MiB XFS cell grown to 640 MiB is auto-grown on mount (`MID_FSTAT_FS`).
+    /// VM socket, real `unkernel` DAX kernel, and real `cladefs-lisafsd --dax-disk`:
+    /// - 17006: 320 MiB ext4 cell grown to 640 MiB is auto-grown on mount (`MID_FSTAT_FS`).
     /// - 17007: writing 48 MiB with `dax_private_mib = 32` triggers private DAX page reclaim
     ///   while keeping all written data intact.
     /// - 17008: single-commit `fsync` + host `FIEMAP` direct-read bypass on reopen.
     #[test]
     fn gofer_vm_grow_reclaim_cache_and_fsync_e2e() {
-        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
-            eprintln!("skipping GoferVm E2E test: cladefs-unkernel-dax not found");
-            return;
-        };
-        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
-            .into_iter()
-            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let Some(mkfs_xfs) = mkfs_xfs else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
-            eprintln!("skipping GoferVm E2E test: mkfs.xfs not installed");
+        let Some([kernel, mke2fs]) = e2e_artifacts([
+            ("cladefs-unkernel-dax", resolve_unkernel_artifacts()),
+            ("mke2fs", e2fs_tool("mke2fs")),
+        ]) else {
             return;
         };
 
         let dir = tempfile::tempdir().unwrap();
         let initial_size: u64 = 320 * 1024 * 1024;
         let grown_size: u64 = 640 * 1024 * 1024;
-        let xfs_img = dir.path().join("cell.xfs");
-        let f = std::fs::File::create(&xfs_img).unwrap();
-        f.set_len(initial_size).unwrap();
-        drop(f);
-        let status =
-            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
-        assert!(status.success(), "mkfs.xfs failed: {status}");
-
         let vm_sock = crate::test_vm_socket();
-        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
+        let cell_id = make_ext4_cell(vm_sock, &mke2fs, initial_size, grown_size);
 
         let mut vm_cfg = GoferVmConfig::new(kernel);
         vm_cfg.dax_private_mib = 32;
 
-        // 1. RW boot: XFS must auto-grow 320 MiB -> 640 MiB, survive private-DAX reclaim past
+        // 1. RW boot: ext4 must auto-grow 320 MiB -> 640 MiB, survive private-DAX reclaim past
         //    32 MiB.
         let payload_mib = 48usize;
         let chunk_len = 512 * 1024usize;
@@ -1023,8 +1032,8 @@ mod tests {
             assert_eq!(mid, MID_MOUNT);
             let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
 
-            // Verify #17006: mounted XFS grew to ~576 MiB usable (640 MiB minus the ~64 MiB
-            // internal XFS journal log, vs ~256 MiB usable before grow).
+            // Verify #17006: the mounted ext4 grew to ~613 MiB (640 MiB without its journal and
+            // inode tables, vs ~298 MiB before).
             let mut w = Writer::new();
             w.u64(root_fd);
             let (mid, body) = send_lisafs_sock(&mut client, MID_FSTAT_FS, w.as_slice());
@@ -1038,8 +1047,8 @@ mod tests {
                 fs_bytes / (1024 * 1024)
             );
             assert!(
-                fs_bytes >= 560 * 1024 * 1024,
-                "expected XFS auto-grow to ~576 MiB usable (640 MiB minus log), got {} MiB",
+                fs_bytes >= 600 * 1024 * 1024,
+                "expected ext4 to grow to ~613 MiB, got {} MiB",
                 fs_bytes / (1024 * 1024)
             );
 
@@ -1431,29 +1440,17 @@ mod tests {
     /// and `SIGTERM` (`--listen`, `accept` on its listener alone).
     #[test]
     fn gofer_vm_binary_runs_confined_and_commits_on_shutdown_e2e() {
-        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let artifacts = resolve_unkernel_artifacts();
-        let gofer = std::env::var_os("CLADEFS_GOFER_BIN").map(PathBuf::from);
-        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
-            .into_iter()
-            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let (Some(kernel), Some(gofer), Some(mkfs_xfs)) = (artifacts, gofer, mkfs_xfs) else {
-            assert!(
-                !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but an artifact or mkfs.xfs is missing"
-            );
-            eprintln!("skipping the gofer binary's E2E test: an artifact or mkfs.xfs is missing");
+        let Some([kernel, gofer, mke2fs]) = e2e_artifacts([
+            ("cladefs-unkernel-dax", resolve_unkernel_artifacts()),
+            ("CLADEFS_GOFER_BIN", std::env::var_os("CLADEFS_GOFER_BIN").map(PathBuf::from)),
+            ("mke2fs", e2fs_tool("mke2fs")),
+        ]) else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let size: u64 = 320 * 1024 * 1024;
-        let xfs_img = dir.path().join("cell.xfs");
-        std::fs::File::create(&xfs_img).unwrap().set_len(size).unwrap();
-        let status =
-            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
-        assert!(status.success(), "mkfs.xfs failed: {status}");
         let vm_sock = crate::test_vm_socket();
-        let cell = seed_xfs_image_into_cell(vm_sock, &xfs_img, size, size);
+        let cell = make_ext4_cell(vm_sock, &mke2fs, size, size);
         let path = |p: &std::path::Path| p.to_str().unwrap().to_owned();
         let base = vec![
             "--vm-socket".to_owned(),
@@ -1536,22 +1533,16 @@ mod tests {
         gofer_vm.stop().unwrap();
     }
 
-    /// End-to-end verification of board 17016: `cladefs-gofer` boots `unkernel`, auto-grows XFS,
+    /// End-to-end verification of board 17016: `cladefs-gofer` boots `unkernel`, grows its ext4,
     /// and serves reads/writes/fsyncs on a cell larger than the old 12 GiB DAX / 16 GiB Wasm64
     /// ceiling (24 GiB cell -> 28 GiB linear memory = 458,752 Wasm pages > old 262,144 limit)
     /// while staying within the default 256 MiB guest RAM cap.
     #[test]
     fn gofer_vm_large_cell_gt_16gib_e2e() {
-        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
-            return;
-        };
-        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
-            .into_iter()
-            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let Some(mkfs_xfs) = mkfs_xfs else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
+        let Some([kernel, mke2fs]) = e2e_artifacts([
+            ("cladefs-unkernel-dax", resolve_unkernel_artifacts()),
+            ("mke2fs", e2fs_tool("mke2fs")),
+        ]) else {
             return;
         };
 
@@ -1561,16 +1552,8 @@ mod tests {
         // page ceiling, and 192 SPARSEMEM sections = 384 MiB of struct pages > 256 MiB guest RAM
         // if kwdax eagerly memremapped bio-only accesses).
         let grown_size: u64 = 24 * 1024 * 1024 * 1024;
-        let xfs_img = dir.path().join("cell-24g.xfs");
-        let f = std::fs::File::create(&xfs_img).unwrap();
-        f.set_len(initial_size).unwrap();
-        drop(f);
-        let status =
-            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
-        assert!(status.success(), "mkfs.xfs failed: {status}");
-
         let vm_sock = crate::test_vm_socket();
-        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
+        let cell_id = make_ext4_cell(vm_sock, &mke2fs, initial_size, grown_size);
 
         let mut vm_cfg = GoferVmConfig::new(kernel);
         vm_cfg.memory_mib = 256;
@@ -1604,8 +1587,8 @@ mod tests {
             fs_bytes / (1024 * 1024 * 1024)
         );
         assert!(
-            fs_bytes >= 22 * 1024 * 1024 * 1024,
-            "expected XFS auto-grow to ~24 GiB usable, got {} MiB",
+            fs_bytes >= 23 * 1024 * 1024 * 1024,
+            "expected ext4 to grow to ~23.6 GiB, got {} MiB",
             fs_bytes / (1024 * 1024)
         );
 
@@ -1651,24 +1634,38 @@ mod tests {
         gofer_vm.stop().unwrap();
     }
 
-    fn lisafs_walk_open(client: &mut UnixStream, root_fd: u64, name: &[u8], flags: u32) -> u64 {
-        let mut w = Writer::new();
-        w.u64(root_fd);
-        w.string_array(&[name]).unwrap();
-        let (mid, body) = send_lisafs_sock(client, MID_WALK, w.as_slice());
-        assert_eq!(mid, MID_WALK);
-        let mut c = Cursor::new(&body);
-        assert_eq!(c.u8().unwrap(), WALK_SUCCESS);
-        assert_eq!(c.u16().unwrap(), 1);
-        let inode = Inode::decode(&mut c).unwrap();
+    /// ext4 zeroes the inode tables of the block groups a growth adds, 2 MiB for each 128 MiB.
+    /// None of those zeros becomes the cell's data.
+    #[test]
+    fn gofer_vm_growth_stores_no_inode_tables_e2e() {
+        let Some([kernel, mke2fs]) = e2e_artifacts([
+            ("cladefs-unkernel-dax", resolve_unkernel_artifacts()),
+            ("mke2fs", e2fs_tool("mke2fs")),
+        ]) else {
+            return;
+        };
+        const ADDED_GROUPS: u64 = 28;
+        const GROUP: u64 = 128 << 20;
+        const INODE_TABLE: u64 = 2 << 20;
 
-        let mut w = Writer::new();
-        w.u64(inode.control_fd);
-        w.u32(flags);
-        w.u32(0);
-        let (mid, body) = send_lisafs_sock(client, MID_OPEN_AT, w.as_slice());
-        assert_eq!(mid, MID_OPEN_AT);
-        Cursor::new(&body).u64().unwrap()
+        let vm_sock = crate::test_vm_socket();
+        let initial_size = 4 * GROUP;
+        let grown_size = initial_size + ADDED_GROUPS * GROUP;
+        let cell_id = make_ext4_cell(vm_sock, &mke2fs, initial_size, grown_size);
+        let mut vm_cfg = GoferVmConfig::new(kernel);
+        vm_cfg.ready_timeout = Some(Duration::from_secs(150));
+        vm_cfg.init_extra_args = vec!["--selftest inode-tables".to_owned()];
+
+        let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+        let stats = gofer_vm.dax_stats().expect("ExternalDaxDisk stats available");
+        let stored = (stats.private_pages + stats.reclaimed_pages) * stats.host_page_size;
+        eprintln!("gofer_vm growth E2E: {stored} bytes stored, {stats:?}");
+        // What a growth does write: the groups' descriptors, bitmaps and the journal.
+        assert!(
+            stored < ADDED_GROUPS * INODE_TABLE / 4,
+            "a growth by {ADDED_GROUPS} block groups stored {stored} bytes: {stats:?}"
+        );
+        gofer_vm.stop().unwrap();
     }
 
     fn lisafs_pread_page(client: &mut UnixStream, fd: u64, offset: u64) -> Vec<u8> {
@@ -1695,316 +1692,6 @@ mod tests {
         let (mid, body) = send_lisafs_sock(client, MID_PWRITE, w.as_slice());
         assert_eq!(mid, MID_PWRITE);
         assert_eq!(Cursor::new(&body).u64().unwrap(), 4096);
-    }
-
-    /// Formats `xfs_img` unprivileged via `mkfs.xfs -p <proto>` with base files:
-    /// - `src`: 64 KiB (`0x11`)
-    /// - `peer`: 128 KiB (`0x33`)
-    /// - `plain`: 64 KiB (`0x44`, never reflinked)
-    ///
-    /// No root, `sudo`, or loopback mount is required; reflinks (`adj` <- `src`, `b` <- `peer`)
-    /// are created inside the `unkernel` DAX XFS guest via `--ficlone` in a seed boot.
-    fn format_xfs_with_base_files(
-        mkfs_xfs: &str,
-        dir: &std::path::Path,
-        xfs_img: &std::path::Path,
-    ) {
-        let src_host = dir.path_join_write("seed_src", 16 * 4096, 0x11);
-        let peer_host = dir.path_join_write("seed_peer", 32 * 4096, 0x33);
-        let plain_host = dir.path_join_write("seed_plain", 16 * 4096, 0x44);
-        let proto = dir.join("seed.proto");
-        let proto_text = format!(
-            "/\n0 0\nd--755 0 0\npeer ---666 0 0 {}\nplain ---666 0 0 {}\nsrc ---666 0 0 {}\n$\n",
-            peer_host.display(),
-            plain_host.display(),
-            src_host.display(),
-        );
-        std::fs::write(&proto, proto_text).unwrap();
-        let out = Command::new(mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-p"])
-            .arg(&proto)
-            .arg(xfs_img)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "mkfs.xfs -p failed ({}): stdout={} stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
-    }
-
-    trait SeedDirExt {
-        fn path_join_write(&self, name: &str, len: usize, fill: u8) -> PathBuf;
-    }
-
-    impl SeedDirExt for std::path::Path {
-        fn path_join_write(&self, name: &str, len: usize, fill: u8) -> PathBuf {
-            let p = self.join(name);
-            assert!(
-                !p.to_str().unwrap().chars().any(char::is_whitespace),
-                "tempdir path contains whitespace unsupported by mkfs.xfs -p: {}",
-                p.display()
-            );
-            std::fs::write(&p, vec![fill; len]).unwrap();
-            p
-        }
-    }
-
-    /// End-to-end verification against real Linux 7.3.4 `unkernel` DAX XFS (`reflink=1`,
-    /// `-o dax=always`) + `cladefs-lisafsd` + host `FiemapInterceptChannel` (review #1059 #5743,
-    /// review #1062 #5751):
-    /// - Runs 100% unprivileged (no root/sudo/loop mount): `mkfs.xfs -p` populates `src`, `peer`,
-    ///   and `plain`, and a seed `unkernel` boot performs real `FICLONE` ioctls (`src -> adj`,
-    ///   `peer -> b`) on DAX XFS and appends an unshared tail to `adj`.
-    /// - CoW overwrite on a shared extent invalidates host FIEMAP cache and leaves the source file
-    ///   intact.
-    /// - Subsequent overwrite on an adjacent UNSHARED extent of the same file (covered by XFS's
-    ///   speculative CoW fork `ip->i_cowfp`) invalidates and reads the CoW-remapped physical block.
-    /// - Mutation on a reflinked file *before* its first `FIEMAP` + unlinking the sibling + client
-    ///   reconnect (so `FIEMAP` reports zero `FIEMAP_EXTENT_SHARED` while `ip->i_cowfp` stays
-    ///   active) still invalidates on write and never serves stale bytes.
-    /// - Pre-existing unshared `plain` file scanned clean before mutation preserves in-place cache.
-    /// - All CoW writes persist across `fsync` + unmount + read-only reopen with host DAX bypass.
-    #[test]
-    fn gofer_vm_reflink_cow_fiemap_e2e() {
-        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
-            return;
-        };
-        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
-            .into_iter()
-            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let Some(mkfs_xfs) = mkfs_xfs else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
-            return;
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let disk_size: u64 = 320 * 1024 * 1024;
-        let xfs_img = dir.path().join("reflink.xfs");
-        let f = std::fs::File::create(&xfs_img).unwrap();
-        f.set_len(disk_size).unwrap();
-        drop(f);
-        format_xfs_with_base_files(mkfs_xfs, dir.path(), &xfs_img);
-
-        let vm_sock = crate::test_vm_socket();
-        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, disk_size, disk_size);
-
-        // 0. Seed boot: create real `FICLONE` reflinks (`src -> adj`, `peer -> b`) inside Linux
-        //    7.3.4 `unkernel` DAX XFS, append 64 KiB of unshared `0x22` to `adj`, fsync, and
-        //    cleanly unmount so boot #1 starts with a fresh `MountCowState` and clean XFS mount.
-        {
-            let mut seed_cfg = GoferVmConfig::new(kernel.clone());
-            // Always use PID 1 `--init-xfs` mode for `--ficlone` seeding.
-            seed_cfg.init_ficlones =
-                vec![("src".to_owned(), "adj".to_owned()), ("peer".to_owned(), "b".to_owned())];
-            let seed_vm = GoferVm::start_external(vm_sock, cell_id, &seed_cfg).unwrap();
-
-            let backend = seed_vm.rpc_backend();
-            let sock_path = dir.path().join("gofer-reflink-seed.sock");
-            let listener = UnixListener::bind(&sock_path).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_s = Arc::clone(&stop);
-            let srv = std::thread::spawn(move || {
-                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
-            });
-
-            let mut client = UnixStream::connect(&sock_path).unwrap();
-            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
-            assert_eq!(mid, MID_MOUNT);
-            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
-            let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDWR as u32);
-            for page in 16u64..32 {
-                lisafs_pwrite_page(&mut client, adj_fd, page * 4096, 0x22);
-            }
-            let mut w = Writer::new();
-            w.fd_array(&[adj_fd]).unwrap();
-            let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
-            assert_eq!(mid, MID_FSYNC);
-
-            drop(client);
-            stop.store(true, Ordering::Release);
-            srv.join().unwrap();
-            seed_vm.stop().unwrap();
-        }
-
-        let mut vm_cfg = GoferVmConfig::new(kernel);
-
-        // 1. RW boot with real reflinked files: drive all CoW-fork + reconnect scenarios.
-        {
-            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
-
-            // Connection 1: shared CoW + adjacent unshared speculative CoW + pre-FIEMAP mutation
-            // + sibling unlink.
-            {
-                let backend = gofer_vm.rpc_backend();
-                let backend_stats = Arc::clone(&backend);
-                let sock_path = dir.path().join("gofer-reflink-1.sock");
-                let listener = UnixListener::bind(&sock_path).unwrap();
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_s = Arc::clone(&stop);
-                let srv = std::thread::spawn(move || {
-                    serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
-                });
-
-                let mut client = UnixStream::connect(&sock_path).unwrap();
-                let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
-                assert_eq!(mid, MID_MOUNT);
-                let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
-
-                let src_fd = lisafs_walk_open(&mut client, root_fd, b"src", libc::O_RDONLY as u32);
-                let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDWR as u32);
-                let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDWR as u32);
-                let plain_fd =
-                    lisafs_walk_open(&mut client, root_fd, b"plain", libc::O_RDWR as u32);
-
-                // Scenario A: read shared block 0 and adjacent unshared block 16 via host bypass,
-                // then CoW-overwrite shared block 0.
-                assert!(lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0x11));
-                assert!(
-                    lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0x22)
-                );
-                lisafs_pwrite_page(&mut client, adj_fd, 0, 0xAA);
-                assert!(
-                    lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0xAA),
-                    "shared CoW overwrite on adj block 0 must invalidate FIEMAP cache"
-                );
-                assert!(
-                    lisafs_pread_page(&mut client, src_fd, 0).iter().all(|&x| x == 0x11),
-                    "source file src must remain intact after adj CoW overwrite"
-                );
-
-                // Scenario B: overwrite adjacent UNSHARED block 16 (covered by speculative CoW
-                // fork after block 0 CoW write) and verify host bypass sees the remapped block.
-                lisafs_pwrite_page(&mut client, adj_fd, 16 * 4096, 0xBB);
-                assert!(
-                    lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0xBB),
-                    "adjacent unshared block 16 remapped via XFS CoW fork must not read stale 0x22"
-                );
-
-                // Scenario C (part 1): write `b` block 0 BEFORE any FIEMAP fetch, then unlink
-                // `peer` so `b`'s remaining blocks drop refcount to 1 (FIEMAP_EXTENT_SHARED = 0).
-                lisafs_pwrite_page(&mut client, b_fd, 0, 0xCC);
-                let mut w = Writer::new();
-                w.u64(root_fd);
-                w.u32(0);
-                w.sized_bytes(b"peer").unwrap();
-                let (mid, _) = send_lisafs_sock(&mut client, MID_UNLINK_AT, w.as_slice());
-                assert_eq!(mid, MID_UNLINK_AT);
-
-                // Scenario D: pre-existing unshared `plain` read before mutation preserves cache.
-                assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0x44));
-                lisafs_pwrite_page(&mut client, plain_fd, 0, 0xEE);
-                assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0xEE));
-
-                let mut w = Writer::new();
-                w.fd_array(&[adj_fd, b_fd, plain_fd]).unwrap();
-                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
-                assert_eq!(mid, MID_FSYNC);
-
-                drop(client);
-                stop.store(true, Ordering::Release);
-                srv.join().unwrap();
-                let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
-                eprintln!("gofer_vm reflink E2E conn1 stats: {stats:?}");
-                assert!(stats.pread_bypass_hits >= 5, "expected host bypass hits, got {stats:?}");
-                assert_eq!(
-                    stats.pwrite_inplace_preserved, 1,
-                    "expected only proven-unshared `plain` overwrite to preserve cache (not `adj` or `b`), got {stats:?}"
-                );
-            }
-
-            // Connection 2 on the SAME live mount: shares `MountCowState` so `b` is still known
-            // unproven-mutated even though `peer` was unlinked and FIEMAP shows 0 shared flags.
-            {
-                let backend = gofer_vm.rpc_backend();
-                let backend_stats = Arc::clone(&backend);
-                let sock_path = dir.path().join("gofer-reflink-2.sock");
-                let listener = UnixListener::bind(&sock_path).unwrap();
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_s = Arc::clone(&stop);
-                let srv = std::thread::spawn(move || {
-                    serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
-                });
-
-                let mut client = UnixStream::connect(&sock_path).unwrap();
-                let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
-                assert_eq!(mid, MID_MOUNT);
-                let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
-                let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDWR as u32);
-
-                assert!(lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0x33));
-                lisafs_pwrite_page(&mut client, b_fd, 4096, 0xDD);
-                assert!(
-                    lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0xDD),
-                    "write to `b` block 1 after sibling unlink & reconnect must not read stale 0x33"
-                );
-
-                let mut w = Writer::new();
-                w.fd_array(&[b_fd]).unwrap();
-                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
-                assert_eq!(mid, MID_FSYNC);
-
-                drop(client);
-                stop.store(true, Ordering::Release);
-                srv.join().unwrap();
-                let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
-                eprintln!("gofer_vm reflink E2E conn2 stats: {stats:?}");
-                assert!(stats.pread_bypass_hits >= 2, "expected host bypass hits, got {stats:?}");
-                assert_eq!(
-                    stats.pwrite_inplace_preserved, 0,
-                    "unproven-mutated `b` must not preserve cache across reconnect, got {stats:?}"
-                );
-            }
-
-            gofer_vm.stop().unwrap();
-        }
-
-        // 2. Reopen read-only and verify every CoW write persisted on DAX XFS.
-        vm_cfg.read_only = true;
-        {
-            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
-            let backend = gofer_vm.rpc_backend();
-            let backend_stats = Arc::clone(&backend);
-            let sock_path = dir.path().join("gofer-reflink-ro.sock");
-            let listener = UnixListener::bind(&sock_path).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_s = Arc::clone(&stop);
-            let srv = std::thread::spawn(move || {
-                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
-            });
-
-            let mut client = UnixStream::connect(&sock_path).unwrap();
-            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
-            assert_eq!(mid, MID_MOUNT);
-            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
-
-            let src_fd = lisafs_walk_open(&mut client, root_fd, b"src", libc::O_RDONLY as u32);
-            let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDONLY as u32);
-            let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDONLY as u32);
-            let plain_fd = lisafs_walk_open(&mut client, root_fd, b"plain", libc::O_RDONLY as u32);
-
-            assert!(lisafs_pread_page(&mut client, src_fd, 0).iter().all(|&x| x == 0x11));
-            assert!(lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0xAA));
-            assert!(lisafs_pread_page(&mut client, adj_fd, 4096).iter().all(|&x| x == 0x11));
-            assert!(lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0xBB));
-            assert!(lisafs_pread_page(&mut client, adj_fd, 17 * 4096).iter().all(|&x| x == 0x22));
-            assert!(lisafs_pread_page(&mut client, b_fd, 0).iter().all(|&x| x == 0xCC));
-            assert!(lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0xDD));
-            assert!(lisafs_pread_page(&mut client, b_fd, 8192).iter().all(|&x| x == 0x33));
-            assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0xEE));
-
-            drop(client);
-            stop.store(true, Ordering::Release);
-            srv.join().unwrap();
-            let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
-            eprintln!("gofer_vm reflink E2E reopen stats: {stats:?}");
-            assert!(stats.pread_bypass_hits >= 9, "expected host bypass hits, got {stats:?}");
-            gofer_vm.stop().unwrap();
-        }
     }
 
     fn lisafs_walk_path_open(
@@ -2116,71 +1803,47 @@ mod tests {
         blocks.close().unwrap();
     }
 
-    /// Heavy end-to-end XFS reflink stress suite inside `unkernel` (`cladefs-unkernel-dax`,
-    /// Linux 7.3.8 `arch/wasm` + `kwdax` + `ExternalDaxDisk` over a real `cladefsd` VM socket):
+    /// Every way a file's bytes change, on the ext4 of a real cell inside `unkernel`
+    /// (`cladefs-unkernel-dax`, over a real `cladefsd` VM socket), read back over the gofer:
     ///
-    /// 1. Formats a 512 MiB XFS (`reflink=1`), grows the backing cell to 768 MiB, and boots
-    ///    `unkernel` RW with tight private-DAX reclaim (`dax_private_mib = 16`).
-    /// 2. Inside `unkernel` XFS `dax=always`, runs the full shared `reflink_stress` matrix:
-    ///    - `FICLONE` chains & fan-out + selective CoW + sibling unlink,
-    ///    - `FICLONERANGE` sub-file, PMD-crossing, hole/unwritten, re-clone, and self-reflink,
-    ///    - multi-target `FIDEDUPERANGE` (`SAME` + `DIFFERS` + CoW),
-    ///    - `copy_file_range` (aligned reflink path, unaligned, intra-file),
-    ///    - `FALLOC_FL_UNSHARE_RANGE`, `PUNCH_HOLE`, `ZERO_RANGE`, `COLLAPSE_RANGE`,
-    ///      `INSERT_RANGE`, and unaligned `ftruncate` on shared extents,
-    ///    - fragmented alternating shared/private/hole/unwritten CoW,
-    ///    - concurrent multi-threaded reader/CoW-writer/cloner stress,
-    ///    - deterministic multi-file `reflink-fsx` (`CLADEFS_REFLINK_SEED` / `CLADEFS_REFLINK_OPS`),
-    ///    - `MAP_SHARED` read and no-`msync` CoW writes across PMD and PTE boundaries.
-    /// 3. Asserts `ExternalDaxDisk` private-page reclaim ran, reads back EVERY surviving file
-    ///    through `cladefs-gofer`'s LISAFS + `FiemapInterceptChannel` host DAX bypass against the
-    ///    replayed deterministic ground truth, and performs live LISAFS CoW mutations on
-    ///    `FICLONERANGE`/`FIDEDUPERANGE` files verifying cache invalidation and sibling integrity.
-    /// 4. Boots a second RW `unkernel` running a fresh seeded `reflink-fsx` round + `fsync`,
-    ///    hard-kills (`SIGKILL`) `cladefs-unkernel-dax` without unmounting, replays the XFS
-    ///    journal on Boot 3 verifying every byte, reopens read-only on Boot 4 verifying both the
-    ///    post-crash files and Boot 1's live LISAFS mutations via host bypass, and finally dumps
-    ///    the committed cell and verifies clean XFS metadata with `xfs_repair -n`.
+    /// 1. A cell's 512 MiB ext4 grows to 768 MiB, on a boot that keeps few private DAX pages.
+    /// 2. The guest runs `cladefs_lisafs_guest::file_stress` on it, `dax=always`: writes and
+    ///    mappings' stores at every edge, into holes and unwritten extents, `copy_file_range`,
+    ///    `fallocate`'s modes and `ftruncate`, threads that read and write the same files, and
+    ///    random operations on a few files against a model (`CLADEFS_STRESS_SEED` and
+    ///    `CLADEFS_STRESS_OPS`).
+    /// 3. Private pages were reclaimed; every file reads over LISAFS as its model says, by the
+    ///    host's own reads of the DAX window; and writes over LISAFS, in place, into a hole and
+    ///    past the end, keep or drop the extents the gofer cached.
+    /// 4. A second boot runs a new round of the model and `fsync`s it, and the helper is killed.
+    ///    A third replays the journal and verifies every byte. A fourth, read-only, verifies those
+    ///    and the files LISAFS wrote to. `e2fsck -fn` then finds nothing wrong with the cell.
     #[test]
-    fn gofer_vm_reflink_stress_e2e() {
-        use cladefs_lisafs_guest::reflink_stress::{
-            ReflinkStressConfig, expected_full_suite_files,
-        };
+    fn gofer_vm_file_stress_e2e() {
+        use cladefs_lisafs_guest::file_stress::{StressConfig, expected_full_suite_files};
 
-        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
-            return;
-        };
-        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
-            .into_iter()
-            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let Some(mkfs_xfs) = mkfs_xfs else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
-            return;
-        };
-        let xfs_repair = ["xfs_repair", "/sbin/xfs_repair", "/usr/sbin/xfs_repair"]
-            .into_iter()
-            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let Some(xfs_repair) = xfs_repair else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but xfs_repair not installed");
+        let Some([kernel, mke2fs, e2fsck]) = e2e_artifacts([
+            ("cladefs-unkernel-dax", resolve_unkernel_artifacts()),
+            ("mke2fs", e2fs_tool("mke2fs")),
+            ("e2fsck", e2fs_tool("e2fsck")),
+        ]) else {
             return;
         };
 
-        let seed: u64 = std::env::var("CLADEFS_REFLINK_SEED")
+        let seed: u64 = std::env::var("CLADEFS_STRESS_SEED")
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| {
                 s.strip_prefix("0x")
                     .map(|hex| u64::from_str_radix(hex, 16))
                     .unwrap_or_else(|| s.parse::<u64>())
-                    .expect("invalid CLADEFS_REFLINK_SEED")
+                    .expect("invalid CLADEFS_STRESS_SEED")
             })
-            .unwrap_or(0x7265_666c_696e_6b01);
-        let ops: usize = std::env::var("CLADEFS_REFLINK_OPS")
+            .unwrap_or(0x6669_6c65_7374_7201);
+        let ops: usize = std::env::var("CLADEFS_STRESS_OPS")
             .ok()
             .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<usize>().expect("invalid CLADEFS_REFLINK_OPS"))
+            .map(|s| s.parse::<usize>().expect("invalid CLADEFS_STRESS_OPS"))
             .unwrap_or(80);
         let crash_seed = seed.wrapping_add(0x101);
         let crash_ops = (ops / 2).max(32);
@@ -2188,42 +1851,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let initial_size: u64 = 512 * 1024 * 1024;
         let grown_size: u64 = 768 * 1024 * 1024;
-        let xfs_img = dir.path().join("reflink-stress.xfs");
-        let f = std::fs::File::create(&xfs_img).unwrap();
-        f.set_len(initial_size).unwrap();
-        drop(f);
-        let status = Command::new(mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", "reflink=1"])
-            .arg(&xfs_img)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mkfs.xfs failed: {status}");
-
         let vm_sock = crate::test_vm_socket();
-        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
+        let cell_id = make_ext4_cell(vm_sock, &mke2fs, initial_size, grown_size);
 
-        let stress_cfg = ReflinkStressConfig::unkernel(seed, ops);
+        let stress_cfg = StressConfig::unkernel(seed, ops);
         let mut expected = expected_full_suite_files(&stress_cfg, &[(seed, ops)]);
 
-        // Boot 1: RW full directed + multi-file reflink-fsx stress inside unkernel on 4 CPUs under
-        // tight private-DAX reclaim (8 MiB), then verify every file & live CoW via LISAFS/FIEMAP.
+        // Boot 1: the whole stress inside unkernel on 4 CPUs under tight private-DAX reclaim (8
+        // MiB), then every file, and live writes, over LISAFS and the host's reads.
         {
             let mut vm_cfg = GoferVmConfig::new(kernel.clone());
             vm_cfg.cpus = 4;
             vm_cfg.memory_mib = 384;
             vm_cfg.dax_private_mib = 8;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
-            vm_cfg.init_extra_args = vec![format!("--selftest-reflink stress:{seed:#x}:{ops}")];
+            vm_cfg.init_extra_args = vec![format!("--selftest run:stress:{seed:#x}:{ops}")];
 
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
             let dax_stats_boot = gofer_vm.dax_stats().expect("ExternalDaxDisk stats available");
-            eprintln!(
-                "gofer_vm_reflink_stress_e2e boot1 post-selftest dax_stats={dax_stats_boot:?}"
-            );
+            eprintln!("gofer_vm_file_stress_e2e boot1 post-selftest dax_stats={dax_stats_boot:?}");
 
             let backend = gofer_vm.rpc_backend();
             let backend_stats = Arc::clone(&backend);
-            let sock_path = dir.path().join("reflink-stress-1.sock");
+            let sock_path = dir.path().join("file-stress-1.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_s = Arc::clone(&stop);
@@ -2236,7 +1886,7 @@ mod tests {
             assert_eq!(mid, MID_MOUNT);
             let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
 
-            // Verify every surviving directed & fsx file via host LISAFS + FIEMAP bypass.
+            // Every file, by LISAFS and the host's own reads.
             for (rel, want) in &expected {
                 let full_rel = format!("stress/{rel}");
                 let (mut fds, open_fd) =
@@ -2255,102 +1905,83 @@ mod tests {
                 lisafs_close_fds(&mut client, &fds);
             }
 
-            // Live LISAFS CoW mutations on FICLONERANGE (`range_dst.bin`) and FIDEDUPERANGE
-            // (`dedupe_t2.bin`) files: must invalidate host FIEMAP cache and keep siblings intact.
-            let (mut dst_fds, range_dst_fd) = lisafs_walk_path_open(
-                &mut client,
-                root_fd,
-                "stress/directed/range_dst.bin",
-                libc::O_RDWR as u32,
-            );
-            let (mut src_fds, range_src_fd) = lisafs_walk_path_open(
-                &mut client,
-                root_fd,
-                "stress/directed/range_src.bin",
-                libc::O_RDONLY as u32,
-            );
-            let (mut dt2_fds, dedupe_t2_fd) = lisafs_walk_path_open(
-                &mut client,
-                root_fd,
-                "stress/directed/dedupe_t2.bin",
-                libc::O_RDWR as u32,
-            );
-            let (mut dsrc_fds, dedupe_src_fd) = lisafs_walk_path_open(
-                &mut client,
-                root_fd,
-                "stress/directed/dedupe_src.bin",
-                libc::O_RDONLY as u32,
-            );
-
-            // Warm FIEMAP cache with bypass reads before CoW overwrites.
-            let _ = lisafs_pread_page(&mut client, range_dst_fd, 128 * 1024);
-            let _ = lisafs_pread_page(&mut client, dedupe_t2_fd, 0);
-
-            lisafs_pwrite_page(&mut client, range_dst_fd, 128 * 1024, 0xC3);
-            lisafs_pwrite_page(&mut client, dedupe_t2_fd, 0, 0x5D);
-            expected.get_mut("directed/range_dst.bin").unwrap()[128 * 1024..132 * 1024].fill(0xC3);
-            expected.get_mut("directed/dedupe_t2.bin").unwrap()[0..4096].fill(0x5D);
-
-            assert!(
-                lisafs_pread_page(&mut client, range_dst_fd, 128 * 1024).iter().all(|&b| b == 0xC3)
-            );
-            assert_eq!(
-                lisafs_pread_page(&mut client, range_src_fd, 0),
-                expected["directed/range_src.bin"][0..4096]
-            );
-            assert!(lisafs_pread_page(&mut client, dedupe_t2_fd, 0).iter().all(|&b| b == 0x5D));
-            assert_eq!(
-                lisafs_pread_page(&mut client, dedupe_src_fd, 0),
-                expected["directed/dedupe_src.bin"][0..4096]
-            );
+            // Writes over LISAFS: in place, which leaves the extents the gofer cached as they are,
+            // into a hole, and past the end, which don't.
+            const PAGE: usize = 4096;
+            let writes = [
+                ("directed/edges_mmap.bin", 128 * 1024usize, 0xC3u8),
+                ("directed/hole_pwrite.bin", 128 * 1024, 0x5D),
+                ("directed/trunc.bin", 512 * 1024, 0x7E),
+            ];
+            let mut written = Vec::new();
+            for (rel, off, fill) in writes {
+                let (fds, fd) = lisafs_walk_path_open(
+                    &mut client,
+                    root_fd,
+                    &format!("stress/{rel}"),
+                    libc::O_RDWR as u32,
+                );
+                // Caches its extents.
+                let _ = lisafs_pread_page(&mut client, fd, 0);
+                lisafs_pwrite_page(&mut client, fd, off as u64, fill);
+                let want = expected.get_mut(rel).unwrap();
+                want.resize(want.len().max(off + PAGE), 0);
+                want[off..off + PAGE].fill(fill);
+                let first = off - PAGE;
+                for at in [first, off] {
+                    assert_eq!(
+                        lisafs_pread_page(&mut client, fd, at as u64),
+                        want[at..at + PAGE],
+                        "{rel} at {at:#x} after a write at {off:#x}"
+                    );
+                }
+                written.push((fds, fd));
+            }
 
             let mut w = Writer::new();
-            w.fd_array(&[range_dst_fd, dedupe_t2_fd]).unwrap();
+            w.fd_array(&written.iter().map(|&(_, fd)| fd).collect::<Vec<_>>()).unwrap();
             let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
             assert_eq!(mid, MID_FSYNC);
 
             // Reclaim runs between VM event-loop turns (off the `fsync` reply path), so by the
-            // time LISAFS reads, live CoW writes, and `MID_FSYNC` complete, `ExternalDaxDisk`
-            // must have reclaimed private pages from the >20 MiB reflink workload (> 8 MiB cap).
+            // time these reads, writes and `MID_FSYNC` complete, `ExternalDaxDisk` must have
+            // reclaimed private pages from the >20 MiB workload (> 8 MiB cap).
             let dax_stats = gofer_vm.dax_stats().expect("ExternalDaxDisk stats available");
-            eprintln!("gofer_vm_reflink_stress_e2e boot1 post-lisafs dax_stats={dax_stats:?}");
+            eprintln!("gofer_vm_file_stress_e2e boot1 post-lisafs dax_stats={dax_stats:?}");
             assert!(
                 dax_stats.reclaimed_pages > 0,
-                "expected private DAX reclaim during reflink stress (>8 MiB cap), got {dax_stats:?}"
+                "expected private DAX reclaim during the stress (>8 MiB cap), got {dax_stats:?}"
             );
 
-            dst_fds.push(range_dst_fd);
-            src_fds.push(range_src_fd);
-            dt2_fds.push(dedupe_t2_fd);
-            dsrc_fds.push(dedupe_src_fd);
-            lisafs_close_fds(&mut client, &dst_fds);
-            lisafs_close_fds(&mut client, &src_fds);
-            lisafs_close_fds(&mut client, &dt2_fds);
-            lisafs_close_fds(&mut client, &dsrc_fds);
+            for (mut fds, fd) in written {
+                fds.push(fd);
+                lisafs_close_fds(&mut client, &fds);
+            }
 
             drop(client);
             stop.store(true, Ordering::Release);
             srv.join().unwrap();
 
             let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
-            eprintln!("gofer_vm_reflink_stress_e2e boot1 fiemap_stats={stats:?}");
+            eprintln!("gofer_vm_file_stress_e2e boot1 fiemap_stats={stats:?}");
             assert!(stats.pread_bypass_hits >= 20, "expected host bypass hits, got {stats:?}");
             assert_eq!(
-                stats.pwrite_inplace_preserved, 0,
-                "CoW writes to FICLONERANGE/FIDEDUPERANGE files must not preserve in-place cache: {stats:?}"
+                (stats.pwrite_inplace_preserved, stats.pwrite_invalidations),
+                (1, 2),
+                "the write in place keeps the file's extents, the others drop them: {stats:?}"
             );
             gofer_vm.stop().unwrap();
         }
 
-        // Boot 2: RW crash boot running a fresh seeded multi-file reflink-fsx round into `crash/`
-        // with fsyncs, then hard-killing `cladefs-unkernel-dax` (`SIGKILL`) without unmounting.
+        // Boot 2: a new round of the model into `crash/`, `fsync`ed, then the helper killed
+        // (`SIGKILL`) with the ext4 mounted.
         {
             let mut vm_cfg = GoferVmConfig::new(kernel.clone());
             vm_cfg.memory_mib = 384;
             vm_cfg.dax_private_mib = 16;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
             vm_cfg.init_extra_args =
-                vec![format!("--selftest-reflink-fsx-only crash:{crash_seed:#x}:{crash_ops}")];
+                vec![format!("--selftest model-run:crash:{crash_seed:#x}:{crash_ops}")];
 
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
             gofer_vm.kill_unclean().unwrap();
@@ -2363,7 +1994,7 @@ mod tests {
             vm_cfg.memory_mib = 384;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
             vm_cfg.init_extra_args =
-                vec![format!("--selftest-reflink-fsx-verify crash:{crash_seed:#x}:{crash_ops}")];
+                vec![format!("--selftest model-verify:crash:{crash_seed:#x}:{crash_ops}")];
 
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
             gofer_vm.stop().unwrap();
@@ -2377,12 +2008,12 @@ mod tests {
             vm_cfg.memory_mib = 384;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
             vm_cfg.init_extra_args =
-                vec![format!("--selftest-reflink-fsx-verify crash:{crash_seed:#x}:{crash_ops}")];
+                vec![format!("--selftest model-verify:crash:{crash_seed:#x}:{crash_ops}")];
 
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
             let backend = gofer_vm.rpc_backend();
             let backend_stats = Arc::clone(&backend);
-            let sock_path = dir.path().join("reflink-stress-ro.sock");
+            let sock_path = dir.path().join("file-stress-ro.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_s = Arc::clone(&stop);
@@ -2396,20 +2027,20 @@ mod tests {
             let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
 
             for rel in [
-                "directed/chain_b.bin",
-                "directed/chain_d.bin",
-                "directed/range_src.bin",
-                "directed/range_dst.bin",
-                "directed/self_clone.bin",
-                "directed/dedupe_src.bin",
-                "directed/dedupe_t0.bin",
-                "directed/dedupe_t1.bin",
-                "directed/dedupe_t2.bin",
-                "directed/unshare_clone.bin",
-                "directed/falloc_twin.bin",
+                "directed/edges_pwrite.bin",
+                "directed/edges_mmap.bin",
+                "directed/unwritten_mmap.bin",
+                "directed/hole_pwrite.bin",
+                "directed/hole_mmap.bin",
+                "directed/cfr_src.bin",
+                "directed/cfr_aligned.bin",
+                "directed/cfr_unaligned.bin",
+                "directed/falloc.bin",
+                "directed/trunc.bin",
+                "directed/grow_inplace.bin",
                 "directed/frag_b.bin",
-                "fsx/fsx_00.bin",
-                "fsx/fsx_01.bin",
+                "model/file_00.bin",
+                "model/file_01.bin",
             ] {
                 let want = &expected[rel];
                 let full_rel = format!("stress/{rel}");
@@ -2425,19 +2056,18 @@ mod tests {
             stop.store(true, Ordering::Release);
             srv.join().unwrap();
             let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
-            eprintln!("gofer_vm_reflink_stress_e2e boot4 ro fiemap_stats={stats:?}");
+            eprintln!("gofer_vm_file_stress_e2e boot4 ro fiemap_stats={stats:?}");
             assert!(stats.pread_bypass_hits >= 14, "expected RO host bypass hits, got {stats:?}");
             gofer_vm.stop().unwrap();
         }
 
-        // Finally dump the committed cell back from cladefsd and run `xfs_repair -n` to prove
-        // on-disk XFS refcount/extent/inode metadata is 100% consistent.
-        let verify_img = dir.path().join("reflink-stress-verify.xfs");
+        // The committed cell, as cladefsd gives it back.
+        let verify_img = dir.path().join("file-stress-verify.ext4");
         dump_cell_to_sparse_file(vm_sock, cell_id, grown_size, &verify_img);
-        let out = Command::new(xfs_repair).args(["-n"]).arg(&verify_img).output().unwrap();
+        let out = Command::new(e2fsck).arg("-fn").arg(&verify_img).output().unwrap();
         assert!(
             out.status.success(),
-            "xfs_repair -n failed after unkernel reflink stress ({}):\nstdout={}\nstderr={}",
+            "e2fsck -fn failed after the stress ({}):\nstdout={}\nstderr={}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),

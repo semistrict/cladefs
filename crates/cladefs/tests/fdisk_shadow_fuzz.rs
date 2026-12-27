@@ -2828,6 +2828,8 @@ struct GremlinStats {
     willneed_ok: AtomicU64,
     populate_ok: AtomicU64,
     transient_err: AtomicU64,
+    /// Bytes of the daemon's cache evicted, the disk's among them, while the guest used it.
+    cache_evicted: AtomicU64,
 }
 
 fn host_has_active_swap() -> bool {
@@ -2856,7 +2858,9 @@ fn count_swapped_pagemap(pagemap: &File, addr: usize, pages: usize, ps: usize) -
 /// Continuously disturbs the live `F_DISK` DAX window with host-side `process_madvise`-able MM
 /// operations (`MADV_COLD`, `MADV_PAGEOUT`, `MADV_COLLAPSE`, `MADV_WILLNEED`, `MADV_POPULATE_READ`)
 /// while concurrent guest workers read, write, commit, discard, resize, and trigger private-page
-/// reclaim.
+/// reclaim. And it evicts the daemon's cache, which the window maps, as the governor does on a host
+/// short of memory: the guest comes back to pages of nodes it mapped long ago, beside those a
+/// reclaim or a discard holds writes back to.
 ///
 /// Measures real kernel MM state transitions (`mincore` residency drops and `/proc/self/pagemap`
 /// swap entries after `MADV_PAGEOUT`), asserting real evictions (and real swap-outs whenever the
@@ -2956,6 +2960,7 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     let stop_flag = Arc::clone(&stop_gremlin);
     let gstats = Arc::clone(&gremlin_stats);
     let shadow_for_gremlin = Arc::clone(&shadow);
+    let host = daemon.inner.host();
 
     std::thread::scope(|outer| {
         outer.spawn(move || {
@@ -2964,6 +2969,11 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
             let mut after = vec![0u8; 64];
             while !stop_flag.load(Ordering::Acquire) {
                 let disk_size = shadow_for_gremlin.size().min(WINDOW_LEN);
+                if rng.chance(1, 8) {
+                    let most = rng.range(1, 9) << 20;
+                    let evicted = host.cache().evict_least_used(None, |evicted| evicted >= most);
+                    gstats.cache_evicted.fetch_add(evicted, Ordering::Relaxed);
+                }
                 let kind = rng.usize(6);
                 let (off, len, advice, counter) = match kind {
                     0 => {
@@ -3096,12 +3106,14 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     let willneed_ok = gremlin_stats.willneed_ok.load(Ordering::Relaxed);
     let populate_ok = gremlin_stats.populate_ok.load(Ordering::Relaxed);
     let transient_err = gremlin_stats.transient_err.load(Ordering::Relaxed);
+    let cache_evicted = gremlin_stats.cache_evicted.load(Ordering::Relaxed);
     eprintln!(
         "fdisk_shadow_fuzz_mm_gremlin: has_swap={has_swap} evicted_pages={evicted_pages} \
          swapped_pages={swapped_pages} populated_pages={populated_pages} cold={cold_ok} \
          pageout={pageout_ok} collapse={collapse_ok} willneed={willneed_ok} \
-         populate={populate_ok} transient_err={transient_err}"
+         populate={populate_ok} transient_err={transient_err} cache_evicted={cache_evicted}"
     );
+    assert!(cache_evicted > 0, "MM gremlin evicted nothing of the daemon's cache");
     // Measure actual kernel MM transitions (not just `madvise == 0`) so the test cannot silently
     // pass without disturbing live window pages.
     assert!(

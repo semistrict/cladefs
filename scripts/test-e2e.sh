@@ -287,9 +287,9 @@ CLADEFS_GC_BIN=$(bazel_output --config="$musl_cfg" //crates/bucket_cell:cladefs-
 export CLADEFSCTL_BIN CLADEFS_GC_BIN
 musl_verify_static "$cladefsd_bin" "$CLADEFSCTL_BIN" "$CLADEFS_GC_BIN"
 # cladefs: SQLite's loadable extension, libsqlite_cladefs_ext.so, built for this host as a program
-# here loads it, for sqlite-xfs-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
+# here loads it, for sqlite-ext4-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
 # only for a run selecting that case, as no other loads it, unless SQLITE_CLADEFS_EXT names one.
-if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-xfs-dax-disk; then
+if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-ext4-dax-disk; then
     (cd "$root" && bazel build --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
     SQLITE_CLADEFS_EXT=$(bazel_output --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
     export SQLITE_CLADEFS_EXT

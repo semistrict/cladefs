@@ -397,7 +397,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{DaxOracleClient, try_vsock_connect};
+    use crate::guest_dax::{DaxOracleClient, run, try_vsock_connect};
     use nix::libc;
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
@@ -410,7 +410,7 @@ mod guest {
     #[allow(dead_code)]
     mod reflink_stress {
         use nix::libc;
-        include!("../../../../crates/cladefs_lisafs_guest/src/reflink_stress.rs");
+        include!("reflink_stress.rs");
     }
 
     use reflink_stress::{
@@ -431,15 +431,6 @@ mod guest {
         let sectors: u64 =
             fs::read_to_string("/sys/block/vext0/size").unwrap().trim().parse().unwrap();
         assert_eq!(sectors * 512, DISK_CAP, "unexpected /dev/vext0 size");
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap_or_else(|e| panic!("spawning {program}: {e}"));
-        assert!(status.success(), "{program} {args:?}: {status}");
     }
 
     fn mount_xfs() {

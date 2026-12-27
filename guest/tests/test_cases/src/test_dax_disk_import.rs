@@ -209,7 +209,7 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::is_dax;
+    use crate::guest_dax::{is_dax, run};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -273,15 +273,6 @@ mod guest {
             let exts = buf.as_ptr().cast::<u8>().add(hdr_size).cast::<FiemapExtent>();
             (0..mapped).any(|i| ((*exts.add(i)).fe_flags & FIEMAP_EXTENT_SHARED) != 0)
         }
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
     }
 
     fn mount(fs_kind: DiskFsKind) {

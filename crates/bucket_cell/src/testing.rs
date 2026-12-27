@@ -1018,3 +1018,36 @@ pub async fn read_under<B: Bucket>(
     let keys = ring_under(&**bucket, cell, crate::keys::CachingKms::new(kms)).await?;
     crate::fetch::read(bucket, &keys, extent, location).await
 }
+
+/// cladefs: has the record of `cell`, an ephemeral cell, say what a promotion of a build before left
+/// of it, its take made and no segment acknowledged ([`layout::Record::promoting`]). Returns the
+/// incarnation of the host the cell is on.
+pub async fn leave_half_promoted(bucket: &impl Bucket, cell: CellId) -> u64 {
+    let key = layout::head(cell);
+    let object = bucket.get(&key).await.expect("the cell's record");
+    let record = layout::Record::decode(cell, &object.bytes).expect("a record");
+    let host = record.ephemeral_owner.expect("an ephemeral cell");
+    let left = layout::Record {
+        epoch: 1,
+        holder: 7,
+        swaps: record.swaps + 1,
+        promoting: Some(host),
+        ephemeral_owner: None,
+        ..record
+    };
+    let bytes = left.encode().expect("a record of this format").into();
+    bucket
+        .put(&key, bytes, PutMode::Update(object.meta.version))
+        .await
+        .expect("nobody else writes it");
+    host
+}
+
+/// cladefs: writes the first state of `cell`, left by [`leave_half_promoted`], as its host of a build
+/// before did once all of the cell was uploaded: it is persistent from then on.
+pub async fn land_half_promotion(bucket: &impl Bucket, cell: CellId) {
+    let head = crate::head::get(bucket, cell).await.expect("reads").expect("the cell's record");
+    let landed = layout::Head { end: head.end + 1, ..head };
+    let state = layout::EpochState { closed_end: 0, ..layout::EpochState::of(&landed, 1, 1) };
+    crate::states::create(bucket, cell, &state).await.expect("its first state");
+}

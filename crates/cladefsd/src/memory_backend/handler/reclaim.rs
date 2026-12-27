@@ -14,7 +14,7 @@ pub(super) const DEFAULT_DISK_PRIVATE_BYTES: u64 = 2 << 30;
 
 /// Maximum private-page bytes verified and reclaimed in one incremental UFFD-WP batch inside
 /// `step_reclaim_disk_private` (board 15790, board 15796, board 16619): keeps each individual
-/// pause to a few milliseconds while `Vm::run` yields to faults, swaps, and commits between
+/// pause to a few milliseconds while `Vm::run` yields to faults and commits between
 /// batches.
 #[cfg(target_os = "linux")]
 pub(super) const MAX_RECLAIM_BYTES_PER_BATCH: u64 = 16 << 20;
@@ -277,7 +277,7 @@ pub(super) struct ReclaimWpState {
 }
 
 /// Top-level asynchronous `F_DISK` reclaim verification job in flight on [`DiskReclaimPool`] for
-/// one disk region while `Vm::run` continues serving faults, swaps, unrelated-disk commits, and
+/// one disk region while `Vm::run` continues serving faults, unrelated-disk commits, and
 /// disjoint same-disk commits (board 16661, board 16673).
 #[cfg(target_os = "linux")]
 pub(super) struct ActiveReclaimVerify {
@@ -2520,6 +2520,16 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// Whether a reclaim or a discard's collapse holds back writes to any of `addresses` now, as
+    /// [`Self::check_reclaim_wp`] does a fault's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn writes_held_back(&self, addresses: &Range<u64>) -> bool {
+        [&self.reclaim.wp, &self.reclaim.collapse_wp].into_iter().flatten().any(|wp| {
+            (wp.protect_ranges.iter())
+                .any(|r| wp.base + r.start < addresses.end && addresses.start < wp.base + r.end)
+        })
     }
 
     /// Checks `fault` against any active `self.reclaim.wp` or `self.reclaim.collapse_wp` UFFD-WP

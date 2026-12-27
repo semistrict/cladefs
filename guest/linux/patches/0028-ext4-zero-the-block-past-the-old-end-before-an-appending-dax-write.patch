@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: based on 3f60efd65412 ("ext4: zero post-EOF partial block before appending write"),
+# in Linux 7.1, not in 6.18 stable as of 6.18.71 (board 20298); drop once the base kernel has it.
+ext4: zero post-EOF partial block before appending DAX write
+
+commit 3f60efd65412dfe4ff33b376a983220ef74056b1 upstream.
+
+In cases of appending write beyond EOF, ext4_zero_partial_blocks() is
+called within ext4_*_write_end() to zero out the partial block beyond
+EOF. This prevents exposing stale data that might be written through
+mmap.
+
+However, supporting only the regular buffered write path is
+insufficient. It is also necessary to support the DAX path.
+
+[cladefs: of upstream's commit, by Zhang Yi, the DAX path alone, in
+ext4_dax_write_iter() rather than ext4_write_checks(): the buffered
+paths of 6.18 zero that block in their write_end already, and moving that
+takes the twelve commits before this one.  A store through a mapping past
+the end of a file, within its last block, otherwise reads back as the
+file's data once a write(2) further on extends it (xfstests' generic/363
+and generic/794).]
+
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -647,7 +647,7 @@
+ {
+ 	ssize_t ret;
+ 	size_t count;
+-	loff_t offset;
++	loff_t offset, old_size;
+ 	handle_t *handle;
+ 	bool extend = false;
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+@@ -665,7 +665,28 @@
+ 
+ 	offset = iocb->ki_pos;
+ 	count = iov_iter_count(from);
++	old_size = i_size_read(inode);
+ 
++	/*
++	 * If the position is beyond the EOF, it is necessary to zero out the
++	 * partial block that beyond the existing EOF, as it may contains
++	 * stale data written through mmap.
++	 */
++	if (offset > old_size && !IS_ALIGNED(old_size, i_blocksize(inode))) {
++		if (iocb->ki_flags & IOCB_NOWAIT) {
++			ret = -EAGAIN;
++			goto out;
++		}
++
++		/* Under DAX, zeroing needs no handle. */
++		ret = ext4_zero_partial_blocks(NULL, inode, old_size,
++				min_t(loff_t, offset,
++				      round_up(old_size, i_blocksize(inode))) -
++				old_size);
++		if (ret)
++			goto out;
++	}
++
+ 	if (offset + count > EXT4_I(inode)->i_disksize) {
+ 		handle = ext4_journal_start(inode, EXT4_HT_INODE, 2);
+ 		if (IS_ERR(handle)) {

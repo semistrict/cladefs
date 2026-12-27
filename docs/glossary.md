@@ -296,11 +296,14 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 **Parent** / **Child**: The cell a fork came from, and the cell it made.
 Dropping a version that has children keeps its data until they go.
 
-**Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded until promoted, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
-It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and may be **promoted** into its home bucket (`PromoteEphemeralCell`).
+**Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
+It survives what keeps the host's disk, supports host-local in-place suspend/resume, and moves to another host by hand-over.
+It is ephemeral until it is deleted.
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
-**Promote** (an ephemeral cell): Migrating an ephemeral disk or memory cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
+**Half promoted**: Of a cell whose promotion a build before 2026-12-26 began and didn't end.
+To **promote** an ephemeral cell was to turn it into a persistent one under the same ID; no build does it any more (`dead-ends/in-place-promotion-of-ephemeral-cells.md`).
+Its record says `promoting`: it is ephemeral while no state of it holds a segment, and persistent once one does.
 
 **Hand over**: Moving a cell's writing between hosts during live migration.
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.

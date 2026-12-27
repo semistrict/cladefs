@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Unified linearizability and durability model for all cladefs cell modes (persistent `Ordered`,
-//! Peer WAL `Fsync::Wal`, ephemeral + live migration + promotion, versions, forks, and pinned
+//! Peer WAL `Fsync::Wal`, ephemeral + live migration, versions, forks, and pinned
 //! `VersionReader`s).
 
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
@@ -128,49 +128,14 @@ pub enum Publicness {
     Yes,
 }
 
-/// Whether an ephemeral cell's live migration is under way, for all its manager was told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Migrating {
-    No,
-    /// One's start gave no answer: it may be, to that one's target or to an earlier one's, until its
-    /// manager ends it.
-    Maybe,
-    /// To this host, which holds its prepared receiver.
-    To(u8),
-}
-
-/// What a start of an ephemeral cell's migration offered the cell to: the one incarnation of a host
-/// that its source asked as it started, by whose name alone the cell's head may say that it moved.
-#[derive(Clone, Copy, Debug)]
-pub struct Offer {
-    pub host: u8,
-    /// None if the start gave no answer: its source goes on with it, and may ask any that the host
-    /// has had since.
-    pub incarnation: Option<u64>,
-    /// How many of [`ClusterModel::lost_incarnations`] were lost before the start, to which it
-    /// can't have offered the cell.
-    pub lost_before: usize,
-}
-
 /// Ephemeral-cell lifecycle state tracked alongside [`CellModel`].
 #[derive(Clone, Debug)]
 pub struct EphemeralModel {
-    pub migrating: Migrating,
-    /// Each start that may have moved it, or may yet.
-    pub offers: Vec<Offer>,
-    /// True after `PrepareEphemeralPromotion` staged cold data before `PromoteEphemeral`.
-    pub promotion_prepared: bool,
-    /// The host it may be on instead of its owner: one a hand-over whose outcome is unknown went to.
-    pub maybe_on: Option<u8>,
-    /// True once the target of its migration lost its disk: moved there, it is lost with it. That
-    /// is board 19633: the target's new incarnation accepts what its lost one was offered, where a
-    /// refusal would keep the cell on its source. To go with that bug, and what it excuses.
-    pub target_lost: bool,
     /// Host ephemeral incarnation (`GetStatsResponse.incarnation`) that owns local state.
     pub owner_incarnation: u64,
 }
 
-/// A persistent cell's hand-over begun and not known to have ended: its head is reserved, and no
+/// A cell's hand-over begun and not known to have ended: its head is reserved, and no
 /// host takes the cell, until its manager, which keeps the plan, has it received or aborted.
 #[derive(Clone, Debug)]
 pub struct Handing {
@@ -178,7 +143,9 @@ pub struct Handing {
     pub target: u8,
     /// What its source gave as it started; `None` until it told so.
     pub started: Option<Started>,
-    /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
+    /// True once its target lost its disk. Board 19633: the host that comes back accepts what the
+    /// lost one was offered, where a refusal would keep the cell on its source. An ephemeral cell
+    /// moved so is lost. To go with that bug, and what it excuses.
     pub target_lost: bool,
     /// Whether its target's copy, once installed, is a public base: as its source's was as it
     /// began, though its source lose its own meanwhile, but for what its files were asked since.
@@ -238,7 +205,7 @@ impl Default for WalModel {
 }
 
 /// Model of one cell's linearizable & durable state across hosts, faults, crashes, Peer WAL
-/// replication/failover, ephemeral migrations/promotions, versions, and forks.
+/// replication/failover, ephemeral migrations, versions, and forks.
 #[derive(Clone, Debug)]
 pub struct CellModel {
     pub cell: u64,
@@ -250,9 +217,9 @@ pub struct CellModel {
     pub token: u64,
     pub next_seq: u64,
     /// True once cold storage has a durable head (`Commit::Uploaded`, `SyncCell`, `MakeVersion`,
-    /// `PromoteEphemeral`, or observed bucket head).
+    /// or observed bucket head).
     pub head_durable: bool,
-    /// True when the cell is still ephemeral (not yet promoted to persistent).
+    /// What is known of the cell as an ephemeral one, if it is.
     pub ephemeral: Option<EphemeralModel>,
     /// True after the owning host crashed/restarted and the cell must be taken/reopened.
     pub needs_reopen: bool,
@@ -264,7 +231,7 @@ pub struct CellModel {
     /// True while its owner was placed on a copy the cell may have moved on from, and no guest
     /// opened it since: the opening may be refused as stale, which its placing did not say.
     pub on_left_copy: bool,
-    /// True once a take, a drop or a promotion ended without a sure outcome: another host, or
+    /// True once a take or a drop ended without a sure outcome: another host, or
     /// another token, may hold the cell now, or its files be gone. Cleared as a take or a hand-over
     /// succeeds. A hand-over under way says so by itself ([`Self::surely_its_owners`]).
     pub contested: bool,
@@ -330,7 +297,7 @@ pub struct CellModel {
     pub unseen_versions: usize,
     /// True if forked from another cell's version.
     pub forked: bool,
-    /// Number of host moves (`TakeCell` / `HandOverEphemeral` / `HandoverCell`).
+    /// Number of host moves (`TakeCell` / `HandoverCell`).
     pub moves: u8,
     /// Older ownership tokens (used by `StaleManagerAsk` to test fencing).
     pub stale_tokens: Vec<u64>,
@@ -364,14 +331,8 @@ impl CellModel {
             token,
             next_seq: 1,
             head_durable: false,
-            ephemeral: ephemeral_incarnation.map(|owner_incarnation| EphemeralModel {
-                migrating: Migrating::No,
-                offers: Vec::new(),
-                promotion_prepared: false,
-                maybe_on: None,
-                target_lost: false,
-                owner_incarnation,
-            }),
+            ephemeral: ephemeral_incarnation
+                .map(|owner_incarnation| EphemeralModel { owner_incarnation }),
             needs_reopen: false,
             disk_lost: false,
             opened_by_owner: false,
@@ -409,10 +370,6 @@ impl CellModel {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral.is_some()
-    }
-
-    pub fn migrating(&self) -> Migrating {
-        self.ephemeral.as_ref().map_or(Migrating::No, |ephemeral| ephemeral.migrating)
     }
 
     pub fn is_wal(&self) -> bool {
@@ -474,8 +431,8 @@ impl CellModel {
             | bit(self.durable.keys().any(|e| e.cell == self.cell), 6)
             | bit(self.forked, 7)
             | bit(self.is_ephemeral(), 8)
-            | bit(self.ephemeral.as_ref().is_some_and(|e| e.migrating != Migrating::No), 9)
-            | bit(self.ephemeral.as_ref().is_some_and(|e| e.promotion_prepared), 10)
+            | bit(self.handing.is_some(), 9)
+            | bit(self.handing.as_ref().is_some_and(|handing| handing.started.is_some()), 10)
             | bit(self.guest_open, 11)
             | bit(!self.versions.is_empty(), 12)
             | bit(self.deleted, 13)
@@ -597,7 +554,7 @@ impl CellModel {
     }
 
     /// Promote all `ordered_pending` and `wal_durable` extents to cold-storage `durable`
-    /// (after `Commit::Uploaded`, `SyncCell`, `MakeVersion`, or `PromoteEphemeral`), and with them
+    /// (after `Commit::Uploaded`, `SyncCell`, or `MakeVersion`), and with them
     /// what reads settled, but for what a host the cell left may bring back from its log yet.
     /// Whether anything a read settled is so for good now.
     pub fn promote_all_to_cold(&mut self) -> bool {
@@ -784,16 +741,23 @@ impl CellModel {
     }
 
     /// Its hand-over ended with its target placed: `installed` there, or gone with the disk its
-    /// target lost since.
+    /// target lost since. An ephemeral cell is lost with that disk either way, as only the
+    /// incarnation that its plan names opens it.
     pub fn handed_over(&mut self, installed: bool) {
         let Some(handing) = self.handing.take() else { return };
-        self.stale_tokens.push(self.token);
+        let (planned, target_lost) = (&handing.plan.cells[0], handing.target_lost);
         self.copy_gone(handing.target);
         if installed && handing.public != Publicness::No {
             self.public_on.insert(handing.target, handing.public);
         }
         self.owner = handing.target;
-        self.fenced(handing.plan.cells[0].target_token);
+        match self.ephemeral.as_mut() {
+            Some(ephemeral) => ephemeral.owner_incarnation = planned.target_incarnation,
+            None => {
+                self.stale_tokens.push(self.token);
+                self.fenced(planned.target_token);
+            }
+        }
         self.moves = self.moves.saturating_add(1);
         self.contested = false;
         (self.needs_reopen, self.disk_lost) = (!installed, !installed);
@@ -807,6 +771,13 @@ impl CellModel {
             self.demote_ordered_to_unsure();
             self.owner_files_left();
         }
+        if self.is_ephemeral() {
+            // Its source has it no more, and no host takes it.
+            self.logs.end_all_but(self.owner);
+            if target_lost {
+                (self.deleted, self.lost) = (true, true);
+            }
+        }
     }
 
     /// Its hand-over began on its source, which held it then, by the token the model has.
@@ -819,9 +790,13 @@ impl CellModel {
     }
 
     /// Its hand-over ended with nothing moved: its owner's, but for what was asked of it since that
-    /// ended without a sure outcome (board 19981).
+    /// ended without a sure outcome (board 19981). An ephemeral cell is lost if its owner's disk
+    /// was, as it went nowhere else.
     pub fn handing_aborted(&mut self) {
         self.handing = None;
+        if self.is_ephemeral() && self.disk_lost {
+            (self.deleted, self.lost) = (true, true);
+        }
     }
 
     /// Whether its owner has it for sure, by the token the model has: no other host may, nor may
@@ -835,69 +810,6 @@ impl CellModel {
     pub fn handing_stranded(&mut self) {
         self.handing = None;
         (self.deleted, self.lost) = (true, true);
-    }
-
-    /// The ephemeral cell was handed over to `host`, whose incarnation is `incarnation`: lost there
-    /// if that host's disk was, as only the incarnation before could have taken it.
-    pub fn ephemeral_handed_over(&mut self, host: u8, incarnation: u64) {
-        // Its source has it no more, and no host takes it.
-        self.logs.handed(host, self.logs.of(self.owner));
-        self.owner = host;
-        self.logs.end_all_but(host);
-        self.moves = self.moves.saturating_add(1);
-        if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
-            ephemeral.offers.clear();
-            ephemeral.owner_incarnation = incarnation;
-            // Excused while board 19633 is open.
-            if std::mem::take(&mut ephemeral.target_lost) {
-                (self.deleted, self.lost) = (true, true);
-            }
-        }
-    }
-
-    /// The ephemeral cell's migration by `offer` began, as only one still its owner's does: any
-    /// hand-over before it moved nothing.
-    pub fn ephemeral_migrating(&mut self, offer: Offer) {
-        if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::To(offer.host), None);
-            ephemeral.offers = vec![offer];
-            ephemeral.target_lost = false;
-        }
-    }
-
-    /// The start of the ephemeral cell's migration by `offer` gave no answer.
-    pub fn ephemeral_maybe_migrating(&mut self, offer: Offer) {
-        if let Some(ephemeral) = self.ephemeral.as_mut() {
-            ephemeral.migrating = Migrating::Maybe;
-            ephemeral.offers.push(offer);
-        }
-    }
-
-    /// No migration of the ephemeral cell is under way: a start that gave no answer came to
-    /// nothing. A hand-over asked for before it may have moved the cell.
-    pub fn ephemeral_migrating_none(&mut self) {
-        if let Some(ephemeral) = self.ephemeral.as_mut() {
-            ephemeral.migrating = Migrating::No;
-            let handed_to = ephemeral.maybe_on;
-            ephemeral.offers.retain(|o| o.incarnation.is_some() && handed_to == Some(o.host));
-        }
-    }
-
-    /// The ephemeral cell's migration ended, and the cell stayed.
-    pub fn ephemeral_stayed(&mut self) {
-        if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
-            ephemeral.offers.clear();
-            ephemeral.target_lost = false;
-        }
-    }
-
-    /// The ephemeral cell's hand-over to `host` ended without a sure outcome.
-    pub fn maybe_handed_over(&mut self, host: u8) {
-        if let Some(ephemeral) = self.ephemeral.as_mut() {
-            ephemeral.maybe_on = Some(host);
-        }
     }
 
     /// Version `id` was made of all it holds, uploaded, and the last `keep` were kept, if not 0.
@@ -1040,9 +952,6 @@ pub struct ClusterModel {
     pub readers: Vec<PinnedReader>,
     pub next_cell_id: u64,
     pub next_token: u64,
-    /// Host ephemeral incarnations whose disks were destroyed (`CrashHost { lose_disk: true }`),
-    /// available for `DecommissionHost`.
-    pub lost_incarnations: Vec<(u8, u64)>,
     /// Per-host crashed state (`true` = down / stopped).
     pub host_down: Vec<bool>,
 }
@@ -1055,7 +964,6 @@ impl ClusterModel {
             readers: Vec::new(),
             next_cell_id: 1,
             next_token: 1,
-            lost_incarnations: Vec::new(),
             host_down: vec![false; n],
         }
     }
@@ -1091,16 +999,6 @@ impl ClusterModel {
         if wal.is_empty() { None } else { Some(wal[usize::from(selector) % wal.len()]) }
     }
 
-    pub fn pick_ephemeral_cell(&self, selector: u8) -> Option<usize> {
-        let eph: Vec<usize> = self
-            .cells
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (!c.deleted && c.is_ephemeral()).then_some(i))
-            .collect();
-        if eph.is_empty() { None } else { Some(eph[usize::from(selector) % eph.len()]) }
-    }
-
     pub fn down_host_count(&self) -> u8 {
         self.host_down.iter().filter(|&&d| d).count() as u8
     }
@@ -1110,15 +1008,10 @@ impl ClusterModel {
     }
 
     /// Record a host crash (`lose_disk = true` wipes local NVMe/ephemeral data on `host`).
-    pub fn on_host_crash(&mut self, host: u8, lose_disk: bool, ephemeral_incarnation: u64) {
+    pub fn on_host_crash(&mut self, host: u8, lose_disk: bool) {
         let h = Self::host_idx(host);
         if h < self.host_down.len() {
             self.host_down[h] = true;
-            if lose_disk {
-                if ephemeral_incarnation != 0 {
-                    self.lost_incarnations.push((host, ephemeral_incarnation));
-                }
-            }
         }
         // Drop pinned version readers on the crashed host.
         self.readers.retain(|r| r.host != host);
@@ -1131,13 +1024,6 @@ impl ClusterModel {
                 cell.copy_gone(host);
                 if let Some(handing) = cell.handing.as_mut().filter(|h| h.target == host) {
                     handing.target_lost = true;
-                }
-                if let Some(ephemeral) = cell
-                    .ephemeral
-                    .as_mut()
-                    .filter(|e| e.migrating == Migrating::To(host) || e.maybe_on == Some(host))
-                {
-                    ephemeral.target_lost = true;
                 }
             }
             // If `host` was this cell's attached Peer WAL backup, update Peer WAL phase.
@@ -1157,14 +1043,15 @@ impl ClusterModel {
                 cell.disk_lost |= lose_disk;
                 cell.owner_files_left();
                 if cell.is_ephemeral() {
-                    if lose_disk {
-                        // Ephemeral cell on a wiped disk is permanently lost (no cold copy).
-                        cell.deleted = true;
-                        cell.lost = true;
-                    } else {
-                        cell.needs_reopen = true;
+                    // What its source started, its target may have whole: settling it tells.
+                    let started = cell.handing.as_ref().is_some_and(|h| h.started.is_some());
+                    if !lose_disk {
                         cell.demote_ordered_to_unsure();
+                    } else if !started {
+                        // On that disk alone (no cold copy).
+                        (cell.deleted, cell.lost, cell.handing) = (true, true, None);
                     }
+                    cell.needs_reopen = true;
                     continue;
                 }
                 cell.needs_reopen = true;
@@ -1195,10 +1082,9 @@ impl ClusterModel {
         let h = Self::host_idx(host);
         if h < self.host_down.len() {
             self.host_down[h] = false;
-            // Nobody takes an ephemeral cell: its host, up again, serves it. One its disk lost is
-            // gone from the model.
+            // Nobody takes an ephemeral cell: its host, up again, serves it, unless its disk lost it.
             for cell in self.cells.iter_mut().filter(|c| c.owner == host && c.is_ephemeral()) {
-                cell.needs_reopen = false;
+                cell.needs_reopen = cell.disk_lost;
             }
         }
     }

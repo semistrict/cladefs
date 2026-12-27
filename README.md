@@ -49,7 +49,7 @@ Four abstractions carry the whole design ([docs/glossary.md](docs/glossary.md) d
 - **Version:** a named read-only state of a cell in its past, made by a single local commit on the cell's writer and uploaded in the background.
 - **Fork:** a new cell that shares its parent's extents without copying them.
   Other hosts can fork the same version once it is uploaded.
-  A fork can also be [ephemeral](docs/operating.md#ephemeral-cells-suspendresume-peer-migration-and-promotion).
+  A fork can also be [ephemeral](docs/operating.md#ephemeral-cells-suspendresume-and-peer-migration).
 
 ## How it works
 
@@ -80,7 +80,7 @@ See [architecture](docs/architecture.md) for the data path and [durability](docs
 - **Three cell kinds:** DAX block-device disks (`Kind::Disk`, formatted with XFS or ext4), SQLite databases (`crates/sqlite_cladefs`), and VM memory images (`Kind::Memory`), each kept as a block device on the cell's extents (`crates/block_device`).
 - **Versions and forks:** a writer can make a local version and fork it in constant time.
 - **VM snapshots:** pause a VM, capture its disk and memory cells, then [restore the snapshot](docs/operating.md#snapshotting-and-restoring-across-hosts).
-- **Ephemeral cells:** host-local forks support live hand-over, and ephemeral disks can be promoted to bucket-backed cells.
+- **Ephemeral cells:** host-local forks support live hand-over between hosts.
 - **Container images as bases:** `cladefsctl import` turns an OCI image layout or `docker export` tarball into a base cell for VMs to boot forks of.
 
 ### Durability and caching

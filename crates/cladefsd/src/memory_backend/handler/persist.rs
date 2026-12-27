@@ -351,6 +351,7 @@ impl Vm {
                     wake: WakePolicy::DontWake,
                     write_protect: false,
                     stale_fallback: of_image,
+                    ahead: false,
                 },
             )?;
             if stale.is_none() {

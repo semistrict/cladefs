@@ -6,7 +6,7 @@
 //! its VMs' RAM, whichever it is of (`governor::reclaim`, board 14532): what it takes goes by when
 //! guests last used it, not by whose it is.
 //!
-//! A VM reads a file on an XFS-DAX disk, whose pages are the daemon's cache, and fills as much RAM
+//! A VM reads a file on an ext4-DAX disk, whose pages are the daemon's cache, and fills as much RAM
 //! of its own; then it keeps using one of the two. The host has plenty of memory: the shortage is
 //! made by memory this process takes under a daemon told to leave a large headroom, and more of it
 //! as reclaim ends the shortage (`Shortage`), since other cold memory goes first, such as what the
@@ -14,12 +14,16 @@
 //! own, so that nothing of others' is taken in their place.
 //!
 //! 1. The file in use, the RAM left alone: the RAM is swapped out, and none of the file evicted, or
-//!    it would be read in again at once. Other parts of the cache may go: nothing uses the file
-//!    system's log, 64 MiB that mkfs.xfs wrote. Asked of the daemon's cgroup alone, the kernel would
-//!    take the file.
+//!    it would be read in again at once. Other parts of the cache may go: nothing uses what the
+//!    file system wrote as it was made, its journal and tables. Asked of the daemon's cgroup alone,
+//!    the kernel would take the file.
 //! 2. The RAM in use, which comes back and makes the shortage anew, the file left alone: the cache
 //!    is swapped out and evicted, and the RAM stays. Asked of each VM's cgroup alone, as until
 //!    2026-12-24, the kernel took the RAM, over and over, and never the cache.
+//! 3. The file in use again, the host no longer short: what was taken of it comes back as the
+//!    daemon's cache, which every VM using it shares, not as the VM's own copies. KVM's worker makes
+//!    the VM a copy of each page it faults on (board 19891): VMs sharing an image had one each of all
+//!    they came back to, until 2026-12-27.
 //!
 //! The guest checks each page's bytes as it uses it, those swapped and evicted since among them.
 
@@ -30,6 +34,8 @@ pub struct TestSharedReclaim;
 const MIB: u64 = 1 << 20;
 /// The file's bytes, in the daemon's cache, and those of the RAM the guest fills.
 const EACH: u64 = 384 * MIB;
+/// The disk's bytes, and those of its DAX window.
+const DISK: u64 = 1024 * MIB;
 /// The vsock port the guest hears on which of the two to use, and says that it does.
 const PORT: u32 = 5090;
 /// Says which VM the guest is: the one that writes the file, or the one that uses it.
@@ -52,7 +58,7 @@ mod host {
 
         fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
             Some(crate::rootfs::Image::new(
-                "FROM alpine:3.22\nRUN apk add --no-cache xfsprogs util-linux\n",
+                "FROM alpine:3.22\nRUN apk add --no-cache e2fsprogs\n",
             ))
         }
 
@@ -90,7 +96,6 @@ mod host {
         use std::path::{Path, PathBuf};
         use std::time::{Duration, Instant};
 
-        const DISK: u64 = 1024 * MIB;
         /// How much the host is short of.
         const SHORT: u64 = 160 * MIB;
         /// The most taken again, to keep it so: all of the one left alone and as much of other cold
@@ -100,6 +105,8 @@ mod host {
         const TAKEN: u64 = 96 * MIB;
         /// Of the one in use, what may go at most.
         const SPARED: u64 = 16 * MIB;
+        /// Of the file, all of which the guest came back to, what the VM may have copies of.
+        const COPIED: u64 = 16 * MIB;
         /// What the host leaves unused while the shortage isn't made.
         const SLACK: u64 = 2048 * MIB;
         /// How long the governor may take, no VM stalling on memory.
@@ -185,6 +192,22 @@ mod host {
                 let faults = stat.lines().find_map(|line| line.strip_prefix("pgmajfault "));
                 Ok(faults.context("no pgmajfault")?.parse::<u64>()? * 4096)
             }
+        }
+
+        /// The bytes of the daemon's cache that process `pid`, mapping it, has copies of its own of
+        /// in memory.
+        fn copied(pid: u32) -> anyhow::Result<u64> {
+            let mappings = std::fs::read_to_string(format!("/proc/{pid}/smaps"))?;
+            let (mut of_the_cache, mut kib) = (false, 0);
+            for line in mappings.lines() {
+                match line.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["Anonymous:", size, "kB"] if of_the_cache => kib += size.parse::<u64>()?,
+                    [name, ..] if name.ends_with(':') => {}
+                    // A mapping's first line: its addresses, and what it maps.
+                    _ => of_the_cache = line.contains("memfd:cladefs-physical-memory"),
+                }
+            }
+            Ok(kib << 10)
         }
 
         /// What the daemon's metric `name` says.
@@ -351,11 +374,14 @@ mod host {
             let again = ram.brought_back()? - brought_back;
             ensure!(again <= SPARED, "{} MiB of the VM's RAM swapped out, in use", again / MIB);
 
-            // Evicted, the file reads as it was.
+            // Evicted, the file reads as it was. No page is swapped out as its copies are counted.
+            drop(shortage);
             guest.use_only("file")?;
+            let copied = copied(vm.pid())?;
+            eprintln!("shared-reclaim: the VM has copies of {} MiB of the file", copied / MIB);
+            ensure!(copied <= COPIED, "the VM has copies of {} MiB of the file", copied / MIB);
             writeln!(guest.to, "done")?;
             vm.wait_clean("use")?;
-            drop(shortage);
             println!("OK");
             Ok(())
         }
@@ -366,14 +392,13 @@ mod host {
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::crash_harness::FsKind;
+    use crate::crash_harness::guest::{mkfs, mount_dax, umount, wait_for_disk};
     use nix::libc;
-    use std::ffi::CString;
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::fd::AsRawFd as _;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt/disk";
     const FILE: &str = "/mnt/disk/file";
     const PAGE: usize = 4096;
 
@@ -429,30 +454,9 @@ mod guest {
     const FILE_SALT: u64 = 0xf11e;
     const RAM_SALT: u64 = 0x4a11;
 
-    fn mount() {
-        std::fs::create_dir_all(MNT).unwrap();
-        let (source, target) = (CString::new(DEVICE).unwrap(), CString::new(MNT).unwrap());
-        // SAFETY: NUL-terminated strings, alive for the call.
-        let ret = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                c"xfs".as_ptr(),
-                0,
-                c"dax=always".as_ptr().cast(),
-            )
-        };
-        assert_eq!(ret, 0, "mounting {DEVICE}: {}", std::io::Error::last_os_error());
-    }
-
     fn write_file() {
-        let made = std::process::Command::new("mkfs.xfs")
-            .args(["-q", "-f", "-b", "size=4096", DEVICE])
-            .stdout(std::io::stderr())
-            .status()
-            .unwrap();
-        assert!(made.success(), "mkfs.xfs: {made}");
-        mount();
+        mkfs(FsKind::Ext4);
+        mount_dax(FsKind::Ext4);
         let mut file = std::fs::File::create(FILE).unwrap();
         let mut chunk = vec![0u8; 256 * PAGE];
         for first in (0..EACH as usize / PAGE).step_by(256) {
@@ -463,10 +467,7 @@ mod guest {
         }
         file.sync_all().unwrap();
         drop(file);
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: a NUL-terminated string, alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
+        umount();
     }
 
     /// Whether the host says something, or hung up, within `wait`.
@@ -481,7 +482,7 @@ mod guest {
     /// Uses one of the two over and over, the one the host said last. One thread does both, so that
     /// a page found wrong, or the host gone, ends the guest, and the host's wait for it.
     fn use_as_told() {
-        mount();
+        mount_dax(FsKind::Ext4);
         let (file, ram) = (Region::file(), Region::ram());
         file.sweep();
         ram.sweep();
@@ -511,11 +512,7 @@ mod guest {
 
     impl Test for TestSharedReclaim {
         fn in_guest(self: Box<Self>) {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !std::path::Path::new("/sys/block/vext0").exists() {
-                assert!(Instant::now() < deadline, "no {DEVICE} 30 s after boot");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait_for_disk(DISK);
             match std::env::var(PHASE_ENV).expect(PHASE_ENV).as_str() {
                 "write" => write_file(),
                 "use" => use_as_told(),

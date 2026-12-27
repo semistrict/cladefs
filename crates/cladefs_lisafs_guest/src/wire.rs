@@ -91,7 +91,7 @@ pub const MID_CONNECT_WITH_GROUPS: Mid = 34;
 pub const MID_INTERNAL_FIEMAP: Mid = 0xFF01;
 
 /// Private host↔guest opcode (`cladefs-gofer` ↔ `cladefs-lisafsd`) requesting clean session drain,
-/// filesystem sync + unmount (when booted with `--init-xfs` / `--init-dev`), and server exit.
+/// filesystem sync + unmount (when booted with a disk), and server exit.
 ///
 /// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
 /// untrusted Sentry-facing transport boundary (`transport.rs`).
