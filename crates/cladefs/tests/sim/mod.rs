@@ -65,17 +65,36 @@ pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) 
     cfg
 }
 
+/// The most seeds that [`replay_corpus_and_report`] tries a [`corpus::Sought`] schedule with. One in
+/// a hundred reaches what the rarest is for, a run of which takes some 30 ms.
+const SOUGHT_AMONG: u64 = 2000;
+
+/// What replaying the seed corpus came to.
+pub struct Replayed {
+    pub report: CoverageReport,
+    pub covered_edges: usize,
+    /// The schedules that reached not what they are for, each with what it missed.
+    pub astray: Vec<String>,
+}
+
 /// Replays the entire programmatic seed corpus through the unified simulator, measuring live LLVM
-/// SanCov edge coverage and returning the merged [`CoverageReport`].
-pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
+/// SanCov edge coverage, and merges what its schedules report.
+pub fn replay_corpus_and_report() -> Replayed {
     let mut cov = fuzz_engine::CoverageMap::new();
     let mut merged = CoverageReport::default();
+    let mut astray = Vec::new();
+    let mut replay = |tape: &[u8]| {
+        let report = run_tape(tape, &mut StateTrace::default());
+        let _ = cov.harvest();
+        report
+    };
+    let missed = |report: &CoverageReport, aims: &[&'static str]| -> Vec<&'static str> {
+        aims.iter().copied().filter(|aim| !report.milestones.contains(aim)).collect()
+    };
     let aims: BTreeMap<_, _> =
         corpus::aimed_seeds().into_iter().map(|aimed| (aimed.tape, aimed.reaches)).collect();
     for seed in corpus::all_seeds().into_iter().chain(corpus::rare_seeds()) {
-        let mut trace = StateTrace::default();
-        let report = run_tape(&seed, &mut trace);
-        let _ = cov.harvest();
+        let report = replay(&seed);
         // The ops of a schedule whose cell was never made are skipped, one and all, and another
         // schedule's may hide that in what they reach together.
         let schedule = tape::decode_schedule(&seed);
@@ -85,15 +104,18 @@ pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
             "the corpus's schedule of seed {} made no cell",
             schedule.madsim_seed
         );
-        for milestone in aims.get(&seed).copied().into_iter().flatten() {
-            assert!(
-                report.milestones.contains(milestone),
-                "the corpus's schedule of seed {} reached not {milestone}: {:?}",
-                schedule.madsim_seed,
-                schedule.ops
-            );
+        let missed = missed(&report, aims.get(&seed).copied().unwrap_or_default());
+        if !missed.is_empty() {
+            astray.push(format!("seed {}: {missed:?}: {:?}", schedule.madsim_seed, schedule.ops));
         }
         merged.merge(&report);
     }
-    (merged, cov.covered_edges())
+    for sought in corpus::sought() {
+        let mut reports = (1..=SOUGHT_AMONG).map(|seed| replay(&(sought.schedule)(seed)));
+        match reports.find(|report| missed(report, sought.reaches).is_empty()) {
+            Some(report) => merged.merge(&report),
+            None => astray.push(format!("each of {SOUGHT_AMONG} seeds: {:?}", sought.reaches)),
+        }
+    }
+    Replayed { report: merged, covered_edges: cov.covered_edges(), astray }
 }
