@@ -157,6 +157,13 @@ message MachineSpec {
   // Each cell must belong to the same tenant as `root` and must not duplicate `root` or another
   // extra disk.
   repeated ExtraDisk extra_disks = 13;
+  // Stops the host's KVM from exiting at the machine's PAUSEs (Linux x86_64 only, and only with
+  // `nested_virtualization`). On AMD, KVM before Linux 7.1 otherwise tunes how many PAUSEs pass
+  // without an exit in a guest of the machine's too, whose own hypervisor may have asked for an
+  // exit at each: a nested guest that counts them, as a deterministic simulator does, needs this.
+  // The cost falls on a machine of several vCPUs on a busy host: KVM no longer runs another vCPU
+  // where one spins on a lock whose holder is not running.
+  bool disable_pause_exits = 14;
 }
 
 // A secondary `Kind::Disk` cell attached to a machine alongside `MachineSpec.root` (`/dev/vext0`).

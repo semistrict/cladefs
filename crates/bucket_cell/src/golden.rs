@@ -127,7 +127,7 @@ impl Family for BucketLayout {
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
         match version {
-            45 => decoded(case, bytes),
+            46 => decoded(case, bytes),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -137,7 +137,7 @@ impl Family for BucketLayout {
     }
 
     fn fingerprint(version: u32) -> Option<String> {
-        assert_eq!(version, 45, "no types of version {version}");
+        assert_eq!(version, 46, "no types of version {version}");
         let types = [
             ("Record", Record::fingerprint()),
             ("EpochState", EpochState::fingerprint()),

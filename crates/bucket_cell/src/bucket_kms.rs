@@ -1203,7 +1203,7 @@ mod tests {
         rt.block_on(async {
             let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
             gated_at(&bucket, OLDEST_WRITABLE_STORAGE - 1).await;
-            crate::gates::load(&*bucket).await.unwrap();
+            bucket.ratchet().raise(OLDEST_WRITABLE_STORAGE - 1).unwrap();
             assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE - 1);
 
             let keys = MasterKeys::parse(&"11".repeat(32), MASTER_KEY_VAR).unwrap();

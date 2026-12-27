@@ -114,12 +114,12 @@ class Ci(unittest.TestCase):
             self.assertFalse(res["run_ops_examples"])
             self.assertFalse(res["run_firecracker_series"])
 
-        # Bazel core or unknown tools/bazel files trigger all Bazel CI jobs on PRs (fail-safe).
+        # Bazel core or unknown tools/bazel files trigger all PR Bazel CI jobs (fail-safe).
         for core_file in (".bazelrc", "tools/bazel/rust.bzl", "tools/bazel/new_rule.bzl"):
             bazel_pr = CI_MATRIX.compute("pull_request", [core_file])
             bazel_names = {e["name"] for e in bazel_pr["linux"]}
             self.assertLessEqual(
-                {"unit", "clippy", "fuzz", "madsim", "shuttle", "guest", "go",
+                {"unit", "clippy", "madsim", "shuttle", "guest", "go",
                  "firecracker", "worker"},
                 bazel_names,
                 core_file,
@@ -144,30 +144,15 @@ class Ci(unittest.TestCase):
         self.assertFalse(pr109["run_firecracker_series"])
         self.assertFalse(pr109["run_soak"])
 
-        # A PR changing what the soak checks runs it (board 17466: #89 unbounded the upload lag
-        # with no soak run, red on main for 13 pushes); other crates' code doesn't.
-        for soaked in (
+        # Soak, fuzz, and RPC latency run post-merge (push to main / nightly), not on PRs.
+        for post_merge_only in (
             "crates/local_cell/src/upload.rs",
-            "crates/local_cell/src/upload/encrypted.rs",
-            "crates/local_cell/src/uploads.rs",
-            "crates/local_cell/src/pages.rs",
-            "crates/local_cell/src/footprint.rs",
-            "crates/bucket_cell/src/faults.rs",
-            "crates/bucket_cell/src/host_disk.rs",
-            "crates/cladefsd/src/cells.rs",
-            "crates/cladefsd/src/disk.rs",
-            "crates/cladefsd/src/tests.rs",
             "crates/cladefsd/src/tests/soak.rs",
         ):
-            self.assertTrue(CI_MATRIX.compute("pull_request", [soaked])["run_soak"], soaked)
-        for unsoaked in (
-            "crates/local_cell/src/sim/world.rs",
-            "crates/libmachine/src/agent.rs",
-            "crates/cladefsd/src/tests/transient.rs",
-            # Matched by the group, dropped as no code (NON_CODE_IN_CRATES).
-            "crates/local_cell/src/upload/NOTES.md",
-        ):
-            self.assertFalse(CI_MATRIX.compute("pull_request", [unsoaked])["run_soak"], unsoaked)
+            res = CI_MATRIX.compute("pull_request", [post_merge_only])
+            self.assertFalse(res["run_soak"], post_merge_only)
+            self.assertNotIn("fuzz", {e["name"] for e in res["linux"]}, post_merge_only)
+            self.assertNotIn("RPC latency", {e["name"] for e in res["linux"]}, post_merge_only)
 
         self.assertEqual(
             [e["name"] for e in CI_MATRIX.compute("pull_request", ["tools/bazel/wasm.bzl"])["linux"]],
@@ -191,30 +176,28 @@ class Ci(unittest.TestCase):
         self.assertEqual([e["name"] for e in mutant_pr["linux"]], ["scripts"])
         self.assertEqual(mutant_pr["macos"], [])
 
-        # Typical Rust .rs-only PR: unified Bazel unit (FUSE skipped), unified Bazel clippy,
-        # unsharded Bazel madsim (20 fresh seeds, no searches), both fuzz jobs, shuttle, and scripts
-        # with only unkernel, no coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
-        # ops-examples/firecracker-series jobs, and no macOS, soak, sim, musl, or object-stores.
+        # Typical Rust .rs-only PR: unified Bazel unit (FUSE and RPC latency skipped), unified
+        # Bazel clippy, unsharded Bazel madsim (20 fresh seeds + fuzz-madsim, no searches),
+        # shuttle, and scripts with only unkernel, no coccinelle or redundant firecracker-lock;
+        # no auxiliary lock/deny/proto/ops-examples/firecracker-series jobs, and no macOS, soak,
+        # fuzz, RPC latency, sim, musl, or object-stores (those run post-merge).
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertEqual(
             sorted(linux_by_name),
-            ["RPC latency", "clippy", "fuzz", "madsim", "scripts", "shuttle", "unit"],
+            ["clippy", "madsim", "scripts", "shuttle", "unit"],
         )
         self.assertEqual(linux_by_name["unit"]["parts"], "unit")
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
         self.assertTrue(linux_by_name["unit"]["skip_fuse"])
         latency = "//crates/cladefs:latency_budget_test"
-        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
-        self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
-        self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
+        # The guest cases compile on a PR that runs no guest job: they call the control API (#447).
+        guest_cases = "//guest/tests/test_cases:test_cases_host"
+        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... {guest_cases} -{latency}")
         self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
-        self.assertEqual(linux_by_name["fuzz"]["parts"], "fuzz")
-        self.assertEqual(linux_by_name["fuzz"]["fuzz_secs"], "2")
-        self.assertTrue(linux_by_name["fuzz"]["use_bazel"])
         self.assertEqual(linux_by_name["madsim"]["parts"], "madsim")
         self.assertEqual(linux_by_name["madsim"]["fuzz_secs"], "2")
         self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
@@ -269,24 +252,25 @@ class Ci(unittest.TestCase):
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs full Bazel workspace (with FUSE unit tests), unified clippy,
-        # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, auxiliary checks,
-        # and full macOS; firecracker-series runs only when vendor/firecracker moved (or dispatch).
+        # Full push to main runs full Bazel workspace (with FUSE unit tests), RPC latency, fuzz,
+        # unified clippy, 200 madsim seeds + searches, object-stores, soak, auxiliary checks, and
+        # full macOS; musl-release runs on nightly (`schedule`) and workflow_dispatch (+ release);
+        # firecracker-series runs only when vendor/firecracker moved (or dispatch).
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
         self.assertEqual(
             [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
              if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
-            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+            [("workspace", f"//crates/... {guest_cases} -{latency}", "workspace"),
+             ("RPC latency", latency, "latency")],
         )
         self.assertTrue(main_by_name["workspace"]["use_bazel"])
         self.assertFalse(main_by_name["workspace"]["skip_fuse"])
         # Check before grouping by name, which would hide duplicate jobs.
-        for matrix, part in [(rust_pr, "unit"), (main_push, "workspace")]:
-            self.assertEqual(
-                [e["name"] for e in matrix["linux"] if e[f"{part}_targets"] == latency],
-                ["RPC latency"],
-            )
+        self.assertEqual(
+            [e["name"] for e in main_push["linux"] if e["workspace_targets"] == latency],
+            ["RPC latency"],
+        )
         self.assertEqual(main_by_name["RPC latency"]["parts"], "workspace")
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
         self.assertIn("clippy", main_by_name)
@@ -307,7 +291,9 @@ class Ci(unittest.TestCase):
         self.assertFalse(main_by_name["workspace"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
-        self.assertTrue(main_push["run_musl_release"])
+        self.assertFalse(main_push["run_musl_release"])
+        self.assertTrue(CI_MATRIX.compute("schedule", [])["run_musl_release"])
+        self.assertTrue(CI_MATRIX.compute("workflow_dispatch", [])["run_musl_release"])
         self.assertTrue(main_push["run_firecracker_lock"])
         self.assertTrue(main_push["run_deny"])
         self.assertTrue(main_push["run_proto_compat"])
@@ -511,11 +497,13 @@ class Ci(unittest.TestCase):
                         subprocess.run(["bash", str(TEST_SH)], env=env, check=True)
                         ran[entry["name"]] = calls.read_text().splitlines()
                 fuzz_secs = f"--test_env=CLADEFS_FUZZ_SECS={secs}"
-                self.assertEqual(ran, {
-                    "fuzz": [f"test --keep_going --config=fuzz {fuzz_secs} //:fuzz_tests"],
+                expected = {
                     "madsim": [
                         f"test --keep_going --config=madsim {fuzz_secs} //:madsim_fuzz_tests"],
-                }, event)
+                }
+                if event == "push":
+                    expected["fuzz"] = [f"test --keep_going --config=fuzz {fuzz_secs} //:fuzz_tests"]
+                self.assertEqual(ran, expected, event)
 
     def test_no_job_falls_back_to_another_jobs_disk_cache(self):
         """The disk cache's last restore key ends in the job's cache key and a dash: a key that is
@@ -858,12 +846,11 @@ class Ci(unittest.TestCase):
 
 
 class Concurrency(unittest.TestCase):
-    """On main, one run at a time goes to its end (board 16231); on pull requests, superseded
-    pushes cancel immediately so obsolete commits don't hold runners. The nightly run has a group
-    of its own, as a push queued behind it in main's would replace it (a group keeps one pending
-    run)."""
+    """Superseded pushes on pull requests and main cancel immediately so obsolete commits don't
+    hold runners (R2 caches each Bazel action incrementally). The nightly run has a group of its
+    own and never cancels."""
 
-    def test_a_run_goes_to_its_end_on_main_and_cancels_superseded_prs(self):
+    def test_a_run_goes_to_its_end_on_nightly_and_cancels_superseded_pushes(self):
         text = CI.read_text()
         # The whole mapping, to the next top-level key: blank or comment lines don't end it.
         body = re.search(r"^concurrency:\n(.*?)(?=^\S)", text, re.MULTILINE | re.DOTALL).group(1)
@@ -871,7 +858,7 @@ class Concurrency(unittest.TestCase):
                    if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(entries, ["  group: ci-${{ github.event_name == 'schedule' && 'nightly' "
                                    "|| github.ref }}",
-                                   "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"])
+                                   "  cancel-in-progress: ${{ github.event_name != 'schedule' }}"])
 
 
 class Nightly(unittest.TestCase):
@@ -1733,3 +1720,7 @@ class BazelAction(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast", "--foo", "--bar"])
+
+
+if __name__ == "__main__":
+    unittest.main()

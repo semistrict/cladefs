@@ -7,13 +7,15 @@
 
 use crate::Daemon;
 use crate::peers::proto::{MigrateFileRequest, Range};
+use cladefs_core::cell_dir::{OFFERED, STAGED};
 use cladefs_core::{CellId, Errno};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(madsim)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::Instant;
 use tonic::Status;
 
 #[doc(hidden)]
@@ -25,10 +27,6 @@ pub mod fuzz_hooks {
 
     pub fn within(staged: &Path, path: &str) -> Option<PathBuf> {
         target::within(staged, path)
-    }
-
-    pub fn cell_path_in_roots(roots: &[PathBuf], to: &str) -> Option<PathBuf> {
-        target::cell_path_in_roots(roots, to)
     }
 
     pub fn max_file_len(path: &str) -> u64 {
@@ -59,35 +57,96 @@ pub mod fuzz_hooks {
 /// Chunk size for peer cell tail transfers (1 MiB).
 pub(super) const PIECE: usize = 1 << 20;
 
+/// The files at the root of a cell's directory that say what the directory is, no part of the cell:
+/// none is sent, nor taken from a peer. A cell whose making its source has not synced yet, still
+/// `unmade` there, is made here once its hand-over has synced it.
+const CONTROL: [&str; 4] = [local_cell::DELETED, local_cell::UNMADE, OFFERED, STAGED];
+
 /// Bounds the number of hole punches a peer can request in one piece.
 const HOLES_MOST: usize = 4096;
 
 /// Default idle timeout for pre-copy scratch and grants.
 pub const IDLE: Duration = Duration::from_secs(300);
 
-/// How long a daemon remembers that it aborted a hand-over, and the longest that a start may have
-/// waited for its cell's lock, so that it finds any abort that overtook it.
-const ABORTED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Per-target fault injection for deterministic madsim handover crash/timeout tests.
+/// Per-daemon fault injection, all but one of a target's, for deterministic madsim handover crash/timeout tests.
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
-    /// Interrupts the target as soon as the cell is its own by the bucket (before local
-    /// install) and holds off `handover::reap` staging recovery while armed so restart-recovery
-    /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
+    /// Interrupts the target right after its move landed, its directory marked `staged` still, and
+    /// holds off the hand-overs' sweeps while armed, so that restart tests cannot race them before
+    /// `restart_host` (board 19223).
     AfterAccept,
-    /// Interrupts the target once it staged the cell, before it takes it.
-    BeforeAccept,
+    /// Holds the target's moves, their cells staged, for as long as it is armed.
+    BeforeMoves,
+    /// Holds a target that has just marked a copy staged, for as long as it is armed: it fails then,
+    /// as one whose disk failed the marker's sync.
+    MarkedStaged,
     FileUnanswered,
     /// Flips a bit of the next piece with data that a persistent hand-over's target reads from its
     /// source, live or closed, once: as what carried it, or either host's memory, may.
     PieceDamaged,
+    /// Has the target refuse the cell it is asked to move.
+    Refuses(Errno),
+    /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
+    /// it is armed.
+    AbortLooked,
 }
 
 #[cfg(madsim)]
 pub fn target_fault(daemon: &Daemon, fault: Option<TargetFault>) {
-    *daemon.migrations.fault.lock().unwrap() = fault;
+    *daemon.migrations.fault.armed.lock().unwrap() = fault;
+}
+
+/// How many calls the fault armed on `daemon` holds now: a test waits for them by this, as how long
+/// a call takes to get there is the seed's.
+#[cfg(madsim)]
+pub fn fault_holds(daemon: &Daemon) -> usize {
+    daemon.migrations.fault.held.load(Ordering::SeqCst)
+}
+
+/// The fault armed on a daemon ([`target_fault`]).
+#[cfg(madsim)]
+#[derive(Default)]
+pub(super) struct Fault {
+    armed: Mutex<Option<TargetFault>>,
+    held: AtomicUsize,
+}
+
+#[cfg(madsim)]
+impl Fault {
+    pub(super) fn armed(&self) -> Option<TargetFault> {
+        *self.armed.lock().unwrap()
+    }
+
+    /// Returns once `fault` is not armed.
+    pub(super) async fn hold_while(&self, fault: TargetFault) {
+        if self.armed() != Some(fault) {
+            return;
+        }
+        let _held = Held::new(&self.held);
+        while self.armed() == Some(fault) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A call that a [`Fault`] holds, until it goes on or is dropped.
+#[cfg(madsim)]
+struct Held<'a>(&'a AtomicUsize);
+
+#[cfg(madsim)]
+impl<'a> Held<'a> {
+    fn new(held: &'a AtomicUsize) -> Self {
+        held.fetch_add(1, Ordering::SeqCst);
+        Self(held)
+    }
+}
+
+#[cfg(madsim)]
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// `piece`, damaged if [`TargetFault::PieceDamaged`] is armed on `daemon`, which it then no longer is.
@@ -96,7 +155,7 @@ fn damaged(
     daemon: &Daemon,
     mut piece: crate::peers::proto::MigrateFileRequest,
 ) -> crate::peers::proto::MigrateFileRequest {
-    let mut fault = daemon.migrations.fault.lock().unwrap();
+    let mut fault = daemon.migrations.fault.armed.lock().unwrap();
     if let Some(byte) = piece.bytes.first_mut()
         && *fault == Some(TargetFault::PieceDamaged)
     {
@@ -110,14 +169,8 @@ fn damaged(
 pub(super) struct State {
     pub(super) pre_copy: handover::PreCopy,
     #[cfg(madsim)]
-    pub(super) fault: Mutex<Option<TargetFault>>,
+    pub(super) fault: Fault,
     pub(super) taking: Mutex<HashMap<CellId, Arc<tokio::sync::Mutex<()>>>>,
-    /// What hand-overs staged of cells that are this host's, or may be yet: a cell's opening
-    /// installs it first.
-    pending_installs: Mutex<BTreeMap<CellId, handover::Stage>>,
-    /// The hand-overs aborted here, and when: a start of one that its abort overtook reserves
-    /// nothing. In memory, as such a start ends with this daemon.
-    aborted: Mutex<HashMap<handover::Id, Instant>>,
 }
 
 impl State {
@@ -125,39 +178,9 @@ impl State {
         Self {
             pre_copy: handover::PreCopy::default(),
             #[cfg(madsim)]
-            fault: Mutex::new(None),
+            fault: Fault::default(),
             taking: Mutex::new(HashMap::new()),
-            pending_installs: Mutex::new(BTreeMap::new()),
-            aborted: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub(super) fn note_pending_install(&self, stage: handover::Stage) {
-        self.pending_installs.lock().unwrap().insert(stage.cell, stage);
-    }
-
-    pub(super) fn clear_pending_install(&self, cell: CellId) {
-        self.pending_installs.lock().unwrap().remove(&cell);
-    }
-
-    pub(super) fn pending_install(&self, cell: CellId) -> Option<handover::Stage> {
-        self.pending_installs.lock().unwrap().get(&cell).cloned()
-    }
-
-    fn note_aborted(&self, id: handover::Id) {
-        self.aborted.lock().unwrap().insert(id, Instant::now());
-    }
-
-    /// Whether an abort of `id` overtook its start, asked at `asked`, or may have. Under the cell's
-    /// `taking`, which an abort holds as it is noted.
-    fn overtaken(&self, id: &handover::Id, asked: Instant) -> bool {
-        // Held over both, or an abort could be forgotten between them.
-        let aborted = self.aborted.lock().unwrap();
-        asked.elapsed() >= ABORTED_KEPT || aborted.contains_key(id)
-    }
-
-    fn forget_aborted(&self) {
-        self.aborted.lock().unwrap().retain(|_, at| at.elapsed() < ABORTED_KEPT);
     }
 }
 
@@ -166,7 +189,7 @@ impl State {
 pub(super) struct Counts {
     /// Cells this host closed and offered.
     pub offered: AtomicU64,
-    /// Cells this host had offered and took back, its own still.
+    /// Offers this host took back, the cell its own still.
     pub taken_back: AtomicU64,
     /// Cells that moved to this host.
     pub moved_here: AtomicU64,
@@ -253,7 +276,7 @@ async fn list_cell(path: &Path, live: bool) -> std::io::Result<(Vec<String>, Vec
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if matches!(relative.as_str(), "store.deleted") {
+            if CONTROL.contains(&relative.as_str()) {
                 continue;
             }
             let metadata = match entry.metadata().await {

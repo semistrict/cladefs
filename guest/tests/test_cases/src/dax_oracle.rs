@@ -129,12 +129,11 @@ pub fn assert_handed_over(
 
 /// Binds a host-side vsock listener path `<uds>_<port>` for DAX oracle barriers.
 pub fn bind_oracle_listener(
-    tag: &str,
+    _tag: &str,
     role: &str,
     port: u32,
 ) -> anyhow::Result<(PathBuf, UnixListener)> {
-    let uds = std::env::temp_dir()
-        .join(format!("cladefs-dax-oracle-{tag}-{}-{role}.vsock", std::process::id()));
+    let uds = crate::vm::Vm::own_socket(&format!("ora-{role}.vsock"));
     let sock_path = format!("{}_{port}", uds.display());
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)

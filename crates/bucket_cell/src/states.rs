@@ -301,11 +301,7 @@ pub(crate) async fn create(
 /// holder the writer's, not deleted, not shredded (a shred keeps the epoch). What a GET counting a
 /// writer's write finds it so for (doc-33, Acknowledge).
 pub fn still_taken(record: &Record, (epoch, holder): (u64, u64)) -> bool {
-    record.epoch == epoch
-        && record.holder == holder
-        && !record.deleted()
-        && !record.shredded
-        && !record.transfer.as_ref().is_some_and(|t| t.decision() == Some(layout::Decision::Accept))
+    record.epoch == epoch && record.holder == holder && !record.deleted() && !record.shredded
 }
 
 /// Counts what the writer of `epoch`, `holder`, of `cell`, wrote before this was called, every
@@ -322,14 +318,7 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
     };
     let record = Record::decode(cell, &object.bytes)?;
     match still_taken(&record, taking) {
-        true => {
-            // One of several cells' reservations, of a build before: another cell's head has the
-            // decision, which nothing here reads.
-            match record.transfer.as_ref().is_none_or(layout::Transfer::alone) {
-                true => Ok(()),
-                false => Err(Error::Fenced),
-            }
-        }
+        true => Ok(()),
         false => {
             #[cfg(feature = "full")]
             crate::buggify::probe("bucket_head_fenced");

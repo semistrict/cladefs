@@ -193,3 +193,52 @@ proptest! {
         prop_assert_eq!(crate::control::errno(&refused.unwrap()), Some(Errno::EINVAL));
     }
 }
+
+/// A hand-over of `cell` by `mode`.
+fn plan(cell: CellId, mode: Mode) -> Plan {
+    let (live, key, id) = ([0; 32], [0; 32], [0; 32]);
+    Plan { live, key, id, cell, mode, committed: 0, writer_epoch: 0 }
+}
+
+/// The directory that the head names is on a disk that couldn't be read, or was looked at: an
+/// abort says that the cell stays only in the second case, whatever a spent offer in another of
+/// its directories says. The move of an offer it didn't see may land yet.
+#[test]
+fn an_abort_says_nothing_of_a_directory_it_did_not_see() {
+    const HERE: u64 = 5;
+    let cell = CellId { tenant: 0, id: 9 };
+    let copy = |copy, state| CellCopy {
+        path: cladefs_core::copies::path(Path::new("/cells"), cell, copy),
+        state,
+    };
+    let ephemeral = Mode::Ephemeral { source_inc: HERE, target_inc: 6 };
+    let persistent = Mode::Persistent { source_token: 10, target_token: 12 };
+    for (mode, owner) in [(ephemeral, Some(HERE)), (persistent, None)] {
+        let p = plan(cell, mode);
+        let head = Head { copy: Some(70), ephemeral_owner: owner, token: 10, ..Head::default() };
+        for spent in [false, true] {
+            let left = copy(80, CopyState::Offered);
+            let blind = Looked { copies: vec![left.clone()], whole: false, spent };
+            assert_eq!(blind.left(&p, &head, HERE), None, "spent: {spent}");
+            let copies = vec![left, copy(70, CopyState::Cell)];
+            let seen = Looked { copies, whole: false, spent };
+            assert_eq!(seen.left(&p, &head, HERE), Some(false), "spent: {spent}");
+        }
+    }
+}
+
+/// The plan's target was given up, and another hand-over moved the cell to the same machine, by
+/// then another incarnation's host, which has its directory: an abort of the plan asked there
+/// says that the cell left its source.
+#[test]
+fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
+    const HERE: u64 = 8;
+    let cell = CellId { tenant: 0, id: 9 };
+    let mode = Mode::Ephemeral { source_inc: 5, target_inc: 6 };
+    let p = plan(cell, mode);
+    let head = Head { copy: Some(70), ephemeral_owner: Some(HERE), ..Head::default() };
+    let path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
+    let copies = vec![CellCopy { path, state: CopyState::Cell }];
+    let looked = Looked { copies, whole: true, spent: false };
+    assert_eq!(looked.left(&p, &head, HERE), Some(true));
+}

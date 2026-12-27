@@ -216,15 +216,21 @@ type CladefsdClient interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Reserve a closed cell on the source. No SyncCell is required.
+	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+	// an offer is good for one move, until the cell is next opened here or anything else writes its
+	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
-	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply. Start the VM only once
-	// this succeeded for each of its cells. Once it has, the source's copy of the cell is of
-	// no more use, and a persistent one's holds up the source's drain: remove it (a persistent
-	// cell's by DropCell, an ephemeral one's by AbortCellHandover, which answers EEXIST).
+	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
+	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
+	// it has, the source's copy of the cell is of no more use, and a persistent one's holds up the
+	// source's drain: remove it (a persistent cell's by DropCell, an ephemeral one's by
+	// AbortCellHandover, which answers EEXIST).
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
-	// Resume the source only on success. Acceptance is irreversible.
+	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+	// the source only on success.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -237,7 +243,8 @@ type CladefsdClient interface {
 	// daemon's bucket, which stays, with what else holds it. A cell whose
 	// forks live here keeps its directory, which no longer opens, and takes no CreateCell until the
 	// last of them goes. What its commits hold that the bucket doesn't goes with it: SyncCell first,
-	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open.
+	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open, or while it is offered
+	// to another host: AbortCellHandover first.
 	DropCell(ctx context.Context, in *DropCellRequest, opts ...grpc.CallOption) (*DropCellResponse, error)
 	// Sets a cell's capacity, the size of the disk its guest sees: a cell a VM has open grows at
 	// once, the guest seeing it mounted, and shrinks if its guest's filesystem agrees, no lower than
@@ -1106,15 +1113,21 @@ type CladefsdServer interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Reserve a closed cell on the source. No SyncCell is required.
+	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+	// an offer is good for one move, until the cell is next opened here or anything else writes its
+	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
-	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply. Start the VM only once
-	// this succeeded for each of its cells. Once it has, the source's copy of the cell is of
-	// no more use, and a persistent one's holds up the source's drain: remove it (a persistent
-	// cell's by DropCell, an ephemeral one's by AbortCellHandover, which answers EEXIST).
+	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
+	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
+	// it has, the source's copy of the cell is of no more use, and a persistent one's holds up the
+	// source's drain: remove it (a persistent cell's by DropCell, an ephemeral one's by
+	// AbortCellHandover, which answers EEXIST).
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
-	// Resume the source only on success. Acceptance is irreversible.
+	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+	// the source only on success.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -1127,7 +1140,8 @@ type CladefsdServer interface {
 	// daemon's bucket, which stays, with what else holds it. A cell whose
 	// forks live here keeps its directory, which no longer opens, and takes no CreateCell until the
 	// last of them goes. What its commits hold that the bucket doesn't goes with it: SyncCell first,
-	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open.
+	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open, or while it is offered
+	// to another host: AbortCellHandover first.
 	DropCell(context.Context, *DropCellRequest) (*DropCellResponse, error)
 	// Sets a cell's capacity, the size of the disk its guest sees: a cell a VM has open grows at
 	// once, the guest seeing it mounted, and shrinks if its guest's filesystem agrees, no lower than

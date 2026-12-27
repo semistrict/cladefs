@@ -1291,11 +1291,9 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
 }
 
 /// Gives up on `cell`, its head `record`, if it is:
-/// - an ephemeral cell, once `<child>head` alone shows every incarnation that may have it is
-///   decommissioned (for a pending `transfer`, both its owner's and its target's; for `Abort`, the
-///   owner's; for `Accept`, the target's), using a conditional CAS against the pre-check head
-///   version so no concurrent hand-over can be clobbered, and only if no state of it landed
-///   meanwhile; or
+/// - an ephemeral cell, once the incarnation `<child>head` names is decommissioned, using a
+///   conditional CAS against the pre-check head version so no concurrent hand-over can be
+///   clobbered, and only if no state of it landed meanwhile; or
 /// - a fork being made of a version that is gone, which it says is deleted then, or made, if that
 ///   came first ([`lifecycle::abandon`]); without `writes`, takes it as deleted, writing nothing
 ///   (TASK-476).
@@ -1321,19 +1319,7 @@ async fn abandon(
                 }
                 Ok(false)
             };
-            let dead = match head.transfer.as_ref() {
-                None => is_dead(owner_inc).await?,
-                Some(transfer) => match transfer.decision() {
-                    None => {
-                        is_dead(owner_inc).await? && is_dead(transfer.target_incarnation()).await?
-                    }
-                    Some(layout::Decision::Abort) => is_dead(owner_inc).await?,
-                    Some(layout::Decision::Accept) => {
-                        is_dead(transfer.target_incarnation()).await?
-                    }
-                },
-            };
-            if dead {
+            if is_dead(owner_inc).await? {
                 // Read again now that its host writes nothing more: a build before, which promoted
                 // cells, may have made its first state since, all its data in the bucket, and a
                 // state's writing leaves the record's version as it was.
@@ -1362,7 +1348,7 @@ async fn abandon(
     }
     let abandoned = match writes {
         Writes::Some => lifecycle::abandon(bucket, cell).await?,
-        Writes::None => Head { epoch: Head::FINAL, wal_peer: None, ..head.clone() },
+        Writes::None => Head { epoch: Head::FINAL, copy: None, wal_peer: None, ..head.clone() },
     };
     *record = Some(abandoned);
     Ok(())

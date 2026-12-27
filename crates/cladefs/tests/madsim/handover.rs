@@ -5,9 +5,7 @@
 //! Hand-overs that must not go through: of a cell another host has taken since the plan was made,
 //! and of bytes that aren't the source's as they arrive.
 
-use super::post_copy::{
-    final_cell_path, made_cell, paused_writer, placing_quiesced, received, reserved, stopping_at,
-};
+use super::post_copy::{arm, made_cell, offering, paused_writer, placing, received};
 use super::*;
 use bucket_cell::{
     faults::Odds,
@@ -31,14 +29,15 @@ fn pre_copy(plan: &CellHandover) -> PreCopyCellHandoverRequest {
     }
 }
 
-/// Whether `cell` is installed on `host`, its disk at `root`, which only what runs there sees.
-async fn is_installed(
-    host: &madsim::runtime::NodeHandle,
-    root: &std::path::Path,
-    cell: u64,
-) -> bool {
-    let path = final_cell_path(root, cell);
-    host.spawn(async move { host_fs::may_block(|| host_fs::exists(&path)).unwrap() }).await.unwrap()
+/// Fails unless `host` has no cell `id` to open, whatever a hand-over copied there.
+async fn assert_not_there(host: &madsim::runtime::NodeHandle, id: CellId, when: &str) {
+    let opening = async move {
+        let g = guest().await;
+        let opened = g.open_cell(id).await;
+        g.close();
+        opened
+    };
+    assert_eq!(host.spawn(opening).await.unwrap(), Err(cladefs::Errno::ENOENT), "{when}");
 }
 
 /// A host taken for lost has its cells taken over while a manager still moves them: nothing the
@@ -48,14 +47,14 @@ async fn is_installed(
 async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
     // The taker's placement token is the source's or another: the first is told by its epoch.
     for (round, token) in [(1u8, 10), (2, 11)] {
         let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
         let id = CellId { tenant: 0, id: cell };
         let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
-        let plan = placing_quiesced(90 + round, cell, (10, 12), &barrier);
+        let plan = placing(90 + round, cell, (10, 12), &barrier);
         let moving = plan.clone();
         mgr.spawn(async move {
             let grant = AllowCellPreCopyRequest { plan: Some(moving.clone()) };
@@ -87,9 +86,15 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
             }
             for host in [1, 2] {
                 let abort = AbortCellHandoverRequest { plan: Some(plan.clone()) };
-                // Refused, or done with nothing to undo: what it left of the head is told below.
+                // Done, with nothing to undo, or told that the cell left: what it left of the head is
+                // told below.
                 if let Err(err) = connect(host).await.abort_cell_handover(abort).await {
-                    refused("an abort", err);
+                    let errno = cladefs::cladefsd::control::errno(&err);
+                    assert_eq!(
+                        errno,
+                        Some(cladefs::Errno::EEXIST),
+                        "round {round}, an abort: {err}"
+                    );
                 }
             }
         })
@@ -98,33 +103,33 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
 
         let now = head::get(&*bucket, id).await.unwrap().unwrap();
         assert_eq!(
-            (now.swaps, now.token, now.epoch, now.transfer.is_none()),
-            (taken.swaps, taken.token, taken.epoch, true),
+            (now.swaps, now.token, now.epoch, now.copy),
+            (taken.swaps, taken.token, taken.epoch, taken.copy),
             "round {round}: the taker's head was changed"
         );
-        assert!(!is_installed(&nodes[1], &roots[1], cell).await, "round {round}: installed");
+        assert_not_there(&nodes[1], id, &format!("round {round}")).await;
     }
 }
 
 /// A piece of a cell damaged between the source's disk and the target's is found by the digest the
-/// source sends of what it read, whichever copy it is of, live or closing: the target installs
-/// nothing, the hand-over stays undecided, and asked again, installs what the source holds.
+/// source sends of what it read, whichever copy it is of, live or closing: the target moves
+/// nothing, the offer stands, and asked again, it has what the source holds.
 #[madsim::test]
-async fn a_piece_damaged_on_its_way_is_never_installed() {
+async fn a_piece_damaged_on_its_way_never_moves() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
     let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
-    let plan = placing_quiesced(93, cell, (10, 12), &barrier);
+    let plan = placing(93, cell, (10, 12), &barrier);
     let mismatched = |err: tonic::Status| {
         assert_eq!(err.code(), tonic::Code::DataLoss, "{err}");
         assert!(err.message().contains("digest mismatch"), "{err}");
     };
 
-    stopping_at(&nodes[1], TargetFault::PieceDamaged).await;
+    arm(&nodes[1], Some(TargetFault::PieceDamaged)).await;
     let live = plan.clone();
     let copied = mgr
         .spawn(async move {
@@ -136,15 +141,15 @@ async fn a_piece_damaged_on_its_way_is_never_installed() {
         .unwrap();
     mismatched(copied.unwrap_err());
 
-    let receiving = reserved(&mgr, &plan, 1).await;
-    stopping_at(&nodes[1], TargetFault::PieceDamaged).await;
-    mismatched(received(&mgr, &receiving, 2).await.unwrap_err());
-    assert!(!is_installed(&nodes[1], &roots[1], cell).await, "a damaged cell was installed");
-    let undecided = head::get(&*bucket, id).await.unwrap().unwrap().transfer;
-    assert_eq!(undecided.unwrap().decision(), None);
+    let offered = offering(&mgr, &plan, 1).await;
+    let before = head::get(&*bucket, id).await.unwrap().unwrap();
+    arm(&nodes[1], Some(TargetFault::PieceDamaged)).await;
+    mismatched(received(&mgr, &offered, 2).await.unwrap_err());
+    let after = head::get(&*bucket, id).await.unwrap().unwrap();
+    assert_eq!((after.swaps, after.copy), (before.swaps, before.copy), "a damaged cell moved");
+    assert_not_there(&nodes[1], id, "damaged").await;
 
-    received(&mgr, &receiving, 2).await.unwrap();
-    assert!(is_installed(&nodes[1], &roots[1], cell).await);
+    received(&mgr, &offered, 2).await.unwrap();
     nodes[1]
         .spawn(async move {
             let g = guest().await;
