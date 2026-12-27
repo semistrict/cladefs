@@ -386,11 +386,15 @@ pub(crate) async fn retire_failed_fork(
     fail::fail_point!("cladefsd::retiring_fork");
     match cladefs_core::caller::finish_to_end(delete_result(daemon, path.clone())).await {
         Ok(_) => {}
-        Err(err) if err.errno == Errno::ENOENT => clean_failed(daemon, child, &path).await,
         Err(err) => {
-            log::warn!(
-                "cladefsd: deleting the fork {child}, as its making failed ({failed}): {err}"
-            );
+            if err.errno != Errno::ENOENT {
+                log::warn!(
+                    "cladefsd: deleting the fork {child}, as its making failed ({failed}): {err}"
+                );
+            }
+            // Unmade still, it is for the daemon's sweeps to clear if it can't be now: nobody else
+            // knows of it.
+            clean_failed(daemon, child, &path).await;
         }
     }
 }
