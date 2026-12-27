@@ -254,6 +254,8 @@ pub struct Daemon {
     pub(super) migrations: migration::State,
     /// Active ephemeral-to-bucket promotion state (board 14975).
     pub(super) promotions: promote::State,
+    /// cladefs: how far its boot is, which a drain waits for if its disks have cells.
+    pub(crate) boot: crate::boot::Boot,
     /// cladefs: its task uploading the cells nobody has open.
     pub(crate) unattended: crate::unattended::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
@@ -359,6 +361,7 @@ const _: () = {
             migration_idle,
             migrations,
             promotions,
+            boot,
             unattended,
             exports,
             #[cfg(not(madsim))]
@@ -435,6 +438,7 @@ const _: () = {
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
+        assert_send_sync(boot);
         assert_send_sync(unattended);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
@@ -523,6 +527,7 @@ impl Daemon {
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
+            boot: crate::boot::Boot::new(),
             unattended: crate::unattended::State::new(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
@@ -818,6 +823,12 @@ impl Daemon {
         config: cladefs_config::Config,
     ) -> anyhow::Result<()> {
         crate::boot::boot_embedded(self, config).await
+    }
+
+    /// cladefs: says that this daemon is about to boot from `config`, before a signal may have it
+    /// drain: a drain that comes before the boot began waits for it as for one under way.
+    pub fn about_to_boot(&self, config: &cladefs_config::Config) {
+        self.boot.told(config);
     }
 
     /// As [`Daemon::boot_embedded`], additionally applying per-daemon `(NAME, VALUE)` overrides

@@ -258,6 +258,20 @@ impl Scene {
         self.node(host).spawn(async move { serving().await.drain(most).await }).await.unwrap()
     }
 
+    /// [`Self::drained`], as soon as there is a daemon, served yet or not. One whose boot fails ends
+    /// there, which is no exit 0 either.
+    async fn drained_whatever_its_boot(&self, host: u8, most: Duration) -> Result<(), String> {
+        let node = self.node(host);
+        let daemon = loop {
+            if let Some(daemon) = daemon_on(node.id()) {
+                break daemon;
+            }
+            madsim::time::sleep(Duration::from_millis(1)).await;
+        };
+        let drained = node.spawn(async move { daemon.drain(most).await }).await;
+        drained.map_err(|ended| ended.to_string())?.map_err(|left| left.to_string())
+    }
+
     /// `host` goes, and its disk with it.
     async fn gone(&self, host: u8) {
         let node = self.node(host).id();
@@ -397,6 +411,48 @@ async fn a_drain_uploads_what_a_boot_found(level: FsyncLevel) {
     }
 }
 of_each_level!(a_drain_uploads_what_a_boot_found);
+
+/// Cells of `level` that the source's guest wrote, and its power went with their last commits not
+/// uploaded: down, with the bucket out of reach.
+async fn lost_its_power(scene: &Scene, level: FsyncLevel) -> Written {
+    let (cell, guest) = scene.writing(level, 1).await.remove(0);
+    // Past the flush of the last commits, which a loss of power takes else.
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    kill_down(scene.node(SOURCE).id()).await;
+    drop(guest);
+    cell
+}
+
+/// SIGTERM as the daemon boots, its disks not open yet, or its uploads not begun: it exits 0 only
+/// with every commit that the boot finds uploaded.
+async fn a_drain_waits_for_the_boot_under_way(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    let cell = lost_its_power(&scene, level).await;
+    scene.gate.set(Odds::NONE);
+    node_local::start(scene.node(SOURCE).id());
+    a_while(Duration::from_millis(300)).await;
+    scene.drained_whatever_its_boot(SOURCE, DRAIN).await.unwrap();
+    scene.gone(SOURCE).await;
+    scene.found_by(3, &cell).await;
+}
+of_each_level!(a_drain_waits_for_the_boot_under_way);
+
+/// The same with the bucket out of reach, so that the boot never comes to open the disks: the drain
+/// says so, and the next daemon on them uploads what is there.
+async fn a_drain_vouches_for_no_disk_its_boot_never_opened(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    let cell = lost_its_power(&scene, level).await;
+    node_local::start(scene.node(SOURCE).id());
+    a_while(Duration::from_millis(300)).await;
+    let drained = scene.drained_whatever_its_boot(SOURCE, Duration::from_secs(20)).await;
+    drained.expect_err("a drain that vouched for a disk not open");
+    scene.gate.set(Odds::NONE);
+    restart_host(scene.node(SOURCE).id()).await;
+    scene.serves(SOURCE).await;
+    scene.retired(SOURCE).await;
+    scene.found_by(3, &cell).await;
+}
+of_each_level!(a_drain_vouches_for_no_disk_its_boot_never_opened);
 
 /// A cell that another host took while its own was down is that host's: what the first finds on its
 /// disk of it isn't uploaded over it, nor holds up its drain.

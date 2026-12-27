@@ -1170,6 +1170,7 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 
 - `SIGTERM`, `SIGINT`, `SIGHUP`: initiate a clean drain within `[daemon].drain_secs` (default 60 s) and exit.
   A second signal during drain is ignored.
+  One that comes as the daemon starts waits, within the same bound, for it to have started if its disks have cells, whose commits it then uploads as any drain does; with no cells it exits at once.
 - `SIGQUIT` (Linux): dumps every thread's stack to the log via `eu-stack` (bounded to 30 s).
 - `SIGKILL`: terminates immediately (unclean; VMs exit 158/160).
 
@@ -1399,7 +1400,7 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
    - every closed cell with commits that the bucket lacks, one just moved here, found at boot or closed for a hand-over that didn't take it among them, is opened for its uploader alone and uploaded the same way, tried again until the deadline if the bucket fails;
    - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
-     Timeout logs what remained and exits `1`; so does a cell with commits still not uploaded, named in the log, a cell that closed without its last commits, unless a VM opened it since, a disk whose cells the daemon could never list, and an export or FUSE disk file that didn't close.
+     Timeout logs what remained and exits `1`; so does a cell with commits still not uploaded, named in the log, a cell that closed without its last commits, unless a VM opened it since, a disk with cells that the daemon could never list, or never opened as it failed to start, and an export or FUSE disk file that didn't close.
      **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon there uploads.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.

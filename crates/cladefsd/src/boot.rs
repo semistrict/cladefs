@@ -11,8 +11,68 @@
 use crate::Daemon;
 use anyhow::Context;
 use cladefs_config::RatchetPolicy;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::watch;
+
+/// cladefs: how far a daemon's boot is, for a drain that comes before it ended. What a crash left on
+/// the daemon's disks alone is known, and uploaded, only once it booted: a drain that took a daemon
+/// with no disks open for one with nothing to upload would answer Ok over those commits.
+pub(crate) struct Boot {
+    /// The directories of the disks it boots with, once it is told to.
+    disks: OnceLock<Vec<PathBuf>>,
+    ended: watch::Sender<bool>,
+}
+
+/// A boot under way, until dropped.
+struct UnderWay<'a>(&'a Boot);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.ended.send_replace(true);
+    }
+}
+
+impl Boot {
+    pub(crate) fn new() -> Self {
+        Self { disks: OnceLock::new(), ended: watch::channel(false).0 }
+    }
+
+    /// The daemon is to boot from `config`.
+    pub(crate) fn told(&self, config: &cladefs_config::Config) {
+        // A daemon boots once, from one configuration, whoever says so first.
+        let _ = self.disks.set(config.disks.iter().map(|disk| disk.path.clone()).collect());
+    }
+
+    /// Returns once the daemon's boot ended, well or not, if its disks have cells: at once if they
+    /// have none, or it was never told to boot.
+    pub(crate) async fn end(&self) {
+        let mut ended = self.ended.subscribe();
+        if !*ended.borrow() && self.disks_with_cells().await > 0 {
+            // The sender lives as long as `self`.
+            let _ = ended.wait_for(|ended| *ended).await;
+        }
+    }
+
+    /// How many of its disks have cells, or can't be told to have none.
+    async fn disks_with_cells(&self) -> usize {
+        let mut with_cells = 0;
+        for disk in self.disks.get().into_iter().flatten() {
+            with_cells += usize::from(crate::disks::may_have_cells(disk).await);
+        }
+        with_cells
+    }
+}
+
+/// How many disks of `daemon`'s may have cells that it doesn't know: those it could not list, or,
+/// if it never came to open its disks, those with cells.
+pub(crate) async fn unknown_disks(daemon: &Daemon) -> usize {
+    match daemon.disk_pool() {
+        Some(pool) => pool.unknown(),
+        None => daemon.boot.disks_with_cells().await,
+    }
+}
 
 /// Boots `daemon` from a validated TOML [`cladefs_config::Config`] (hotbed question 547, board
 /// 15645): opens its managed [`super::disks::DiskPool`], part-cache shards, Peer WAL, per-disk
@@ -53,6 +113,8 @@ pub(super) async fn boot_embedded_with_vars(
     mut config: cladefs_config::Config,
     extra_vars: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
+    daemon.boot.told(&config);
+    let under_way = UnderWay(&daemon.boot);
     // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
     // disk mount starts one host's process after its peers', so that a peer names it, and a
     // manager asks of it, before it serves: a migration to it answered `ENOTCONN` meanwhile.
@@ -435,6 +497,8 @@ pub(super) async fn boot_embedded_with_vars(
     })();
 
     if let Err(err) = publish_rest {
+        // This boot is over: the drain waits for none.
+        drop(under_way);
         // Startup already failed. Preserve its error after bounded teardown.
         let _ = daemon.drain(Duration::from_secs(5)).await;
         daemon.serving.send_replace(false);

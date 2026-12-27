@@ -394,7 +394,7 @@ impl DiskPool {
     /// had their names, which no lookup would find.
     async fn list_all(&self) -> Result<(), String> {
         for (at, disk) in self.disks.iter().enumerate() {
-            match list(disk).await {
+            match list(&disk.cells_dir).await {
                 Ok(listed) if !listed.unnamed.is_empty() => {
                     let names: Vec<_> =
                         listed.unnamed.iter().take(8).map(|p| p.display().to_string()).collect();
@@ -424,7 +424,7 @@ impl DiskPool {
         let unlisted: Vec<usize> = self.unlisted.lock().unwrap().iter().copied().collect();
         for at in unlisted {
             let Some(disk) = self.disks.get(at) else { continue };
-            match list(disk).await {
+            match list(&disk.cells_dir).await {
                 Ok(listed) if listed.unnamed.is_empty() => {
                     self.add_listed(listed).await;
                     self.unlisted.lock().unwrap().remove(&at);
@@ -920,10 +920,22 @@ fn exists(path: &Path, stat: std::io::Result<host_fs::Metadata>) -> Result<bool,
     }
 }
 
-/// Lists `disk`'s cell directories: all of them, or its error.
-async fn list(disk: &ManagedDisk) -> std::io::Result<Listed> {
+/// Whether the disk at `root`, which may not be open, has cells, or can't be told to have none.
+pub(crate) async fn may_have_cells(root: &Path) -> bool {
+    match list(&root.join(CELLS_SUBDIR)).await {
+        Ok(listed) => !listed.copies.is_empty() || !listed.unnamed.is_empty(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            log::warn!("cladefsd: listing the cells of the disk at {}: {err}", root.display());
+            true
+        }
+    }
+}
+
+/// Lists the cell directories in `cells_dir`, a disk's: all of them, or its error.
+async fn list(cells_dir: &Path) -> std::io::Result<Listed> {
     let mut listed = Listed::default();
-    let mut tenants = host_fs::aio::read_dir(&disk.cells_dir).await?;
+    let mut tenants = host_fs::aio::read_dir(cells_dir).await?;
     while let Some(tenant_entry) = tenants.next_entry().await? {
         let name = tenant_entry.file_name();
         let Some(tenant) = name.to_str().and_then(base32_id::parse_padded) else { continue };
