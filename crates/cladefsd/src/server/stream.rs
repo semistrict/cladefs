@@ -1214,7 +1214,7 @@ impl Connection {
                 // SAFETY: Just accepted, owned here.
                 let socket = unsafe { OwnedFd::from_raw_fd(accepted) };
                 let (theirs, ours) = (peer_pid(&socket), self.vm_pid());
-                if theirs.is_none() || theirs != ours {
+                if theirs.is_none() || !matches!(ours, Ok(ours) if ours == theirs) {
                     log::warn!(
                         "cladefsd: refused a guest stream from pid {theirs:?}, not the VM \
                          process's ({ours:?})"
@@ -1443,10 +1443,10 @@ impl Connection {
     }
 
     /// Its VM process's pid: this process's, a test's in-process VM; none once it exited.
-    fn vm_pid(&self) -> Option<libc::pid_t> {
+    fn vm_pid(&self) -> std::io::Result<Option<libc::pid_t>> {
         match &self.peer.process {
             // An unrepresentable process ID cannot identify a peer.
-            None => libc::pid_t::try_from(std::process::id()).ok(),
+            None => Ok(libc::pid_t::try_from(std::process::id()).ok()),
             Some(process) => process.pid(),
         }
     }

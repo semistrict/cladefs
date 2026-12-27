@@ -9,7 +9,7 @@
 //! ```sh
 //! cladefsd --config PATH [--token N]
 //! cladefsd --setup-host [--config PATH]
-//! cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]
+//! cladefsd --doctor [--config PATH | MEMORY_BYTES] [--daemon PID] [--vm <PID|CGROUP_PATH>]
 //! ```
 //!
 //! It is configured by one TOML file, `--config`'s or the one `CLADEFS_CONFIG` names: every key is
@@ -73,10 +73,12 @@ fn main() -> anyhow::Result<()> {
         };
         return setup_host(floor);
     }
-    let config_path = config_path.context(
-        "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host [--config PATH] | \
-         cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>] (or set CLADEFS_CONFIG=PATH)",
-    )?;
+    let config_path = config_path.with_context(|| {
+        format!(
+            "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host [--config PATH] | \
+             {DOCTOR_USAGE} (or set CLADEFS_CONFIG=PATH)"
+        )
+    })?;
     // cladefs: block SIGTERM, SIGINT and SIGHUP immediately upon entering daemon mode — before
     // config I/O, logging, failpoints, on_sigquit, and Daemon::new() — so a signal arriving during
     // startup stays pending for clean drain rather than killing the daemon by default action.
@@ -187,7 +189,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Op
             other => {
                 anyhow::bail!(
                     "unexpected argument {other:?}; usage: cladefsd --config PATH [--token N] | \
-                     cladefsd --setup-host [--config PATH] | cladefsd --doctor [--config PATH | MEMORY_BYTES]"
+                     cladefsd --setup-host [--config PATH] | {DOCTOR_USAGE}"
                 );
             }
         }
@@ -207,88 +209,79 @@ fn setup_host(floor: Option<u64>) -> anyhow::Result<()> {
     }
 }
 
+/// How `cladefsd --doctor` is called.
 #[cfg(not(madsim))]
-/// `cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]`: the host's limits
-/// and kernel features, as the daemon checks them as it starts (`cladefsd::doctor`, board 14217),
-/// printed, the daemon started not: a memory size given, or a config fixing `[memory].bytes`,
-/// skips the memory governor's prerequisites. When `--vm` is given, also verifies that a live VM
-/// process or cgroup v2 leaf is isolated, has swap headroom and observable PSI, and is writable by
-/// `cladefsd` for proactive TMO `memory.reclaim`. Fails if the daemon would refuse to start or any
-/// required VM TMO check fails.
+const DOCTOR_USAGE: &str = "cladefsd --doctor [--config PATH | MEMORY_BYTES] [--daemon PID] \
+                            [--vm <PID|CGROUP_PATH>]";
+
+/// `cladefsd --doctor` ([`DOCTOR_USAGE`]): the host's limits and kernel features, as the daemon
+/// checks them as it starts (`cladefsd::doctor`, board 14217), printed, the daemon started not: a
+/// memory size given, or a config fixing `[memory].bytes`, skips the memory governor's
+/// prerequisites. `--daemon` names a running daemon, whose cgroup is looked at in place of this
+/// process's. `--vm` also checks that a live VM process or cgroup v2 leaf is placed as shared memory
+/// reclaim needs it. Fails if the daemon would refuse to start or a check of the VM's required
+/// fails.
+#[cfg(not(madsim))]
 fn doctor(args: &[String]) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    let mut vm_target: Option<&str> = None;
-    let mut rest: Vec<&str> = Vec::with_capacity(args.len());
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--vm" {
-            let target = args.get(i + 1).context(
-                "usage: cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]",
-            )?;
-            vm_target = Some(target.as_str());
-            i += 2;
-        } else if let Some(target) = args[i].strip_prefix("--vm=") {
-            vm_target = Some(target);
-            i += 1;
-        } else {
-            rest.push(args[i].as_str());
-            i += 1;
-        }
-    }
-    let needs = match rest.as_slice() {
-        [] => match std::env::var_os(cladefs_config::CONFIG_ENV).filter(|v| !v.is_empty()) {
-            Some(path) => {
-                let cfg = cladefs_config::Config::from_toml_file(std::path::Path::new(&path))
-                    .map_err(anyhow::Error::msg)?;
-                cladefs::cladefsd::doctor::Needs {
-                    governed: cfg.memory.bytes.is_none(),
-                    floor: cfg.memory.floor.map(cladefs_config::ByteSize::bytes),
-                    vm_cgroup_delegated: cfg.memory.vm_cgroup_delegated.unwrap_or(false),
-                }
-            }
-            None => cladefs::cladefsd::doctor::Needs {
-                governed: true,
-                floor: None,
-                vm_cgroup_delegated: false,
-            },
-        },
-        [flag, path] if *flag == "--config" || *flag == "-c" => {
-            let cfg = cladefs_config::Config::from_toml_file(std::path::Path::new(path))
-                .map_err(anyhow::Error::msg)?;
-            cladefs::cladefsd::doctor::Needs {
-                governed: cfg.memory.bytes.is_none(),
-                floor: cfg.memory.floor.map(cladefs_config::ByteSize::bytes),
-                vm_cgroup_delegated: cfg.memory.vm_cgroup_delegated.unwrap_or(false),
-            }
-        }
-        [flag] if flag.starts_with("--config=") => {
-            let path = flag.trim_start_matches("--config=");
-            let cfg = cladefs_config::Config::from_toml_file(std::path::Path::new(path))
-                .map_err(anyhow::Error::msg)?;
-            cladefs::cladefsd::doctor::Needs {
-                governed: cfg.memory.bytes.is_none(),
-                floor: cfg.memory.floor.map(cladefs_config::ByteSize::bytes),
-                vm_cgroup_delegated: cfg.memory.vm_cgroup_delegated.unwrap_or(false),
-            }
-        }
-        [memory] => {
-            let _: u64 = memory.parse().context("MEMORY_BYTES must be a number")?;
-            cladefs::cladefsd::doctor::Needs {
-                governed: false,
-                floor: None,
-                vm_cgroup_delegated: false,
-            }
-        }
-        _ => anyhow::bail!(
-            "usage: cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]"
-        ),
+    use cladefs::cladefsd::doctor::Needs;
+
+    let needs_of = |path: &std::ffi::OsStr| -> anyhow::Result<Needs> {
+        let config = cladefs_config::Config::from_toml_file(std::path::Path::new(path))
+            .map_err(anyhow::Error::msg)?;
+        Ok(Needs {
+            governed: config.memory.bytes.is_none(),
+            floor: config.memory.floor.map(cladefs_config::ByteSize::bytes),
+            vm_cgroup_delegated: config.memory.vm_cgroup_delegated.unwrap_or(false),
+            daemon: None,
+        })
     };
+    let (mut config, mut memory, mut daemon, mut vm) = (None, None, None, None);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg, None),
+        };
+        let to = match flag {
+            "--config" | "-c" => &mut config,
+            "--daemon" => &mut daemon,
+            "--vm" => &mut vm,
+            _ if flag.starts_with('-') || memory.is_some() => {
+                anyhow::bail!("unexpected argument {arg:?}; usage: {DOCTOR_USAGE}")
+            }
+            _ => {
+                memory = Some(arg);
+                continue;
+            }
+        };
+        *to =
+            Some(value.or_else(|| args.next()).with_context(|| format!("usage: {DOCTOR_USAGE}"))?);
+    }
+    let environment = std::env::var_os(cladefs_config::CONFIG_ENV).filter(|path| !path.is_empty());
+    let needs = match (config, memory) {
+        (Some(_), Some(_)) => anyhow::bail!("usage: {DOCTOR_USAGE}"),
+        (Some(path), None) => needs_of(path.as_ref())?,
+        (None, Some(bytes)) => {
+            let _: u64 = bytes.parse().context("MEMORY_BYTES must be a number")?;
+            Needs::default()
+        }
+        (None, None) => match environment {
+            Some(path) => needs_of(&path)?,
+            None => Needs { governed: true, ..Needs::default() },
+        },
+    };
+    let daemon = daemon
+        .map(str::parse::<libc::pid_t>)
+        .transpose()
+        .context("--daemon takes a process's ID")?;
+    let needs = Needs { daemon, ..needs };
     // As a boot raises it first (libcladefs).
     cladefs::cladefsd::raise_open_files_limit().context("raising the limit of open files")?;
     let host_report = cladefs::cladefsd::doctor::examine(needs);
     print!("{host_report}");
-    let vm_refusal = if let Some(target) = vm_target {
-        let vm_report = cladefs::cladefsd::doctor::examine_vm(target);
+    let vm_refusal = if let Some(target) = vm {
+        let vm_report = cladefs::cladefsd::doctor::examine_vm(target, daemon);
         print!("{vm_report}");
         vm_report.refusal()
     } else {
@@ -297,7 +290,7 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
     match (host_report.refusal(), vm_refusal) {
         (Some(h), Some(v)) => anyhow::bail!("host and VM checks failed: {h}; {v}"),
         (Some(h), None) => anyhow::bail!("the extent daemon would refuse to start: {h}"),
-        (None, Some(v)) => anyhow::bail!("VM TMO cgroup check failed: {v}"),
+        (None, Some(v)) => anyhow::bail!("the VM's cgroup check failed: {v}"),
         (None, None) => Ok(()),
     }
 }
