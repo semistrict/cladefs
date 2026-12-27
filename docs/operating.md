@@ -805,6 +805,7 @@ A hand-over takes them all, or fails:
   Until they are, every call that needs the cell, and every VM that opens it, fails with that errno, about a second after the close began.
   Free or repair the disk, then ask again.
   A deletion doesn't wait for them: it has the cell close without them.
+  Commits of a disk image (`BLOCK_COMMIT`) that the cell has yet to take aren't among them: refused as the VM goes, they are dropped, as in a crash of the host, and the cell moves without them.
 - **If they were lost** (the disk failed for good, or a deletion had the cell close and then failed itself): `StartCellHandover` fails with `DATA_LOSS`, naming the last commit answered and the last the disk holds; pre-copy and work on the closed cell fail with `EIO`; and a drain exits `1`.
   Never resume the VM's memory on such a cell.
   A VM booted on it goes on from what the disk holds, as after a crash of the host, and the cell can be moved again.
