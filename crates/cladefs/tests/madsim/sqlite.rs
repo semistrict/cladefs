@@ -112,7 +112,7 @@ pub(super) async fn migration_marker(g: &Arc<Guest>, cell: CellId, first: bool) 
 
 pub(super) async fn check_migration_marker(cell: CellId) {
     let g = Arc::new(guest().await);
-    g.open_sqlite_cell(cell).await.unwrap();
+    super::wal::opened(|| g.open_sqlite_cell(cell)).await;
     run(device(&g, cell, false), Options::default(), |db| {
         check(db)?;
         let n: i64 = db.query_row("SELECT n FROM migration", [], |row| row.get(0))?;
@@ -126,7 +126,7 @@ pub(super) async fn check_migration_marker(cell: CellId) {
 
 pub(super) async fn check_migrated_database(cell: CellId) {
     let g = Arc::new(guest().await);
-    g.open_sqlite_cell(cell).await.unwrap();
+    super::wal::opened(|| g.open_sqlite_cell(cell)).await;
     run(device(&g, cell, false), Options::default(), check).await.unwrap();
     Arc::into_inner(g).unwrap().close();
 }
