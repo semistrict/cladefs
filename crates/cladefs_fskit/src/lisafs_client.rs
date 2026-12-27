@@ -13,7 +13,7 @@
 
 use crate::errno::linux_errno_to_host;
 use cladefs_lisafs_guest::wire::{
-    CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, Fdid, Inode, MID_CLOSE,
+    CreateCommon, Cursor, Dirent64, ErrorResp, Fdid, Inode, MID_CLOSE,
     MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR,
     MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_PREAD_SHM,
     MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS,
@@ -115,7 +115,7 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut resp_hdr_bytes = [0u8; SOCK_HEADER_LEN];
         self.stream.read_exact(&mut resp_hdr_bytes).map_err(|_| (libc::EIO, false))?;
         let resp_hdr = SockHeader::decode(&resp_hdr_bytes);
-        let limit = self.max_message_size.bytes().max(DEFAULT_MAX_MESSAGE_SIZE);
+        let limit = self.max_message_size.bytes();
         if resp_hdr.payload_len > limit {
             return Err((libc::EIO, false));
         }
@@ -146,7 +146,7 @@ impl<S: Read + Write> LisafsClient<S> {
     /// protocol errors (`reply_seen = true`) from transport failures (`reply_seen = false`).
     fn rpc_checked(&mut self, mid: Mid, payload: &[u8]) -> Result<&[u8], (i32, bool)> {
         let payload_len = u32::try_from(payload.len()).map_err(|_| (libc::EINVAL, true))?;
-        if payload_len > self.max_message_size.bytes().max(DEFAULT_MAX_MESSAGE_SIZE) {
+        if payload_len > self.max_message_size.bytes() {
             return Err((libc::EMSGSIZE, true));
         }
         let total = SOCK_HEADER_LEN.checked_add(payload.len()).ok_or((libc::EINVAL, true))?;
@@ -293,8 +293,10 @@ impl<S: Read + Write> LisafsClient<S> {
             return self.pread_shm(&pool, open_fd, offset, dst);
         }
         let max_chunk = usize::try_from(self.max_message_size.bytes().saturating_sub(64))
-            .unwrap_or(4096)
-            .max(4096);
+            .map_err(|_| libc::EINVAL)?;
+        if max_chunk == 0 {
+            return Err(libc::EMSGSIZE);
+        }
         let mut total_read: usize = 0;
         while total_read < dst.len() {
             let rem = dst.len().checked_sub(total_read).ok_or(libc::EIO)?;
@@ -390,8 +392,10 @@ impl<S: Read + Write> LisafsClient<S> {
             return self.pwrite_shm(&pool, open_fd, offset, src);
         }
         let max_chunk = usize::try_from(self.max_message_size.bytes().saturating_sub(64))
-            .unwrap_or(4096)
-            .max(4096);
+            .map_err(|_| libc::EINVAL)?;
+        if max_chunk == 0 {
+            return Err(libc::EMSGSIZE);
+        }
         let mut total_written: usize = 0;
         while total_written < src.len() {
             let rem = src.len().checked_sub(total_written).ok_or(libc::EIO)?;
@@ -658,5 +662,131 @@ impl<S: Read + Write> LisafsClient<S> {
     pub fn internal_shutdown(&mut self) -> FsResult<()> {
         self.rpc(MID_INTERNAL_SHUTDOWN, &[])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+
+    /// In-memory framed server double that records every received request frame and enforces the
+    /// negotiated `max_message_size` on both directions (board 17836).
+    struct MockServer {
+        max_msg: u32,
+        rx: Vec<u8>,
+        tx: VecDeque<u8>,
+        received_payload_lens: Vec<u32>,
+        reply_payload_override: Option<Vec<u8>>,
+    }
+
+    impl MockServer {
+        fn new(max_msg: u32) -> Self {
+            Self {
+                max_msg,
+                rx: Vec::new(),
+                tx: VecDeque::new(),
+                received_payload_lens: Vec::new(),
+                reply_payload_override: None,
+            }
+        }
+
+        fn push_reply(&mut self, mid: Mid, payload: &[u8]) {
+            let hdr = SockHeader {
+                payload_len: u32::try_from(payload.len()).expect("reply len"),
+                mid,
+            };
+            self.tx.extend(hdr.encode());
+            self.tx.extend(payload);
+        }
+    }
+
+    impl Write for MockServer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.rx.extend_from_slice(buf);
+            if self.rx.len() >= SOCK_HEADER_LEN {
+                let hdr_bytes: [u8; SOCK_HEADER_LEN] =
+                    self.rx.get(..SOCK_HEADER_LEN).unwrap().try_into().unwrap();
+                let hdr = SockHeader::decode(&hdr_bytes);
+                let total = SOCK_HEADER_LEN.checked_add(hdr.payload_len as usize).unwrap();
+                if self.rx.len() >= total {
+                    assert!(
+                        hdr.payload_len <= self.max_msg,
+                        "client sent payload {} > negotiated limit {}",
+                        hdr.payload_len,
+                        self.max_msg
+                    );
+                    self.received_payload_lens.push(hdr.payload_len);
+                    let payload = self.rx.get(SOCK_HEADER_LEN..total).unwrap().to_vec();
+                    self.rx.drain(..total);
+                    if let Some(reply) = self.reply_payload_override.take() {
+                        self.push_reply(hdr.mid, &reply);
+                    } else if hdr.mid == MID_PWRITE {
+                        let mut c = Cursor::new(&payload);
+                        let _off = c.u64().unwrap();
+                        let _fd = c.u64().unwrap();
+                        let count = c.u32().unwrap();
+                        let mut w = Writer::with_capacity(8);
+                        w.u64(u64::from(count));
+                        self.push_reply(MID_PWRITE, w.as_slice());
+                    } else if hdr.mid == MID_PREAD {
+                        let mut c = Cursor::new(&payload);
+                        let _off = c.u64().unwrap();
+                        let _fd = c.u64().unwrap();
+                        let count = c.u32().unwrap();
+                        let mut w = Writer::with_capacity(8usize.saturating_add(count as usize));
+                        w.u64(u64::from(count));
+                        w.bytes(&vec![0xab; count as usize]);
+                        self.push_reply(MID_PREAD, w.as_slice());
+                    }
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for MockServer {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.tx.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = self.tx.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn enforces_negotiated_limit_and_chunks_below_4096() {
+        let small = MessageLimit::new(4096).unwrap();
+        let mut client = LisafsClient::new(MockServer::new(small.bytes()));
+        client.max_message_size = small;
+
+        // Requests larger than the negotiated limit fail with EMSGSIZE (not widened to 1 MiB).
+        let oversized = vec![0u8; (small.bytes() as usize).saturating_add(1)];
+        assert_eq!(client.rpc(MID_FSYNC, &oversized), Err(libc::EMSGSIZE));
+
+        // Replies larger than the negotiated limit are refused with EIO.
+        client.stream.reply_payload_override = Some(vec![0u8; (small.bytes() as usize).saturating_add(1)]);
+        assert_eq!(client.rpc(MID_FSYNC, &[]), Err(libc::EIO));
+
+        // Inline pwrite/pread of 4096 bytes under a 4096-byte negotiated limit must chunk below
+        // 4096 so the framed payload (20 + chunk / 8 + chunk) never exceeds 4096.
+        client.stream.received_payload_lens.clear();
+        let wrote = client.pwrite(1, 0, &[0x55; 4096]).unwrap();
+        assert_eq!(wrote, 4096);
+        assert!(
+            client.stream.received_payload_lens.len() >= 2,
+            "4096-byte write under 4096 limit must split into >= 2 chunks"
+        );
+
+        let mut read_buf = [0u8; 4096];
+        let got = client.pread(1, 0, &mut read_buf).unwrap();
+        assert_eq!(got, 4096);
+        assert_eq!(read_buf, [0xab; 4096]);
     }
 }

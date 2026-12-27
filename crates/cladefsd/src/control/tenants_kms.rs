@@ -6,7 +6,7 @@
 
 use super::Control;
 use super::proto::*;
-use super::status::{reply, saying, status};
+use super::status::{cell_id, reply, saying, status};
 use crate::cells;
 use crate::disk;
 use crate::memory;

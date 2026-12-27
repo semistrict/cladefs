@@ -276,24 +276,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("file://{}", dir.path().display());
         let host = crate::Host::new();
-        let bucket =
-            local_cell::upload::block_on(crate::host_cell::bucket_on(&host, &url)).unwrap().unwrap();
+        let bucket = crate::host_cell::bucket_on(&host, &url).unwrap();
         // Seed metadata at the current storage version, then simulate an external host ratcheting
         // the bucket past this build's CURRENT_STORAGE while the collector stays open (board 19102).
         local_cell::upload::block_on(bucket_cell::gates::ensure_formatted(&*bucket))
             .unwrap()
             .unwrap();
+        let meta_path = dir.path().join("metadata.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         let future = formats::gates::CURRENT_STORAGE + 1;
-        let future_meta = serde_json::json!({
-            "format": bucket_cell::gates::METADATA_FORMAT.current,
-            "storage": future,
-            "storage_versions": [future],
-        });
-        std::fs::write(
-            dir.path().join(bucket_cell::layout::keys::METADATA),
-            serde_json::to_vec(&future_meta).unwrap(),
-        )
-        .unwrap();
+        meta["storage"] = serde_json::json!(future);
+        meta["storage_versions"] = serde_json::json!([future]);
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
 
         let mut collector = Collector::new();
         // Must reload gates and fail closed without advancing or panicking.

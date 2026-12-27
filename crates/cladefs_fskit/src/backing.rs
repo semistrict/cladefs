@@ -833,14 +833,27 @@ impl DaemonBlockBacking {
             return Ok(());
         }
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<u64> = dirty.range(aligned_start..aligned_end).map(|(&k, _)| k).collect();
-        for blk_off in keys {
-            dirty.remove(&blk_off);
-        }
-        self.client
-            .block_discard(aligned_start, aligned_end - aligned_start)
-            .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))
+        discard_dirty_range(&mut dirty, aligned_start, aligned_end, |start, length| {
+            self.client.block_discard(start, length)
+        })
     }
+}
+
+/// Issues the daemon discard before dropping buffered dirty blocks so a transient failure
+/// (e.g. `EAGAIN` when `MAX_PENDING_DISCARDS` is full) never loses uncommitted writes (board 19200).
+fn discard_dirty_range(
+    dirty: &mut BTreeMap<u64, Vec<u8>>,
+    aligned_start: u64,
+    aligned_end: u64,
+    block_discard: impl FnOnce(u64, u64) -> std::result::Result<(), cladefs_core::Errno>,
+) -> io::Result<()> {
+    block_discard(aligned_start, aligned_end - aligned_start)
+        .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))?;
+    let keys: Vec<u64> = dirty.range(aligned_start..aligned_end).map(|(&k, _)| k).collect();
+    for blk_off in keys {
+        dirty.remove(&blk_off);
+    }
+    Ok(())
 }
 
 impl Drop for DaemonBlockBacking {
@@ -1547,5 +1560,28 @@ pub fn open_target(target: &ResourceTarget, read_only: bool) -> Result<Arc<dyn B
                 read_only,
             )?))
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_discard_tests {
+    use super::*;
+
+    #[test]
+    fn failed_discard_retains_buffered_dirty_blocks() {
+        let mut dirty = BTreeMap::new();
+        dirty.insert(0u64, vec![0x11; 4096]);
+        dirty.insert(4096u64, vec![0x22; 4096]);
+        dirty.insert(8192u64, vec![0x33; 4096]);
+
+        let err = discard_dirty_range(&mut dirty, 4096, 8192, |_, _| Err(cladefs_core::Errno::EAGAIN))
+            .expect_err("transient EAGAIN must propagate");
+        assert_eq!(err.raw_os_error(), Some(cladefs_core::Errno::EAGAIN.raw()));
+        assert_eq!(dirty.get(&4096).map(Vec::as_slice), Some(&[0x22; 4096][..]));
+
+        discard_dirty_range(&mut dirty, 4096, 8192, |_, _| Ok(())).unwrap();
+        assert!(dirty.contains_key(&0));
+        assert!(!dirty.contains_key(&4096));
+        assert!(dirty.contains_key(&8192));
     }
 }

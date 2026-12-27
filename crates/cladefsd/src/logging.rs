@@ -461,7 +461,7 @@ mod telemetry_env_tests {
         let telemetry = cladefs_config::TelemetryConfig {
             log_format: Some("json".into()),
             log_level: Some("warn".into()),
-            otlp: None,
+            ..Default::default()
         };
         // No env: uses config file values.
         let from_file = Settings::from_telemetry_with_vars(&telemetry, |_| None).unwrap();

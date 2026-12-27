@@ -1418,12 +1418,15 @@ mod tests {
         let (r, _w) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
 
         // Header declares 0 FDs, but sender attaches 1 unsolicited FD (board 19203).
-        let header = Header { id: 1, kind: 1, fds: 0, len: 0 };
+        let header = Header { id: 1, kind: 1, fds: 0, len: 0, ..Header::default() };
         crate::scm::send(&tx, &[header.as_bytes()], &[r.as_fd()], false).unwrap();
         drop(r);
 
         let mut receiver = Receiver::new(rx);
-        let err = receiver.receive(|| MAX_PAYLOAD).expect_err("unsolicited FD must be rejected");
+        let err = receiver
+            .receive(|| MAX_PAYLOAD)
+            .map(|_| ())
+            .expect_err("unsolicited FD must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

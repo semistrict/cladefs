@@ -594,7 +594,7 @@ mod tests {
         let (r, _w) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
 
         // Header declares 0 FDs, but sender attaches 1 unsolicited FD (board 19203).
-        let header = Header { id: 1, kind: 1, fds: 0, len: 0 };
+        let header = Header { id: 1, kind: 1, fds: 0, len: 0, ..Header::default() };
         scm::send(&tx, &[header.as_bytes()], &[r.as_fd()], false).unwrap();
         drop(r);
 
@@ -606,6 +606,7 @@ mod tests {
                 async { Ok(()) }
             })
             .await
+            .map(|_| ())
             .expect_err("unsolicited FD must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!admitted.load(Ordering::SeqCst), "admit must not run on FD count mismatch");

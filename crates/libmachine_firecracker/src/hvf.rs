@@ -142,10 +142,10 @@ enum Action {
     Load(Load),
     /// `PATCH /balloon`: the balloon's target.
     Balloon { amount_mib: u64 },
-    /// cladefs's `PATCH /cladefs/extents`: the extent store devices' cells let go of
-    /// (`Released`), for a live migration's hand-over, or taken back (`Open`), the migration
-    /// aborted.
-    Extents { released: bool },
+    /// cladefs's `PATCH /cladefs/{id}` (and legacy `/cladefs/extents`): the extent store
+    /// device's cell let go of (`Released`), for a live migration's hand-over, or taken back
+    /// (`Open`), the migration aborted (board 19532).
+    Extents { id: String, released: bool },
 }
 
 /// A snapshot: its state at `snapshot`, the guest's memory where `memory` says.
@@ -447,16 +447,28 @@ impl Vmm {
                 self.machine.resume_devices().map_err(|e| e.to_string())?;
                 Ok(None)
             }
-            Action::Extents { released: true } => {
-                self.machine
-                    .release_extent_cells()
-                    .map_err(|e| format!("releasing the extent store devices' cells: {e}"))?;
+            Action::Extents { id, released: true } => {
+                if id == "extents" && !self.machine.has_extent_store(&id) {
+                    self.machine
+                        .release_extent_cells()
+                        .map_err(|e| format!("releasing the extent store devices' cells: {e}"))?;
+                } else {
+                    self.machine
+                        .release_extent_cell(&id)
+                        .map_err(|e| format!("releasing extent store device {id:?}'s cell: {e}"))?;
+                }
                 Ok(None)
             }
-            Action::Extents { released: false } => {
-                self.machine
-                    .reopen_extent_cells()
-                    .map_err(|e| format!("opening the extent store devices' cells: {e}"))?;
+            Action::Extents { id, released: false } => {
+                if id == "extents" && !self.machine.has_extent_store(&id) {
+                    self.machine
+                        .reopen_extent_cells()
+                        .map_err(|e| format!("opening the extent store devices' cells: {e}"))?;
+                } else {
+                    self.machine
+                        .reopen_extent_cell(&id)
+                        .map_err(|e| format!("opening extent store device {id:?}'s cell: {e}"))?;
+                }
                 Ok(None)
             }
             Action::Create(create) => {
@@ -857,11 +869,17 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
             }))
         }
         ("PATCH", "/balloon") => Ok(Action::Balloon { amount_mib: number(&body, "amount_mib")? }),
-        ("PATCH", "/cladefs/extents") => match body["state"].as_str() {
-            Some("Released") => Ok(Action::Extents { released: true }),
-            Some("Open") => Ok(Action::Extents { released: false }),
-            other => Err(format!("no extent store devices' state {other:?}")),
-        },
+        ("PATCH", path) if path.starts_with("/cladefs/") => {
+            let id = &path["/cladefs/".len()..];
+            if id.is_empty() || id.contains('/') {
+                return Err(format!("{method} {path} isn't supported by libmachine-firecracker"));
+            }
+            match body["state"].as_str() {
+                Some("Released") => Ok(Action::Extents { id: id.to_owned(), released: true }),
+                Some("Open") => Ok(Action::Extents { id: id.to_owned(), released: false }),
+                other => Err(format!("no extent store devices' state {other:?}")),
+            }
+        }
         _ => Err(format!("{method} {path} isn't supported by libmachine-firecracker")),
     }
 }
@@ -876,4 +894,20 @@ fn boot_rejects_overflowing_pmem_windows_before_creating_a_vm() {
         let config = serde_json::json!({"pmem": [{"id": "disk", "size_mib": size}]});
         assert!(matches!(plan(&config), Err(reason) if reason.contains("overflows")));
     }
+}
+
+#[test]
+fn patch_cladefs_accepts_any_device_id_and_rejects_invalid_paths() {
+    let released = serde_json::to_vec(&serde_json::json!({"state": "Released"})).unwrap();
+    let open = serde_json::to_vec(&serde_json::json!({"state": "Open"})).unwrap();
+    assert!(matches!(
+        action("PATCH", "/cladefs/disk", &released),
+        Ok(Action::Extents { id, released: true }) if id == "disk"
+    ));
+    assert!(matches!(
+        action("PATCH", "/cladefs/rootfs", &open),
+        Ok(Action::Extents { id, released: false }) if id == "rootfs"
+    ));
+    assert!(action("PATCH", "/cladefs/", &released).is_err());
+    assert!(action("PATCH", "/cladefs/a/b", &released).is_err());
 }

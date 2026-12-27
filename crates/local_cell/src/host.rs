@@ -8,7 +8,7 @@
 //! a version ([`LocalCell::commit_version`]).
 
 use crate::cell::{LocalCell, UNMADE};
-use crate::dir::{Dir, File as _, HostDir};
+use crate::dir::{Dir, HostDir};
 use crate::layout::{CellFile, DESCRIPTION, Description};
 use anyhow::{Context as _, Error};
 use bucket_cell::cell::Kind;

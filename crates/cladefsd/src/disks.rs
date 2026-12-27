@@ -629,7 +629,7 @@ impl DiskPool {
     }
 
     /// Whether `cell` currently holds an active in-flight reservation in this pool.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
         self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&cell)
     }
@@ -1032,7 +1032,11 @@ mod ensure_tenant_dirs_tests {
         let entry = DiskEntryConfig {
             id: Some("d0".into()),
             path: disk_root.clone(),
-            ..DiskEntryConfig::default()
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_core::config::PlacementSpec::ReadWrite,
         };
         let pool =
             DiskPool::open(&host, &[entry], &DiskDefaultsConfig::default(), false).await.unwrap();

@@ -495,7 +495,8 @@ mod tests {
 
     #[test]
     fn footer_decode_rejects_crafted_huge_length_prefix_without_allocating() {
-        const TEST_FORMAT: formats::Format = formats::Format::between("segment footer", 1, 1);
+        const TEST_FORMAT: formats::Format =
+            formats::Format { name: "segment footer", oldest: 1, current: 1 };
         // Header version + cell(16) + segment(8) + epoch(8) + huge Vec length prefix for
         // `contents.extents` (board 19107).
         let mut bytes = TEST_FORMAT.current.to_le_bytes().to_vec();
