@@ -130,6 +130,7 @@ But a host that closed the cell with every commit local knows that its log and S
 Such a host takes the cell without steps 1, 3 and 4, uploads the tail from its own disk, and clears `wal_peer` as in step 6, whether `B1` is there, lost or restarted.
 That holds only while no other directory's writer took the cell since (`whole_only_while_named`): the head names that directory still, and its epoch is at most one past the one the log was whole at.
 A log short of the commit it was whole through is not whole either.
+A target that restarted hears of it again when the hand-over is asked for again, and takes the source's word as long as `<C>head` names no backup peer attached since the offer (`said_while_same_peer`): whoever took the cell since then, the target's own upload included, answered for nothing by a peer of its own.
 A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
 
 A take whose `B1` is there but can't give what it holds is refused with what `B1` answered (`WalUnreadable`), as waiting for `B1` to come back changes nothing.
@@ -145,6 +146,7 @@ So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough t
   `B1` keeps the replica and leaves the head alone.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
   Its take is conditional on the head still naming `(E, B1, I1)` at epoch `E`, so that it never fences a writer that took the cell since.
+  The head goes on naming `W`'s directory (`orphan_drain_keeps_home`): `B1` only uploads for the cell, and if it goes before it did, `W`'s host still has the cell and its log, to upload or to be told that `B1` is lost.
 
 ## Formal Verification
 

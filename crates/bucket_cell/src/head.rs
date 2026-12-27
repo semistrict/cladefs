@@ -285,7 +285,7 @@ pub struct Taking {
     pub token: u64,
     /// The local directory it writes the cell in, which the record names from then on
     /// ([`layout::Record::copy`]); none of a taker with none. A promotion's goes on in the one named
-    /// ([`Taking::for_promotion`]).
+    /// ([`Taking::for_promotion`]), and a backup peer's own names none ([`Still::Peer`]).
     pub copy: Option<u64>,
     /// The kind the cell is of, given it if it has none: refused if it has another
     /// ([`Error::OtherKind`]), as a cell has one (doc-20).
@@ -322,6 +322,8 @@ pub enum Still {
     Anything,
     /// It names this backup peer, of the epoch whose writer it backs up: the peer's own drain of
     /// what a crashed writer left with it, never of a writer after it, though a take keeps the peer.
+    /// The cell stays in the directory the head names: the writer's, which has all that the peer
+    /// has, and is what is left of the cell should the peer go before it uploaded that.
     Peer(layout::WalPeer),
     /// It names the directory the taking writes the cell in ([`Taking::copy`]): an upload of what
     /// that directory holds, with nobody asking for the cell here.
@@ -512,8 +514,10 @@ pub(crate) async fn take_cancellable(
         if level == Some(layout::Fsync::Wal) && !taking.peer_wal_enabled {
             return Err(Error::WalUnavailable { cell });
         }
-        // A promotion goes on in the directory the head names; any other taker says its own.
-        let copy = if taking.for_promotion { head.copy } else { taking.copy };
+        // A promotion goes on in the directory the head names, and a backup peer only uploads for the
+        // cell there; any other taker says its own.
+        let stays = taking.for_promotion || matches!(taking.still, Still::Peer(_));
+        let copy = if stays { head.copy } else { taking.copy };
         let mut next = Head {
             epoch,
             holder,

@@ -272,6 +272,16 @@ impl Scene {
         drained.map_err(|ended| ended.to_string())?.map_err(|left| left.to_string())
     }
 
+    /// `host`'s daemon alone is killed, its kernel and so what it wrote staying, and another starts:
+    /// a Wal cell's log is never synced there, and a loss of power beside its backup peer's is two.
+    async fn restarts_its_daemon(&self, host: u8) {
+        let node = self.node(host).id();
+        node_local::kill_now(node);
+        host_fs::copy_disk(node, node);
+        restart_host(node).await;
+        self.serves(host).await;
+    }
+
     /// `host` goes, and its disk with it.
     async fn gone(&self, host: u8) {
         let node = self.node(host).id();
@@ -525,6 +535,47 @@ async fn a_moved_cells_backup_peer_can_drain() {
     scene.found_by(reader, &cell).await;
 }
 
+/// A backup peer that drains takes the cell of a writer that closed it, to upload what it has, and
+/// goes with its disk amid that, or once it is done: the cell is the writer's host's still, whose
+/// drain uploads it. A daemon that restarted there doesn't know that its log is whole (board 20242),
+/// and says that it left the cell, until its operator says that the peer is lost.
+async fn a_backup_peer_that_uploads_takes_no_cell_away(restarted: bool) {
+    let scene = Scene::new(4).await;
+    let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
+    let (backup, [_, reader]) = around(&scene, &cell).await;
+    let epoch = plan.cells[0].writer_epoch;
+    let draining = scene.node(backup).spawn(async { serving().await.drain(DRAIN).await });
+    let bound = Bound::new(UPLOADED_WITHIN);
+    while scene.head(&cell).await.epoch == epoch {
+        assert!(!bound.passed(), "the backup peer took no cell: {bound}");
+        madsim::time::sleep(Duration::from_millis(1)).await;
+    }
+    a_while(Duration::from_millis(20)).await;
+    scene.gone(backup).await;
+    drop(draining);
+    if restarted {
+        scene.restarts_its_daemon(SOURCE).await;
+        if let Some(lost) = scene.head(&cell).await.wal_peer {
+            let left = scene.drained(SOURCE, Duration::from_secs(20)).await.unwrap_err();
+            assert_eq!(left.unuploaded, 1, "{left}");
+            bucket_cell::wal_loss::declare(&*scene.bucket, lost.incarnation, "").await.unwrap();
+            scene.restarts_its_daemon(SOURCE).await;
+        }
+    }
+    scene.retired(SOURCE).await;
+    scene.found_by(reader, &cell).await;
+}
+
+#[madsim::test]
+async fn a_backup_peer_that_uploads_leaves_the_cell_to_its_host() {
+    a_backup_peer_that_uploads_takes_no_cell_away(false).await;
+}
+
+#[madsim::test]
+async fn a_backup_peer_that_uploads_leaves_the_cell_to_a_restarted_host() {
+    a_backup_peer_that_uploads_takes_no_cell_away(true).await;
+}
+
 /// The same with both told to drain at once, as a deployment's end tells them.
 #[madsim::test]
 async fn a_moved_cell_and_its_backup_peer_can_drain_together() {
@@ -533,6 +584,34 @@ async fn a_moved_cell_and_its_backup_peer_can_drain_together() {
     let (backup, [target, reader]) = around(&scene, &cell).await;
     scene.moves(plan, SOURCE, target).await;
     futures::join!(scene.retired(backup), scene.retired(target));
+    scene.found_by(reader, &cell).await;
+}
+
+/// A cell that moved to its own backup peer, whose daemon restarts amid its upload, which took the
+/// cell: nobody has that peer's part of the log any more, nor does the next daemon know that it needs
+/// none, until the hand-over is asked for again and the source's word comes with it.
+#[madsim::test]
+async fn a_move_asked_again_says_that_the_log_is_whole() {
+    // A request at a time, so that the upload is caught between its take and its end.
+    let (bucket, gate, _) = world_spaced(Duration::from_millis(10));
+    let scene = Scene::of(4, Kept::peer_wal(4), (bucket, gate)).await;
+    let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
+    let (target, [reader, _]) = around(&scene, &cell).await;
+    let offered = scene.offered(plan, SOURCE).await;
+    // The move writes the head once, and the upload's take once more.
+    let taken = offered.offers[0].swaps + 2;
+    scene.received(offered.clone(), target).await;
+    let bound = Bound::new(UPLOADED_WITHIN);
+    while scene.head(&cell).await.swaps < taken {
+        assert!(!bound.passed(), "the target took no cell: {bound}");
+        madsim::time::sleep(Duration::from_millis(1)).await;
+    }
+    scene.gate.set(OUT);
+    restart_host(scene.node(target).id()).await;
+    scene.gate.set(Odds::NONE);
+    scene.serves(target).await;
+    scene.received(offered, target).await;
+    scene.retired(target).await;
     scene.found_by(reader, &cell).await;
 }
 

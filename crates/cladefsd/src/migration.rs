@@ -676,8 +676,8 @@ async fn moved_by_target(
         .to_owned();
     let (digests, offers) = offered
         .into_iter()
-        .map(|(digest, Offer { copy, swaps, whole_through })| {
-            (digest.to_vec(), CellOffer { copy, swaps, whole_through })
+        .map(|(digest, Offer { copy, swaps, epoch, whole_through })| {
+            (digest.to_vec(), CellOffer { copy, swaps, epoch, whole_through })
         })
         .unzip();
     let (mut peer_client, _channel) = client(daemon, &outgoing.peer).map_err(control_errno)?;

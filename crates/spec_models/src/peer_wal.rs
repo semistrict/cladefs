@@ -66,6 +66,17 @@ pub struct CellLog {
     pub moved: bool,
 }
 
+/// What the source of a hand-over said of the log it gave, the hand-over asked for again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Said {
+    /// The host that the log is on.
+    pub to: u8,
+    /// The last commit of the log, which was whole.
+    pub through: u8,
+    /// `<C>head` names no other backup peer than it did then.
+    pub same_peer: bool,
+}
+
 impl ReplicaLog {
     #[inline]
     const fn bit(seq: u8) -> u8 {
@@ -244,6 +255,11 @@ pub struct Rules {
     pub bounded_backlog: bool,
     pub skip_peer_only_if_whole: bool,
     pub whole_only_while_named: bool,
+    /// An orphan drain leaves `<C>head` naming the directory it named.
+    pub orphan_drain_keeps_home: bool,
+    /// What a hand-over's source said of the log, said again, holds as long as `<C>head` names the
+    /// backup peer it named then: a writer since answers nobody by a peer of its own before that.
+    pub said_while_same_peer: bool,
 }
 
 impl Rules {
@@ -269,6 +285,8 @@ impl Rules {
         bounded_backlog: true,
         skip_peer_only_if_whole: true,
         whole_only_while_named: true,
+        orphan_drain_keeps_home: true,
+        said_while_same_peer: true,
     };
 }
 
@@ -290,6 +308,8 @@ pub struct PeerWalModel {
     pub allow_double_loss: bool,
     /// Cells close with commits S3 lacks, their logs left on their hosts, and move between hosts.
     pub allow_moves: bool,
+    /// Hand-overs are asked for again once their moves landed, their target's daemon restarted.
+    pub asks_again: bool,
     pub track_witnesses: bool,
     pub rules: Rules,
 }
@@ -307,6 +327,7 @@ impl PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
+        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -323,6 +344,7 @@ impl PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
+        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -339,6 +361,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -355,6 +378,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -370,6 +394,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -384,6 +409,15 @@ impl PeerWalModel {
         allow_failover: false,
         allow_moves: true,
         ..Self::CORE
+    };
+    /// [`Self::MOVES`], and a target that crashes once its writer took the cell.
+    pub const MOVES_ASKED_AGAIN: Self = Self {
+        max_epochs: 4,
+        max_crashes: 1,
+        allow_orphan_drain: false,
+        allow_double_loss: false,
+        asks_again: true,
+        ..Self::MOVES
     };
     pub const LIMITED_HANDOFF: Self = Self { max_commits: 3, recovery_limit: 1, ..Self::HANDOFF };
 
@@ -413,11 +447,13 @@ pub struct State {
     pub replica: [Option<ReplicaLog>; NUM_HOSTS],
     /// Per-host writer session (may include zombies from earlier epochs).
     pub writer: [Option<WriterPhase>; NUM_HOSTS],
-    /// The host whose directory `<C>head` names (`copy`): 0 before the first take, and for an
-    /// orphan drain's, which is no host's cell.
+    /// The host whose directory `<C>head` names (`copy`): 0 before the first take. An orphan drain
+    /// has none that is the cell, and names none (rule `orphan_drain_keeps_home`).
     pub home: u8,
     /// Per-host log of the closed cell on its disk.
     pub log: [Option<CellLog>; NUM_HOSTS],
+    /// Of the last move, if its log was whole ([`PeerWalModel::asks_again`]).
+    pub said: Option<Said>,
     /// Highest commit ever acknowledged to the guest.
     pub acked: u8,
     /// True once an operator explicitly authorized loss via `DeclarePeerLoss`.
@@ -429,6 +465,9 @@ pub struct State {
     pub gap_corrupted: bool,
     /// True if a live peer ever refused a taker, holding more than one reads.
     pub take_refused: bool,
+    /// True if an orphan drain ever took the cell away from a whole log of commits S3 lacked: one
+    /// crash more, of the peer, would lose them.
+    pub whole_log_disowned: bool,
     /// Crash counter.
     pub crashes: u8,
 
@@ -451,6 +490,10 @@ pub struct State {
     pub w_append_after_trim: bool,
     pub w_skipped_lost_peer: bool,
     pub w_moved_past_lost_peer: bool,
+    pub w_orphan_took_from_whole_log: bool,
+    pub w_log_outlived_orphan_drain: bool,
+    pub w_said_again: bool,
+    pub w_skipped_peer_as_said_again: bool,
 }
 
 impl State {
@@ -475,12 +518,14 @@ impl State {
                 self.writer[perm[2]].map(|w| w.permute(map)),
             ],
             home: if self.home == 0 { 0 } else { map[idx(self.home)] },
+            said: self.said.map(|said| Said { to: map[idx(said.to)], ..said }),
             log: [self.log[perm[0]], self.log[perm[1]], self.log[perm[2]]],
             acked: self.acked,
             forced: self.forced,
             double_loss_occurred: self.double_loss_occurred,
             gap_corrupted: self.gap_corrupted,
             take_refused: self.take_refused,
+            whole_log_disowned: self.whole_log_disowned,
             crashes: self.crashes,
             w_steady_peer_ack: self.w_steady_peer_ack,
             w_zero_pause_handoff: self.w_zero_pause_handoff,
@@ -499,6 +544,10 @@ impl State {
             w_append_after_trim: self.w_append_after_trim,
             w_skipped_lost_peer: self.w_skipped_lost_peer,
             w_moved_past_lost_peer: self.w_moved_past_lost_peer,
+            w_orphan_took_from_whole_log: self.w_orphan_took_from_whole_log,
+            w_log_outlived_orphan_drain: self.w_log_outlived_orphan_drain,
+            w_said_again: self.w_said_again,
+            w_skipped_peer_as_said_again: self.w_skipped_peer_as_said_again,
         }
     }
 }
@@ -589,6 +638,9 @@ pub enum Action {
     /// The closed cell on host `h` moves to host `to`, its log with it: one conditional write of
     /// `<C>head` (`head_epoch + 1`, `head_peer` kept).
     Move { h: u8, to: u8 },
+    /// The last move is asked for again of its target, which knows nothing of the log on its disk
+    /// since it crashed, and hears what the source said of it.
+    SayAgain { to: u8 },
 
     /// Serving host `h` starts clean writer shutdown (`Detach`).
     StartDetach { h: u8 },
@@ -616,12 +668,14 @@ impl State {
             replica: [None; NUM_HOSTS],
             writer: [None; NUM_HOSTS],
             home: 0,
+            said: None,
             log: [None; NUM_HOSTS],
             acked: 0,
             forced: false,
             double_loss_occurred: false,
             gap_corrupted: false,
             take_refused: false,
+            whole_log_disowned: false,
             crashes: 0,
             w_steady_peer_ack: false,
             w_zero_pause_handoff: false,
@@ -640,6 +694,10 @@ impl State {
             w_append_after_trim: false,
             w_skipped_lost_peer: false,
             w_moved_past_lost_peer: false,
+            w_orphan_took_from_whole_log: false,
+            w_log_outlived_orphan_drain: false,
+            w_said_again: false,
+            w_skipped_peer_as_said_again: false,
         }
     }
 
@@ -694,6 +752,14 @@ impl State {
             for h in (1..=NUM_HOSTS as u8).filter(|&h| h != self.home) {
                 self.log[idx(h)] = None;
             }
+        }
+    }
+
+    /// `<C>head` names `peer` from now on, which a writer attached.
+    fn name_peer(&mut self, peer: PeerRef) {
+        self.head_peer = Some(peer);
+        if let Some(said) = &mut self.said {
+            said.same_peer = false;
         }
     }
 
@@ -929,11 +995,17 @@ impl Model for PeerWalModel {
                 continue;
             };
             match phase {
-                WriterPhase::Recovering { epoch, prev_peer, fenced, recovered_end, .. } => {
+                WriterPhase::Recovering {
+                    epoch,
+                    prev_peer,
+                    fenced,
+                    recovered_end,
+                    orphan_drain,
+                } => {
                     if self.allow_moves {
                         actions.push(Action::GiveUpOpening { h });
                     }
-                    if !fenced && state.log[idx(h)].is_some() {
+                    if !fenced && !orphan_drain && state.log[idx(h)].is_some() {
                         // Kept by its take only if this may go on from it.
                         actions.push(Action::SkipPeer { h });
                     }
@@ -1221,6 +1293,14 @@ impl Model for PeerWalModel {
                 }
             }
         }
+        if let Some(Said { to, same_peer, .. }) = state.said
+            && (same_peer || !self.rules.said_while_same_peer)
+            && state.home == to
+            && state.writer[idx(to)].is_none()
+            && state.log[idx(to)].is_none()
+        {
+            actions.push(Action::SayAgain { to });
+        }
 
         // 3. Controlled backup shutdown (`SIGTERM`).
         if self.allow_handoff {
@@ -1265,9 +1345,16 @@ impl Model for PeerWalModel {
             Action::Take { h, as_orphan_drain } => {
                 let new_epoch = last.head_epoch + 1;
                 s.head_epoch = new_epoch;
-                s.home = if as_orphan_drain { 0 } else { h };
-                s.log[idx(h)] = last.whole_log(h, self).filter(|_| !as_orphan_drain);
+                if !as_orphan_drain {
+                    s.home = h;
+                    s.log[idx(h)] = last.whole_log(h, self);
+                } else if !self.rules.orphan_drain_keeps_home {
+                    s.home = 0;
+                }
                 s.drop_left_logs(self);
+                let had = last.cold < last.acked && last.acked_in_whole_log();
+                s.whole_log_disowned |= as_orphan_drain && had && !s.acked_in_whole_log();
+                s.w_orphan_took_from_whole_log |= self.track_witnesses && as_orphan_drain && had;
                 match last.head_peer {
                     Some(prev_peer) if self.rules.preserve_peer_on_take => {
                         s.writer[idx(h)] = Some(WriterPhase::Recovering {
@@ -1333,8 +1420,11 @@ impl Model for PeerWalModel {
                 };
                 let log = last.log[idx(h)]?;
                 if self.track_witnesses {
-                    s.w_skipped_lost_peer |=
-                        log.moved && last.cold < last.acked && !last.peer_is_live(prev_peer);
+                    let needed = last.cold < last.acked && !last.peer_is_live(prev_peer);
+                    s.w_skipped_lost_peer |= log.moved && needed;
+                    s.w_log_outlived_orphan_drain |= last.w_orphan_took_from_whole_log && needed;
+                    s.w_skipped_peer_as_said_again |=
+                        last.w_said_again && needed && log.end >= last.acked;
                 }
                 s.writer[idx(h)] = Some(WriterPhase::Recovering {
                     epoch,
@@ -1364,6 +1454,15 @@ impl Model for PeerWalModel {
                 s.log[idx(to)] =
                     last.log[idx(h)].map(|log| CellLog { moved: self.track_witnesses, ..log });
                 s.log[idx(h)] = None;
+                s.said = last.log[idx(h)]
+                    .filter(|log| self.asks_again && log.whole)
+                    .map(|log| Said { to, through: log.end, same_peer: true });
+            }
+            Action::SayAgain { to } => {
+                // The least its disk may have, which it looks at: with less, it takes nobody's word.
+                let end = last.said?.through;
+                s.log[idx(to)] = Some(CellLog { end, whole: true, moved: false });
+                s.w_said_again |= self.track_witnesses;
             }
             Action::UploadRecovered { h } => {
                 let Some(WriterPhase::Recovering { epoch, recovered_end, .. }) =
@@ -1396,7 +1495,9 @@ impl Model for PeerWalModel {
                     return Some(s);
                 }
                 s.head_peer = None;
-                s.log[idx(h)] = None;
+                if !orphan_drain {
+                    s.log[idx(h)] = None;
+                }
                 if self.track_witnesses {
                     s.w_moved_past_lost_peer |= last.w_skipped_lost_peer && last.cold >= last.acked;
                 }
@@ -1499,7 +1600,7 @@ impl Model for PeerWalModel {
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
-                s.head_peer = Some(target);
+                s.name_peer(target);
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
@@ -1732,10 +1833,11 @@ impl Model for PeerWalModel {
                 // Model the CAS landing in `<C>head` while `h` hasn't learned the reply yet:
                 // `IssueHandoffCas` can either land immediately (leaving `h` in `cas_sent = true`!)
                 // so a crash or abort while CAS is in flight is exhaustively explored!
-                if *epoch == last.head_epoch && last.head_peer == Some(*old) {
-                    s.head_peer = Some(*new_peer);
-                }
                 *cas_sent = true;
+                let (epoch, old, new_peer) = (*epoch, *old, *new_peer);
+                if epoch == last.head_epoch && last.head_peer == Some(old) {
+                    s.name_peer(new_peer);
+                }
             }
             Action::LandHandoffCas { h } => {
                 let Some(WriterPhase::Serving {
@@ -1752,7 +1854,7 @@ impl Model for PeerWalModel {
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
-                s.head_peer = Some(new_peer);
+                s.name_peer(new_peer);
                 // Drop `old`'s replica now that CAS succeeded.
                 if last.inc[idx(old.host)] == old.inc {
                     s.replica[idx(old.host)] = None;
@@ -1885,6 +1987,7 @@ impl Model for PeerWalModel {
             Property::always("NoGapCorruption", |_, s: &State| s.no_gap_corruption()),
             Property::always("NoSilentDoubleLoss", |_, s: &State| s.no_silent_double_loss()),
             Property::always("TakeNeverRefused", |_, s: &State| !s.take_refused),
+            Property::always("WholeLogNeverDisowned", |_, s: &State| !s.whole_log_disowned),
         ]
     }
 }
@@ -1935,6 +2038,10 @@ pub fn run_all(threads: usize) {
     let (moves_unique, _) = crate::check::check_intact_sym(PeerWalModel::MOVES, threads);
     assert!(moves_unique > 1_000, "unexpectedly small Moves state space: {moves_unique}");
 
+    let (again_unique, _) =
+        crate::check::check_intact_sym(PeerWalModel::MOVES_ASKED_AGAIN, threads);
+    assert!(again_unique > 1_000, "unexpectedly small MovesAskedAgain state space: {again_unique}");
+
     let base_mut = PeerWalModel {
         max_commits: 1,
         max_epochs: 2,
@@ -1947,6 +2054,7 @@ pub fn run_all(threads: usize) {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -2149,6 +2257,24 @@ pub fn run_all(threads: usize) {
             "AckedNeverLost",
             |m, s| s.acked_never_lost(m),
         ),
+        (
+            "NoOrphanDrainKeepsHome",
+            PeerWalModel {
+                rules: Rules { orphan_drain_keeps_home: false, ..Rules::ALL },
+                ..PeerWalModel::MOVES
+            },
+            "WholeLogNeverDisowned",
+            |_, s| !s.whole_log_disowned,
+        ),
+        (
+            "NoSaidWhileSamePeer",
+            PeerWalModel {
+                rules: Rules { said_while_same_peer: false, ..Rules::ALL },
+                ..PeerWalModel::MOVES_ASKED_AGAIN
+            },
+            "AckedNeverLost",
+            |m, s| s.acked_never_lost(m),
+        ),
     ];
 
     for &(label, model, expected_invariant, invariant) in mutations {
@@ -2239,6 +2365,18 @@ pub fn run_all(threads: usize) {
             PeerWalModel { max_crashes: 1, track_witnesses: true, ..PeerWalModel::MOVES },
             "MovedPastLostPeer",
             |_, s| s.w_moved_past_lost_peer,
+        ),
+        (
+            "ReachesLogOutlivedOrphanDrain",
+            PeerWalModel { max_crashes: 1, track_witnesses: true, ..PeerWalModel::MOVES },
+            "LogOutlivedOrphanDrain",
+            |_, s| s.w_log_outlived_orphan_drain,
+        ),
+        (
+            "ReachesSkippedPeerAsSaidAgain",
+            PeerWalModel { track_witnesses: true, ..PeerWalModel::MOVES_ASKED_AGAIN },
+            "SkippedPeerAsSaidAgain",
+            |_, s| s.w_skipped_peer_as_said_again,
         ),
     ];
 

@@ -1890,6 +1890,9 @@ message CellOffer {
   // every commit answered for: absent, the cell's backup peer may be alone in having some, and the
   // target opens the cell only with that peer.
   optional uint64 whole_through = 3;
+  // The epoch of the cell's last writer: with a backup peer of a later one, whole_through no longer
+  // holds. 0 from a build before it.
+  uint64 epoch = 4;
 }
 message StartCellHandoverResponse {
   repeated bytes digests = 1; // SHA-256 in plan order, forward over the control plane

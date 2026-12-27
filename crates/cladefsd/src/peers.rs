@@ -1697,8 +1697,8 @@ impl proto::peer_server::Peer for Server {
             .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
         let offers = req.offers.into_iter();
         let offers = offers
-            .map(|proto::CellOffer { copy, swaps, whole_through }| {
-                bucket_cell::head::handover::Offer { copy, swaps, whole_through }
+            .map(|proto::CellOffer { copy, swaps, epoch, whole_through }| {
+                bucket_cell::head::handover::Offer { copy, swaps, epoch, whole_through }
             })
             .collect();
         let (receipt, transferred_bytes, reused_bytes) = crate::migration::handover::receive(

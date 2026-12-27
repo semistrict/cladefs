@@ -405,8 +405,9 @@ pub struct Record {
     /// The one local directory that is the cell, of those any host has of it: a random number,
     /// never 0, drawn as the directory was made, and in its name. Every other directory of the cell
     /// is a leftover. An ephemeral cell, or one being promoted, always names one; a persistent
-    /// cell, its writer's, if that has any. A hand-over changes it for good, so that who holds a
-    /// directory tells from the record alone whether the cell left it.
+    /// cell, its writer's, if that has any: a backup peer that uploads for it leaves it as it is. A
+    /// hand-over changes it for good, so that who holds a directory tells from the record alone
+    /// whether the cell left it.
     pub copy: Option<u64>,
     /// Host incarnation owning an ephemeral cell while `end == 0`. Mutually exclusive with
     /// `promoting`, `wal_peer`, and `epoch != 0`.

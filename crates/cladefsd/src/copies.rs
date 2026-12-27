@@ -156,7 +156,8 @@ pub(crate) async fn take_back(
 ) -> Result<Option<()>, Errno> {
     // Never written so: an offer says of which record it was made.
     let swaps = said.swaps.ok_or(Errno::EIO)?;
-    let offer = Offer { copy: copies::at(path), swaps, whole_through: None };
+    // A withdrawal asks nothing of the log.
+    let offer = Offer { copy: copies::at(path), swaps, epoch: 0, whole_through: None };
     let withdrawn = withdraw(&*daemon_bucket_on(d)?, cell, &offer).await;
     match withdrawn.map_err(|err| failed("withdrawing the offer of", cell, err))? {
         Withdrawn::Kept(_) => unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some),

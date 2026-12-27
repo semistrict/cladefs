@@ -1053,11 +1053,9 @@ async fn stage<'a>(
             return Err(stale());
         }
         let path = copies::settle(d, m.cell).await.map_err(errno)?.ok_or_else(stale)?;
-        // This daemon may have started since it moved the cell, and know nothing of its log: as the
-        // source says still, but for what a writer here did since.
-        if c.offer.swaps.checked_add(1) == Some(head.swaps) {
-            brings(d, &path, &c.offer, head).await;
-        }
+        // This daemon may have started since it moved the cell, and know nothing of its log, be it
+        // that the upload of the cell took it since: the source's word holds still.
+        brings(d, &path, c.offer.whole_since(head), head).await;
         return Ok(None);
     }
     if !c.offer.is_live(head) || !m.at_source(head) {
@@ -1078,7 +1076,7 @@ async fn stage<'a>(
             && cells::exists(&path.join(local_cell::DESCRIPTION)).await.map_err(errno)?
         {
             let disk = pool.disk_of(&path).ok_or_else(stale)?;
-            brings(d, &path, &c.offer, head).await;
+            brings(d, &path, c.offer.whole_through, head).await;
             return Ok(Some(Staged { coming: c, path, disk, _hold: hold }));
         }
     }
@@ -1112,17 +1110,17 @@ async fn stage<'a>(
         discard(d, m.cell, &path).await;
         return Err(err);
     }
-    brings(d, &path, &c.offer, head).await;
+    brings(d, &path, c.offer.whole_through, head).await;
     Ok(Some(Staged { coming: c, path, disk, _hold: hold }))
 }
 
-/// Has this host know of the log in the directory at `path`, brought here by `offer`, what the
-/// offer's source said of it, `head` the cell's: whole, or that nobody knows. An opening that finds
-/// it whole needs no backup peer of the source's writer, which may be lost by then, this host's
-/// daemon before a restart among them (board 19672). The head names that peer until the bucket has
-/// what the log holds (review #1540 #6492).
-async fn brings(d: &Daemon, path: &Path, offer: &Offer, head: &Head) {
-    let Some(through) = offer.whole_through else { return };
+/// Has this host know of the log in the directory at `path`, which a hand-over brought here, what
+/// the source said of it, `head` the cell's: whole up to `through`, or that nobody knows. An
+/// opening that finds it whole needs no backup peer of the source's writer, which may be lost by
+/// then, this host's daemon before a restart among them (board 19672). The head names that peer
+/// until the bucket has what the log holds (review #1540 #6492).
+async fn brings(d: &Daemon, path: &Path, through: Option<u64>, head: &Head) {
+    let Some(through) = through else { return };
     host_fs::blocking_async(|| d.host.local().brought_whole(path, through, head.epoch)).await;
 }
 
