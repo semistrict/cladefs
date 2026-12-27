@@ -294,8 +294,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             );
             place_cold_cell(&eager_sock, cell, 3)?;
 
-            let uds_eager = std::env::temp_dir()
-                .join(format!("cladefs-fsx-{}-eager.vsock", std::process::id()));
+            let uds_eager = Vm::own_socket("fsx.vsock");
             let listen_path = format!("{}_{CRASH_PORT}", uds_eager.display());
             let _ = std::fs::remove_file(&listen_path);
             let listener = UnixListener::bind(&listen_path)

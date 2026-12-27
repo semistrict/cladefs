@@ -216,8 +216,8 @@ pub mod host {
     }
 
     /// Short path in `std::env::temp_dir()` for a Firecracker vsock UDS (`SUN_LEN` safe).
-    pub fn vsock_uds(tag: &str, name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cladefs-{tag}-{}-{name}.vsock", std::process::id()))
+    pub fn vsock_uds(_tag: &str, name: &str) -> PathBuf {
+        crate::vm::Vm::own_socket(&format!("{name}.vsock"))
     }
 
     /// Binds `<uds>_<port>` for Firecracker guest-to-host AF_VSOCK connections on `port`.
