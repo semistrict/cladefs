@@ -424,7 +424,7 @@ type CladefsdClient interface {
 	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
 	Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error)
 	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
 	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	Stop9P(ctx context.Context, in *Stop9PRequest, opts ...grpc.CallOption) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -438,7 +438,7 @@ type CladefsdClient interface {
 	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
 	ServeNfs(ctx context.Context, in *ServeNfsRequest, opts ...grpc.CallOption) (*ServeNfsResponse, error)
 	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
 	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	StopNfs(ctx context.Context, in *StopNfsRequest, opts ...grpc.CallOption) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
@@ -1346,7 +1346,7 @@ type CladefsdServer interface {
 	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
 	Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error)
 	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
 	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	Stop9P(context.Context, *Stop9PRequest) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -1360,7 +1360,7 @@ type CladefsdServer interface {
 	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
 	ServeNfs(context.Context, *ServeNfsRequest) (*ServeNfsResponse, error)
 	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
 	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	StopNfs(context.Context, *StopNfsRequest) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.

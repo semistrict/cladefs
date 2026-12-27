@@ -43,19 +43,24 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | `dax-disk-import-xfs`, `dax-disk-import-ext4` | Mount and check host-imported disk images. |
 | `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-live-migration` | Online growth, snapshot/restore and migration. |
 | `dax-disk-zeroes` | Zeroed ranges of every size read zeros after a crash, and growing an ext4 commits almost nothing (`dax-disk-zeroes-profile`, manual, measures what they cost). |
+| `dax-disk-trim-profile-64g`, `dax-disk-trim-profile-10t` | Manual: what a discard costs by what its range holds, and an ext4's trim, fresh, again and in use. |
 | `dax-disk-fio-powerloss-xfs`, `dax-disk-fio-powerloss-ext4` | `fio` `--verify=xxhash --verify_state_save=1` across `mmap`, `psync`, `io_uring`, `direct=0/1`, `fallocate=native`, 4 KiB–8 MiB, `SIGKILL`, cold restore, fsck and `--verify_only`. |
-| `dax-disk-lmdb-crash`, `dax-disk-rocksdb-crash` | Nightly real-world `MAP_SHARED` (LMDB) and `mmap`/`O_DIRECT`/compaction/unlink (RocksDB) multi-`SIGKILL` + cold-restore suites on XFS `dax=always`. |
+| `dax-disk-lmdb-crash`, `dax-disk-rocksdb-crash` | Nightly real-world `MAP_SHARED` (LMDB) and `mmap`/`O_DIRECT`/compaction/unlink (RocksDB) multi-`SIGKILL` + cold-restore suites on ext4 with DAX. |
 | `dax-disk-xfstests-xfs`, `dax-disk-xfstests-ext4` | Nightly [upstream xfstests](../guest/tests/test_cases/src/test_dax_xfstests.rs): the `dax` group, then `fsx` over 2 MiB extents, with a cold boot's fsck and readback. |
+| `dax-disk-xfstests-ext4-broad-1` to `-4` | Nightly xfstests groups `auto`, `quick`, `clone`, `log`, `shutdown` and `resize` on ext4 with `dax`, in four parts. |
 | `dax-disk-xfstests-xfs-broad-1` to `-4` | Nightly xfstests groups `quick`, `clone`, `log` and `shutdown` on XFS with `dax=always`, in four parts. |
+| `dax-disk-xfs-cow`, `dax-disk-ext4-faults` | The guest kernel's DAX patches: copy-on-write faults and writes on XFS; on both, a truncate waiting for a pinned page, stores into 2 MiB entries, and fsyncs racing faults. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
-| `pgbench-xfs-dax-disk` | PostgreSQL on XFS with DAX. |
+| `pgbench-ext4-dax-disk` | PostgreSQL on ext4 with DAX. |
 | `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
 | `ext4-loop-persists` | Nightly virtio-blk baseline on a loop device, checking readback after a guest reset. |
 
 The xfstests cases fail on any failure not in their `KNOWN_FAILURES`, on a listed test that passes, and on a test that skips itself for a reason not in `KNOWN_SKIPS`.
 Never list a bug of ours there, nor one we are likely to hit that upstream has a patch for: fix the one, and backport the other's patch into [the guest kernel's series](../guest/linux/patches/README.md).
-The nightly runs the broad cases on the `xfs-debug` guest kernel too, whose XFS checks itself (`XFS_DEBUG`) and can check and repair a mounted filesystem (online scrub), which xfstests then does after each test.
-To run one so, build the kernel with `scripts/guest-kernel.sh xfs-debug`, name its path in `CLADEFS_GUEST_KERNEL`, and set `CLADEFS_GUEST_KERNEL_BUILD=xfs-debug`.
+The nightly runs the broad cases on guest kernels whose filesystem checks itself, too.
+The `ext4-debug` kernel's ext4 checks its free space, its extents and its journal as it changes them.
+The `xfs-debug` kernel's XFS checks itself (`XFS_DEBUG`) and can check and repair a mounted filesystem (online scrub), which xfstests then does after each test.
+To run one so, build the kernel with `scripts/guest-kernel.sh ext4-debug`, name its path in `CLADEFS_GUEST_KERNEL`, and set `CLADEFS_GUEST_KERNEL_BUILD=ext4-debug`.
 Set `CLADEFS_XFSTESTS` to run other tests or groups in one of them, such as `CLADEFS_XFSTESTS=generic/013,clone`.
 
 ### Linux and KVM
@@ -117,9 +122,8 @@ They exercise disk image I/O, writer exclusion and loop-mounted XFS through `vol
 
 The `manual` tag lists additional cases, including benchmarks.
 Select a benchmark by name in the prebuilt Linux invocation above.
-Compare `pgbench-xfs-dax-disk` with `pgbench-ext4-dax-disk` for two filesystems on `F_DISK`.
-The `pgbench-ext4-dax-pmem` and virtio-blk cases use different devices.
-The XFS forked, density, profile, locks and no-fsync variants are separate cases in [test_pgbench.rs](../guest/tests/test_cases/src/test_pgbench.rs).
+`pgbench-ext4-dax-disk` is on `F_DISK`; compare it with the `pgbench-ext4-dax-pmem` and virtio-blk cases, on other devices.
+Its forked, density, profile, locks and no-fsync variants are separate cases in [test_pgbench.rs](../guest/tests/test_cases/src/test_pgbench.rs).
 
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
 [guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json`, the run in `summary.json`, and its host's CPU in `run.json`.

@@ -348,7 +348,7 @@ class Ci(unittest.TestCase):
         self.assertLessEqual({"asan", "tsan"}, set(names))
         for name in names:
             self.assertRegex(body, rf"run: bazel test --config=unkernel-{name} .*"
-                                   r"//gpl:fused_diff_test //gpl:fused_xfs_fuzz_test\n")
+                                   r"//gpl:fused_diff_test //gpl:fused_ext4_fuzz_test\n")
 
     def test_every_check_runs_nightly_in_full(self):
         """The user, 2026-12-15: every check a pull request's or a push's CI runs, nightly too, on

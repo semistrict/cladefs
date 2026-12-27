@@ -16,7 +16,7 @@
 #    (crates/cladefs/tests/latency_budget.rs, CLADEFS_BUDGET_BUCKET): ForkCell, ResizeCell,
 #    PlaceCell, StatCell, CreateCell, ServeMemory, DeleteCell. A real bucket's world lists no RPC as
 #    known over (tests/budget-known): every miss fails.
-# 2. VMs booted on XFS-DAX forks of one base (the guest case cells-per-host-dax), a few, each
+# 2. VMs booted on ext4-DAX forks of one base (the guest case cells-per-host-dax), a few, each
 #    boot's cell work under 100 ms (CELL_BUDGET_MS, guest/tests/test_cases/src/test_cells_per_host.rs):
 #    a boot whose cell work misses it, two windows in a row, stops the ramp short of its floor,
 #    which fails the case.

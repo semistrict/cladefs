@@ -427,7 +427,7 @@ jobs:
           path: hunt
 
   # Fused wasm64 SMP unikernel & gofer DAX torture soak: hostile syscalls, oversubscribed 4-CPU
-  # ABI/futex/mmap/signal torture, multi-seed 4-CPU XFS/CoW clean+crash replay, corrupted XFS
+  # ABI/futex/mmap/signal torture, multi-seed 4-CPU ext4 clean+crash replay, corrupted ext4
   # images, and multi-seed 4-CPU gofer SMP DAX + tight-reclaim stress under debug kernel, ASan,
   # and TSan.
   unkernel-torture:
@@ -440,10 +440,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - name: Install unkernel build and XFS tools
+      - name: Install unkernel build tools
         uses: ./.github/actions/apt-install
         with:
-          packages: clang llvm cmake ninja-build flex bison bc libelf-dev libssl-dev xfsprogs libclang-rt-dev
+          packages: clang llvm cmake ninja-build flex bison bc libelf-dev libssl-dev e2fsprogs libclang-rt-dev
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -453,21 +453,21 @@ jobs:
           SEED: ${{ fromJson(needs.plan.outputs.scale).unkernel.seed }}
           ABI_SECS: ${{ fromJson(needs.plan.outputs.scale).unkernel.abi_secs }}
           HOSTILE_OPS: ${{ fromJson(needs.plan.outputs.scale).unkernel.hostile_ops }}
-          XFS_SEEDS: ${{ fromJson(needs.plan.outputs.scale).unkernel.xfs_seeds }}
-          XFS_OPS: ${{ fromJson(needs.plan.outputs.scale).unkernel.xfs_ops }}
+          EXT4_SEEDS: ${{ fromJson(needs.plan.outputs.scale).unkernel.ext4_seeds }}
+          EXT4_OPS: ${{ fromJson(needs.plan.outputs.scale).unkernel.ext4_ops }}
           CRASH_ROUNDS: ${{ fromJson(needs.plan.outputs.scale).unkernel.crash_rounds }}
           CORRUPT_CASES: ${{ fromJson(needs.plan.outputs.scale).unkernel.corrupt_cases }}
           GOFER_ROUNDS: ${{ fromJson(needs.plan.outputs.scale).unkernel.gofer_rounds }}
         run: |
           mkdir -p hunt
-          seed_list="$(seq 1 "$XFS_SEEDS" | tr '\n' ' ')"
+          seed_list="$(seq 1 "$EXT4_SEEDS" | tr '\n' ' ')"
           status=0
           # Each stage's output in a log of its own, whose end is printed if it failed: the end of
           # them all was the last stage's, whichever had failed.
           stage() {
             local log="hunt/unkernel-$1.log" failed=0
             "stage_$1" > "$log" 2>&1 || failed=1
-            grep -hE '^===|^---|PASSED|FAILED|FUSED-XFS-FUZZ-OK|ABI-TORTURE-OK|TRAP|ERROR:' "$log" > "$log.said" || true
+            grep -hE '^===|^---|PASSED|FAILED|FUSED-EXT4-FUZZ-OK|ABI-TORTURE-OK|TRAP|ERROR:' "$log" > "$log.said" || true
             cat "$log.said" >> hunt/said
             if (( failed )); then
               status=1
@@ -479,25 +479,25 @@ jobs:
           # shellcheck disable=SC2329 # Called by its name, in stage.
           stage_debug() {
             local status=0
-            echo "=== 1/3: --config=unkernel-debug (XFS_DEBUG/UBSAN/DEBUG_VM) ==="
+            echo "=== 1/3: --config=unkernel-debug (EXT4_DEBUG/UBSAN/DEBUG_VM) ==="
             bazel test --config=unkernel-debug --test_timeout=3600 --test_output=errors \
               --nocache_test_results \
               --test_env="CLADEFS_TORTURE_SEED=$SEED" \
               --test_env="CLADEFS_ABI_TORTURE_SECS=$ABI_SECS" \
               --test_env="CLADEFS_HOSTILE_OPS=$HOSTILE_OPS" \
-              --test_env="CLADEFS_XFS_FUZZ_SEEDS=$seed_list" \
-              --test_env="CLADEFS_XFS_FUZZ_OPS=$XFS_OPS" \
-              --test_env="CLADEFS_XFS_CRASH_ROUNDS=$CRASH_ROUNDS" \
-              --test_env="CLADEFS_XFS_CORRUPT_CASES=$CORRUPT_CASES" \
-              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test || status=1
+              --test_env="CLADEFS_EXT4_FUZZ_SEEDS=$seed_list" \
+              --test_env="CLADEFS_EXT4_FUZZ_OPS=$EXT4_OPS" \
+              --test_env="CLADEFS_EXT4_CRASH_ROUNDS=$CRASH_ROUNDS" \
+              --test_env="CLADEFS_EXT4_CORRUPT_CASES=$CORRUPT_CASES" \
+              //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test || status=1
             for r in $(seq 1 "$GOFER_ROUNDS"); do
               gseed=$(( SEED + r ))
               echo "--- gofer 4-CPU SMP DAX round $r/$GOFER_ROUNDS (seed=$gseed) ---"
               bazel test --config=unkernel-debug --test_timeout=1200 --test_output=errors \
                 --nocache_test_results \
-                --test_filter=gofer_vm_reflink_stress_e2e \
-                --test_env="CLADEFS_REFLINK_SEED=$gseed" \
-                --test_env="CLADEFS_REFLINK_OPS=$XFS_OPS" \
+                --test_filter=gofer_vm_file_stress_e2e \
+                --test_env="CLADEFS_STRESS_SEED=$gseed" \
+                --test_env="CLADEFS_STRESS_OPS=$EXT4_OPS" \
                 //crates/cladefs_gofer:gofer_vm_e2e_test || status=1
             done
             return "$status"
@@ -510,11 +510,11 @@ jobs:
               --test_env="CLADEFS_TORTURE_SEED=$(( SEED + 10000 ))" \
               --test_env="CLADEFS_ABI_TORTURE_SECS=$(( ABI_SECS / 2 + 1 ))" \
               --test_env="CLADEFS_HOSTILE_OPS=$HOSTILE_OPS" \
-              --test_env="CLADEFS_XFS_FUZZ_SEEDS=$seed_list" \
-              --test_env="CLADEFS_XFS_FUZZ_OPS=$XFS_OPS" \
-              --test_env="CLADEFS_XFS_CRASH_ROUNDS=$CRASH_ROUNDS" \
-              --test_env="CLADEFS_XFS_CORRUPT_CASES=$CORRUPT_CASES" \
-              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test
+              --test_env="CLADEFS_EXT4_FUZZ_SEEDS=$seed_list" \
+              --test_env="CLADEFS_EXT4_FUZZ_OPS=$EXT4_OPS" \
+              --test_env="CLADEFS_EXT4_CRASH_ROUNDS=$CRASH_ROUNDS" \
+              --test_env="CLADEFS_EXT4_CORRUPT_CASES=$CORRUPT_CASES" \
+              //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
           }
           # shellcheck disable=SC2329 # Called by its name, in stage.
           stage_tsan() {
@@ -524,16 +524,16 @@ jobs:
               --test_env="CLADEFS_TORTURE_SEED=$(( SEED + 20000 ))" \
               --test_env="CLADEFS_ABI_TORTURE_SECS=$(( ABI_SECS / 2 + 1 ))" \
               --test_env="CLADEFS_HOSTILE_OPS=0" \
-              --test_env="CLADEFS_XFS_FUZZ_SEEDS=1" \
-              --test_env="CLADEFS_XFS_FUZZ_OPS=60" \
-              --test_env="CLADEFS_XFS_CRASH_ROUNDS=1" \
-              --test_env="CLADEFS_XFS_CORRUPT_CASES=4" \
-              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test
+              --test_env="CLADEFS_EXT4_FUZZ_SEEDS=1" \
+              --test_env="CLADEFS_EXT4_FUZZ_OPS=60" \
+              --test_env="CLADEFS_EXT4_CRASH_ROUNDS=1" \
+              --test_env="CLADEFS_EXT4_CORRUPT_CASES=4" \
+              //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
           }
           : > hunt/said
           for of in debug asan tsan; do stage "$of"; done
           {
-            echo "### Unkernel torture soak (seed=$SEED, ABI=${ABI_SECS}s, XFS=$XFS_SEEDS x $XFS_OPS, crashes=$CRASH_ROUNDS, corrupt=$CORRUPT_CASES, gofer=$GOFER_ROUNDS)"
+            echo "### Unkernel torture soak (seed=$SEED, ABI=${ABI_SECS}s, ext4=$EXT4_SEEDS x $EXT4_OPS, crashes=$CRASH_ROUNDS, corrupt=$CORRUPT_CASES, gofer=$GOFER_ROUNDS)"
             echo '```'
             cat hunt/said
             echo '```'
