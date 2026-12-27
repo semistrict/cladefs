@@ -6,8 +6,9 @@
 //! daemon, in memory (`server::connect_in_memory`), as the simulation's guests have no VM socket
 //! (doc-24's boundary, TASK-685.6). Its requests are the wire's, encoded by the codec as a VM
 //! process's are, served by the daemon's own handling of them: OPEN, READ, WRITE, COMMIT at each
-//! level, FREE, versions. No window: nothing is mapped, no stage operation made. The daemon's asks
-//! of it, its stats and a shrink, it answers as a VM process without a guest of its own would.
+//! level, FREE, versions, and a disk image the daemon keeps for it. No window: nothing is mapped,
+//! no stage operation made. The daemon's asks of it, its stats and a shrink, it answers as a VM
+//! process without a guest of its own would.
 
 use crate::Daemon;
 use crate::codec::{
@@ -252,32 +253,38 @@ impl Guest {
         size: u64,
         sync: bool,
     ) -> Result<(), Errno> {
-        self.send_blocks(offset, data, Some(size), sync, false).await
+        self.commit_runs(&[(offset, data)], Some(size), (sync, false)).await
+    }
+
+    /// Writes `runs`, the bytes at each offset, in the block image, made `size` bytes if given, and
+    /// commits them (`BLOCK_COMMIT`): answered once they are in the cell if `sync`, once uploaded if
+    /// `uploaded` too.
+    pub async fn commit_runs(
+        &self,
+        runs: &[(u64, &[u8])],
+        size: Option<u64>,
+        level: (bool, bool),
+    ) -> Result<(), Errno> {
+        self.send_blocks(runs, size, level, false).await
     }
 
     /// Sends `data`, to go at `offset` in the block image, as a part of the commit
     /// [`Guest::commit_blocks`] makes next (`BLOCK_COMMIT_MORE`).
     pub async fn send_part(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        self.send_blocks(offset, data, None, false, true).await
+        self.send_blocks(&[(offset, data)], None, (false, false), true).await
     }
 
     async fn send_blocks(
         &self,
-        offset: u64,
-        data: &[u8],
+        runs: &[(u64, &[u8])],
         size: Option<u64>,
-        sync: bool,
+        (sync, uploaded): (bool, bool),
         more: bool,
     ) -> Result<(), Errno> {
-        let runs = [BlockRun { offset, len: data.len() as u64 }];
-        let commit = Request::BlockCommit {
-            runs: std::borrow::Cow::Borrowed(&runs),
-            data: Data::Inline(data),
-            size,
-            sync,
-            uploaded: false,
-            more,
-        };
+        let data = runs.iter().map(|(_, bytes)| *bytes).collect::<Vec<_>>().concat();
+        let runs = runs.iter().map(|&(offset, bytes)| BlockRun { offset, len: bytes.len() as u64 });
+        let (runs, data) = (runs.collect(), Data::Inline(&data));
+        let commit = Request::BlockCommit { runs, data, size, sync, uploaded, more };
         self.call(&commit).await.map(drop)
     }
 

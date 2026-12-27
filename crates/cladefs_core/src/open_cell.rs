@@ -954,6 +954,15 @@ impl OpenCell {
         })
     }
 
+    /// The extents its writer would have emptied ([`LocalCell::take_unwanted`]).
+    pub fn take_unwanted(
+        &self,
+        most: u64,
+        but: &dyn Fn(&ExtentId) -> bool,
+    ) -> Vec<(ExtentId, u64)> {
+        self.local.take_unwanted(most, but)
+    }
+
     /// All live extents of this cell with sequence number `>= since` (review 541 #3504, review 550
     /// #3554).
     pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>> {

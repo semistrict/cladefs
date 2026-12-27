@@ -443,7 +443,7 @@ No count of commits or bytes bounds it.
 **Checkpoint**: A cell's state as of a segment, so recovery reads from it rather than from the beginning.
 An ephemeral cell's is a **local checkpoint**, in its directory.
 
-**Relocation**: A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (`local_cell::relocations`).
+**Relocation**: The block device over a cell writing again, in its next flushes, the live blocks of extents its cell lists as unwanted, those in its own sparse segments (`local_cell::relocations`), and freeing them: compaction, done by writers alone.
 _Avoid_: moves, cleaning
 
 **Inline cleanup**: A writer deleting its own cell's dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) during its uploader's checkpoint round, and clearing predecessor-epoch leftovers its take's freeze already listed once its first state counts (`bucket_cell::cleanup`, `[bucket].inline_cleanup`).

@@ -289,6 +289,13 @@ pub trait Device: DeviceSend + DeviceSync {
         })
     }
 
+    /// Takes extents the device would have emptied, for the space it keeps with them, and each one's
+    /// length: `most` bytes of them, or one, passing over those `but` says. Its user writes what is
+    /// live of them again, elsewhere, and frees them; or leaves them, and is asked again.
+    fn take_unwanted(&self, _most: u64, _but: &dyn Fn(&ExtentId) -> bool) -> Vec<(ExtentId, u64)> {
+        Vec::new()
+    }
+
     /// Whether `extent` is known to be open: minted since the last barrier, which seals it
     /// (doc-4, [`OpenExtents`]). A device that doesn't know says it isn't.
     fn is_open(&self, _extent: ExtentId) -> bool {

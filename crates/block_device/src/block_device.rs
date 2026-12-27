@@ -79,6 +79,10 @@ pub struct Failed(pub String);
 #[error("block device operation cancelled")]
 pub struct Cancelled;
 
+/// The most bytes of extents its device would have emptied ([`Device::take_unwanted`]) that a flush
+/// takes, unless one is longer: its user waits for it.
+const EMPTIED: u64 = 1 << 20;
+
 /// How a block device lays out what it writes.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -1013,20 +1017,18 @@ impl BlockDevice {
     /// it, and those it has yet to free.
     pub fn extents(&self) -> Result<Vec<ExtentId>, Error> {
         let inner = self.lock()?;
-        let mut extents: Vec<_> = {
-            let reclaim = self.reclaim();
-            reclaim
-                .dying
-                .iter()
-                .chain(reclaim.freeing_batches.values().flat_map(|batch| batch.iter()))
-                .chain(&inner.dying_lists)
-                .chain(&inner.list)
-                .copied()
-                .collect()
-        };
+        let mut extents: Vec<_> = self.to_free(&inner).into_iter().collect();
         extents.extend(block_on(inner.pages.extents(&**self.device))?);
         extents.sort();
         Ok(extents)
+    }
+
+    /// The extents it has yet to free.
+    fn to_free(&self, inner: &Inner) -> BTreeSet<ExtentId> {
+        let reclaim = self.reclaim();
+        let freeing = reclaim.freeing_batches.values().flatten();
+        let lists = inner.dying_lists.iter().chain(&inner.list);
+        reclaim.dying.iter().chain(freeing).chain(lists).copied().collect()
     }
 
     /// Maps `changed`, ranges of chunks, into the window as the last flush has them. A failure
@@ -2387,6 +2389,12 @@ impl BlockDevice {
         if !applied_journal {
             self.sync_warm_nodes(inner);
             let mut plan = if changed || !inner.pages.journal_entries().is_empty() {
+                // Those dying as of before it takes any: one freed since, the device takes for gone.
+                let dying = self.to_free(inner);
+                let but =
+                    |extent: &ExtentId| dying.contains(extent) || inner.pages.journals(extent);
+                let unwanted = device.take_unwanted(EMPTIED, &but);
+                inner.pages.empty(device, unwanted).await;
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
                 let plan = inner
@@ -3065,8 +3073,9 @@ mod tests {
         const LEAVES: usize = 32;
         let options = Options { max_extent_blocks: 64 };
         let trips = Arc::new(RoundTrips::default());
-        let holder =
-            DeviceHolder::new(FakeDevice::new(1 << 18, BS as u32).with_round_trips(trips.clone()));
+        let holder = DeviceHolder::new(
+            FakeDevice::new(1 << 18, BS as u32).calm().with_round_trips(trips.clone()),
+        );
         let bd = BlockDevice::open(holder, options).unwrap();
 
         // Populate 32 distinct radix-tree leaves (height >= 2) in two separate commits so leaf 0's
@@ -3141,7 +3150,7 @@ mod tests {
         let flush_tid: Arc<Mutex<Option<std::thread::ThreadId>>> = Arc::new(Mutex::new(None));
         let stall_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
 
-        let mut fake = FakeDevice::new(1 << 16, BS as u32);
+        let mut fake = FakeDevice::new(1 << 16, BS as u32).calm();
         {
             let flush_tid = Arc::clone(&flush_tid);
             let stall_state = Arc::clone(&stall_state);
@@ -3311,7 +3320,8 @@ mod tests {
         let options = Options { max_extent_blocks: 64 };
 
         // Step 1: Build a 2-level tree in cell 1 (`COLD_CHUNK` in leaf 1, chunk 0 in leaf 0).
-        let dev1 = FakeDevice::new(1 << 16, BS as u32);
+        // Calm: it aliases the extent of the cold chunk alone, which no commit wrote with others.
+        let dev1 = FakeDevice::new(1 << 16, BS as u32).calm();
         let bd1 = BlockDevice::open(DeviceHolder::new(dev1), options).unwrap();
         let leaf0_orig = vec![0x11u8; 20 * BS];
         let cold_orig = vec![0x77u8; BS];

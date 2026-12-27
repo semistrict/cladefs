@@ -70,7 +70,7 @@ This relies on unique committed origins, a consistent listing and no revival of 
 The collector groups references by cell and segment.
 Reader admission also checks the epoch.
 The writer lists `refs/` too, when it relocates and when it [deletes its own dead data](writer-inline-cleanup.md).
-Relocation only copies: if it misses a pin, it wastes a copy and loses nothing.
+Relocation deletes nothing: if it misses a pin, it writes blocks again for nothing and loses nothing.
 Normal retention of checkpoints, segments and transitive parents applies.
 
 ## Expiration and cleanup

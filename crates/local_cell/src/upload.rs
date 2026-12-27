@@ -284,9 +284,9 @@ pub struct Options {
     /// copying out a segment's worth each.
     pub filling_wait: Duration,
     /// cladefs: what its relocation rounds read through, the host's fetchers' budget and memory, if
-    /// it has them, with its [`Options::cache`]: so that their GETs, the tails they keep and the
+    /// it has them, into its [`Options::cache`]: so that their GETs, the tails they keep and the
     /// parts they fetch are the host's, governed and shared (Codex's reviews of fa1912379 and
-    /// 10149e8e3). Else each round's own ([`relocations`]).
+    /// 10149e8e3). Else the block device reads what they chose from the bucket.
     pub fetching: Option<Fetching>,
     /// cladefs: whether its checkpoint rounds relocate out of the cell's sparse segments
     /// ([`relocations`], doc-27), the only way they shrink: always, but where a caller runs the
@@ -1403,9 +1403,9 @@ struct UploadLoop {
     /// Persistent open-segment close interval timer: survives upload/ack completions so steady
     /// upload traffic never starves or resets the open-segment close cadence.
     interval_wait: Option<BoxFuture<'static, ()>>,
-    /// cladefs: the relocation round under way, if one is, with what it was allowed; what the
-    /// next may copy; and the keys the states the cell keeps read (doc-27, board 6214).
-    relocating: Option<(u64, Round)>,
+    /// cladefs: the relocation round under way, if one is; what the next may choose; and the keys
+    /// the states the cell keeps read (doc-27, board 6214).
+    relocating: Option<Round>,
     relocate_wanted: bool,
     cleanup_wanted: bool,
     take_leftovers_wanted: bool,
@@ -2180,19 +2180,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
             let run_relocate = do_relocate && !pressed;
             if run_relocate || do_cleanup {
-                let allowance = if run_relocate { state.credit.take() } else { 0 };
+                state.credit.spent(self.cell().unwanted().spent());
                 let mode = relocations::RoundMode {
-                    relocate: run_relocate,
+                    allowance: if run_relocate { state.credit.allowance() } else { 0 },
                     inline_cleanup: do_cleanup,
                     take_leftovers,
                 };
-                let round = self.relocating(
-                    writer.clone(),
-                    (bucket.clone(), state.pins.clone()),
-                    allowance,
-                    mode,
-                );
-                state.relocating = Some((allowance, round));
+                let of = (bucket.clone(), state.pins.clone());
+                state.relocating = Some(self.relocating(writer.clone(), of, mode));
             }
         }
         if state.interval_wait.is_none() && !state.close && !stop {
@@ -2227,11 +2222,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             {
                 return Poll::Ready(Happened::GatherRetry);
             }
-            if let Some((allowance, round)) = state.relocating.as_mut()
+            if let Some(round) = state.relocating.as_mut()
                 && let Poll::Ready(ended) = round.poll_unpin(cx)
             {
                 let ended = ended.unwrap_or_else(|_| Err(anyhow::anyhow!("its task dropped")));
-                return Poll::Ready(Happened::Relocated(*allowance, ended));
+                return Poll::Ready(Happened::Relocated(ended));
             }
             if watch_closed && let Poll::Ready(()) = segment_ready.as_mut().poll(cx) {
                 return Poll::Ready(Happened::SegmentReady);
@@ -2361,14 +2356,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 state.slots.state_work = None;
                 done.map_err(Failure::from)
             }
-            Happened::Relocated(allowance, ended) => {
+            Happened::Relocated(ended) => {
                 state.relocating = None;
                 self.relocation.lock().unwrap().take();
                 if let Err(err) = &ended {
                     log::warn!("cladefs: relocating cell {}: {err:#}", writer.cell());
                 }
-                // What it committed counts, failing after or not.
-                state.credit.spent(allowance, relocations::relocated(&ended).bytes);
                 Ok(())
             }
         }
@@ -2461,38 +2454,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         .boxed()
     }
 
-    /// cladefs: a relocation round over its cell, `writer`'s, of `allowance` bytes at most
-    /// ([`relocations::round`]), within the host's uploads' budget: how it ended. A task of its
-    /// own, as its spawn runs its keeper, not polled by the run: it waits for the cell's commits,
-    /// which may wait for what the run does meanwhile, a commit's upload for its gather (Codex's
-    /// review of d33a6c360). A failure fails nothing but the round.
+    /// cladefs: a relocation round over its cell, `writer`'s ([`relocations::round`]): how it
+    /// ended. A task of its own, as its spawn runs its keeper, not polled by the run. A failure
+    /// fails nothing but the round.
     fn relocating(
         &self,
         writer: Arc<Writer<B>>,
         (bucket, pins): (Arc<B>, Arc<relocations::Pins>),
-        allowance: u64,
         mode: relocations::RoundMode,
     ) -> Round {
-        let (cell, uploads) = (self.cell().clone(), self.uploads.clone());
-        let (fetching, cache) = (self.options.fetching.clone(), self.options.cache.clone());
-        let host = self.host.clone();
+        let (cell, host) = (self.cell().clone(), self.host.clone());
+        let reading = self.options.fetching.clone().zip(self.options.cache.clone());
         let (ended, round) = futures::channel::oneshot::channel();
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         let (done, gone) = futures::channel::oneshot::channel::<()>();
         *self.relocation.lock().unwrap() = Some((abort, gone));
         let ending = async move {
             fail::fail_point!("upload::relocating", |_| Err(anyhow::anyhow!("failpoint")));
-            let budgets = relocations::Budgets { uploads: &uploads, fetching, cache };
-            relocations::round(
-                &cell,
-                &writer,
-                (&bucket, budgets),
-                &pins,
-                host.as_ref(),
-                allowance,
-                mode,
-            )
-            .await
+            relocations::round(&cell, &writer, (&bucket, reading), &pins, host.as_ref(), mode).await
         };
         let ending = futures::future::Abortable::new(ending, registration);
         let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
@@ -3385,14 +3364,14 @@ impl Uploading {
 }
 
 /// cladefs: a relocation round under way, its task's, as it ends ([`Shared::relocating`]).
-type Round = futures::channel::oneshot::Receiver<anyhow::Result<crate::Relocated>>;
+type Round = futures::channel::oneshot::Receiver<anyhow::Result<()>>;
 
 /// cladefs: what the uploader's run waits on that happened first.
 enum Happened {
     /// An in-flight upload finished (in any order, avoiding head-of-line blocking).
     Uploaded(Result<(), bucket_cell::Error>),
-    /// cladefs: the relocation round under way, given what it was allowed, is done: how it ended.
-    Relocated(u64, anyhow::Result<crate::Relocated>),
+    /// cladefs: the relocation round under way is done: how it ended.
+    Relocated(anyhow::Result<()>),
     /// The head acknowledgement under way finished, through the segment it returns.
     Acknowledged(Result<Option<u64>, bucket_cell::Error>),
     /// The background checkpoint upload finished.

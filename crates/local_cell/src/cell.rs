@@ -333,6 +333,8 @@ pub struct LocalCell<D: Dir> {
     /// Per-segment active read pins for ephemeral cells and punched bucket-backed cells so
     /// hole punches defer on segments with in-flight located reads (board 15828, board 17310).
     punch_pins: Arc<PunchPins>,
+    /// cladefs: what its relocation rounds would have emptied (doc-27).
+    unwanted: std::sync::Mutex<crate::relocations::Unwanted>,
     /// True when this cell is bucket-backed, enabling local `Encryption::Sectors` framing + `local-punch` EBS hole-punching (board 17310).
     local_punch_enabled: bool,
     /// Persistent `local-punch` state tracking dead extents punched out of closed un-uploaded
@@ -1099,6 +1101,7 @@ impl<D: Dir> LocalCell<D> {
             ephemeral: ephemeral.map(std::sync::Mutex::new),
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
             punch_pins,
+            unwanted: Default::default(),
             local_punch_enabled,
             local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
@@ -1134,35 +1137,6 @@ impl Places for Local {
     fn free(&mut self, extent: ExtentId) {
         self.extents.remove(&extent);
     }
-}
-
-/// cladefs: what a relocation did ([`LocalCell::relocate`]): the bytes it relocated, and the
-/// commit that names them where they went, if it relocated any: one that changes nothing the
-/// guest reads, its state the commit's before it but where they are (doc-27).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Relocated {
-    pub bytes: u64,
-    pub commit: Option<u64>,
-}
-
-/// cladefs: a relocation that failed after it relocated what it says ([`LocalCell::relocate`]),
-/// committed: the context of its error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PartlyRelocated(pub Relocated);
-
-impl std::fmt::Display for PartlyRelocated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "relocating, {} bytes relocated", self.0.bytes)
-    }
-}
-
-/// cladefs: an extent of a cell's own segments in the bucket, read by its writer to relocate it
-/// ([`LocalCell::relocate`], doc-27): where it was read, and its bytes, as the guest reads them.
-#[derive(Clone, Debug)]
-pub struct Relocating {
-    pub extent: ExtentId,
-    pub from: Location,
-    pub data: bucket_cell::fetch::ReadChunks,
 }
 
 fn bucket_layout_format(
@@ -1346,7 +1320,7 @@ impl<D: Dir> LocalCell<D> {
     /// acknowledgement naming the segment names in the cell's head (doc-18, TASK-476). Its segment
     /// closes at the commit, which commits nothing of the guest's: what it has open stays open,
     /// unsealed, and what it changed since its last commit (frees, a root, a capacity) stays for
-    /// its next, as a relocation's commit leaves them (boards 14745, 14746). If `quiescent`, the
+    /// its next (boards 14745, 14746). If `quiescent`, the
     /// cell must be at rest, nothing changed since its last commit ([`LocalCell::at_rest`]), so
     /// that the version holds all its guest wrote, as a VM snapshot's must: refused otherwise
     /// ([`NotQuiescent`]), as is any while the guest filled a segment since its last commit, whose
@@ -2279,26 +2253,30 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.state()?.extents.coalescable_small(pinned))
     }
 
-    /// cladefs: how many bytes a relocation now would take ([`LocalCell::relocate`]): what the open
-    /// segment has room for, none while the guest has filled a segment since its last commit or a
-    /// run of an extent it has open ends where a copy would go, as a relocation then relocates
-    /// nothing: what a round reads no more than (the verifying review of d33a6c360).
-    pub fn relocation_room(&self) -> Result<u64, Error> {
-        let state = self.state()?;
-        if state.segments.has_full() || self.run_goes_on(&state) {
-            return Ok(0);
-        }
-        let open = state.segments.len(state.segments.open_segment());
-        Ok(self.options.segment_limit().saturating_sub(open))
-    }
-
     /// cladefs: the extents the cell holds in each of its segments in the bucket `keys` names,
-    /// where they are, by offset: what its writer reads to relocate out of them (doc-27).
+    /// where they are, by offset: what its writer would have emptied (doc-27).
     pub fn held_in(
         &self,
         keys: &HashSet<String>,
     ) -> Result<HashMap<String, Vec<(ExtentId, Location)>>, Error> {
         Ok(self.state()?.extents.held_in(keys))
+    }
+
+    /// cladefs: takes extents its relocation rounds chose that the cell holds still: `most` bytes
+    /// of them, or one, passing over those `but` says. The block device over it writes their live
+    /// blocks again and frees them, or leaves them for a later round to choose again.
+    pub fn take_unwanted(
+        &self,
+        most: u64,
+        but: &dyn Fn(&ExtentId) -> bool,
+    ) -> Vec<(ExtentId, u64)> {
+        // A failed cell's are none: whoever asks finds it failed at its next request.
+        let held = |extent: &ExtentId| matches!(self.extent(*extent), Ok(Some((_, false))));
+        self.unwanted().take(most, |extent| but(extent) || !held(extent))
+    }
+
+    pub(crate) fn unwanted(&self) -> std::sync::MutexGuard<'_, crate::relocations::Unwanted> {
+        self.unwanted.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn usage(&self) -> Result<Usage, Error> {

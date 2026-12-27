@@ -413,6 +413,27 @@ impl Disk {
         self.attached.ordered_slots(slots)
     }
 
+    /// Writes `data` at `offset`.
+    fn write_at(&mut self, offset: usize, data: &[u8]) {
+        assert!(offset + data.len() <= SIZE);
+        // SAFETY: As in [`Self::write`], within the window by the check above.
+        unsafe {
+            let to = (self.window.base_of(DISK) + offset) as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+        }
+    }
+
+    fn read_at(&self, offset: usize, len: usize) -> Vec<u8> {
+        assert!(offset + len <= SIZE);
+        let mut data = vec![0; len];
+        // SAFETY: As in [`Self::check`], within the window by the check above.
+        unsafe {
+            let from = (self.window.base_of(DISK) + offset) as *const u8;
+            std::ptr::copy_nonoverlapping(from, data.as_mut_ptr(), len);
+        }
+        data
+    }
+
     pub fn uploaded(&mut self) -> Result<(), Failure> {
         self.attached.commit(doc4::VIRTIO_EXTENT_COMMIT_UPLOADED, &[])
     }
@@ -546,4 +567,110 @@ fn a_window_let_go_is_not_judged() {
     disk.socket.shutdown(std::net::Shutdown::Both).unwrap();
     disk.maps.join().unwrap();
     disk.backend.join().unwrap().unwrap();
+}
+
+/// Board 20034: a disk whose every commit writes some pages over and over and a few hardly ever,
+/// so that each segment of its cell keeps some of the latter: the cell has its image relocate them,
+/// as the guest writes on and reads through its window what is relocated under it. The bucket holds
+/// about what is live, and the guest finds what it wrote, there and attached cold.
+#[test]
+fn a_disk_written_over_is_compacted_under_its_guest() {
+    const PAGES: usize = 1024;
+    const HOT_EVERY: usize = 16;
+    const COMMITS: usize = 400;
+    // The segments a checkpoint, and so a round, comes after.
+    const ROUND: usize = 64;
+    // Twice what is live, and four rounds' last commits, a few pages each. Not the segments of the
+    // commits before, each with some pages live, 20 MiB and more.
+    const MOST: usize = 2 * PAGES + 4 * ROUND * 3;
+    super::host();
+    let ps = super::page_size() as usize;
+    assert!(PAGES * ps <= SIZE);
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::new(dir.path(), 64 << 20);
+    let mut seeds: Vec<u64> = (0..PAGES as u64).collect();
+    let image =
+        |seeds: &[u64]| -> Vec<u8> { seeds.iter().flat_map(|seed| noise(*seed, ps)).collect() };
+    disk.write_at(0, &image(&seeds));
+    let dirty = |pages: &[usize]| -> Vec<u8> {
+        let run = |page: &usize| doc4::DirtyRun {
+            offset: ((page * ps) as u64).to_le(),
+            len: (ps as u64).to_le(),
+        };
+        pages.iter().flat_map(|page| run(page).as_bytes().to_vec()).collect()
+    };
+    let daemon = crate::Daemon::process();
+    // Uploaded each, a segment of its own, by a sync of the cell: a commit that asks for it names no
+    // pages, so it writes the whole image again, and leaves nothing to relocate. The daemon answers
+    // it queued, which the sync leaves out (board 20313): so it waits until the cell has it.
+    let open = daemon.table.instance(&crate::cells::cell_dir_key(&disk.path)).unwrap();
+    let commit_uploaded = |disk: &mut Disk, pages: &[usize]| {
+        let before = open.root().unwrap();
+        disk.attached.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, &dirty(pages)).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while open.root().unwrap() == before {
+            assert!(std::time::Instant::now() < until, "a commit never reached its cell");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        daemon.block_on(crate::cells::sync(daemon, disk.path.clone())).unwrap();
+    };
+    let every: Vec<usize> = (0..PAGES).collect();
+    for pages in every.chunks(64) {
+        commit_uploaded(&mut disk, pages);
+    }
+
+    let relocated = local_cell::written().relocated;
+    let mut cold = every.iter().copied().filter(|page| !page.is_multiple_of(HOT_EVERY)).cycle();
+    for commit in 0..COMMITS {
+        // Three of sixteen pages: more than the eighth under which the image itself would find the
+        // extent sparse.
+        let hot = (0..13).map(|nth| (commit * 13 + nth) % (PAGES / HOT_EVERY) * HOT_EVERY);
+        let mut pages: Vec<usize> = hot.chain(cold.by_ref().take(3)).collect();
+        pages.sort();
+        for &page in &pages {
+            seeds[page] = (PAGES * (commit + 1) + page) as u64;
+            disk.write_at(page * ps, &noise(seeds[page], ps));
+        }
+        commit_uploaded(&mut disk, &pages);
+        if commit % 50 == 49 {
+            assert!(disk.read_at(0, PAGES * ps) == image(&seeds), "after commit {commit}");
+        }
+    }
+    // Then a hot page a commit, so that what awaits a round is small whatever the segments are, a
+    // round's at a time: what one empties, the next deletes. They run beside the commits, and on a
+    // busy host behind them, so what each comes to is waited for.
+    let cell = cladefs_core::CellId { tenant: 0, id: disk.cell() };
+    let held = || {
+        daemon.block_on(async {
+            let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+            bucket_cell::collector::collect_cell(&*bucket, cell, 81).await.unwrap();
+            let objects = bucket_cell::bucket::list(&*bucket, &cell.prefix()).await.unwrap();
+            objects.iter().map(|object| object.size).sum::<u64>()
+        })
+    };
+    let most = (MOST * ps) as u64;
+    let mut commits = COMMITS..COMMITS + 12 * ROUND;
+    loop {
+        for commit in commits.by_ref().take(ROUND) {
+            let page = commit % (PAGES / HOT_EVERY) * HOT_EVERY;
+            seeds[page] = (PAGES * (commit + 1) + page) as u64;
+            disk.write_at(page * ps, &noise(seeds[page], ps));
+            commit_uploaded(&mut disk, &[page]);
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while held() > most && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let held = held();
+        if held <= most {
+            break;
+        }
+        assert!(!commits.is_empty(), "{held} bytes held of a {} byte image", PAGES * ps);
+    }
+    assert!(local_cell::written().relocated > relocated, "nothing was relocated");
+
+    drop(open);
+    let disk = disk.cold();
+    assert!(disk.read_at(0, PAGES * ps) == image(&seeds), "attached cold");
+    disk.finish();
 }

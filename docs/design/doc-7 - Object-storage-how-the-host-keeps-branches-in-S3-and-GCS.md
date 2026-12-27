@@ -264,7 +264,7 @@ Each part has its failure:
 
 - mid-take, the newest state may be a late one of the writer displaced, naming a version shared or dropped that the taker does not carry (rule `states_trusted`);
 - a take that lands between the two reads hides in the same way (rules `collector_reread`, `reread_after_listing`);
-- segments past the newest state's end do not count, even if they landed: one may relocate an extent that the state still reads where it was (rule `collector_to_state_end`).
+- segments past the newest state's end do not count, even if they landed: one may free an extent that the state still reads (rule `collector_to_state_end`).
 
 A reader that finds a take mid-way waits a little and tries again, then gives up (`Raced`).
 
@@ -317,9 +317,19 @@ Opening on another host is the same with no log.
 
 **Relocation.**
 Compaction is a writer's, never the collector's.
-At a checkpoint the writer copies the live extents out of its own segments that are less than half live, into its open segment, by a commit like any other.
-A round copies no more than the cell uploaded of its own since the last, 128 MiB at most, and nothing while the disk is under pressure: it doubles a cell's uploads at worst.
-Extents inherited from a parent are not copied.
+At a checkpoint the writer picks its own segments that are less than half live, and its small ones once it has many, but none that a version or a fork reads.
+It reads their extents into the host's cache, and lists them as unwanted.
+The block device over the cell takes some of them at each flush that writes its tree, 1 MiB at most, as only it knows which of their blocks are live.
+It writes those again and frees the extents, just as it does those it finds sparse itself.
+The segments they were in are then dead, as any whose extents are freed.
+The cell copies nothing: an extent is freed, or stays where it was written.
+A round picks no more than the cell uploaded of its own, 128 MiB at most, and nothing while the disk is under pressure: it doubles a cell's uploads at worst, but for the tree's nodes.
+It takes small segments only once its budget covers them all, or 8 MiB of them: a few cost more in nodes than they hold, and would use up what the others need.
+Extents inherited from a parent are not relocated.
+What an idle cell's last round picked stays until its next flush.
+
+Builds before 2026-12-28 had the cell copy whole extents, by a commit that moved them.
+Such commits are still read, and a reader whose object is gone still looks its extent up again, as such a build may be the cell's writer.
 
 ### Memory
 

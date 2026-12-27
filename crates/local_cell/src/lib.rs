@@ -208,7 +208,7 @@ pub mod upload;
 mod uploads;
 mod wal;
 mod written;
-pub use written::{Written, relocations_committed, written};
+pub use written::{Written, written};
 
 pub use bucket_cell::cell::Kind;
 pub use cached::{CachedDir, CachedFile};
@@ -217,9 +217,9 @@ pub use cell::UNKEPT_DEK;
 pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
-    NoSpace, NotQuiescent, Opening, Options, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering,
-    Relocated, Relocating, SpentExtent, TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write,
-    WriteBehind, WriteCommitPhase, WriteCommitResult,
+    NoSpace, NotQuiescent, Opening, Options, PROMOTING_MARKER, Parent, Recovering, SpentExtent,
+    TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
+    WriteCommitResult,
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,

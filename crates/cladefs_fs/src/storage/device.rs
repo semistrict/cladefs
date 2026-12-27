@@ -390,6 +390,10 @@ impl Device for OpenCellDevice {
         Box::pin(async move { Ok(Some(self.cell.live_extents_since(since).map_err(Error::new)?)) })
     }
 
+    fn take_unwanted(&self, most: u64, but: &dyn Fn(&ExtentId) -> bool) -> Vec<(ExtentId, u64)> {
+        self.cell.take_unwanted(most, but)
+    }
+
     fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
         Box::pin(async move { self.cell.free(extent).map_err(Error::new) })
     }

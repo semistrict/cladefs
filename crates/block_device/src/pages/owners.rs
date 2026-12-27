@@ -256,6 +256,24 @@ impl Pages {
         Ok(extents)
     }
 
+    /// Whether the delta journal names `extent`.
+    pub fn journals(&self, extent: &ExtentId) -> bool {
+        self.journal.entries.iter().any(|entry| entry.extent == *extent)
+    }
+
+    /// Has the next plan write again what is live in `unwanted`, extents of the bytes given that the
+    /// device holds, as in one left sparse. If their owners can't be read, they stay as they are,
+    /// rather than fail the commit: nothing is lost, and the device asks again.
+    pub async fn empty(&mut self, device: &dyn Device, unwanted: Vec<(ExtentId, u64)>) {
+        let block_size = self.block_size();
+        let blocks = |(extent, len)| Some((extent, format::blocks_within(len, block_size)?));
+        let unwanted: Vec<_> = unwanted.into_iter().filter_map(blocks).collect();
+        match self.owners.load(device, block_size, unwanted.iter().copied()).await {
+            Ok(()) => self.pending_sparse.extend(unwanted),
+            Err(error) => log::warn!("block_device: not emptying {unwanted:?}: {error:#}"),
+        }
+    }
+
     pub(super) async fn compact_sparse(
         &mut self,
         device: &dyn Device,

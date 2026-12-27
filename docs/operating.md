@@ -1326,7 +1326,7 @@ Another name for the same origin can keep all the data (`origin_kept` is true).
 
 A segment with even one surviving extent stays whole.
 `compaction_logical_bytes` is the newly dead payload in those segments.
-Only a writer relocating the surviving extents can make that space collectible while they live.
+Only the cell's writer can make that space collectible, by relocation: writing what is live in the surviving extents again, and freeing them.
 `recovery_only_logical_bytes` needs a later checkpoint instead.
 These logical counts cannot predict compressed sizes or be added to physical savings.
 

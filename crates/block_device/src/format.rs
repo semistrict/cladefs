@@ -179,6 +179,24 @@ pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
     (bytes <= MAX_OWNERS_BYTES).then_some(bytes)
 }
 
+/// The blocks an extent of `len` bytes holds if its owners follow them, as [`owner_blocks`] has
+/// it: no two counts of blocks make as many bytes.
+pub(crate) fn blocks_within(len: u64, block_size: usize) -> Option<u32> {
+    // None: longer than any extent is.
+    let total = u32::try_from(len / block_size as u64).ok()?;
+    let with_owners = |blocks: u32| blocks.saturating_add(owner_blocks(blocks, block_size));
+    let (mut fits, mut over) = (0, total.min(MAX_EXTENT_BLOCKS) + 1);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        match with_owners(middle) <= total {
+            true => fits = middle,
+            false => over = middle,
+        }
+    }
+    let whole = len.is_multiple_of(block_size as u64) && with_owners(fits) == total;
+    (fits > 0 && whole).then_some(fits)
+}
+
 /// `owners`' list, padded to whole blocks of `block_size`, stamped with `FORMAT.current`.
 pub(crate) fn encode_owners(owners: &[Owner], block_size: usize) -> Vec<u8> {
     let count = u32::try_from(owners.len()).expect("an extent's blocks number a u32");

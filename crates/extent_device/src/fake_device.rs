@@ -408,6 +408,7 @@ const MOST_TURNS: u32 = 16;
 ///   for writes in flight and keeps others out until it answers, and no one is told an extent is
 ///   open from when it starts: the store would have those fall on either side of it, a write's
 ///   requests on both.
+/// - It would have any of its sealed extents emptied (`Device::take_unwanted`), at any commit.
 struct Awkward {
     rng: Mutex<StdRng>,
     /// Held by the seal in flight.
@@ -1041,6 +1042,22 @@ impl Device for FakeDevice {
             }
             results
         })
+    }
+
+    fn take_unwanted(&self, most: u64, but: &dyn Fn(&ExtentId) -> bool) -> Vec<(ExtentId, u64)> {
+        let Some(awkward) = &self.awkward else { return Vec::new() };
+        let inner = self.inner.lock();
+        let sealed = inner.extents.iter().filter(|(extent, _)| !inner.open.contains(extent));
+        let mut held: Vec<_> = sealed.map(|(extent, data)| (*extent, data.len() as u64)).collect();
+        held.sort_unstable();
+        let mut rng = awkward.rng.lock();
+        held.retain(|(extent, _)| rng.random_ratio(1, 8) && !but(extent));
+        let mut bytes = 0;
+        held.retain(|(_, len)| {
+            bytes += len;
+            bytes <= most
+        });
+        held
     }
 
     fn is_open(&self, extent: ExtentId) -> bool {

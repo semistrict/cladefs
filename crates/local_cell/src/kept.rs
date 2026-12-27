@@ -24,8 +24,8 @@ pub(crate) struct Kept {
 /// cladefs: the epoch a free is kept as freed by until the commit that makes it numbers it
 /// ([`KeptExtents::freed_by`]): one past every commit, so that no trim, which goes by the commits
 /// published, nor the uploader's release, which goes by those acknowledged, lets it go first. Not
-/// the next commit's number: a commit made between that makes no free, a relocation's (doc-27) or
-/// a resize's, would take it.
+/// the next commit's number: a commit made between that makes no free, a resize's or a
+/// version's, would take it.
 pub(crate) const PENDING: u64 = u64::MAX;
 
 /// The extents kept, by ID, and by the commits that freed them.
