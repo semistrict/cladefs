@@ -132,7 +132,9 @@ impl State {
     /// Whether an abort of `id` overtook its start, asked at `asked`, or may have. Under the cell's
     /// `taking`, which an abort holds as it is noted.
     fn overtaken(&self, id: &handover::Id, asked: Instant) -> bool {
-        asked.elapsed() >= ABORTED_KEPT || self.aborted.lock().unwrap().contains_key(id)
+        // Held over both, or an abort could be forgotten between them.
+        let aborted = self.aborted.lock().unwrap();
+        asked.elapsed() >= ABORTED_KEPT || aborted.contains_key(id)
     }
 
     fn forget_aborted(&self) {
