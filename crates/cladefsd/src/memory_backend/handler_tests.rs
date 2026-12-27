@@ -1672,59 +1672,54 @@ mod uffd_eagain_tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("installing"), "{err}");
-        // One no fault waits for is left to what the VM process mapped there since.
-        let ahead = InstallOptions {
-            refetch: RefetchPolicy::PresentOnly,
-            wake: WakePolicy::DontWake,
-            write_protect: false,
-            stale_fallback: false,
-            ahead: true,
+
+        // 4. Pages no fault waits for (`ahead`) neither end the VM nor hold it up.
+        let mut install = |regions: &[Region], uffd: &FakeUffd, page: u64, count: u64, ahead| {
+            faults::install_inner_on(
+                regions,
+                daemon.runtime().handle(),
+                uffd,
+                &mut pending_split,
+                &mut never_stop,
+                0,
+                page * ps,
+                count * ps,
+                InstallOptions {
+                    refetch: RefetchPolicy::PresentOnly,
+                    wake: WakePolicy::DontWake,
+                    write_protect: false,
+                    stale_fallback: false,
+                    ahead,
+                },
+            )
         };
-        let missing = faults::install_inner_on(
-            &regions,
-            daemon.runtime().handle(),
-            &fake_unmapped,
-            &mut pending_split,
-            &mut never_stop,
-            0,
-            0,
-            2 * ps,
-            ahead,
-        )
-        .unwrap();
-        assert_eq!(missing, None);
-        let installed: Vec<u64> = fake_unmapped.state().pages.keys().copied().collect();
-        assert_eq!(installed, [base + ps]);
-        // Nor does one the host has no memory to bring back from swap end the VM, unless a fault
-        // waits for it: page 2's fault is answered, and page 1 fails.
+        let installed = |uffd: &FakeUffd| -> Vec<u64> {
+            uffd.state().pages.keys().map(|address| (address - base) / ps).collect()
+        };
+        // One is left to what the VM process mapped there since.
+        assert_eq!(install(&regions, &fake_unmapped, 0, 2, true).unwrap(), None);
+        assert_eq!(installed(&fake_unmapped), [1]);
+        // The host has no memory to bring page 1 back from swap: page 2's fault, answered before,
+        // stays so, and one that waits for page 1 fails.
         for errno in [libc::ENOMEM, libc::EFAULT] {
             let fake_swapped = FakeUffd::new(ps);
             fake_swapped.state().failing.insert(base + ps, errno);
-            let mut install = |page: u64, count: u64, ahead: bool| {
-                faults::install_inner_on(
-                    &regions,
-                    daemon.runtime().handle(),
-                    &fake_swapped,
-                    &mut pending_split,
-                    &mut never_stop,
-                    0,
-                    page * ps,
-                    count * ps,
-                    InstallOptions {
-                        refetch: RefetchPolicy::PresentOnly,
-                        wake: WakePolicy::DontWake,
-                        write_protect: false,
-                        stale_fallback: false,
-                        ahead,
-                    },
-                )
-            };
-            assert_eq!(install(2, 1, false).unwrap(), None);
-            assert_eq!(install(0, 4, true).unwrap(), None);
-            install(1, 1, false).unwrap_err();
-            let installed: Vec<u64> = fake_swapped.state().pages.keys().copied().collect();
-            assert_eq!(installed, [base, base + 2 * ps], "errno {errno}");
+            assert_eq!(install(&regions, &fake_swapped, 2, 1, false).unwrap(), None);
+            assert_eq!(install(&regions, &fake_swapped, 0, 4, true).unwrap(), None);
+            install(&regions, &fake_swapped, 1, 1, false).unwrap_err();
+            assert_eq!(installed(&fake_swapped), [0, 2], "errno {errno}");
         }
+        // The process's mappings change: no wait for that to end, nor an event read here.
+        let fake_changing = FakeUffd::new(ps);
+        fake_changing.state().mmap_changing = 1;
+        fake_changing.state().queue.push_back(Next::Event);
+        assert_eq!(install(&regions, &fake_changing, 0, 4, true).unwrap(), None);
+        assert_eq!(fake_changing.state().calls.len(), 1);
+        assert_eq!(fake_changing.state().queue.len(), 1);
+        // Not where the VM maps it: nothing is copied into the VM.
+        let fake_moved = FakeUffd::new(ps);
+        assert_eq!(install(&regions_copy, &fake_moved, 0, 4, true).unwrap(), None);
+        assert!(fake_moved.state().calls.is_empty());
 
         cached.unplace(0..pages_total);
         drop(regions);

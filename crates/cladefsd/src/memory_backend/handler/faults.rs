@@ -32,9 +32,10 @@ pub(super) struct InstallOptions {
     pub(super) wake: WakePolicy,
     pub(super) write_protect: bool,
     pub(super) stale_fallback: bool,
-    /// No fault waits for these pages, so that none of them ends the VM: one whose mapping the VM
-    /// process has replaced since is left to it, and the rest are given up at one the host has no
-    /// memory to bring back from swap.
+    /// No fault waits for these pages, so that none of them ends the VM, nor holds up the fault
+    /// they come with: one whose mapping the VM process has replaced since is left to it. The rest
+    /// are given up at one the host has no memory to bring back from swap, at one that would have
+    /// to be copied, and while the process's mappings change.
     pub(super) ahead: bool,
 }
 
@@ -1103,6 +1104,7 @@ pub(super) fn install_inner_on(
                                     Ok(Step::Advance(copied))
                                 }
                             }
+                            Ok(uffd::FillOutcome::Again { .. }) if opts.ahead => Ok(Step::GiveUp),
                             Ok(uffd::FillOutcome::Again { .. }) => Ok(Step::RetryAfterEvents),
                             Ok(uffd::FillOutcome::Exists) => Ok(Step::Exists(address)),
                             Err(err)
@@ -1125,6 +1127,8 @@ pub(super) fn install_inner_on(
                             }
                             Err(err) => Err(err),
                         }
+                    } else if opts.ahead {
+                        Ok(Step::GiveUp)
                     } else {
                         let mut bytes = vec![0; ps as usize];
                         present
