@@ -73,6 +73,20 @@ class CellsPerHost(unittest.TestCase):
             "cells-per-host: cells-per-host-soak: failed after it held 17 VMs: its log says of what\n",
         )
 
+    def test_a_failed_case_says_that_its_host_was_starved(self):
+        starved = "starved: for 200 s in all, the machine under this host gave others more"
+        log = LOG[:LOG.index("cells-per-host: held=")] + f"cells-per-host: {starved}\n"
+        results = results_with({"cells-per-host-soak": log})
+        ran = subprocess.run(
+            [sys.executable, script.SCRIPTS / "cells-per-host.py", "--case", "cells-per-host-soak",
+             results], capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 1)
+        self.assertEqual(
+            ran.stderr,
+            "cells-per-host: cells-per-host-soak: said no end: it failed or never ran\n"
+            f"cells-per-host: cells-per-host-soak: {starved}\n",
+        )
+
     def test_a_run_fails_on_a_case_below_its_floor_or_without_an_end(self):
         results = results_with({
             "cells-per-host-dax": LOG.replace(

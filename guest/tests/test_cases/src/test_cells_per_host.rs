@@ -44,7 +44,8 @@
 //!
 //! A VM exiting unexpectedly, hanging up, going silent for [`SILENT_SECS`], failing to become ready
 //! within `CLADEFS_CELLS_READY_SECS` (default 120) or to stop within [`TURN_SECS`] of being told
-//! to, or the daemon letting a VM process go is a bug (test failure), never a limit.
+//! to, or the daemon letting a VM process go is a bug (test failure), never a limit. A case that
+//! failed while its host was denied CPU time says so too (`stolen`).
 //!
 //! In `cells-per-host-dax-zygote` (board 7084), only one zygote VM boots on a fork of the base,
 //! warms its probes, signals `"ready-to-snap"`, and is paused and snapshotted via `persist_memory`
@@ -60,6 +61,8 @@ use macros::{guest, host};
 
 #[host]
 mod soak;
+#[host]
+mod stolen;
 mod work;
 
 pub struct TestCellsPerHost {
@@ -99,6 +102,7 @@ const REFUSALS: usize = 4;
 const CHURN: u64 = 32 << 20;
 
 /// How often the VMs of a soak run their probes: seldom enough that one asleep goes cold.
+#[cfg_attr(feature = "host", allow(dead_code))]
 const SOAK_PROBE_SECS: u64 = 10;
 
 /// How long a ready guest may stay silent before the case fails it as hung, whether it spoke again
@@ -1415,11 +1419,16 @@ mod host {
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
             let mut measured = Measured::new(&test_setup.test_case);
+            let stolen = stolen::Watch::start()?;
             let ran = self.run(&test_setup, &mut measured);
             if let Err(err) = &ran {
                 eprintln!("{err:#}");
                 if !measured.has_failed() {
                     measured.failed("error", format!("{err:#}"));
+                }
+                if let Some(starved) = stolen.starved() {
+                    eprintln!("cells-per-host: {starved}");
+                    measured.failed("starved", starved);
                 }
             }
             if let Err(err) = measured.save() {

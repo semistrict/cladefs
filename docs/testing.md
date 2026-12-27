@@ -130,6 +130,7 @@ Its forked, density, profile, locks and no-fsync variants are separate cases in 
 `cells-per-host-soak` fills a host with VMs that work as sandboxes do (Python, a compiler, git, files and RAM of their own, long sleeps), then holds it full for two hours or `CLADEFS_CELLS_HOLD_SECS`.
 `cells-per-host-soak-zygote` does so with VMs restored of one snapshot, which share its RAM in the daemon's cache.
 Each fails if a VM reads back anything but what it wrote, if the governor reclaims memory in use over and over, or if the last quarter of the hold is worse than the first.
+A run that fails with `starved` was denied CPU time by the machine under its host: its VMs hang then, whatever cladefs does, so run it again where there is room.
 Run them with [scripts/full-host-soak.sh](../scripts/full-host-soak.sh), the first of which hotbed's schedule `full-host-soak` does each night, on a machine whose memory it may fill.
 
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.

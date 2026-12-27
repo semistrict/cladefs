@@ -93,6 +93,11 @@ def parse(lines):
     return steps, minutes, end
 
 
+def starved(lines):
+    """What a failed case's log `lines` say of a host denied its CPU time (stolen.rs)."""
+    return [line[line.find(PREFIX) + len(PREFIX):].strip() for line in lines if f"{PREFIX}starved: " in line]
+
+
 def summary(steps, end):
     """What a case's `steps` and `end` say: its end, with its last held step's memory per VM and
     probes' p99, that of the step whose VMs are those it held and that was past no budget."""
@@ -182,13 +187,15 @@ def main(argv):
         if case not in CASES or not count.isdigit():
             parser.error(f"--floor is CASE=N, CASE one of {', '.join(CASES)}: not {given}")
         floors[case] = int(count)
-    cases = {}
+    cases, denied = {}, []
     for case in args.cases or RAMPS:
         logs = case_logs(args.results, case)
-        steps, minutes, end = parse(case_lines(logs[-1])) if logs else ([], [], None)
+        lines = list(case_lines(logs[-1])) if logs else []
+        steps, minutes, end = parse(lines)
+        denied += [f"{case}: {said}" for said in starved(lines)]
         cases[case] = (summary(steps, end), steps, minutes)
     sys.stdout.write(markdown(cases))
-    failed = judge(cases, floors)
+    failed = judge(cases, floors) + denied
     if args.json:
         args.json.write_text(json.dumps(
             {"cases": {case: {"summary": found, "steps": steps, "minutes": minutes}

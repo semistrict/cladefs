@@ -17,6 +17,7 @@
 //! than its first: a turn's or probe's median ([`drifted`]), or the daemon's anonymous memory.
 
 use super::host::{Cells, Heard, Host, MIB, check, percentile};
+use super::stolen::Ticks;
 use super::work::{LONGEST_SLEEP, TURNS};
 use super::{CHURN, PROBES, TURN_SECS};
 use crate::common::Measured;
@@ -73,16 +74,10 @@ impl Counted {
             let bytes = gauges.get(&format!("cladefsd_{gauge}"));
             counts.insert(name, *bytes.with_context(|| format!("the daemon has no {gauge}"))?);
         }
-        // cpu user nice system idle iowait irq softirq steal: a guest's time is in user's.
-        let stat = read("/proc/stat")?;
-        let cpu: Vec<u64> = (stat.lines().next().unwrap_or_default().split_whitespace().skip(1))
-            .map(|ticks| ticks.parse().context("/proc/stat's ticks"))
-            .collect::<anyhow::Result<_>>()?;
-        ensure!(cpu.len() >= 8, "/proc/stat's first line has {} counts", cpu.len());
-        let system = cpu[2] + cpu[5] + cpu[6];
+        let Ticks { user, system, stolen } = Ticks::now()?;
         counts.insert("system_cpu", system);
-        counts.insert("busy_cpu", cpu[0] + cpu[1] + system);
-        counts.insert("stolen_cpu", cpu[7]);
+        counts.insert("busy_cpu", user + system);
+        counts.insert("stolen_cpu", stolen);
         // Its command may hold spaces: what follows its parenthesis starts at the third field.
         let daemon = read(&format!("/proc/{}/stat", host.daemon.id()))?;
         let fields: Vec<&str> =
