@@ -329,11 +329,14 @@ def corrupt_named(fs, kind):
             struct.pack_into("<HI", buf, 0x28 + 12 + 6, 0, 0)
 
     def too_deep(buf):
-        # Its first extent becomes the one entry of an index, whose block is the extent's first.
-        start = u32(buf, 0x28 + 12 + 8)
+        # One entry of an index, whose block is the disk's, as that is checked before the depth: the
+        # first entry, or what the first extent becomes, its block the extent's first. Of all the
+        # files so changed, the kernel names the one it meets first alone.
+        if u16(buf, 0x28 + 6) == 0:
+            start = u32(buf, 0x28 + 12 + 8)
+            struct.pack_into("<IHH", buf, 0x28 + 12 + 4, start, 0, 0)
         struct.pack_into("<H", buf, 0x28 + 2, 1)
         struct.pack_into("<H", buf, 0x28 + 6, 33)
-        struct.pack_into("<IHH", buf, 0x28 + 12 + 4, start, 0, 0)
 
     changes = {
         "superblock_inodes_per_group": ("superblock", lambda b: struct.pack_into("<I", b, 0x28, 0)),
