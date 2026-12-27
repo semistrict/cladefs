@@ -308,7 +308,7 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 **Hand over**: Moving a cell's writing between hosts during live migration.
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
 A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token.
-The first cell in the group records one decision for all members.
+A hand-over is of one cell; a VM's cells move at the same time, by one each.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.
@@ -316,9 +316,9 @@ The receiving memory backend reads faulting pages from the paused source and act
 The VM manager waits for completion before retiring the source.
 
 **Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
+The manager fences scheduling and inventories each source memory cell with that VM’s writable disk and SQLite cells, each of which moves by a hand-over of its own.
 It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM.
+`FinishVmMigration` confirms one VM’s RAM and one of its cells on the destination; once each cell is confirmed, the manager can stop that source VM.
 Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
 Decommissioning the host is a separate step.
 

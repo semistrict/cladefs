@@ -267,9 +267,6 @@ pub(super) async fn boot_embedded_with_vars(
     if cleared > 0 {
         log::info!("cladefsd: cleared {cleared} cell directories a prior run left unmade");
     }
-    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
-        .await
-        .context("recovering ephemeral handover staging directories on boot")?;
 
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
     // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
@@ -329,6 +326,13 @@ pub(super) async fn boot_embedded_with_vars(
         }
         None => None,
     };
+
+    // Before anything serves, so that no opening finds a cell missing that a hand-over took; and
+    // once this host's backup store and peer address are known, by which a cell taken is freed of a
+    // backup that this host kept before it restarted.
+    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
+        .await
+        .context("settling what hand-overs left staged")?;
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board

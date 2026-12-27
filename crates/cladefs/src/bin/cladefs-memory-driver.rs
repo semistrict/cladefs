@@ -447,7 +447,7 @@ mod imp {
             }
             ("plan", &[cell, target, peer]) => {
                 let source = cell_move::incarnation(&mut daemon).await?.into_inner();
-                let moving = CellMove::new(&[parse_cell(cell)?], (source, peer), target.parse()?);
+                let moving = CellMove::new(parse_cell(cell)?, (source, peer), target.parse()?);
                 moving.allow(&mut daemon).await.context("AllowCellPreCopy")?;
                 println!("{}", moving.to_hex());
             }
