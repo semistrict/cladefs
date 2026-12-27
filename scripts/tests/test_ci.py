@@ -1647,7 +1647,7 @@ class BazelAction(unittest.TestCase):
         mock_s3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockR2)
         t = threading.Thread(target=mock_s3.serve_forever, daemon=True)
         t.start()
-        self.addCleanup(mock_s3.shutdown)
+        self.addCleanup(lambda: (mock_s3.shutdown(), mock_s3.server_close()))
 
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
@@ -1690,6 +1690,7 @@ class BazelAction(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(urllib.request.Request(f"{base}/cas/{h}", data=b"bad", method="PUT"))
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
         # 3. AC PUT uses UNSIGNED-PAYLOAD and round-trips cleanly.
         ac_h = hashlib.sha256(b"action").hexdigest()
@@ -1702,3 +1703,33 @@ class BazelAction(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(f"{base}/other/not-a-hash")
         self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
+
+    def test_ci_linux_test_runs_with_unset_extra_args(self):
+        """Steps that invoke scripts/ci-linux-test.sh without setting EXTRA_ARGS (such as
+        test-heavy's Simulator fuzz tests step) must not fail under `set -u`."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        stub = tmp / "scripts" / "test.sh"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+        stub.chmod(0o755)
+
+        runner = ROOT / "scripts" / "ci-linux-test.sh"
+        base_env = {"PATH": os.environ["PATH"], "CLADEFS_TEST_PARTS": "scripts"}
+
+        done = subprocess.run(
+            ["bash", str(runner)], cwd=tmp, env=base_env, capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast"])
+
+        done = subprocess.run(
+            ["bash", str(runner)],
+            cwd=tmp,
+            env={**base_env, "EXTRA_ARGS": "--foo --bar"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast", "--foo", "--bar"])
