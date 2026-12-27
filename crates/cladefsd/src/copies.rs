@@ -17,7 +17,8 @@ use crate::cells::{self, blocking};
 use crate::disks::{CellCopy, CopyState, DiskPool, Leftover};
 use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
-use bucket_cell::layout::Head;
+use bucket_cell::head::{self, Held};
+use bucket_cell::layout::{Head, WalPeer};
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED, unmark_on};
 use cladefs_core::{CellId, Errno, copies};
@@ -40,22 +41,31 @@ fn failed(doing: &str, cell: CellId, err: bucket_cell::Error) -> Errno {
     cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
 }
 
-async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Errno> {
-    let head = bucket_cell::head::get(bucket, cell).await;
-    head.map_err(|err| failed("reading the head of", cell, err))
+async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Held>, Errno> {
+    let read = head::read(bucket, cell).await.map_err(bucket_cell::Error::from);
+    let held = read.and_then(|read| read.into_held());
+    held.map_err(|err| failed("reading the head of", cell, err))
 }
 
 /// The directory of `cell` that its head names, if it is one of this daemon's: what a lookup asks
 /// for once a hand-over closed or brought one of them ([`crate::disks::Found::AskHead`]).
 pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathBuf>, Errno> {
     let pool = pool(d)?;
-    let head = head_of(&*daemon_bucket_on(d)?, cell).await?;
-    let Some(head) = head.filter(|head| !head.deleted()) else { return Ok(None) };
+    let found = head_of(&*daemon_bucket_on(d)?, cell).await?;
+    let Some(found) = found.filter(|found| !found.head.deleted()) else { return Ok(None) };
+    let head = &found.head;
     let named = |copy: &CellCopy| Some(copies::at(&copy.path)) == head.copy;
     match pool.copies(cell).into_iter().find(named) {
         Some(CellCopy { path, state }) => {
             if state == CopyState::Staged {
-                adopt(d, pool, cell, &path).await?;
+                match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
+                    Ok(_hold) if pool.state(cell, &path) == Some(CopyState::Staged) => {
+                        adopt(d, pool, cell, &path, &found).await?;
+                    }
+                    // Left to the hand-over that brings it, which still has it.
+                    Ok(_) | Err(Errno::EBUSY) => {}
+                    Err(err) => return Err(err),
+                }
             }
             Ok(Some(path))
         }
@@ -70,15 +80,41 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
     }
 }
 
-/// Takes the marker out of the directory at `path`, which the head names: a cell's like any other
-/// from here on. Left to the hand-over that brings it, if that still has it.
-async fn adopt(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> Result<(), Errno> {
-    match cells::hold_cell_alone_within(d, path, Duration::ZERO).await {
-        Ok(_hold) if pool.state(cell, path) == Some(CopyState::Staged) => {
-            unmark(d, pool, cell, path, STAGED).await
-        }
-        Ok(_) | Err(Errno::EBUSY) => Ok(()),
-        Err(err) => Err(err),
+/// Makes the directory at `path`, held, which a hand-over staged and `found`, the head of `cell`,
+/// names, a cell's like any other. Its marker goes last: whatever fails before is done again.
+pub(crate) async fn adopt(
+    d: &Arc<Daemon>,
+    pool: &DiskPool,
+    cell: CellId,
+    path: &Path,
+    found: &Held,
+) -> Result<(), Errno> {
+    forget_own_peer(d, cell, found).await?;
+    unmark(d, pool, cell, path, STAGED).await
+}
+
+/// Takes this host out of `found`, the head of `cell`, which a hand-over moved here, as the backup
+/// peer of its writer before, if it restarted since: a cluster of two, whose target is its source's
+/// peer. What that daemon kept went with it, and the cell's whole log is on this host's disk, checked
+/// against the source's digest. Another host's stays until the log is uploaded (review #1540 #6492),
+/// as does this host's if it restarts only later: the cell doesn't open until then (board 19672).
+pub(crate) async fn forget_own_peer(
+    d: &Arc<Daemon>,
+    cell: CellId,
+    found: &Held,
+) -> Result<(), Errno> {
+    let (Some(address), Some(store)) = (crate::peers::address_on(d), d.peer_wal_store()) else {
+        return Ok(());
+    };
+    let own = |peer: &WalPeer| peer.addr == address && peer.incarnation != store.incarnation();
+    if !found.head.wal_peer.as_ref().is_some_and(own) {
+        return Ok(());
+    }
+    let next = Head { wal_peer: None, ..found.head.clone() };
+    match head::swap(&*daemon_bucket_on(d)?, cell, found, next).await {
+        // Another wrote it since, and its backup is its own to see to.
+        Ok(_) | Err(bucket_cell::Error::Fenced) => Ok(()),
+        Err(err) => Err(failed("taking this host's own backup out of the head of", cell, err)),
     }
 }
 
@@ -233,22 +269,23 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
         staged: HandOver::of(path, STAGED).await?,
     };
     let bucket = daemon_bucket_on(d)?;
-    let head = head_of(&bucket, cell).await?;
+    let found = head_of(&bucket, cell).await?;
+    let head = found.as_ref().map(|found| &found.head);
     // After the head: a host that got the cell later than its tombstone shows as decommissioned.
-    let dead = match winner(&said, head.as_ref()) {
+    let dead = match winner(&said, head) {
         Some(host) => {
-            let origin = head.as_ref().and_then(Head::origin);
+            let origin = head.and_then(Head::origin);
             bucket_cell::lifecycle::incarnation_decommissioned(&*bucket, host, cell, origin)
                 .await
                 .map_err(|err| failed("looking for the tombstone of the host of", cell, err))?
         }
         None => false,
     };
-    match fate(copies::at(path), &said, head.as_ref(), dead) {
-        Fate::Cell => match (&said.offered, &head) {
-            (None, _) => unmark(d, pool, cell, path, STAGED).await,
+    match fate(copies::at(path), &said, head, dead) {
+        Fate::Cell => match (&said.offered, &found) {
+            (None, Some(found)) => adopt(d, pool, cell, path, found).await,
             // Its offer ended, and the cell is here still: open to all again.
-            (Some(offered), Some(head)) if offered.swaps != Some(head.swaps) => {
+            (Some(offered), Some(found)) if offered.swaps != Some(found.head.swaps) => {
                 unmark(d, pool, cell, path, OFFERED).await
             }
             _ => Ok(()),

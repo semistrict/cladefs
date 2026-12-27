@@ -96,12 +96,13 @@ pub enum During {
     Again,
     OpenOnSource,
     OpenOnTarget,
+    DeleteOnSource,
     /// An operator takes the target's host for lost, and then it is.
     DecommissionTarget,
 }
 
 impl During {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Nothing,
         Self::CrashSource,
         Self::CrashTarget,
@@ -117,6 +118,7 @@ impl During {
         Self::OpenOnSource,
         Self::OpenOnTarget,
         Self::DecommissionTarget,
+        Self::DeleteOnSource,
     ];
 
     pub fn from_index(i: u8) -> Self {
@@ -134,6 +136,7 @@ pub struct Beside {
 
 impl Beside {
     pub const WAIT: Self = Self { after: 0, during: During::Nothing };
+    pub const UNDER_WAY: Self = Self { after: 1, during: During::Nothing };
 }
 
 /// Governor pressure / limit actions (`SetMemoryLimit`, `SetMemoryWeight`, `SetTenantInFlight`,
@@ -277,7 +280,8 @@ pub enum Op {
         cell_idx: u8,
         target_host: u8,
         action: HandoverAction,
-        /// Whether the host's other cells of the tenant go with it, of either kind.
+        /// Whether the host's other cells of the tenant go at the same time, of either kind, by a
+        /// plan each.
         with_others: bool,
         beside: Beside,
     },

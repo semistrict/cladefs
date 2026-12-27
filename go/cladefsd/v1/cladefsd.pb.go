@@ -7701,13 +7701,14 @@ func (x *WaitMemoryPostCopyResponse) GetReceiver() []byte {
 
 // Persist this exact plan in the VM manager before issuing the first call.
 // Use a fresh random secret per attempt, even on retry after an abort.
+// It moves one cell. Move a VM's at the same time, by a plan each.
 type CellHandover struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Secret []byte                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"` // 32 random bytes, never log
 	Tenant uint64                 `protobuf:"varint,2,opt,name=tenant,proto3" json:"tenant,omitempty"`
-	Cells  []*HandoverCell        `protobuf:"bytes,3,rep,name=cells,proto3" json:"cells,omitempty"` // 1..64, strictly increasing IDs
-	// One VM's source memory cell, in this tenant. Its RAM ticket must
-	// match at StartCellHandover. Zero only for a storage-only hand-over.
+	Cells  []*HandoverCell        `protobuf:"bytes,3,rep,name=cells,proto3" json:"cells,omitempty"` // exactly one (EINVAL otherwise)
+	// The source memory cell of the VM whose cell it is, in this tenant. Its RAM ticket
+	// must match at StartCellHandover. Zero only for a storage-only hand-over.
 	SourceMemoryCell uint64 `protobuf:"varint,4,opt,name=source_memory_cell,json=sourceMemoryCell,proto3" json:"source_memory_cell,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
@@ -8387,8 +8388,8 @@ func (x *CellOffer) GetSwaps() uint64 {
 
 type StartCellHandoverResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Digests       [][]byte               `protobuf:"bytes,1,rep,name=digests,proto3" json:"digests,omitempty"` // SHA-256 in plan order, forward over the control plane
-	Offers        []*CellOffer           `protobuf:"bytes,2,rep,name=offers,proto3" json:"offers,omitempty"`   // in plan order, forward with the digests
+	Digests       [][]byte               `protobuf:"bytes,1,rep,name=digests,proto3" json:"digests,omitempty"` // the cell's SHA-256 alone, forward over the control plane
+	Offers        []*CellOffer           `protobuf:"bytes,2,rep,name=offers,proto3" json:"offers,omitempty"`   // the cell's alone, forward with its digest
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8442,7 +8443,7 @@ type ReceiveCellHandoverRequest struct {
 	Plan          *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
 	Peer          string                 `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"` // source
 	Digests       [][]byte               `protobuf:"bytes,3,rep,name=digests,proto3" json:"digests,omitempty"`
-	Offers        []*CellOffer           `protobuf:"bytes,4,rep,name=offers,proto3" json:"offers,omitempty"` // StartCellHandover's, one for each cell
+	Offers        []*CellOffer           `protobuf:"bytes,4,rep,name=offers,proto3" json:"offers,omitempty"` // StartCellHandover's
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8646,8 +8647,9 @@ func (*AbortCellHandoverResponse) Descriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{130}
 }
 
-// One VM in a host drain. The manager inventories its writable disk and
-// SQLite cells in plan, under the same tenant as the source memory cell.
+// One cell of a VM in a host drain. The manager inventories the VM's writable disk
+// and SQLite cells, each in a plan under the same tenant as the source memory cell.
+// Start them all before finishing any: a cell started after the last finished is refused.
 // Fence scheduling and finish any separate hand-overs of ephemeral cells first.
 type FinishVmMigrationRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`

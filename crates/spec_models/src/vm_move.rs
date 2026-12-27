@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Stateright model for a VM manager that moves a VM's cells, one independent write each.
+//! Stateright model for a VM manager that moves a VM's cells at the same time, by a plan each.
 //!
-//! No write moves several cells, so a move that stops part way leaves some on each host. The manager
+//! No write moves several cells, nor does one wait for another, so a move that stops part way leaves some on each host. The manager
 //! then goes on, or brings the moved ones back, as `docs/operating.md` tells it to. What this model
 //! holds is that either way ends, and that the VM never runs with its cells on two hosts. `handover`
 //! has what makes each cell's own move safe; here it is one step.
@@ -18,8 +18,6 @@ const CELLS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Rules {
-    /// Every cell is staged on the other host before the first one moves.
-    pub stages_all_first: bool,
     /// The VM starts only where every head says that its cell is.
     pub starts_where_all_are: bool,
     /// A manager that starts again reads the heads, rather than take the move for not begun.
@@ -27,8 +25,7 @@ pub struct Rules {
 }
 
 impl Rules {
-    pub const ALL: Self =
-        Self { stages_all_first: true, starts_where_all_are: true, reads_heads: true };
+    pub const ALL: Self = Self { starts_where_all_are: true, reads_heads: true };
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -73,8 +70,6 @@ pub struct State {
     pub runs: Option<Side>,
     pub failures: u8,
     pub restarts: u8,
-    /// The first cell moved while another's copy was still to be pulled.
-    pub moved_unstaged: bool,
 }
 
 impl State {
@@ -110,7 +105,6 @@ impl Model for VmMoveModel {
             runs: Some(Side::Source),
             failures: 0,
             restarts: 0,
-            moved_unstaged: false,
         }]
     }
 
@@ -131,12 +125,10 @@ impl Model for VmMoveModel {
                 for (c, cell) in s.cells.iter().enumerate().filter(|(_, c)| left(c)) {
                     if !cell.staged {
                         actions.push(Action::Stage(c));
-                    } else if !self.rules.stages_all_first
-                        || s.cells.iter().filter(|c| left(c)).all(|c| c.staged)
-                    {
-                        actions.push(Action::Move(c));
+                        continue;
                     }
-                    if cell.staged && s.failures < self.max_failures {
+                    actions.push(Action::Move(c));
+                    if s.failures < self.max_failures {
                         actions.push(Action::Fail(c));
                     }
                 }
@@ -163,9 +155,7 @@ impl Model for VmMoveModel {
             }
             Action::Stage(c) => s.cells[c].staged = true,
             Action::Move(c) => {
-                let to = s.cells[c].at.other();
-                s.moved_unstaged |= s.cells.iter().any(|c| c.at != to && !c.staged);
-                s.cells[c] = Cell { at: to, staged: false };
+                s.cells[c] = Cell { at: s.cells[c].at.other(), staged: false };
             }
             Action::Fail(c) => {
                 s.failures += 1;
@@ -184,10 +174,7 @@ impl Model for VmMoveModel {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![
-            Property::always("NeverRunsSplit", |_, s: &State| s.never_runs_split()),
-            Property::always("StagedBeforeFirstMove", |_, s: &State| !s.moved_unstaged),
-        ]
+        vec![Property::always("NeverRunsSplit", |_, s: &State| s.never_runs_split())]
     }
 }
 
@@ -217,12 +204,6 @@ pub fn run_all(threads: usize) {
             Rules { reads_heads: false, ..Rules::ALL },
             "NeverRunsSplit",
             split,
-        ),
-        (
-            "vm_move/MovesBeforeAllStaged",
-            Rules { stages_all_first: false, ..Rules::ALL },
-            "StagedBeforeFirstMove",
-            |_, s| !s.moved_unstaged,
         ),
     ] {
         check_mutation(label, VmMoveModel { rules, ..DEFAULT }, name, holds, threads);

@@ -2,18 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The hand-over of closed cells to another host, persistent and ephemeral ones alike
-//! (`spec_models::handover`, `spec_models::vm_move` for a plan's cells together).
+//! The hand-over of a closed cell to another host, persistent or ephemeral: one plan, one cell
+//! (`spec_models::handover`).
 //!
-//! 1. The source closes each cell of the plan and offers it ([`start`]): durably marks its
-//!    directory `offered`, and says what a move of the cell needs
-//!    ([`bucket_cell::head::handover::Offer`]) and its files' digest. It writes nothing to the
-//!    bucket. An offer is good for one move, and any write of the cell's head ends it.
-//! 2. The target brings every cell into a directory of its own, `<CELL>.<COPY>` of a copy it draws,
-//!    marked `staged` from before its first file ([`receive`]): checks the digests, syncs them.
-//! 3. Then it moves the cells: one conditional write of each one's head, from the offer's to its
-//!    own copy. Each lands or not alone. Those that landed are the target's, whatever becomes of
-//!    the others: the manager asks again for those left, or has the source keep them ([`abort`]).
+//! 1. The source closes the cell and offers it ([`start`]): durably marks its directory `offered`,
+//!    and says what a move of the cell needs ([`bucket_cell::head::handover::Offer`]) and its files'
+//!    digest. It writes nothing to the bucket. An offer is good for one move, and any write of the
+//!    cell's head ends it.
+//! 2. The target brings the cell into a directory of its own, `<CELL>.<COPY>` of a copy it draws,
+//!    marked `staged` from before its first file ([`receive`]): checks the digest, syncs it.
+//! 3. Then it moves the cell: one conditional write of its head, from the offer's to its own copy.
+//!    The manager asks again until it has, or has the source keep it ([`abort`]).
+//!
+//! A VM's cells move at the same time, a plan each, and its manager puts right what becomes of some
+//! and not of others (`spec_models::vm_move`).
 //!
 //! Nothing finishes a move after its write, nor recovers one: the head says which directory is the
 //! cell, and one sweep removes the others ([`copies`]).
@@ -22,7 +24,7 @@ use super::{COUNTS, PIECE, count, files, status, target};
 use crate::{
     Daemon,
     cells::{self, AloneHold},
-    control::{MAX_GRPC_REASON_BYTES, proto::CellHandover, saying, status as errno},
+    control::{proto::CellHandover, saying, status as errno},
     copies,
     disks::{CellCopy, CopyState, DiskPool, ManagedDisk},
     peers::{
@@ -31,7 +33,6 @@ use crate::{
     },
     storage::daemon_bucket_on,
 };
-use base32_id::Short;
 use bucket_cell::{
     head::{
         self,
@@ -60,13 +61,21 @@ pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy};
 /// ([`copies::sweep_all`]).
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     pre_copy::reap(d, idle).await;
-    // While `TargetFault::AfterAccept` is armed, the sweep holds off, so that a test of a crash
-    // right after a move cannot race it before the target restarts (board 19223).
-    #[cfg(madsim)]
-    if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
-        return;
+    if !interrupted(d) {
+        copies::sweep_all(d).await;
     }
-    copies::sweep_all(d).await;
+}
+
+/// Whether `TargetFault::AfterAccept` is armed: nothing sweeps then, so that a test of a crash right
+/// after a move finds what that left once the target restarts (board 19223).
+fn interrupted(d: &Daemon) -> bool {
+    #[cfg(madsim)]
+    return d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept);
+    #[cfg(not(madsim))]
+    {
+        let _ = d;
+        false
+    }
 }
 
 type Digest32 = [u8; 32];
@@ -76,15 +85,7 @@ pub(crate) type Tail = tokio_stream::wrappers::ReceiverStream<Result<CellTailChu
 // piece this leaves 64K entries in addition to the 64 GiB byte limit.
 const MAX_PIECES: usize = 128 << 10;
 const LIMIT: Duration = Duration::from_secs(30);
-/// The most cells of a plan.
-const CELLS_MOST: usize = 64;
-/// What an abort says before the cells it names, each by its ID alone: its tenant is the plan's.
-const MOVED: &str = "handed over before the abort: ";
-const _: () = assert!(
-    MOVED.len() + CELLS_MOST * (base32_id::WIDTH + ", ".len()) <= MAX_GRPC_REASON_BYTES,
-    "an abort's answer names every cell of its plan that moved"
-);
-/// How long a simulated target may be held up between staging its cells and moving them.
+/// How long a simulated target may be held up between staging its cell and moving it.
 const MOVE_HOLD: Duration = Duration::from_secs(3);
 /// How long a simulated abort may be held up between looking for an offer and reading its cell's head.
 const ABORT_HOLD: Duration = Duration::from_secs(3);
@@ -108,15 +109,92 @@ pub(super) enum Mode {
     Ephemeral { source_inc: u64, target_inc: u64 },
 }
 
-#[derive(Clone, Copy)]
-struct Placement {
-    cell: CellId,
+/// The hand-over of one cell.
+pub(crate) struct Plan {
+    /// What a live copy's reads are allowed by.
+    live: [u8; 32],
+    /// What the closed cell's reads are.
+    pub(crate) key: [u8; 32],
+    /// What the plan's markers name it by ([`HandOver::plan`]).
+    id: [u8; 32],
+    pub(crate) cell: CellId,
+    /// The memory cell of its VM, whose RAM's export goes with it.
+    pub(crate) memory: Option<CellId>,
+    mode: Mode,
     committed: u64,
     writer_epoch: u64,
-    mode: Mode,
 }
 
-impl Placement {
+/// The digest of a plan's `key`, which its markers have: the key itself is a secret.
+fn plan_id(key: &[u8]) -> [u8; 32] {
+    Sha256::digest(key).into()
+}
+
+impl Plan {
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn decode(req: Option<&CellHandover>) -> Result<Self, Status> {
+        let req = req.ok_or_else(invalid)?;
+        let c = match req.cells.as_slice() {
+            [cell] => cell,
+            [] => return Err(invalid()),
+            [_, _, ..] => {
+                let said = "a hand-over moves one cell: give each of a VM's a plan of its own, and \
+                            move them at the same time";
+                return Err(saying(Errno::EINVAL, said.to_owned()));
+            }
+        };
+        if req.secret.len() != 32
+            || req.secret.iter().all(|&v| v == 0)
+            || c.cell == 0
+            || c.cell == req.source_memory_cell
+        {
+            return Err(invalid());
+        }
+        let mode = if c.source_incarnation != 0 || c.target_incarnation != 0 {
+            if c.source_incarnation == 0
+                || c.target_incarnation == 0
+                || c.source_incarnation == c.target_incarnation
+                || c.source_token != 0
+                || c.target_token != 0
+            {
+                return Err(invalid());
+            }
+            Mode::Ephemeral { source_inc: c.source_incarnation, target_inc: c.target_incarnation }
+        } else {
+            if c.source_token == 0
+                || c.source_token >= c.target_token
+                || (c.committed != 0 && c.writer_epoch == 0)
+            {
+                return Err(invalid());
+            }
+            Mode::Persistent { source_token: c.source_token, target_token: c.target_token }
+        };
+        let key: [u8; 32] = Sha256::digest(req.encode_to_vec()).into();
+        let of = |cell| CellId { tenant: req.tenant, id: cell };
+        Ok(Self {
+            live: pre_copy::key(req),
+            key,
+            id: plan_id(&key),
+            cell: of(c.cell),
+            memory: (req.source_memory_cell != 0).then(|| of(req.source_memory_cell)),
+            mode,
+            committed: c.committed,
+            writer_epoch: c.writer_epoch,
+        })
+    }
+
+    /// Refuses a plan that names another host than this one as the target of its ephemeral cell: its
+    /// source, asked by mistake, or one at the address of a host that was lost, whose incarnation
+    /// the cell's head would name (board 19633). A persistent one's tokens name no host.
+    fn names_as_target(&self, d: &Daemon) -> Result<(), Status> {
+        match self.mode {
+            Mode::Ephemeral { target_inc, .. } if target_inc != incarnation(d) => {
+                Err(saying(Errno::ESTALE, "the plan moves its cell to another host".to_owned()))
+            }
+            Mode::Ephemeral { .. } | Mode::Persistent { .. } => Ok(()),
+        }
+    }
+
     fn is_ephemeral(&self) -> bool {
         matches!(self.mode, Mode::Ephemeral { .. })
     }
@@ -173,77 +251,25 @@ impl Placement {
                 }
             }
     }
-}
 
-struct Plan {
-    /// What a live copy's reads are allowed by.
-    live: [u8; 32],
-    /// What the closed cells' reads are.
-    key: [u8; 32],
-    /// What the plan's markers name it by ([`HandOver::plan`]).
-    id: [u8; 32],
-    memory: Option<CellId>,
-    cells: Vec<Placement>,
-}
-
-/// The digest of a plan's `key`, which its markers have: the key itself is a secret.
-fn plan_id(key: &[u8]) -> [u8; 32] {
-    Sha256::digest(key).into()
-}
-
-impl Plan {
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn decode(req: Option<&CellHandover>) -> Result<Self, Status> {
-        let req = req.ok_or_else(invalid)?;
-        if req.secret.len() != 32
-            || req.secret.iter().all(|&v| v == 0)
-            || req.cells.len() > CELLS_MOST
-            || !req.cells.is_sorted_by(|a, b| a.cell < b.cell)
-        {
-            return Err(invalid());
+    /// Checks the closed log that recovering a copy came to, `committed` its last commit: a
+    /// hand-over's quiesced one is a lower bound on it. Detach drains outstanding ordered commits and
+    /// relocation can advance it too. The source's writer epoch fences intervening takes. The digest
+    /// binds the destination to the complete closed log, byte for byte.
+    fn check_log(&self, committed: u64) -> Result<(), Status> {
+        if committed < self.committed {
+            return Err(Status::data_loss(format!(
+                "recovered through commit {committed}, need quiesced commit {}",
+                self.committed
+            )));
         }
-        let key: [u8; 32] = Sha256::digest(req.encode_to_vec()).into();
-        let mut cells = Vec::new();
-        for c in &req.cells {
-            if c.cell == 0 || c.cell == req.source_memory_cell {
-                return Err(invalid());
-            }
-            let mode = if c.source_incarnation != 0 || c.target_incarnation != 0 {
-                if c.source_incarnation == 0
-                    || c.target_incarnation == 0
-                    || c.source_incarnation == c.target_incarnation
-                    || c.source_token != 0
-                    || c.target_token != 0
-                {
-                    return Err(invalid());
-                }
-                Mode::Ephemeral {
-                    source_inc: c.source_incarnation,
-                    target_inc: c.target_incarnation,
-                }
-            } else {
-                if c.source_token == 0
-                    || c.source_token >= c.target_token
-                    || (c.committed != 0 && c.writer_epoch == 0)
-                {
-                    return Err(invalid());
-                }
-                Mode::Persistent { source_token: c.source_token, target_token: c.target_token }
-            };
-            cells.push(Placement {
-                cell: CellId { tenant: req.tenant, id: c.cell },
-                committed: c.committed,
-                writer_epoch: c.writer_epoch,
-                mode,
-            });
-        }
-        if cells.is_empty() {
-            return Err(invalid());
-        }
-        let memory = (req.source_memory_cell != 0)
-            .then_some(CellId { tenant: req.tenant, id: req.source_memory_cell });
-        Ok(Self { live: pre_copy::key(req), key, id: plan_id(&key), memory, cells })
+        Ok(())
     }
+}
+
+/// This host's incarnation, which names it as an ephemeral cell's.
+fn incarnation(d: &Daemon) -> u64 {
+    cladefs_core::ephemeral_host::incarnation_on(&d.host)
 }
 
 fn pool(d: &Daemon) -> Result<&Arc<DiskPool>, Status> {
@@ -255,33 +281,14 @@ async fn held(b: &ObjectBucket, c: CellId) -> Result<head::Held, Status> {
     read.into_held().map_err(failed)?.ok_or_else(stale)
 }
 
-struct LocalLog {
-    committed: u64,
-}
-
-impl LocalLog {
-    fn check(&self, m: &Placement) -> Result<(), Status> {
-        // Quiesce is a lower bound on the closed log. Detach drains
-        // outstanding ordered commits and relocation can advance it too.
-        // The source's writer epoch fences intervening takes. The digest
-        // binds the destination to the complete closed log, byte for byte.
-        if self.committed < m.committed {
-            return Err(Status::data_loss(format!(
-                "recovered through commit {}, need quiesced commit {}",
-                self.committed, m.committed
-            )));
-        }
-        Ok(())
-    }
-}
-
+/// Checks the copy of cell `c` at `path`, and returns the last commit that recovering it comes to.
 async fn validate(
     d: &Daemon,
     path: &Path,
     c: CellId,
     expected_token: Option<u64>,
     ephemeral: bool,
-) -> Result<LocalLog, Status> {
+) -> Result<u64, Status> {
     let host = d.host.clone();
     let path = path.to_owned();
     host_fs::blocking_async(move || {
@@ -318,31 +325,35 @@ async fn validate(
         {
             return Err(stale());
         }
-        Ok(LocalLog {
-            committed: r
-                .last_commit_held()
-                .or(r.start())
-                .map_or(0, extent_frame::segment::epoch_of),
-        })
+        Ok(r.last_commit_held().or(r.start()).map_or(0, extent_frame::segment::epoch_of))
     })
     .await
 }
 
-/// Closes the cells of the plan `req` and offers each to its target, `transfer` the ticket of the
-/// memory that goes with them: returns their files' digests, and the offers, which the target needs
-/// to [`receive`] them. Asked again, it returns the same.
+/// Refuses the cell directory at `path` if a build before left it half promoted: moved, no host could
+/// open the cell.
+async fn refuse_half_promoted(path: &Path) -> Result<(), Status> {
+    match cladefs_core::open_cell::half_promoted(path).await.map_err(failed)? {
+        true => Err(errno(Errno::EBUSY)),
+        false => Ok(()),
+    }
+}
+
+/// Closes the cell of the plan `req` and offers it to its target, `transfer` the ticket of the memory
+/// that goes with it: returns its files' digest, and the offer, both of which the target needs to
+/// [`receive`] it. Asked again, it returns the same.
 pub(crate) async fn start(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
     transfer: Vec<u8>,
-) -> Result<Vec<(Digest32, Offer)>, Status> {
+) -> Result<(Digest32, Offer), Status> {
     let p = Plan::decode(req.as_ref())?;
     match (p.memory, transfer.as_slice()) {
         (None, []) => {}
         (None, _) | (Some(_), []) => return Err(invalid()),
         #[cfg(any(target_os = "linux", madsim))]
         (Some(memory), ticket) => {
-            d.ram_exports().bind_plan(ticket, memory, p.key).map_err(errno)?
+            d.ram_exports().bind_plan(ticket, memory, p.cell, p.key).map_err(errno)?
         }
         #[cfg(not(any(target_os = "linux", madsim)))]
         (Some(_), _) => return Err(errno(Errno::ENOTSUP)),
@@ -350,34 +361,30 @@ pub(crate) async fn start(
     pre_copy::revoke(d, &p).await;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let mut offered = Vec::new();
-    for m in &p.cells {
-        // Held by the abort too, while it looks for the cell's offer.
-        let _taking = target::taking(d, m.cell).await;
-        let path = cells::managed_cell_dir(d, m.cell).await.map_err(errno)?;
-        offered.push(offer(d, &b, &p, m, &path).await?);
-    }
+    // Held by the abort too, while it looks for the cell's offer.
+    let _taking = target::taking(d, p.cell).await;
+    let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
+    let (digest, offer) = offer(d, &b, &p, &path).await?;
     #[cfg(any(target_os = "linux", madsim))]
     if !transfer.is_empty() {
-        let digests: Vec<_> = offered.iter().map(|&(digest, _)| digest).collect();
-        d.ram_exports().prepared(&transfer, receipt(&p, &digests)).map_err(errno)?;
+        d.ram_exports().prepared(&transfer, p.cell, receipt(&p, &digest)).map_err(errno)?;
     }
-    Ok(offered)
+    Ok((digest, offer))
 }
 
-/// Offers the cell of `m`, closed, its directory at `path`: it stays closed until its offer ends
+/// Offers the cell of `p`, closed, its directory at `path`: it stays closed until its offer ends
 /// ([`copies::reclaim`]).
 async fn offer(
     d: &Arc<Daemon>,
     b: &ObjectBucket,
     p: &Plan,
-    m: &Placement,
     path: &Path,
 ) -> Result<(Digest32, Offer), Status> {
     let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
-    let head = held(b, m.cell).await?.head;
+    refuse_half_promoted(path).await?;
+    let head = held(b, p.cell).await?.head;
     let offer = Offer::of(&head).map_err(|_| stale())?;
-    if offer.copy != copy_at(path) || !m.at_source(&head) {
+    if offer.copy != copy_at(path) || !p.at_source(&head) {
         return Err(stale());
     }
     // Whichever commit the plan names: what the cell answered for since, or before a cold move,
@@ -389,7 +396,7 @@ async fn offer(
         if said.plan != p.id {
             return Err(saying(
                 Errno::EBUSY,
-                format!("cell {} is offered by another hand-over, not aborted yet", m.cell),
+                format!("cell {} is offered by another hand-over, not aborted yet", p.cell),
             ));
         }
         // Read, and not durable yet perhaps, if the call that wrote it failed as it synced it.
@@ -397,17 +404,17 @@ async fn offer(
         mark(d, path, OFFERED, said).await?;
         return Ok((digest, offer));
     }
-    let token = match m.mode {
+    let token = match p.mode {
         Mode::Persistent { source_token, .. } => Some(source_token),
         Mode::Ephemeral { .. } => None,
     };
-    validate(d, path, m.cell, token, m.is_ephemeral()).await?.check(m)?;
+    p.check_log(validate(d, path, p.cell, token, p.is_ephemeral()).await?)?;
     let digest = walk(path, Pass::Source).await?;
-    let target = m.target_incarnation();
+    let target = p.target_incarnation();
     let said = HandOver { plan: p.id, swaps: Some(offer.swaps), target, digest };
     // Known as offered from before it is marked, so that a marker whose writing failed half-way
     // is taken out by the next opening ([`copies::reclaim`]) rather than refuse every one.
-    pool(d)?.set(m.cell, path, CopyState::Offered);
+    pool(d)?.set(p.cell, path, CopyState::Offered);
     mark(d, path, OFFERED, said).await?;
     count(&COUNTS.offered, 1);
     Ok((digest, offer))
@@ -419,12 +426,13 @@ async fn mark(d: &Daemon, path: &Path, name: &'static str, said: HandOver) -> Re
     cells::blocking(move || said.write_on(&local, &dir, name)).await.map_err(errno)
 }
 
-fn receipt(p: &Plan, digests: &[Digest32]) -> [u8; 32] {
-    let mut hash = Sha256::new().chain_update(b"installed").chain_update(p.key);
-    for digest in digests {
-        hash.update(digest);
-    }
-    hash.finalize().into()
+fn receipt(p: &Plan, digest: &Digest32) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"installed")
+        .chain_update(p.key)
+        .chain_update(digest)
+        .finalize()
+        .into()
 }
 
 fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
@@ -432,20 +440,17 @@ fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
     Ok(u64::from_le_bytes(hash.first_chunk().copied().ok_or_else(invalid)?))
 }
 
-/// Has the plan `req` move no cell that it hasn't yet: `EEXIST`, naming them by their IDs, if it
-/// moved any. The source opens the others again; the target drops what it staged of them.
+/// Has the plan `req` move its cell no more: `EEXIST` if it did. The source opens the cell again, or
+/// removes what it has of one that left; the target drops what it staged.
 pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    // Each cell under the lock that an offer and a move of it hold to their end.
+    // Under the lock that an offer and a move of the cell hold to their end.
     pre_copy::cancel_plan(d, &p).await;
-    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-    // By their IDs: those no longer here, and those that may be on a disk not looked at.
-    let (mut left, mut unseen) = (Vec::new(), Vec::new());
-    for m in &p.cells {
-        let _taking = target::taking(d, m.cell).await;
-        let moved = match take_back(d, m.cell, &p.id).await? {
-            TakenBack::Kept => false,
+    let left = {
+        let _taking = target::taking(d, p.cell).await;
+        match take_back(d, p.cell, &p.id).await? {
+            TakenBack::Kept => Some(false),
             // Never offered here, or moved, or its marker went since: its head alone knows.
             TakenBack::NoOffer(looked) => {
                 #[cfg(madsim)]
@@ -453,32 +458,22 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
                 if bucket_cell::buggify!(0.25) {
                     bucket_cell::buggify::hold(ABORT_HOLD).await;
                 }
-                let head = head::get(&*b, m.cell).await.map_err(failed)?;
+                let head = head::get(&*b, p.cell).await.map_err(failed)?;
                 match head.filter(|head| !head.deleted()) {
-                    None => looked.spent,
-                    Some(head) => looked.left(m, &head, here).unwrap_or_else(|| {
-                        unseen.push(Short(m.cell.id).to_string());
-                        false
-                    }),
+                    None => Some(looked.spent),
+                    Some(head) => looked.left(&p, &head, incarnation(d)),
                 }
             }
-        };
-        if moved {
-            left.push(Short(m.cell.id).to_string());
         }
-    }
-    for m in &p.cells {
-        sweep(d, m.cell).await;
-    }
-    if !unseen.is_empty() {
-        return Err(saying(
+    };
+    sweep(d, p.cell).await;
+    match left {
+        Some(false) => Ok(()),
+        Some(true) => Err(errno(Errno::EEXIST)),
+        None => Err(saying(
             Errno::EIO,
-            format!("on a disk that can't be read, so not aborted: {}", unseen.join(", ")),
-        ));
-    }
-    match left.is_empty() {
-        true => Ok(()),
-        false => Err(saying(Errno::EEXIST, format!("{MOVED}{}", left.join(", ")))),
+            format!("cell {} may be on a disk that can't be read, so not aborted", p.cell),
+        )),
     }
 }
 
@@ -501,23 +496,23 @@ struct Looked {
 }
 
 impl Looked {
-    /// Whether the cell of `m` left the plan's source, as its live `head` says: by the plan, or by
+    /// Whether the cell of `p` left the plan's source, as its live `head` says: by the plan, or by
     /// another move before or since. `None` if a disk that was out, on this host of the incarnation
     /// `here`, may have it.
-    fn left(&self, m: &Placement, head: &Head, here: u64) -> Option<bool> {
+    fn left(&self, p: &Plan, head: &Head, here: u64) -> Option<bool> {
         let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
-        if m.at_target(head) {
+        if p.at_target(head) {
             return Some(true);
         }
         if self.copies.iter().any(named) {
             // On this host: its source's, or one it was moved to otherwise, as the plan's target
             // may be, its host another incarnation than the plan names.
-            return Some(!m.may_be_from(here));
+            return Some(!p.may_be_from(here));
         }
-        match (m.at_source(head), head.ephemeral_owner) {
-            (true, _) if !m.may_be_from(here) => Some(false),
+        match (p.at_source(head), head.ephemeral_owner) {
+            (true, _) if !p.may_be_from(here) => Some(false),
             // Its source opened it again since, which ended the offer.
-            (false, _) if m.at_source_token(head) => Some(false),
+            (false, _) if p.at_source_token(head) => Some(false),
             (false, Some(_)) => Some(true),
             // The directory that the head names was not looked at. Its move may land yet, whatever
             // another says: the cell may have come back, and the same plan been asked again.
@@ -743,23 +738,23 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
-/// Copies the files of the cell of `m` at `peer` into the directory at `into`, but for the pieces
+/// Copies the files of the cell of `p` at `peer` into the directory at `into`, but for the pieces
 /// `have` says it has: those of the closed cell, of the digest `expected`, or, if none is, of the
 /// live one as they are now. The directory is no cell's before the hand-over moves one to it: so a
 /// drain ends the copy, whatever `peer` does, and the cell stays with its source.
 async fn pull(
     d: &Daemon,
-    placed: (&Plan, &Placement),
+    p: &Plan,
     peer: &str,
     expected: Option<&Digest32>,
     into: (&Path, Vec<u8>),
 ) -> Result<Counts, Status> {
-    crate::drain::or_started(d, pull_all(d, placed, peer, expected, into)).await
+    crate::drain::or_started(d, pull_all(d, p, peer, expected, into)).await
 }
 
 async fn pull_all(
     d: &Daemon,
-    (p, m): (&Plan, &Placement),
+    p: &Plan,
     peer: &str,
     expected: Option<&Digest32>,
     (into, have): (&Path, Vec<u8>),
@@ -769,8 +764,8 @@ async fn pull_all(
     let mut stream = super::within(
         LIMIT,
         client.read_cell_tail(ReadCellTailRequest {
-            tenant: m.cell.tenant,
-            cell: m.cell.id,
+            tenant: p.cell.tenant,
+            cell: p.cell.id,
             site: peers::site_on(d).to_owned(),
             secret: if expected.is_some() { p.key } else { p.live }.to_vec(),
             live: expected.is_none(),
@@ -779,7 +774,7 @@ async fn pull_all(
     )
     .await?;
     let first = stream.message().await?.ok_or_else(stale)?;
-    peers::check_migration_formats(m.cell.id, first.versions)?;
+    peers::check_migration_formats(p.cell.id, first.versions)?;
     let dir = host_fs::blocking_async(|| local_cell::HostDir::new_on(d.host.local(), into))
         .await
         .map_err(failed)?;
@@ -842,9 +837,9 @@ async fn pull_all(
     Ok(counts)
 }
 
-/// Brings the cells of the plan `req` from `peer`, of the files of `digests`, and moves each here
-/// by its offer: returns the receipt that ends the hand-over of the memory that goes with them, and
-/// the bytes sent and reused. Asked again, it moves those it hasn't yet.
+/// Brings the cell of the plan `req` from `peer`, of the files of `digests`' one, and moves it here by
+/// `offers`' one: returns the receipt that ends the hand-over of the memory that goes with it, and the
+/// bytes sent and reused. Asked again, it moves it unless it has.
 pub(crate) async fn receive(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
@@ -857,34 +852,24 @@ pub(crate) async fn receive(
         std::future::pending::<()>().await;
     }
     let p = Plan::decode(req.as_ref())?;
-    let digests: Result<Vec<Digest32>, _> = digests.into_iter().map(TryInto::try_into).collect();
-    let digests = digests.map_err(|_| invalid())?;
-    if digests.len() != p.cells.len() {
-        return Err(invalid());
-    }
-    if offers.len() != p.cells.len() {
-        return Err(saying(
-            Errno::EINVAL,
-            "a hand-over takes the offer of each of its cells, as its source's start returned them"
-                .to_owned(),
-        ));
-    }
-    if offers.iter().any(|offer| offer.copy <= cladefs_core::copies::UNNAMED) {
+    p.names_as_target(d)?;
+    let [digest] = <[Vec<u8>; 1]>::try_from(digests).map_err(|_| invalid())?;
+    let digest: Digest32 = digest.try_into().map_err(|_| invalid())?;
+    let [offer] = <[Offer; 1]>::try_from(offers).map_err(|_| {
+        let said = "a hand-over takes the offer of its cell, as its source's start returned it";
+        saying(Errno::EINVAL, said.to_owned())
+    })?;
+    if offer.copy <= cladefs_core::copies::UNNAMED {
         return Err(invalid());
     }
     peers::check_on(d, std::slice::from_ref(&peer)).map_err(errno)?;
     let daemon = d.clone();
-    let installed = receipt(&p, &digests);
-    let coming: Vec<_> = (p.cells.iter().zip(digests).zip(offers))
-        .map(|((&placement, digest), offer)| Coming { placement, digest, offer })
-        .collect();
+    let installed = receipt(&p, &digest);
     let n = target::to_the_end(d, async move {
-        let accepted = accept(&daemon, &p, &peer, &coming).await;
-        if accepted.is_err() {
+        let accepted = accept(&daemon, &p, &peer, &Coming { digest, offer }).await;
+        if accepted.is_err() && !interrupted(&daemon) {
             // What an offer that ended left here goes now; what may move yet stays.
-            for m in &p.cells {
-                sweep(&daemon, m.cell).await;
-            }
+            sweep(&daemon, p.cell).await;
         }
         accepted
     })
@@ -892,112 +877,89 @@ pub(crate) async fn receive(
     Ok((installed.to_vec(), n.sent, n.reused))
 }
 
-/// A cell of a plan, as its source offers it.
+/// A plan's cell, as its source offers it.
 struct Coming {
-    placement: Placement,
     digest: Digest32,
     offer: Offer,
 }
 
-/// A cell of a plan, staged here whole and synced: its move is all it lacks.
-struct Staged<'a> {
-    coming: &'a Coming,
+/// A plan's cell, staged here whole and synced: its move is all it lacks.
+struct Staged {
     path: PathBuf,
     disk: Arc<ManagedDisk>,
     _hold: AloneHold,
 }
 
-async fn accept(
-    d: &Arc<Daemon>,
-    p: &Plan,
-    peer: &str,
-    coming: &[Coming],
-) -> Result<Counts, Status> {
-    // The directory staged here is this host's, whose incarnation the cell's head is to name.
-    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-    if p.cells.iter().any(|m| m.is_ephemeral() && m.target_incarnation() != here) {
-        return Err(saying(Errno::EINVAL, "the plan moves its cells to another host".to_owned()));
-    }
+async fn accept(d: &Arc<Daemon>, p: &Plan, peer: &str, coming: &Coming) -> Result<Counts, Status> {
     #[cfg(madsim)]
     if let Some(super::TargetFault::Refuses(refusal)) = d.migrations.fault.armed() {
         return Err(errno(refusal));
     }
     let b = daemon_bucket_on(d).map_err(errno)?;
-    pool(d)?.list_rest().await;
-    let mut guards = Vec::new();
-    for m in &p.cells {
-        let taking = target::taking(d, m.cell).await;
-        guards.push((taking, pool(d)?.reserve_cell(m.cell).map_err(errno)?));
-    }
-    // Every one before the first moves, so that what a copy fails by moves none.
-    let (mut counts, mut staged) = (Counts::default(), Vec::new());
-    for c in coming {
-        staged.extend(stage(d, &b, p, peer, c, &mut counts).await?);
-    }
-    // One that fails here leaves whole copies that are no cell's, and no one's hold on them.
+    let pool = pool(d)?;
+    pool.list_rest().await;
+    let _taking = target::taking(d, p.cell).await;
+    let _reservation = pool.reserve_cell(p.cell).map_err(errno)?;
+    let mut counts = Counts::default();
+    let Some(staged) = stage(d, &b, p, peer, coming, &mut counts).await? else {
+        return Ok(counts);
+    };
+    // One that fails here leaves a whole copy that is no cell's, and no one's hold on it.
     if bucket_cell::buggify!(0.3) {
-        return Err(Status::unavailable("buggify: failed before its moves"));
+        return Err(Status::unavailable("buggify: failed before its move"));
     }
     #[cfg(madsim)]
     d.migrations.fault.hold_while(super::TargetFault::BeforeMoves).await;
-    // A target held up here has all it needs, and nothing of the cells yet.
+    // A target held up here has all it needs, and nothing of the cell yet.
     if bucket_cell::buggify!(0.25) {
         bucket_cell::buggify::hold(MOVE_HOLD).await;
     }
-    if staged.iter().any(|s| !s.disk.accepts_new_cells()) {
+    if !staged.disk.accepts_new_cells() {
         return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
     }
-    let moves = staged.iter().map(|s| moved(&b, p, s));
-    let moves = futures::future::join_all(moves).await;
+    let landed = moved(&b, p, coming, &staged).await;
     #[cfg(madsim)]
     if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
-        return Err(Status::unavailable("interrupted after its moves"));
+        return Err(Status::unavailable("interrupted after its move"));
     }
-    // Those that landed are the cells, whatever the others came to.
-    let mut done = Ok(());
-    for (s, landed) in staged.iter().zip(moves) {
-        let adopted = match landed {
-            Ok(held) => adopted(d, &b, s, held).await,
-            Err(err) => Err(err),
-        };
-        done = done.and(adopted);
-    }
-    done.map(|()| counts)
+    let landed = landed?;
+    copies::adopt(d, pool, p.cell, &staged.path, &landed).await.map_err(errno)?;
+    Ok(counts)
 }
 
-/// Stages the cell `c` here for its move, `counts` what that took: none if it moved here before,
+/// Stages the cell of `p` here for its move, `counts` what that took: none if it moved here before,
 /// the answer lost.
-async fn stage<'a>(
+async fn stage(
     d: &Arc<Daemon>,
     b: &ObjectBucket,
     p: &Plan,
     peer: &str,
-    c: &'a Coming,
+    c: &Coming,
     counts: &mut Counts,
-) -> Result<Option<Staged<'a>>, Status> {
-    let (pool, m) = (pool(d)?, &c.placement);
-    let found = held(b, m.cell).await?;
+) -> Result<Option<Staged>, Status> {
+    let pool = pool(d)?;
+    let found = held(b, p.cell).await?;
     let head = &found.head;
-    let copies = pool.copies(m.cell);
+    let copies = pool.copies(p.cell);
     if copies.iter().any(|copy| Some(copy_at(&copy.path)) == head.copy) {
-        if !m.at_target(head) {
+        if !p.at_target(head) {
             return Err(stale());
         }
-        copies::settle(d, m.cell).await.map_err(errno)?.ok_or_else(stale)?;
-        forget_own_peer(d, b, m, &found).await;
+        copies::forget_own_peer(d, p.cell, &found).await.map_err(errno)?;
+        copies::settle(d, p.cell).await.map_err(errno)?.ok_or_else(stale)?;
         return Ok(None);
     }
-    if !c.offer.is_live(head) || !m.at_source(head) {
-        return Err(offer_ended(m.cell));
+    if !c.offer.is_live(head) || !p.at_source(head) {
+        return Err(offer_ended(p.cell));
     }
     refuse_a_cell_here(&copies).await?;
     let offered = Some(c.offer.swaps);
     let said =
-        HandOver { plan: p.id, swaps: offered, target: m.target_incarnation(), digest: c.digest };
+        HandOver { plan: p.id, swaps: offered, target: p.target_incarnation(), digest: c.digest };
     // One staged whole for the same offer, by a call whose move failed, or a daemon before: not
     // one whose removal ([`discard`]) was cut short, which took its description first.
     for CellCopy { path, state } in copies {
-        if state != CopyState::Staged || pre_copy::has(d, m.cell, &path) {
+        if state != CopyState::Staged || pre_copy::has(d, p.cell, &path) {
             continue;
         }
         let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
@@ -1005,12 +967,12 @@ async fn stage<'a>(
             && cells::exists(&path.join(local_cell::DESCRIPTION)).await.map_err(errno)?
         {
             let disk = pool.disk_of(&path).ok_or_else(stale)?;
-            return Ok(Some(Staged { coming: c, path, disk, _hold: hold }));
+            return Ok(Some(Staged { path, disk, _hold: hold }));
         }
     }
-    let Scratch { path, disk, hold, have, .. } = match pre_copy::take(d, m.cell, p.live) {
+    let Scratch { path, disk, hold, have, .. } = match pre_copy::take(d, p.cell, p.live) {
         Some(scratch) => scratch,
-        None => Scratch::new(d, p, m).await?,
+        None => Scratch::new(d, p).await?,
     };
     let bringing = async {
         // A step of the target's failing with the errno given, as its disk's would.
@@ -1018,10 +980,10 @@ async fn stage<'a>(
             let errno = errno.expect("cladefsd::staging_handover=return(ERRNO)");
             Err(failed(Errno::from_raw(errno.parse().expect("an errno's number"))))
         });
-        let pulled = pull(d, (p, m), peer, Some(&c.digest), (&path, have));
+        let pulled = pull(d, p, peer, Some(&c.digest), (&path, have));
         let pulled = tokio::time::timeout(LIMIT, pulled).await;
         counts.add(pulled.map_err(|_| Status::deadline_exceeded("staging cell tail"))??);
-        settle_in(d, m, &path).await?;
+        settle_in(d, p, &path).await?;
         mark(d, &path, STAGED, said).await?;
         #[cfg(madsim)]
         if d.migrations.fault.armed() == Some(super::TargetFault::MarkedStaged) {
@@ -1035,10 +997,10 @@ async fn stage<'a>(
         Ok(())
     };
     if let Err(err) = bringing.await {
-        discard(d, m.cell, &path).await;
+        discard(d, p.cell, &path).await;
         return Err(err);
     }
-    Ok(Some(Staged { coming: c, path, disk, _hold: hold }))
+    Ok(Some(Staged { path, disk, _hold: hold }))
 }
 
 /// `EEXIST` if one of `copies` is a cell's directory that no hand-over left: it would be found
@@ -1064,68 +1026,43 @@ async fn discard(d: &Daemon, cell: CellId, path: &Path) {
     }
 }
 
-/// Makes the files at `path`, just as the source's of the cell of `m`, this host's cell's: checked,
+/// Makes the files at `path`, just as the source's of the cell of `p`, this host's cell's: checked,
 /// placed at its token, and all of them durable.
-async fn settle_in(d: &Daemon, m: &Placement, path: &Path) -> Result<(), Status> {
-    match m.mode {
+async fn settle_in(d: &Daemon, p: &Plan, path: &Path) -> Result<(), Status> {
+    match p.mode {
         Mode::Persistent { source_token, target_token } => {
-            validate(d, path, m.cell, Some(source_token), false).await?.check(m)?;
+            p.check_log(validate(d, path, p.cell, Some(source_token), false).await?)?;
             host_fs::blocking_async(|| {
                 local_cell::place_host_local_on(d.host.local(), path, target_token, false)
             })
             .await
             .map_err(failed)?;
-            validate(d, path, m.cell, Some(target_token), false).await?;
+            validate(d, path, p.cell, Some(target_token), false).await?;
         }
-        Mode::Ephemeral { .. } => validate(d, path, m.cell, None, true).await?.check(m)?,
+        Mode::Ephemeral { .. } => p.check_log(validate(d, path, p.cell, None, true).await?)?,
     }
     target::sync_tree(path).await.map_err(failed)
 }
 
-/// Moves the cell `s` here: the one write of its head that a hand-over makes.
-async fn moved(b: &ObjectBucket, p: &Plan, s: &Staged<'_>) -> Result<head::Held, Status> {
-    let Coming { placement: m, digest, offer } = s.coming;
-    let (holder, token) = match m.mode {
+/// Moves the cell of `p` here, as `s`: the one write of its head that a hand-over makes.
+async fn moved(
+    b: &ObjectBucket,
+    p: &Plan,
+    Coming { digest, offer }: &Coming,
+    s: &Staged,
+) -> Result<head::Held, Status> {
+    let (holder, token) = match p.mode {
         Mode::Persistent { target_token, .. } => (holder(&p.key, digest)?, target_token),
         Mode::Ephemeral { target_inc, .. } => (target_inc, 0),
     };
     let target = Target { holder, token, copy: copy_at(&s.path) };
-    move_cell(b, m.cell, offer, target).await.map_err(|err| match err {
-        bucket_cell::Error::Stale | bucket_cell::Error::NoCell => offer_ended(m.cell),
+    move_cell(b, p.cell, offer, target).await.map_err(|err| match err {
+        bucket_cell::Error::Stale | bucket_cell::Error::NoCell => offer_ended(p.cell),
         bucket_cell::Error::Decommissioned(_) => {
-            saying(Errno::ESTALE, format!("moving cell {}: {err}", m.cell))
+            saying(Errno::ESTALE, format!("moving cell {}: {err}", p.cell))
         }
-        err => status(format_args!("moving cell {}", m.cell), err),
+        err => status(format_args!("moving cell {}", p.cell), err),
     })
-}
-
-/// Has the directory of `s`, which `landed`, its head, names, be the cell's here.
-async fn adopted(
-    d: &Arc<Daemon>,
-    b: &ObjectBucket,
-    s: &Staged<'_>,
-    landed: head::Held,
-) -> Result<(), Status> {
-    let m = &s.coming.placement;
-    copies::unmark(d, pool(d)?, m.cell, &s.path, STAGED).await.map_err(errno)?;
-    forget_own_peer(d, b, m, &landed).await;
-    Ok(())
-}
-
-/// Takes this host out of `found`, the head of the cell of `m`, moved here, as the backup peer of
-/// its writer before, if it restarted since: a cluster of two, whose target is its source's peer.
-/// What that daemon kept went with it, and the cell's whole log is on this host's disk, checked
-/// against the source's digest. Another host's stays until the log is uploaded (review #1540 #6492).
-/// Done as the cell moves, or as its move is asked for again; an opening before that is refused
-/// (board 19672).
-async fn forget_own_peer(d: &Daemon, b: &ObjectBucket, m: &Placement, found: &head::Held) {
-    let (Some(address), Some(store)) = (peers::address_on(d), d.peer_wal_store()) else { return };
-    let peer = found.head.wal_peer.as_ref().filter(|_| !m.is_ephemeral());
-    if peer.is_some_and(|peer| peer.addr == address && peer.incarnation != store.incarnation()) {
-        let next = Head { wal_peer: None, ..found.head.clone() };
-        // Best-effort CAS clear: if another holder already took the cell, leave it alone.
-        let _ = head::swap(b, m.cell, found, next).await;
-    }
 }
 
 pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Result<(), Status> {
@@ -1164,36 +1101,32 @@ pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Res
     .await
 }
 
+/// Checks that the plan's cell moved to its target, serving its peers at `peer`, and is there, beside
+/// the RAM that `receiver` got.
 #[cfg(any(target_os = "linux", madsim))]
 pub(crate) async fn confirmed(
     d: &Arc<Daemon>,
-    req: &CellHandover,
+    p: &Plan,
     peer: &str,
     receiver: &[u8],
 ) -> Result<(), Status> {
-    let p = Plan::decode(Some(req))?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
-    for m in p.cells {
-        if !m.at_target(&held(&b, m.cell).await?.head) {
-            return Err(stale());
-        }
-        let token = match m.mode {
-            Mode::Persistent { target_token, .. } => target_token,
-            Mode::Ephemeral { .. } => 0,
-        };
-        super::within(
-            LIMIT,
-            client.check_cell_handover(CheckCellHandoverRequest {
-                site: peers::site_on(d).to_owned(),
-                tenant: m.cell.tenant,
-                cell: m.cell.id,
-                token,
-                receiver: receiver.to_vec(),
-            }),
-        )
-        .await?;
+    if !p.at_target(&held(&b, p.cell).await?.head) {
+        return Err(stale());
     }
+    let token = match p.mode {
+        Mode::Persistent { target_token, .. } => target_token,
+        Mode::Ephemeral { .. } => 0,
+    };
+    let asked = CheckCellHandoverRequest {
+        site: peers::site_on(d).to_owned(),
+        tenant: p.cell.tenant,
+        cell: p.cell.id,
+        token,
+        receiver: receiver.to_vec(),
+    };
+    super::within(LIMIT, client.check_cell_handover(asked)).await?;
     Ok(())
 }
 
@@ -1205,13 +1138,12 @@ pub async fn stalled_pre_copy(
     plan: CellHandover,
 ) -> Result<impl Fn() -> bool + Send + use<>, Status> {
     let p = Plan::decode(Some(&plan))?;
-    let first = p.cells.first().ok_or_else(invalid)?.cell;
     let stream = read(
         d,
         ReadCellTailRequest {
             live: true,
-            tenant: first.tenant,
-            cell: first.id,
+            tenant: p.cell.tenant,
+            cell: p.cell.id,
             secret: p.live.to_vec(),
             site: peers::site_on(d).to_owned(),
             have: vec![],
@@ -1225,6 +1157,12 @@ pub async fn stalled_pre_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hand-over of `cell` by `mode`.
+    fn plan(cell: CellId, mode: Mode) -> Plan {
+        let (live, key, id) = ([0; 32], [0; 32], [0; 32]);
+        Plan { live, key, id, cell, memory: None, mode, committed: 0, writer_epoch: 0 }
+    }
 
     /// The directory that the head names is on a disk that couldn't be read, or was looked at: an
     /// abort says that the cell stays only in the second case, whatever a spent offer in another of
@@ -1240,16 +1178,16 @@ mod tests {
         let ephemeral = Mode::Ephemeral { source_inc: HERE, target_inc: 6 };
         let persistent = Mode::Persistent { source_token: 10, target_token: 12 };
         for (mode, owner) in [(ephemeral, Some(HERE)), (persistent, None)] {
-            let m = Placement { cell, committed: 0, writer_epoch: 0, mode };
+            let p = plan(cell, mode);
             let head =
                 Head { copy: Some(70), ephemeral_owner: owner, token: 10, ..Head::default() };
             for spent in [false, true] {
                 let left = copy(80, CopyState::Offered);
                 let blind = Looked { copies: vec![left.clone()], whole: false, spent };
-                assert_eq!(blind.left(&m, &head, HERE), None, "spent: {spent}");
+                assert_eq!(blind.left(&p, &head, HERE), None, "spent: {spent}");
                 let copies = vec![left, copy(70, CopyState::Cell)];
                 let seen = Looked { copies, whole: false, spent };
-                assert_eq!(seen.left(&m, &head, HERE), Some(false), "spent: {spent}");
+                assert_eq!(seen.left(&p, &head, HERE), Some(false), "spent: {spent}");
             }
         }
     }
@@ -1262,11 +1200,11 @@ mod tests {
         const HERE: u64 = 8;
         let cell = CellId { tenant: 0, id: 9 };
         let mode = Mode::Ephemeral { source_inc: 5, target_inc: 6 };
-        let m = Placement { cell, committed: 0, writer_epoch: 0, mode };
+        let p = plan(cell, mode);
         let head = Head { copy: Some(70), ephemeral_owner: Some(HERE), ..Head::default() };
         let path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
         let copies = vec![CellCopy { path, state: CopyState::Cell }];
         let looked = Looked { copies, whole: true, spent: false };
-        assert_eq!(looked.left(&m, &head, HERE), Some(true));
+        assert_eq!(looked.left(&p, &head, HERE), Some(true));
     }
 }

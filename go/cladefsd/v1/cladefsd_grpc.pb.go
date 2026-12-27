@@ -218,23 +218,21 @@ type CladefsdClient interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
-	// written: an offer is good for one move, until the cell is next opened here or anything else
-	// writes its head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+	// an offer is good for one move, until the cell is next opened here or anything else writes its
+	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
-	// On the destination, pull every cell whole and sync it, then move each with one write of its
-	// head. The cells of a plan do not move together: after an error, some may be here and the rest
-	// on the source. Retry the same request after a restart or a lost reply; or abort on the source,
-	// which names the cells that moved, and open each cell where it is.
+	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
+	// which says whether it moved. Start a VM only once this succeeded for each of its cells.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
-	// Take back, on the source, every cell of the plan that has not moved, so that no late move of
-	// it lands. ALREADY_EXISTS (EEXIST) names the cells that did move, by their IDs in base 32, which
-	// stay moved; the others are taken back all the same. INTERNAL (EIO) while a disk of this host's
-	// that may have one of them can't be read: ask again. Resume a cell on the source only after an
-	// answer that says so.
+	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// if it moved: it stays moved. INTERNAL (EIO) while a disk of this host's that may have it can't
+	// be read: ask again. Resume the cell on the source only on success.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+	// succeeded, stop this source VM. Retry the same request on reply loss.
 	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
 	// close admission. No destination contact or cell data is needed here.
@@ -1140,23 +1138,21 @@ type CladefsdServer interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
-	// written: an offer is good for one move, until the cell is next opened here or anything else
-	// writes its head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+	// an offer is good for one move, until the cell is next opened here or anything else writes its
+	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
-	// On the destination, pull every cell whole and sync it, then move each with one write of its
-	// head. The cells of a plan do not move together: after an error, some may be here and the rest
-	// on the source. Retry the same request after a restart or a lost reply; or abort on the source,
-	// which names the cells that moved, and open each cell where it is.
+	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
+	// which says whether it moved. Start a VM only once this succeeded for each of its cells.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
-	// Take back, on the source, every cell of the plan that has not moved, so that no late move of
-	// it lands. ALREADY_EXISTS (EEXIST) names the cells that did move, by their IDs in base 32, which
-	// stay moved; the others are taken back all the same. INTERNAL (EIO) while a disk of this host's
-	// that may have one of them can't be read: ask again. Resume a cell on the source only after an
-	// answer that says so.
+	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// if it moved: it stays moved. INTERNAL (EIO) while a disk of this host's that may have it can't
+	// be read: ask again. Resume the cell on the source only on success.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+	// succeeded, stop this source VM. Retry the same request on reply loss.
 	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
 	// close admission. No destination contact or cell data is needed here.

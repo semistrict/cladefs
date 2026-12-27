@@ -919,7 +919,9 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "handover_written_since_precopy",
         "handover_moved_unanswered",
         "handover_taken_back",
-        "group_handover_settled",
+        "cells_moved_together",
+        "deleted_while_handed_over",
+        "ephemeral_kept_from_a_replaced_host",
         "plan_aborted_late",
         "disk_taken_out",
         "closed_with_its_disk_out",
@@ -1724,7 +1726,7 @@ async fn cells_left_half_promoted_drop() {
             });
             writing.await.unwrap();
 
-            bucket_cell::testing::leave_half_promoted(&*cluster.bucket, id).await;
+            let source = bucket_cell::testing::leave_half_promoted(&*cluster.bucket, id).await;
             if persistent {
                 let state = EpochState { epoch: 1, end: 1, ..EpochState::default() };
                 let key = layout::state(id, state.epoch, state.n);
@@ -1754,6 +1756,19 @@ async fn cells_left_half_promoted_drop() {
             });
             let expected = if marked { Err(cladefs::Errno::EBUSY) } else { Ok(block_of(round, 1)) };
             assert_eq!(opening.await.unwrap(), expected, "cell {id}, marked: {marked}");
+            if marked && !persistent {
+                // Nor does it move, to where no host could open it.
+                let moving = &CellMove::new(id, (source, &peer(1).to_string()), source ^ 1);
+                let allowing = || async move { moving.allow(&mut connect(1).await).await };
+                let starting = || {
+                    let mut moving = moving.clone();
+                    async move { moving.start(&mut connect(1).await).await }
+                };
+                let allowed = calling(1, allowing).await.map(drop);
+                let started = calling(1, starting).await.map(drop);
+                let refused = Err(cladefs::Errno::EBUSY);
+                assert_eq!((allowed, started), (refused, refused), "cell {id}, marked, moves");
+            }
 
             // Itself cut short, a drop is asked for again, and finds nothing if it was done.
             let request = DropCellRequest { tenant: 0, cell };
@@ -1943,7 +1958,7 @@ async fn allowed_to_move(source: u8, target: u8, cell: u64) -> Result<CellMove, 
     let from = answering(source, || naming(source)).await?.into_inner();
     let to = answering(target, || naming(target)).await?.into_inner();
     let cell = cladefs::CellId { tenant: 0, id: cell };
-    let made = CellMove::new(&[cell], (from, &peer(source).to_string()), to);
+    let made = CellMove::new(cell, (from, &peer(source).to_string()), to);
     let moving = &made;
     let allowing = || async move { moving.allow(&mut connect(source).await).await };
     answering(source, allowing).await?;
@@ -1959,8 +1974,8 @@ async fn migrating(source: u8, target: u8, cell: u64) -> Result<CellMove, tonic:
     Ok(made)
 }
 
-/// Has host `source` offer the closed cells of `moving`, asked again as in [`answering`]: the move,
-/// its offers with it.
+/// Has host `source` offer the closed cell of `moving`, asked again as in [`answering`]: the move,
+/// its offer with it.
 async fn offered(source: u8, moving: CellMove) -> Result<CellMove, tonic::Status> {
     let offering = || {
         let mut moving = moving.clone();
@@ -1969,9 +1984,9 @@ async fn offered(source: u8, moving: CellMove) -> Result<CellMove, tonic::Status
     answering(source, offering).await
 }
 
-/// Hands the cells of `moving` over from host `source` to host `target`, each call asked again as in
-/// [`answering`], and tells the source, which drops what it has left of them: what was answered, by
-/// its errno.
+/// Hands the cell of `moving` over from host `source` to host `target`, each call asked again as in
+/// [`answering`], and tells the source, which drops what it has left of it: what was answered, by its
+/// errno.
 async fn handed_over(
     (source, target): (u8, u8),
     moving: CellMove,
@@ -2080,7 +2095,7 @@ async fn recover_accepted_half_promoted(restart: bool) {
     let moving = manager.spawn(offering).await.unwrap().unwrap();
     let target = daemon_on(nodes[1].id()).unwrap();
     target_fault(&target, Some(TargetFault::AfterAccept));
-    // The target may fail before its moves too, which answers the same: asked again until one landed.
+    // The target may fail before its move too, which answers the same: asked again until one landed.
     let mut moved = false;
     while !moved {
         let moving = moving.clone();
@@ -2133,6 +2148,26 @@ async fn recover_accepted_half_promoted(restart: bool) {
         .unwrap();
 }
 
+/// Opens cell `id` on `node`, checks each commit this made before `round`, and makes `round`'s.
+fn committing(
+    node: &madsim::runtime::NodeHandle,
+    id: cladefs::CellId,
+    round: u64,
+) -> madsim::task::JoinHandle<()> {
+    node.spawn(async move {
+        let guest = guest().await;
+        let cell = guest.open_cell(id).await.unwrap();
+        for before in 1..round {
+            let extent = cladefs::ExtentId { cell, sequence: before };
+            assert_eq!(guest.read(extent, 0, 4096).await.unwrap(), block_of(1, before));
+        }
+        let extent = cladefs::ExtentId { cell, sequence: round };
+        guest.write(extent, 0, &block_of(1, round)).await.unwrap();
+        guest.commit(cladefs::Commit::Ordered).await.unwrap();
+        guest.close();
+    })
+}
+
 /// Board 19631, 19658: AbortCellHandover's answer holds whatever becomes of the hand-over it
 /// raced: a cell it says is kept is the source's for good, with what a guest commits there since,
 /// and one it says moved is the target's.
@@ -2148,21 +2183,7 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
     let manager = manager();
     let (_, child) = fork_ephemeral(&node(1), &manager).await.unwrap();
     let id = cladefs::CellId { tenant: 0, id: child };
-    // Opens the cell on `host`, checks every commit before, and makes `round`'s.
-    let committing = |host: u8, round: u64| {
-        node(host).spawn(async move {
-            let guest = guest().await;
-            let cell = guest.open_cell(id).await.unwrap();
-            for before in 1..round {
-                let extent = cladefs::ExtentId { cell, sequence: before };
-                assert_eq!(guest.read(extent, 0, 4096).await.unwrap(), block_of(1, before));
-            }
-            let extent = cladefs::ExtentId { cell, sequence: round };
-            guest.write(extent, 0, &block_of(1, round)).await.unwrap();
-            guest.commit(cladefs::Commit::Ordered).await.unwrap();
-            guest.close();
-        })
-    };
+    let committing = |host: u8, round: u64| committing(&node(host), id, round);
     committing(1, 1).await.unwrap();
     let (mut source, mut target) = (1, 2);
     for round in 2..=8 {

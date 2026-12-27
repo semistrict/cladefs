@@ -31,7 +31,7 @@ use tonic::Status;
 
 pub use cells::ServedMemory;
 pub use status::{ERRNO, errno, failed};
-pub(crate) use status::{MAX_GRPC_REASON_BYTES, saying, status};
+pub(crate) use status::{saying, status};
 pub(super) use transport::Drained;
 #[cfg(not(madsim))]
 pub(super) use transport::Refusal;

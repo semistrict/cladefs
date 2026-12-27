@@ -258,10 +258,6 @@ pub(super) async fn boot_embedded_with_vars(
             );
         }
     }
-    // AFTER `ephemeral_host::open_on` loads this host's persisted incarnation, by which it retires the
-    // heads of ephemeral cells left unmade (board 19197).
-    crate::copies::sweep_all(daemon).await;
-
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
     // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
     // incarnation on every startup.
@@ -320,6 +316,12 @@ pub(super) async fn boot_embedded_with_vars(
         }
         None => None,
     };
+
+    // Before anything serves, and after `ephemeral_host::open_on` loaded this host's persisted
+    // incarnation, by which it retires the heads of ephemeral cells left unmade (board 19197), and
+    // this host's backup store and peer address are known, by which a cell that moved here is freed
+    // of a backup that this host kept before it restarted.
+    crate::copies::sweep_all(daemon).await;
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board

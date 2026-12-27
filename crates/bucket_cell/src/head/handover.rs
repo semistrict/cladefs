@@ -16,9 +16,8 @@
 //!   ([`withdraw`]), which it makes before it opens the cell again.
 //! - **The record alone tells how it went.** A move changes the copy for good, whoever has the cell
 //!   next, so a host finds that the cell left it by the record not naming its directory.
-//! - **Several cells are several moves**, each its own. Whoever moves them stages every one before
-//!   it moves the first, and takes those moved back, or the others forward, if one fails
-//!   (`spec_models::vm_move`).
+//! - **Several cells are several moves**, each its own, at the same time. Whoever moves them takes
+//!   those moved back, or the others forward, if one fails (`spec_models::vm_move`).
 
 use super::*;
 use crate::lifecycle::incarnation_decommissioned;

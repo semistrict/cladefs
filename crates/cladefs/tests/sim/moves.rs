@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Hand-overs: of a plan's cells, of either kind.
+//! Hand-overs: of a cell of either kind by a plan, and of a virtual machine's at the same time, by a
+//! plan each.
 //!
 //! A hand-over may stay under way while later steps run ([`Beside`]): hosts crash or lose their
 //! disks, links are cut, another call asks for the same or for its end. Nothing is assumed of such
@@ -14,15 +15,16 @@ use super::config::BucketFaultLevel;
 use super::coverage_guards::SimCommit;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, verify_extents_on_guest};
 use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
-use super::model::{CellModel, Crash};
+use super::model::{CellModel, Crash, Ending};
 use super::observer::Outcome;
 use super::ops::{Beside, During, HandoverAction, NetFaultKind, WriteSize};
 use bucket_cell::layout::{CellId, Head};
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover,
-    DecommissionHostRequest, HandoverCell, PreCopyCellHandoverRequest, QuiesceCellHandoverRequest,
-    ReceiveCellHandoverRequest, StartCellHandoverRequest, StartCellHandoverResponse,
+    DecommissionHostRequest, DeleteCellRequest, HandoverCell, PreCopyCellHandoverRequest,
+    QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, StartCellHandoverRequest,
+    StartCellHandoverResponse,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -39,9 +41,9 @@ const HEALED_TIMEOUT: Duration = Duration::from_secs(420);
 /// What a call that was asked beside other steps answered: `None` if nothing in time.
 type Answered = Option<Result<(), Refused>>;
 
-/// A refusal: its errno, if it carries one, and what it says.
+/// A refusal: its errno, if it carries one, and what it says, for a failure to show.
 #[derive(Clone, Debug)]
-pub(super) struct Refused(Option<Errno>, String);
+pub(super) struct Refused(Option<Errno>, #[expect(dead_code, reason = "shown")] String);
 
 impl From<tonic::Status> for Refused {
     fn from(status: tonic::Status) -> Self {
@@ -49,9 +51,9 @@ impl From<tonic::Status> for Refused {
     }
 }
 
-/// A hand-over not settled: its cells may be at either host.
+/// A hand-over not settled: its cell may be at either host.
 pub(super) struct Move {
-    pub(super) cells: Vec<usize>,
+    pub(super) cell: usize,
     src: u8,
     /// The source's incarnation as it was asked: another answers for a disk it doesn't have.
     src_incarnation: Option<u64>,
@@ -63,16 +65,16 @@ pub(super) struct Move {
     plan: CellHandover,
     /// Its answer to come, unless its caller gave up on it.
     answer: Option<madsim::task::JoinHandle<Answered>>,
-    /// Losses of the source's disk as it was asked: past one, only the heads are left to say.
+    /// Losses of the source's disk as it was asked: past one, only the head is left to say.
     src_losses: u64,
-    /// What each answer to its caller said, all of them true of where the cells end up.
+    /// What each answer to its caller said, all of them true of where the cell ends up.
     told: Vec<Said>,
     /// Whether one of them ended it.
     over: bool,
 }
 
 impl Move {
-    /// Notes the answer to the hand-over itself: a refusal says nothing of where the cells are.
+    /// Notes the answer to the hand-over itself: a refusal says nothing of where the cell is.
     fn heard(&mut self, answered: Answered) {
         if let Some(Ok(())) = answered {
             self.ended(Said::Target);
@@ -82,6 +84,11 @@ impl Move {
     fn ended(&mut self, said: Said) {
         self.told.push(said);
         self.over = true;
+    }
+
+    /// The token that a persistent cell is at once moved.
+    fn target_token(&self) -> u64 {
+        self.plan.cells[0].target_token
     }
 }
 
@@ -94,16 +101,16 @@ pub(super) struct DiskOut {
     boots: u64,
 }
 
-/// What the answers to a hand-over's caller say of its cells.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the answers to a hand-over's caller say of its cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said {
-    /// All on the source, and none can move any more.
+    /// On the source, and it can't move any more.
     Source,
-    /// All at the destination.
+    /// At the destination.
     Target,
-    /// Those that this message names moved, the others didn't.
-    Named(String),
-    /// The source lost its disk, and what it knew: the heads say where they are.
+    /// Not on the source any more.
+    Left,
+    /// The source lost its disk, and what it knew: the head says where it is.
     Nothing,
 }
 
@@ -114,13 +121,6 @@ fn receiving(
     StartCellHandoverResponse { digests, offers }: StartCellHandoverResponse,
 ) -> ReceiveCellHandoverRequest {
     ReceiveCellHandoverRequest { plan: Some(plan), peer: peer(src).to_string(), digests, offers }
-}
-
-/// Whether the answer to a plan's abort says that `cell` left its source.
-fn names(message: &str, cell: u64) -> bool {
-    let named = message.rsplit_once(": ").map_or("", |(_, named)| named);
-    let short = base32_id::Short(cell).to_string();
-    named.split(", ").any(|name| name == short)
 }
 
 /// Where a hand-over left a cell, as its head says.
@@ -162,7 +162,7 @@ impl ExecCtx {
     }
 
     pub(super) fn is_moving(&self, idx: usize) -> bool {
-        self.moves.iter().any(|m| m.cells.contains(&idx))
+        self.moves.iter().any(|m| m.cell == idx)
     }
 
     pub(super) fn cell_of(&self, idx: usize) -> CellId {
@@ -207,9 +207,9 @@ impl ExecCtx {
         Some(if lost { Place::Lost(host) } else { Place::Here(host) })
     }
 
-    fn asked(&self, cells: Vec<usize>, (src, dst): (u8, u8), plan: CellHandover) -> Move {
+    fn asked(&self, cell: usize, (src, dst): (u8, u8), plan: CellHandover) -> Move {
         Move {
-            cells,
+            cell,
             src,
             src_incarnation: self.incarnation(src),
             dst,
@@ -235,21 +235,18 @@ impl ExecCtx {
         }
     }
 
-    /// The cells may be at either host from now on, if they weren't before.
-    fn begins_to_move(&mut self, cells: &[usize]) {
-        for &idx in cells {
-            let cell = &mut self.model.cells[idx];
-            if !cell.is_moving() {
-                cell.begins_to_move();
-            }
+    /// The cell may be at either host from now on, if it wasn't before.
+    fn begins_to_move(&mut self, idx: usize) {
+        let cell = &mut self.model.cells[idx];
+        if !cell.is_moving() {
+            cell.begins_to_move();
         }
     }
 
     /// Has the hand-over be under way, and what `beside` says happen meanwhile.
     async fn begun(&mut self, asked: Move, Beside { after, during }: Beside) {
-        let (src, dst) = (asked.src, asked.dst);
-        let idx = asked.cells[0];
-        self.begins_to_move(&asked.cells);
+        let Move { cell: idx, src, dst, .. } = asked;
+        self.begins_to_move(idx);
         self.moves.push(asked);
         if after != 0 {
             // From a quarter of a millisecond to half a second, any length of either as likely.
@@ -281,6 +278,7 @@ impl ExecCtx {
             During::Again => self.ask_again(idx).await,
             During::OpenOnSource => self.open_on_source(idx, src).await,
             During::OpenOnTarget => self.open_on_target(idx, dst).await,
+            During::DeleteOnSource => self.delete_on_source(idx, src).await,
             During::DecommissionTarget => self.decommission_target(idx, src, dst).await,
         };
         if disturbed {
@@ -291,7 +289,7 @@ impl ExecCtx {
     /// Asks once more for the hand-over under way, by the same plan, as a caller that lost its first
     /// answers would: whether it was asked.
     async fn ask_again(&mut self, idx: usize) -> bool {
-        let Some(at) = self.moves.iter().position(|m| m.cells.contains(&idx)) else {
+        let Some(at) = self.moves.iter().position(|m| m.cell == idx) else {
             return false;
         };
         let Move { src, dst, .. } = self.moves[at];
@@ -299,7 +297,7 @@ impl ExecCtx {
         let Ok(mut src_cli) = self.connect_on_manager(src).await else { return false };
         let Ok(mut dst_cli) = self.connect_on_manager(dst).await else { return false };
         let req = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
-        // Refused once the cells have moved, or their source is gone: the first call says.
+        // Refused once the cell has moved, or their source is gone: the first call says.
         if let Ok(started) = self.ask(src_cli.start_cell_handover(req)).await {
             let received = dst_cli.receive_cell_handover(receiving(plan, src, started));
             let answered = self.answered(received).await;
@@ -330,6 +328,38 @@ impl ExecCtx {
         self.read_on(idx, guest).await;
         self.observer().milestone("offered_cell_opened_on_source");
         true
+    }
+
+    /// Deletes the cell on `src`, from under its hand-over: it is gone then, or if that is refused,
+    /// whole on the host that has it. Whether it was answered.
+    async fn delete_on_source(&mut self, idx: usize, src: u8) -> bool {
+        // Later steps need a cell.
+        if self.model.live_cell_indices().len() <= 1 {
+            return false;
+        }
+        let Ok(mut cli) = self.connect_on_manager(src).await else { return false };
+        let CellId { tenant, id: cell } = self.cell_of(idx);
+        match self.ask(cli.delete_cell(DeleteCellRequest { tenant, cell })).await {
+            Ok(_) => {
+                // Its hand-over, settled, finds it gone.
+                self.model.cells[idx].deletion_unsure();
+                let place = self.place_of(idx).await;
+                let gone = matches!(place, Some(Place::Gone) | None);
+                assert!(gone, "cell {cell} was told deleted on host {src}, and is {place:?}");
+                self.observer().milestone("deleted_while_handed_over");
+                true
+            }
+            // In use, before it did anything.
+            Err(Some(refused)) if errno(&refused) == Some(Errno::EBUSY) => true,
+            Err(Some(_)) => {
+                self.model.cells[idx].deletion_unsure();
+                true
+            }
+            Err(None) => {
+                self.model.cells[idx].ending_unanswered(Ending::Delete);
+                false
+            }
+        }
     }
 
     /// Opens the cell on `dst`, where only its head puts it: a copy there is no cell's before.
@@ -373,7 +403,7 @@ impl ExecCtx {
         opened
     }
 
-    /// Decommissions `dst`, which `src` hands cells over to, and loses it with its disk: a move
+    /// Decommissions `dst`, which `src` hands a cell over to, and loses it with its disk: a move
     /// asked for in between never lands. One under way as it was decommissioned may.
     async fn decommission_target(&mut self, idx: usize, src: u8, dst: u8) -> bool {
         // Down, it would start again as the host that was decommissioned.
@@ -390,8 +420,7 @@ impl ExecCtx {
             let stayed = !c.deleted && c.is_ephemeral() && c.owner == src;
             let action = HandoverAction::CommitWithoutPreCopy;
             if stayed
-                && self.hand_over_plan(vec![idx], (src, dst), action, Beside::WAIT).await
-                    == Outcome::Done
+                && self.hand_over_plan(idx, (src, dst), action, Beside::WAIT).await == Outcome::Done
             {
                 let c = &self.model.cells[idx];
                 let (cell, moved) = (c.cell, c.owner == dst);
@@ -517,7 +546,7 @@ impl ExecCtx {
     }
 
     async fn settle_by(&mut self, idx: usize, last: bool, abort_at_once: bool) -> bool {
-        let Some(at) = self.moves.iter().position(|m| m.cells.contains(&idx)) else {
+        let Some(at) = self.moves.iter().position(|m| m.cell == idx) else {
             return true;
         };
         let mut m = self.moves.remove(at);
@@ -526,11 +555,11 @@ impl ExecCtx {
         }
         if !m.over {
             let Some(said) = self.ask_to_abort(&m, last).await else {
-                assert!(!last, "nobody says where cells {:?} are, every fault healed", m.cells);
+                assert!(!last, "nobody says where cell {idx} is, every fault healed");
                 self.moves.push(m);
                 return false;
             };
-            // Of a source that lost its disk, only the heads are left to say.
+            // Of a source that lost its disk, only the head is left to say.
             let lost = self.disk_losses(m.src) != m.src_losses;
             m.ended(if lost { Said::Nothing } else { said });
         }
@@ -538,80 +567,65 @@ impl ExecCtx {
         if let Some(answer) = m.answer.take() {
             m.heard(answer.await.ok().flatten());
         }
-        let mut places = Vec::with_capacity(m.cells.len());
-        for &cell in &m.cells {
-            match self.place_of(cell).await {
-                // Its host was given up, and the collector ended what it had.
-                Some(Place::Gone) if self.model.cells[cell].is_ephemeral() => {
-                    places.push(self.given_up(&m).map_or(Place::Gone, Place::Lost));
-                }
-                Some(place) => places.push(place),
-                None => {
-                    assert!(!last, "the bucket doesn't say where cell {cell} is, healed");
-                    self.moves.push(m);
-                    return false;
-                }
+        let place = match self.place_of(idx).await {
+            // Its host was given up, and the collector ended what it had.
+            Some(Place::Gone) if self.model.cells[idx].is_ephemeral() => {
+                self.given_up(&m).map_or(Place::Gone, Place::Lost)
             }
-        }
-        // Of a crash since that nobody was told of: what it took is asked of where the cells are.
+            Some(place) => place,
+            None => {
+                assert!(!last, "the bucket doesn't say where cell {idx} is, healed");
+                self.moves.push(m);
+                return false;
+            }
+        };
+        // Of a crash since that nobody was told of: what it took is asked of where the cell is.
         self.note_reboots();
-        self.agrees(&m, &places);
-        for (&cell, place) in m.cells.iter().zip(places) {
-            self.settled(&m, cell, place);
-            self.model.cells[cell].moving = None;
-        }
+        self.agrees(&m, place);
+        self.settled(&m, place);
+        self.model.cells[idx].moving = None;
         self.last_plan = Some(m);
         true
     }
 
     /// Now and then asks either host of the last plan settled to abort it once more, as a manager
-    /// that lost its answer would, however late: what is said is as true of its cells as before,
-    /// wherever they were used since.
+    /// that lost its answer would, however late: what is said is as true of its cell as before,
+    /// wherever it was used since.
     pub(super) async fn abort_late(&mut self) {
         let late = self.last_plan.take_if(|_| madsim::rand::thread_rng().gen_bool(0.3));
-        let Some(Move { cells, src, dst, plan, .. }) = late else { return };
+        let Some(Move { cell: idx, src, dst, plan, .. }) = late else { return };
         let host = if madsim::rand::thread_rng().gen_bool(0.5) { src } else { dst };
-        let before = self.left_by(&cells, &plan).await;
+        let before = self.left_by(idx, &plan).await;
         let Ok(mut cli) = self.connect_on_manager(host).await else { return };
         let asked = cli.abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan.clone()) });
-        let message = match self.answered(asked).await {
-            Some(Ok(())) => String::new(),
-            Some(Err(Refused(Some(Errno::EEXIST), message))) => message,
+        let said = match self.answered(asked).await {
+            Some(Ok(())) => false,
+            Some(Err(Refused(Some(Errno::EEXIST), _))) => true,
             _ => return,
         };
-        let after = self.left_by(&cells, &plan).await;
-        for ((idx, before), after) in cells.into_iter().zip(before).zip(after) {
-            let cell = self.model.cells[idx].cell;
-            let said = names(&message, cell);
-            assert!(
-                before != after || before.is_none_or(|left| left == said),
-                "host {host} says of cell {cell}, asked late to abort its hand-over from {src} to \
-                 {dst}, {message:?}: its head says that it left: {before:?}"
-            );
-        }
+        let after = self.left_by(idx, &plan).await;
+        assert!(
+            before != after || before.is_none_or(|left| left == said),
+            "host {host} says of cell {}, asked late to abort its hand-over from {src} to {dst}, \
+             that it left: {said}; its head says so: {before:?}",
+            self.model.cells[idx].cell
+        );
         self.observer().milestone("plan_aborted_late");
     }
 
-    /// Whether each of the cells of `plan` left its source, as its head says; `None` if that doesn't
-    /// tell, or the bucket doesn't say.
-    async fn left_by(&self, cells: &[usize], plan: &CellHandover) -> Vec<Option<bool>> {
-        let mut left = Vec::with_capacity(cells.len());
-        for &idx in cells {
-            let cell = self.model.cells[idx].cell;
-            let head = self.head_of(idx).await.flatten().filter(|head| !head.deleted());
-            let planned = plan.cells.iter().find(|planned| planned.cell == cell);
-            left.push(head.zip(planned).and_then(|(head, planned)| {
-                match head.ephemeral_owner {
-                    // For the target, or further since.
-                    Some(host) => Some(host != planned.source_incarnation),
-                    None if head.token == planned.source_token => Some(false),
-                    None if head.token == planned.target_token => Some(true),
-                    // Taken at another token, by any host.
-                    None => None,
-                }
-            }));
+    /// Whether the cell of `plan` left its source, as its head says; `None` if that doesn't tell, or
+    /// the bucket doesn't say.
+    async fn left_by(&self, idx: usize, plan: &CellHandover) -> Option<bool> {
+        let head = self.head_of(idx).await.flatten().filter(|head| !head.deleted())?;
+        let [planned] = plan.cells.as_slice() else { unreachable!("a plan of one cell") };
+        match head.ephemeral_owner {
+            // For the target, or further since.
+            Some(host) => Some(host != planned.source_incarnation),
+            None if head.token == planned.source_token => Some(false),
+            None if head.token == planned.target_token => Some(true),
+            // Taken at another token, by any host.
+            None => None,
         }
-        left
     }
 
     /// The host of the hand-over's that was decommissioned since, if any.
@@ -625,7 +639,7 @@ impl ExecCtx {
         hosts.into_iter().find_map(|(incarnation, host)| gone(incarnation).then_some(host))
     }
 
-    /// Asks the source to end the hand-over until it says where the cells are, or for a while if
+    /// Asks the source to end the hand-over until it says where the cell is, or for a while if
     /// not `last`.
     async fn ask_to_abort(&mut self, m: &Move, last: bool) -> Option<Said> {
         let deadline =
@@ -645,9 +659,9 @@ impl ExecCtx {
                     self.observer().milestone("handover_taken_back");
                     return Some(Said::Source);
                 }
-                Some(Err(Refused(Some(Errno::EEXIST), message))) => {
+                Some(Err(Refused(Some(Errno::EEXIST), _))) => {
                     self.observer().milestone("handover_moved_unanswered");
-                    return Some(Said::Named(message.clone()));
+                    return Some(Said::Left);
                 }
                 // Its disk is out: brought back now and then, as an operator would.
                 Some(Err(Refused(Some(Errno::EIO), _)))
@@ -659,21 +673,18 @@ impl ExecCtx {
             }
             madsim::time::sleep(Duration::from_millis(100)).await;
         }
-        log::info!("sim: the source of {:?} says {answered:?} still", m.cells);
+        log::info!("sim: the source of cell {} says {answered:?} still", m.cell);
         None
     }
 
     /// Where `place` is, of the hand-over's hosts: fails if it is none of them.
-    fn at(&self, m: &Move, idx: usize, place: Place) -> At {
-        let c = &self.model.cells[idx];
-        let planned = m.plan.cells.iter().find(|p| p.cell == c.cell);
+    fn at(&self, m: &Move, place: Place) -> At {
+        let c = &self.model.cells[m.cell];
         match place {
             Place::Here(host) | Place::Lost(host) if host == m.src => At::Source,
             Place::Here(host) | Place::Lost(host) if host == m.dst => At::Target,
             Place::Persistent { token } if token == c.token => At::Source,
-            Place::Persistent { token } if planned.is_some_and(|p| p.target_token == token) => {
-                At::Target
-            }
+            Place::Persistent { token } if m.target_token() == token => At::Target,
             Place::Persistent { token } if c.takes_asked.contains(&token) => At::Taken,
             Place::Gone if c.maybe_deleted => At::Taken,
             _ => panic!(
@@ -683,36 +694,39 @@ impl ExecCtx {
         }
     }
 
-    /// Fails if the heads have a cell elsewhere than any answer said.
-    fn agrees(&self, m: &Move, places: &[Place]) {
-        for (&idx, &place) in m.cells.iter().zip(places) {
-            let at = self.at(m, idx, place);
-            let cell = self.model.cells[idx].cell;
-            for said in &m.told {
-                let agreed = match said {
-                    Said::Source => at != At::Target,
-                    Said::Target => at != At::Source,
-                    Said::Named(message) => match names(message, cell) {
-                        true => at != At::Source,
-                        false => at != At::Target,
-                    },
-                    Said::Nothing => true,
-                };
-                assert!(
-                    agreed,
-                    "cell {cell}, handed over from host {} to {}, is told {said:?} of {:?}, its \
-                     head has it {place:?}",
-                    m.src, m.dst, m.told
-                );
-            }
+    /// Fails if the head has the cell elsewhere than any answer said.
+    fn agrees(&self, m: &Move, place: Place) {
+        let at = self.at(m, place);
+        for said in &m.told {
+            let agreed = match said {
+                Said::Source => at != At::Target,
+                Said::Target | Said::Left => at != At::Source,
+                Said::Nothing => true,
+            };
+            assert!(
+                agreed,
+                "cell {}, handed over from host {} to {}, is told {said:?} of {:?}, its head has \
+                 it {place:?}",
+                self.model.cells[m.cell].cell, m.src, m.dst, m.told
+            );
         }
     }
 
     /// The cell is at `place`, and its hand-over over.
-    fn settled(&mut self, m: &Move, idx: usize, place: Place) {
+    fn settled(&mut self, m: &Move, place: Place) {
+        let idx = m.cell;
+        if self.at(m, place) == At::Target
+            && self.moves.iter().any(|other| (other.src, other.dst) == (m.src, m.dst))
+        {
+            self.observer().milestone("cells_moved_together");
+        }
         match place {
             Place::Here(host) if host == self.model.cells[idx].owner => {
                 self.model.cells[idx].settle_crash();
+                // The host that its target's disk was lost of is another since, which takes nothing.
+                if self.disk_losses(m.dst) != m.dst_losses {
+                    self.observer().milestone("ephemeral_kept_from_a_replaced_host");
+                }
             }
             Place::Here(host) => self.note_ephemeral_moved(idx, host),
             Place::Lost(_) => {
@@ -734,9 +748,7 @@ impl ExecCtx {
                     let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
                     rebooted.then_some(Crash::PowerLost)
                 };
-                let cell = self.model.cells[idx].cell;
-                let moved = m.plan.cells.iter().any(|p| p.cell == cell && p.target_token == token);
-                if !moved {
+                if m.target_token() != token {
                     self.model.cells[idx].settle_crash();
                     return;
                 }
@@ -746,9 +758,6 @@ impl ExecCtx {
                 self.model.cells[idx].handed_over(m.dst, token, since);
                 self.observer().milestone("handover_committed");
             }
-        }
-        if m.plan.cells.len() > 1 {
-            self.observer().milestone("group_handover_settled");
         }
     }
 
@@ -781,7 +790,7 @@ impl ExecCtx {
             if self.is_host_down(src) || self.is_host_down(dst) {
                 return Outcome::Skipped;
             }
-            let mut cells = vec![idx];
+            let mut others = Vec::new();
             if with_others {
                 let tenant = self.model.cells[idx].tenant;
                 let goes = |i: &usize| {
@@ -793,27 +802,38 @@ impl ExecCtx {
                         && c.surely_its_owners()
                         && c.crash.is_none()
                 };
-                cells.extend((0..self.model.cells.len()).filter(goes).take(3));
+                others.extend((0..self.model.cells.len()).filter(goes).take(3));
             }
-            self.hand_over_plan(cells, (src, dst), action, beside).await
+            // Under way already as what comes `beside` the cell's own hand-over happens.
+            for &other in &others {
+                let action = HandoverAction::CommitWithoutPreCopy;
+                self.hand_over_plan(other, (src, dst), action, Beside::UNDER_WAY).await;
+            }
+            let outcome = self.hand_over_plan(idx, (src, dst), action, beside).await;
+            if beside == Beside::WAIT {
+                for other in others {
+                    self.settle(other, false).await;
+                }
+            }
+            outcome
         })
     }
 
-    /// Hands `cells`, all on `src`, over to `dst` by a plan of their own: `Done` once it is known
-    /// where they are, or it is under way.
+    /// Hands the cell, on `src`, over to `dst` by a plan of its own: `Done` once it is known where it
+    /// is, or it is under way.
     fn hand_over_plan(
         &mut self,
-        cells: Vec<usize>,
+        idx: usize,
         hosts: (u8, u8),
         action: HandoverAction,
         beside: Beside,
     ) -> OpFuture<'_> {
-        Box::pin(self.handing_over(cells, hosts, action, beside))
+        Box::pin(self.handing_over(idx, hosts, action, beside))
     }
 
     async fn handing_over(
         &mut self,
-        mut cells: Vec<usize>,
+        idx: usize,
         (src, dst): (u8, u8),
         action: HandoverAction,
         beside: Beside,
@@ -824,44 +844,35 @@ impl ExecCtx {
         let Ok(mut dst_cli) = self.connect_on_manager(dst).await else {
             return Outcome::GaveUp;
         };
-        cells.sort_by_key(|&idx| self.model.cells[idx].cell);
-        let tenant = self.model.cells[cells[0]].tenant;
+        let CellId { tenant, id: cell } = self.cell_of(idx);
         let salt = self.model.alloc_token();
         let secret = (0u8..32).map(|i| (salt as u8).wrapping_add(i)).collect();
-        let mut planned = Vec::with_capacity(cells.len());
-        for &idx in &cells {
-            let cell = self.model.cells[idx].cell;
-            // Named by its tokens, or if it is ephemeral, by its hosts' incarnations.
-            let (tokens, incarnations) = if self.model.cells[idx].is_ephemeral() {
-                let (Some(source), Some(target)) = (self.incarnation(src), self.incarnation(dst))
-                else {
-                    return Outcome::Skipped;
-                };
-                ((0, 0), (source, target))
-            } else {
-                ((self.model.cells[idx].token, self.model.alloc_token()), (0, 0))
+        // Named by its tokens, or if it is ephemeral, by its hosts' incarnations.
+        let (tokens, incarnations) = if self.model.cells[idx].is_ephemeral() {
+            let (Some(source), Some(target)) = (self.incarnation(src), self.incarnation(dst))
+            else {
+                return Outcome::Skipped;
             };
-            planned.push(HandoverCell {
-                cell,
-                source_token: tokens.0,
-                target_token: tokens.1,
-                committed: 0,
-                writer_epoch: 0,
-                source_incarnation: incarnations.0,
-                target_incarnation: incarnations.1,
-            });
-        }
-        let mut plan = CellHandover { secret, tenant, cells: planned, source_memory_cell: 0 };
+            ((0, 0), (source, target))
+        } else {
+            ((self.model.cells[idx].token, self.model.alloc_token()), (0, 0))
+        };
+        let part = HandoverCell {
+            cell,
+            source_token: tokens.0,
+            target_token: tokens.1,
+            committed: 0,
+            writer_epoch: 0,
+            source_incarnation: incarnations.0,
+            target_incarnation: incarnations.1,
+        };
+        let mut plan = CellHandover { secret, tenant, cells: vec![part], source_memory_cell: 0 };
 
-        // A copy `dst` has of a cell, from before it left there, is in the way: nothing if none.
-        for &idx in &cells {
-            let c = &self.model.cells[idx];
-            if c.is_ephemeral() || c.contested {
-                continue;
-            }
-            if self.drop_copy(&mut dst_cli, idx, dst).await.is_ok() {
-                self.observer().milestone("stale_copy_dropped");
-            }
+        // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
+        let c = &self.model.cells[idx];
+        if !c.is_ephemeral() && !c.contested && self.drop_copy(&mut dst_cli, idx, dst).await.is_ok()
+        {
+            self.observer().milestone("stale_copy_dropped");
         }
 
         if matches!(
@@ -886,8 +897,7 @@ impl ExecCtx {
                 madsim::time::timeout(STEP_RPC_TIMEOUT, dst_cli.pre_copy_cell_handover(req));
             let (copied, wrote) = if madsim::rand::thread_rng().gen_bool(0.5) {
                 let (commit, size) = (SimCommit::Ordered, WriteSize::Block4K);
-                let writing =
-                    self.op_guest_write_commit(Some(cells[0]), commit, size, 2, salt as u8);
+                let writing = self.op_guest_write_commit(Some(idx), commit, size, 2, salt as u8);
                 futures::join!(copying, writing)
             } else {
                 (copying.await, Outcome::Skipped)
@@ -915,37 +925,30 @@ impl ExecCtx {
             }
             // Its guest writes on once it is copied, which the closed cell's copy is to have.
             let (commit, size) = (SimCommit::Ordered, WriteSize::Block4K);
-            let writing = self.op_guest_write_commit(Some(cells[0]), commit, size, 1, salt as u8);
+            let writing = self.op_guest_write_commit(Some(idx), commit, size, 1, salt as u8);
             if matches!(writing.await, Outcome::Committed { .. }) && copied {
                 self.observer().milestone("handover_written_since_precopy");
             }
         }
 
         // Quiesce if a guest is open, then close the guest handle before StartCellHandover.
-        for part in &mut plan.cells {
-            if !self.open_guests.contains_key(&part.cell) {
-                continue;
-            }
+        if self.open_guests.contains_key(&cell) {
+            let part = &mut plan.cells[0];
             if part.source_token != 0 {
-                let req = QuiesceCellHandoverRequest {
-                    tenant,
-                    cell: part.cell,
-                    source_token: part.source_token,
-                };
-                let quiesced = src_cli.quiesce_cell_handover(req);
-                if let Ok(q) = self.ask(quiesced).await {
-                    part.committed = q.committed;
-                    part.writer_epoch = q.writer_epoch;
+                let source_token = part.source_token;
+                let req = QuiesceCellHandoverRequest { tenant, cell, source_token };
+                if let Ok(quiesced) = self.ask(src_cli.quiesce_cell_handover(req)).await {
+                    part.committed = quiesced.committed;
+                    part.writer_epoch = quiesced.writer_epoch;
                 }
             }
-            self.close_open_guest_for_cell(part.cell).await;
+            self.close_open_guest_for_cell(cell).await;
         }
 
-        let idx = cells[0];
-        let asked = self.asked(cells, (src, dst), plan.clone());
+        let asked = self.asked(idx, (src, dst), plan.clone());
         let req = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
-        // It closes them first: a crash of its host's since takes nothing from the copies.
-        self.begins_to_move(&asked.cells);
+        // It closes it first: a crash of its host's since takes nothing from the copy.
+        self.begins_to_move(idx);
         let started = match self.ask(src_cli.start_cell_handover(req)).await {
             Ok(started) => Ok(started),
             Err(Some(st)) => {
@@ -959,7 +962,7 @@ impl ExecCtx {
             }
             Err(None) => Err(Outcome::GaveUp),
         };
-        // Refused, it may have closed some of its cells all the same.
+        // Refused, it may have closed the cell all the same.
         let started = match started {
             Ok(started) if action != HandoverAction::StartAndAbort => started,
             ended => {
@@ -1007,7 +1010,13 @@ impl ExecCtx {
         let place = self.place_of(idx).await.expect("a healed bucket answers");
         let (cell, owner) = (self.model.cells[idx].cell, self.model.cells[idx].owner);
         match place {
-            Place::Here(host) => assert_eq!(host, owner, "cell {cell} is elsewhere"),
+            Place::Here(host) => {
+                assert_eq!(host, owner, "cell {cell} is elsewhere");
+                // It must open then, and be whole: its head is ended before its directory is touched.
+                if self.model.cells[idx].maybe_deleted {
+                    self.observer().milestone("ephemeral_outlived_its_refused_deletion");
+                }
+            }
             // An answer lost: it was deleted as asked.
             Place::Gone if self.model.cells[idx].maybe_deleted => return,
             Place::Lost(_) | Place::Gone | Place::Persistent { .. } => {
@@ -1042,7 +1051,7 @@ impl ExecCtx {
             let dst = self.pick_other_host(src, selector + 1);
             selector = (selector + 1) % self.host_count();
             let action = HandoverAction::CommitWithoutPreCopy;
-            let asked = self.hand_over_plan(vec![idx], (src, dst), action, Beside::WAIT).await;
+            let asked = self.hand_over_plan(idx, (src, dst), action, Beside::WAIT).await;
             assert!(self.settle(idx, true).await, "a healed hand-over is settled");
             let late = madsim::time::Instant::now() >= deadline;
             assert!(!late, "cell {cell} can't leave host {src}, healed: {asked:?}");

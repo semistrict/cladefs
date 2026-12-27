@@ -203,7 +203,7 @@ So too, a fork that had no checkpoint, and finds its parent's state gone, looks 
 
 A cell's head is two things, which a reader joins (`layout::Head`):
 
-- **The taking record**, `<C>head`: what made the cell, its wrapped keys, the epoch and holder of its writer's taking, the fencing token, and the WAL's backup peer.
+- **The taking record**, `<C>head`: what made the cell, its wrapped keys, the epoch and holder of its writer's taking, the fencing token, the local directory that is the cell, how many times the record was written, and the WAL's backup peer.
   Every update is conditional on the version last read (`If-Match`, or a GCS generation).
   It changes on a take, a placement raising its token, a deletion, a shredding, a key rotation, a hand-over, or a change of backup peer, and never for a commit.
 - **The states** of each epoch, `<C>e/<E>/state/<n>`: where the cell ends, which epochs wrote which segments, the checkpoint, the versions, and the versions dropped.
@@ -233,7 +233,7 @@ Otherwise the writer is fenced, and stops for good.
 **Taking a cell**, to open it the first time, after a crash, or on another host:
 
 1. Claim the record, conditionally, at the next epoch.
-   Refused if the cell is deleted, shredded, still being forked, ephemeral, or promised to another host by a hand-over, or if the head's token is higher.
+   Refused if the cell is deleted, shredded, still being forked, or ephemeral, or if the head's token is higher.
 2. Freeze where the epoch before ends: its newest state, then a listing of its segments, walked from that state's end to the first one missing (rule `contiguous_prefix`: counting past a gap would name a segment that never landed), and back to the last that ends a commit.
 3. Recover, and write the first state of the new epoch, carrying the versions over (rule `versions_carried`).
    A version dropped whose cutting segment is past the old state's end stays dropped, because the old state says so (`dropped`, rule `dropped_named`); its footer alone would bring it back.
@@ -244,9 +244,13 @@ What a displaced writer uploads after the claim is never counted and is garbage.
 A take keeps the backup peer the record names until that peer's commits are uploaded ([peer WAL](peer-wal.md); rule `wal_preserve_on_take`).
 
 **Hand-over.**
-A live migration reserves the cell for a peer, in the record, at a higher token; until it is decided, no one else takes the cell.
-For a group of cells there is one decision, written on the first, so that all of them move or none does.
-They are reserved in the order of their IDs.
+A live migration moves a cell from one host to another with one conditional write of the record, made by the target once it has the cell whole on its own disk (`bucket_cell::head::handover`, model `handover`).
+The record names the one local directory that is the cell (`copy`), and counts its own writes (`swaps`).
+The source closes the cell and offers it: the directory, and the count, which it writes nowhere in the bucket.
+Any write of the record since ends the offer: a take, a deletion, or the source's own before it opens the cell again.
+So nothing is reserved, and nothing is left to finish after a crash of either host: the record alone says whose the cell is.
+Cells of both kinds move so, each by a hand-over of its own; a VM's all at the same time.
+Moving several by one decision was given up (`dead-ends/several-cells-by-one-hand-over.md`).
 
 **Minting.**
 A writer mints extent IDs from its epoch's own range (the epoch in the bits from 40 up).
