@@ -264,6 +264,9 @@ if part madsim; then
     if [[ -n ${CLADEFS_MADSIM_SHARD:-} ]]; then
         madsim_flags+=(--shard "$CLADEFS_MADSIM_SHARD")
     fi
+    if [[ ${CLADEFS_MADSIM_TARGETED_REGRESSIONS:-0} == 1 ]]; then
+        madsim_flags+=(--targeted-regressions)
+    fi
     "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
         --count "${CLADEFS_MADSIM_SEEDS:-20}" ${madsim_flags[@]+"${madsim_flags[@]}"} "$@"
 fi
