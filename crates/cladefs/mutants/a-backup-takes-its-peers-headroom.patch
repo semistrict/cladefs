@@ -1,0 +1,16 @@
+# A backup peer takes a writer's commits as long as its disk has any room, as it did: the peer's own
+# cells, which slow down in the disk's headroom as it fills, are refused their guests' writes
+# (`ENOSPC`) for another host's backlog (board 20020).
+# Kind: availability
+# Killer: bucket::peer_wal::a_writer_waits_for_the_bucket_and_leaves_its_peers_cells_their_headroom
+--- a/crates/bucket_cell/src/host_disk.rs
++++ b/crates/bucket_cell/src/host_disk.rs
+@@ -557,7 +557,7 @@
+     /// slow down in. What a new backup may take ends where a pressure would, so that a writer
+     /// refused for want of room isn't taken on again at once.
+     pub fn spare_for_backups(&self, new: bool) -> u64 {
+-        self.spare().saturating_sub(pressure_threshold(new, self.headroom()))
++        self.spare().saturating_sub(pressure_threshold(new, self.headroom().min(0)))
+     }
+ 
+     /// Whether it is under pressure, as the governor last said.

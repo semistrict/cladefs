@@ -368,8 +368,9 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
 A backup peer holds at most 1 GiB of a cell that object storage lacks, once the bucket is at storage version 14.
 Before that it holds at most 256 MiB, as much as a replacement host of a build before 2026-12-25 reads off it.
 Later builds read any amount, a record at a time, onto the replacement host's disk.
-What a peer holds counts against its disk's `cap` and `headroom` as its own cells do: give a disk room for 1 GiB for each cell that may be that far behind at once, or its cells are refused writes (`ENOSPC`).
 A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead.
+What a peer holds counts against its disk's `cap`, but never takes the disk's `headroom`, which is left to the peer's own cells.
+A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for 1 GiB for each cell that may be that far behind at once.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 

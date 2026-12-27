@@ -156,12 +156,21 @@ impl Cluster {
     /// One whose peer holds at most `limit` bytes of a cell.
     async fn recovering(limit: impl Into<RecoveryLimit>) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let of = dir.path().to_owned();
+        let disk = host_fs::blocking_async(move || HostDisk::of(&of)).await.unwrap();
+        Self::kept_on(dir, disk, limit).await
+    }
+
+    /// One whose peer has `disk`, and is held to `limit`.
+    async fn kept_on(
+        dir: tempfile::TempDir,
+        disk: Arc<HostDisk>,
+        limit: impl Into<RecoveryLimit>,
+    ) -> Self {
         let gated = Arc::new(Gated::over(Arc::new(InMemory::new())));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "peer-wal"));
         let root = dir.path().join("peer");
         aio::create_dir(&root).await.unwrap();
-        let of = root.clone();
-        let disk = host_fs::blocking_async(move || HostDisk::of(&of)).await.unwrap();
         let disks = vec![PeerWalDisk { root, host_disk: disk.clone() }];
         let store = PeerWalStore::open(disks, limit).await.unwrap();
         let client = InProcessPeerWalClient::new("peer:1", store);
@@ -404,6 +413,29 @@ async fn a_commit_waiting_for_room_goes_on_once_the_bucket_takes_segments() {
     cluster.gated.no_segments.store(true, Relaxed);
     timeout(SOON, commit(&open, last + 3)).await.expect("the peer has room again").unwrap();
     cluster.a_taker_finds(last + 3).await;
+}
+
+/// A peer whose disk is nearly full takes no more of a writer's commits, which wait for the bucket
+/// and fail none, and leaves its own cells what they slow down in as their disk fills.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_waits_for_the_bucket_and_leaves_its_peers_cells_their_headroom() {
+    // The peer's alone: the writer's cell is on the filesystem's.
+    let disk = HostDisk::in_memory(Default::default);
+    disk.govern(2 * LOW, LOW, false);
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::kept_on(dir, disk, MAX_RECOVERY_BYTES).await;
+    let (open, last) = cluster.ahead_of_its_bucket().await;
+    assert!(1 < last && last < ENOUGH, "the peer answered {last} commits");
+    let spare = cluster.disk.spare();
+    assert!(spare >= LOW, "{spare} bytes left the peer's own cells, of {LOW}");
+    let mut waiting = std::pin::pin!(commit(&open, last + 2));
+    let answer = timeout(A_WHILE, &mut waiting).await;
+    assert!(answer.is_err(), "answered with no room on the peer and no bucket: {answer:?}");
+
+    cluster.gated.no_segments.store(false, Relaxed);
+    timeout(SOON, waiting).await.expect("the commit waits for good").unwrap();
+    timeout(SOON, open.wait_uploaded()).await.unwrap().unwrap();
+    cluster.a_taker_finds(last + 2).await;
 }
 
 /// A commit larger than a peer may hold is the bucket's alone.

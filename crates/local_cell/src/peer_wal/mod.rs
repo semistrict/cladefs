@@ -900,7 +900,10 @@ impl PeerWalStore {
                 return Err(refused);
             }
             let disk = &self.disks[active.disk_idx];
-            if !self.admit_bytes(&disk.host_disk, write_len) {
+            // Its writer waits for the bucket then, where a cell of this host's would be refused its
+            // guest's writes.
+            if disk.host_disk.spare_for_backups(false) < write_len {
+                bucket_cell::buggify::probe("peer_wal.refused_for_its_own_cells");
                 return Err(PeerWalError::ResourceExhausted);
             }
             let charge = Charge::of(&disk.host_disk, write_len);
@@ -1145,29 +1148,13 @@ impl PeerWalStore {
         }
     }
 
+    /// The disk with the most room for a new replica; none, if none has any.
     fn pick_disk(&self) -> Result<usize, PeerWalError> {
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, disk) in self.disks.iter().enumerate() {
-            let spare = disk_spare(&disk.host_disk);
-            if best.is_none_or(|(_, best_spare)| spare > best_spare) {
-                best = Some((idx, spare));
-            }
-        }
-        best.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
+        let rooms = self.disks.iter().map(|disk| disk.host_disk.spare_for_backups(true));
+        let most = rooms.enumerate().filter(|&(_, room)| room > 0);
+        let most = most.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
+        most.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
     }
-
-    fn admit_bytes(&self, disk: &HostDisk, bytes: u64) -> bool {
-        disk_spare(disk) >= bytes
-    }
-}
-
-fn disk_spare(disk: &HostDisk) -> u64 {
-    let allowance = disk.allowance();
-    let effective = match disk.cap() {
-        Some(cap) => allowance.min(cap),
-        None => allowance,
-    };
-    effective.saturating_sub(disk.cells.charged()).saturating_sub(disk.wal.get())
 }
 
 fn replica_dir(root: &Path, cell: CellId, writer_epoch: u64) -> PathBuf {
@@ -1509,6 +1496,42 @@ mod tests {
             assert_ne!(store2.incarnation(), inc1);
             assert!(!store2.check_incarnation(inc1));
         });
+    }
+
+    /// A replica takes its disk's spare bytes down to the headroom, and not one more, and begins only
+    /// where it may take some past the point a pressure ends at.
+    #[tokio::test]
+    async fn a_replica_leaves_its_disks_headroom() {
+        const HEADROOM: u64 = 64 << 10;
+        const BEGINS: u64 = HEADROOM + HEADROOM / 4;
+        let tmp = tempfile::tempdir().unwrap();
+        let host_disk = HostDisk::in_memory(Default::default);
+        let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk: host_disk.clone() };
+        let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
+        let cell = CellId { tenant: 1, id: 42 };
+        let [first, second] = [sample_record(1, 0), sample_record(2, 1)];
+        let bytes = first.frame_bytes().unwrap();
+
+        for allowance in [0, 1, HEADROOM, BEGINS] {
+            host_disk.govern(allowance, HEADROOM, false);
+            let refused = store.open_replica(cell, 2, 0).await.map(drop);
+            assert_eq!(refused, Err(PeerWalError::ResourceExhausted), "with {allowance} spare");
+        }
+        host_disk.govern(BEGINS + 1, HEADROOM, false);
+        let session = store.open_replica(cell, 2, 0).await.unwrap();
+
+        for allowance in [0, HEADROOM, HEADROOM + bytes - 1] {
+            host_disk.govern(allowance, HEADROOM, false);
+            let refused = store.append(&session, &first).await;
+            assert_eq!(refused, Err(PeerWalError::ResourceExhausted), "with {allowance} spare");
+        }
+        host_disk.govern(HEADROOM + bytes, HEADROOM, false);
+        store.append(&session, &first).await.unwrap();
+        assert_eq!(host_disk.spare(), HEADROOM);
+        let refused = store.append(&session, &second).await;
+        assert_eq!(refused, Err(PeerWalError::ResourceExhausted));
+        store.trim(&session, 0).await;
+        store.append(&session, &second).await.unwrap();
     }
 
     /// A disk fails a replica's writes and removals: what is on it counts, and nothing else does.

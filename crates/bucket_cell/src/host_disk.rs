@@ -552,6 +552,14 @@ impl HostDisk {
         self.headroom.load(Ordering::Relaxed)
     }
 
+    /// What it has room for of the backup records of other hosts' cells (Peer WAL), which give way
+    /// to its own cells: they alone never bring it under pressure, whose band is its own cells' to
+    /// slow down in. What a new backup may take ends where a pressure would, so that a writer
+    /// refused for want of room isn't taken on again at once.
+    pub fn spare_for_backups(&self, new: bool) -> u64 {
+        self.spare().saturating_sub(pressure_threshold(new, self.headroom()))
+    }
+
     /// Whether it is under pressure, as the governor last said.
     pub fn under_pressure(&self) -> bool {
         self.pressure.load(Ordering::Acquire)
@@ -756,6 +764,13 @@ impl std::fmt::Debug for HostDisk {
             .field("allowance", &self.allowance())
             .finish_non_exhaustive()
     }
+}
+
+/// The spare bytes that a disk leaving `headroom` is under pressure below, `was` it as the governor
+/// last looked: a quarter more than what it came under pressure at, so that a disk at its edge
+/// doesn't urge its uploaders on and off at every look.
+pub fn pressure_threshold(was: bool, headroom: u64) -> u64 {
+    if was { headroom.saturating_add(headroom / 4) } else { headroom }
 }
 
 /// cladefs: the space of a simulated host's disk in memory, a terabyte, holding nothing as the

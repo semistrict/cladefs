@@ -73,6 +73,9 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    A record past the limit waits, its upload and that of all before it urged, until a `Trim` makes room for it or S3 has it.
    So a cell committing faster than its bucket takes segments slows to the bucket's speed once that far ahead of it, and a commit larger than the limit is S3's alone.
    `B1` refuses a record past the limit too, for a writer of an older build, which counts nothing and then falls back to S3 (section 4).
+   However little `W` is ahead, `B1` also refuses a record that would leave its disk less than its `headroom`, and a new replica on a disk within a quarter more of it.
+   That much is `B1`'s own cells' to slow down in as their disk fills: were it a neighbour's backlog, their guests' writes would fail with `ENOSPC`, where `W` can wait for S3.
+   Refused, `W` falls back to S3 (section 4), which frees what `B1` held for it, and then attaches a peer that has room, if there is one.
 8. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
 
 ### 2. Controlled Backup Shutdown (Zero-Pause Make-Before-Break Handoff)
