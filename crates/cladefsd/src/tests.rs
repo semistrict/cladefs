@@ -266,6 +266,55 @@ fn unclaimed_memory_listener_releases_its_cell() {
     });
 }
 
+/// Board 20058. A call about the versions of a cell that a VM has open does nothing once its caller
+/// gave up, though it has nothing left to wait for: the caller asked for other things since, and was
+/// told they were done.
+#[test]
+fn a_version_call_whose_caller_gave_up_changes_nothing() {
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let path = host_fs::canonicalize(dir.path()).unwrap().join("cell");
+    let (client, served) = connect(&path, 1 << 24);
+    let extent = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, extent, 0, &pattern(3, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    let told = control(crate::cells::make_version(daemon, path.clone(), None)).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let given_up = |call: futures::future::BoxFuture<'static, Result<(), Errno>>| {
+        let done = runtime.block_on(async {
+            let (gone, begin) = tokio::sync::oneshot::channel();
+            let (done, ended) = tokio::sync::oneshot::channel();
+            drop(cladefs_core::caller::detached(async move {
+                begin.await.unwrap();
+                done.send(call.await).unwrap();
+            }));
+            gone.send(()).unwrap();
+            ended.await.unwrap()
+        });
+        assert_eq!(done, Err(Errno::ECONNABORTED));
+        let versions = control(crate::cells::versions(daemon, path.clone())).unwrap();
+        let versions: Vec<_> = versions.iter().map(|v| (v.id, v.shared)).collect();
+        assert_eq!(versions, [(told, false)]);
+    };
+    let of = path.clone();
+    given_up(Box::pin(async move {
+        let made = crate::cells::make_version(daemon, of, Some(1)).await;
+        made.map(drop).map_err(|err| err.errno)
+    }));
+    let of = path.clone();
+    given_up(Box::pin(async move {
+        crate::cells::share_version(daemon, of, told, true).await.map_err(|err| err.errno)
+    }));
+    let of = path.clone();
+    given_up(Box::pin(async move {
+        crate::cells::drop_versions(daemon, of, [told].into()).await.map_err(|err| err.errno)
+    }));
+    drop(client);
+    served.join().unwrap();
+}
+
 /// Board 17167. Disconnect after sizing fails and another request has
 /// claimed the child. Even a rollback that must wait has to finish.
 #[test]
