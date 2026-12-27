@@ -442,6 +442,12 @@ impl PageCache {
         }
     }
 
+    /// The bytes free in its frames' slabs, which hold its pages ([`Usage::held`]) besides: its
+    /// process's memory still, for the next pages.
+    pub fn spare_bytes(&self) -> u64 {
+        self.frames.bytes().saturating_sub(self.held.load(Ordering::Relaxed))
+    }
+
     /// Whether its flusher died, a panic unwinding it, as one can only where a panic on it does not
     /// abort the process ([`FLUSHER`]): nothing writes back what its writers leave dirty since.
     pub fn flusher_died(&self) -> bool {

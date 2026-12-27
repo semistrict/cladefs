@@ -174,7 +174,7 @@ fn usage() -> anyhow::Error {
      CAPACITY TENANT/CELL [TOKEN] | \
      cladefsctl place TENANT/CELL TOKEN | \
      cladefsctl sync TENANT/CELL | \
-     cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
+     cladefsctl import [--fs ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
      cladefsctl fork [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
      cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
@@ -566,7 +566,7 @@ impl Command {
             ["import", ref rest @ ..] => {
                 use cladefs::cladefsd::control::proto::ImportFilesystem;
                 let mut t = bucket_cell::layout::DEFAULT_TENANT;
-                let mut filesystem = ImportFilesystem::Xfs;
+                let mut filesystem = ImportFilesystem::Ext4;
                 let mut make_version = false;
                 let mut ephemeral = false;
                 let mut r = rest;
@@ -582,7 +582,7 @@ impl Command {
                                 "xfs" => ImportFilesystem::Xfs,
                                 "raw" => ImportFilesystem::Raw,
                                 _ => {
-                                    bail!("unknown --fs {given:?} (expected xfs, ext4, or raw)")
+                                    bail!("unknown --fs {given:?} (expected ext4, xfs, or raw)")
                                 }
                             };
                             tail

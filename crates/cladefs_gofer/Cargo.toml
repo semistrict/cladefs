@@ -4,7 +4,7 @@
 
 [package]
 name = "cladefs_gofer"
-description = "Per-sandbox gVisor LISAFS/flipcall gofer hosting unkernel XFS over cladefsd VM sockets"
+description = "Per-sandbox gVisor LISAFS/flipcall gofer hosting unkernel ext4 over cladefsd VM sockets"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -27,6 +27,7 @@ extent_device.workspace = true
 unkernel_host.workspace = true
 
 [dev-dependencies]
+ext4_layout.workspace = true
 fuzz_engine.workspace = true
 proptest.workspace = true
 futures.workspace = true

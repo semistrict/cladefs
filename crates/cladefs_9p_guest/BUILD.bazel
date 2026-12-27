@@ -20,7 +20,7 @@ cladefs_rust_library(
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(normal = True) + ["//crates/guest_disk"],
 )
 
 cladefs_rust_test(
@@ -48,5 +48,8 @@ rust_wasm64_library(
     crate_root = "src/lib.rs",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//tools/rust_wasm64:libc"],
+    deps = [
+        "//crates/guest_disk:guest_disk_wasm64",
+        "//tools/rust_wasm64:libc",
+    ],
 )

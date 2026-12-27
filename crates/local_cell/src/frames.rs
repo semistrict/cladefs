@@ -160,6 +160,11 @@ impl Frames {
         }
     }
 
+    /// The bytes of its slabs, their free frames' among them.
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.lock().slabs.len() * SLAB) as u64
+    }
+
     /// A frame holding `bytes`, [`PAGE`] of them.
     pub fn copied(self: &Arc<Self>, bytes: &[u8]) -> Frame {
         assert_eq!(bytes.len(), PAGE as usize, "a frame holds one page");

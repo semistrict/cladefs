@@ -7,6 +7,7 @@
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use std::io::{self, IoSlice, IoSliceMut};
+use std::ops::Range;
 
 const EINVAL: i32 = 22;
 
@@ -68,8 +69,37 @@ pub trait BlockDisk: Send + Sync {
         Ok(())
     }
 
+    /// Makes the `len` bytes at `offset` zeros, all of them, or none if they aren't all the disk's.
+    fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
+        write_zeros_with(range_within(self.size(), offset, len)?, |at, zeros| {
+            self.write_at(at, zeros)
+        })
+    }
+
     /// Optional discard/TRIM support.
     fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// The `len` bytes at `offset` of a disk of `size` bytes, which must hold them all.
+pub fn range_within(size: u64, offset: u64, len: u64) -> io::Result<Range<u64>> {
+    match offset.checked_add(len) {
+        Some(end) if end <= size => Ok(offset..end),
+        _ => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Writes zeros over `range` through `write`, a piece at a time.
+pub fn write_zeros_with(
+    range: Range<u64>,
+    mut write: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+
+    for at in range.clone().step_by(ZEROS.len()) {
+        let len = range.end.saturating_sub(at).min(ZEROS.len() as u64) as usize;
+        write(at, ZEROS.get(..len).unwrap_or(&ZEROS))?;
+    }
+    Ok(())
 }

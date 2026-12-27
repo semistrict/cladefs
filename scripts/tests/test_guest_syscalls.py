@@ -13,7 +13,8 @@ import unittest
 from pathlib import Path
 
 CRATES = Path(__file__).resolve().parent.parent.parent / "crates"
-GUESTS = ("cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest", "cladefs_guest")
+GUESTS = ("cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest", "cladefs_guest",
+          "guest_disk")
 # The wrappers, which pass every argument as a long.
 WRAPPERS = {"cladefs_lisafs_guest/src/sys.rs"}
 RAW = re.compile(r"\blibc::syscall\s*\(")

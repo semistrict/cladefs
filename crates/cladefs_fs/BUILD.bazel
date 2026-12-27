@@ -26,6 +26,7 @@ _BASE_DEPS = [
     "//crates/base32_id",
     "//crates/block_device",
     "//crates/confine",
+    "//crates/ext4_layout",
     "//crates/host_fs",
     "//crates/extent_device",
 ]

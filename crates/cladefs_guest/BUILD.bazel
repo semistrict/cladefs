@@ -33,5 +33,6 @@ cladefs_rust_binary(
         "//crates/cladefs_9p_guest",
         "//crates/cladefs_lisafs_guest",
         "//crates/cladefs_nfs_guest",
+        "//crates/guest_disk",
     ] + all_crate_deps(normal = True),
 )

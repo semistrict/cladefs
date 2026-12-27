@@ -828,8 +828,8 @@ UNCONFINED_SPAWN = re.compile(r"\bCommand::new\(")
 # The processes a tenant's input reaches beside the daemon's crates (the madsim world's): the
 # gofer and the helpers' host.
 CONFINED_PROCESS_CRATES = {"cladefs_gofer", "unkernel_host"}
-# The servers that run inside a guest, whose children (its `mkfs`) are the guest's.
-GUEST_CRATES = {"cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest"}
+# The servers that run inside a guest, whose children are the guest's.
+GUEST_CRATES = {"cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest", "guest_disk"}
 
 
 def unconfined_spawn(path, text):

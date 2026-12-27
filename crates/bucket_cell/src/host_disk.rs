@@ -552,6 +552,54 @@ impl HostDisk {
         self.headroom.load(Ordering::Relaxed)
     }
 
+    /// How far past the cells' room the part cache may be while the governor evicts it, with their
+    /// writes admitted beside it all the same: out of the headroom, which the disk still has free.
+    pub fn eviction_band(&self) -> u64 {
+        self.headroom() / 4
+    }
+
+    /// Counts `bytes` of a backup record of another host's cell in [`HostDisk::wal`], if it has room
+    /// for them, and returns whether it has. Such records give way to its own cells: they alone
+    /// never bring it under pressure, whose band is its own cells' to slow down in, nor have a
+    /// cell's write refused for what the part cache is still to give back.
+    pub fn admit_backup(&self, bytes: u64) -> bool {
+        // Weighed before it counts as well, so that one there is no room for doesn't weigh on the
+        // cells' writes, not even for a moment.
+        let mut admitted = self.has_room_for_backup(bytes);
+        if admitted {
+            self.wal.add(bytes);
+            // Counted, then weighed, as a cell's write is pledged (`local_cell::footprint`): of the
+            // two at once, one sees the other.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            admitted = self.has_room_for_backup(0);
+            if !admitted {
+                self.wal.sub(bytes);
+            }
+        }
+        // The part cache gives way at once, not at the governor's next look.
+        if self.cache.get() > self.spare() {
+            self.wake_governor();
+        }
+        admitted
+    }
+
+    /// Whether, with `bytes` more of backups on it, its cells still have its headroom, and half the
+    /// band their writes go on in while the part cache gives way: the governor evicts it to a whole
+    /// band under their room, so that only backups that outrun its eviction find less.
+    fn has_room_for_backup(&self, bytes: u64) -> bool {
+        let taken = self.cells.charged().saturating_add(self.wal.get()).saturating_add(bytes);
+        let (cells, cache) = (taken.saturating_add(self.headroom()), self.cache.get());
+        let allowance = self.effective_allowance();
+        cells <= allowance
+            && taken.saturating_add(cache) <= allowance.saturating_add(self.eviction_band() / 2)
+    }
+
+    /// What it has room for of a backup that begins: up to where a pressure would end, so that a
+    /// writer refused for want of room isn't taken on again at once.
+    pub fn spare_for_new_backup(&self) -> u64 {
+        self.spare().saturating_sub(pressure_threshold(true, self.headroom()))
+    }
+
     /// Whether it is under pressure, as the governor last said.
     pub fn under_pressure(&self) -> bool {
         self.pressure.load(Ordering::Acquire)
@@ -758,6 +806,13 @@ impl std::fmt::Debug for HostDisk {
     }
 }
 
+/// The spare bytes that a disk leaving `headroom` is under pressure below, `was` it as the governor
+/// last looked: a quarter more than what it came under pressure at, so that a disk at its edge
+/// doesn't urge its uploaders on and off at every look.
+pub fn pressure_threshold(was: bool, headroom: u64) -> u64 {
+    if was { headroom.saturating_add(headroom / 4) } else { headroom }
+}
+
 /// cladefs: the space of a simulated host's disk in memory, a terabyte, holding nothing as the
 /// governor counts it (doc-24): what its cells hold is counted as they write it.
 #[cfg(madsim)]
@@ -828,5 +883,26 @@ mod tests {
         assert_eq!(disk1.held(), 32 << 20);
         assert_eq!(disk0.spare(), (512 - 128) << 20);
         assert_eq!(disk1.spare(), 512 << 20);
+    }
+
+    /// The part cache takes what the cells leave: a backup's record that needs some of it has the
+    /// governor take it back at once, whether or not there is room for the record meanwhile.
+    #[test]
+    fn a_backup_in_the_part_caches_room_wakes_the_governor() {
+        let host = crate::Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = HostDisk::of_on(&host, dir.path()).unwrap();
+        let woken = || std::mem::take(&mut *host.disks.woken.0.lock().unwrap());
+        disk.govern(8 << 20, 2 << 20, false);
+        disk.cache.set(5 << 20);
+        woken();
+        assert!(disk.admit_backup(3 << 20));
+        assert!(!woken(), "with the cache in nobody's way");
+        assert!(disk.admit_backup(256 << 10));
+        assert!(woken(), "with half a band of the cache in the cells' way");
+        assert!(!disk.admit_backup(4 << 10));
+        assert!(woken(), "refused for the cache alone");
+        disk.cache.set(4 << 20);
+        assert!(disk.admit_backup(4 << 10), "once the cache gave way");
     }
 }

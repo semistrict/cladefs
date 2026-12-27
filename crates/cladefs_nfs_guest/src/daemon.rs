@@ -6,7 +6,7 @@
 //! exports (board 16074), a subcommand of the fused guest program.
 //!
 //! Usage:
-//!   `cladefs-guest nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]`
+//!   `cladefs-guest nfsd --root DIR [--dax-disk DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]`
 
 /// The daemon, given its arguments (those after `cladefs-guest nfsd`).
 pub fn run(args: impl IntoIterator<Item = String>) {
@@ -22,7 +22,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     use std::sync::{Arc, mpsc};
 
     let mut root: Option<PathBuf> = None;
-    let mut init_xfs: Option<PathBuf> = None;
+    let mut dax_disk: Option<PathBuf> = None;
     let mut port: u16 = DEFAULT_NFS_PORT;
     let mut vsock_port: Option<u32> = None;
     let mut shutdown_vsock: Option<u32> = None;
@@ -35,12 +35,9 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             "--root" => {
                 root = args.next().map(PathBuf::from);
             }
-            "--init-xfs" => {
-                init_xfs = Some(
-                    args.next()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| usage("missing --init-xfs DEV")),
-                );
+            "--dax-disk" => {
+                let dev = args.next().unwrap_or_else(|| usage("missing --dax-disk DEV"));
+                dax_disk = Some(PathBuf::from(dev));
             }
             "--port" => {
                 port = args
@@ -77,7 +74,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-guest nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
+                    "usage: cladefs-guest nfsd --root DIR [--dax-disk DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
                 );
                 std::process::exit(0);
             }
@@ -87,17 +84,15 @@ pub fn run(args: impl IntoIterator<Item = String>) {
 
     let root_path = root.unwrap_or_else(|| usage("missing --root DIR"));
 
-    if let Some(ref dev) = init_xfs {
-        if let Err(err) = mount_init_xfs_and_loopback(dev, &root_path, read_only) {
-            eprintln!("cladefs-nfsd: init-xfs {} -> {}: {err}", dev.display(), root_path.display());
+    let disk = dax_disk.map(|dev| {
+        mount_disk_and_loopback(&dev, &root_path, read_only).unwrap_or_else(|err| {
+            eprintln!("cladefs-nfsd: {} -> {}: {err}", dev.display(), root_path.display());
             std::process::exit(1);
-        }
-        if vsock_port.is_none() {
-            vsock_port = Some(DEFAULT_VSOCK_PORT);
-        }
-        if shutdown_vsock.is_none() {
-            shutdown_vsock = Some(DEFAULT_SHUTDOWN_VSOCK_PORT);
-        }
+        })
+    });
+    if disk.is_some() {
+        vsock_port.get_or_insert(DEFAULT_VSOCK_PORT);
+        shutdown_vsock.get_or_insert(DEFAULT_SHUTDOWN_VSOCK_PORT);
     }
 
     let mut cfg = Config::new(root_path.clone());
@@ -180,21 +175,17 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         let _ = h.join();
     }
 
-    if init_xfs.is_some() {
-        let umount_res = unmount_init_xfs(&root_path);
-        if let Err(errno) = umount_res {
-            eprintln!(
-                "cladefs-nfsd: umount {} failed: {}",
-                root_path.display(),
-                std::io::Error::from_raw_os_error(errno)
-            );
+    if let Some(disk) = disk {
+        let unmounted = disk.unmount();
+        if let Err(err) = &unmounted {
+            eprintln!("cladefs-nfsd: umount {} failed: {err}", root_path.display());
         }
         if let Some(rx) = shutdown_rx
             && let Ok(mut ctrl) = rx.try_recv()
         {
-            let reply = match (&run_res, umount_res) {
+            let reply = match (&run_res, &unmounted) {
                 (Ok(()), Ok(())) => "OK\n".to_owned(),
-                (_, Err(errno)) => format!("ERR:{errno}\n"),
+                (_, Err(err)) => format!("ERR:{}\n", err.raw_os_error().unwrap_or(libc::EIO)),
                 (Err(err), Ok(())) => format!("ERR:{err}\n"),
             };
             // Best-effort shutdown status reply; host may already have closed the control socket.
@@ -209,7 +200,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
                 }
             }
         }
-        if run_res.is_err() || umount_res.is_err() {
+        if run_res.is_err() || unmounted.is_err() {
             std::process::exit(1);
         }
     } else if let Err(err) = run_res {
@@ -356,101 +347,25 @@ fn bring_up_loopback() -> std::io::Result<()> {
     Ok(())
 }
 
-fn mount_init_xfs_and_loopback(
+/// Mounts what the kernel's NFS server needs beside its disk, brings up the loopback interface it
+/// is reached over, and mounts the disk.
+fn mount_disk_and_loopback(
     dev: &std::path::Path,
-    target: &std::path::Path,
+    root: &std::path::Path,
     read_only: bool,
-) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    for (mp, fs, flags) in [
-        ("/dev", "devtmpfs", 0u64),
-        ("/proc", "proc", libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID),
-        ("/sys", "sysfs", libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID),
-    ] {
-        std::fs::create_dir_all(mp)?;
-        let src = CString::new(fs).unwrap();
-        let dst = CString::new(mp).unwrap();
-        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), src.as_ptr(), flags, std::ptr::null()) }
-            != 0
-        {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EBUSY) {
-                return Err(err);
-            }
-        }
-    }
-
-    if unsafe { libc::fcntl(2, libc::F_GETFD) } < 0 {
-        let console = CString::new("/dev/console").unwrap();
-        let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
-        if cfd >= 0 {
-            // Best-effort console stdio wiring for PID 1 logging.
-            unsafe {
-                libc::dup2(cfd, 0);
-                libc::dup2(cfd, 1);
-                libc::dup2(cfd, 2);
-                if cfd > 2 {
-                    libc::close(cfd);
-                }
-            }
-        }
-    }
-
+) -> std::io::Result<guest_disk::GuestDisk> {
+    guest_disk::prepare()?;
+    let flags = libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID;
+    guest_disk::mount_pseudo("sysfs", std::path::Path::new("/sys"), flags)?;
     bring_up_loopback()?;
-
-    std::fs::create_dir_all(target)?;
-    let src = CString::new(dev.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let dst = CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let fstype = CString::new("xfs").unwrap();
-    let mut flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
-    let opts = if read_only {
-        flags |= libc::MS_RDONLY;
-        CString::new("dax=always,norecovery").unwrap()
-    } else {
-        CString::new("dax=always,discard").unwrap()
-    };
-    if unsafe {
-        libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast())
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    unsafe {
-        libc::sync();
-    }
-    let dst = CString::new(target.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-    let mut last_err = 0;
-    for _ in 0..40 {
-        if unsafe { libc::umount2(dst.as_ptr(), 0) } == 0 {
-            unsafe {
-                libc::sync();
-            }
-            return Ok(());
-        }
-        last_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
-        if last_err != libc::EBUSY {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Err(last_err)
+    let options = guest_disk::Options { dax: true, discard: true, read_only };
+    guest_disk::GuestDisk::mount(dev, root, options)
 }
 
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-nfsd: {msg}");
     eprintln!(
-        "usage: cladefs-guest nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
+        "usage: cladefs-guest nfsd --root DIR [--dax-disk DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
     );
     std::process::exit(2);
 }
