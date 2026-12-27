@@ -36,11 +36,54 @@ const RECEIVE_FLAGS: libc::c_int = 0;
 /// cladefs: has the descriptor `fd`, just received, close on exec (macOS: [`recv`]).
 #[cfg(not(target_os = "linux"))]
 fn close_on_exec(fd: RawFd) -> io::Result<()> {
+    fail::fail_point!("scm::close_on_exec", |_| Err(io::Error::from_raw_os_error(libc::EIO)));
     // SAFETY: Sets a flag of a descriptor this process owns.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Applies `set` (close-on-exec) to every descriptor in `owned`. Because every installed
+/// descriptor is already owned before the loop begins, any failure drops and closes them all
+/// (boards 17925, 17932).
+#[cfg(any(not(target_os = "linux"), test))]
+fn mark_close_on_exec(
+    owned: Vec<OwnedFd>,
+    mut set: impl FnMut(RawFd) -> io::Result<()>,
+) -> io::Result<Vec<OwnedFd>> {
+    for fd in &owned {
+        set(fd.as_raw_fd())?;
+    }
+    Ok(owned)
+}
+
+/// Takes ownership of every `SCM_RIGHTS` descriptor in `msg` before any fallible step runs so no
+/// installed descriptor can leak if a later step fails (boards 17925, 17932).
+///
+/// # Safety
+/// `msg` must have been populated by a successful `recvmsg` call whose control buffer is still
+/// alive.
+unsafe fn take_received_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
+    let mut owned = Vec::new();
+    // SAFETY: The kernel filled in `msg`'s control buffer, which the macros walk.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is a valid control message header within `msg.msg_control`.
+        unsafe {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let header = libc::CMSG_LEN(0) as usize;
+                let count = ((*cmsg).cmsg_len as usize - header) / size_of::<RawFd>();
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                for index in 0..count {
+                    let raw = std::ptr::read_unaligned(data.add(index));
+                    owned.push(OwnedFd::from_raw_fd(raw));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
+        }
+    }
+    owned
 }
 
 /// Send the first available bytes of an extent message or batch, with its descriptors.
@@ -173,6 +216,11 @@ fn receive<F: From<OwnedFd>>(
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = space as _;
     let received = loop {
+        if matches!(protocol, Protocol::Memory) {
+            fail::fail_point!("scm::recv_memory_eintr", |_| {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            });
+        }
         // SAFETY: `msg` points at live buffers for the call.
         let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
         if received >= 0 {
@@ -183,31 +231,90 @@ fn receive<F: From<OwnedFd>>(
             return Err(err);
         }
     };
-    let mut fds = Vec::new();
-    // SAFETY: The kernel filled in `msg`'s control buffer, which the macros walk.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let header = libc::CMSG_LEN(0) as usize;
-                let count = ((*cmsg).cmsg_len as usize - header) / size_of::<RawFd>();
-                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-                for index in 0..count {
-                    let raw = std::ptr::read_unaligned(data.add(index));
-                    fds.push(F::from(OwnedFd::from_raw_fd(raw)));
-                    #[cfg(not(target_os = "linux"))]
-                    match protocol {
-                        Protocol::Extent => close_on_exec(raw)?,
-                        Protocol::Memory => {
-                            #[cfg(target_os = "macos")]
-                            // Preserve the memory backend's unchecked result until board 17925.
-                            let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
-                        }
-                    }
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-        }
-    }
+    // SAFETY: `recvmsg` succeeded and populated `msg`'s control buffer (`control` is still alive).
+    let owned = unsafe { take_received_fds(&msg) };
+    #[cfg(not(target_os = "linux"))]
+    let owned = mark_close_on_exec(owned, close_on_exec)?;
+    let fds = owned.into_iter().map(F::from).collect();
     Ok((received, fds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    #[cfg(not(target_os = "linux"))]
+    use std::os::fd::AsFd;
+
+    fn pipe_pair() -> (OwnedFd, File) {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: `fds` has space for two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` just created both descriptors.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    fn write_end_closed(writer: &mut File) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let on: libc::c_int = 1;
+            // SAFETY: Setting `F_SETNOSIGPIPE` on a pipe descriptor this test owns.
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETNOSIGPIPE, on) };
+        }
+        let mut pfd = libc::pollfd { fd: writer.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        // SAFETY: `pfd` points to a single valid `pollfd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            return true;
+        }
+        matches!(writer.write(b"x"), Err(err) if err.kind() == io::ErrorKind::BrokenPipe)
+    }
+
+    #[test]
+    fn mark_close_on_exec_closes_all_descriptors_on_first_failure() {
+        let (r1, mut w1) = pipe_pair();
+        let (r2, mut w2) = pipe_pair();
+        let mut calls = 0usize;
+        let err = mark_close_on_exec(vec![r1, r2], |_| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .expect_err("failure on first descriptor must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(calls, 1);
+        assert!(write_end_closed(&mut w1), "first descriptor must be closed on failure");
+        assert!(write_end_closed(&mut w2), "second descriptor must be closed on failure");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn receive_closes_all_descriptors_when_close_on_exec_fails() {
+        let _scenario = fail::FailScenario::setup();
+        let (tx, rx) = UnixStream::pair().unwrap();
+
+        // Extent protocol: fail fcntl on the first of two descriptors; neither may leak (board 17932).
+        let (r1, mut w1) = pipe_pair();
+        let (r2, mut w2) = pipe_pair();
+        send(&tx, &[b"hi"], &[r1.as_fd(), r2.as_fd()], false).unwrap();
+        drop((r1, r2));
+        fail::cfg("scm::close_on_exec", "1*return->off").unwrap();
+        let mut buf = [0u8; 2];
+        let err = recv(&rx, &mut buf, false).expect_err("extent recv must report cloexec failure");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(write_end_closed(&mut w1), "extent first descriptor leaked");
+        assert!(write_end_closed(&mut w2), "extent second descriptor leaked");
+
+        // Memory protocol: fail fcntl on the first of two descriptors; must report error and close
+        // every descriptor (boards 17925, 17932).
+        let (r1, mut w1) = pipe_pair();
+        let (r2, mut w2) = pipe_pair();
+        send_memory(&tx, b"hi", &[r1.as_raw_fd(), r2.as_raw_fd()], 0).unwrap();
+        drop((r1, r2));
+        fail::cfg("scm::close_on_exec", "1*return->off").unwrap();
+        let err =
+            recv_memory(&rx, &mut buf, 0).expect_err("memory recv must report cloexec failure");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(write_end_closed(&mut w1), "memory first descriptor leaked");
+        assert!(write_end_closed(&mut w2), "memory second descriptor leaked");
+    }
 }

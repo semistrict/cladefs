@@ -2165,8 +2165,14 @@ impl BlockDevice {
                     if !failed.is_empty() {
                         self.reclaim().dying.extend(failed);
                     }
-                    // Best-effort flush of staged-extent frees; unreferenced extents stay reclaimable by GC.
-                    let _ = device.flush().await;
+                    // Flushing freed staged extents is best-effort so rollback still restores the
+                    // committed in-memory view during a transient disk error: any uncommitted frees
+                    // either land on the next `flush()` or are reclaimed by `Self::recover`'s
+                    // orphan scan on reopen (exact via `live_extents_since` on daemon cells;
+                    // bounded to `MAX_STAGED_SPAN` by `stage_async` otherwise; board 18781).
+                    if let Err(err) = device.flush().await {
+                        log::warn!("block_device: flushing aborted staged frees: {err:#}");
+                    }
                 }
             }
             inner.pages = staged.committed;
@@ -3727,5 +3733,237 @@ mod tests {
                 check(&bd, &written, true)?;
             }
         }
+    }
+
+    #[test]
+    fn warm_tree_rejects_wrong_sized_node_blocks() {
+        const BS: usize = 512;
+        let fanout = crate::format::fanout(BS) as u64;
+        let options = Options { max_extent_blocks: 8 };
+        let holder = DeviceHolder::new(FakeDevice::new(1 << 14, BS as u32).calm());
+        let bd = BlockDevice::open(holder, options).unwrap();
+        // Write across more than `fanout` blocks so the radix tree has height >= 2 (top + child),
+        // then fold the delta journal into the radix tree via a discard so `tree.top` is populated.
+        bd.write(0, &[0x11; BS]).unwrap();
+        bd.write(BS as u64, &[0x33; BS]).unwrap();
+        bd.write(fanout * 2 * BS as u64, &[0x22; BS]).unwrap();
+        bd.flush().unwrap();
+        bd.discard(BS as u64, BS as u64).unwrap();
+        bd.flush().unwrap();
+
+        let reopened = |bd: Arc<BlockDevice>| {
+            let next = bd.device().take_when_dropped();
+            drop(bd);
+            BlockDevice::open(block_on(next), options).unwrap()
+        };
+
+        // 1. Top node callback returning a valid oversized node block must be rejected (board 17928).
+        let bd = reopened(bd);
+        let err = block_on(bd.warm_tree_async_with(
+            16,
+            || true,
+            |_extent, _offset, block_size| async move {
+                let mut oversized = vec![0u8; block_size * 2].into_boxed_slice();
+                crate::format::init_node_block(&mut oversized, 2, 0);
+                Ok(Some(oversized))
+            },
+        ))
+        .expect_err("oversized top node block must be rejected");
+        assert!(err.to_string().contains(&format!("expected {BS}")), "unexpected error: {err:#}");
+
+        // 2. Child node callback returning a valid oversized node block must be rejected too.
+        let bd = reopened(bd);
+        let dev = bd.device();
+        let calls = AtomicUsize::new(0);
+        let err = block_on(bd.warm_tree_async_with(
+            16,
+            || true,
+            |extent, offset, block_size| {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if call == 0 {
+                        let mut buf = dev.allocate_buffer(block_size).await;
+                        dev.read(extent, offset, buf.as_mut()).await?;
+                        Ok(Some(buf.as_slice().to_vec().into_boxed_slice()))
+                    } else {
+                        let mut oversized = vec![0u8; block_size * 2].into_boxed_slice();
+                        crate::format::init_node_block(&mut oversized, 1, 0);
+                        Ok(Some(oversized))
+                    }
+                }
+            },
+        ))
+        .expect_err("oversized child node block must be rejected");
+        assert!(err.to_string().contains(&format!("expected {BS}")), "unexpected error: {err:#}");
+        assert!(
+            calls.load(Ordering::Relaxed) >= 2,
+            "expected top node read before child rejection"
+        );
+    }
+
+    #[test]
+    fn abort_staged_tolerates_flush_error_and_exact_orphan_scan_reclaims_wide_span() {
+        use extent_device::DeviceFuture;
+        use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
+
+        struct ExactOrphanDevice {
+            inner: Arc<FakeDevice>,
+            extra_floor: Arc<AtomicU64>,
+        }
+
+        impl Device for ExactOrphanDevice {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read<'a>(
+                &'a self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: MutableBufferRef<'a>,
+            ) -> DeviceFuture<'a, Result<(), Error>> {
+                self.inner.read(extent, offset, buffer)
+            }
+            fn write_with_opts<'a>(
+                &'a self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: BufferRef<'a>,
+                write_opts: extent_device::WriteOptions<'a>,
+            ) -> DeviceFuture<'a, Result<(), Error>> {
+                self.inner.write_with_opts(extent, offset, buffer, write_opts)
+            }
+            fn cell(&self) -> u64 {
+                self.inner.cell()
+            }
+            fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+                Box::pin(async move {
+                    let base = self.inner.next_sequence().await?;
+                    Ok(base.max(self.extra_floor.load(Ordering::Acquire)))
+                })
+            }
+            fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+                Box::pin(async move {
+                    let base = self.inner.sequence_floor().await?;
+                    Ok(base.max(self.extra_floor.load(Ordering::Acquire)))
+                })
+            }
+            fn supports_exact_orphan_scan(&self) -> bool {
+                true
+            }
+            fn live_extents_since(
+                &self,
+                since: u64,
+            ) -> DeviceFuture<'_, Result<Option<Vec<ExtentId>>, Error>> {
+                let cell = self.inner.cell();
+                let mut live = Vec::new();
+                self.inner.corrupt(|extents, _| {
+                    for &id in extents.keys() {
+                        if id.cell == cell && id.sequence >= since {
+                            live.push(id);
+                        }
+                    }
+                });
+                Box::pin(async move { Ok(Some(live)) })
+            }
+            fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
+                self.inner.free(extent)
+            }
+            fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>> {
+                self.inner.root()
+            }
+            fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>> {
+                self.inner.commit_root(root)
+            }
+            fn close(&self) -> DeviceFuture<'_, Result<(), Error>> {
+                self.inner.close()
+            }
+            fn flush(&self) -> DeviceFuture<'_, Result<(), Error>> {
+                self.inner.flush()
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn atomic_commits(&self) -> bool {
+                self.inner.atomic_commits()
+            }
+            fn storage_version(&self) -> Option<u32> {
+                self.inner.storage_version()
+            }
+            fn extents(&self) -> Vec<ExtentId> {
+                self.inner.extents()
+            }
+        }
+
+        const BS: usize = 512;
+        let options = Options { max_extent_blocks: 8 };
+        let extra_floor = Arc::new(AtomicU64::new(0));
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let mut fake = FakeDevice::new(4096, BS as u32).calm().with_atomic_commits();
+        fake.set_op_callback({
+            let fail_flush = Arc::clone(&fail_flush);
+            move |op| {
+                if matches!(op, Op::Flush) && fail_flush.load(Ordering::Acquire) {
+                    return Err(anyhow::anyhow!("injected flush failure"));
+                }
+                Ok(())
+            }
+        });
+        let fake = Arc::new(fake);
+        let probe_fake = Arc::clone(&fake);
+        let holder = DeviceHolder::new(ExactOrphanDevice {
+            inner: fake,
+            extra_floor: Arc::clone(&extra_floor),
+        });
+        let bd = BlockDevice::open(holder, options).unwrap();
+        bd.write(0, &[0xaa; BS]).unwrap();
+        bd.flush().unwrap();
+        let base_extents: BTreeSet<ExtentId> = bd.extents().unwrap().into_iter().collect();
+
+        // 1. A failed flush during abort_staged must still restore the committed view cleanly.
+        bd.write(0, &[0xbb; BS]).unwrap();
+        bd.stage().unwrap();
+        fail_flush.store(true, Ordering::Release);
+        bd.abort_staged().unwrap();
+        fail_flush.store(false, Ordering::Release);
+        let mut got = [0u8; BS];
+        bd.read(0, &mut got).unwrap();
+        assert_eq!(got, [0xaa; BS]);
+
+        // 2. Crash with staged extents spanning wider than MAX_STAGED_SPAN, including an orphan in
+        // the middle outside bounded `orphans(minted, next)`, and verify exact scan reclaims all.
+        bd.write(0, &[0xcc; BS]).unwrap();
+        bd.stage().unwrap();
+        let minted_after_first = bd.lock().unwrap().mint;
+        let mid_seq = minted_after_first + MAX_ORPHANS_SOUGHT + 50;
+        let far_seq = minted_after_first + MAX_STAGED_SPAN + 100;
+        // Inject an allocated orphan right in the middle of the span (missed by bounded probes)
+        // and advance the sequence floor past MAX_STAGED_SPAN before staging another batch.
+        bd.lock().unwrap().mint = mid_seq;
+        bd.write(BS as u64, &[0xdd; BS]).unwrap();
+        bd.stage().unwrap();
+        bd.lock().unwrap().mint = far_seq;
+        bd.write(2 * BS as u64, &[0xee; BS]).unwrap();
+        bd.stage().unwrap();
+        extra_floor.store(far_seq + 10, Ordering::Release);
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        bd.read(0, &mut got).unwrap();
+        assert_eq!(got, [0xaa; BS], "crashed staged batches must leave committed data intact");
+        let mut remaining = BTreeSet::new();
+        probe_fake.corrupt(|extents, _| {
+            remaining.extend(extents.keys().copied());
+        });
+        assert_eq!(
+            remaining, base_extents,
+            "exact orphan scan must reclaim every staged extent across a >MAX_STAGED_SPAN gap"
+        );
     }
 }
