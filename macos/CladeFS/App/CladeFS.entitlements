@@ -4,7 +4,7 @@
 <!-- Developer ID host app: Hardened Runtime without App Sandbox, sharing the
      $(TeamIdentifierPrefix)cladefs App Group with CladeFSExtension.appex so both
      share the in-process daemon's Unix sockets, plus allow-jit for running V8
-     unkernel in-process when growing newly created XFS cells. -->
+     unkernel in-process when growing newly created ext4 cells. -->
 <dict>
     <key>com.apple.developer.fskit.mount</key>
     <true/>

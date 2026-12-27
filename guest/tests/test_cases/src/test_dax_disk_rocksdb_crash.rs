@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Real-world RocksDB blackbox crash-consistency suite on `F_DISK` XFS `dax=always`.
+//! Real-world RocksDB blackbox crash-consistency suite on `F_DISK` ext4 with DAX.
 //!
 //! Compiles a self-contained C++ blackbox crash driver against Alpine's real `librocksdb` 10.x
 //! (`rocksdb-dev`) inside the guest rootfs and runs 3 repeated Firecracker `SIGKILL` + cold
@@ -20,7 +20,7 @@
 //! 512 B to 256 KiB while small memtable/L0 budgets and a concurrent background thread force
 //! continuous SST flushes (`fallocate`), L0->L1 compactions, MANIFEST updates, obsolete SST/WAL
 //! unlinks, and unsynced writes to a separate `uncommitted` column family. After every `SIGKILL`
-//! and cold restore, a fresh VM runs `xfs_repair -n /dev/vext0`, verifies `STATX_ATTR_DAX`,
+//! and cold restore, a fresh VM runs `e2fsck -f -n /dev/vext0`, verifies `STATX_ATTR_DAX`,
 //! replays RocksDB WAL + MANIFEST, runs `db->VerifyChecksum()`, and verifies every committed key
 //! against the host-tracked committed-sequence oracle.
 
@@ -51,7 +51,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache rocksdb rocksdb-dev g++ xfsprogs util-linux
+RUN apk add --no-cache rocksdb rocksdb-dev g++ e2fsprogs util-linux
 COPY rocksdb_crash_driver.cc /tmp/rocksdb_crash_driver.cc
 RUN g++ -O2 -std=c++17 /tmp/rocksdb_crash_driver.cc -lrocksdb -lpthread -o /usr/local/bin/rocksdb-crash-driver \
     && rm -f /tmp/rocksdb_crash_driver.cc \
@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
             die("sync Write failed at seq=" + std::to_string(seq) + ": " + s.ToString());
         }
         // Periodically force a committed-CF flush + compaction to create new SSTs and unlink old
-        // SSTs/WALs on XFS DAX.
+        // SSTs/WALs on ext4 DAX.
         if (seq % 12 == 0) {
             rocksdb::FlushOptions fopts;
             fopts.wait = true;
@@ -588,8 +588,8 @@ mod guest {
             let acked_seq = std::env::var(ACKED_SEQ_ENV).expect("CLADEFS_ROCKSDB_ACKED_SEQ");
 
             if round == "verify" {
-                replay_and_fsck(FsKind::Xfs);
-                mount_dax(FsKind::Xfs);
+                replay_and_fsck(FsKind::Ext4);
+                mount_dax(FsKind::Ext4);
                 assert_db_dax();
                 let status = Command::new("/usr/local/bin/rocksdb-crash-driver")
                     .args([
@@ -612,12 +612,12 @@ mod guest {
 
             let round_num: usize = round.parse().expect("parse round");
             if round_num == 0 {
-                mkfs(FsKind::Xfs);
-                mount_dax(FsKind::Xfs);
+                mkfs(FsKind::Ext4);
+                mount_dax(FsKind::Ext4);
                 std::fs::create_dir_all(DB_DIR).expect("create rocksdb dir");
             } else {
-                replay_and_fsck(FsKind::Xfs);
-                mount_dax(FsKind::Xfs);
+                replay_and_fsck(FsKind::Ext4);
+                mount_dax(FsKind::Ext4);
                 assert_db_dax();
             }
 

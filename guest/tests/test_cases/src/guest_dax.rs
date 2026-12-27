@@ -35,13 +35,47 @@ pub(crate) fn wait_for_disk() {
     }
 }
 
+/// Runs `program`, what it prints said on standard error: standard output is the test's.
+pub(crate) fn run(program: &str, args: &[&str]) {
+    let status = (std::process::Command::new(program).args(args))
+        .stdout(std::process::Stdio::from(std::io::stderr()))
+        .status()
+        .unwrap_or_else(|err| panic!("running {program} {args:?}: {err}"));
+    assert!(status.success(), "{program} {args:?}: {status}");
+}
+
+/// Makes an ext4 of the block device `device`, laid out as an imported disk's, of its first `bytes`
+/// or of all of it.
+pub(crate) fn make_ext4(device: &str, bytes: Option<u64>) {
+    use std::io::{Seek as _, SeekFrom};
+    let len = fs::File::open(device).unwrap().seek(SeekFrom::End(0)).unwrap();
+    let bytes = bytes.unwrap_or(len);
+    let blocks = (bytes / 4096).to_string();
+    let layout = ext4_layout::mke2fs_args(bytes, 0);
+    let mut args = vec!["-q", "-F"];
+    args.extend(layout.iter().map(String::as_str));
+    args.extend([device, &blocks]);
+    run("mke2fs", &args);
+}
+
+/// The bytes the filesystem mounted on `mount` has for files, used or free.
 pub(crate) fn fs_bytes(mount: &str) -> u64 {
+    let stat = statvfs(mount);
+    stat.f_blocks * stat.f_frsize
+}
+
+/// The inodes the filesystem mounted on `mount` has, used or free.
+pub(crate) fn fs_inodes(mount: &str) -> u64 {
+    statvfs(mount).f_files
+}
+
+fn statvfs(mount: &str) -> libc::statvfs {
     let target = CString::new(mount).unwrap();
     // SAFETY: zeroed `statvfs` filled by kernel for valid C string `target`.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `target` and `stat` are valid for the call.
     assert_eq!(unsafe { libc::statvfs(target.as_ptr(), &mut stat) }, 0, "statvfs");
-    stat.f_blocks * stat.f_frsize
+    stat
 }
 
 /// `FITRIM`: `_IOWR('X', 121, struct fstrim_range)`.
@@ -51,9 +85,14 @@ const FITRIM: libc::Ioctl = 0xc018_5879_u32 as libc::Ioctl;
 /// Discards all the free space of the filesystem mounted on `mount` (`FITRIM`): the bytes it
 /// discarded.
 pub(crate) fn trim(mount: &str) -> std::io::Result<u64> {
+    trim_range(mount, 0..u64::MAX)
+}
+
+/// As [`trim`], of the free space within `range` of the filesystem's bytes.
+pub(crate) fn trim_range(mount: &str, range: std::ops::Range<u64>) -> std::io::Result<u64> {
     let mnt = fs::File::open(mount)?;
     // struct fstrim_range: start, len, minlen.
-    let mut range = [0u64, u64::MAX, 0];
+    let mut range = [range.start, range.end - range.start, 0];
     // SAFETY: FITRIM of a struct fstrim_range, alive for the call.
     let ret = unsafe { libc::ioctl(mnt.as_raw_fd(), FITRIM, range.as_mut_ptr()) };
     if ret == 0 { Ok(range[1]) } else { Err(std::io::Error::last_os_error()) }

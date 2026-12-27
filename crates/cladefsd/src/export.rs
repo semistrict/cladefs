@@ -11,8 +11,8 @@
 //! Each export spawns the standalone GPL-2.0 `cladefs-unkernel-dax` AOT `wasm2c` subprocess
 //! (`unkernel_host::W2cProcessVm::boot_dax`) over a per-export scoped VM Unix socket (`SCM_RIGHTS`
 //! read-only tenant slab arenas `mmap(MAP_FIXED | MAP_PRIVATE)` into `wasm2c`'s `memory64` DAX
-//! window), whose kernel runs the guest program fused into it (`cladefs-guest 9pd --init-xfs` or
-//! `cladefs-guest nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
+//! window), whose kernel runs the guest program fused into it (`cladefs-guest 9pd --dax-disk` or
+//! `cladefs-guest nfsd --dax-disk`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
 //! into `cladefsd`.
 //!
 //! The helper runs sandboxed (board 17372; `unkernel_host::w2c`): no inherited environment,
@@ -847,13 +847,13 @@ mod real {
             let (cmdline, ready_needle) = match spec.key.2 {
                 Protocol::NineP => (
                     format!(
-                        "console=hvc0 kw.smp=boot -- 9pd --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {guest_port} --shutdown-vsock {shutdown_port}{ro_flag}"
+                        "console=hvc0 kw.smp=boot -- 9pd --dax-disk /dev/kwdax0 --root /mnt/cell --vsock {guest_port} --shutdown-vsock {shutdown_port}{ro_flag}"
                     ),
                     format!("cladefs-9pd: ready vsock:{guest_port}"),
                 ),
                 Protocol::Nfs4 => (
                     format!(
-                        "console=hvc0 kw.smp=boot -- nfsd --init-xfs /dev/kwdax0 --root /mnt/cell --port {guest_port} --vsock {guest_port} --shutdown-vsock {shutdown_port} --threads {}{ro_flag}",
+                        "console=hvc0 kw.smp=boot -- nfsd --dax-disk /dev/kwdax0 --root /mnt/cell --port {guest_port} --vsock {guest_port} --shutdown-vsock {shutdown_port} --threads {}{ro_flag}",
                         nfs_threads.unwrap_or(ServeNfsConfig::DEFAULT_THREADS),
                     ),
                     format!("cladefs-nfsd: ready tcp:127.0.0.1:{guest_port}"),

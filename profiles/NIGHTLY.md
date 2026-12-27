@@ -8,7 +8,7 @@ The driver is [`scripts/perf_nightly.py`](../scripts/perf_nightly.py), its confi
 | Suite / case | What | Metrics gated |
 |---|---|---|
 | `dax-disk-sparse` / `16g`, `64g`, `256g` × `write`, `read` | `dax-disk-profile-*`: 64 sparse direct-I/O pages across a 16, 64 or 256 GiB window, written then synced by one VM and read back by another (the suite the 2026-12-13 ubu1 records measure) | `elapsed_ns`, `flush_ns`, `boot_kernel_ns`, `free_drop_kib`, `made_before`, `made_after`, `make_ns` |
-| `guest-bench` / `pgbench-xfs-dax-disk` | PostgreSQL's pgbench (scale 50, five 60 s runs) on XFS with DAX on an `F_DISK` cell | `pgbench.tps` |
+| `guest-bench` / `pgbench-ext4-dax-disk` | PostgreSQL's pgbench (scale 50, five 60 s runs) on ext4 with DAX on an `F_DISK` cell | `pgbench.tps` |
 
 Each metric is the median of its samples, kept beside it (`samples`, schema v2): five repeats of each profile case, pgbench's five runs.
 
@@ -58,7 +58,7 @@ The spread is the range of the five records' medians over their median:
 
 | Metric | Spread | Gate |
 |---|---:|---|
-| `guest-bench/pgbench-xfs-dax-disk/pgbench.tps` | 2.2% | 4.4% |
+| `guest-bench/pgbench-ext4-dax-disk/pgbench.tps` | 2.2% | 4.4% |
 | `dax-disk-sparse/*-read/elapsed_ns` | 11–19% | 22–37% |
 | `dax-disk-sparse/{64g,256g}-write/flush_ns` | 9–12% | 17–24% |
 | `dax-disk-sparse/{64g-read,64g-write,256g-read,256g-write}/boot_kernel_ns` | 4–22% | 9–44% |
@@ -70,6 +70,7 @@ The spread is the range of the five records' medians over their median:
 The write probe's time (64 pages written and synced) swung from 14 ms to 965 ms between runs of the same build, and a boot from 0.19 s to 0.81 s: both touch fresh guest memory, which a bench VM has from the host's shared cladefsd, under that memory pressure, not isolated as its CPUs are (hotbed board 17621).
 Those metrics stay ungated (`nightly.json`'s `ungated`, a gate past 50% catching nothing) until it is; set the gates again then.
 pgbench, steady-state work, held to 2%.
+It ran on XFS then (`pgbench-xfs-dax-disk`): its gate stands for ext4 until noise records of the ext4 case set it anew.
 
 ## When it finds one
 

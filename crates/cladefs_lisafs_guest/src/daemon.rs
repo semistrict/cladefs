@@ -6,7 +6,11 @@
 //! subcommand of the fused guest program.
 //!
 //! Usage:
-//!   `cladefs-guest lisafsd --root DIR (--vsock PORT | --unix PATH | --tcp ADDR) [--read-only] [--shared-session]`
+//!   `cladefs-guest lisafsd --root DIR [--dax-disk DEV | --block-disk DEV] [--grow] (--vsock PORT | --unix PATH | --tcp ADDR) [--read-only] [--shared-session] [--max-message-size BYTES] [--selftest SPEC]...`
+
+use crate::selftest::Selftest;
+use guest_disk::GuestDisk;
+use std::path::Path;
 
 /// The daemon, given its arguments (those after `cladefs-guest lisafsd`).
 pub fn run(args: impl IntoIterator<Item = String>) {
@@ -40,31 +44,12 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         Tcp(String),
     }
 
-    enum InitMount {
-        Xfs(PathBuf),
-        Auto(PathBuf),
-    }
-
-    enum ReflinkSelftestMode {
-        FullRun,
-        FullVerify,
-        FsxRun,
-        FsxVerify,
-    }
-
-    struct ReflinkSelftest {
-        mode: ReflinkSelftestMode,
-        subdir: String,
-        seed: u64,
-        ops: usize,
-    }
-
     let mut root: Option<PathBuf> = None;
-    let mut init_mount: Option<InitMount> = None;
-    let mut grow_xfs: Option<PathBuf> = None;
-    let mut auto_grow = false;
-    let mut init_ficlones: Vec<(String, String)> = Vec::new();
-    let mut reflink_selftests: Vec<ReflinkSelftest> = Vec::new();
+    // The disk to serve, and whether its files are read and written in the device itself (DAX).
+    let mut disk: Option<(PathBuf, bool)> = None;
+    let mut grow = false;
+    let mut selftests: Vec<Selftest> = Vec::new();
+    let mut max_message_size = MessageLimit::DEFAULT;
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
     let mut shared_session = false;
@@ -75,73 +60,28 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             "--root" => {
                 root = args.next().map(PathBuf::from);
             }
-            "--init-xfs" => {
-                init_mount = Some(InitMount::Xfs(
-                    args.next()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| usage("missing --init-xfs DEV")),
-                ));
-            }
-            "--init-dev" => {
-                init_mount = Some(InitMount::Auto(
-                    args.next()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| usage("missing --init-dev DEV")),
-                ));
-            }
-            "--grow-xfs" => {
-                grow_xfs = Some(
-                    args.next()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| usage("missing --grow-xfs DEV")),
-                );
+            "--dax-disk" | "--block-disk" => {
+                let dev = args.next().unwrap_or_else(|| usage(&format!("missing {arg} DEV")));
+                disk = Some((PathBuf::from(dev), arg == "--dax-disk"));
             }
             "--grow" => {
-                auto_grow = true;
+                grow = true;
             }
-            "--ficlone" => {
-                let spec = args.next().unwrap_or_else(|| usage("missing --ficlone SRC:DST"));
-                let Some((src, dst)) = spec.split_once(':') else {
-                    usage("invalid --ficlone SRC:DST");
-                };
-                if !is_plain_filename(src) || !is_plain_filename(dst) {
-                    usage("invalid --ficlone SRC:DST (must be plain filenames under --root)");
-                }
-                init_ficlones.push((src.to_owned(), dst.to_owned()));
+            "--max-message-size" => {
+                max_message_size = args
+                    .next()
+                    // Invalid numeric input follows the same path as an omitted option.
+                    .and_then(|s| s.parse().ok())
+                    .and_then(MessageLimit::new)
+                    .unwrap_or_else(|| usage("invalid --max-message-size BYTES"));
             }
-            "--selftest-reflink"
-            | "--selftest-reflink-verify"
-            | "--selftest-reflink-fsx-only"
-            | "--selftest-reflink-fsx-verify" => {
-                let mode = match arg.as_str() {
-                    "--selftest-reflink" => ReflinkSelftestMode::FullRun,
-                    "--selftest-reflink-verify" => ReflinkSelftestMode::FullVerify,
-                    "--selftest-reflink-fsx-only" => ReflinkSelftestMode::FsxRun,
-                    _ => ReflinkSelftestMode::FsxVerify,
-                };
-                let spec = args.next().unwrap_or_else(|| usage("missing selftest SUBDIR:SEED:OPS"));
-                let mut parts = spec.split(':');
-                let subdir = parts.next().unwrap_or("");
-                let seed_str = parts.next().unwrap_or("");
-                let ops_str = parts.next().unwrap_or("");
-                if parts.next().is_some() || !is_plain_filename(subdir) {
-                    usage("invalid selftest SUBDIR:SEED:OPS");
-                }
-                let seed = seed_str
-                    .strip_prefix("0x")
-                    .map(|hex| u64::from_str_radix(hex, 16))
-                    .unwrap_or_else(|| seed_str.parse::<u64>())
-                    // Usage terminates on malformed selftest seed.
-                    .unwrap_or_else(|_| usage("invalid selftest seed"));
-                // Usage terminates on malformed selftest ops.
-                let ops =
-                    ops_str.parse::<usize>().unwrap_or_else(|_| usage("invalid selftest ops"));
-                reflink_selftests.push(ReflinkSelftest {
-                    mode,
-                    subdir: subdir.to_owned(),
-                    seed,
-                    ops,
-                });
+            "--selftest" => {
+                let spec = args.next();
+                selftests.push(
+                    spec.as_deref()
+                        .and_then(Selftest::parse)
+                        .unwrap_or_else(|| usage("invalid --selftest")),
+                );
             }
             "--vsock" => {
                 let port: u32 = args
@@ -167,9 +107,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
                 shared_session = true;
             }
             "-h" | "--help" => {
-                eprintln!(
-                    "usage: cladefs-guest lisafsd --root DIR [--init-xfs DEV | --init-dev DEV [--grow]] [--grow-xfs DEV] [--ficlone SRC:DST] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
-                );
+                eprintln!("{USAGE}");
                 std::process::exit(0);
             }
             other => usage(&format!("unknown argument: {other}")),
@@ -179,114 +117,34 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     let root_path = root.unwrap_or_else(|| usage("missing --root DIR"));
     let listen = listen.unwrap_or(Listen::Vsock(DEFAULT_VSOCK_PORT));
 
-    if !init_ficlones.is_empty() && (!matches!(init_mount, Some(InitMount::Xfs(_))) || read_only) {
-        usage("--ficlone requires writable --init-xfs");
+    if grow && (disk.is_none() || read_only) {
+        usage("--grow requires a writable --dax-disk or --block-disk");
     }
-    for st in &reflink_selftests {
-        let is_write =
-            matches!(st.mode, ReflinkSelftestMode::FullRun | ReflinkSelftestMode::FsxRun);
-        if !matches!(init_mount, Some(InitMount::Xfs(_))) || (is_write && read_only) {
-            usage("--selftest-reflink* requires --init-xfs (writable for write modes)");
-        }
+    if !selftests.is_empty() && disk.is_none() {
+        usage("--selftest requires --dax-disk or --block-disk");
     }
 
-    match &init_mount {
-        Some(InitMount::Xfs(dev) | InitMount::Auto(dev)) => {
-            let managed = matches!(init_mount, Some(InitMount::Xfs(_)));
-            let grow = managed || auto_grow;
-            mount_init_dev(dev, &root_path, read_only, grow).unwrap_or_else(|err| {
-                let mode = if managed { "init-xfs" } else { "init-dev" };
-                eprintln!(
-                    "cladefs-lisafsd: {mode} {} -> {}: {err}",
-                    dev.display(),
-                    root_path.display()
-                );
-                std::process::exit(1);
-            });
-            for (src_name, dst_name) in &init_ficlones {
-                if let Err(err) = ficlone_in_root(&root_path, src_name, dst_name) {
-                    eprintln!("cladefs-lisafsd: ficlone {src_name} -> {dst_name}: {err}");
-                    std::process::exit(1);
-                }
-            }
-            for st in &reflink_selftests {
-                let target_dir = root_path.join(&st.subdir);
-                let cfg = crate::reflink_stress::ReflinkStressConfig::unkernel(st.seed, st.ops);
-                let res = match st.mode {
-                    ReflinkSelftestMode::FullRun => {
-                        crate::reflink_stress::run_full_suite(&target_dir, &cfg).map(|report| {
-                            eprintln!(
-                                "cladefs-lisafsd: selftest-reflink ok subdir={} report={report:?}",
-                                st.subdir
-                            );
-                        })
-                    }
-                    ReflinkSelftestMode::FullVerify => crate::reflink_stress::verify_full_suite(
-                        &target_dir,
-                        &cfg,
-                        &[(st.seed, st.ops)],
-                    )
-                    .map(|()| {
-                        eprintln!(
-                            "cladefs-lisafsd: selftest-reflink-verify ok subdir={}",
-                            st.subdir
-                        );
-                    }),
-                    ReflinkSelftestMode::FsxRun => {
-                        let mut model = crate::reflink_stress::ReflinkFsxModel::new(cfg);
-                        let mut report = crate::reflink_stress::ReflinkStressReport::default();
-                        model
-                            .run_round(&target_dir, st.seed, st.ops, true, &mut report)
-                            .map(|()| {
-                                eprintln!(
-                                    "cladefs-lisafsd: selftest-reflink-fsx ok subdir={} report={report:?}",
-                                    st.subdir
-                                );
-                            })
-                    }
-                    ReflinkSelftestMode::FsxVerify => {
-                        let model = crate::reflink_stress::ReflinkFsxModel::replay_rounds(
-                            cfg,
-                            &[(st.seed, st.ops)],
-                        );
-                        model.verify_on_disk(&target_dir).map(|()| {
-                            eprintln!(
-                                "cladefs-lisafsd: selftest-reflink-fsx-verify ok subdir={}",
-                                st.subdir
-                            );
-                        })
-                    }
-                };
-                if let Err(err) = res {
-                    eprintln!("cladefs-lisafsd: selftest-reflink failed ({}): {err}", st.subdir);
-                    std::process::exit(1);
-                }
-            }
+    let disk = disk.map(|(dev, dax)| {
+        // The space that files leave is given back when the disk is trimmed, not as each goes:
+        // that slows every deletion.
+        let options = guest_disk::Options { dax, discard: false, read_only };
+        mount(&dev, &root_path, options, grow).unwrap_or_else(|err| {
+            eprintln!("cladefs-lisafsd: {} -> {}: {err}", dev.display(), root_path.display());
+            std::process::exit(1);
+        })
+    });
+    for selftest in &selftests {
+        if let Err(err) = selftest.run(&root_path) {
+            eprintln!("cladefs-lisafsd: selftest failed ({selftest}): {err}");
+            std::process::exit(1);
         }
-        None => {
-            if let Some(dev) = &grow_xfs
-                && !read_only
-                && let Err(err) = grow_xfs_to_device(dev, &root_path)
-            {
-                eprintln!(
-                    "cladefs-lisafsd: grow-xfs {} -> {}: {err}",
-                    dev.display(),
-                    root_path.display()
-                );
-                std::process::exit(1);
-            }
-        }
+        eprintln!("cladefs-lisafsd: selftest ok ({selftest})");
     }
 
     let stop = Arc::new(AtomicBool::new(false));
     install_signal_handlers(Arc::clone(&stop));
 
-    let allow_internal_shutdown = init_mount.is_some();
-    let max_message_size = if matches!(init_mount, Some(InitMount::Auto(_))) {
-        MessageLimit::new(2 << 20).expect("2 MiB is within LISAFS's message limits")
-    } else {
-        MessageLimit::DEFAULT
-    };
+    let allow_internal_shutdown = disk.is_some();
     let export = match ExportRoot::open(
         &root_path,
         Config {
@@ -343,7 +201,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     };
 
     // Move our sole `Arc<ExportRoot>` into `serve_listener_with_shutdown` so every open FD under
-    // `root_path` is closed before `unmount_init_dev` runs below.
+    // `root_path` is closed before the disk is unmounted below.
     let responder = match serve_listener_with_shutdown(listener_fd, export, Arc::clone(&stop)) {
         Ok(r) => r,
         Err(err) => {
@@ -352,17 +210,13 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         }
     };
 
-    if init_mount.is_some() {
-        let umount_res = unmount_init_dev(&root_path);
-        if let Err(errno) = umount_res {
-            eprintln!(
-                "cladefs-lisafsd: umount {} failed: {}",
-                root_path.display(),
-                std::io::Error::from_raw_os_error(errno)
-            );
+    if let Some(disk) = disk {
+        let unmounted = disk.unmount();
+        if let Err(err) = &unmounted {
+            eprintln!("cladefs-lisafsd: umount {} failed: {err}", root_path.display(),);
         }
         if let Some(r) = responder {
-            r.finish(umount_res);
+            r.finish(errno_of(&unmounted));
         }
         // As PID 1 inside `unkernel`, stay parked after replying so the kernel does not panic on
         // PID-1 exit before the host's `UnkernelVm::stop(commit_dax)` commits final dirty pages.
@@ -374,7 +228,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
                 }
             }
         }
-        if umount_res.is_err() {
+        if unmounted.is_err() {
             std::process::exit(1);
         }
     } else if let Some(r) = responder {
@@ -386,292 +240,33 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     }
 }
 
-/// Mounts the XFS on `dev` at `target` (DAX on a kwdax device), growing it to the device's size
-/// if `auto_grow` (cladefs's own cells, and FSKit's with `--grow`).
-fn mount_init_dev(
-    dev: &std::path::Path,
-    target: &std::path::Path,
-    read_only: bool,
-    auto_grow: bool,
-) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    // Ensure devtmpfs is mounted on `/dev` so `/dev/kwdax0` and `/dev/console` exist: the
-    // fused guest has no initramfs to make them.
-    std::fs::create_dir_all("/dev")?;
-    let dev_src = CString::new("devtmpfs").unwrap();
-    let dev_dst = CString::new("/dev").unwrap();
-    let dev_fs = CString::new("devtmpfs").unwrap();
-    // SAFETY: Static NUL-terminated strings; ignore EBUSY if kernel already mounted devtmpfs.
-    if unsafe {
-        libc::mount(dev_src.as_ptr(), dev_dst.as_ptr(), dev_fs.as_ptr(), 0, std::ptr::null())
-    } != 0
-    {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EBUSY) {
-            return Err(err);
-        }
+/// Mounts the disk of `dev` at `root`, grown to fill it if `grow`.
+fn mount(
+    dev: &Path,
+    root: &Path,
+    options: guest_disk::Options,
+    grow: bool,
+) -> std::io::Result<GuestDisk> {
+    guest_disk::prepare()?;
+    let disk = GuestDisk::mount(dev, root, options)?;
+    if grow {
+        disk.grow()?;
     }
-
-    // If PID 1 booted without `/dev/console` attached yet, wire fd 0/1/2 so readiness/errors reach
-    // the host's `console_sink`.
-    // SAFETY: `fcntl(2, F_GETFD)` safely probes whether stderr is open.
-    if unsafe { libc::fcntl(2, libc::F_GETFD) } < 0 {
-        let console = CString::new("/dev/console").unwrap();
-        // SAFETY: Valid NUL-terminated path; dup2 to stdio only when fd 2 was closed.
-        let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
-        if cfd >= 0 {
-            unsafe {
-                // Early console redirection is optional on a headless guest.
-                let _ = libc::dup2(cfd, 0);
-                // Early console redirection is optional on a headless guest.
-                let _ = libc::dup2(cfd, 1);
-                // Early console redirection is optional on a headless guest.
-                let _ = libc::dup2(cfd, 2);
-                if cfd > 2 {
-                    libc::close(cfd);
-                }
-            }
-        }
-    }
-
-    // Ensure `/proc` is mounted so `cladefs-lisafsd` can reopen `O_PATH` control fds and apply
-    // `chmod`/`utimensat`/xattr operations via `/proc/self/fd/<N>`.
-    std::fs::create_dir_all("/proc")?;
-    let proc_src = CString::new("proc").unwrap();
-    let proc_dst = CString::new("/proc").unwrap();
-    let proc_fs = CString::new("proc").unwrap();
-    let proc_flags = libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID;
-    // SAFETY: Static NUL-terminated strings; ignore EBUSY if `/proc` is already mounted.
-    if unsafe {
-        libc::mount(
-            proc_src.as_ptr(),
-            proc_dst.as_ptr(),
-            proc_fs.as_ptr(),
-            proc_flags,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EBUSY) {
-            return Err(err);
-        }
-    }
-
-    std::fs::create_dir_all(target)?;
-    let src = CString::new(dev.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let dst = CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mut base_flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
-    if read_only {
-        base_flags |= libc::MS_RDONLY;
-    }
-    let is_kwdax = dev.as_os_str().as_bytes().windows(5).any(|w| w == b"kwdax");
-    let opts = match (is_kwdax, read_only) {
-        (true, true) => "dax=always,norecovery",
-        (true, false) => "dax=always",
-        (false, true) => "norecovery",
-        (false, false) => "",
-    };
-    let fstype = CString::new("xfs").unwrap();
-    let data = CString::new(opts).unwrap();
-    let data_ptr = if opts.is_empty() { std::ptr::null() } else { data.as_ptr().cast() };
-    // SAFETY: All CStrings remain alive for the duration of `mount`.
-    if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), base_flags, data_ptr) }
-        != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    eprintln!("cladefs-lisafsd: mounted {} as xfs (opts={opts})", dev.display());
-    if auto_grow && !read_only {
-        grow_xfs_to_device(dev, target)?;
-    }
-    Ok(())
+    Ok(disk)
 }
 
-/// Grows the mounted XFS filesystem at `target` to match the underlying block device `dev`'s
-/// capacity (board 17006), matching Firecracker guests' `xfs_growfs` on `/dev/vext0`.
-fn grow_xfs_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    // Linux UAPI ioctl numbers (identical on x86_64 and aarch64).
-    const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12, 114, size_t)
-    const XFS_IOC_FSGEOMETRY_V1: u32 = 0x8070_5864; // _IOR('X', 100, struct xfs_fsop_geom_v1)
-    const XFS_IOC_FSGROWFSDATA: u32 = 0x4010_586e; // _IOW('X', 110, struct xfs_growfs_data)
-
-    #[repr(C)]
-    #[allow(dead_code)]
-    struct XfsFsopGeomV1 {
-        blocksize: u32,
-        rtextsize: u32,
-        agblocks: u32,
-        agcount: u32,
-        logblocks: u32,
-        sectsize: u32,
-        inodesize: u32,
-        imaxpct: u32,
-        datablocks: u64,
-        rtblocks: u64,
-        rtextents: u64,
-        logstart: u64,
-        uuid: [u8; 16],
-        sunit: u32,
-        swidth: u32,
-        version: i32,
-        flags: u32,
-        logsectsize: u32,
-        rtsectsize: u32,
-        dirblocksize: u32,
+fn errno_of(result: &std::io::Result<()>) -> Result<(), i32> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => Err(err.raw_os_error().unwrap_or(libc::EIO)),
     }
-
-    #[repr(C)]
-    struct XfsGrowfsData {
-        newblocks: u64,
-        imaxpct: u32,
-    }
-
-    const _: () = assert!(std::mem::size_of::<XfsFsopGeomV1>() == 112);
-    const _: () = assert!(std::mem::size_of::<XfsGrowfsData>() == 16);
-
-    let dev_c = CString::new(dev.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: `dev_c` is NUL-terminated; `open` returns a new fd or -1.
-    let dev_raw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if dev_raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `dev_raw` is a newly opened valid fd.
-    let dev_fd = unsafe { OwnedFd::from_raw_fd(dev_raw) };
-
-    let mut dev_bytes: u64 = 0;
-    // SAFETY: `dev_fd` is a valid block device fd and `&mut dev_bytes` is a valid `u64` out-param.
-    if unsafe { libc::ioctl(dev_fd.as_raw_fd(), BLKGETSIZE64 as _, &mut dev_bytes) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    drop(dev_fd);
-
-    let target_c = CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: `target_c` is NUL-terminated; `open` returns a new directory fd or -1.
-    let mnt_raw = unsafe {
-        libc::open(target_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
-    };
-    if mnt_raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `mnt_raw` is a newly opened valid directory fd.
-    let mnt_fd = unsafe { OwnedFd::from_raw_fd(mnt_raw) };
-
-    // SAFETY: `XfsFsopGeomV1` is a plain C struct of integers/byte arrays valid when zeroed.
-    let mut geo: XfsFsopGeomV1 = unsafe { std::mem::zeroed() };
-    // SAFETY: `mnt_fd` is a valid XFS mountpoint fd and `&mut geo` matches `xfs_fsop_geom_v1`.
-    if unsafe { libc::ioctl(mnt_fd.as_raw_fd(), XFS_IOC_FSGEOMETRY_V1 as _, &mut geo) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    let Some(newblocks) =
-        crate::compute_growfs_target_blocks(dev_bytes, geo.blocksize, geo.datablocks, geo.agblocks)
-            .map_err(std::io::Error::from_raw_os_error)?
-    else {
-        return Ok(());
-    };
-
-    let req = XfsGrowfsData { newblocks, imaxpct: geo.imaxpct };
-    // SAFETY: `mnt_fd` is a valid writable XFS mountpoint fd and `&req` matches `xfs_growfs_data`.
-    if unsafe { libc::ioctl(mnt_fd.as_raw_fd(), XFS_IOC_FSGROWFSDATA as _, &req) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    eprintln!(
-        "cladefs-lisafsd: grew xfs {} from {} to {} blocks ({} B)",
-        target.display(),
-        geo.datablocks,
-        newblocks,
-        newblocks.saturating_mul(u64::from(geo.blocksize)),
-    );
-    Ok(())
 }
 
-fn is_plain_filename(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
-}
-
-/// Runs a boot-time `FICLONE` (`_IOW(0x94, 9, int)`) between two plain filenames directly under
-/// `root` before `cladefs-lisafsd` begins serving LISAFS. Host-cmdline only; never exposed on the
-/// LISAFS wire.
-fn ficlone_in_root(root: &std::path::Path, src_name: &str, dst_name: &str) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    // Linux UAPI `FICLONE = _IOW(0x94, 9, int)` (identical on x86_64 and aarch64).
-    const FICLONE: u32 = 0x4004_9409;
-
-    let src_path = root.join(src_name);
-    let dst_path = root.join(dst_name);
-    let src_c = CString::new(src_path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let dst_c = CString::new(dst_path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-
-    // SAFETY: `src_c` is NUL-terminated; `open` returns a new fd or -1.
-    let src_raw =
-        unsafe { libc::open(src_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
-    if src_raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `src_raw` is a newly opened valid fd.
-    let src_fd = unsafe { OwnedFd::from_raw_fd(src_raw) };
-
-    // SAFETY: `dst_c` is NUL-terminated; `open` returns a new fd or -1.
-    let dst_raw = unsafe {
-        libc::open(
-            dst_c.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o666,
-        )
-    };
-    if dst_raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `dst_raw` is a newly opened valid fd.
-    let dst_fd = unsafe { OwnedFd::from_raw_fd(dst_raw) };
-
-    // SAFETY: Both `dst_fd` and `src_fd` are valid open regular-file descriptors; `FICLONE` takes
-    // the source fd by value.
-    if unsafe {
-        libc::ioctl(dst_fd.as_raw_fd(), FICLONE as _, libc::c_long::from(src_fd.as_raw_fd()))
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn unmount_init_dev(target: &std::path::Path) -> Result<(), i32> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let dst = CString::new(target.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-    // SAFETY: `sync` and `umount2` with a valid NUL-terminated path are safe.
-    unsafe {
-        libc::sync();
-        if libc::umount2(dst.as_ptr(), 0) != 0 {
-            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
-        }
-    }
-    Ok(())
-}
+const USAGE: &str = "usage: cladefs-guest lisafsd --root DIR [--dax-disk DEV | --block-disk DEV] [--grow] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session] [--max-message-size BYTES] [--selftest SPEC]...";
 
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-lisafsd: {msg}");
-    eprintln!(
-        "usage: cladefs-guest lisafsd --root DIR [--init-xfs DEV | --init-dev DEV [--grow]] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
-    );
+    eprintln!("{USAGE}");
     std::process::exit(2);
 }
 
