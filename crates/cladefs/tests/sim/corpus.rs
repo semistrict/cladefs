@@ -574,7 +574,7 @@ pub struct Sought {
     pub reaches: &'static [&'static str],
 }
 
-pub fn sought() -> [Sought; 4] {
+pub fn sought() -> [Sought; 5] {
     [
         Sought {
             schedule: hand_over_received_again,
@@ -584,6 +584,7 @@ pub fn sought() -> [Sought; 4] {
             schedule: busy_owner_of_dead_backup,
             reaches: &["final_take_refused_beside_dead_backup"],
         },
+        Sought { schedule: late_version, reaches: &["told_version_dropped_late"] },
         Sought {
             schedule: |seed| rebooted_daemon(seed, Op::SyncCell { cell_idx: 0 }),
             reaches: &["synced_since_a_reboot"],
@@ -852,6 +853,37 @@ fn peer_wal_gone(seed: u64, gone: &[Op]) -> Vec<u8> {
         Op::GuestReadVerify { cell_idx: 0 },
         Op::SyncCell { cell_idx: 0 },
     ]);
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
+}
+
+/// A version told made, dropped by a making asked for before it, which gave no answer and landed
+/// after it (board 20058): the bucket is out while that one is asked for, and it keeps one alone. It
+/// must wait long enough, once the bucket is back, for the other to land.
+fn late_version(seed: u64) -> Vec<u8> {
+    let mut cfg = ClusterConfig::standard_3host();
+    (cfg.ephemeral, cfg.buggify) = (false, false);
+    let ops = vec![
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 1,
+            salt: 0x58,
+        },
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        Op::MakeVersion { cell_idx: 0, keep_last: 1 },
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::MakeVersion { cell_idx: 0, keep_last: 0 },
+    ];
     tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
