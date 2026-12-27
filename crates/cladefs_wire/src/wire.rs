@@ -1340,6 +1340,14 @@ impl Receiver {
         let buffered = payload.len().min(self.end - self.start);
         payload[..buffered].copy_from_slice(&self.buffer[self.start..self.start + buffered]);
         self.start += buffered;
+        // If no bytes of any following message remain buffered, leftover descriptors were
+        // unsolicited on this frame (board 19203).
+        if self.start == self.end && !self.fds.is_empty() {
+            let extra = self.fds.len();
+            self.fds.clear();
+            let what = format!("a message of {carried} descriptors, {} received", carried + extra);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+        }
         // The rest straight from the socket: no more than the payload, which carries no
         // descriptors, as they come with a message's first bytes.
         self.stream.read_exact(&mut payload[buffered..])?;
@@ -1365,6 +1373,13 @@ impl Receiver {
         match crate::scm::recv(&self.stream, &mut self.buffer[self.end..], flags != 0) {
             Ok((read, fds)) => {
                 self.end += read;
+                if self.fds.len().saturating_add(fds.len()) > MAX_FDS {
+                    self.fds.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many unsolicited descriptors queued",
+                    ));
+                }
                 self.fds.extend(fds);
                 Ok(read)
             }
@@ -1386,4 +1401,29 @@ pub fn pair() -> ((Sender, Receiver), (Sender, Receiver)) {
         (Sender::new(stream.try_clone().unwrap()).unwrap(), Receiver::new(stream))
     };
     (ends(a), ends(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsFd, FromRawFd};
+
+    #[test]
+    fn sync_receiver_rejects_unsolicited_fds_on_frame() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let mut pipe = [0 as libc::c_int; 2];
+        // SAFETY: `pipe` holds two raw fd slots.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` created both descriptors.
+        let (r, _w) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
+
+        // Header declares 0 FDs, but sender attaches 1 unsolicited FD (board 19203).
+        let header = Header { id: 1, kind: 1, fds: 0, len: 0 };
+        crate::scm::send(&tx, &[header.as_bytes()], &[r.as_fd()], false).unwrap();
+        drop(r);
+
+        let mut receiver = Receiver::new(rx);
+        let err = receiver.receive(|| MAX_PAYLOAD).expect_err("unsolicited FD must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

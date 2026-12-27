@@ -143,7 +143,7 @@ impl Control {
         request: Request<ShredCellRequest>,
     ) -> Result<Response<ShredCellResponse>, Status> {
         let ShredCellRequest { tenant, cell } = request.into_inner();
-        let cell = cladefs_core::CellId { tenant, id: cell };
+        let cell = cell_id(tenant, cell)?;
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
         let shredded = cladefs_core::bucket::shred_cell_on(&self.daemon.host, &bucket, cell)
             .await

@@ -1018,8 +1018,8 @@ pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
 
 pub(crate) fn place_meta<D: Dir>(dir: &D, token: u64, force: bool) -> Result<LiveCellMeta, Error> {
     let file = dir.open(DESCRIPTION, false).context("opening the description")?;
-    let mut text = vec![0; file.size()? as usize];
-    file.read_at(&mut text, 0).context("reading the description")?;
+    let text = crate::dir::read_file(&file, crate::MAX_DESCRIPTION_BYTES)
+        .context("reading the description")?;
     let mut described = CellFile::parse(std::str::from_utf8(&text)?)?;
     if let Some(placed) = described.token.filter(|placed| *placed > token) {
         return Err(PlacedLater { placed, token }.into());
@@ -3303,5 +3303,14 @@ mod removing_tests {
             assert_eq!(format!("{removed:?}"), case);
             assert_eq!(host.unuploaded(), if went { vec![] } else { vec![cell] }, "{case}");
         }
+    }
+
+    #[test]
+    fn place_rejects_oversized_description() {
+        let dir = crate::MemDir::new();
+        let oversized = vec![b'a'; (crate::MAX_DESCRIPTION_BYTES as usize) + 1];
+        dir.replace(DESCRIPTION, &oversized).unwrap();
+        let err = place(&dir, 7, false).expect_err("oversized description must be refused");
+        assert!(err.to_string().contains("reading the description"), "{err:#}");
     }
 }

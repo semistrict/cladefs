@@ -248,7 +248,10 @@ impl TableFooter {
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| corrupt("footer: no version"))?;
         let version = format.check(u32::from_le_bytes(*version))?;
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(rest.len() as u64)
+            .reject_trailing_bytes();
         let footer: Self = match version {
             _ => options.deserialize(rest).map_err(|err| corrupt(&format!("footer: {err}")))?,
         };
@@ -881,5 +884,14 @@ mod tests {
                 prop_assert_eq!(footer.block(below), None);
             }
         }
+    }
+
+    #[test]
+    fn decode_rejects_crafted_huge_length_prefix_without_allocating() {
+        // Version + huge u64 Vec length for `blocks` inside a 16-byte buffer (board 19107).
+        let mut bytes = TEST_FORMAT.current.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert!(TableFooter::decode(&bytes, TEST_FORMAT).is_err());
     }
 }

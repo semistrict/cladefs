@@ -233,6 +233,13 @@ fn receive<F: From<OwnedFd>>(
     };
     // SAFETY: `recvmsg` succeeded and populated `msg`'s control buffer (`control` is still alive).
     let owned = unsafe { take_received_fds(&msg) };
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        drop(owned);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SCM_RIGHTS control message truncated (MSG_CTRUNC)",
+        ));
+    }
     #[cfg(not(target_os = "linux"))]
     let owned = mark_close_on_exec(owned, close_on_exec)?;
     let fds = owned.into_iter().map(F::from).collect();
@@ -316,5 +323,44 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert!(write_end_closed(&mut w1), "memory first descriptor leaked");
         assert!(write_end_closed(&mut w2), "memory second descriptor leaked");
+    }
+
+    #[test]
+    fn receive_rejects_truncated_scm_rights_and_closes_partial_fds() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+
+        // Send more descriptors than `MAX_FDS` so the kernel sets `MSG_CTRUNC` on receive
+        // (board 19203). Every partially received descriptor must be closed.
+        for (protocol, max_fds) in [
+            (Protocol::Extent, crate::wire::MAX_FDS),
+            (Protocol::Memory, crate::memory_backend::MAX_FDS),
+        ] {
+            let count = max_fds + 2;
+            let mut readers = Vec::with_capacity(count);
+            let mut writers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (r, w) = pipe_pair();
+                readers.push(r);
+                writers.push(w);
+            }
+            let raw: Vec<RawFd> = readers.iter().map(AsRawFd::as_raw_fd).collect();
+            let mut iov = [libc::iovec { iov_base: b"hi".as_ptr() as *mut _, iov_len: 2 }];
+            send_iov(&tx, &mut iov, raw.into_iter(), SEND_FLAGS, protocol).unwrap();
+            drop(readers);
+
+            let mut buf = [0u8; 2];
+            let err = match protocol {
+                Protocol::Extent => recv(&rx, &mut buf, false).map(|_| ()),
+                Protocol::Memory => recv_memory(&rx, &mut buf, 0).map(|_| ()),
+            }
+            .expect_err("truncated SCM_RIGHTS must fail with InvalidData");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            for (i, w) in writers.iter_mut().enumerate() {
+                assert!(
+                    write_end_closed(w),
+                    "descriptor {i} leaked after MSG_CTRUNC truncation"
+                );
+            }
+        }
     }
 }
