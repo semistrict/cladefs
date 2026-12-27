@@ -89,6 +89,20 @@ class HealthyContainer(unittest.TestCase):
                                          "1 s:\nthe server's log\n"))
         self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])
 
+    def test_unhealthy_events_do_not_reset_overall_deadline(self):
+        # Board 17919: repeated unhealthy events spaced under HEALTHY_WITHIN must not reset the
+        # overall deadline and allow a late healthy event past HEALTHY_WITHIN to succeed.
+        events = [
+            "sleep 1.5",
+            "health_status: unhealthy",
+            "sleep 1.5",
+            "health_status: healthy",
+        ]
+        status = self.start(events, within=2)
+        self.assertEqual(status, (1, "", "container container-1 didn't say it was healthy within "
+                                         "2 s:\nthe server's log\n"))
+        self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])
+
     def test_the_servers_scripts_wait_for_their_health_and_probe_nothing(self):
         text = (SCRIPTS / "test-azurite.sh").read_text()
         self.assertIn("healthy_container \"$engine\" 'nc -z 127.0.0.1 10000'", text)

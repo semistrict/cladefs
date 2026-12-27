@@ -3972,7 +3972,7 @@ mod tests {
     #[test]
     fn discard_rejects_overflowing_aligned_range() {
         const BS: usize = 4096;
-        let fake = FakeDevice::new(BS as u64, 16);
+        let fake = FakeDevice::new(16 * BS as u64, BS as u32);
         let bd = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
         bd.write(0, &[0x5a; BS]).unwrap();
 

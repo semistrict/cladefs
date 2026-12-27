@@ -1044,7 +1044,8 @@ mod ensure_tenant_dirs_tests {
         // Place a regular file where the tenant directory belongs so `create_dir_all_durably`
         // fails with EEXIST / ENOTDIR rather than ENOSPC (board 19109).
         let tenant = 42u64;
-        let blocking_file = disk_root.join(CELLS_SUBDIR).join(base32_id::Padded(tenant).to_string());
+        let blocking_file =
+            disk_root.join(CELLS_SUBDIR).join(base32_id::Padded(tenant).to_string());
         std::fs::write(&blocking_file, b"not a dir").unwrap();
 
         let err = pool.ensure_tenant_dirs(tenant).await.expect_err("file blocking tenant dir");

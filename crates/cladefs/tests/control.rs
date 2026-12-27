@@ -462,9 +462,8 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert_eq!(failure(host_b.list_versions(cell)), (Code::NotFound, Errno::ENOENT));
 
     // `ShredCell` rejects `cell == 0` with `EINVAL` (board 19131).
-    let zero_cell_err = host_a
-        .runtime
-        .block_on(host_a.client.shred_cell(ShredCellRequest { tenant: 2, cell: 0 }));
+    let zero_cell_err =
+        host_a.runtime.block_on(host_a.client.shred_cell(ShredCellRequest { tenant: 2, cell: 0 }));
     assert_eq!(failure(zero_cell_err), (Code::InvalidArgument, Errno::EINVAL));
 
     // A shredded cell (`head.shredded = true`) returns PERMISSION_DENIED (EACCES) on host B.

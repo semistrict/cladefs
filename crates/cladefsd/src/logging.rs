@@ -67,6 +67,7 @@ impl Settings {
     /// non-empty `CLADEFS_LOG_FORMAT` / `CLADEFS_LOG_LEVEL` environment variables overriding the
     /// config file (board 16969).
     pub fn from_telemetry(telemetry: &cladefs_config::TelemetryConfig) -> Result<Self, String> {
+        // Unset, or not UTF-8, which no value it takes is: none.
         Self::from_telemetry_with_vars(telemetry, |name| std::env::var(name).ok())
     }
 
@@ -82,8 +83,11 @@ impl Settings {
             None | Some("" | "text") => {}
             Some("json") => settings.format = Format::Json,
             Some(other) => {
-                let source =
-                    if env_format.is_some() { "CLADEFS_LOG_FORMAT" } else { "telemetry.log_format" };
+                let source = if env_format.is_some() {
+                    "CLADEFS_LOG_FORMAT"
+                } else {
+                    "telemetry.log_format"
+                };
                 return Err(format!("{source} is text or json, not {other:?}"));
             }
         }

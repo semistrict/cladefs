@@ -13,15 +13,15 @@
 
 use crate::errno::linux_errno_to_host;
 use cladefs_lisafs_guest::wire::{
-    CreateCommon, Cursor, Dirent64, ErrorResp, Fdid, Inode, MID_CLOSE,
-    MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR,
-    MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_PREAD_SHM,
-    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS,
-    MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE,
-    MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT,
-    MID_WALK, MID_WALK_STAT, MessageLimit, Mid, MountResp, SOCK_HEADER_LEN, SetStatReq,
-    SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx,
-    WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
+    CreateCommon, Cursor, Dirent64, ErrorResp, Fdid, Inode, MID_CLOSE, MID_ERROR, MID_FALLOCATE,
+    MID_FGET_XATTR, MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS,
+    MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM,
+    MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT,
+    MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT,
+    MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK,
+    MID_WALK_STAT, MessageLimit, Mid, MountResp, SOCK_HEADER_LEN, SetStatReq, SetStatResp,
+    ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx, WALK_COMPONENT_DOES_NOT_EXIST,
+    WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
 };
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -693,10 +693,8 @@ mod tests {
         }
 
         fn push_reply(&mut self, mid: Mid, payload: &[u8]) {
-            let hdr = SockHeader {
-                payload_len: u32::try_from(payload.len()).expect("reply len"),
-                mid,
-            };
+            let hdr =
+                SockHeader { payload_len: u32::try_from(payload.len()).expect("reply len"), mid };
             self.tx.extend(hdr.encode());
             self.tx.extend(payload);
         }
@@ -771,8 +769,11 @@ mod tests {
         assert_eq!(client.rpc(MID_FSYNC, &oversized), Err(libc::EMSGSIZE));
 
         // Replies larger than the negotiated limit are refused with EIO.
-        client.stream.reply_payload_override = Some(vec![0u8; (small.bytes() as usize).saturating_add(1)]);
+        client.stream.reply_payload_override =
+            Some(vec![0u8; (small.bytes() as usize).saturating_add(1)]);
         assert_eq!(client.rpc(MID_FSYNC, &[]), Err(libc::EIO));
+        // Discard the unread oversized reply body from the mock stream before continuing.
+        client.stream.tx.clear();
 
         // Inline pwrite/pread of 4096 bytes under a 4096-byte negotiated limit must chunk below
         // 4096 so the framed payload (20 + chunk / 8 + chunk) never exceeds 4096.

@@ -1574,8 +1574,9 @@ mod daemon_discard_tests {
         dirty.insert(4096u64, vec![0x22; 4096]);
         dirty.insert(8192u64, vec![0x33; 4096]);
 
-        let err = discard_dirty_range(&mut dirty, 4096, 8192, |_, _| Err(cladefs_core::Errno::EAGAIN))
-            .expect_err("transient EAGAIN must propagate");
+        let err =
+            discard_dirty_range(&mut dirty, 4096, 8192, |_, _| Err(cladefs_core::Errno::EAGAIN))
+                .expect_err("transient EAGAIN must propagate");
         assert_eq!(err.raw_os_error(), Some(cladefs_core::Errno::EAGAIN.raw()));
         assert_eq!(dirty.get(&4096).map(Vec::as_slice), Some(&[0x22; 4096][..]));
 
