@@ -1419,7 +1419,7 @@ mod host {
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
             let mut measured = Measured::new(&test_setup.test_case);
-            let stolen = stolen::Watch::start()?;
+            let stolen = stolen::Watch::start();
             let ran = self.run(&test_setup, &mut measured);
             if let Err(err) = &ran {
                 eprintln!("{err:#}");

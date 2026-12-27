@@ -74,7 +74,7 @@ impl Counted {
             let bytes = gauges.get(&format!("cladefsd_{gauge}"));
             counts.insert(name, *bytes.with_context(|| format!("the daemon has no {gauge}"))?);
         }
-        let Ticks { user, system, stolen } = Ticks::now()?;
+        let Ticks { user, system, stolen, .. } = Ticks::now()?;
         counts.insert("system_cpu", system);
         counts.insert("busy_cpu", user + system);
         counts.insert("stolen_cpu", stolen);

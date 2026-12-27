@@ -160,17 +160,20 @@ def markdown(cases):
     return "\n".join(out) + "\n"
 
 
-def judge(cases, floors):
+def judge(cases, floors, denied=None):
     """The failures of `cases` against `floors`: each case that said no end or didn't pass, or held
-    fewer VMs than its floor."""
+    fewer VMs than its floor; and after each, what its log says of a starved host, `denied` by case."""
     failed = []
     for case, (found, _, _) in cases.items():
+        before = len(failed)
         if found is None:
             failed.append(f"{case}: said no end: it failed or never ran")
         elif found["held"] < floors.get(case, 0):
             failed.append(f"{case}: held {found['held']} VMs, fewer than its floor of {floors[case]}")
         elif not found["passed"]:
             failed.append(f"{case}: failed after it held {found['held']} VMs: its log says of what")
+        if len(failed) > before:
+            failed += [f"{case}: {said}" for said in (denied or {}).get(case, [])]
     return failed
 
 
@@ -187,15 +190,15 @@ def main(argv):
         if case not in CASES or not count.isdigit():
             parser.error(f"--floor is CASE=N, CASE one of {', '.join(CASES)}: not {given}")
         floors[case] = int(count)
-    cases, denied = {}, []
+    cases, denied = {}, {}
     for case in args.cases or RAMPS:
         logs = case_logs(args.results, case)
         lines = list(case_lines(logs[-1])) if logs else []
         steps, minutes, end = parse(lines)
-        denied += [f"{case}: {said}" for said in starved(lines)]
+        denied[case] = starved(lines)
         cases[case] = (summary(steps, end), steps, minutes)
     sys.stdout.write(markdown(cases))
-    failed = judge(cases, floors) + denied
+    failed = judge(cases, floors, denied)
     if args.json:
         args.json.write_text(json.dumps(
             {"cases": {case: {"summary": found, "steps": steps, "minutes": minutes}

@@ -86,6 +86,9 @@ class CellsPerHost(unittest.TestCase):
             "cells-per-host: cells-per-host-soak: said no end: it failed or never ran\n"
             f"cells-per-host: cells-per-host-soak: {starved}\n",
         )
+        # It fails no case of itself.
+        results = results_with({"cells-per-host-soak": LOG + f"cells-per-host: {starved}\n"})
+        self.assertEqual(cells.main(["--case", "cells-per-host-soak", str(results)]), 0)
 
     def test_a_run_fails_on_a_case_below_its_floor_or_without_an_end(self):
         results = results_with({
