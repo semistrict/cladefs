@@ -55,10 +55,6 @@ mod host {
     use std::ffi::{CString, OsStr};
     use std::path::Path;
 
-    /// Whether the daemon counts what its disks commit: a Mac's doesn't yet (board 20101), and a
-    /// counter that never moves is under any bound.
-    const COUNTED: bool = cfg!(target_os = "linux");
-
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
 RUN apk add --no-cache e2fsprogs e2fsprogs-extra
@@ -127,14 +123,14 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra
                     boot(&test_setup, &root, "raw", cell, &socket)?;
                     let before = committed()?;
                     ensure!(
-                        !COUNTED || before >= PART_LEN,
+                        before >= PART_LEN,
                         "the part's {PART_LEN} bytes were synced, and {before} counted"
                     );
                     boot(&test_setup, &root, "grow", cell, &socket)?;
                     let grown = committed()? - before;
                     eprintln!("making and growing the ext4 committed {grown} bytes");
                     ensure!(
-                        !COUNTED || (1..GROWN_TABLES / 8).contains(&grown),
+                        (1..GROWN_TABLES / 8).contains(&grown),
                         "making and growing the ext4 committed {grown} bytes: its new inode \
                          tables are {GROWN_TABLES}, of zeros"
                     );

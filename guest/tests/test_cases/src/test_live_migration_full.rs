@@ -72,8 +72,8 @@ RUN apk add --no-cache e2fsprogs util-linux
 
     const RAM_MIB: u32 = 512;
 
-    fn uds(tag: &str, name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cladefs-{tag}-{}-{name}.vsock", std::process::id()))
+    fn uds(_tag: &str, name: &str) -> PathBuf {
+        Vm::own_socket(&format!("{name}.vsock"))
     }
 
     fn listen(uds: &Path, port: u32) -> anyhow::Result<UnixListener> {

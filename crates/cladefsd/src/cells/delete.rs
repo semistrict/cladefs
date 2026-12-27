@@ -169,7 +169,8 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
     }
     let host = daemon.host.clone();
     let inspected_path = path.to_owned();
-    let named = daemon.disk_pool().and_then(|pool| pool.cell_at(path));
+    let managed = daemon.disk_pool().is_some_and(|pool| pool.disk_of(path).is_some());
+    let named = managed.then(|| DiskPool::cell_at(path)).flatten();
     let plan = blocking(move || {
         let dir_inode = local_cell::host_dir_inode(&inspected_path)
             .map_err(|err| stat_failed(&inspected_path, err))?;
@@ -362,45 +363,40 @@ async fn retire_unmade(
         }
     }
     if ephemeral {
-        let incarnation = cladefs_core::ephemeral_host::incarnation_on(&daemon.host);
-        let ending = bucket_cell::lifecycle::delete_ephemeral(bucket, cell, incarnation, holder);
+        let here = cladefs_core::host_cell::on_host(&daemon.host, path);
+        let ending = bucket_cell::lifecycle::delete_ephemeral(bucket, cell, here, holder);
         if retired(ending.await)? {
             return Ok(());
         }
     }
     log::warn!(
-        "cladefsd: unmade cell {cell} at {} is another writer's or transfer's in the bucket; \
+        "cladefsd: unmade cell {cell} at {} is another writer's in the bucket, or handed over; \
          removing its local directory without retiring its head",
         path.display()
     );
     Ok(())
 }
 
-/// Result of deleting or dropping a cell on the daemon, preserving whether the local cell
-/// directory was already unlinked even when a subsequent parent-directory sync failed (hotbed
-/// review 405 #2474, review 406 #2483).
-pub(crate) struct DeleteResult {
-    pub(crate) outcome: Result<cladefs_core::host_cell::DeleteOutcome, CellError>,
-    pub(crate) local_removed: bool,
-}
+/// How [`delete_result`] and [`drop_here_result`] went.
+type Deleted = Result<cladefs_core::host_cell::DeleteOutcome, CellError>;
 
 /// Deletes the cell at `path` on `daemon`, or the fork whose handle it is, and its branch in its
 /// bucket ([`OpenCell::delete`], [`bucket_of`]): `EBUSY` while a connection has it open.
 #[cfg(test)]
 pub(crate) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    match delete_result(daemon, path).await.outcome.map_err(|err| err.errno)? {
+    match delete_result(daemon, path).await.map_err(|err| err.errno)? {
         cladefs_core::host_cell::DeleteOutcome::Deleted => Ok(()),
         cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata => Err(Errno::ENOENT),
     }
 }
 
-/// Deletes the cell and its branch in the bucket. Callers clear managed disk-pool indices
-/// whenever the local directory was actually removed, including when a trailing parent sync
-/// failed after `rmdir` (hotbed review 405 #2474, review 406 #2483). Bucket resolution runs AFTER
+/// Deletes the cell and its branch in the bucket. The disk pool forgets
+/// the directory whenever it was actually removed, including when a trailing parent sync failed
+/// after `rmdir` (hotbed review 405 #2474, review 406 #2483). Bucket resolution runs AFTER
 /// `hold_alone` / locking the cell directory so concurrent path replacement cannot target the
 /// wrong bucket (review 862 finding 5056).
-pub(crate) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> DeleteResult {
-    delete_alone(daemon, path, Removal::Cell).await
+pub(crate) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> Deleted {
+    delete_alone(daemon, path, true).await
 }
 
 /// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in.
@@ -418,58 +414,10 @@ pub(crate) async fn bucket_of(
     }
 }
 
-/// Deletes only the local cell, leaving its branch in the bucket. Callers clear disk-pool indices
-/// whenever the local directory was actually removed, including when a trailing parent sync
-/// failed after `rmdir` (hotbed review 406 #2483).
-pub(crate) async fn drop_here_result(daemon: &Arc<Daemon>, path: PathBuf) -> DeleteResult {
-    delete_alone(daemon, path, Removal::Copy).await
-}
-
-/// What a removal of a cell's directory is to remove.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Removal {
-    /// The cell, its branch in its bucket with it (`DeleteCell`).
-    Cell,
-    /// This host's copy (`DropCell`): all there is of an ephemeral cell, whose head ends with it.
-    Copy,
-    /// The copy an accepted hand-over left at its source, whose placement was `token`'s
-    /// ([`DeleteTarget::Left`]): `ESTALE` for any other directory, left as it is.
-    Left { token: u64 },
-}
-
-impl Daemon {
-    /// Drops the copy of the persistent cell `cell` that an accepted hand-over left here, its
-    /// source, under the fencing token `token`: its commits are the target's, which uploads them,
-    /// so that here they would only ever be commits the bucket lacks, which fail a drain (board
-    /// 19949). Done once it is gone for good, and if there is none. `ESTALE`, left as it is, if
-    /// what is here is of another placement: the target's own, on the target, or one made here
-    /// since.
-    pub(crate) async fn drop_left(self: &Arc<Self>, cell: CellId, token: u64) -> Result<(), Errno> {
-        let Some(pool) = self.disk_pool() else { return Ok(()) };
-        let Some(path) = super::find_managed_cell(pool, cell).await? else {
-            return pool.gone_for_good(cell).await;
-        };
-        let another = || {
-            log::info!("cladefsd: cell {cell} is here by another placement than token {token}'s");
-            Err(Errno::ESTALE)
-        };
-        // Asked before the cell is held, which a guest of that placement may have open
-        // (`EBUSY`). What can't be read here is read again, and answered for, as it is removed.
-        let placed = host_fs::blocking_async(|| local_cell::host_token(&path)).await;
-        if placed.is_ok_and(|placed| placed.is_some_and(|placed| placed != token)) {
-            return another();
-        }
-        let dropped = delete_alone(self, path, Removal::Left { token }).await;
-        if dropped.local_removed {
-            pool.forget_cell(cell);
-        }
-        match dropped.outcome.map_err(|err| err.errno) {
-            Ok(_) | Err(Errno::ENOENT) => pool.gone_for_good(cell).await,
-            // No bucket is asked, whose own `ESTALE` this could be.
-            Err(Errno::ESTALE) => another(),
-            Err(errno) => Err(errno),
-        }
-    }
+/// Deletes only the local cell, leaving its branch in the bucket. The disk pool forgets
+/// the directory as [`delete_result`]'s does.
+pub(crate) async fn drop_here_result(daemon: &Arc<Daemon>, path: PathBuf) -> Deleted {
+    delete_alone(daemon, path, false).await
 }
 
 /// Peeks the ephemeral `CellId` of `path` (from `store`, or from `store.deleted` when resuming an
@@ -536,25 +484,15 @@ async fn hold_for_removal(
     close_kept_for_caller(daemon, hold).await?.alone(CLOSE_WAIT).await
 }
 
-/// Removes the cell directory at `path` on `daemon`, and what else of the cell `removal` says.
+/// Deletes the cell at `path` on `daemon`, and its branch in its bucket when `delete_bucket` is
+/// `true`.
 pub(super) async fn delete_alone(
     daemon: &Arc<Daemon>,
     path: PathBuf,
-    removal: Removal,
-) -> DeleteResult {
-    let delete_bucket = removal == Removal::Cell;
-    let torn = match removal {
-        // What a hand-over left was made whole.
-        Removal::Left { .. } => Ok(false),
-        Removal::Cell | Removal::Copy => torn_unmade_removed(daemon, &path, delete_bucket).await,
-    };
-    match torn {
-        Ok(false) => {}
-        Ok(true) => {
-            use cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata;
-            return DeleteResult { outcome: Ok(LocalRemovedMissingMetadata), local_removed: true };
-        }
-        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    delete_bucket: bool,
+) -> Deleted {
+    if torn_unmade_removed(daemon, &path, delete_bucket).await? {
+        return Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata);
     }
     let key = cell_dir_key(&path);
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
@@ -562,32 +500,15 @@ pub(super) async fn delete_alone(
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
     // #1953/#1957).
     let (child, taking, held) = loop {
-        let child = match peek_ephemeral_child(&path).await {
-            Ok(child) => child,
-            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-        };
-        // An ephemeral cell is no persistent one's copy: its head is not to end with it.
-        if child.is_some() && matches!(removal, Removal::Left { .. }) {
-            return DeleteResult { outcome: Err(Errno::ESTALE.into()), local_removed: false };
-        }
+        let child = peek_ephemeral_child(&path).await?;
         let taking = match child {
-            Some(c) => match crate::migration::target::taking_cancelable(daemon, c).await {
-                Ok(taking) => Some(taking),
-                Err(errno) => {
-                    return DeleteResult { outcome: Err(errno.into()), local_removed: false };
-                }
-            },
+            Some(c) => Some(crate::migration::target::taking_cancelable(daemon, c).await?),
             None => None,
         };
         let whole = delete_bucket || child.is_some();
-        let held = match hold_for_removal(daemon, &path, whole).await {
-            Ok(held) => held,
-            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-        };
-        match peek_ephemeral_child(&path).await {
-            Ok(now) if now == child => break (child, taking, held),
-            Ok(_) => {}
-            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+        let held = hold_for_removal(daemon, &path, whole).await?;
+        if peek_ephemeral_child(&path).await? == child {
+            break (child, taking, held);
         }
     };
     // One that a build before left half promoted is not refused, whatever its marker says (board
@@ -595,42 +516,32 @@ pub(super) async fn delete_alone(
     // `OpenCell::delete_on` ends the head; once it is persistent, the bucket holds every commit of
     // the cell, and a drop removes the copy alone ([`persistent_beside`]); and with no `store`, it
     // is what a removal cut short left. But a deletion is, of one whose head is persistent and whose
-    // `store` isn't: dropped here first, it is deleted wherever it is taken. So is any of an
-    // ephemeral cell being handed over, or another host's by now, as its head says.
-    let ephemeral_on_disk = match is_ephemeral_dir(&path).await {
-        Ok(ephemeral) => ephemeral,
-        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-    };
+    // `store` isn't: dropped here first, it is deleted wherever it is taken.
+    let ephemeral_on_disk = is_ephemeral_dir(&path).await?;
     let is_ephemeral = ephemeral_on_disk || taking.is_some();
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held);
+    // Offered to another host, whose move may land yet, or never: this may be all there is of its
+    // last commits. What ends its branch too ends the offer with it.
+    if !delete_bucket && !is_ephemeral {
+        crate::copies::refuse_offered(daemon, &path)?;
+    }
     // Ephemeral cells have no durable copy outside this host, so `DropCell` destroys them and must
     // end `<child>head` in the bucket just like `DeleteCell` (storage v11).
-    let ending = async {
-        // Refused where it is removed, if ephemeral ([`DeleteTarget::Left`]).
-        if matches!(removal, Removal::Left { .. }) || (!delete_bucket && !is_ephemeral) {
-            return Ok(None);
+    let bucket = match delete_bucket || is_ephemeral {
+        true => {
+            let bucket = bucket_of(daemon, &path).await?;
+            let left = match child {
+                Some(cell) if !delete_bucket => {
+                    persistent_beside(daemon, &path, &bucket, cell).await?
+                }
+                _ => false,
+            };
+            (!left).then_some(bucket)
         }
-        let bucket = bucket_of(daemon, &path).await?;
-        let left = match child {
-            Some(cell) if !delete_bucket => persistent_beside(daemon, &path, &bucket, cell).await?,
-            _ => false,
-        };
-        Ok((!left).then_some(bucket))
+        false => None,
     };
-    let bucket = match ending.await {
-        Ok(bucket) => bucket,
-        Err(errno) => {
-            let errno: Errno = errno;
-            return DeleteResult { outcome: Err(errno.into()), local_removed: false };
-        }
-    };
-    let target = match (removal, bucket.as_deref()) {
-        (Removal::Left { token }, _) => DeleteTarget::Left { token },
-        (Removal::Cell | Removal::Copy, Some(bucket)) => DeleteTarget::Bucket(Some(bucket)),
-        (Removal::Cell | Removal::Copy, None) => DeleteTarget::LocalOnly,
-    };
-    let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, target).await;
+    let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
     // Clear path-local upload interval ONLY when local directory removal succeeded (including
     // `LocalRemovedMissingMetadata` or when parent-directory sync failed after `rmdir`), NEVER
     // when a bucket-side error (such as `NoBucket` -> `ENOENT`) failed before removing the local
@@ -643,9 +554,13 @@ pub(super) async fn delete_alone(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
+        if let Some(pool) = daemon.disk_pool()
+            && let Some(cell) = DiskPool::cell_at(&path)
+        {
+            pool.forget(cell, &path);
+        }
     }
-    let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
-    DeleteResult { outcome, local_removed }
+    deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err))
 }
 
 /// Whether the cell `cell`, whose directory at `path` still says it is ephemeral, is persistent: a
@@ -711,6 +626,9 @@ async fn torn_unmade_removed(
         return Ok(false);
     }
     remove_unmade_bucket_cell(daemon, path).await?;
+    if let (Some(pool), Some(cell)) = (daemon.disk_pool(), DiskPool::cell_at(path)) {
+        pool.forget(cell, path);
+    }
     Ok(true)
 }
 

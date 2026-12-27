@@ -271,8 +271,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             );
             place_cold_cell(&crash_sock, cell, 2)?;
 
-            let uds_crash = std::env::temp_dir()
-                .join(format!("cladefs-reflink-{}-crash.vsock", std::process::id()));
+            let uds_crash = Vm::own_socket("reflink.vsock");
             let listen_path = format!("{}_{CRASH_PORT}", uds_crash.display());
             let _ = std::fs::remove_file(&listen_path);
             let listener = UnixListener::bind(&listen_path)

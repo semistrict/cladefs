@@ -79,11 +79,13 @@ pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> V
     bytes
 }
 
-/// Decodes a checkpoint's versioned appendix, checking its version against
-/// [`layout::FORMAT`] and refusing trailing bytes.
+/// Decodes a checkpoint's versioned appendix, of a version of `read`, refusing trailing bytes.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
-    let rest = layout::check_version(bytes)?;
+pub(crate) fn decode_appendix(
+    bytes: &[u8],
+    read: formats::Format,
+) -> Result<Vec<(u64, u64, u64)>, Error> {
+    let rest = layout::check_version_of(bytes, read)?;
     varint()
         .with_limit(rest.len() as u64)
         .deserialize(rest)
@@ -95,9 +97,9 @@ pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Erro
 /// straight into `Vec::with_capacity`, allowing a crafted checkpoint footer to trigger an
 /// immediate `capacity overflow` panic or OOM before MAC verification.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn decode_state(bytes: &[u8]) -> Result<State, Error> {
+fn decode_state(bytes: &[u8], read: formats::Format) -> Result<State, Error> {
     let decoded: State<std::collections::BTreeMap<ExtentId, Location>> =
-        layout::decode_versioned(bytes)?;
+        layout::decode(layout::check_version_of(bytes, read)?)?;
     Ok(decoded.placed(|extents| extents.into_iter().collect()))
 }
 
@@ -133,9 +135,20 @@ pub(crate) fn decode_under_with_key(
     bytes: &[u8],
     keys: &dyn extent_frame::Keys,
 ) -> Result<(State, extent_frame::KeyId), Error> {
+    decode_of(bytes, keys, layout::FORMAT)
+}
+
+/// [`decode_under_with_key`], of a checkpoint of the versions `read` of [`layout::FORMAT`]'s
+/// family: an older bucket's, for its converter ([`crate::upgrade`]).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decode_of(
+    bytes: &[u8],
+    keys: &dyn extent_frame::Keys,
+    read: formats::Format,
+) -> Result<(State, extent_frame::KeyId), Error> {
     let (table::Decoded { footer, entries, appendix }, auth_key) =
-        table::decode_with_key(bytes, keys, layout::FORMAT)?;
-    let mut state: State = decode_state(&footer.rest)?;
+        table::decode_with_key(bytes, keys, read)?;
+    let mut state: State = decode_state(&footer.rest, read)?;
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
             "{}: checkpoint through segment exhausted",
@@ -143,7 +156,7 @@ pub(crate) fn decode_under_with_key(
         )));
     }
     state.extents.extend(entries.into_iter().map(located));
-    let numbered = decode_appendix(&appendix)?;
+    let numbered = decode_appendix(&appendix, read)?;
     // Reuse the footer's already-interned `Arc<str>` keys for `state.lengths` so one-extent
     // segments do not allocate a second copy of every segment key (review 494 #3107): by their
     // places, as their keys name them; one built only for a segment the checkpoint names no extent
@@ -186,7 +199,7 @@ impl Table {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn decode(footer: &[u8]) -> Result<Self, Error> {
         let footer = TableFooter::decode(footer, layout::FORMAT)?;
-        let state: State = decode_state(&footer.rest)?;
+        let state: State = decode_state(&footer.rest, layout::FORMAT)?;
         if state.through == Some(u64::MAX) {
             return Err(Error::Corrupt(format!(
                 "{}: checkpoint through segment exhausted",

@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Live rounds produce disposable staging files only. The source may upload,
+//! Live rounds produce disposable files only, in a directory of their own marked `staged`, with no
+//! offer to move it by, held by its [`Scratch`] until it is done with: a sweep removes it from then
+//! on, and the next boot's what a daemon that died left. The source may upload,
 //! rewrite or unlink a file during a round. Only the closed source manifest
 //! authorizes a hand-over, including every byte reused from a live round.
 
@@ -30,12 +32,45 @@ struct Grant {
     at: Instant,
 }
 
-struct Scratch {
+/// What the target has of a cell before its source closed it.
+pub(super) struct Scratch {
     key: Key,
-    path: PathBuf,
-    have: Vec<u8>,
-    retiring: bool,
+    pub(super) path: PathBuf,
+    pub(super) disk: Arc<ManagedDisk>,
+    /// Keeps the sweep off it.
+    pub(super) hold: AloneHold,
+    /// The fingerprints of its pieces ([`index`]).
+    pub(super) have: Vec<u8>,
     at: Instant,
+}
+
+impl Scratch {
+    /// A new directory for the cell of `p`, empty but for its marker.
+    pub(super) async fn new(d: &Arc<Daemon>, p: &Plan) -> Result<Self, Status> {
+        let pool = pool(d)?;
+        let disk = pool.pick_disk().map_err(errno)?;
+        let path = DiskPool::dir_of(&disk, p.cell, p.draw_copy()).await.map_err(errno)?;
+        // Before the pool knows it: a sweep that found it first would take it for one that is gone.
+        let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
+        pool.set(p.cell, &path, CopyState::Staged);
+        let made = async {
+            aio::create_dir(&path).await.map_err(failed)?;
+            aio::sync_dir(path.parent().ok_or_else(invalid)?).await.map_err(failed)?;
+            let target = p.target_incarnation();
+            let said = HandOver { plan: p.id, swaps: None, target, digest: [0; 32] };
+            mark(d, &path, STAGED, said).await
+        };
+        match made.await {
+            Ok(()) => {
+                let (key, have, at) = (p.live, Vec::new(), Instant::now());
+                Ok(Self { key, path, disk, hold, have, at })
+            }
+            Err(err) => {
+                discard(d, p.cell, &path).await;
+                Err(err)
+            }
+        }
+    }
 }
 
 pub(super) fn key(plan: &CellHandover) -> Key {
@@ -55,12 +90,12 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    finish_pending_install(d, p.cell).await.map_err(errno)?;
     let h = held(&b, p.cell).await?.head;
-    if h.transfer.is_some() || !p.at_source(&h) || (p.ephemeral() && h.end != 0) {
+    if !p.at_source(&h) {
         return Err(stale());
     }
-    refuse_given_up(&cells::managed_cell_dir(pool(d)?, p.cell).await.map_err(errno)?).await?;
+    let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
+    refuse_half_promoted(&path).await?;
     let grant = Grant {
         key: p.live,
         mode: p.mode,
@@ -87,83 +122,56 @@ pub(super) fn authorized(
 }
 
 // Revoke while a read is acquiring its hold or blocked on the wire.
-// Wait for the matching holds to drop before the manager reopens a writer.
+// Wait for the matching hold to drop before the manager reopens a writer.
 pub(super) async fn revoke(d: &Daemon, plan: &Plan) {
-    let revoked = {
+    let stopping = {
         let mut grants = d.migrations.pre_copy.grants.lock().unwrap();
-        match grants.get(&plan.cell).is_some_and(|g| g.key == plan.live) {
-            true => grants.remove(&plan.cell),
-            false => None,
+        match grants.get(&plan.cell) {
+            Some(grant) if grant.key == plan.live => grants.remove(&plan.cell),
+            _ => None,
         }
     };
-    if let Some(grant) = revoked {
-        grant.stop.send_replace(());
-        grant.stop.closed().await;
+    if let Some(Grant { stop, .. }) = stopping {
+        stop.send_replace(());
+        stop.closed().await;
     }
 }
 
 // The cell's taking lock serializes rounds with acceptance, cancellation and expiry.
-// A daemon restart reaps .staging-* before serving. Only a fully validated final
-// image may become .handover-*, which survives a restart after acceptance.
-pub(super) fn scratch(d: &Daemon, cell: CellId, key: Key) -> Option<PathBuf> {
-    d.migrations
-        .pre_copy
-        .scratch
-        .lock()
-        .unwrap()
-        .get(&cell)
-        .filter(|s| !s.retiring && s.key == key)
-        .map(|s| s.path.clone())
+/// Takes what a live copy of `cell` by the plan of `key` brought: whoever has it now removes it,
+/// moves it, or puts it back.
+pub(super) fn take(d: &Daemon, cell: CellId, key: Key) -> Option<Scratch> {
+    let mut scratch = d.migrations.pre_copy.scratch.lock().unwrap();
+    scratch.get(&cell).filter(|s| s.key == key)?;
+    scratch.remove(&cell)
 }
 
-// Scratch is never an owned cell. Removing it must not create a durable
-// cell-deletion marker. An interrupted removal is eligible only for cleanup.
-pub(super) async fn discard(d: &Daemon, path: &Path) -> Result<(), Status> {
-    if aio::exists(path).await.map_err(failed)? {
-        host_fs::blocking_async(|| local_cell::remove_dir_all_on(d.host.local(), path))
-            .await
-            .map_err(failed)?;
+/// Whether the directory at `path` is one a live copy of `cell` has.
+pub(super) fn has(d: &Daemon, cell: CellId, path: &Path) -> bool {
+    d.migrations.pre_copy.scratch.lock().unwrap().get(&cell).is_some_and(|s| s.path == path)
+}
+
+async fn forget(d: &Daemon, cell: CellId, key: Key) {
+    if let Some(scratch) = take(d, cell, key) {
+        discard(d, cell, &scratch.path).await;
     }
-    Ok(())
-}
-
-/// Goes on trying to [`discard`] `path`, which failed with `err`: a copy that no round of
-/// pre-copy knows, so that no [`forget`] comes for it (board 19734).
-pub(super) fn discard_later(d: &Arc<Daemon>, path: &Path, err: &Status) {
-    let discarding = path.to_owned();
-    cells::clear_later(d, path.display().to_string(), err.to_string(), move |d| {
-        let path = discarding.clone();
-        async move { discard(&d, &path).await.map_err(|err| err.to_string()) }
-    });
-}
-
-pub(super) async fn forget(d: &Daemon, cell: CellId, key: Key) -> Result<(), Status> {
-    let state = &d.migrations.pre_copy;
-    let path = {
-        let mut scratch = state.scratch.lock().unwrap();
-        let Some(s) = scratch.get_mut(&cell).filter(|s| s.key == key) else {
-            return Ok(());
-        };
-        s.retiring = true;
-        s.have = Vec::new();
-        s.path.clone()
-    };
-    discard(d, &path).await?;
-    state.scratch.lock().unwrap().remove(&cell);
-    Ok(())
 }
 
 // Cancel before quiescence without touching the source head or fencing its uploader.
 pub(crate) async fn cancel(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
-    let p = Plan::decode(req.as_ref())?;
-    revoke(d, &p).await;
+    cancel_plan(d, &Plan::decode(req.as_ref())?).await;
+    Ok(())
+}
+
+pub(super) async fn cancel_plan(d: &Arc<Daemon>, p: &Plan) {
+    revoke(d, p).await;
     let stop = d.migrations.pre_copy.pulls.lock().unwrap().get(&p.live).cloned();
     if let Some(stop) = stop {
         stop.send_replace(());
         stop.closed().await;
     }
     let _taking = target::taking(d, p.cell).await;
-    forget(d, p.cell, p.live).await
+    forget(d, p.cell, p.live).await;
 }
 
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
@@ -174,19 +182,15 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, s)| s.retiring || s.at.elapsed() >= idle)
+        .filter(|(_, s)| s.at.elapsed() >= idle)
         .map(|(c, s)| (*c, s.key))
         .collect();
     for (cell, key) in expired {
         let _taking = target::taking(d, cell).await;
-        let expired = state
-            .scratch
-            .lock()
-            .unwrap()
-            .get(&cell)
-            .is_some_and(|s| s.retiring || s.at.elapsed() >= idle);
-        if expired && let Err(err) = forget(d, cell, key).await {
-            log::warn!("cladefsd: retrying live copy cleanup for {cell:?} later: {err}");
+        let expired =
+            state.scratch.lock().unwrap().get(&cell).is_some_and(|s| s.at.elapsed() >= idle);
+        if expired {
+            forget(d, cell, key).await;
         }
     }
 }
@@ -222,12 +226,52 @@ pub(crate) async fn pre_copy(
         };
         slot.insert(signal);
     }
-    let pull = Pull { daemon: d.clone(), key: p.live };
+    let running = Pull { daemon: d.clone(), key: p.live };
     target::to_the_end(d, async move {
-        let d = &pull.daemon;
+        let d = &running.daemon;
         let mut result = PreCopyCellHandoverResponse::default();
         for round in 1..=req.max_rounds {
-            let counts = one_round(d, &p, &req.peer, &mut stop).await?;
+            let counts = {
+                let _taking = target::taking(d, p.cell).await;
+                if stop.has_changed().map_err(|_| stale())? {
+                    return Err(stale());
+                }
+                let _reservation = pool(d)?.reserve_cell(p.cell).map_err(errno)?;
+                refuse_a_cell_here(&pool(d)?.copies(p.cell)).await?;
+                let state = &d.migrations.pre_copy;
+                let other = state.scratch.lock().unwrap().get(&p.cell).map(|s| s.key);
+                if let Some(key) = other.filter(|&key| key != p.live) {
+                    forget(d, p.cell, key).await;
+                }
+                let mut scratch = match take(d, p.cell, p.live) {
+                    Some(scratch) => scratch,
+                    None => Scratch::new(d, &p).await?,
+                };
+                let have = std::mem::take(&mut scratch.have);
+                let round = async {
+                    let into = (scratch.path.as_path(), have);
+                    let pulled = pull(d, &p, &req.peer, None, into).await?;
+                    // The next round's, computed while the VM still runs, never on the cutover path.
+                    Ok((pulled, index(d, &scratch.path).await?))
+                };
+                let pulled = tokio::select! {
+                    biased;
+                    _ = stop.changed() => Err(stale()),
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => Err(Status::deadline_exceeded("live copy")),
+                    result = round => result,
+                };
+                match pulled {
+                    Ok((counts, have)) => {
+                        (scratch.have, scratch.at) = (have, Instant::now());
+                        state.scratch.lock().unwrap().insert(p.cell, scratch);
+                        counts
+                    }
+                    Err(err) => {
+                        discard(d, p.cell, &scratch.path).await;
+                        return Err(err);
+                    }
+                }
+            };
             super::count(&super::COUNTS.rounds, 1);
             result.rounds = round;
             result.transferred_bytes += counts.sent;
@@ -242,87 +286,16 @@ pub(crate) async fn pre_copy(
     .await
 }
 
-/// Copies what the cell's scratch lacks of it, open at `peer`.
-async fn one_round(
-    d: &Arc<Daemon>,
-    p: &Plan,
-    peer: &str,
-    stop: &mut watch::Receiver<()>,
-) -> Result<Counts, Status> {
-    let _taking = target::taking(d, p.cell).await;
-    if stop.has_changed().map_err(|_| stale())? {
-        return Err(stale());
-    }
-    let _reservation = every_disk(d)?.reserve_cell(p.cell).map_err(errno)?;
-    if p.ephemeral() && cells::find_managed_cell(pool(d)?, p.cell).await.map_err(errno)?.is_some() {
-        let b = daemon_bucket_on(d).map_err(errno)?;
-        let h = held(&b, p.cell).await?.head;
-        if h.transfer.is_none() && p.at_source(&h) {
-            remove_ephemeral_copy(d, p.cell).await?;
-        }
-    }
-    let install = Install::locate(d, p, None).await?;
-    if aio::exists(&install.stage.installed()).await.map_err(failed)?
-        || aio::exists(&install.stage.path()).await.map_err(failed)?
-    {
-        return Err(stale());
-    }
-    let state = &d.migrations.pre_copy;
-    let old = state
-        .scratch
-        .lock()
-        .unwrap()
-        .get(&p.cell)
-        .filter(|s| s.retiring || s.key != p.live)
-        .map(|s| s.key);
-    if let Some(key) = old {
-        forget(d, p.cell, key).await?;
-    }
-    let tmp = match scratch(d, p.cell, p.live) {
-        Some(tmp) => tmp,
-        None => {
-            let tmp =
-                DiskPool::staging_path(&install.stage.disk, p.cell.tenant).await.map_err(errno)?;
-            aio::create_dir(&tmp).await.map_err(failed)?;
-            state.scratch.lock().unwrap().insert(
-                p.cell,
-                Scratch {
-                    key: p.live,
-                    path: tmp.clone(),
-                    have: Vec::new(),
-                    retiring: false,
-                    at: Instant::now(),
-                },
-            );
-            tmp
-        }
-    };
-    let pulled = tokio::select! {
-        biased;
-        _ = stop.changed() => Err(stale()),
-        _ = tokio::time::sleep(Duration::from_secs(300)) => {
-            Err(Status::deadline_exceeded("live copy"))
-        }
-        result = install.pull(d, p, peer, None, &tmp) => result,
-    };
-    match pulled {
-        Ok(counts) => {
-            if let Some(s) = state.scratch.lock().unwrap().get_mut(&p.cell) {
-                s.at = Instant::now();
-            }
-            Ok(counts)
-        }
-        Err(err) => {
-            forget(d, p.cell, p.live).await?;
-            Err(err)
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Counts {
     pub(super) sent: u64,
     pub(super) reused: u64,
+}
+impl Counts {
+    pub(super) fn add(&mut self, other: Self) {
+        self.sent += other.sent;
+        self.reused += other.reused;
+    }
 }
 
 // Bind saved bytes to their exact location. File length is deliberately absent:
@@ -361,21 +334,8 @@ impl Have {
     }
 }
 
-// Move the previous round's index directly into the request. Compute the
-// next one while the VM is still running, never on the cutover path.
-pub(super) fn hints(d: &Daemon, cell: CellId, key: Key) -> Vec<u8> {
-    d.migrations
-        .pre_copy
-        .scratch
-        .lock()
-        .unwrap()
-        .get_mut(&cell)
-        .filter(|s| !s.retiring && s.key == key)
-        .map(|s| std::mem::take(&mut s.have))
-        .unwrap_or_default()
-}
-
-pub(super) async fn index(d: &Daemon, cell: CellId, root: &Path) -> Result<(), Status> {
+/// The fingerprints of the pieces at `root`, within the budget all live copies share.
+async fn index(d: &Daemon, root: &Path) -> Result<Vec<u8>, Status> {
     let mut keys = Vec::new();
     for (path, len) in files(root).await.map_err(failed)? {
         let full = root.join(&path);
@@ -390,13 +350,12 @@ pub(super) async fn index(d: &Daemon, cell: CellId, root: &Path) -> Result<(), S
             keys.extend_from_slice(&fingerprint(&path, offset, &bytes));
         }
     }
-    let mut scratch = d.migrations.pre_copy.scratch.lock().unwrap();
+    let scratch = d.migrations.pre_copy.scratch.lock().unwrap();
     let held = scratch.values().map(|s| s.have.len()).sum::<usize>();
     if held + keys.len() > 32 << 20 {
         return Err(Status::resource_exhausted("live copy fingerprint budget"));
     }
-    scratch.get_mut(&cell).ok_or_else(stale)?.have = keys;
-    Ok(())
+    Ok(keys)
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]

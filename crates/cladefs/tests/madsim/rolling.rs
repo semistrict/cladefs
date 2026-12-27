@@ -9,14 +9,16 @@
 //! it.
 
 use super::post_copy::{
-    abort_of, export_ram, final_cell_path, host_incarnation, left, made_cell, placing_quiesced,
-    receive_ram, received, rehoming, serving,
+    abort_of, export_ram, host_incarnation, left, made_cell, placing, receive_ram, received,
+    rehoming, serving,
 };
+use super::sim::cluster::dirs_of;
+use super::wal::opened;
 use super::*;
 use bucket_cell::faults::Odds;
 use cladefs::cladefsd::control::proto::{
     CellHandover, CellKind, FsyncLevel, QuiesceCellHandoverRequest, QuiesceCellHandoverResponse,
-    ReceiveCellHandoverRequest, StartCellHandoverRequest,
+    ReceiveCellHandoverRequest, StartCellHandoverRequest, StartCellHandoverResponse,
 };
 use futures::future::join_all;
 use madsim::rand::Rng as _;
@@ -68,8 +70,7 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
     let writing = node.spawn(async move {
         let (cell, tag) = (disk.cell, disk.tag);
         let g = guest().await;
-        // Refused, to be asked again, while the disk's backup peer can't be reached.
-        assert!(super::wal::open_cell_retrying(&g, cell).await, "host {host}: {cell} never opens");
+        opened(|| g.open_cell(cladefs::CellId { tenant: 0, id: cell })).await;
         for &sequence in &disk.written {
             let read = g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await.unwrap();
             assert!(read == block_of(tag, sequence), "host {host}: {cell}/{sequence} differs");
@@ -117,9 +118,9 @@ async fn started(
         let starting = async move { connect(from).await.start_cell_handover(request).await };
         match manager.spawn(starting).await.unwrap() {
             Ok(started) => {
-                let digests = started.into_inner().digests;
+                let StartCellHandoverResponse { digests, offers } = started.into_inner();
                 let (plan, peer) = (Some(plan.clone()), peer(from).to_string());
-                return ReceiveCellHandoverRequest { plan, peer, digests };
+                return ReceiveCellHandoverRequest { plan, peer, digests, offers };
             }
             Err(err) => {
                 assert!(err.message().contains("another writer took the cell"), "{err}");
@@ -149,7 +150,7 @@ async fn moved(
         let Paused { disk, barrier } = guest.paused().await;
         plans.push(match disk.ephemeral {
             true => rehoming(from, disk.cell, incarnations),
-            false => placing_quiesced(from, disk.cell, (token(from), token(to)), &barrier),
+            false => placing(from, disk.cell, (token(from), token(to)), &barrier),
         });
         disks.push(disk);
     }
@@ -201,27 +202,27 @@ async fn stopped(node: &NodeHandle, host: u8) {
 async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
     let (bucket, faults) = world();
     faults.set(Odds::NONE);
-    let (mut nodes, roots) = hosts_keeping(HOSTS, &bucket, Kept::ephemeral(HOSTS));
+    let (mut nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::ephemeral(HOSTS));
     let manager = manager();
     let mut guests = Vec::new();
-    let mut persistent = Vec::new();
+    let mut cells = Vec::new();
     for (tag, level) in [(1, FsyncLevel::Ordered), (2, FsyncLevel::Wal)] {
         let cell = made_cell(&manager, CellKind::Disk, level).await;
-        persistent.push(cell);
+        cells.push(cell);
         let disk = Disk { cell, ephemeral: false, tag, written: Vec::new() };
         guests.push(resumed(&nodes[0], 1, disk).await);
     }
     let (_, cell) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    cells.push(cell);
     let disk = Disk { cell, ephemeral: true, tag: 3, written: Vec::new() };
     guests.push(resumed(&nodes[0], 1, disk).await);
 
     for host in 1..HOSTS {
         guests = moved(&mut nodes, &manager, host, guests).await;
         let node = &nodes[usize::from(host) - 1];
-        for &cell in &persistent {
-            let left = final_cell_path(&roots[usize::from(host) - 1], cell);
-            let left = node.spawn(async move { host_fs::aio::exists(&left).await.unwrap() });
-            assert!(!left.await.unwrap(), "host {host} kept its copy of {cell}");
+        for &cell in &cells {
+            let left = dirs_of(node.id(), cladefs::CellId { tenant: 0, id: cell });
+            assert_eq!(left, Vec::<PathBuf>::new(), "host {host} kept its copy of {cell}");
         }
         stopped(node, host).await;
     }

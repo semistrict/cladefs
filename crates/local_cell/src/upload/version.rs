@@ -230,7 +230,7 @@ impl VersionSource {
         child: Child,
         kind: bucket_cell::cell::Kind,
         mut inheriting: keys::Inheriting,
-        incarnation: u64,
+        on: lifecycle::OnHost,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
         failing!("upload::forked_ephemeral");
         let at = &self.at;
@@ -247,13 +247,15 @@ impl VersionSource {
             at.origin,
             (child.owner, Some(&mut inheriting)),
             kind,
-            (incarnation, keys::Parents::Held(&sealing)),
+            (on, keys::Parents::Held(&sealing)),
             hint,
         );
         let head = match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
-            Ok(head) => head,
+            Ok(head) if head.copy == Some(on.copy) => head,
+            // Made before, by a call whose answer was lost, in another directory.
+            Ok(_) => return Err(bucket_cell::Error::Stale.into()),
         };
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         let keys = EphemeralKeys {

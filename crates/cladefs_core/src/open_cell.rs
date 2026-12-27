@@ -29,7 +29,7 @@ mod opening;
 #[cfg(test)]
 mod tests;
 
-pub use opening::{ArenaChoice, InspectedCell, Opening, given_up};
+pub use opening::{ArenaChoice, InspectedCell, Opening, half_promoted};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;

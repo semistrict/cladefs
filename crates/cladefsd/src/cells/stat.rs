@@ -29,8 +29,10 @@ pub(crate) async fn place(
     token: u64,
     placing: Placing,
 ) -> Result<bucket_cell::layout::Fsync, CellError> {
+    // Which a hand-over's offer of the cell holds too.
     let _held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let host = daemon.host.clone();
+    crate::copies::refuse_offered(daemon, &path)?;
     if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
         return Err(Errno::EBUSY.into());
     }

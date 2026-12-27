@@ -3505,8 +3505,8 @@ mod linux_main {
         /// be settled later ([`Mover::settle`]).
         fn hand_over(&self, moving: &str) -> Option<bool> {
             let received = Self::ask(&self.src, "start", moving)
-                .and_then(|started| Self::ask(&self.dst, "receive", &started));
-            // Asked of one received too, whose source must not take it back.
+                .and_then(|offered| Self::ask(&self.dst, "receive", &offered));
+            // Told either way: it takes the cell back, or drops what is left of it.
             let settled = self.settle(moving);
             if received.is_some() {
                 if settled == Some(false) {

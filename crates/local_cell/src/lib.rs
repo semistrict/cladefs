@@ -218,7 +218,7 @@ pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
     NoSpace, NotQuiescent, Opening, Options, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering,
-    Relocated, Relocating, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write,
+    Relocated, Relocating, SpentExtent, TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write,
     WriteBehind, WriteCommitPhase, WriteCommitResult,
 };
 pub use dir::{
@@ -238,7 +238,7 @@ pub use framing::{
 #[cfg(not(madsim))]
 pub use host::create_host_with;
 pub use host::{
-    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, PlacedLater,
+    DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, PlacedLater,
     RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell,
     UnmadeDescription, UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir,
     create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
@@ -249,7 +249,7 @@ pub use host::{
     left_unmade_with_ownership_on, live_meta_host, local_removed_despite_error, made_host_on,
     mark_unmade_owned_head_on, place, place_host_local_on, place_host_local_with_hint_on,
     place_host_on, place_open_cell, preserve_created_unmade_with_store_on, remove_cell_dir_on,
-    remove_dir_all_on, remove_empty_cell_dir_on, remove_local_checkpoint_host,
+    remove_dir_all_on, remove_empty_cell_dir_on, remove_left_dir_on,
     remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
     unmade_description_host, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
 };

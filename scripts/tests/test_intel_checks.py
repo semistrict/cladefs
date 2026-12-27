@@ -256,7 +256,10 @@ class TestCpu(unittest.TestCase):
             scripts = Path(tmp) / "scripts"
             scripts.mkdir()
             for name, text in (("test-cpu.sh", (SCRIPTS / "test-cpu.sh").read_text()), ("test.sh", TEST_SH),
-                               ("sudo", '#!/bin/sh\nshift\nexec "$@"\n')):
+                               ("sudo", '#!/bin/sh\nshift\nexec "$@"\n'),
+                               # Board 20333: isolate from hotbed's bazel wrapper, which makes
+                               # bazel_cpus() source .hotbed/build-resources.sh absent from tmp.
+                               ("bazel", '#!/bin/sh\nexit 0\n')):
                 (scripts / name).write_text(text)
                 (scripts / name).chmod(0o755)
             (Path(tmp) / "cpuinfo").write_text("vendor_id\t: GenuineIntel\n")

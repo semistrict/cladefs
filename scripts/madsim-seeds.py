@@ -8,8 +8,9 @@ native on macOS), then runs each test in an isolated subprocess per seed: the
 regression seeds first (crates/cladefs/tests/madsim-seeds, TASK-685.8), then COUNT fresh ones from
 FIRST. The first fresh seed runs twice, its runs compared (`MADSIM_TEST_CHECK_DETERMINISM`): a
 seed that does not replay is a failure as any other, as a simulation whose seed doesn't decide it
-finds nothing it can show again (board 7583). Then `cold_base::*` once, and the rule searches,
-`*_needs_*`, once: each runs its own seeds (board 14565).
+finds nothing it can show again (board 7583). Then once what the run's seed changes nothing of:
+`cold_base::*`, and the replay of the simulator's corpus, whose schedules each have a seed of their
+own. And the rule searches, `*_needs_*`, once: each runs its own seeds (board 14565).
 
 Every seed runs, whatever an earlier one found, all its tests. A failure
 crates/cladefs/tests/madsim-known lists, an open bug's, by its test and the start of its panic's
@@ -52,11 +53,16 @@ TARGETS = (
     ("cladefs::madsim", "//crates/cladefs:madsim_test"),
 )
 
-# Phase test-name selectors: deterministic `cold_base::*` scenarios run once, `*_needs_*` rule
-# searches run their own seeds once, and every other test runs for each seed.
+# Phase test-name selectors: the tests of `ONCE_PREFIXES` run once, `*_needs_*` rule searches run
+# their own seeds once, and every other test runs for each seed.
 SIMULATED = "simulated"
-COLD_BASE = "cold_base"
+ONCE = "once"
 SEARCHES = "searches"
+
+# The tests that do the same whatever MADSIM_TEST_SEED is: the scenarios of `cold_base`, and the
+# simulator's corpus, whose every schedule carries its seed, replayed and mutated from a fixed one.
+# The replay grows with what the corpus aims at, and set the pace of each seed: 22 of its 26 s.
+ONCE_PREFIXES = ("cold_base::", "sim_corpus_", "sim_coverage_guided_")
 
 # Flags that select a subset of tests or stop a run early are refused: each phase selects its own
 # tests and every one must run (reviews 747, 749, 750).
@@ -252,12 +258,12 @@ def list_tests(binaries):
 
 
 def select_tests(discovered, selection):
-    """Filters `discovered` tests for `SIMULATED`, `COLD_BASE`, or `SEARCHES`."""
+    """Filters `discovered` tests for `SIMULATED`, `ONCE`, or `SEARCHES`."""
     if selection == SIMULATED:
         return [item for item in discovered
-                if "_needs_" not in item[2] and not item[2].startswith("cold_base::")]
-    if selection == COLD_BASE:
-        return [item for item in discovered if item[2].startswith("cold_base::")]
+                if "_needs_" not in item[2] and not item[2].startswith(ONCE_PREFIXES)]
+    if selection == ONCE:
+        return [item for item in discovered if item[2].startswith(ONCE_PREFIXES)]
     if selection == SEARCHES:
         return [item for item in discovered if "_needs_" in item[2]]
     raise ValueError(f"unknown selection: {selection!r}")
@@ -518,7 +524,7 @@ def main(argv):
                         default=int(os.environ.get("CLADEFS_MADSIM_JOBS") or (os.cpu_count() or 4)),
                         help="parallel test subprocesses per phase")
     parser.add_argument("--timeout", type=int, default=TEST_TIMEOUT_SECS,
-                        help="per-test timeout in seconds for seed and cold_base phases")
+                        help="per-test timeout in seconds for all but the rule searches")
     parser.add_argument("--search-timeout", type=int, default=SEARCH_TIMEOUT_SECS,
                         help="per-test timeout in seconds for `*_needs_*` rule searches")
     parser.add_argument("--no-fail-fast", action="store_true",
@@ -560,13 +566,13 @@ def main(argv):
             seeds.append(seed)
     checked = seeds.index(options.first) if options.count > 0 and options.first in seeds else None
 
-    cold_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
+    once_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
     phases = [
         (seed, at == checked, SIMULATED,
          target_by_seed[seed] if options.targeted_regressions else None)
         for at, seed in enumerate(seeds)
     ]
-    phases.append((cold_seed, False, COLD_BASE, None))
+    phases.append((once_seed, False, ONCE, None))
     if not options.no_searches:
         phases.append((None, False, SEARCHES, None))
     if shard is not None:
@@ -589,11 +595,11 @@ def main(argv):
     discovered = list_tests(binaries)
     by_selection = {
         SIMULATED: select_tests(discovered, SIMULATED),
-        COLD_BASE: select_tests(discovered, COLD_BASE),
+        ONCE: select_tests(discovered, ONCE),
         SEARCHES: select_tests(discovered, SEARCHES),
     }
     by_name = {}
-    for item in (*by_selection[SIMULATED], *by_selection[COLD_BASE]):
+    for item in (*by_selection[SIMULATED], *by_selection[ONCE]):
         by_name.setdefault(item[2], []).append(item)
 
     phase_runs = []
@@ -614,7 +620,7 @@ def main(argv):
             tests = by_selection[selection]
         phase_timeout = options.search_timeout if selection == SEARCHES else options.timeout
         where = "rule searches" if seed is None else (
-            f"cold_base (seed {seed})" if selection == COLD_BASE else f"seed {seed}"
+            f"tests run once (seed {seed})" if selection == ONCE else f"seed {seed}"
         )
         phase_runs.append((seed, is_checked, tests, phase_timeout))
         phase_labels.append(where)
