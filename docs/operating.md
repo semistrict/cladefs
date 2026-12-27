@@ -105,6 +105,8 @@ Key release build properties:
 
 - **Allocator (`mimalloc`):** `musl`'s default `mallocng` allocator contends heavily under multi-threaded allocation; `musl` builds use `mimalloc` as `#[global_allocator]` with runtime OS page-size detection (one `aarch64-unknown-linux-musl` binary runs on both 4 KiB and 16 KiB kernels).
   At startup, `cladefsd::memory::return_large_allocations()` tunes `mimalloc` so freed segment buffers and 1 MiB parts return to the OS promptly (`RssAnon` stays within its budget).
+  The allocator asks for no transparent huge pages (`no_thp`): with them it gives back only what is free of a whole 2 MiB, and the daemon holds about twice the memory.
+  Only the daemon's page cache asks for them, so leave the host's `/sys/kernel/mm/transparent_hugepage/enabled` at `madvise`, and each `hugepages-*/enabled` beside it at `inherit` or `madvise`; on a host kernel older than 6.18, `always` in any of them puts the allocator's memory in huge pages too.
 - **Static ELF + `.debug_line`:** Release builds keep line-table debuginfo (`-Cdebuginfo=1`, unstripped, zlib-compressed debug sections via `crates/cladefs/build.rs` and `crates/bucket_cell/build.rs`), panic unwinding (so a cell panic halts that cell cleanly), overflow checks, and frame pointers (`-Cforce-frame-pointers=yes` for `perf` and `/z/pprof`; `crates/cladefs_core/build/stamp.rs` refuses a release build without frame pointers or with test features such as `testing` or `tests-kms`).
   `scripts/build-musl.sh` verifies with `readelf` that each binary has no `PT_INTERP` or `DT_NEEDED` and retains `.debug_line`.
 - **Verification:** `cladefsctl --version` and `cladefsd_build_info{commit}` report the commit with no `-dirty` suffix; `readelf -S` lists `.debug_line`; `ldd` reports `not a dynamic executable` (or `statically linked`).
@@ -401,9 +403,13 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
-A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host of a build before 2026-12-25 reads off it.
+A backup peer holds at most 1 GiB of a cell that object storage lacks, once the bucket is at storage version 14.
+Before that it holds at most 256 MiB, as much as a replacement host of a build before 2026-12-25 reads off it.
 Later builds read any amount, a record at a time, onto the replacement host's disk.
-A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where such a host could not take it over.
+A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead.
+What a peer holds counts against its disk's `cap`, but never takes the disk's `headroom`, which is left to the peer's own cells.
+It does make the tenants' weighted shares smaller while the disk is under pressure, so that a tenant past its share is refused writes sooner.
+A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for 1 GiB for each cell that may be that far behind at once.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 

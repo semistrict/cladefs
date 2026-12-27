@@ -3783,3 +3783,95 @@ fn fdisk_discards_past_the_cap_wait_for_a_commit() {
     shadow.verify_cold_restored(session.peer.pmem_base(), session.attached_size, "a-large-trim");
     session.detach_and_verify(&daemon, disk_cell);
 }
+
+/// A discard of what holds nothing is answered at once (board 20178), and no other is: not of a page
+/// written and not committed, nor of one committed, in this session or before it. This guest may
+/// leave one discard uncommitted, and has, so that a discard that has anything to do is refused.
+#[test]
+fn fdisk_discards_of_nothing_are_told_from_all_others() {
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let root = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let daemon = TestDaemon::start_cold(root.path(), "discard-nothing");
+    let disk_cell = daemon.create_cell(0, WINDOW_LEN, CellKind::Disk, Some(1));
+    let shadow = ShadowDisk::new(WINDOW_LEN);
+    let attach = |daemon: &TestDaemon, name: &str| {
+        let session_dir = root.path().join(name);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let limits = Limits { disk_pending_discards: 1, ..limits(16 << 20, Budget::host()) };
+        AttachedSession::attach_with_limits(daemon, disk_cell, limits, &session_dir, None)
+    };
+    // Pages 5 MiB apart, `spent` for the discard kept. A store to a page may bring in a huge one,
+    // whose other pages are as if written too: nothing is surely held only that far from any.
+    let [spent, before, now, written, last] = [1, 6, 11, 16, 21].map(|mib| (mib << 20) + 8 * ps);
+
+    // Discards of nothing, between `data`, the pages holding any, and of ranges with one in them.
+    let check = |session: &AttachedSession, data: &[u64], ctx: &str| {
+        let base = session.peer.pmem_base();
+        let discard = |range: Range<u64>| {
+            shadow.discard(range.start, range.end - range.start, |at, len| {
+                session.stream.lock().unwrap().discard(at, len)
+            })
+        };
+        discard(spent..spent + ps).unwrap_or_else(|err| panic!("{ctx}: the one kept: {err:?}"));
+        let mut from = spent + THP_BYTES;
+        for &page in data {
+            let nothing = from..page - THP_BYTES;
+            discard(nothing.clone()).unwrap_or_else(|err| {
+                panic!("{ctx}: {nothing:#x?} holds nothing, and its discard: {err:?}")
+            });
+            for something in
+                [page..page + ps, from..page + ps, page..page + 9 * ps, from..WINDOW_LEN]
+            {
+                assert_eq!(
+                    discard(something.clone()),
+                    Err(Errno::EAGAIN),
+                    "{ctx}: {something:#x?} holds the page at {page:#x}",
+                );
+            }
+            from = page + THP_BYTES;
+        }
+        discard(from..WINDOW_LEN).unwrap_or_else(|err| panic!("{ctx}: the rest: {err:?}"));
+        shadow.read_and_verify_live(base, 0, WINDOW_LEN, ctx);
+    };
+    let write = |session: &AttachedSession, page: u64| {
+        shadow.write_live(session.peer.pmem_base(), page, &[page as u8 | 1; 64]);
+    };
+    let commit = |session: &AttachedSession, uploaded: bool| {
+        shadow
+            .commit_full(|| session.stream.lock().unwrap().commit_full(uploaded))
+            .expect("a full commit");
+    };
+
+    let session = attach(&daemon, "fresh");
+    [spent, before].iter().for_each(|&page| write(&session, page));
+    commit(&session, false);
+    write(&session, written);
+    check(&session, &[before, written], "one committed, one only written");
+    [spent, now].iter().for_each(|&page| write(&session, page));
+    commit(&session, true);
+    check(&session, &[before, now, written], "all committed");
+    write(&session, spent);
+    commit(&session, true);
+    session.detach_and_verify(&daemon, disk_cell);
+    drop(daemon);
+
+    // Its image not read yet: where it may hold something, a discard may be refused of nothing, and
+    // never taken of something. Reading its pages reads the image's map of them.
+    let daemon = TestDaemon::start_cold(root.path(), "discard-nothing-cold");
+    assert_eq!(daemon.create_cell(disk_cell.id, WINDOW_LEN, CellKind::Disk, Some(2)), disk_cell);
+    let session = attach(&daemon, "cold");
+    let ask = |at: u64| session.stream.lock().unwrap().discard(at, ps);
+    ask(spent).expect("the one discard kept, of a cold disk");
+    for page in [before, now, written] {
+        assert_eq!(ask(page), Err(Errno::EAGAIN), "{page:#x} of a cold disk");
+    }
+    shadow.discard(spent, ps, |_, _| Ok(())).unwrap();
+    shadow.read_and_verify_live(session.peer.pmem_base(), 0, WINDOW_LEN, "cold");
+    write(&session, spent);
+    write(&session, last);
+    commit(&session, true);
+    check(&session, &[before, now, written, last], "attached again");
+    session.detach_and_verify(&daemon, disk_cell);
+}
