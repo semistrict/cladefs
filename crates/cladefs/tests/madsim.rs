@@ -130,6 +130,12 @@ fn hosts_keeping(
     sim::cluster::hosts_keeping(count, bucket, kept)
 }
 
+/// The directory of `cell`, of tenant 0, on the host with its files at `root`.
+fn directory_of(root: &Path, cell: u64) -> PathBuf {
+    let [tenant, cell] = [0, cell].map(|id| base32_id::Padded(id).to_string());
+    root.join("cells").join(tenant).join(cell)
+}
+
 /// A guest of this host's daemon, once it serves.
 async fn guest() -> cladefs::cladefsd::guest::Guest {
     let daemon = loop {

@@ -7,8 +7,9 @@
 //! through its daemon (`BLOCK_ATTACH`), each commit a few pages written over and over and a few
 //! hardly ever, so that every segment keeps some of the latter for long.
 //!
-//! What must hold, the bucket's calls failing and the collector passing meanwhile, and the image's
-//! host killed at any moment and the cell opened again there, or taken by another host:
+//! What must hold, the bucket's calls failing and the collector passing meanwhile, the host's disk
+//! refusing the cell's commits for a while, and the image's host killed at any moment and the cell
+//! opened again there, or taken by another host:
 //!
 //! - **The image is one its guest committed**, whole, and no older than the last it was told is
 //!   uploaded: relocating writes blocks again and frees where they were, which neither a crash
@@ -18,8 +19,8 @@
 //!   nothing but relocation sees to, as no commit frees such a segment's extent.
 
 use super::{
-    Bound, collect_pass, collector, connect, guest, hosts, kill_down, manager, restart_host,
-    try_take, world,
+    Bound, collect_pass, collector, connect, directory_of, guest, hosts, kill_down, manager,
+    restart_host, try_take, world,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -325,7 +326,7 @@ async fn held(bucket: &ObjectBucket, cell: u64) -> u64 {
 #[madsim::test]
 async fn relocating_keeps_the_image_and_bounds_its_cell() {
     let (bucket, faults) = world();
-    let (nodes, _roots) = hosts(2, &bucket);
+    let (nodes, roots) = hosts(2, &bucket);
     let _ended = super::Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
     let on = |host: usize| handle.get_node(nodes[host].id()).unwrap();
@@ -371,6 +372,8 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
 
     let mut holder = 0;
     for round in 0..5 {
+        let logs = directory_of(&roots[holder], cell).join("logs");
+        let mut in_trouble: Option<madsim::time::Instant> = None;
         let writing = {
             let asked = asked.clone();
             on(holder).spawn(async move {
@@ -388,6 +391,21 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
         while asked.lock().unwrap().done < done && !writing.is_finished() {
             assert!(!bound.passed(), "round {round}: writes go nowhere ({bound})");
             madsim::time::sleep(Duration::from_millis(20)).await;
+            // The disk refuses what the cell commits, from a blip to longer than its guest is kept
+            // waiting for, at any moment of a relocation.
+            match in_trouble {
+                Some(until) if until <= madsim::time::Instant::now() => {
+                    host_fs::faults::revive_disk(nodes[holder].id(), &logs);
+                    in_trouble = None;
+                }
+                None if thread_rng().gen_ratio(1, 100) => {
+                    let errno = if thread_rng().gen_bool(0.5) { libc::EIO } else { libc::ENOSPC };
+                    host_fs::faults::fail_disk(nodes[holder].id(), &logs, errno);
+                    let lasts = Duration::from_millis(thread_rng().gen_range(1..3000));
+                    in_trouble = Some(madsim::time::Instant::now() + lasts);
+                }
+                _ => {}
+            }
         }
         madsim::time::sleep(Duration::from_micros(thread_rng().gen_range(0..100_000))).await;
         if writing.is_finished() {
@@ -396,6 +414,7 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
         }
         kill_down(nodes[holder].id()).await;
         drop(writing);
+        host_fs::faults::revive_disk(nodes[holder].id(), &logs);
         restart_host(nodes[holder].id()).await;
         if thread_rng().gen_bool(0.5) {
             holder = 1 - holder;

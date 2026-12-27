@@ -84,10 +84,7 @@ impl Scene {
 
     /// The cell's directory on host `host` (from 1).
     fn directory(&self, host: usize) -> PathBuf {
-        self.roots[host - 1]
-            .join("cells")
-            .join(base32_id::Padded(0).to_string())
-            .join(base32_id::Padded(self.child).to_string())
+        super::directory_of(&self.roots[host - 1], self.child)
     }
 
     async fn has_directory(&self, host: usize) -> bool {
