@@ -14,7 +14,7 @@
 //! 2. `grow`: makes a small ext4 in another part of the disk, mounts it, grows it to eight times
 //!    its size, waits until ext4's kernel thread has zeroed every new group's inode table, syncs, and
 //!    resets the VM. The daemon's disks have then committed little: those tables alone, written,
-//!    would be [`GROWN_TABLES`].
+//!    would be `GROWN_TABLES`.
 //! 3. `check`: reads the first part again as the model says; replays the ext4's journal, checks it
 //!    with e2fsck, and finds its size the grown one.
 //!
