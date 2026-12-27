@@ -1,0 +1,839 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-28-relocation-by-block-device",
+  "recorded_at": "2026-12-27T23:20:00Z",
+  "kind": "benchmark",
+  "title": "A VM disk's compaction with the block device emptying the extents its cell lists, in its ordinary flushes",
+  "tags": [
+    "block-device",
+    "compaction",
+    "fsync",
+    "relocation"
+  ],
+  "source": {
+    "commit": "f8aed06b8b",
+    "branch": "t3/compaction-by-sparse-list",
+    "dirty": true,
+    "board_task": 20034,
+    "baseline_id": "2026-12-28-relocation-by-cell"
+  },
+  "environment": {
+    "host": "ubu1",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD Ryzen 9 8945HS",
+    "cpus": 8,
+    "filesystem": "hotbed workspace, a Firecracker VM on isolated CPUs",
+    "isolated_bench": true,
+    "build_config": "bazel, fastbuild test binary"
+  },
+  "command": "EMPTIED=1024|512|256 WORK=small|apart cladefsd_test --exact --nocapture tests::f_disk::measure_compaction",
+  "cases": [
+    {
+      "suite": "vm-disk-compaction",
+      "name": "small-commits",
+      "parameters": {
+        "image_mib": 16,
+        "page_bytes": 4096,
+        "commits": 3000,
+        "pages_a_commit": 16,
+        "commits_a_segment": 1,
+        "emptied_a_flush_kib": 1024
+      },
+      "metrics": [
+        {
+          "name": "fsync_reply_p50",
+          "value": 896.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            897.0,
+            894.0,
+            902.0,
+            896.0
+          ]
+        },
+        {
+          "name": "fsync_reply_p99",
+          "value": 1290.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1345.0,
+            1284.0,
+            1285.0,
+            1295.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p50",
+          "value": 7194.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7201.0,
+            7187.0,
+            7205.0,
+            7187.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p90",
+          "value": 7573.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7598.0,
+            7558.0,
+            7584.0,
+            7562.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p99",
+          "value": 10116.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            10105.0,
+            10080.0,
+            10136.0,
+            10128.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_max",
+          "value": 16239.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            15501.0,
+            18038.0,
+            16978.0,
+            15350.0
+          ]
+        },
+        {
+          "name": "bucket_held_mean",
+          "value": 68.5,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            68.5,
+            68.5,
+            68.5,
+            68.5
+          ]
+        },
+        {
+          "name": "bucket_held_max",
+          "value": 82.3,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            82.3,
+            82.3,
+            82.3,
+            82.3
+          ]
+        },
+        {
+          "name": "relocated",
+          "value": 130.6,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            130.6,
+            130.6,
+            130.6,
+            130.6
+          ]
+        },
+        {
+          "name": "written",
+          "value": 244.6,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            244.6,
+            244.6,
+            244.6,
+            244.6
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "vm-disk-compaction",
+      "name": "hot-and-cold-commits-apart",
+      "parameters": {
+        "image_mib": 16,
+        "page_bytes": 4096,
+        "commits": 3000,
+        "pages_a_commit": 32,
+        "commits_a_segment": 4,
+        "emptied_a_flush_kib": 1024
+      },
+      "metrics": [
+        {
+          "name": "fsync_reply_p50",
+          "value": 1558.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1564.0,
+            1552.0,
+            1588.0,
+            1530.0
+          ]
+        },
+        {
+          "name": "fsync_reply_p99",
+          "value": 2254.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2289.0,
+            2261.0,
+            2196.0,
+            2248.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p50",
+          "value": 8766.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            8759.0,
+            8774.0,
+            8795.0,
+            8749.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p90",
+          "value": 9454.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            9469.0,
+            9440.0,
+            9460.0,
+            9448.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p99",
+          "value": 12267.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            12264.0,
+            12270.0,
+            12284.0,
+            12263.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_max",
+          "value": 24048.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            26945.0,
+            21019.0,
+            21231.0,
+            26865.0
+          ]
+        },
+        {
+          "name": "bucket_held_mean",
+          "value": 77.2,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            77.2,
+            77.2,
+            77.2,
+            77.2
+          ]
+        },
+        {
+          "name": "bucket_held_max",
+          "value": 94.1,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            94.1,
+            94.1,
+            94.1,
+            94.1
+          ]
+        },
+        {
+          "name": "relocated",
+          "value": 84.3,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            84.3,
+            84.3,
+            84.3,
+            84.3
+          ]
+        },
+        {
+          "name": "written",
+          "value": 525.2,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            525.2,
+            525.2,
+            525.2,
+            525.2
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "vm-disk-compaction",
+      "name": "small-commits-512-kib-a-flush",
+      "parameters": {
+        "image_mib": 16,
+        "page_bytes": 4096,
+        "commits": 3000,
+        "pages_a_commit": 16,
+        "commits_a_segment": 1,
+        "emptied_a_flush_kib": 512
+      },
+      "metrics": [
+        {
+          "name": "fsync_reply_p50",
+          "value": 898.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            874.0,
+            900.0,
+            898.0,
+            898.0
+          ]
+        },
+        {
+          "name": "fsync_reply_p99",
+          "value": 1287.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1280.0,
+            1279.0,
+            1294.0,
+            1295.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p50",
+          "value": 7193.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7168.0,
+            7201.0,
+            7186.0,
+            7206.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p90",
+          "value": 7584.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7575.0,
+            7572.0,
+            7594.0,
+            7593.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p99",
+          "value": 9511.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            9570.0,
+            9505.0,
+            9467.0,
+            9518.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_max",
+          "value": 12329.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            12402.0,
+            11663.0,
+            12775.0,
+            12257.0
+          ]
+        },
+        {
+          "name": "bucket_held_mean",
+          "value": 82.8,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            82.8,
+            82.8,
+            82.8,
+            82.8
+          ]
+        },
+        {
+          "name": "bucket_held_max",
+          "value": 97.4,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            97.4,
+            97.4,
+            97.4,
+            97.4
+          ]
+        },
+        {
+          "name": "relocated",
+          "value": 100.5,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            100.5,
+            100.5,
+            100.5,
+            100.5
+          ]
+        },
+        {
+          "name": "written",
+          "value": 235.9,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            235.9,
+            235.9,
+            235.9,
+            235.9
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "vm-disk-compaction",
+      "name": "small-commits-256-kib-a-flush",
+      "parameters": {
+        "image_mib": 16,
+        "page_bytes": 4096,
+        "commits": 3000,
+        "pages_a_commit": 16,
+        "commits_a_segment": 1,
+        "emptied_a_flush_kib": 256
+      },
+      "metrics": [
+        {
+          "name": "fsync_reply_p50",
+          "value": 899.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            878.0,
+            897.0,
+            903.0,
+            902.0
+          ]
+        },
+        {
+          "name": "fsync_reply_p99",
+          "value": 1293.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1312.0,
+            1308.0,
+            1274.0,
+            1278.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p50",
+          "value": 7195.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7165.0,
+            7189.0,
+            7202.0,
+            7208.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p90",
+          "value": 7570.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7559.0,
+            7581.0,
+            7571.0,
+            7570.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p99",
+          "value": 9232.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            9338.0,
+            9247.0,
+            9218.0,
+            9176.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_max",
+          "value": 11277.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            12833.0,
+            11112.0,
+            11443.0,
+            10671.0
+          ]
+        },
+        {
+          "name": "bucket_held_mean",
+          "value": 89.7,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            89.7,
+            89.7,
+            89.7,
+            89.7
+          ]
+        },
+        {
+          "name": "bucket_held_max",
+          "value": 94.0,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            94.0,
+            94.0,
+            94.0,
+            94.0
+          ]
+        },
+        {
+          "name": "relocated",
+          "value": 43.2,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            43.2,
+            43.2,
+            43.2,
+            43.2
+          ]
+        },
+        {
+          "name": "written",
+          "value": 223.6,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            223.6,
+            223.6,
+            223.6,
+            223.6
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "vm-disk-compaction",
+      "name": "hot-and-cold-commits-apart-512-kib-a-flush",
+      "parameters": {
+        "image_mib": 16,
+        "page_bytes": 4096,
+        "commits": 3000,
+        "pages_a_commit": 32,
+        "commits_a_segment": 4,
+        "emptied_a_flush_kib": 512
+      },
+      "metrics": [
+        {
+          "name": "fsync_reply_p50",
+          "value": 1561.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1548.0,
+            1563.0,
+            1559.0,
+            1571.0
+          ]
+        },
+        {
+          "name": "fsync_reply_p99",
+          "value": 2169.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2203.0,
+            2332.0,
+            2135.0,
+            2123.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p50",
+          "value": 8810.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            8800.0,
+            8821.0,
+            8795.0,
+            8821.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p90",
+          "value": 9603.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            9587.0,
+            9601.0,
+            9605.0,
+            9625.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p99",
+          "value": 11328.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            11320.0,
+            11336.0,
+            11454.0,
+            11259.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_max",
+          "value": 16067.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            15712.0,
+            16249.0,
+            16050.0,
+            16085.0
+          ]
+        },
+        {
+          "name": "bucket_held_mean",
+          "value": 81.1,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            81.1,
+            81.1,
+            81.1,
+            81.1
+          ]
+        },
+        {
+          "name": "bucket_held_max",
+          "value": 98.2,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            98.2,
+            98.2,
+            98.2,
+            98.2
+          ]
+        },
+        {
+          "name": "relocated",
+          "value": 81.5,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            81.5,
+            81.5,
+            81.5,
+            81.5
+          ]
+        },
+        {
+          "name": "written",
+          "value": 522.7,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            522.7,
+            522.7,
+            522.7,
+            522.7
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "vm-disk-compaction",
+      "name": "hot-and-cold-commits-apart-256-kib-a-flush",
+      "parameters": {
+        "image_mib": 16,
+        "page_bytes": 4096,
+        "commits": 3000,
+        "pages_a_commit": 32,
+        "commits_a_segment": 4,
+        "emptied_a_flush_kib": 256
+      },
+      "metrics": [
+        {
+          "name": "fsync_reply_p50",
+          "value": 1536.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1553.0,
+            1510.0,
+            1558.0,
+            1519.0
+          ]
+        },
+        {
+          "name": "fsync_reply_p99",
+          "value": 2105.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2149.0,
+            2060.0,
+            2150.0,
+            2062.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p50",
+          "value": 8887.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            8915.0,
+            8835.0,
+            8923.0,
+            8860.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p90",
+          "value": 10088.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            10166.0,
+            10074.0,
+            10103.0,
+            10070.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_p99",
+          "value": 11087.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            11193.0,
+            11038.0,
+            11136.0,
+            11017.0
+          ]
+        },
+        {
+          "name": "commit_in_cell_max",
+          "value": 12968.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            12657.0,
+            12704.0,
+            13314.0,
+            13233.0
+          ]
+        },
+        {
+          "name": "bucket_held_mean",
+          "value": 86.6,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            86.6,
+            86.6,
+            86.6,
+            86.6
+          ]
+        },
+        {
+          "name": "bucket_held_max",
+          "value": 105.7,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            105.7,
+            105.7,
+            105.7,
+            105.7
+          ]
+        },
+        {
+          "name": "relocated",
+          "value": 92.0,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            92.0,
+            92.0,
+            92.0,
+            92.0
+          ]
+        },
+        {
+          "name": "written",
+          "value": 524.2,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            524.2,
+            524.2,
+            524.2,
+            524.2
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Not held to a CI: four rounds, the sides alternating, one binary each, on ubu1's measurement CPUs. The bucket is the test daemon's own, in the process. The test, measure_compaction, is at commit f8aed06b8b; main ran it added to 0c8766ad04 (dirty). 'fsync_reply' is what a guest's ordinary fsync waits for; 'commit_in_cell' the time until the commit is in its cell, a stronger one's. 'written' is what goes into the cell's segments: the guest's writes, and what the cell relocates."
+}
