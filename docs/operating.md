@@ -778,12 +778,14 @@ If a host holding ephemeral cells is lost permanently, call `DecommissionHost(in
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
 
-### Hand-overs of several cells that an earlier build began
+### Hand-overs that an earlier build began
 
 Builds before 2026-12-28 moved up to 64 cells by one plan.
 This build takes a plan of one cell, and refuses more with `EINVAL`.
 It reads a reservation of several cells and doesn't end it: `ReceiveCellHandover` and `AbortCellHandover` fail, and the cells open nowhere.
+The same goes for a reservation of one cell whose plan named a `source_memory_cell`: this build knows no such field, so no plan given to it names that reservation.
 Before upgrading a host, finish or abort every such hand-over it takes part in, with the build that began it.
+If one was left, start that build again on the source, as [below](#going-back-to-a-build-before-2026-12-28), and abort it there.
 
 One of a single persistent cell may have been left accepted, but not finished.
 `AbortCellHandover` on its source fails with `EEXIST`, and the cell is reserved until its target finishes it: as the target starts with this build, or when `ReceiveCellHandover` is asked again.
@@ -907,7 +909,9 @@ For **each VM**, use the following sequence.
 
 1. Record a `CellHandover` plan for each of this VM's writable disks and SQLite cells in the manager's durable inventory.
    No two plans may claim the same cell.
-   Use a fresh secret of 32 random bytes in each, the cell's current placement token and a strictly higher target token.
+   Use a fresh secret of 32 random bytes in each.
+   A persistent cell's names its current placement token and a strictly higher target token.
+   An ephemeral cell's names the two hosts' incarnations instead, with both tokens zero ([Peer live migration of ephemeral cells](#peer-live-migration-of-ephemeral-cells)).
    Keep secrets and tickets out of logs.
    Give all plans of the VM to one destination, and no plan to another.
    Make each of the calls below for all of them at the same time.
@@ -926,9 +930,9 @@ For **each VM**, use the following sequence.
    Skipping it means sending the full local tail during the pause.
 3. Prepare fresh memory, pause, capture state with `post_copy` and start the RAM export as above.
    Stop writes to SQLite.
-   **Before releasing each open cell**, call `QuiesceCellHandover` on the source with its tenant, ID and current token.
+   **Before releasing each open persistent cell**, call `QuiesceCellHandover` on the source with its tenant, ID and current token.
    Put both `committed` and `writer_epoch` in its plan.
-   Use zeros only for a cell that was already closed.
+   Use zeros only for a cell that was already closed, and for an ephemeral one, which `QuiesceCellHandover` refuses: releasing it is enough.
    If the writer has yet to acquire the cell, retry `EAGAIN` before release.
    The barrier makes the last commit local and lets close skip waiting for upload.
    Release disks with `PATCH /cladefs/{id}` and close SQLite.
