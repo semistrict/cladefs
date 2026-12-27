@@ -2986,15 +2986,16 @@ impl ExecCtx {
         let outlived = ephemeral && cell.disk_lost;
         let plan = cell.handing.as_ref().map(|handing| handing.plan.clone());
         cell.handed_over(true);
-        let lost = cell.lost;
+        assert!(
+            !cell.lost,
+            "LOST CELL: accepted in the name of a host whose disk was lost (board 19633): {cell:?}"
+        );
         if !ephemeral {
             return;
         }
-        self.observer().milestone(match (lost, outlived) {
-            // Board 19633.
-            (true, _) => "ephemeral_handed_over_to_lost_host",
-            (false, true) => "ephemeral_outlived_its_source",
-            (false, false) => "ephemeral_handed_over",
+        self.observer().milestone(match outlived {
+            true => "ephemeral_outlived_its_source",
+            false => "ephemeral_handed_over",
         });
         let Ok(mut cli) = self.connect_on_manager(source).await else { return };
         match self.ask(cli.abort_cell_handover(AbortCellHandoverRequest { plan })).await {
@@ -3055,6 +3056,10 @@ impl ExecCtx {
             Ok(_) => {
                 self.handing_aborted(idx);
                 self.observer().milestone("handover_aborted_late");
+                let cell = &self.model.cells[idx];
+                if handing.target_lost && cell.is_ephemeral() && !cell.lost {
+                    self.observer().milestone("ephemeral_kept_from_a_replaced_host");
+                }
                 return Ok(());
             }
             Err(None) => return Err(refused + "aborting: no answer"),
@@ -3076,7 +3081,7 @@ impl ExecCtx {
         match head {
             Some(head) if head.transfer.is_some() => Err(format!("{refused}; {head:?}")),
             head if moved => {
-                // Excused while board 19633 is open: a target that lost its disk since accepts still.
+                // Unless its target took it, unanswered, and lost its disk since.
                 if !handing.target_lost {
                     return Err(format!("{refused}, its target placed: {head:?}"));
                 }

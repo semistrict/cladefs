@@ -911,7 +911,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "ephemeral_created",
         "ephemeral_handed_over",
         "ephemeral_outlived_its_source",
-        "ephemeral_handed_over_to_lost_host",
+        "ephemeral_kept_from_a_replaced_host",
         "ephemeral_lost_amid_its_hand_over",
         "ephemeral_source_copy_removed",
         "handover_precopy_left",

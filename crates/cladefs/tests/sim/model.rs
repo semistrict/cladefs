@@ -143,9 +143,8 @@ pub struct Handing {
     pub target: u8,
     /// What its source gave as it started; `None` until it told so.
     pub started: Option<Started>,
-    /// True once its target lost its disk. Board 19633: the host that comes back accepts what the
-    /// lost one was offered, where a refusal would keep the cell on its source. An ephemeral cell
-    /// moved so is lost. To go with that bug, and what it excuses.
+    /// True once its target lost its disk. The host that comes back is another: it takes no ephemeral
+    /// cell that the lost one was offered (board 19633), and has none of what that one accepted.
     pub target_lost: bool,
     /// Whether its target's copy, once installed, is a public base: as its source's was as it
     /// began, though its source lose its own meanwhile, but for what its files were asked since.

@@ -392,20 +392,19 @@ impl ExecCtx {
     }
 
     /// Has the deletion of ephemeral cell `idx`, once refused, done at last, as the cell opens not
-    /// (`errno`): it went far enough for that, or the cell is lost. Its host finishes the first, and
-    /// has nothing of the second to delete, whose head lives on.
+    /// (`errno`). A deletion ends the cell's head before it touches its directory: with its head
+    /// live, the cell is lost, which another deletion, asked first, would hide.
     async fn settle_half_deleted(&mut self, idx: usize, errno: Errno) {
-        let cell = &mut self.model.cells[idx];
+        let cell = &self.model.cells[idx];
         let id = CellId { tenant: cell.tenant, id: cell.cell };
-        cell.ending = Some(Ending::Delete);
-        self.settle_ending(idx).await;
         let head = self.head_healed(id).await;
         assert!(
             head.as_ref().is_none_or(|head| head.deleted() || head.shredded),
-            "LOST CELL {id}: ephemeral, it opens not ({errno:?}) and its deletion finds it not: \
-             {:?}, its head {head:?}",
-            self.model.cells[idx]
+            "LOST CELL {id}: ephemeral, it opens not ({errno:?}), and its deletion, refused, never \
+             ended it: {cell:?}, its head {head:?}"
         );
+        self.model.cells[idx].ending = Some(Ending::Delete);
+        self.settle_ending(idx).await;
         self.observer().milestone("final_cell_maybe_deleted");
     }
 
