@@ -179,6 +179,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_boot_take
   unattended.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/tests.rs a_plan_decodes_to_what_it_says_or_is_refused
+  migration/handover/tests.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
   memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows

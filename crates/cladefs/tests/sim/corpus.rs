@@ -1108,7 +1108,7 @@ fn uploaded_extent_freed_seeds() -> Vec<Vec<u8>> {
 }
 
 /// Seeds focused on the handover of cells of either kind (pre-copy / cancel / quiesce / receive /
-/// abort), and decommission.
+/// finish / abort), and decommission.
 pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
     let mut out = Vec::new();
 

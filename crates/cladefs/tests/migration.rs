@@ -170,8 +170,12 @@ impl Daemon {
         self.control.call(async |client| moving.receive(client).await)
     }
 
-    /// Ends `moving`, but for the cells it moved, which are `EEXIST`; and drops what this host has
-    /// left of it.
+    /// Removes what this host has left of the cell of `moving`, which its target has.
+    fn finish(&self, moving: &CellMove) -> Result<(), cladefs::Error> {
+        self.control.call(async |client| moving.finish(client).await).map(drop)
+    }
+
+    /// Takes the cell of `moving` back: `EEXIST` if its target has it.
     fn abort(&self, moving: &CellMove) -> Result<(), cladefs::Error> {
         self.control.call(async |client| moving.abort(client).await).map(drop)
     }
@@ -298,7 +302,12 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert!(received.reused_bytes > 0, "nothing of the live copy was used");
     let moved = source.abort(&moving).unwrap_err();
     assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "the source answers that it moved");
-    assert_eq!(dirs(0), Vec::<PathBuf>::new(), "the source's directory goes once it knows");
+    source.finish(&moving).unwrap();
+    assert_eq!(
+        dirs(0),
+        Vec::<PathBuf>::new(),
+        "the source's directory goes as the move is finished"
+    );
     assert_eq!(dirs(1).len(), 1, "the target's, and no other");
     let head = read_head(&bucket, child);
     assert!(!head.deleted(), "handed-over ephemeral head is live");
@@ -404,10 +413,9 @@ impl Forked {
     }
 
     /// Asserts that `moving` moved the cell, whose first `extents` read as written on the target, and
-    /// that the source, told, keeps nothing of it.
+    /// that the source, the move finished, keeps nothing of it.
     fn assert_moved(&self, moving: &CellMove, extents: u64) {
-        let moved = self.source.abort(moving).unwrap_err();
-        assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "{moved:#}");
+        self.source.finish(moving).unwrap();
         let owner = read_head(&self.bucket(), self.child).ephemeral_owner;
         assert_eq!(owner, Some(self.target.incarnation()));
         assert_eq!((self.dirs(0).len(), self.dirs(1).len()), (0, 1));
@@ -553,7 +561,8 @@ fn a_source_asked_as_the_target_keeps_the_cell() {
 }
 
 /// A VM's cells move at the same time, each by a plan of its own. The source asked to take each back
-/// says that it moved, and keeps nothing of it: asked again too, as after an answer lost.
+/// says that it moved, and keeps nothing of it once the move is finished: asked again too, as after
+/// an answer lost.
 #[test]
 fn the_cells_of_a_vm_move_at_the_same_time() {
     let forked = forked(2);
@@ -572,6 +581,7 @@ fn the_cells_of_a_vm_move_at_the_same_time() {
                     let moved = forked.source.abort(&moving).unwrap_err();
                     let said = moved.errno();
                     assert_eq!(said, Some(cladefs::Errno::EEXIST), "asked {asked}: {moved:#}");
+                    forked.source.finish(&moving).unwrap();
                     let kept = (dirs(0, cell), dirs(1, cell));
                     assert_eq!(kept, (0, 1), "asked {asked}: {cell}");
                 }
@@ -602,8 +612,7 @@ fn an_abort_asked_again_leaves_a_cell_that_came_back() {
     let mut back = CellMove::new(forked.child, (there, forked.peers[1][0].as_str()), here);
     forked.target.start(&mut back).unwrap();
     forked.source.receive(&back).unwrap();
-    let left = forked.target.abort(&back).unwrap_err();
-    assert_eq!(left.errno(), Some(Errno::EEXIST), "{left:#}");
+    forked.target.finish(&back).unwrap();
     let client = CellClient::connect_cell(&forked.source.vms, forked.child).unwrap();
     write(&client, ExtentId { cell: forked.child.id, sequence: 3 });
     drop(client);

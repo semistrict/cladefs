@@ -13,11 +13,12 @@
 //!    marked `staged` from before its first file ([`receive`]): checks the digest, syncs it.
 //! 3. Then it moves the cell: one conditional write of its head, from the offer's to its own copy.
 //!    The manager asks again until it has, or has the source keep it ([`abort`]).
+//! 4. The source removes the directory it gave ([`finish`]).
 //!
 //! A VM's cells move at the same time, a plan each, and its manager puts right what becomes of some
 //! and not of others (`spec_models::vm_move`).
 //!
-//! Nothing finishes a move after its write, nor recovers one: the head says which directory is the
+//! Nothing completes a move after its write, nor recovers one: the head says which directory is the
 //! cell, and one sweep removes the others ([`copies`]).
 
 use super::{COUNTS, PIECE, count, files, status, target};
@@ -446,6 +447,73 @@ fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
     Ok(u64::from_le_bytes(hash.first_chunk().copied().ok_or_else(invalid)?))
 }
 
+/// Removes the directory that the plan `req` moved its cell from, the source asked once the target has
+/// the cell: what the bucket lacks of a persistent one's commits is the target's to upload, and would
+/// here only fail a drain (board 19949). Done once it is gone for good, or if there is none.
+///
+/// Its marker names the plan, so that however late this is asked, it takes no other directory: not
+/// that of a cell which came back since. Commits that never left it, for the bucket or a Peer WAL
+/// backup, go with it, if it was no move of the plan's that took the cell, but a `CreateCell`
+/// elsewhere: which it was, only the target knows.
+/// Refused, nothing removed: `EBUSY` while the cell may move yet, `EAGAIN` while the directory is in
+/// use, `ESTALE` if it is kept as the host that got the cell was decommissioned, or if there is none
+/// of the plan's, and the cell didn't move, or is on this host, as on its target.
+pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
+    let p = Plan::decode(req.as_ref())?;
+    let b = daemon_bucket_on(d).map_err(errno)?;
+    if !p.may_be_from(incarnation(d)) {
+        return Err(saying(Errno::ESTALE, "the plan moves its cell from another host".to_owned()));
+    }
+    // Under the lock that an offer and a move of the cell hold to their end.
+    let _taking = target::taking(d, p.cell).await;
+    let pool = pool(d)?;
+    pool.list_rest().await;
+    if bucket_cell::buggify!(0.25) {
+        return Err(Status::unavailable("buggify: the hand-over isn't finished"));
+    }
+    copies::sweep(d, p.cell).await.map_err(errno)?;
+    // After the sweep: a directory that the head names no more, it never names again.
+    let head = head::get(&*b, p.cell).await.map_err(failed)?.filter(|head| !head.deleted());
+    let (copies, whole) = pool.look(p.cell);
+    let named =
+        |copy: &CellCopy| head.as_ref().is_some_and(|head| head.copy == Some(copy_at(&copy.path)));
+    let mut gave = false;
+    for copy in &copies {
+        if !copies::given_by(copy, &p.id).await.map_err(errno)? {
+            continue;
+        }
+        if named(copy) {
+            return Err(saying(Errno::EBUSY, format!("cell {} has yet to move", p.cell)));
+        }
+        let in_use = || saying(Errno::EAGAIN, format!("what cell {} left is in use", p.cell));
+        match copy.state {
+            CopyState::Left if p.is_ephemeral() => {
+                let said = format!("cell {}'s copy is kept: its host was decommissioned", p.cell);
+                return Err(saying(Errno::ESTALE, said));
+            }
+            CopyState::Left => {}
+            // The sweep found it in use.
+            _ => return Err(in_use()),
+        }
+        let _hold = cells::hold_cell_alone(d, &copy.path).await.map_err(|err| match err {
+            Errno::EBUSY => in_use(),
+            err => errno(err),
+        })?;
+        copies::remove(d, pool, p.cell, &copy.path).await.map_err(errno)?;
+        gave = true;
+    }
+    if !whole {
+        let said = format!("cell {} may have left a copy on a disk that can't be read", p.cell);
+        return Err(saying(Errno::EIO, said));
+    }
+    let stays = head.as_ref().is_some_and(|head| p.at_source(head) || p.at_source_token(head));
+    if !gave && (stays || copies.iter().any(named)) {
+        return Err(saying(Errno::ESTALE, format!("cell {} is not gone by this plan", p.cell)));
+    }
+    // One removed before may have failed to be so for good, and this daemon have restarted since.
+    pool.sync_tenant(p.cell).await.map_err(errno)
+}
+
 /// Has the plan `req` move its cell no more: `EEXIST` if the cell left its source, `ENOENT` if it was
 /// deleted. The source opens the cell again, or removes what it has of one that left; the target drops
 /// what it staged.
@@ -541,9 +609,7 @@ impl Looked {
 async fn take_back(d: &Arc<Daemon>, cell: CellId, plan: &[u8; 32]) -> Result<TakenBack, Status> {
     let pool = pool(d)?;
     pool.list_rest().await;
-    // In this order: what a disk has is known before the disk counts as listed.
-    let whole = !pool.partial();
-    let copies = pool.copies(cell);
+    let (copies, whole) = pool.look(cell);
     let mut spent = false;
     for CellCopy { path, state } in &copies {
         if *state != CopyState::Offered {
@@ -808,6 +874,8 @@ async fn pull_all(
             }
             break;
         };
+        #[cfg(madsim)]
+        let msg = super::damaged(d, msg);
         if pieces.next().is_none()
             || msg.path.len() > 512
             || msg.path.split('/').count() > 8
@@ -1121,56 +1189,4 @@ pub async fn stalled_pre_copy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A hand-over of `cell` by `mode`.
-    fn plan(cell: CellId, mode: Mode) -> Plan {
-        let (live, key, id) = ([0; 32], [0; 32], [0; 32]);
-        Plan { live, key, id, cell, mode, committed: 0, writer_epoch: 0 }
-    }
-
-    /// The directory that the head names is on a disk that couldn't be read, or was looked at: an
-    /// abort says that the cell stays only in the second case, whatever a spent offer in another of
-    /// its directories says. The move of an offer it didn't see may land yet.
-    #[test]
-    fn an_abort_says_nothing_of_a_directory_it_did_not_see() {
-        const HERE: u64 = 5;
-        let cell = CellId { tenant: 0, id: 9 };
-        let copy = |copy, state| CellCopy {
-            path: cladefs_core::copies::path(Path::new("/cells"), cell, copy),
-            state,
-        };
-        let ephemeral = Mode::Ephemeral { source_inc: HERE, target_inc: 6 };
-        let persistent = Mode::Persistent { source_token: 10, target_token: 12 };
-        for (mode, owner) in [(ephemeral, Some(HERE)), (persistent, None)] {
-            let p = plan(cell, mode);
-            let head =
-                Head { copy: Some(70), ephemeral_owner: owner, token: 10, ..Head::default() };
-            for spent in [false, true] {
-                let left = copy(80, CopyState::Offered);
-                let blind = Looked { copies: vec![left.clone()], whole: false, spent };
-                assert_eq!(blind.left(&p, &head, HERE), None, "spent: {spent}");
-                let copies = vec![left, copy(70, CopyState::Cell)];
-                let seen = Looked { copies, whole: false, spent };
-                assert_eq!(seen.left(&p, &head, HERE), Some(false), "spent: {spent}");
-            }
-        }
-    }
-
-    /// The plan's target was given up, and another hand-over moved the cell to the same machine, by
-    /// then another incarnation's host, which has its directory: an abort of the plan asked there
-    /// says that the cell left its source.
-    #[test]
-    fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
-        const HERE: u64 = 8;
-        let cell = CellId { tenant: 0, id: 9 };
-        let mode = Mode::Ephemeral { source_inc: 5, target_inc: 6 };
-        let p = plan(cell, mode);
-        let head = Head { copy: Some(70), ephemeral_owner: Some(HERE), ..Head::default() };
-        let path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
-        let copies = vec![CellCopy { path, state: CopyState::Cell }];
-        let looked = Looked { copies, whole: true, spent: false };
-        assert_eq!(looked.left(&p, &head, HERE), Some(true));
-    }
-}
+mod tests;

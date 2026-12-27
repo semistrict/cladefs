@@ -158,8 +158,8 @@ impl Config {
         self
     }
 
-    /// The memory the daemon's pages and caches may hold, all told: its one budget. Unset, the
-    /// daemon's governor sizes it from the host's memory as that changes.
+    /// The most memory the daemon's pages and caches may hold, all told, in whole MiB: its governor
+    /// gives them less as the host runs short. Unset, all of the host's memory.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.inner.memory.bytes = Some(cladefs_config::ByteSize(bytes));
         self

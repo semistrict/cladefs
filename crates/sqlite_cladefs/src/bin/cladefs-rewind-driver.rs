@@ -3520,11 +3520,15 @@ mod linux_main {
             settled
         }
 
-        /// Ends the move: whether the cell had moved, if its source says.
+        /// Ends the move, cancelled or finished: whether the cell had moved, if its source says.
         fn settle(&self, moving: &str) -> Option<bool> {
             match Self::ask(&self.src, "abort", moving)?.as_str() {
                 "KEPT" => Some(false),
-                "MOVED" => Some(true),
+                "MOVED" => {
+                    // Left there, the source's copy is replaced as the cell comes back.
+                    let _ = Self::ask(&self.src, "finish", moving);
+                    Some(true)
+                }
                 _ => None,
             }
         }

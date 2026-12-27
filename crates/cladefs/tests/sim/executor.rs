@@ -277,16 +277,16 @@ impl ExecCtx {
             self.observer().milestone("disk_crash_cut");
         }
         self.crash_cuts_met = met;
-        // Another may die while one is started. Each is started once: two whose disks are out would
-        // die again for ever, each as the other is started. One that dies again is its supervisor's
-        // to start, or the next step's.
+        // Another may die while one is started; one that dies again, as each does whose only disk is
+        // out, is left to its supervisor: two of them would die in turn for ever.
         let mut started = BTreeSet::new();
         loop {
             self.note_reboots();
             let exited = (1..=self.host_count()).find(|&h| {
                 let node = self.cluster.host_node(h);
-                let exited = madsim::runtime::Handle::current().is_exit(node);
-                exited && !self.is_host_down(h) && !started.contains(&h)
+                !self.is_host_down(h)
+                    && !started.contains(&h)
+                    && madsim::runtime::Handle::current().is_exit(node)
             });
             let Some(h) = exited else { return };
             started.insert(h);
@@ -666,7 +666,7 @@ impl ExecCtx {
         };
         self.note_unasked_crashes().await;
         self.note_incarnations();
-        self.abort_late().await;
+        self.end_late().await;
         // A cell being handed over is settled before its next use.
         if let Some(idx) = target_cell
             && self.is_moving(idx)
@@ -2675,21 +2675,28 @@ impl ExecCtx {
                     let copied = matches!(&asked, Err(Some(st))
                         if st.code() == tonic::Code::AlreadyExists);
                     let fenced = if copied {
-                        // Its copy is there still: a manager of its time places it. Told so or
-                        // not, the later taking keeps the cell: the copy opens to no writer.
+                        // Its copy is there still: a manager of its time places it. Refused, the
+                        // copy is a later placement's, the cell's own maybe (board 20470). Told so
+                        // or not, the later taking keeps the cell: the copy opens to no writer.
                         let placing = PlaceCellRequest {
                             tenant,
                             cell: cell_id,
                             token: stale_tok,
                             require_fsync: None,
                         };
-                        if let Err(outcome) = self.answer(cli.place_cell(placing)).await {
-                            return outcome;
-                        }
-                        match self.open_guest_on(idx, h).await {
-                            Ok(_) => false,
-                            Err(Errno::ESTALE) => true,
-                            Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
+                        match self.ask(cli.place_cell(placing)).await {
+                            Ok(_) => match self.open_guest_on(idx, h).await {
+                                Ok(_) => false,
+                                Err(Errno::ESTALE) => true,
+                                Err(e) => {
+                                    return Outcome::Failed { at_commit: false, errno: e.raw() };
+                                }
+                            },
+                            Err(Some(st)) if st.message().contains("ESTALE") => {
+                                self.observer().milestone("stale_placement_refused");
+                                true
+                            }
+                            Err(refused) => return not_done(refused),
                         }
                     } else {
                         match asked {

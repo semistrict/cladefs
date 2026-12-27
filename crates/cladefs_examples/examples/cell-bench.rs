@@ -666,11 +666,10 @@ fn cpu_seconds() -> f64 {
 fn govern() {
     use cladefs::cladefsd::{governor, memory};
     let host = governor::host_memory().expect("reading the host's memory");
-    let limit = governor::limit(host.total);
-    let headroom = governor::headroom_for(limit, None);
-    let floor = governor::floor_for(limit, None);
+    let bounds = governor::MemoryBounds::on_this_host(governor::MemoryGovernorConfig::default())
+        .expect("the governor's bounds on this host");
     // The bench's outermost entry, before its runtime: what the governor's turn awaits, here.
-    let allowance = governor::allowance(memory::governed_bytes(), host, headroom, floor, false);
+    let allowance = governor::allowance(memory::governed_bytes(), host, &bounds, false);
     futures::executor::block_on(memory::govern(allowance.bytes));
 }
 

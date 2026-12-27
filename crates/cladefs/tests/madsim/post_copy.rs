@@ -6,7 +6,7 @@
 //! userfaultfd installer. Tickets, peer RPCs, retries, read scheduling,
 //! completion and bucket CAS operations are the daemon's own.
 
-use super::*;
+use super::{sim::cluster::dirs_of, wal::opened, *};
 use bucket_cell::{
     Error,
     cell::Kind,
@@ -606,7 +606,7 @@ pub(super) async fn start_at(host: u8, plan: CellHandover) -> ReceiveCellHandove
 }
 
 /// [`start_at`], from `mgr`.
-async fn offering(
+pub(super) async fn offering(
     mgr: &madsim::runtime::NodeHandle,
     plan: &CellHandover,
     host: u8,
@@ -616,7 +616,7 @@ async fn offering(
 
 /// A plan, its secret of `secret`s, that moves cell `cell` of tenant 0 from `tokens.0` to `tokens.1`,
 /// its writer quiesced at `barrier`.
-fn placing(
+pub(super) fn placing(
     secret: u8,
     cell: u64,
     (source_token, target_token): (u64, u64),
@@ -640,7 +640,7 @@ fn placing_idle(secret: u8, cell: u64, tokens: (u64, u64)) -> CellHandover {
 
 /// A plan, its secret of `secret`s, that moves ephemeral cell `cell` of tenant 0 from the host of
 /// incarnation `source` to that of `target`.
-fn rehoming(secret: u8, cell: u64, (source, target): (u64, u64)) -> CellHandover {
+pub(super) fn rehoming(secret: u8, cell: u64, (source, target): (u64, u64)) -> CellHandover {
     let moved = HandoverCell {
         cell,
         source_incarnation: source,
@@ -681,7 +681,7 @@ pub(super) async fn receive_cell_at(
 }
 
 /// [`receive_cell_at`], from `mgr`.
-async fn received(
+pub(super) async fn received(
     mgr: &madsim::runtime::NodeHandle,
     offered: &ReceiveCellHandoverRequest,
     host: u8,
@@ -690,7 +690,7 @@ async fn received(
 }
 
 /// What `host` answers the abort of `plan`.
-async fn abort_of(
+pub(super) async fn abort_of(
     mgr: &madsim::runtime::NodeHandle,
     plan: &CellHandover,
     host: u8,
@@ -699,6 +699,26 @@ async fn abort_of(
     let request = AbortCellHandoverRequest { plan: Some(plan.clone()) };
     let aborting = async move { connect(host).await.abort_cell_handover(request).await };
     mgr.spawn(aborting).await.unwrap().map(drop).map_err(|status| errno(&status))
+}
+
+/// What `host` answers the finishing of `plan`, asked again while a seed has it fail with nothing
+/// removed, as a manager does.
+async fn finish_of(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    host: u8,
+) -> Result<(), Option<cladefs::Errno>> {
+    use cladefs::cladefsd::control::{errno, proto::FinishCellHandoverRequest};
+    let request = FinishCellHandoverRequest { plan: Some(plan.clone()) };
+    let finishing = async move {
+        loop {
+            match connect(host).await.finish_cell_handover(request.clone()).await {
+                Err(status) if status.message().contains("the hand-over isn't finished") => {}
+                answered => return answered,
+            }
+        }
+    };
+    mgr.spawn(finishing).await.unwrap().map(drop).map_err(|status| errno(&status))
 }
 
 /// Moves the closed cell of `plan` from host `source` to host `target`, whose source is not told.
@@ -768,7 +788,7 @@ pub(super) async fn quiesce_at(
     barrier
 }
 
-async fn paused_writer(
+pub(super) async fn paused_writer(
     source: &madsim::runtime::NodeHandle,
     cell: u64,
     durability: cladefs::Commit,
@@ -898,7 +918,10 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
 }
 
 /// Exports the RAM of a paused VM on host `source`: the VM, and the ticket of its RAM.
-async fn export_ram(source: &madsim::runtime::NodeHandle, memory: u64) -> (Endpoint, Vec<u8>) {
+pub(super) async fn export_ram(
+    source: &madsim::runtime::NodeHandle,
+    memory: u64,
+) -> (Endpoint, Vec<u8>) {
     let exporting = source.spawn(async move {
         let bytes = image();
         let read = move |addr: u64, out: &mut [u8]| {
@@ -913,11 +936,16 @@ async fn export_ram(source: &madsim::runtime::NodeHandle, memory: u64) -> (Endpo
     exporting.await.unwrap()
 }
 
-/// Brings to host `target` all of the RAM that host 1 exports as `ticket`.
-async fn receive_ram(target: &madsim::runtime::NodeHandle, memory: u64, ticket: &[u8]) {
+/// Brings to host `target` all of the RAM that host `source` exports as `ticket`.
+pub(super) async fn receive_ram(
+    target: &madsim::runtime::NodeHandle,
+    source: u8,
+    memory: u64,
+    ticket: &[u8],
+) {
     let key = ticket.to_vec();
     let receiving = target.spawn(async move {
-        let source = (peer(1).to_string(), key.clone());
+        let source = (peer(source).to_string(), key.clone());
         let daemon = serving().await;
         let mut copy = Incoming::bind(&daemon, 0, regions(0), source).await.unwrap();
         let of = CellId { tenant: 0, id: memory };
@@ -941,9 +969,11 @@ async fn receive_ram(target: &madsim::runtime::NodeHandle, memory: u64, ticket: 
     receiving.await.unwrap();
 }
 
-/// Has host 1 forget a VM whose cells, moved by `plans`, and whose RAM are all on the other host.
-async fn left(
-    source: &madsim::runtime::NodeHandle,
+/// Has host `from`, which is `source`, forget a VM whose cells, moved by `plans`, and whose RAM are
+/// all on another host. What a disk closed a moment ago left may be in use yet, for its upload: the
+/// manager asks again until it isn't.
+pub(super) async fn left(
+    (source, from): (&madsim::runtime::NodeHandle, u8),
     mgr: &madsim::runtime::NodeHandle,
     (vm, ticket): (Endpoint, Vec<u8>),
     plans: impl Iterator<Item = &CellHandover>,
@@ -951,13 +981,18 @@ async fn left(
     let ending = async move { serving().await.ram_exports().end(&vm, &ticket).unwrap() };
     source.spawn(ending).await.unwrap();
     for plan in plans {
-        if plan.cells[0].source_incarnation != 0 {
-            assert_eq!(abort_of(mgr, plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
-        } else {
-            let dropping = DropCellRequest { tenant: plan.tenant, cell: plan.cells[0].cell };
-            let dropped = mgr.spawn(async move { connect(1).await.drop_cell(dropping).await });
-            dropped.await.unwrap().unwrap();
-        }
+        let finishing = async {
+            loop {
+                match finish_of(mgr, plan, from).await {
+                    Err(Some(cladefs::Errno::EAGAIN)) => {
+                        madsim::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    finished => return finished,
+                }
+            }
+        };
+        let finished = madsim::time::timeout(Duration::from_secs(30), finishing).await;
+        finished.expect("what the cell left stays in use").unwrap();
     }
 }
 
@@ -1078,7 +1113,7 @@ async fn a_host_drains_once_its_vms_have_moved() {
                 .await
                 .unwrap();
         }
-        receive_ram(&nodes[1], memory, &exported.1).await;
+        receive_ram(&nodes[1], 1, memory, &exported.1).await;
         for (plan, receiving) in plans.iter().zip(&mut moves) {
             if n == 1 {
                 // Moved already, before the restart: with no access to the source.
@@ -1093,7 +1128,7 @@ async fn a_host_drains_once_its_vms_have_moved() {
             assert_eq!((retry.transferred_bytes, retry.reused_bytes), (0, 0));
             assert_eq!(abort_of(&mgr, plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
         }
-        left(&nodes[0], &mgr, exported, plans.iter()).await;
+        left((&nodes[0], 1), &mgr, exported, plans.iter()).await;
     }
     drained_and_gone(&nodes[0]).await;
     nodes[1]
@@ -1777,7 +1812,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_a = nodes[0].spawn(async move {
         let g = guest().await;
-        g.open_cell(id_a).await.unwrap();
+        opened(|| g.open_cell(id_a)).await;
         let s1 = g.next_sequence().await.unwrap();
         g.write(cladefs::ExtentId { cell: cell_a, sequence: s1 }, 0, &block_of(11, s1))
             .await
@@ -1967,7 +2002,7 @@ async fn verify_ephemeral_cell(
     .unwrap();
 }
 
-async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
+pub(super) async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
     node.spawn(async {
         let d = serving().await;
         cladefs::ephemeral_host::host_on(d.host()).unwrap().incarnation()
@@ -1993,11 +2028,20 @@ impl Written {
 
     /// Opens it at `host`, and reads what it is to have.
     async fn check(self, host: &madsim::runtime::NodeHandle) {
+        self.check_backed_up(host, false).await;
+    }
+
+    /// The same, its backup on another host if it is `elsewhere`, which may not be reached at once.
+    async fn check_backed_up(self, host: &madsim::runtime::NodeHandle, elsewhere: bool) {
         match self {
             Self::Persistent { cell, sequence } => host
                 .spawn(async move {
                     let g = guest().await;
-                    g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                    let opening = || g.open_cell(CellId { tenant: 0, id: cell });
+                    match elsewhere {
+                        true => opened(opening).await,
+                        false => opening().await.unwrap(),
+                    };
                     let extent = cladefs::ExtentId { cell, sequence };
                     assert!(g.read(extent, 0, 4096).await.unwrap() == block_of(77, sequence));
                     g.close();
@@ -2536,6 +2580,112 @@ async fn an_abort_says_that_a_cell_that_moved_on_left() {
     for asked in ["first", "again"] {
         let answer = abort_of(&mgr, &first, 1).await;
         assert_eq!(answer, Err(Some(cladefs::Errno::EEXIST)), "asked {asked}");
+        assert_eq!(finish_of(&mgr, &first, 1).await, Ok(()), "asked {asked}");
+    }
+}
+
+/// Finishing a move removes the directory that the move left at its source, of either kind of cell,
+/// and no other: not the cell itself, its move not landed yet; nor the target's; nor, asked late, the
+/// one that the cell came back in.
+#[madsim::test]
+async fn finishing_a_move_removes_only_the_copy_it_left() {
+    use cladefs::Errno;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (here, there) = (host_incarnation(&nodes[0]).await, host_incarnation(&nodes[1]).await);
+    for ephemeral in [false, true] {
+        let (away, cell) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let id = cell.id();
+        let there_are = |source: usize, target: usize, when: &str| {
+            let found = [0, 1].map(|host| dirs_of(nodes[host].id(), id).len());
+            assert_eq!(found, [source, target], "{id}, {when}");
+        };
+        let offered = offering(&mgr, &away, 1).await;
+        assert_eq!(finish_of(&mgr, &away, 1).await, Err(Some(Errno::EBUSY)), "{id}");
+        there_are(1, 0, "finished too soon");
+        received(&mgr, &offered, 2).await.unwrap();
+        for asked in ["first", "again"] {
+            assert_eq!(finish_of(&mgr, &away, 2).await, Err(Some(Errno::ESTALE)), "{asked}: {id}");
+            assert_eq!(finish_of(&mgr, &away, 1).await, Ok(()), "{asked}: {id}");
+            there_are(0, 1, asked);
+        }
+        cell.check(&nodes[1]).await;
+
+        let placed = |secret: u8, tokens: (u64, u64), hosts: (u64, u64)| match ephemeral {
+            true => rehoming(secret, id.id, hosts),
+            false => placing_idle(secret, id.id, tokens),
+        };
+        moved_by(&mgr, &placed(0x72, (12, 14), (there, here)), (2, 1)).await;
+        assert_eq!(finish_of(&mgr, &away, 1).await, Err(Some(Errno::ESTALE)), "{id}, back");
+        there_are(1, 1, "finished once it came back");
+        cell.check(&nodes[0]).await;
+
+        // Away and back once more, neither move finished: a persistent cell's two old directories
+        // wait for that, and an ephemeral one's are the daemon's to sweep.
+        let again = placed(0x73, (14, 16), (here, there));
+        moved_by(&mgr, &again, (1, 2)).await;
+        moved_by(&mgr, &placed(0x74, (16, 18), (there, here)), (2, 1)).await;
+        let expected = if ephemeral { Err(Some(Errno::ESTALE)) } else { Ok(()) };
+        assert_eq!(finish_of(&mgr, &again, 1).await, expected, "{id}, back again");
+        assert_eq!(dirs_of(nodes[0].id(), id).len(), 1, "{id}, back again");
+        cell.check(&nodes[0]).await;
+    }
+}
+
+/// A move is finished only once the source's copy is gone for good: asked again after a sync of the
+/// directory it was in failed, which finds no copy, the source answers only once a power loss brings
+/// none back, either kind of cell's.
+#[madsim::test]
+async fn a_move_is_finished_once_no_power_loss_brings_its_copy_back() {
+    use cladefs::Errno;
+    use host_fs::{faults, may_outlive_a_crash};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let source = nodes[0].id();
+    for ephemeral in [false, true] {
+        let (plan, cell) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let id = cell.id();
+        moved_by(&mgr, &plan, (1, 2)).await;
+        let copies = dirs_of(source, id);
+        let [copy] = copies.as_slice() else { panic!("{id} left {copies:?}") };
+        let tenant = copy.parent().unwrap();
+        faults::fail_syncs(source, tenant);
+        for asked in ["first", "again"] {
+            let answer = finish_of(&mgr, &plan, 1).await;
+            assert_eq!(answer, Err(Some(Errno::EIO)), "{id}, asked {asked}");
+            assert!(may_outlive_a_crash(source, copy), "{id}: its removal was synced");
+        }
+        faults::heal_syncs(source, tenant);
+        assert_eq!(finish_of(&mgr, &plan, 1).await, Ok(()), "{id}");
+        assert!(!may_outlive_a_crash(source, copy), "{id}: a power loss brings the copy back");
+        cell.check(&nodes[1]).await;
+    }
+}
+
+/// The host that got an ephemeral cell was decommissioned, its disk taken for lost: the source keeps
+/// what may be all there is of the cell, however its move is finished.
+#[madsim::test]
+async fn a_copy_outlives_the_decommissioned_host_that_got_its_cell() {
+    use cladefs::cladefsd::control::proto::DecommissionHostRequest;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let target = host_incarnation(&nodes[1]).await;
+    let (plan, cell) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    moved_by(&mgr, &plan, (1, 2)).await;
+    kill_down(nodes[1].id()).await;
+    let request = DecommissionHostRequest { incarnation: target, none_ok: false };
+    let ending = mgr.spawn(async move { connect(1).await.decommission_host(request).await });
+    ending.await.unwrap().unwrap();
+    for asked in ["first", "again"] {
+        let answer = finish_of(&mgr, &plan, 1).await;
+        assert_eq!(answer, Err(Some(cladefs::Errno::ESTALE)), "asked {asked}");
+        assert_eq!(dirs_of(nodes[0].id(), cell.id()).len(), 1, "asked {asked}");
     }
 }
 
@@ -2835,15 +2985,20 @@ async fn cells_that_moved_and_one_that_did_not_are_told_apart() {
             for _ in 0..2 {
                 assert_eq!(abort_of(&mgr, plan, 1).await, expected, "{}", cell.id());
             }
-            cell.check(&nodes[usize::from(i != stays)]).await;
+            // Host 2 has the backup of what was written on host 1.
+            cell.check_backed_up(&nodes[usize::from(i != stays)], i == stays).await;
             if i != stays {
+                // Or left, the old directory is beside the one that the cell comes back in.
+                if madsim::rand::random() {
+                    finish_of(&mgr, plan, 1).await.unwrap();
+                }
                 let id = cell.id().id;
                 let back = match cell {
                     Written::Persistent { .. } => placing_idle(0x67, id, (12, 14)),
                     Written::Ephemeral { .. } => rehoming(0x66, id, (there, here)),
                 };
                 moved_by(&mgr, &back, (2, 1)).await;
-                cell.check(&nodes[0]).await;
+                cell.check_backed_up(&nodes[0], true).await;
             }
         }
     }
@@ -2875,11 +3030,11 @@ async fn a_host_drains_once_a_vm_with_cells_of_both_kinds_has_moved() {
     let (first, second, ()) = futures::join!(
         received(&mgr, &first, 2),
         received(&mgr, &second, 2),
-        receive_ram(&nodes[1], memory, &exported.1)
+        receive_ram(&nodes[1], 1, memory, &exported.1)
     );
     first.unwrap();
     second.unwrap();
-    left(&nodes[0], &mgr, exported, [&persistent, &ephemeral].into_iter()).await;
+    left((&nodes[0], 1), &mgr, exported, [&persistent, &ephemeral].into_iter()).await;
     drained_and_gone(&nodes[0]).await;
     disk.check(&nodes[1]).await;
     fork.check(&nodes[1]).await;

@@ -1403,7 +1403,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
 /// Board 17375: an export that fails by itself (its helper exits, its guest stops answering) is
 /// torn down at once, with no `Serve*` or `Stop*` asked for: its slot goes, from the count as
 /// from `List*Exports`, and its VM socket and version pin are released. The next `Serve*` starts
-/// it afresh.
+/// it afresh. One that fails only as a drain stops it fails the drain.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_export_releases_its_slot_socket_and_version() {
@@ -1465,7 +1465,17 @@ fn a_failed_export_releases_its_slot_socket_and_version() {
         assert!(listed());
         export::stop(daemon, key, false).await.unwrap();
         assert!(!daemon.exports.holds(key));
+
+        // One whose teardown fails as the daemon drains, its disk's last commit perhaps with it,
+        // fails the drain, though nothing of it is left by then.
+        export::serve(daemon, key, true, listen()).await.unwrap();
+        backend.unclean.store(true, Ordering::Release);
     });
+    let within = std::time::Duration::from_secs(60);
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, within));
+    assert_eq!(export::count(daemon), 0);
+    let left = crate::drain::Left { exports: 1, ..Default::default() };
+    assert_eq!(drained, Err(left));
 }
 
 #[test]

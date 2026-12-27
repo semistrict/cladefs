@@ -23,6 +23,7 @@ On Linux, `machined` spawns each Firecracker process (`--api-sock`, `--enable-pc
   Root and extra DAX windows together may total at most 512 GiB, including windows inferred from cell capacities.
   Firecracker cannot save nested vCPU state, so machined refuses snapshots of these guests.
   Restores retain the recorded exposure.
+  `disable_pause_exits: true` stops the host's KVM from exiting at such a guest's `PAUSE`s, for nested guests that need an exit at each of their own: on AMD, KVM before Linux 7.1 lifts some of those when it schedules the vCPU back in.
 - **Portable CPU templates (`MachineSpec.cpu_template`):**
   - Unset (`""`): host passthrough, whose snapshots restore only on a host of the same `vendor_id:cpu_family:model:stepping`.
     On x86_64 a `PUT /cpu-config` clears VMX and SVM alone, as a guest that sees them would make KVM allocate ~10 bytes of host memory a page of every DAX window, outside every budget (board 17371).
@@ -54,7 +55,7 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   What an earlier machined left there goes as it starts.
 - `--helper PATH` (alias `--firecracker`): the VMM binary (`firecracker` on Linux, defaulting to beside `machined`, `PATH`, or `/usr/local/bin/firecracker`; `machined-vm` beside `machined` on macOS).
 - `--cgroup-base PATH` (Linux only): base directory under `/sys/fs/cgroup` for per-VM cgroup v2 leaves (defaults to `/sys/fs/cgroup/machined-vms`).
-  Placement fails hard by default so that no VM silently runs where `cladefsd`'s memory governor can't tell its memory pressure; pass `--allow-ungoverned-cgroup` to opt out in unprivileged dev/test environments.
+  A VM that can't be placed in one doesn't start: `cladefsd`'s memory governor couldn't tell its memory pressure.
 - `--vm-uid-base UID` (Linux only): base unprivileged UID/GID for per-VM isolated Firecracker processes (defaults to `100000`, allocating a unique `(uid, gid)` per live VM).
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`): its disks, bucket, KMS and memory budget.
   Unless given (or `--cladefs-socket` is given), one local disk in `<state>/cladefs` with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made once): a developer's machine's.

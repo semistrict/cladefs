@@ -159,7 +159,11 @@ _Avoid_: TMO, VM reclaim (it takes the cache's pages too)
 **Wedged** (a VM process): One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterruptible sleep or a frozen cgroup (board 8535): what the quarantine holds for it comes back only once it exits, if ever, so shrinks and relief count it held, not on its way.
 
 **Governor**: What bounds the daemon's one memory budget, which every cache of its holds under; and, the disk governor, what bounds each host disk's: the open cells first, the part cache what they leave.
-A daemon given its memory (`[memory].bytes`) is governed as within an allowance that never changes, its work's bounds (uploads, dirty pages) scaled to it: its fixed budget (`FixedBudget`).
+Every daemon's memory is governed; nothing turns it off.
+
+**Ceiling** (of the governor's): The most a daemon's caches may hold however much memory its host has free (`[memory].bytes`; without it, all of the host's memory).
+The governor allows less as the host runs short, down to the floor, and the bounds of the daemon's work (uploads, dirty pages) are scaled to it.
+_Avoid_: fixed budget, fixed mode, governed mode (there is no other)
 
 **Host disk**: A filesystem the daemon keeps cell directories or the part cache on, one however many of its directories are opened: what its cell directories and part cache hold, counted, and what the disk governor allows them.
 _Avoid_: volume, device (but for its `MAJOR:MINOR` label)
@@ -308,12 +312,13 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 **Hand over**: Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike.
 The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy.
 Until the move the cell is the source's, after it the target's.
+After it the source **finishes** the hand-over (`FinishCellHandover`), removing the copy it left; before it, a hand-over can be **aborted** (`AbortCellHandover`), which leaves the cell at its source.
 A hand-over is of one cell; a VM's cells move at the same time, by one each: some may move and others not, which the VM manager puts right.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Copy** (of a cell): One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good.
 The ID of one that a hand-over's target makes says which plan it was made for, by a digest in its lower half.
-The cell's record names the one that is the cell; any other is what a hand-over left, for the **sweep of copies** or `DropCell`.
+The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover`, the **sweep of copies** or `DropCell`.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 
 **Offer** (of a cell): What a hand-over's source says of the cell it closed, good for one move: its copy, how many writes its record has had (`swaps`), and, if its log is **whole**, the log's last commit (`whole_through`).
@@ -329,7 +334,7 @@ The daemon opens it for its uploader alone (`cladefsd::unattended`), one closed 
 _Avoid_: orphan (a replica whose writer is lost), unopened
 
 **Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).
-It is the only thing that removes a hand-over's leftovers, at boot and from time to time.
+It removes a hand-over's leftovers at boot and from time to time, whether or not anyone finishes the hand-over; but a persistent cell's old copy stays for `FinishCellHandover` or `DropCell`.
 _Avoid_: collection (a bucket's), reap
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.

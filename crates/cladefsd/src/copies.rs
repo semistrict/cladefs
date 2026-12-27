@@ -65,7 +65,8 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
     let head = head_of(&*daemon_bucket_on(d)?, cell).await?;
     let Some(head) = head.filter(|head| !head.deleted()) else { return Ok(None) };
     let named = |copy: &CellCopy| Some(copies::at(&copy.path)) == head.copy;
-    match pool.copies(cell).into_iter().find(named) {
+    let (copies, whole) = pool.look(cell);
+    match copies.into_iter().find(named) {
         Some(CellCopy { path, state }) => {
             if state == CopyState::Staged {
                 match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
@@ -82,9 +83,9 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
         None => {
             let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
             // It may be on a disk of this host's that is offline.
-            match pool.partial() && head.ephemeral_owner.is_none_or(|owner| owner == here) {
-                true => Err(Errno::EIO),
-                false => Ok(None),
+            match whole || head.ephemeral_owner.is_some_and(|owner| owner != here) {
+                true => Ok(None),
+                false => Err(Errno::EIO),
             }
         }
     }
@@ -200,7 +201,8 @@ fn fate(copy: u64, said: &Said, head: Option<&Head>, winner_dead: bool) -> Fate 
     {
         return Fate::Wait;
     }
-    // A persistent cell's old directory is for `DropCell`, but for one that never was the cell.
+    // A persistent cell's old directory is for its hand-over's end (`FinishCellHandover`) or
+    // `DropCell`, but for one that never was the cell.
     let was_the_cell = said.offered.is_some() || said.staged.is_none();
     if live.is_some_and(|head| head.ephemeral_owner.is_none()) && was_the_cell {
         return Fate::Left;
@@ -282,8 +284,22 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
     }
 }
 
-/// Removes the directories that were `cell`'s here, and are kept for `DropCell` alone: whether any
-/// was. Waits for whoever has one, unlike [`sweep`].
+/// Whether the plan of the ID `plan` offered the cell in the directory `copy`, or something began to
+/// remove it since: it says of none then, and has nothing to lose.
+pub(crate) async fn given_by(copy: &CellCopy, plan: &[u8; 32]) -> Result<bool, Errno> {
+    let CellCopy { path, state } = copy;
+    if !matches!(state, CopyState::Offered | CopyState::Left) {
+        return Ok(false);
+    }
+    if !cells::exists(&path.join(local_cell::DESCRIPTION)).await? {
+        return Ok(true);
+    }
+    let said = HandOver::of(path, OFFERED).await?;
+    Ok(said.is_some_and(|said| said.plan == *plan))
+}
+
+/// Removes the directories that were `cell`'s here, and are kept until told otherwise, for `DropCell`:
+/// whether any was. Waits for whoever has one, unlike [`sweep`].
 pub(crate) async fn remove_left(d: &Arc<Daemon>, cell: CellId) -> Result<bool, Errno> {
     let _taking = crate::migration::target::taking(d, cell).await;
     sweep(d, cell).await?;
