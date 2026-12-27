@@ -563,7 +563,6 @@ pub fn aimed_seeds() -> Vec<Aimed> {
     out.extend(unanswered_forced_take_seeds());
     out.extend(refused_forced_take_seeds());
     out.extend(peer_wal_gone_seeds());
-    out.extend(rebooted_daemon_seeds());
     out
 }
 
@@ -575,7 +574,7 @@ pub struct Sought {
     pub reaches: &'static [&'static str],
 }
 
-pub fn sought() -> [Sought; 2] {
+pub fn sought() -> [Sought; 4] {
     [
         Sought {
             schedule: hand_over_received_again,
@@ -584,6 +583,14 @@ pub fn sought() -> [Sought; 2] {
         Sought {
             schedule: busy_owner_of_dead_backup,
             reaches: &["final_take_refused_beside_dead_backup"],
+        },
+        Sought {
+            schedule: |seed| rebooted_daemon(seed, Op::SyncCell { cell_idx: 0 }),
+            reaches: &["synced_since_a_reboot"],
+        },
+        Sought {
+            schedule: |seed| rebooted_daemon(seed, Op::MakeVersion { cell_idx: 0, keep_last: 0 }),
+            reaches: &["version_made_since_a_reboot"],
         },
     ]
 }
@@ -884,43 +891,34 @@ fn hand_over_received_again(seed: u64) -> Vec<u8> {
     tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
-/// A sync and a version's making told done by a daemon started since the last step, its host dead of
-/// a crash cut as they were asked (board 20040): it uploaded what the crash left, not what the
-/// daemon before it was told.
-fn rebooted_daemon_seeds() -> Vec<Aimed> {
+/// A sync, or a version's making, `asked` and told done by a daemon started since the last step, its
+/// host dead of a crash cut as it was asked, and up again within the step (board 20040): it uploaded
+/// what the crash left, not what the daemon before it was told.
+fn rebooted_daemon(seed: u64, asked: Op) -> Vec<u8> {
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
     let write =
         |commit, size| Op::GuestWriteCommit { cell_idx: 0, commit, size, burst_len: 1, salt: 7 };
-    let schedule = |asked, seed, reaches| {
-        let ops = vec![
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Ordered,
-                ephemeral: false,
-                large_cap: true,
-                short_upload_interval: true,
-            },
-            write(SimCommit::Uploaded, WriteSize::Block4K),
-            Op::DiskFault { io_faults: false, nvme_latency: true, crash_cut: true },
-            write(SimCommit::Ordered, WriteSize::LargeExtent),
-            Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered },
-            asked,
-            Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
-            Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
-            Op::GuestReadVerify { cell_idx: 0 },
-        ];
-        Aimed { tape: tape::encode_schedule(&base_schedule(seed, cfg, ops)), reaches }
-    };
-    let sync = Op::SyncCell { cell_idx: 0 };
-    let version = Op::MakeVersion { cell_idx: 0, keep_last: 0 };
-    let (synced, made): (&[_], &[_]) =
-        (&["synced_since_a_reboot"], &["version_made_since_a_reboot"]);
-    // Each kills the host as it is asked, and has it up again within the step.
-    let seeds = [95, 201, 357].into_iter();
-    seeds.flat_map(|seed| [schedule(sync, seed, synced), schedule(version, seed, made)]).collect()
+    let ops = vec![
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: true,
+            short_upload_interval: true,
+        },
+        write(SimCommit::Uploaded, WriteSize::Block4K),
+        Op::DiskFault { io_faults: false, nvme_latency: true, crash_cut: true },
+        write(SimCommit::Ordered, WriteSize::LargeExtent),
+        Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered },
+        asked,
+        Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
+        Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
+        Op::GuestReadVerify { cell_idx: 0 },
+    ];
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// An extent the bucket has, freed by a commit the bucket hasn't, is gone for its own host's next

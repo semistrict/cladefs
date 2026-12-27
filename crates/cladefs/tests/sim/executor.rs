@@ -2602,6 +2602,16 @@ impl ExecCtx {
                     let asked = self.ask(cli.create_cell(req)).await.map(drop);
                     let copied = matches!(&asked, Err(Some(st))
                         if st.code() == tonic::Code::AlreadyExists);
+                    // A hand-over's target may have taken the cell, unanswered: its copy is the cell
+                    // then, which a stale token keeps from opening, and from being received again,
+                    // until it is placed anew (board 20470).
+                    let handed_here = self.model.cells[idx]
+                        .handing
+                        .as_ref()
+                        .is_some_and(|handing| handing.target == h);
+                    if copied && handed_here {
+                        return Outcome::Skipped;
+                    }
                     let fenced = if copied {
                         // Its copy is there still: a manager of its time places it. Told so or
                         // not, the later taking keeps the cell: the copy opens to no writer.
