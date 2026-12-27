@@ -22,7 +22,11 @@ anyhow = "1.0.105"
 # High-performance allocator for static musl binaries: musl's default mallocng contends heavily
 # under multi-threaded allocation, and mimalloc detects the OS page size at runtime so one arm64
 # binary runs across both 4 KiB (Ubuntu/Debian) and 16 KiB (Fedora Asahi) kernels (MIT).
-mimalloc = { version = "3.7.3", default-features = false }
+# `no_thp`: by default it asks for huge pages for all it holds, and then gives back only what is free
+# of a whole 2 MiB: a daemon of 16 VMs held 921 MiB for the 511 it holds without (board 20299). It
+# also turns them off for the process, which `cladefsd::memory::return_large_allocations` undoes for
+# what asks for them itself, the page cache's slabs.
+mimalloc = { version = "3.7.3", default-features = false, features = ["no_thp"] }
 libmimalloc-sys = { version = "3.7.3", default-features = false }
 libc = { version = "0.2.192", features = ["extra_traits"] }
 aes = "0.9.4"
@@ -96,6 +100,7 @@ tokio = { package = "madsim-tokio", version = "=0.2.30", default-features = fals
 zerocopy = { version = "0.8.66", features = ["derive", "simd"] }
 zeroize = "1.9.2"
 
+ext4_layout = { path = "crates/ext4_layout" }
 extent_device = { path = "crates/extent_device" }
 block_device = { path = "crates/block_device" }
 local_cell = { path = "crates/local_cell" }
@@ -121,6 +126,7 @@ cladefsd = { path = "crates/cladefsd" }
 libcladefs = { path = "crates/libcladefs" }
 unkernel_host = { path = "crates/unkernel_host" }
 cladefs_9p_guest = { path = "crates/cladefs_9p_guest" }
+guest_disk = { path = "crates/guest_disk" }
 cladefs_lisafs_guest = { path = "crates/cladefs_lisafs_guest" }
 cladefs_nfs_guest = { path = "crates/cladefs_nfs_guest" }
 

@@ -45,18 +45,18 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    /// A new directory for the cell of `m`, empty but for its marker.
-    pub(super) async fn new(d: &Arc<Daemon>, p: &Plan, m: &Placement) -> Result<Self, Status> {
+    /// A new directory for the cell of `p`, empty but for its marker.
+    pub(super) async fn new(d: &Arc<Daemon>, p: &Plan) -> Result<Self, Status> {
         let pool = pool(d)?;
         let disk = pool.pick_disk().map_err(errno)?;
-        let path = DiskPool::draw_dir(&disk, m.cell).await.map_err(errno)?;
+        let path = DiskPool::dir_of(&disk, p.cell, p.draw_copy()).await.map_err(errno)?;
         // Before the pool knows it: a sweep that found it first would take it for one that is gone.
         let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        pool.set(m.cell, &path, CopyState::Staged);
+        pool.set(p.cell, &path, CopyState::Staged);
         let made = async {
             aio::create_dir(&path).await.map_err(failed)?;
             aio::sync_dir(path.parent().ok_or_else(invalid)?).await.map_err(failed)?;
-            let target = m.target_incarnation();
+            let target = p.target_incarnation();
             let said = HandOver { plan: p.id, swaps: None, target, digest: [0; 32] };
             mark(d, &path, STAGED, said).await
         };
@@ -66,7 +66,7 @@ impl Scratch {
                 Ok(Self { key, path, disk, hold, have, at })
             }
             Err(err) => {
-                discard(d, m.cell, &path).await;
+                discard(d, p.cell, &path).await;
                 Err(err)
             }
         }
@@ -90,25 +90,20 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let mut grants = Vec::new();
-    for m in &p.cells {
-        let h = held(&b, m.cell).await?.head;
-        if !m.at_source(&h) {
-            return Err(stale());
-        }
-        cells::managed_cell_dir(d, m.cell).await.map_err(errno)?;
-        grants.push((
-            m.cell,
-            Grant {
-                key: p.live,
-                mode: m.mode,
-                epoch: h.epoch,
-                stop: watch::channel(()).0,
-                at: Instant::now(),
-            },
-        ));
+    let h = held(&b, p.cell).await?.head;
+    if !p.at_source(&h) {
+        return Err(stale());
     }
-    d.migrations.pre_copy.grants.lock().unwrap().extend(grants);
+    let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
+    refuse_half_promoted(&path).await?;
+    let grant = Grant {
+        key: p.live,
+        mode: p.mode,
+        epoch: h.epoch,
+        stop: watch::channel(()).0,
+        at: Instant::now(),
+    };
+    d.migrations.pre_copy.grants.lock().unwrap().insert(p.cell, grant);
     Ok(())
 }
 
@@ -127,21 +122,17 @@ pub(super) fn authorized(
 }
 
 // Revoke while a read is acquiring its hold or blocked on the wire.
-// Wait for the matching holds to drop before the manager reopens a writer.
+// Wait for the matching hold to drop before the manager reopens a writer.
 pub(super) async fn revoke(d: &Daemon, plan: &Plan) {
-    let mut stopping = Vec::new();
-    {
+    let stopping = {
         let mut grants = d.migrations.pre_copy.grants.lock().unwrap();
-        for m in &plan.cells {
-            if grants.get(&m.cell).is_some_and(|g| g.key == plan.live)
-                && let Some(g) = grants.remove(&m.cell)
-            {
-                g.stop.send_replace(());
-                stopping.push(g.stop);
-            }
+        match grants.get(&plan.cell) {
+            Some(grant) if grant.key == plan.live => grants.remove(&plan.cell),
+            _ => None,
         }
-    }
-    for stop in stopping {
+    };
+    if let Some(Grant { stop, .. }) = stopping {
+        stop.send_replace(());
         stop.closed().await;
     }
 }
@@ -179,10 +170,8 @@ pub(super) async fn cancel_plan(d: &Arc<Daemon>, p: &Plan) {
         stop.send_replace(());
         stop.closed().await;
     }
-    for m in &p.cells {
-        let _taking = target::taking(d, m.cell).await;
-        forget(d, m.cell, p.live).await;
-    }
+    let _taking = target::taking(d, p.cell).await;
+    forget(d, p.cell, p.live).await;
 }
 
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
@@ -207,7 +196,7 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
 }
 
 // Register the entire request before its first await. A cancellation can
-// arrive before a directory exists or between two members of a round.
+// arrive before a directory exists.
 struct Pull {
     daemon: Arc<Daemon>,
     key: Key,
@@ -224,6 +213,7 @@ pub(crate) async fn pre_copy(
     req: PreCopyCellHandoverRequest,
 ) -> Result<PreCopyCellHandoverResponse, Status> {
     let p = Plan::decode(req.plan.as_ref())?;
+    p.names_as_target(d)?;
     if !(1..=16).contains(&req.max_rounds) {
         return Err(invalid());
     }
@@ -241,27 +231,26 @@ pub(crate) async fn pre_copy(
         let d = &running.daemon;
         let mut result = PreCopyCellHandoverResponse::default();
         for round in 1..=req.max_rounds {
-            let mut counts = Counts::default();
-            for &m in &p.cells {
-                let _taking = target::taking(d, m.cell).await;
+            let counts = {
+                let _taking = target::taking(d, p.cell).await;
                 if stop.has_changed().map_err(|_| stale())? {
                     return Err(stale());
                 }
-                let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-                refuse_a_cell_here(&pool(d)?.copies(m.cell)).await?;
+                let _reservation = pool(d)?.reserve_cell(p.cell).map_err(errno)?;
+                refuse_a_cell_here(&pool(d)?.copies(p.cell)).await?;
                 let state = &d.migrations.pre_copy;
-                let other = state.scratch.lock().unwrap().get(&m.cell).map(|s| s.key);
+                let other = state.scratch.lock().unwrap().get(&p.cell).map(|s| s.key);
                 if let Some(key) = other.filter(|&key| key != p.live) {
-                    forget(d, m.cell, key).await;
+                    forget(d, p.cell, key).await;
                 }
-                let mut scratch = match take(d, m.cell, p.live) {
+                let mut scratch = match take(d, p.cell, p.live) {
                     Some(scratch) => scratch,
-                    None => Scratch::new(d, &p, &m).await?,
+                    None => Scratch::new(d, &p).await?,
                 };
                 let have = std::mem::take(&mut scratch.have);
                 let round = async {
                     let into = (scratch.path.as_path(), have);
-                    let pulled = pull(d, (&p, &m), &req.peer, None, into).await?;
+                    let pulled = pull(d, &p, &req.peer, None, into).await?;
                     // The next round's, computed while the VM still runs, never on the cutover path.
                     Ok((pulled, index(d, &scratch.path).await?))
                 };
@@ -272,17 +261,17 @@ pub(crate) async fn pre_copy(
                     result = round => result,
                 };
                 match pulled {
-                    Ok((n, have)) => {
-                        counts.add(n);
+                    Ok((counts, have)) => {
                         (scratch.have, scratch.at) = (have, Instant::now());
-                        state.scratch.lock().unwrap().insert(m.cell, scratch);
+                        state.scratch.lock().unwrap().insert(p.cell, scratch);
+                        counts
                     }
                     Err(err) => {
-                        discard(d, m.cell, &scratch.path).await;
+                        discard(d, p.cell, &scratch.path).await;
                         return Err(err);
                     }
                 }
-            }
+            };
             super::count(&super::COUNTS.rounds, 1);
             result.rounds = round;
             result.transferred_bytes += counts.sent;

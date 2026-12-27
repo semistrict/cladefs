@@ -12,7 +12,7 @@
 //! before the move or the crash.
 
 use super::cold_base::wan_world;
-use super::post_copy::{arm, made_cell, quiesce_at, receive_cells_at, serving, start_at};
+use super::post_copy::{arm, made_cell, quiesce_at, receive_cell_at, serving, start_at};
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
 use bucket_cell::head;
@@ -213,18 +213,18 @@ impl Scene {
         self.manager.spawn(abort).await.unwrap().unwrap();
     }
 
-    /// Moves the cells of `plan` from host `from` to host `to`.
+    /// Moves the cell of `plan` from host `from` to host `to`.
     async fn moves(&self, plan: CellHandover, from: u8, to: u8) {
         let offered = self.offered(plan, from).await;
         self.received(offered, to).await;
     }
 
     async fn offered(&self, plan: CellHandover, from: u8) -> ReceiveCellHandoverRequest {
-        self.manager.spawn(start_at(from, plan, vec![])).await.unwrap()
+        self.manager.spawn(start_at(from, plan)).await.unwrap()
     }
 
     async fn received(&self, offered: ReceiveCellHandoverRequest, to: u8) {
-        let moved = async move { drop(receive_cells_at(to, offered).await.unwrap()) };
+        let moved = async move { drop(receive_cell_at(to, offered).await.unwrap()) };
         self.manager.spawn(moved).await.unwrap();
     }
 
@@ -356,7 +356,7 @@ fn plan(cell: &Written, token: u64, committed: u64, writer_epoch: u64) -> CellHa
     let mut secret = vec![0x75; 16];
     secret.extend(cell.cell.to_le_bytes());
     secret.extend(token.to_le_bytes());
-    CellHandover { source_memory_cell: 0, tenant: 0, secret, cells: vec![entry] }
+    CellHandover { tenant: 0, secret, cells: vec![entry] }
 }
 
 /// Up to `most`, as the seed says.
@@ -750,7 +750,7 @@ async fn a_drain_uploads_what_moved_unheard(level: FsyncLevel) {
     let (cell, plan) = scene.closed(level).await;
     let offered = scene.offered(plan, SOURCE).await;
     arm(&scene.node(2), Some(TargetFault::AfterAccept)).await;
-    let moved = async move { receive_cells_at(2, offered).await };
+    let moved = async move { receive_cell_at(2, offered).await };
     scene.manager.spawn(moved).await.unwrap().unwrap_err();
     // Board 20242: a daemon that restarted needs the backup peer of a Wal cell, which it may be.
     if level == FsyncLevel::Ordered && madsim::rand::random() {

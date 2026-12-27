@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A move of ephemeral cells to another host as a VM manager makes one: the calls of the general
-//! hand-over, in their order, each on the host it is for. cladefs's tests and drivers move cells by
-//! it; the daemon has no part in it.
+//! A move of an ephemeral cell to another host as a VM manager makes one: the calls of a hand-over,
+//! in their order, each on the host it is for. A VM's cells move by one each, all at the same time.
+//! cladefs's tests and drivers move cells by it; the daemon has no part in it.
 
 use super::proto::cladefsd_client::CladefsdClient;
 use super::proto::*;
@@ -13,30 +13,27 @@ use prost::Message;
 use tonic::transport::Channel;
 use tonic::{Response, Status};
 
-/// The plan of a move, the peer address of the host the cells are on, and what that host offered of
-/// them once [`CellMove::start`] had it close them.
+/// The plan of a move, the peer address of the host the cell is on, and what that host offered of it
+/// once [`CellMove::start`] had it close the cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellMove(ReceiveCellHandoverRequest);
 
 impl CellMove {
-    /// A move of `cells`, ephemeral ones of one tenant, from the host of the incarnation `source`,
-    /// serving its peers at `peer`, to the one of `target` ([`incarnation`]).
-    pub fn new(cells: &[CellId], (source, peer): (u64, &str), target: u64) -> Self {
-        let mut cells = cells.to_vec();
-        cells.sort_unstable_by_key(|cell| cell.id);
-        let tenant = cells.first().map_or(0, |cell| cell.tenant);
+    /// A move of `cell`, an ephemeral one, from the host of the incarnation `source`, serving its
+    /// peers at `peer`, to the one of `target` ([`incarnation`]).
+    pub fn new(cell: CellId, (source, peer): (u64, &str), target: u64) -> Self {
         let mut secret = Vec::with_capacity(32);
         while secret.len() < 32 {
             let word: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
             secret.extend_from_slice(&word.to_le_bytes());
         }
-        let cells = cells.iter().map(|cell| HandoverCell {
+        let moved = HandoverCell {
             cell: cell.id,
             source_incarnation: source,
             target_incarnation: target,
             ..Default::default()
-        });
-        let plan = CellHandover { secret, tenant, cells: cells.collect(), source_memory_cell: 0 };
+        };
+        let plan = CellHandover { secret, tenant: cell.tenant, cells: vec![moved] };
         Self(ReceiveCellHandoverRequest {
             plan: Some(plan),
             peer: peer.to_owned(),
@@ -45,7 +42,7 @@ impl CellMove {
         })
     }
 
-    /// Has the source, `source`, let the target copy the cells while they are open.
+    /// Has the source, `source`, let the target copy the cell while it is open.
     pub async fn allow(
         &self,
         source: &mut CladefsdClient<Channel>,
@@ -53,7 +50,7 @@ impl CellMove {
         source.allow_cell_pre_copy(AllowCellPreCopyRequest { plan: self.0.plan.clone() }).await
     }
 
-    /// Has the target, `target`, copy the cells while they are open, in `rounds` rounds at most,
+    /// Has the target, `target`, copy the cell while it is open, in `rounds` rounds at most,
     /// ended by one that sent no more than a MiB.
     pub async fn pre_copy(
         &self,
@@ -69,18 +66,18 @@ impl CellMove {
         target.pre_copy_cell_handover(request).await
     }
 
-    /// Has the source offer the cells, closed: `EBUSY` while one is open.
+    /// Has the source close the cell and offer it: `EBUSY` while it is open.
     pub async fn start(
         &mut self,
         source: &mut CladefsdClient<Channel>,
     ) -> Result<Response<()>, Status> {
-        let request = StartCellHandoverRequest { plan: self.0.plan.clone(), transfer: Vec::new() };
+        let request = StartCellHandoverRequest { plan: self.0.plan.clone() };
         let started = source.start_cell_handover(request).await?.into_inner();
         (self.0.digests, self.0.offers) = (started.digests, started.offers);
         Ok(Response::new(()))
     }
 
-    /// Has the target take the cells that [`CellMove::start`] had offered.
+    /// Has the target take the cell that [`CellMove::start`] had offered.
     pub async fn receive(
         &self,
         target: &mut CladefsdClient<Channel>,
@@ -88,8 +85,8 @@ impl CellMove {
         target.receive_cell_handover(self.0.clone()).await
     }
 
-    /// Has the source keep the cells that haven't moved: `EEXIST`, naming them, if any has. What it
-    /// has left of those that moved goes.
+    /// Has the source take the cell back, whose offer no target can take from then on: `EEXIST` if
+    /// one took it already.
     pub async fn abort(
         &self,
         source: &mut CladefsdClient<Channel>,

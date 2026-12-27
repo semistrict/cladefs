@@ -942,10 +942,7 @@ impl Vm {
             }
             if runs.is_empty() {
                 self.commit_runs_buf = runs;
-                self.wait_for_flush_condition(|s| {
-                    s.queue.len() < MAX_QUEUED_DISK_COMMITS
-                        || (s.queue.is_empty() && s.in_flight.is_none())
-                })?;
+                self.wait_for_flush_condition(|s| s.has_room(0))?;
                 self.harvest_disk_outcomes(index)?;
                 let Some(disk) = self.regions[index].disk_mut() else {
                     return Err(Error::internal("a disk gone as it committed"));
@@ -1157,7 +1154,7 @@ impl Vm {
                 disk.private_budget_pages == 0 && !self.gone.load(Ordering::Acquire)
             }
             Err(CommitRunsError { error: err, rollback_ok }) => {
-                let errno = disk_commit_errno(&err);
+                let errno = crate::refused::commit_errno(&err);
                 let cancelled = err.chain().any(|cause| cause.is::<block_device::Cancelled>());
                 let recoverable =
                     rollback_ok && !blocks.is_failed() && blocks.cell().halted().is_none();
@@ -1308,10 +1305,38 @@ impl Vm {
         wait_for_flush_with(&shared, pred, |bell| self.poll_uffd_or_bell(bell))
     }
 
+    /// Tells the commit queue of the disks its VM asked to hang up since, as this thread waits for
+    /// commits, which may be until a disk in trouble works again: that disk hung up, the queue gives
+    /// them up. The requests are served in their order, after.
+    #[cfg(target_os = "linux")]
+    fn note_hang_ups(&mut self) {
+        if let Some(windows) = &self.window_dispatch.windows {
+            self.window_dispatch.pending_windows.extend(windows.try_iter());
+        }
+        let parked = self.reclaim.deferred_ops.iter().filter_map(|op| match op {
+            DeferredReclaimOp::Window(request) => Some(request),
+            DeferredReclaimOp::VqSlow(_) => None,
+        });
+        for request in parked.chain(&self.window_dispatch.pending_windows) {
+            if matches!(request.change, window::Change::DetachDisk)
+                && let Some(index) = self.window_of(&request.device)
+                && let Some(disk) = self.regions[index].disk()
+                && disk.blocks.cell().same(&request.cell)
+                && let Some(worker) = &self.committer
+            {
+                worker.flush.is_to_hang_up(disk.id);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn poll_uffd_or_bell(&mut self, bell: &Bell) -> Result<(), Error> {
+        self.note_hang_ups();
         if self.gone.load(Ordering::Acquire) {
             self.close_uffd_on_dead_peer();
+            if let Some(worker) = &self.committer {
+                worker.flush.vm_is_gone();
+            }
             bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err))?;
             return Ok(());
         }
@@ -1343,13 +1368,10 @@ impl Vm {
                 if s.panicked {
                     return Err(Error::internal("disk commit worker panicked"));
                 }
-                (s.queued_bytes.saturating_add(s.in_flight_bytes).saturating_add(chunk_len)
-                    <= MAX_QUEUED_DISK_COMMIT_BYTES
-                    && s.queue.len() < MAX_QUEUED_DISK_COMMITS)
-                    || (s.queue.is_empty() && s.in_flight.is_none())
+                s.has_room(chunk_len)
             };
             if per_vm_ok {
-                if let Some(reservation) = memory.try_reserve_active(chunk_len) {
+                if let Some(reservation) = shared.try_reserve(chunk_len) {
                     return Ok(reservation);
                 }
                 memory.urge_all();
@@ -1366,13 +1388,13 @@ impl Vm {
     fn wait_for_global_commit_budget(&mut self, bytes: usize) -> Result<CommitReservation, Error> {
         let shared = self.committer.as_ref().expect("commit worker spawned above").flush_shared();
         let memory = shared.memory().clone();
-        if let Some(reservation) = memory.try_reserve_active(bytes) {
+        if let Some(reservation) = shared.try_reserve(bytes) {
             return Ok(reservation);
         }
         let _wait_guard = memory.register_waiter(&shared.bell);
         loop {
             shared.bell.answer();
-            if let Some(reservation) = memory.try_reserve_active(bytes) {
+            if let Some(reservation) = shared.try_reserve(bytes) {
                 return Ok(reservation);
             }
             memory.urge_all();
@@ -1505,6 +1527,7 @@ impl Vm {
             return Ok(());
         };
         let shared = worker.flush.clone();
+        shared.vm_is_gone();
         wait_for_flush_with(
             &shared,
             |s| {
@@ -1542,6 +1565,7 @@ impl Vm {
         let Some(worker) = self.committer.as_ref() else {
             return Ok(());
         };
+        worker.flush.vm_is_gone();
         worker.drain_blocking();
         for index in 0..self.regions.len() {
             self.harvest_disk_outcomes(index)?;
@@ -1567,6 +1591,15 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
+        let discard = match self.checked_discard(index, at, len) {
+            Ok(discard) => discard,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        #[cfg(target_os = "linux")]
+        if self.holds_nothing(index, &discard)? {
+            bucket_cell::buggify::probe("fdisk_discard_of_nothing");
+            return Ok(Ok(()));
+        }
         // Fence: settle any active reclaim on this disk, pause commit queue, and drain queued async
         // `Ordered` commits before staging a discard so an earlier commit cannot overwrite a later
         // discard in `BlockDevice`.
@@ -1596,26 +1629,56 @@ impl Vm {
         result
     }
 
+    /// The bytes a discard of `len` at `at` of region `index`'s disk covers: `EROFS` if the disk is
+    /// read-only, `EIO` if a commit of it failed, and `EINVAL` if they aren't whole pages of it.
+    fn checked_discard(&self, index: usize, at: u64, len: u64) -> Result<Range<u64>, Errno> {
+        let ps = page_size();
+        let disk = self.regions[index].disk().expect("disk checked by caller");
+        if disk.read_only {
+            return Err(Errno::EROFS);
+        }
+        if disk.failed {
+            return Err(Errno::EIO);
+        }
+        let end = at.checked_add(len).filter(|&end| end <= disk.size).ok_or(Errno::EINVAL)?;
+        if len == 0 || !at.is_multiple_of(ps) || !len.is_multiple_of(ps) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(at..end)
+    }
+
+    /// Whether nothing is in `range` of region `index`'s disk to discard, as far as is known at once:
+    /// its window holds no page the guest wrote there, and its image stores nothing there. ext4
+    /// discards each free part of each block group, and waits for it, so that most discards of a
+    /// trim are such (board 20178).
+    ///
+    /// Asked with commits going on, and of the window first: a page written stays in it until the
+    /// image has it (reclaim takes none that a commit still holds), so that one on its way is met in
+    /// one or the other. What the guest writes there meanwhile is as if written after the discard.
+    #[cfg(target_os = "linux")]
+    fn holds_nothing(&self, index: usize, range: &Range<u64>) -> Result<bool, Error> {
+        let region = &self.regions[index];
+        let base = region.described.base_host_virt_addr;
+        let written = (self.guest.private_pages())
+            .and_then(|pages| pages.runs(base + range.start, base + range.end))
+            .map_err(|err| Error::io("the pages written of a discard", err))?;
+        let disk = region.disk().expect("disk checked by caller");
+        Ok(written.is_empty() && disk.blocks.known_empty(range.clone()))
+    }
+
     pub(super) fn discard_disk_inner(
         &mut self,
         index: usize,
         at: u64,
         len: u64,
     ) -> Result<Result<(), Errno>, Error> {
-        let ps = page_size();
+        // Again: a commit the fence waited for may have failed.
+        let end = match self.checked_discard(index, at, len) {
+            Ok(discard) => discard.end,
+            Err(errno) => return Ok(Err(errno)),
+        };
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         let size = disk.size;
-        if disk.read_only {
-            return Ok(Err(Errno::EROFS));
-        }
-        if disk.failed {
-            return Ok(Err(Errno::EIO));
-        }
-        let end = at.checked_add(len).filter(|&end| end <= size);
-        let Some(end) = end.filter(|_| len > 0 && at.is_multiple_of(ps) && len.is_multiple_of(ps))
-        else {
-            return Ok(Err(Errno::EINVAL));
-        };
         // Pending before any of its pages goes: a fault served meanwhile, of a page or a node not
         // held yet, reads zeros then, rather than put back for good what storage still holds.
         //
@@ -2175,6 +2238,15 @@ impl Vm {
         if !disk.blocks.cell().same(cell) {
             return Ok(Err(Errno::EBUSY));
         }
+        // Its cell is to close: should it refuse the last commits, they are dropped.
+        #[cfg(target_os = "linux")]
+        let _hanging_up =
+            self.committer.as_ref().map(|worker| worker.flush_shared().hangs_up(disk.id));
+        self.detach_disk_at(index)
+    }
+
+    /// [`Self::detach_disk`], of the disk of region `index`.
+    fn detach_disk_at(&mut self, index: usize) -> Result<Result<(), Errno>, Error> {
         // Fence: revoke any direct commit virtqueue on this region, drain in-flight cold faults,
         // stop and join all lookahead tasks (so no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>`
         // survives past detach; review 380 finding 2299), and drain queued async `Ordered` commits

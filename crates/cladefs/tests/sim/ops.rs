@@ -96,12 +96,15 @@ pub enum During {
     Again,
     OpenOnSource,
     OpenOnTarget,
+    DeleteOnSource,
+    /// Another call takes the persistent cell there, at the token that the move would give it.
+    TakeOnTarget,
     /// An operator takes the target's host for lost, and then it is.
     DecommissionTarget,
 }
 
 impl During {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Nothing,
         Self::CrashSource,
         Self::CrashTarget,
@@ -117,10 +120,17 @@ impl During {
         Self::OpenOnSource,
         Self::OpenOnTarget,
         Self::DecommissionTarget,
+        Self::DeleteOnSource,
+        Self::TakeOnTarget,
     ];
 
     pub fn from_index(i: u8) -> Self {
         Self::ALL[usize::from(i) % Self::ALL.len()]
+    }
+
+    /// Its place among [`Self::ALL`], for [`Self::from_index`].
+    pub fn index(self) -> u8 {
+        Self::ALL.iter().position(|&during| during == self).expect("every one is among them") as u8
     }
 }
 
@@ -134,6 +144,7 @@ pub struct Beside {
 
 impl Beside {
     pub const WAIT: Self = Self { after: 0, during: During::Nothing };
+    pub const UNDER_WAY: Self = Self { after: 1, during: During::Nothing };
 }
 
 /// Governor pressure / limit actions (`SetMemoryLimit`, `SetMemoryWeight`, `SetTenantInFlight`,
@@ -277,7 +288,8 @@ pub enum Op {
         cell_idx: u8,
         target_host: u8,
         action: HandoverAction,
-        /// Whether the host's other cells of the tenant go with it, of either kind.
+        /// Whether the host's other cells of the tenant go at the same time, of either kind, by a
+        /// plan each.
         with_others: bool,
         beside: Beside,
     },

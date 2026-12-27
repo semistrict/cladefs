@@ -264,12 +264,6 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
 /// Encodes a [`Schedule`] into the canonical fixed-width byte tape format so hand-crafted Rust
 /// seeds and regression scenarios feed directly into `fuzz_engine`.
 pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
-    let ops = schedule.ops.len();
-    assert!(
-        ops <= MAX_TAPE_OPS,
-        "schedule {}: {ops} ops, decoded as {MAX_TAPE_OPS}",
-        schedule.madsim_seed
-    );
     let c = &schedule.config;
     let mut out = Vec::with_capacity(HEADER_LEN + schedule.ops.len() * RECORD_LEN);
     out.extend_from_slice(&(schedule.madsim_seed as u32).to_le_bytes());
@@ -346,8 +340,13 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
     out.push(classify_ratchet_policy(c.ratchet_policy) | (started << 1) | low_limit);
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    for op in &schedule.ops {
-        out.extend_from_slice(&encode_op(*op));
+    // What a tape can't say would be another step, or none, and nothing would tell.
+    assert!(schedule.ops.len() <= MAX_TAPE_OPS, "{} ops are too many", schedule.ops.len());
+    for &op in &schedule.ops {
+        let record = encode_op(op);
+        let decoded = decode_op(&record, c.host_count);
+        assert_eq!(encode_op(decoded), record, "{op:?} is decoded as {decoded:?}");
+        out.extend_from_slice(&record);
     }
     out
 }
@@ -448,7 +447,7 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
                 HandoverAction::PreCopyAndLeave => 4,
             };
             let a = a << 1 | u8::from(with_others);
-            [tag, cell_idx, h(target_host), a, beside.after, beside.during as u8]
+            [tag, cell_idx, h(target_host), a, beside.after, beside.during.index()]
         }
         Op::DrainHost { host, restart_after, lose_disk } => {
             [tag, h(host), u8::from(restart_after), u8::from(lose_disk), 0, 0]

@@ -16,6 +16,8 @@
 //!    with the directory it staged.
 //! 4. A source that wants its cell back first bumps `swaps`, and takes its marker away only then.
 //! 5. A sweep on each host removes directories that the head doesn't name.
+//! 6. The directory's ID says which plan it was staged for, so that a target asked again tells the cell
+//!    that the plan moved there from one that came there otherwise ([`State::answers_moved`]).
 //!
 //! One step is a read of the head with the conditional write that depends on it, taken where the write
 //! lands. A write whose answer is lost (`MoveLate`) lands at any later time, or never.
@@ -73,6 +75,8 @@ pub struct Rules {
     pub abort_sees_disk: bool,
     /// A waiter reads the head again, rather than wait for its own host's receive.
     pub wait_rereads: bool,
+    /// A target answers that a plan moved the cell only if the head names a directory of that plan's.
+    pub answer_checks_copy: bool,
 }
 
 impl Rules {
@@ -95,6 +99,7 @@ impl Rules {
         one_offer: true,
         abort_sees_disk: true,
         wait_rereads: true,
+        answer_checks_copy: true,
     };
 }
 
@@ -651,6 +656,22 @@ impl State {
         self.head = Head { own, copy, swaps: self.head.swaps + 1, ..self.head };
         self.moves += 1;
         true
+    }
+
+    /// Whether host `h`, asked to receive the cell by plan `g`, answers that it did.
+    pub fn answers_moved(&self, h: usize, g: usize, rules: &Rules) -> bool {
+        let (p, k) = (&self.plans[g], self.head.copy as usize);
+        p.minted()
+            && p.tgt == self.inc(h)
+            && self.owns(h)
+            && self.finds(h, k)
+            && (!rules.answer_checks_copy || self.dirs[k].by as usize == g)
+    }
+
+    /// No target answers that a plan moved the cell which didn't.
+    pub fn answers_own_move_alone(&self, rules: &Rules) -> bool {
+        (0..HOSTS)
+            .all(|h| (0..PLANS).all(|g| self.plans[g].used || !self.answers_moved(h, g, rules)))
     }
 
     fn stop(&mut self, h: usize, phase: Phase) {
@@ -1334,6 +1355,9 @@ impl Model for HandoverModel {
             Property::always("NoMoveByDecommissioned", |_, s: &State| {
                 !s.broken.moved_by_decommissioned
             }),
+            Property::always("AnswersOwnMoveAlone", |m: &Self, s: &State| {
+                s.answers_own_move_alone(&m.rules)
+            }),
         ]
     }
 }
@@ -1349,7 +1373,8 @@ fn mutations(threads: usize) {
     let abort: (&str, Holds) = ("AbortIsFinal", |_, s| !s.broken.abort_is_final);
     let named: (&str, Holds) = ("MovedToNamedHost", |_, s| !s.broken.moved_to_named);
     let dead: (&str, Holds) = ("NoMoveByDecommissioned", |_, s| !s.broken.moved_by_decommissioned);
-    let all: [(&str, HandoverModel, Rules, (&'static str, Holds)); 17] = [
+    let answers: (&str, Holds) = ("AnswersOwnMoveAlone", |m, s| s.answers_own_move_alone(&m.rules));
+    let all: [(&str, HandoverModel, Rules, (&'static str, Holds)); 18] = [
         ("NoReopenBump", ONCE, Rules { reopen_bumps: false, ..ALL }, owner),
         ("SweepsNamedCopy", ONCE, Rules { sweep_spares_named: false, ..ALL }, owner),
         ("NoOfferSync", ONCE, Rules { offer_synced: false, ..ALL }, owner),
@@ -1371,6 +1396,12 @@ fn mutations(threads: usize) {
             HandoverModel::RETURN,
             Rules { start_checks_plan: false, move_checks_swaps: false, ..ALL },
             abort,
+        ),
+        (
+            "AnswersForATake",
+            HandoverModel::LIFECYCLE,
+            Rules { answer_checks_copy: false, ..ALL },
+            answers,
         ),
     ];
     for (label, model, rules, (name, holds)) in all {
@@ -1417,6 +1448,9 @@ fn witnesses(threads: usize) {
     });
     reaches("TakenFromOffer", HandoverModel::LIFECYCLE, "TakenFromOffer", |_, s| {
         s.left.takes == 0 && s.dirs.iter().any(|d| d.offer != Offer::NONE)
+    });
+    reaches("AnsweredOnceOpen", HandoverModel::ONCE, "AnsweredOnceOpen", |m, s| {
+        s.answers_moved(1, 0, &m.rules) && s.hosts[1].open != NONE && s.acked > 1
     });
 }
 

@@ -31,10 +31,17 @@
 //! 2. `verify`: a second VM on the same cell mounts it and checks the kept files again, every
 //!    byte, from the host's copy: what a fault path dropped of `F_DISK`'s dirty tracking the
 //!    host never got, and this VM reads the old bytes.
+//!
+//! On ext4 ([`FsKind::Ext4`]), which shares no extents, the program's cases that copy
+//! nothing on write (`--unshared`): a truncate that waits for a pin of a folio another process keeps
+//! mapping (0024), stores into a 2 MiB entry, and fsyncs racing faults.
 
+use crate::crash_harness::FsKind;
 use macros::{guest, host};
 
-pub struct TestDaxDiskCow;
+pub struct TestDaxDiskCow {
+    pub fs: FsKind,
+}
 
 const ROLE: &str = "CLADEFS_DAX_COW_ROLE";
 /// Set (`1`) when the guest kernel is the debug one, whose fault injection the cases need.
@@ -61,7 +68,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs util-linux build-base linux-headers
+RUN apk add --no-cache xfsprogs e2fsprogs util-linux build-base linux-headers
 COPY test_dax.c /tmp/test_dax.c
 RUN gcc -O2 -Wall -Wextra -Werror -pthread -static /tmp/test_dax.c -o /usr/local/bin/test_dax \
     && rm -f /tmp/test_dax.c \
@@ -138,6 +145,7 @@ RUN gcc -O2 -Wall -Wextra -Werror -pthread -static /tmp/test_dax.c -o /usr/local
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::guest_dax::{make_ext4, run};
     use crate::guest_init::{complain_out, say_out};
     use nix::libc;
     use std::ffi::CString;
@@ -153,15 +161,6 @@ mod guest {
     /// The `KEEP` lines of the write VM's runs of test_dax, on the disk for the verify VM.
     const KEPT: &str = "/mnt/disk/kept.log";
 
-    fn run(program: &str, args: &[&str]) {
-        let status = Command::new(program)
-            .args(args)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap_or_else(|e| panic!("{program}: {e}"));
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
-
     fn mount(source: &str, target: &str, fstype: &str, options: &str) -> std::io::Result<()> {
         let source = CString::new(source).unwrap();
         let target = CString::new(target).unwrap();
@@ -174,12 +173,16 @@ mod guest {
         if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
 
-    fn mount_xfs() {
-        mount(DEVICE, MNT, "xfs", "dax=always")
+    fn mount_disk(fs: FsKind) {
+        let fs = match fs {
+            FsKind::Xfs => "xfs",
+            FsKind::Ext4 => "ext4",
+        };
+        mount(DEVICE, MNT, fs, "dax=always")
             .unwrap_or_else(|e| panic!("mount {DEVICE} -o dax=always: {e}"));
     }
 
-    fn umount_xfs() {
+    fn umount_disk() {
         let target = CString::new(MNT).unwrap();
         // SAFETY: Valid C string for umount(2).
         let ret = unsafe { libc::umount(target.as_ptr()) };
@@ -275,30 +278,41 @@ mod guest {
     }
 
     /// The write VM's work: the program's cases, keeping their files, then those checked.
-    fn write(faults: bool) {
-        // su=2m: PMD-aligned extents, so that a file's first read maps a 2 MiB entry, which
-        // test_dax.c checks for.
-        let mkfs = ["-K", "-f", "-d", "su=2m,sw=1", "-m", "reflink=1", "-b", "size=4096"];
-        run("mkfs.xfs", &[&mkfs[..], &[DEVICE]].concat());
-        mount_xfs();
+    fn write(fs: FsKind, faults: bool) {
+        match fs {
+            // su=2m: PMD-aligned extents, so that a file's first read maps a 2 MiB entry, which
+            // test_dax.c checks for. ext4 aligns an extent of 2 MiB by itself.
+            FsKind::Xfs => run(
+                "mkfs.xfs",
+                &["-K", "-f", "-d", "su=2m,sw=1", "-m", "reflink=1", "-b", "size=4096", DEVICE],
+            ),
+            FsKind::Ext4 => make_ext4(DEVICE, None),
+        }
+        mount_disk(fs);
         fs::create_dir_all(DIR).unwrap();
         run("dmesg", &["--clear"]);
-        let mut kept = run_cases(&["--only-invrace"], faults);
-        kept.extend(run_cases(&[], faults));
-        if faults {
+        let mut kept = match fs {
+            FsKind::Xfs => {
+                let mut kept = run_cases(&["--only-invrace"], faults);
+                kept.extend(run_cases(&[], faults));
+                kept
+            }
+            FsKind::Ext4 => run_cases(&["--unshared"], faults),
+        };
+        if faults && fs == FsKind::Xfs {
             // XFS takes always_cow at mount time alone (xfs_fs_fill_super()), so remount under
             // it; its dirty-entry cases' 4K writes are CoW faults only then.
-            umount_xfs();
+            umount_disk();
             always_cow(true);
-            mount_xfs();
+            mount_disk(fs);
             assert!(
                 dmesg().contains("using DEBUG-only always_cow mode"),
                 "XFS did not mount {DEVICE} in always_cow mode"
             );
             kept.extend(run_cases(&["--dirty-pmd"], faults));
-            umount_xfs();
+            umount_disk();
             always_cow(false);
-            mount_xfs();
+            mount_disk(fs);
         }
         assert_kernel_quiet("running test_dax");
         let mut log = fs::File::create(KEPT).unwrap_or_else(|e| panic!("{KEPT}: {e}"));
@@ -309,7 +323,7 @@ mod guest {
         // SAFETY: plain sync(2).
         unsafe { libc::sync() };
         // Unmounting evicts the inodes: a leaked nrpages is a BUG in clear_inode().
-        umount_xfs();
+        umount_disk();
         assert_kernel_quiet("checking the kept files and unmounting");
     }
 
@@ -335,13 +349,13 @@ mod guest {
             }
             match std::env::var(ROLE).expect("role env").as_str() {
                 "write" => {
-                    write(faults);
+                    write(self.fs, faults);
                     say_out("WRITE_OK");
                 }
                 "verify" => {
-                    mount_xfs();
+                    mount_disk(self.fs);
                     check_kept();
-                    umount_xfs();
+                    umount_disk();
                     assert_kernel_quiet("reading the kept files back");
                     say_out("VERIFY_OK");
                 }

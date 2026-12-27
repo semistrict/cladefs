@@ -12,7 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Ending, Publicness, is_loss_error, says_wal_held};
+use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::left_over;
@@ -740,33 +740,69 @@ impl ExecCtx {
         }
     }
 
-    /// Reads every version of cell `idx` the model knows is there, on every host: the bucket has it,
-    /// and those the cell was on once must not look for it in a directory gone since (board 19968).
+    /// Reads every version of cell `idx` that its manager was told of and its head names, once the
+    /// head names all it must, on every host: the bucket has it, and those the cell was on once must
+    /// not look for it in a directory gone since (board 19968).
     async fn verify_versions(&mut self, idx: usize) {
         let cell = self.model.cells[idx].clone();
         // A Memory cell's versions are opened by forking them, not by a reader.
         if cell.deleted || cell.maybe_deleted || cell.kind == super::SimCellKind::Memory {
             return;
         }
+        let named = self.versions_named(&cell).await;
+        let told = |id: &u64| cell.versions.iter().any(|version| version.id == *id);
+        let pruned = |version: &VersionSnapshot| {
+            version.maybe_pruned.is_some() && !version.maybe_dropped && !named.contains(&version.id)
+        };
+        // The making that dropped it left a version, which its manager never heard of.
+        if cell.late_keeps.contains_key(&cell.owner)
+            && cell.versions.iter().any(pruned)
+            && !named.iter().all(told)
+        {
+            self.observer().milestone("told_version_dropped_late");
+        }
+        let there = cell.versions.iter().filter(|version| named.contains(&version.id));
         let hosts = 1..=self.host_count();
-        let there = cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped);
-        for (version, host) in there.flat_map(|v| hosts.clone().map(move |h| (v, h))) {
+        for (version, host) in there.flat_map(|v| hosts.clone().map(move |host| (v, host))) {
             self.serving_healed(host).await;
             let healing = madsim::time::Instant::now();
             let reader = loop {
                 match self.open_version_on(host, idx, version).await {
-                    Ok(reader) => break reader,
+                    Ok(reader) => break Some(reader),
                     // Its bucket may hold a request for longer than an opening is given.
                     Err(Errno::ETIMEDOUT) if healing.elapsed() < HEALED_WITHIN => {}
-                    Err(errno) => panic!(
-                        "version {} of cell {} opens not on host {host}, healed: {errno:?}",
-                        version.id, cell.cell
-                    ),
+                    Err(errno) => {
+                        // A drop that gave no answer may land only now.
+                        let named = self.versions_named(&cell).await;
+                        assert!(
+                            !named.contains(&version.id),
+                            "version {} of cell {} opens not on host {host}, healed: {errno:?}; its \
+                             head names {named:?}",
+                            version.id,
+                            cell.cell
+                        );
+                        break None;
+                    }
                 }
             };
+            let Some(reader) = reader else { continue };
             let served = verify_live_reader(&self.cluster, reader, true).await;
             assert!(served, "a healed host died as a version was read");
             self.observer().milestone("final_version_verified");
         }
+    }
+
+    /// The versions that `cell`'s head names, which what became of the cell must explain.
+    async fn versions_named(&self, cell: &CellModel) -> Vec<u64> {
+        let head = self.head_healed(CellId { tenant: cell.tenant, id: cell.cell }).await;
+        let versions = head.map(|head| head.versions).unwrap_or_default();
+        let named: Vec<u64> = versions.iter().map(|version| version.id).collect();
+        if let Some(why) = cell.versions_unexplained(&named) {
+            panic!(
+                "cell {}'s head, healed: {why}: {versions:?}, of {:?}",
+                cell.cell, cell.versions
+            );
+        }
+        named
     }
 }

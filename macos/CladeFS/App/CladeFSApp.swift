@@ -132,7 +132,7 @@ private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CCh
 
 /// Locates the fused guest `unkernel-fs-hardened` (the `unkernel` kernel with `lisafsd` linked
 /// into it, compiled by `wasm2c`) bundled inside the embedded FSKit extension (or host app
-/// resources), so that `CladeFS.app` can make new XFS images and cells in-process.
+/// resources), so that `CladeFS.app` can make new ext4 images and cells in-process.
 func locateBundledFusedGuest() throws -> String {
     #if SETUP_TESTS
     let extensions = Bundle.main.bundleURL.deletingLastPathComponent()
@@ -152,7 +152,7 @@ func locateBundledFusedGuest() throws -> String {
 }
 
 /// Manages the lifetime of the in-process `CladefsDaemon` C handle with fine-grained reference
-/// counting (`NSCondition`) so long-running `start()` and `createXfsCell()` calls run unlocked
+/// counting (`NSCondition`) so long-running `start()` and `createExt4Cell()` calls run unlocked
 /// off the main thread while `status()` and `hasEverBooted` stay non-blocking and `stop()` waits
 /// for every in-flight operation before draining and freeing the handle.
 final class DaemonController: @unchecked Sendable {
@@ -264,7 +264,7 @@ final class DaemonController: @unchecked Sendable {
         return readStatus(h)
     }
 
-    func createXfsCell(
+    func createExt4Cell(
         capacityBytes: UInt64,
         kernelPath: String
     ) -> Result<String, NSError> {
@@ -280,7 +280,7 @@ final class DaemonController: @unchecked Sendable {
         var cellBuf = [CChar](repeating: 0, count: 128)
         var errBuf = [CChar](repeating: 0, count: 1024)
         let rc: Int32 = kernelPath.withCString { kPtr in
-            cladefs_daemon_create_xfs_cell(
+            cladefs_daemon_create_ext4_cell(
                 h,
                 0,
                 capacityBytes,
@@ -296,7 +296,7 @@ final class DaemonController: @unchecked Sendable {
             return .failure(NSError(
                 domain: NSPOSIXErrorDomain,
                 code: Int(rc),
-                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to create XFS cell" : msg]
+                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to create ext4 cell" : msg]
             ))
         }
         return .success(String(cString: cellBuf))
@@ -448,7 +448,7 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(.separator())
         if model.serviceState.hasStore {
             if case .running = model.serviceState {
-                menu.command("New Cell…", key: "n", model.openNewXfsCellWindow)
+                menu.command("New Cell…", key: "n", model.openNewExt4CellWindow)
                     .keyEquivalentModifierMask = [.command, .shift]
                 menu.command("Restart Service", model.restartApp)
             }
@@ -758,7 +758,7 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
         case configure = "Object Store"
         case newImage = "New Disk Image"
         case image = "Mount Linux Disk Image"
-        case create = "New XFS Cell"
+        case create = "New ext4 Cell"
         case mount = "Mount Image or Cell"
     }
 
@@ -807,8 +807,8 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
         show(.configure) { ConfigureServiceView(model: self, actions: $0) }
     }
 
-    func openNewXfsCellWindow() {
-        show(.create) { CreateXfsCellView(model: self, actions: $0) }
+    func openNewExt4CellWindow() {
+        show(.create) { CreateExt4CellView(model: self, actions: $0) }
     }
 
     func openNewImageWindow() {
@@ -820,12 +820,12 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
         show(cells ? .mount : .image) { MountTargetView(model: self, actions: $0, cells: cells) }
     }
 
-    func createXfsCell(capacityBytes: UInt64, mountImmediately: Bool) async throws -> String {
+    func createExt4Cell(capacityBytes: UInt64, mountImmediately: Bool) async throws -> String {
         let kernel = try locateBundledFusedGuest()
         let controller = daemonController
         let cellID: String = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let res = controller.createXfsCell(capacityBytes: capacityBytes, kernelPath: kernel)
+                let res = controller.createExt4Cell(capacityBytes: capacityBytes, kernelPath: kernel)
                 cont.resume(with: res)
             }
         }
@@ -1054,7 +1054,7 @@ struct ConfigureServiceView: View {
     }
 }
 
-struct CreateXfsCellView: View {
+struct CreateExt4CellView: View {
     let model: CladeFSModel
     let actions: WindowActions
 
@@ -1068,18 +1068,18 @@ struct CreateXfsCellView: View {
     private var resolvedBytes: UInt64? {
         let custom = customSizeText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
-            guard let gib = Double(custom), gib.isFinite, gib >= 0.3, gib <= 64 else {
+            guard let gib = Double(custom), gib.isFinite, gib >= 0.25, gib <= 64 else {
                 return nil
             }
             let mib = UInt64((gib * 1024.0).rounded())
-            return min(max(mib, 300), 64 * 1024) * 1024 * 1024
+            return min(max(mib, 256), 64 * 1024) * 1024 * 1024
         }
         return UInt64(selectedPresetGiB) * 1024 * 1024 * 1024
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Allocates a persistent sparse disk cell in your CladeFS bucket and formats it with XFS v5.")
+            Text("Allocates a persistent sparse disk cell in your CladeFS bucket and formats it with ext4.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1092,7 +1092,7 @@ struct CreateXfsCellView: View {
                 .pickerStyle(.segmented)
                 .disabled(!customSizeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
 
-                TextField("Custom size (GiB)", text: $customSizeText, prompt: Text("0.3–64"))
+                TextField("Custom size (GiB)", text: $customSizeText, prompt: Text("0.25–64"))
                     .disabled(isCreating)
 
                 Toggle("Mount immediately in Finder", isOn: $mountImmediately)
@@ -1110,7 +1110,7 @@ struct CreateXfsCellView: View {
             HStack {
                 if isCreating {
                     ProgressView()
-                    Text("Formatting & growing XFS…")
+                    Text("Formatting & growing ext4…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1123,14 +1123,14 @@ struct CreateXfsCellView: View {
 
                 Button(mountImmediately ? "Create & Mount" : "Create") {
                     guard let bytes = resolvedBytes else {
-                        errorMessage = "Enter a valid size between 0.3 and 64 GiB."
+                        errorMessage = "Enter a valid size between 0.25 and 64 GiB."
                         return
                     }
                     errorMessage = nil
                     isCreating = true
                     Task {
                         do {
-                            _ = try await model.createXfsCell(
+                            _ = try await model.createExt4Cell(
                                 capacityBytes: bytes,
                                 mountImmediately: mountImmediately
                             )
@@ -1203,7 +1203,7 @@ struct MountTargetView: View {
             .formStyle(.grouped)
             .frame(height: 120)
             .disabled(mounting)
-            Text("CladeFS mounts XFS only.")
+            Text("CladeFS mounts ext4 only.")
                 .foregroundStyle(.secondary)
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)

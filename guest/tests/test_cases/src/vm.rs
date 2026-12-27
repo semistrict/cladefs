@@ -44,9 +44,11 @@ impl DiskCache {
     }
 }
 
-/// Optional cgroup v2 memory limits applied to a spawned Firecracker process on Linux.
-#[derive(Clone, Copy, Debug, Default)]
+/// The cgroup v2 cgroup of a spawned Firecracker process on Linux: its memory limits, if any, and
+/// the one it is made under, the run's if none.
+#[derive(Clone, Debug, Default)]
 struct CgroupMemory {
+    within: Option<PathBuf>,
     high: Option<u64>,
     max: Option<u64>,
     disable_swap: bool,
@@ -82,9 +84,9 @@ pub struct Vm {
     /// Boot directly from an uncompressed `newc` initramfs (`initrd_path`) with zero virtio-blk
     /// drives.
     initrd_root: bool,
-    /// Boot directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
+    /// Boot directly from `/dev/vext0` (`F_DISK` ext4 with `-o dax=always`) with zero virtio-blk
     /// drives.
-    xfs_dax_root: bool,
+    disk_root: bool,
     /// Optional cgroup v2 memory limits for the Firecracker process on Linux.
     cgroup_memory: CgroupMemory,
 }
@@ -157,7 +159,7 @@ impl Vm {
             loops: Vec::new(),
             memory_backend: None,
             initrd_root: false,
-            xfs_dax_root: false,
+            disk_root: false,
             cgroup_memory: CgroupMemory::default(),
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
@@ -181,7 +183,14 @@ impl Vm {
 
     /// Caps this VM's Firecracker cgroup to `bytes` of RAM (with swap disabled) on Linux.
     pub fn cgroup_memory_max(&mut self, bytes: u64) -> &mut Self {
-        self.cgroup_memory = CgroupMemory { high: None, max: Some(bytes), disable_swap: true };
+        self.cgroup_memory.max = Some(bytes);
+        self.cgroup_memory.disable_swap = true;
+        self
+    }
+
+    /// Makes this VM's Firecracker cgroup under the one at `parent` on Linux, a case's own.
+    pub fn cgroup_within(&mut self, parent: &Path) -> &mut Self {
+        self.cgroup_memory.within = Some(parent.to_owned());
         self
     }
 
@@ -189,8 +198,8 @@ impl Vm {
     /// this VM's Firecracker cgroup on Linux without disabling host swap, driving both kernel
     /// direct reclaim and `cladefsd`'s `pid_cgroup_pressured` background `F_DISK` reclaim.
     pub fn cgroup_memory_pressure(&mut self, high: u64, max: u64) -> &mut Self {
-        self.cgroup_memory =
-            CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
+        self.cgroup_memory.high = Some(high);
+        self.cgroup_memory.max = Some(max);
         self
     }
 
@@ -457,10 +466,10 @@ impl Vm {
         self.initrd_root = true;
     }
 
-    /// Boots directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
-    /// drives (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait`).
-    pub fn xfs_dax_root(&mut self) {
-        self.xfs_dax_root = true;
+    /// Boots directly from `/dev/vext0` (`F_DISK` ext4 with `-o dax=always`) with zero virtio-blk
+    /// drives (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rootwait`).
+    pub fn disk_root(&mut self) {
+        self.disk_root = true;
     }
 
     /// Sets Firecracker's `machine-config.cpu_template` (e.g. `"T2A"`).
@@ -532,7 +541,7 @@ impl Vm {
     pub fn enter(mut self, root: &Path, test_case: &str) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let cgroup_memory = self.cgroup_memory;
+        let cgroup_memory = self.cgroup_memory.clone();
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
@@ -562,11 +571,16 @@ impl Vm {
         }
     }
 
-    /// A unique path for the API socket of the VM `name` of this process: in the temporary
-    /// directory, as a socket's path is short (SUN_LEN), and qualified by PID, per-process run
-    /// token, and monotonic call sequence so PID reuse across runs or repeated spawns in one test
-    /// never collide with a stale socket (board 14649).
+    /// A unique path for the API socket of the VM `name` of this process ([`Self::own_socket`]).
     pub fn api_socket(name: &str) -> PathBuf {
+        Self::own_socket(&format!("{name}.api"))
+    }
+
+    /// A unique path for a socket of this process, `name` its end: in the temporary directory, as a
+    /// socket's path is short (SUN_LEN), and qualified by PID, per-process run token, and monotonic
+    /// call sequence so PID reuse across runs or repeated spawns in one test never collide with a
+    /// stale socket (board 14649).
+    fn own_socket(name: &str) -> PathBuf {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU32, Ordering};
         static RUN: OnceLock<u32> = OnceLock::new();
@@ -577,8 +591,7 @@ impl Vm {
             (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id().rotate_left(13)
         });
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir()
-            .join(format!("cladefs-{}-{run:08x}-{seq}-{name}.api", std::process::id()))
+        std::env::temp_dir().join(format!("cladefs-{}-{run:08x}-{seq}-{name}", std::process::id()))
     }
 
     /// Boots the guest as [`Vm::enter`] does, but in a Firecracker the test drives through its
@@ -592,7 +605,7 @@ impl Vm {
     ) -> anyhow::Result<Firecracker> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let cgroup_memory = self.cgroup_memory;
+        let cgroup_memory = self.cgroup_memory.clone();
         let loops = std::mem::take(&mut self.loops);
         let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
@@ -622,8 +635,8 @@ impl Vm {
             "Firecracker boots a VM whose memory is served by a memory backend: set CLADEFSD or \
              Vm::memory_backend"
         );
-        let mut boot_args = if self.xfs_dax_root {
-            format!("{CMDLINE} root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait")
+        let mut boot_args = if self.disk_root {
+            format!("{CMDLINE} root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rootwait")
         } else if self.initrd_root {
             self.add_root_initrd(root)?;
             CMDLINE.replace("init=/guest-agent", "rdinit=/guest-agent")
@@ -700,13 +713,8 @@ impl Vm {
     /// vsock device, given one if it has none, connects them to `<uds_path>_<port>`, where the
     /// device binds the listener the extent daemon accepts them on.
     fn stream_extents(&mut self) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static STREAMED: AtomicUsize = AtomicUsize::new(0);
         if !self.config["vsock"].is_object() {
-            let n = STREAMED.fetch_add(1, Ordering::Relaxed);
-            let uds =
-                std::env::temp_dir().join(format!("cladefs-{}-{n}.vsock", std::process::id()));
-            self.vsock(&uds);
+            self.vsock(&Self::own_socket("streams.vsock"));
         }
         let uds = self.config["vsock"]["uds_path"].as_str().expect("a path").to_owned();
         let devices = self.config["cladefs"].as_array_mut().expect("an array");
@@ -951,7 +959,11 @@ impl Firecracker {
             api,
             config,
             cpus,
-            CgroupMemory { high: None, max: memory_max, disable_swap: memory_max.is_some() },
+            CgroupMemory {
+                max: memory_max,
+                disable_swap: memory_max.is_some(),
+                ..Default::default()
+            },
         )
     }
 
@@ -1228,6 +1240,32 @@ impl Firecracker {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the VM exits within `within`, waiting for it no longer than that. Not waited for yet
+    /// if it did: [`Self::wait`] says how it ended.
+    pub fn exits_within(&mut self, within: std::time::Duration) -> anyhow::Result<bool> {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        let Some(exit) = exit_watch(self.child.id())? else { return Ok(true) };
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let mut polled =
+                libc::pollfd { fd: exit.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // Rounded up, so as not to spin on a last part of a millisecond.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let ms = left.as_nanos().div_ceil(1_000_000).min(libc::c_int::MAX as u128);
+            // SAFETY: Polls one descriptor, which outlives the call.
+            match unsafe { libc::poll(&mut polled, 1, ms as libc::c_int) } {
+                0 if ms == 0 => return Ok(false),
+                0 => {}
+                ready if ready > 0 => return Ok(true),
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    ensure!(err.kind() == std::io::ErrorKind::Interrupted, "polling: {err}");
+                }
+            }
         }
     }
 
@@ -1509,7 +1547,10 @@ fn spawn(
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
     {
-        let cg = crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?;
+        let cg = match &cgroup_memory.within {
+            Some(parent) => crate::cgroups::Cgroup::within(parent, "vm", cgroup_memory.max)?,
+            None => crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?,
+        };
         if let Some(high) = cgroup_memory.high {
             cg.set_memory_high(high)?;
         }

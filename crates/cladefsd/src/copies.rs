@@ -14,7 +14,7 @@
 
 use crate::Daemon;
 use crate::cells::{self, blocking};
-use crate::disks::{CellCopy, CopyState, DiskPool};
+use crate::disks::{CellCopy, CopyState, DiskPool, Leftover};
 use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
 use bucket_cell::layout::Head;
@@ -68,7 +68,14 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
     match pool.copies(cell).into_iter().find(named) {
         Some(CellCopy { path, state }) => {
             if state == CopyState::Staged {
-                adopt(d, pool, cell, &path).await?;
+                match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
+                    Ok(_hold) if pool.state(cell, &path) == Some(CopyState::Staged) => {
+                        unmark(d, pool, cell, &path, STAGED).await?;
+                    }
+                    // Left to the hand-over that brings it, which still has it.
+                    Ok(_) | Err(Errno::EBUSY) => {}
+                    Err(err) => return Err(err),
+                }
             }
             Ok(Some(path))
         }
@@ -80,18 +87,6 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
                 false => Ok(None),
             }
         }
-    }
-}
-
-/// Takes the marker out of the directory at `path`, which the head names: a cell's like any other
-/// from here on. Left to the hand-over that brings it, if that still has it.
-async fn adopt(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> Result<(), Errno> {
-    match cells::hold_cell_alone_within(d, path, Duration::ZERO).await {
-        Ok(_hold) if pool.state(cell, path) == Some(CopyState::Staged) => {
-            unmark(d, pool, cell, path, STAGED).await
-        }
-        Ok(_) | Err(Errno::EBUSY) => Ok(()),
-        Err(err) => Err(err),
     }
 }
 
@@ -248,18 +243,19 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
     };
     let bucket = daemon_bucket_on(d)?;
     let head = head_of(&bucket, cell).await?;
+    let head = head.as_ref();
     // After the head: a host that got the cell later than its tombstone shows as decommissioned.
-    let dead = match winner(&said, head.as_ref()) {
+    let dead = match winner(&said, head) {
         Some(host) => {
-            let origin = head.as_ref().and_then(Head::origin);
+            let origin = head.and_then(Head::origin);
             bucket_cell::lifecycle::incarnation_decommissioned(&*bucket, host, cell, origin)
                 .await
                 .map_err(|err| failed("looking for the tombstone of the host of", cell, err))?
         }
         None => false,
     };
-    match fate(copies::at(path), &said, head.as_ref(), dead) {
-        Fate::Cell => match (&said.offered, &head) {
+    match fate(copies::at(path), &said, head, dead) {
+        Fate::Cell => match (&said.offered, head) {
             (None, _) => unmark(d, pool, cell, path, STAGED).await,
             // Its offer ended, and the cell is here still: open to all again.
             (Some(offered), Some(head)) if offered.swaps != Some(head.swaps) => {
@@ -326,20 +322,32 @@ pub(crate) async fn remove(
 }
 
 /// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
-/// the one's before it, left unmade ([`cells::clean_unmade`]), and what hand-overs did ([`sweep`]).
+/// the one's before it, left unmade ([`cells::clean_unmade`]), what forks that failed did
+/// ([`cells::failed_fork_removed`]), the rest of a removal cut short, and what hand-overs did
+/// ([`sweep`]).
 /// What fails is left as it is, for the next sweep of them all: unmade, it opens as no cell.
 pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
     pool.list_rest().await;
     let mut cleaned = 0usize;
-    for (cell, path) in pool.leftovers() {
-        match clean(d, cell, &path).await {
+    for (cell, path, left) in pool.leftovers() {
+        let cleared = match left {
+            Leftover::Making => clean(d, cell, &path).await,
+            Leftover::Fork => cells::failed_fork_removed(d, cell, &path).await,
+            Leftover::Removal => match cells::drop_here_result(d, path.clone()).await {
+                Ok(_) => Ok(()),
+                // Whoever asked for the removal finished it since.
+                Err(err) if err.errno == Errno::ENOENT => Ok(()),
+                Err(err) => Err(err.errno),
+            },
+        };
+        match cleared {
             Ok(()) => {
                 pool.cleaned(&path);
                 cleaned += 1;
             }
             Err(err) => {
-                log::warn!("cladefsd: cleaning up {}, unmade, for later: {err}", path.display());
+                log::warn!("cladefsd: cleaning up {}, for later: {err}", path.display());
             }
         }
     }

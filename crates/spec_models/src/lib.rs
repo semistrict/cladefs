@@ -12,12 +12,12 @@
 //! comments keep (`specs/<module>/*.tla` and `*.cfg`, deleted in `7b5cd1d39`).
 
 pub mod bucket;
+pub mod cell_handover;
 pub mod check;
 pub mod dax_revocation;
 pub mod ephemeral;
 pub mod fdisk_reclaim;
 pub mod handover;
-pub mod host_migration;
 pub mod liveness;
 pub mod part_slabs;
 pub mod peer_wal;
@@ -28,7 +28,7 @@ pub mod vm_move;
 pub const ALL_SPECS: &[&str] = &[
     "placed-parts",
     "fdisk-reclaim",
-    "host-migration",
+    "cell-handover",
     "part-slabs",
     "dax-revocation",
     "peer-wal",
@@ -43,7 +43,7 @@ pub fn run_spec(name: &str, threads: usize) {
     match name {
         "placed-parts" => placed_parts::run_all(threads),
         "fdisk-reclaim" => fdisk_reclaim::run_all(threads),
-        "host-migration" => host_migration::run_all(threads),
+        "cell-handover" => cell_handover::run_all(threads),
         "part-slabs" => part_slabs::run_all(threads),
         "dax-revocation" => dax_revocation::run_all(threads),
         "peer-wal" => peer_wal::run_all(threads),

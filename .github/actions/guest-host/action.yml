@@ -4,7 +4,8 @@
 
 # A GitHub runner made a host of cladefs's guests, as the workflows that boot them use it
 # (sandboxes.yml, nightly.yml's guest suites, TASK-284): GitHub's runners have KVM, nested, which
-# their user is given here, with /dev/userfaultfd; what builds the guest kernel, Firecracker and
+# their user is given here, with /dev/userfaultfd; swap on zram alone, as a governed daemon takes no
+# other, where theirs is a file on a disk; what builds the guest kernel, Firecracker and
 # its seccomp filters, and makes the guests' root images (scripts/lib/linux-host-setup.sh's, as a
 # host's); and Rust, with musl's target, which Firecracker is built for under its filter.
 name: Guest host
@@ -23,12 +24,24 @@ runs:
         sudo udevadm trigger --name-match=kvm
         sudo udevadm trigger --name-match=userfaultfd
         ls -l /dev/kvm /dev/userfaultfd
+    # `cladefsd --setup-host` (scripts/test-e2e.sh) then makes the zram, whose module Ubuntu packages
+    # apart from the runner's kernel.
+    - name: No swap on a disk
+      id: swap
+      shell: bash
+      run: |
+        sudo swapoff --all
+        sudo modprobe zram || echo "zram=linux-modules-extra-$(uname -r)" >> "$GITHUB_OUTPUT"
     - name: Install the build's tools
       uses: ./.github/actions/apt-install
       with:
         packages: >-
           clang libclang-dev llvm pkg-config musl-tools e2fsprogs podman libseccomp-dev
           busybox-static flex bison bc cpio libelf-dev libssl-dev dwarves lld
+          ${{ steps.swap.outputs.zram }}
+    - name: zram, for the only swap
+      shell: bash
+      run: sudo modprobe zram
     # The guests' disk import suites' ext4 imports, which the host's daemon makes with `mke2fs -d -`
     # from a tar: the runner's e2fsprogs is too old for that (board 16112).
     - name: e2fsprogs, new enough for disk imports

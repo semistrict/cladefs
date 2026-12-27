@@ -2,16 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Reproducer and regression test for Hotbed board `#17386` (LangSmith 62 MiB zeroed Go binary on
-//! XFS `dax=always`, `reflink=0`, `virtio_extent` `F_DISK`):
+//! Reproducer and regression test for Hotbed board `#17386` (LangSmith 62 MiB zeroed Go binary, on
+//! an XFS `F_DISK` with DAX), on ext4, whose faults and size changes take the same paths:
 //!
 //! Exercises the exact Go 1.27.5 linker `OutBuf` sequence (`#17413`):
-//! 1. Pad allocation so the target file's XFS extent is not 2 MiB-aligned (`% 2 MiB != 0`).
+//! 1. Pad allocation so the target file's extent is not 2 MiB-aligned (`% 2 MiB != 0`).
 //! 2. `fallocate(0, 0x3E4D7D8)` -> `ftruncate(0x3E4D7D8)` -> `mmap(MAP_SHARED, 0x3E4D7D8)`
 //!    (31 whole 2 MiB PMD-attempt chunks `[0, 0x3E00000)` + 317,400-byte partial 32nd chunk
 //!    `[0x3E00000, 0x3E4D7D8)`).
 //! 3. Touch byte 0 of each whole 2 MiB chunk (triggering `dax_iomap_pmd_fault` ->
-//!    `xfs_zero_extent(2 MiB)` -> marks all 512 pages dirty in `vd->dirty_pages` before falling
+//!    zeroes the 2 MiB it allocates -> marks all 512 pages dirty in `vd->dirty_pages` before falling
 //!    back to PTEs on the unaligned PFN), then run `sync()` (simulating an intervening
 //!    `xlog_cil_push_work` / `vext_disk_flush` draining `vd->dirty_pages` as zeros).
 //! 4. Write deterministic non-zero bytes across ALL of `[0, 0x3E4D7D8)` via `mmap(MAP_SHARED)`
@@ -25,7 +25,7 @@
 //! 8. Reboot into a fresh reader VM on the same cell and verify EVERY byte of both files survived!
 //!
 //! On unpatched Linux 6.18.62, step 5's `fallocate` (and `ftruncate`) calls
-//! `xfs_break_layouts(..., BREAK_UNMAP)` -> `dax_break_layout()` -> `dax_delete_mapping_range()`
+//! `ext4_break_layouts()` (XFS: `xfs_break_layouts(..., BREAK_UNMAP)`) -> `dax_break_layout()` -> `dax_delete_mapping_range()`
 //! without flushing dirty DAX entries first, erasing `PAGECACHE_TAG_DIRTY` from `i_pages` so
 //! `fsync`/`sync`/`umount` never invoke `vext_dax_flush` for `[0x1000, 0x3E00000)` — leaving
 //! `[0x1000, 0x3E00000)` all zeros after reboot while `[0, 0x1000)`, `[0x3E00000, 0x3E4D7D8)`, and
@@ -36,9 +36,7 @@ use macros::{guest, host};
 pub struct TestDaxDiskGoLinkRepro;
 
 const ROLE: &str = "CLADEFS_GO_LINK_ROLE";
-#[cfg(feature = "host")]
 const MIB: u64 = 1 << 20;
-#[cfg(feature = "host")]
 const WINDOW: u64 = 512 * MIB;
 #[cfg(feature = "host")]
 const CAPACITY: u64 = 512 * MIB;
@@ -64,7 +62,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs util-linux
+RUN apk add --no-cache e2fsprogs util-linux
 ";
 
     fn boot_vm(
@@ -125,17 +123,15 @@ RUN apk add --no-cache xfsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::crash_harness::FsKind;
+    use crate::crash_harness::guest::{MNT, mkfs, mount_dax, umount, wait_for_disk};
     use crate::guest_dax::is_dax;
     use nix::libc;
-    use std::ffi::CString;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
-    use std::time::{Duration, Instant};
 
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt/disk";
     const GO_BIN: &str = "/mnt/disk/langdev";
     const TRUNC_BIN: &str = "/mnt/disk/trunc_grow";
     const FS_IOC_FIEMAP: libc::Ioctl = 0xc020_660b_u32 as libc::Ioctl;
@@ -192,34 +188,6 @@ mod guest {
             })
             .collect::<Vec<_>>()
             .join(", ")
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
-
-    fn mount_xfs(options: &str) {
-        let source = CString::new(DEVICE).unwrap();
-        let target = CString::new(MNT).unwrap();
-        let fstype = CString::new("xfs").unwrap();
-        let data = CString::new(options).unwrap();
-        // SAFETY: Valid C strings for mount(2).
-        let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, data.as_ptr().cast())
-        };
-        assert_eq!(ret, 0, "mount -o {options:?}: {}", std::io::Error::last_os_error());
-    }
-
-    fn umount_xfs() {
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: Valid C string for umount(2).
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
     }
 
     #[inline]
@@ -330,13 +298,13 @@ mod guest {
         let s1 = unsafe { std::slice::from_raw_parts_mut(p1.cast::<u8>(), INITIAL_MMAP_LEN) };
 
         // Step 1a: Touch 1 byte in each of the 31 whole 2 MiB chunks `[0, 0x3E00000)` to trigger
-        // `dax_iomap_pmd_fault` -> `xfs_zero_extent(2 MiB)` (marking all 512 pages per chunk dirty
+        // `dax_iomap_pmd_fault`, which zeroes the 2 MiB it allocates (marking all 512 pages per chunk dirty
         // in `vd->dirty_pages` as zeros before falling back to PTEs on the unaligned PFN).
         for chunk in 0..31usize {
             let off = chunk * (2 << 20);
             s1[off] = expected_byte(1, off);
         }
-        // Simulate an intervening XFS CIL push (`vext_disk_flush`) draining `vd->dirty_pages`
+        // Simulate an intervening journal commit (`vext_disk_flush`) draining `vd->dirty_pages`
         // (committing zeros for pages 1..511 of each 2 MiB chunk) while Go is still linking!
         // SAFETY: plain sync(2).
         unsafe { libc::sync() };
@@ -416,8 +384,8 @@ mod guest {
         // SAFETY: `p1` was mapped above.
         assert_eq!(unsafe { libc::munmap(p1, TRUNC_INITIAL_LEN) }, 0);
 
-        // Now grow via `ftruncate` (NO `fallocate`!) — XFS `xfs_setattr_size` calls
-        // `xfs_break_layouts(..., BREAK_UNMAP)` -> `dax_delete_mapping_range`!
+        // Now grow via `ftruncate` (NO `fallocate`!) — `ext4_setattr` calls `ext4_break_layouts` ->
+        // `dax_delete_mapping_range`!
         // SAFETY: Valid fd and positive length.
         assert_eq!(unsafe { libc::ftruncate(fd, TRUNC_FINAL_LEN as libc::off_t) }, 0);
         let mut tail = vec![0u8; TRUNC_FINAL_LEN - TRUNC_INITIAL_LEN];
@@ -429,17 +397,12 @@ mod guest {
 
     impl Test for TestDaxDiskGoLinkRepro {
         fn in_guest(self: Box<Self>) {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !std::path::Path::new("/sys/block/vext0").exists() {
-                assert!(Instant::now() < deadline, "no /dev/vext0 30s after boot");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            fs::create_dir_all(MNT).unwrap();
+            wait_for_disk(WINDOW);
             let role = std::env::var(ROLE).expect("role env");
             match role.as_str() {
                 "write" => {
-                    run("mkfs.xfs", &["-K", "-f", "-m", "reflink=0", "-b", "size=4096", DEVICE]);
-                    mount_xfs("dax=always");
+                    mkfs(FsKind::Ext4);
+                    mount_dax(FsKind::Ext4);
 
                     write_go_linker_pattern();
                     assert!(is_dax(GO_BIN), "GO_BIN is not DAX");
@@ -455,16 +418,16 @@ mod guest {
                     // Clean sync + unmount!
                     // SAFETY: plain sync(2).
                     unsafe { libc::sync() };
-                    umount_xfs();
+                    umount();
                     crate::guest_init::say_out("WRITE_OK");
                 }
                 "verify" => {
-                    mount_xfs("dax=always");
+                    mount_dax(FsKind::Ext4);
                     assert!(is_dax(GO_BIN), "GO_BIN is not DAX on verify");
                     assert!(is_dax(TRUNC_BIN), "TRUNC_BIN is not DAX on verify");
                     summarize_and_check(GO_BIN, FINAL_FILE_LEN, 1, "post-clean-umount-reboot");
                     summarize_and_check(TRUNC_BIN, TRUNC_FINAL_LEN, 2, "post-clean-umount-reboot");
-                    umount_xfs();
+                    umount();
                     crate::guest_init::say_out("VERIFY_OK");
                 }
                 other => panic!("unexpected role {other:?}"),

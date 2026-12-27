@@ -72,17 +72,17 @@ pub const IDLE: Duration = Duration::from_secs(300);
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
-    /// Interrupts the target right after its moves landed, their directories marked `staged` still,
-    /// and holds off `handover::reap`'s sweep while armed, so that restart tests cannot race it
-    /// before `restart_host` (board 19223).
+    /// Interrupts the target right after its move landed, its directory marked `staged` still, and
+    /// holds off the hand-overs' sweeps while armed, so that restart tests cannot race them before
+    /// `restart_host` (board 19223).
     AfterAccept,
-    /// Holds the target's moves, every cell of its plan staged, for as long as it is armed.
+    /// Holds the target's moves, their cells staged, for as long as it is armed.
     BeforeMoves,
     /// Holds a target that has just marked a copy staged, for as long as it is armed: it fails then,
     /// as one whose disk failed the marker's sync.
     MarkedStaged,
     FileUnanswered,
-    /// Has the target refuse the cells it is asked to move.
+    /// Has the target refuse the cell it is asked to move.
     Refuses(Errno),
     /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
     /// it is armed.

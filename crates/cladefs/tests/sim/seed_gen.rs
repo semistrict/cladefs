@@ -495,7 +495,7 @@ impl SeedProfile {
                     tenant: 0,
                     kind: SimCellKind::from_index(b),
                     fsync: SimFsync::Ordered,
-                    // Some persistent, for a plan to move beside the others.
+                    // Some persistent, to move at the same time as the others.
                     ephemeral: !b.is_multiple_of(5),
                     large_cap: false,
                     short_upload_interval: false,

@@ -149,6 +149,11 @@ _Avoid_: chunk, frame
 
 **Relief**: Eviction of cached pages for an arena starved at its cap.
 
+**Shared reclaim**: The kernel swapping cold memory out to zram at the governor's request, the daemon's or its VMs', whichever is the coldest (`governor::reclaim`).
+_Avoid_: TMO, VM reclaim (it takes the cache's pages too)
+
+**Harvest**: The governor's eviction for good of the extent cache's parts the kernel swapped at least half of out as cold.
+
 **Quarantine**: Where a freed slab waits until no VM process may still map it: until each VM process it was staged to acknowledged what took it away, or died.
 
 **Wedged** (a VM process): One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterruptible sleep or a frozen cgroup (board 8535): what the quarantine holds for it comes back only once it exits, if ever, so shrinks and relief count it held, not on its way.
@@ -303,10 +308,11 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 **Hand over**: Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike.
 The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy.
 Until the move the cell is the source's, after it the target's.
-The cells of a plan move one by one: some may move and others not, which the VM manager puts right.
+A hand-over is of one cell; a VM's cells move at the same time, by one each: some may move and others not, which the VM manager puts right.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Copy** (of a cell): One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good.
+The ID of one that a hand-over's target makes says which plan it was made for, by a digest in its lower half.
 The cell's record names the one that is the cell; any other is what a hand-over left, for the **sweep of copies** or `DropCell`.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 
@@ -331,10 +337,8 @@ The receiving memory backend reads faulting pages from the paused source and act
 The VM manager waits for completion before retiring the source.
 
 **Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
-It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM.
-Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
+It is the VM manager's alone: cladefs moves each cell by a hand-over of its own, and each VM's RAM by post-copy, and knows neither which are one VM's nor which VMs are to leave.
+The manager fences scheduling, limits how many VMs move at once, and stops the source daemon once the last has left.
 Decommissioning the host is a separate step.
 
 **Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
@@ -425,8 +429,9 @@ _Avoid_: packing, sealing
 
 **Part**: A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 
-**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB): past it, an `Fsync::Wal` commit waits for the bucket.
-It is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
+**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::RecoveryLimit`): 1 GiB, or 256 MiB until its bucket is at storage 14.
+Past it, an `Fsync::Wal` commit waits for the bucket.
+256 MiB is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
 _Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever its peer holds)
 
 **Upload**: Putting a write-ahead log's segment into the bucket.

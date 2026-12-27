@@ -91,4 +91,4 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, job: cladefsd, instance: h1}
             exp_annotations:
-              summary: "cladefsd on h1: proactive VM memory.reclaim failing for 10 minutes"
+              summary: "cladefsd on h1: shared memory reclaim refused for 10 minutes"

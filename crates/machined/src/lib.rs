@@ -12,7 +12,7 @@
 //!   (`listen`); its binary (`main.rs`) is a thin one over it.
 //! - Every request is checked once, where it enters (`checks`), then done on the machines
 //!   (`machines`), each of which runs through machined's one seam over its hypervisor (`vmm`): a
-//!   Firecracker child process on Linux (placed in its own cgroup v2 leaf for `cladefsd`'s TMO+zram
+//!   Firecracker child process on Linux (placed in its own cgroup v2 leaf for `cladefsd`'s memory
 //!   governor), or a `machined-vm` helper process on macOS (board 13460).
 //! - A machine's guest's vsock is reached through a Unix socket speaking Firecracker's protocol
 //!   (natively served by Firecracker on Linux, or `vsock` on macOS); its console is kept and

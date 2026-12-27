@@ -390,7 +390,7 @@ impl ExecCtx {
     /// Tells the model of a Peer WAL of cell `idx` that the next host to take it recovers nothing of:
     /// its head names none, the cell's commits uploaded or a take told to drop it landed whenever it
     /// did, or it was declared lost.
-    async fn note_peer_wal(&mut self, idx: usize) {
+    pub(super) async fn note_peer_wal(&mut self, idx: usize) {
         let cell = &self.model.cells[idx];
         if !cell.logs.in_peer_wal() {
             return;
@@ -1336,8 +1336,13 @@ impl ExecCtx {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
                     Outcome::refused(&st)
                 }
-                Err(None) => {
+                // The daemon asked died, and its successor, up already, was asked nothing.
+                Err(None) if self.hung_up && self.rebooted.contains(&h) => {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
+                    Outcome::GaveUp
+                }
+                Err(None) => {
+                    self.model.cells[idx].version_unanswered(keep_last % 4);
                     Outcome::GaveUp
                 }
             }
@@ -1364,14 +1369,12 @@ impl ExecCtx {
             };
             // Whichever host lists them, those the cell's head names are among them.
             let c = &self.model.cells[idx];
-            for v in &c.versions {
-                let there = listed.iter().any(|listed| listed.id == v.id && listed.uploaded);
-                assert!(
-                    there != v.dropped || v.maybe_dropped,
-                    "version {} of cell {:x}, dropped: {}, listed on host {h}: {listed:?}",
-                    v.id,
-                    c.cell,
-                    v.dropped,
+            let uploaded = listed.iter().filter(|listed| listed.uploaded);
+            let uploaded: Vec<u64> = uploaded.map(|listed| listed.id).collect();
+            if let Some(why) = c.versions_unexplained(&uploaded) {
+                panic!(
+                    "cell {:x}'s versions listed on host {h}: {why}: {listed:?}, of {:?}",
+                    c.cell, c.versions
                 );
             }
             self.observer().milestone("versions_listed");
@@ -3029,7 +3032,7 @@ pub(super) fn not_done(refused: Option<tonic::Status>) -> Outcome {
 }
 
 /// The request that takes `cell` with `token`, wherever it is asked.
-fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> CreateCellRequest {
+pub(super) fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> CreateCellRequest {
     take_cell_req(TakeSpec {
         tenant: cell.tenant,
         cell: cell.cell,

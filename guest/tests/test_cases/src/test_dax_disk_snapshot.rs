@@ -5,20 +5,20 @@
 //! VM snapshots, forks, and live migration of `F_DISK` DAX block-device VMs (`/dev/vext0`):
 //!
 //! 1. **`dax-disk-snapshot`**:
-//!    - Boots a VM with a 1 GiB DAX window and a 320 MiB `F_DISK` cell (`XFS`, `-o dax=always`).
+//!    - Boots a VM with a 1 GiB DAX window and a 320 MiB `F_DISK` cell (ext4, `-o dax`).
 //!    - Writes `before-grow` (8 MiB, synced), grows the cell online via `ResizeCell` to 768 MiB,
-//!      runs `xfs_growfs`, writes `after-grow` (8 MiB, synced) plus `dirty-at-snap` (1 MiB,
+//!      runs `resize2fs`, writes `after-grow` (8 MiB, synced) plus `dirty-at-snap` (1 MiB,
 //!      **not** `fsync`ed, still dirty in the DAX window!).
 //!    - Pauses the VM (no `fsfreeze`!) and takes a versioned snapshot (`persist_memory`): the
 //!      extent daemon commits dirty disk pages into the disk cell's `BlockDevice` and makes a
 //!      consistent disk cell version alongside the memory cell version, saving the grown capacity.
-//!    - Resumes the original VM and verifies it can keep writing and `xfs_repair -n` passes.
+//!    - Resumes the original VM and verifies it can keep writing and `e2fsck -f -n` passes.
 //!    - Forks two independent VMs from the snapshot: verifies both see `/dev/vext0` at 768 MiB,
 //!      DAX reads all three files (`before-grow`, `after-grow`, `dirty-at-snap`), independent writes
-//!      stay isolated, and `xfs_repair -n` passes on both forks.
+//!      stay isolated, and `e2fsck -f -n` passes on both forks.
 //!
 //! 2. **`dax-disk-live-migration`**:
-//!    - Boots a VM on daemon A with an `F_DISK` cell (`XFS`, `-o dax=always`), takes a base
+//!    - Boots a VM on daemon A with an `F_DISK` cell (ext4, `-o dax`), takes a base
 //!      memory-backend snapshot, and loads `src` with `track_dirty_pages: true`.
 //!    - Writes `round1` (4 MiB, synced) plus `dirty-abort` (1 MiB, unsynced).
 //!    - Pauses `src`, takes `Diff` snapshot `diff1` with `for_migration: true` (verifies 0 cell
@@ -30,7 +30,7 @@
 //!      `PUT /snapshot/load` on `dst` with `serve_forked_memory_with_diffs(&[diff1, diff2])`,
 //!      resumes `dst`, `DropCell` on daemon A.
 //!    - Verifies `dst` sees all files with DAX, writes `after-migration`, unmounts, and passes
-//!      `xfs_repair -n`, with 0 cell versions created on the migrated disk cell.
+//!      `e2fsck -f -n`, with 0 cell versions created on the migrated disk cell.
 
 use macros::{guest, host};
 
@@ -65,21 +65,22 @@ mod host {
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
-        DropVersionsRequest, EndMemoryPostCopyRequest, FinishHostMigrationRequest,
-        FinishVmMigrationRequest, GetStatsRequest, HandoverCell, ListCellsRequest,
-        ListVersionsRequest, MakeVersionRequest, PlaceCellRequest, PreCopyCellHandoverRequest,
-        QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest,
-        ServeMemoryRequest, ServePostCopyMemoryRequest, StartCellHandoverRequest,
-        StartMemoryPostCopyRequest, SyncCellRequest, WaitMemoryPostCopyRequest,
+        DropVersionsRequest, EndMemoryPostCopyRequest, GetStatsRequest, HandoverCell,
+        ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
+        PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
+        ResizeCellRequest, ServeMemoryRequest, ServePostCopyMemoryRequest,
+        StartCellHandoverRequest, StartMemoryPostCopyRequest, SyncCellRequest,
+        WaitMemoryPostCopyRequest,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    /// Its root is read-only, so the disk's mount point is made here.
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
+RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 ";
 
     const RAM_MIB: u32 = 512;
@@ -297,7 +298,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             }
             let cell = create_disk_cell(&cladefsd, INITIAL)?;
 
-            // 1. Boot, format XFS + DAX, grow online 320 -> 768 MiB, write dirty data, snapshot.
+            // 1. Boot, format ext4 + DAX, grow online 320 -> 768 MiB, write dirty data, snapshot.
             let uds_boot = uds("daxdisk-snap", "boot");
             let listen_boot = listen(&uds_boot, SNAP_PORT)?;
             let mut vm = Vm::new(2, RAM_MIB)?;
@@ -320,7 +321,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let mut reader = BufReader::new(guest_stream.try_clone()?);
             hear(&mut reader, "ready-for-grow")?;
 
-            // The driver is active and XFS supplies no stats text. Its empty STATS reply
+            // The driver is active and ext4 supplies no stats text. Its empty STATS reply
             // must still identify an answering guest, even before the first resize.
             let daemon = control(&cladefsd)?;
             let stats =
@@ -496,7 +497,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let src_ctrl = control(&src_sock)?;
             let dst_ctrl = control(&dst_sock)?;
 
-            // 1. Boot VM on daemon A, format XFS + DAX, take base snapshot `v1`.
+            // 1. Boot VM on daemon A, format ext4 + DAX, take base snapshot `v1`.
             let uds_boot = uds("daxdisk-mig", "boot");
             let listen_boot = listen(&uds_boot, MIG_PORT)?;
             let mut boot_vm = Vm::new(2, RAM_MIB)?;
@@ -722,7 +723,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 let mut secret = vec![0; 32];
                 std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
                 let plan = CellHandover {
-                    source_memory_cell: src_mem.id,
                     tenant: disk_src.0,
                     secret,
                     cells: vec![HandoverCell {
@@ -811,18 +811,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &serde_json::json!({ "state": "Released" }),
             )?;
 
-            let handover = if let (Some(quiesced), Some(ticket), Some(peers)) =
-                (quiesced, &transfer, &peers)
-            {
+            if let (Some(quiesced), Some(peers)) = (quiesced, &peers) {
                 let mut plan = live_plan.context("missing live disk plan")?;
                 plan.cells[0].committed = quiesced.committed;
                 plan.cells[0].writer_epoch = quiesced.writer_epoch;
                 let started = src_ctrl.call(async |c| {
-                    c.start_cell_handover(StartCellHandoverRequest {
-                        plan: Some(plan.clone()),
-                        transfer: ticket.clone(),
-                    })
-                    .await
+                    c.start_cell_handover(StartCellHandoverRequest { plan: Some(plan.clone()) })
+                        .await
                 })?;
                 let installed = dst_ctrl.call(async |c| {
                     c.receive_cell_handover(ReceiveCellHandoverRequest {
@@ -834,7 +829,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     .await
                 })?;
                 ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
-                Some((plan, installed.receipt, peers[1].clone()))
             } else {
                 src_ctrl.call(async |c| {
                     c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
@@ -858,9 +852,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     })
                     .await
                 })?;
-
-                None
-            };
+            }
             let mem_dst = memory_socket("dst");
             let dst_mem = if let (Some(peers), Some(ticket)) = (&peers, &transfer) {
                 let made = dst_ctrl.call(async |c| {
@@ -931,7 +923,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             resumed_vsock(probe)?;
 
             if let Some(ticket) = &transfer {
-                let arrived = dst_ctrl.call(async |c| {
+                dst_ctrl.call(async |c| {
                     c.wait_memory_post_copy(WaitMemoryPostCopyRequest {
                         tenant: dst_mem.tenant,
                         cell: dst_mem.id,
@@ -944,26 +936,14 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     disk_src_id,
                     "post-copy complete",
                 )?;
-                let (plan, receipt, peer) = handover.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
-                    c.finish_vm_migration(FinishVmMigrationRequest {
-                        plan: Some(plan),
+                    c.end_memory_post_copy(EndMemoryPostCopyRequest {
+                        tenant: src_mem.tenant,
+                        cell: src_mem.id,
                         transfer: ticket.clone(),
-                        receiver: arrived.receiver,
-                        receipt,
-                        peer,
                     })
                     .await
                 })?;
-                let busy = src_ctrl
-                    .call(async |c| {
-                        c.finish_host_migration(FinishHostMigrationRequest {
-                            transfers: vec![ticket.clone()],
-                        })
-                        .await
-                    })
-                    .unwrap_err();
-                ensure!(busy.errno() == Some(cladefs::Errno::EBUSY), "live source: {busy}");
                 for (ctrl, mem) in [(&src_ctrl, src_mem), (&dst_ctrl, dst_mem)] {
                     let list = ctrl.call(async |c| {
                         c.list_versions(ListVersionsRequest { tenant: mem.tenant, cell: mem.id })
@@ -980,26 +960,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
             })?;
 
-            if let Some(ticket) = transfer {
-                // The VM process has exited. The daemon may still be unregistering it.
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    match src_ctrl.call(async |c| {
-                        c.finish_host_migration(FinishHostMigrationRequest {
-                            transfers: vec![ticket.clone()],
-                        })
-                        .await
-                    }) {
-                        Ok(_) => break,
-                        Err(e)
-                            if e.errno() == Some(cladefs::Errno::EBUSY)
-                                && std::time::Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+            if transfer.is_some() {
                 // Remove the entire peer before touching cold RAM. A late
                 // request to the source must not be necessary even for pages
                 // that never faulted while the destination was live.
@@ -1061,15 +1022,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{is_dax, role_from_host, try_vsock_connect};
-    use nix::libc;
-    use std::ffi::CString;
+    use crate::crash_harness::FsKind;
+    use crate::crash_harness::guest::{DEVICE, fsck, mkfs, mount_dax, umount};
+    use crate::guest_dax::{is_dax, role_from_host, run, try_vsock_connect};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::time::{Duration, Instant};
-
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt";
 
     fn disk_bytes() -> u64 {
         let sectors: u64 =
@@ -1087,33 +1045,6 @@ mod guest {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
-
-    fn mount_xfs() {
-        let source = CString::new(DEVICE).unwrap();
-        let target = CString::new(MNT).unwrap();
-        let data = CString::new("dax=always").unwrap();
-        // SAFETY: plain NUL-terminated C strings alive for the call.
-        let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), c"xfs".as_ptr(), 0, data.as_ptr().cast())
-        };
-        assert_eq!(ret, 0, "mount xfs -o dax=always: {}", std::io::Error::last_os_error());
-    }
-
-    fn umount() {
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: plain NUL-terminated C string alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
     }
 
     fn write_file(path: &str, data: &[u8], sync: bool) {
@@ -1209,15 +1140,15 @@ mod guest {
     impl Test for TestDaxDiskSnapshot {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
-            mount_xfs();
+            mkfs(FsKind::Ext4);
+            mount_dax(FsKind::Ext4);
 
             let before = pattern(8 * MIB as usize, 0x11);
             let after = pattern(8 * MIB as usize, 0x22);
             let dirty = pattern(MIB as usize, 0x33);
 
-            write_file("/mnt/before-grow", &before, true);
-            assert!(is_dax("/mnt/before-grow"), "before-grow must be DAX");
+            write_file("/mnt/disk/before-grow", &before, true);
+            assert!(is_dax("/mnt/disk/before-grow"), "before-grow must be DAX");
 
             let (mut stream, mut reader) = connect_host(SNAP_PORT);
             writeln!(stream, "ready-for-grow").unwrap();
@@ -1225,40 +1156,40 @@ mod guest {
             reader.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), "grown");
             wait_for_disk_bytes(GROWN);
-            run("xfs_growfs", &[MNT]);
+            run("resize2fs", &[DEVICE]);
 
-            write_file("/mnt/after-grow", &after, true);
+            write_file("/mnt/disk/after-grow", &after, true);
             // Leave `dirty-at-snap` unsynced so snapshot must commit dirty DAX disk pages!
-            write_file("/mnt/dirty-at-snap", &dirty, false);
-            assert!(is_dax("/mnt/after-grow"), "after-grow must be DAX");
-            assert!(is_dax("/mnt/dirty-at-snap"), "dirty-at-snap must be DAX");
+            write_file("/mnt/disk/dirty-at-snap", &dirty, false);
+            assert!(is_dax("/mnt/disk/after-grow"), "after-grow must be DAX");
+            assert!(is_dax("/mnt/disk/dirty-at-snap"), "dirty-at-snap must be DAX");
 
             // Host pauses, snapshots, then either resumes original or loads a fork.
             drop(reader);
             let (who, mut stream) = hand_off(SNAP_PORT, stream, "ready-for-snapshot");
 
             assert_eq!(disk_bytes(), GROWN, "{who}: disk size must remain GROWN");
-            verify_file("/mnt/before-grow", &before);
-            verify_file("/mnt/after-grow", &after);
-            verify_file("/mnt/dirty-at-snap", &dirty);
-            assert!(is_dax("/mnt/before-grow"), "{who}: before-grow DAX");
-            assert!(is_dax("/mnt/dirty-at-snap"), "{who}: dirty-at-snap DAX");
+            verify_file("/mnt/disk/before-grow", &before);
+            verify_file("/mnt/disk/after-grow", &after);
+            verify_file("/mnt/disk/dirty-at-snap", &dirty);
+            assert!(is_dax("/mnt/disk/before-grow"), "{who}: before-grow DAX");
+            assert!(is_dax("/mnt/disk/dirty-at-snap"), "{who}: dirty-at-snap DAX");
 
             // Confirm forks are isolated from each other and from the original VM.
             for other in ["original", "fork-a", "fork-b"] {
                 if other != who {
                     assert!(
-                        !fs::exists(format!("/mnt/only-{other}")).unwrap(),
+                        !fs::exists(format!("/mnt/disk/only-{other}")).unwrap(),
                         "{who} saw another VM's file only-{other}"
                     );
                 }
             }
             let own = pattern(2 * MIB as usize, who.as_bytes()[who.len() - 1]);
-            write_file(&format!("/mnt/only-{who}"), &own, true);
-            verify_file(&format!("/mnt/only-{who}"), &own);
+            write_file(&format!("/mnt/disk/only-{who}"), &own, true);
+            verify_file(&format!("/mnt/disk/only-{who}"), &own);
 
             umount();
-            run("xfs_repair", &["-n", DEVICE]);
+            fsck(FsKind::Ext4);
             writeln!(stream, "done-{who}").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -1267,12 +1198,12 @@ mod guest {
     impl Test for TestDaxDiskLiveMigration {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
-            mount_xfs();
+            mkfs(FsKind::Ext4);
+            mount_dax(FsKind::Ext4);
 
             let base_data = pattern(4 * MIB as usize, 0x41);
-            write_file("/mnt/base", &base_data, true);
-            assert!(is_dax("/mnt/base"), "base must be DAX");
+            write_file("/mnt/disk/base", &base_data, true);
+            assert!(is_dax("/mnt/disk/base"), "base must be DAX");
 
             let (stream, _) = connect_host(MIG_PORT);
             let (who, stream) = hand_off(MIG_PORT, stream, "boot-ready");
@@ -1281,21 +1212,21 @@ mod guest {
             // Round 1 on `src`: synced + dirty unsynced data before abort-safe release/reopen.
             let round1 = pattern(4 * MIB as usize, 0x52);
             let dirty_abort = pattern(MIB as usize, 0x63);
-            write_file("/mnt/round1", &round1, true);
-            write_file("/mnt/dirty-abort", &dirty_abort, false);
+            write_file("/mnt/disk/round1", &round1, true);
+            write_file("/mnt/disk/dirty-abort", &dirty_abort, false);
 
             // After abort-safe Released -> Open -> Resumed, vsock reconnects and disk stays live.
             let (next, stream) = hand_off(MIG_PORT, stream, "round1-ready");
             assert_eq!(next, "continue-after-abort");
-            verify_file("/mnt/base", &base_data);
-            verify_file("/mnt/round1", &round1);
-            verify_file("/mnt/dirty-abort", &dirty_abort);
+            verify_file("/mnt/disk/base", &base_data);
+            verify_file("/mnt/disk/round1", &round1);
+            verify_file("/mnt/disk/dirty-abort", &dirty_abort);
 
             // Round 2 on `src`: synced + dirty unsynced data before real live migration to `dst`.
             let round2 = pattern(4 * MIB as usize, 0x74);
             let dirty_mig = pattern(MIB as usize, 0x85);
-            write_file("/mnt/round2", &round2, true);
-            write_file("/mnt/dirty-mig", &dirty_mig, false);
+            write_file("/mnt/disk/round2", &round2, true);
+            write_file("/mnt/disk/dirty-mig", &dirty_mig, false);
 
             // A private buffer with no file counterpart. Check it against a
             // newly generated pattern after the source process has exited.
@@ -1310,20 +1241,20 @@ mod guest {
             expected[2 * MIB as usize..4 * MIB as usize].fill(0);
             assert!(ram == expected, "private guest RAM changed during migration");
             assert_eq!(disk_bytes(), INITIAL, "dst disk size");
-            verify_file("/mnt/base", &base_data);
-            verify_file("/mnt/round1", &round1);
-            verify_file("/mnt/dirty-abort", &dirty_abort);
-            verify_file("/mnt/round2", &round2);
-            verify_file("/mnt/dirty-mig", &dirty_mig);
-            assert!(is_dax("/mnt/round2"), "dst round2 DAX");
-            assert!(is_dax("/mnt/dirty-mig"), "dst dirty-mig DAX");
+            verify_file("/mnt/disk/base", &base_data);
+            verify_file("/mnt/disk/round1", &round1);
+            verify_file("/mnt/disk/dirty-abort", &dirty_abort);
+            verify_file("/mnt/disk/round2", &round2);
+            verify_file("/mnt/disk/dirty-mig", &dirty_mig);
+            assert!(is_dax("/mnt/disk/round2"), "dst round2 DAX");
+            assert!(is_dax("/mnt/disk/dirty-mig"), "dst dirty-mig DAX");
 
             let after = pattern(2 * MIB as usize, 0x96);
-            write_file("/mnt/after-migration", &after, true);
-            verify_file("/mnt/after-migration", &after);
+            write_file("/mnt/disk/after-migration", &after, true);
+            verify_file("/mnt/disk/after-migration", &after);
 
             umount();
-            run("xfs_repair", &["-n", DEVICE]);
+            fsck(FsKind::Ext4);
             writeln!(stream, "done-dst").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

@@ -56,7 +56,7 @@ cladefs_rust_test(
 _SPECS = [
     "placed-parts",
     "fdisk-reclaim",
-    "host-migration",
+    "cell-handover",
     "part-slabs",
     "dax-revocation",
     "peer-wal",

@@ -111,8 +111,6 @@ const (
 	Cladefsd_StartCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
 	Cladefsd_ReceiveCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
 	Cladefsd_AbortCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
-	Cladefsd_FinishVmMigration_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/FinishVmMigration"
-	Cladefsd_FinishHostMigration_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/FinishHostMigration"
 	Cladefsd_EndMemoryPostCopy_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
 	Cladefsd_DeleteCell_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
 	Cladefsd_DropCell_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/DropCell"
@@ -218,27 +216,22 @@ type CladefsdClient interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
-	// written: an offer is good for one move, until the cell is next opened here or anything else
-	// writes its head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+	// an offer is good for one move, until the cell is next opened here or anything else writes its
+	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
-	// On the destination, pull every cell whole and sync it, then move each with one write of its
-	// head. The cells of a plan do not move together: after an error, some may be here and the rest
-	// on the source. Retry the same request after a restart or a lost reply; or abort on the source,
-	// which names the cells that moved, and open each cell where it is.
+	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
+	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
+	// it has, the source's copy of the cell is of no more use, and a persistent one's holds up the
+	// source's drain: remove it (a persistent cell's by DropCell, an ephemeral one's by
+	// AbortCellHandover, which answers EEXIST).
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
-	// Take back, on the source, every cell of the plan that has not moved, so that no late move of
-	// it lands. ALREADY_EXISTS (EEXIST) names the cells that did move, by their IDs in base 32, which
-	// stay moved; the others are taken back all the same. INTERNAL (EIO) while a disk of this host's
-	// that may have one of them can't be read: ask again. Resume a cell on the source only after an
-	// answer that says so.
+	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+	// the source only on success.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
-	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
-	// After all source VMs exit, check the completed tickets and permanently
-	// close admission. No destination contact or cell data is needed here.
-	FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
 	EndMemoryPostCopy(ctx context.Context, in *EndMemoryPostCopyRequest, opts ...grpc.CallOption) (*EndMemoryPostCopyResponse, error)
@@ -424,7 +417,7 @@ type CladefsdClient interface {
 	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
 	Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error)
 	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
 	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	Stop9P(ctx context.Context, in *Stop9PRequest, opts ...grpc.CallOption) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -438,7 +431,7 @@ type CladefsdClient interface {
 	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
 	ServeNfs(ctx context.Context, in *ServeNfsRequest, opts ...grpc.CallOption) (*ServeNfsResponse, error)
 	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
 	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	StopNfs(ctx context.Context, in *StopNfsRequest, opts ...grpc.CallOption) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
@@ -630,26 +623,6 @@ func (c *cladefsdClient) AbortCellHandover(ctx context.Context, in *AbortCellHan
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AbortCellHandoverResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_AbortCellHandover_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(FinishVmMigrationResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_FinishVmMigration_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(FinishHostMigrationResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_FinishHostMigration_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,27 +1113,22 @@ type CladefsdServer interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
-	// written: an offer is good for one move, until the cell is next opened here or anything else
-	// writes its head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+	// an offer is good for one move, until the cell is next opened here or anything else writes its
+	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
-	// On the destination, pull every cell whole and sync it, then move each with one write of its
-	// head. The cells of a plan do not move together: after an error, some may be here and the rest
-	// on the source. Retry the same request after a restart or a lost reply; or abort on the source,
-	// which names the cells that moved, and open each cell where it is.
+	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
+	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
+	// it has, the source's copy of the cell is of no more use, and a persistent one's holds up the
+	// source's drain: remove it (a persistent cell's by DropCell, an ephemeral one's by
+	// AbortCellHandover, which answers EEXIST).
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
-	// Take back, on the source, every cell of the plan that has not moved, so that no late move of
-	// it lands. ALREADY_EXISTS (EEXIST) names the cells that did move, by their IDs in base 32, which
-	// stay moved; the others are taken back all the same. INTERNAL (EIO) while a disk of this host's
-	// that may have one of them can't be read: ask again. Resume a cell on the source only after an
-	// answer that says so.
+	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+	// the source only on success.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
-	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
-	// After all source VMs exit, check the completed tickets and permanently
-	// close admission. No destination contact or cell data is needed here.
-	FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
 	EndMemoryPostCopy(context.Context, *EndMemoryPostCopyRequest) (*EndMemoryPostCopyResponse, error)
@@ -1346,7 +1314,7 @@ type CladefsdServer interface {
 	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
 	Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error)
 	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
 	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	Stop9P(context.Context, *Stop9PRequest) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -1360,7 +1328,7 @@ type CladefsdServer interface {
 	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
 	ServeNfs(context.Context, *ServeNfsRequest) (*ServeNfsResponse, error)
 	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
 	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	StopNfs(context.Context, *StopNfsRequest) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
@@ -1445,12 +1413,6 @@ func (UnimplementedCladefsdServer) ReceiveCellHandover(context.Context, *Receive
 }
 func (UnimplementedCladefsdServer) AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortCellHandover not implemented")
-}
-func (UnimplementedCladefsdServer) FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method FinishVmMigration not implemented")
-}
-func (UnimplementedCladefsdServer) FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method FinishHostMigration not implemented")
 }
 func (UnimplementedCladefsdServer) EndMemoryPostCopy(context.Context, *EndMemoryPostCopyRequest) (*EndMemoryPostCopyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method EndMemoryPostCopy not implemented")
@@ -1883,42 +1845,6 @@ func _Cladefsd_AbortCellHandover_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).AbortCellHandover(ctx, req.(*AbortCellHandoverRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_FinishVmMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(FinishVmMigrationRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).FinishVmMigration(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_FinishVmMigration_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).FinishVmMigration(ctx, req.(*FinishVmMigrationRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_FinishHostMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(FinishHostMigrationRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).FinishHostMigration(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_FinishHostMigration_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).FinishHostMigration(ctx, req.(*FinishHostMigrationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2738,14 +2664,6 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AbortCellHandover",
 			Handler:    _Cladefsd_AbortCellHandover_Handler,
-		},
-		{
-			MethodName: "FinishVmMigration",
-			Handler:    _Cladefsd_FinishVmMigration_Handler,
-		},
-		{
-			MethodName: "FinishHostMigration",
-			Handler:    _Cladefsd_FinishHostMigration_Handler,
 		},
 		{
 			MethodName: "EndMemoryPostCopy",

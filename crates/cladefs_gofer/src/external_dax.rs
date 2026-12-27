@@ -1051,8 +1051,8 @@ impl ExternalDaxState {
             },
         )?;
         // Count only commits that actually issued a host storage flush (`BLOCK_COMMIT`), not
-        // empty no-op `REQ_OP_FLUSH` barriers (e.g. XFS's `blkdev_issue_flush` after a synchronous
-        // CIL iclog push already persisted all dirty pages).
+        // empty no-op `REQ_OP_FLUSH` barriers (e.g. ext4's `blkdev_issue_flush` for an
+        // `fsync` whose transaction the journal has committed already).
         if flushed {
             self.commit_count.fetch_add(1, Ordering::Release);
         }
@@ -1733,8 +1733,8 @@ impl DaxDevice for ExternalDaxDisk {
         // 2. If uncommitted dirty pages still push combined private memory over budget, persist
         //    them via a background commit and reclaim down to 75% of budget.
         //    Note: this runs between turns without taking `kwdax->copying`, which is
-        //    crash-safe under XFS (iclogs are CRC-checked and uncommitted Linux block writes prior
-        //    to `REQ_PREFLUSH`/`REQ_FUA` carry no multi-page atomicity guarantee).
+        //    crash-safe under ext4 (its journal's blocks are checksummed, and Linux block writes
+        //    before a `REQ_PREFLUSH`/`REQ_FUA` carry no multi-page atomicity guarantee).
         let Some(state) = &self.state else {
             return Ok(());
         };
@@ -2584,7 +2584,7 @@ fn compaction_free_preserves_live_mapped_pages_and_uncommitted_writes() {
 
             // 3. Drive 70 synchronous flushes across `DYING_KEPT` (64) so `cladefsd`'s `BlockImage`
             //    flusher compacts `E_old`, remaps live `DaxWindow` entries with `Private::Keep`,
-            //    and frees `E_old` via `reclaim_dying_safely`.
+            //    and frees `E_old` via `remap_dying`.
             for round in 0..70u8 {
                 let mut offs = Vec::new();
                 for hp in 2..20u64 {

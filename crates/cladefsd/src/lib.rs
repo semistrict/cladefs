@@ -176,6 +176,7 @@ pub(crate) mod post_copy;
 pub mod process;
 mod quota;
 mod reads;
+mod refused;
 pub mod rewind_faults;
 mod run;
 mod stats;

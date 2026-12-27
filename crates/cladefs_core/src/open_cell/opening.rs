@@ -26,6 +26,12 @@ const OPENED: &[&str] = &[cell_dir::OFFERED, cell_dir::STAGED, local_cell::PROMO
 /// Those of [`OPENED`] of one that nothing reads either.
 const READ: &[&str] = &[cell_dir::STAGED, local_cell::PROMOTING_MARKER];
 
+/// Whether the cell directory at `path` is of a cell that a build before left half promoted: it neither
+/// opens nor moves, as its target couldn't open it either.
+pub async fn half_promoted(path: &Path) -> Result<bool, Error> {
+    marked(path, &[local_cell::PROMOTING_MARKER]).await
+}
+
 /// Whether the cell directory at `path` has one of `markers`: a `stat` that fails is its error, as
 /// a directory opened that shouldn't be is a cell with two owners.
 async fn marked(path: &Path, markers: &[&str]) -> Result<bool, Error> {
@@ -33,9 +39,9 @@ async fn marked(path: &Path, markers: &[&str]) -> Result<bool, Error> {
         if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
             if *marker == local_cell::PROMOTING_MARKER {
                 log::warn!(
-                    "cladefs: not opening {}: a build before left it half promoted; its cell is in \
-                     the bucket once its head says it is persistent, and this copy is to be \
-                     dropped; else only deleting the cell is left",
+                    "cladefs: neither opening nor moving {}: a build before left it half \
+                     promoted; its cell is in the bucket once its head says it is persistent, and \
+                     this copy is to be dropped; else only deleting the cell is left",
                     path.display()
                 );
             }

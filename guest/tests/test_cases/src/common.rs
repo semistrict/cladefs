@@ -68,10 +68,11 @@ pub fn fault_injection_should_run() -> ShouldRun {
 pub fn guest_kernel_slowness() -> anyhow::Result<f64> {
     match std::env::var("CLADEFS_GUEST_KERNEL_BUILD").unwrap_or_default().as_str() {
         "" | "release" => Ok(1.0),
-        "debug" | "rust-checks" | "coverage" | "xfs-debug" => Ok(1.5),
+        "debug" | "rust-checks" | "coverage" | "xfs-debug" | "ext4-debug" => Ok(1.5),
         "kasan" => Ok(4.0),
         kind => anyhow::bail!(
-            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, coverage or rust-checks, not {kind:?}"
+            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, ext4-debug, coverage or \
+             rust-checks, not {kind:?}"
         ),
     }
 }
@@ -98,9 +99,17 @@ pub fn say_daemon_stats(test_setup: &TestSetup, name: &str) {
 /// cladefs: the `daemon:` line of a daemon's stats file at `path`, its fields by name: what
 /// fxfs-guest-shared-disk and fxfs-guest-sandboxes report and check of their daemons' writes.
 pub fn daemon_stats(path: &Path) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+    stats_line(path, "daemon")
+}
+
+/// cladefs: the line of a daemon's stats file at `path` that `about:` begins, its fields by name.
+pub fn stats_line(
+    path: &Path,
+    about: &str,
+) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
     let kept = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let line = kept.lines().find_map(|line| line.strip_prefix("daemon: "));
-    Ok((line.context("no daemon line")?.split(' '))
+    let line = kept.lines().find_map(|line| line.strip_prefix(about)?.strip_prefix(": "));
+    Ok((line.with_context(|| format!("{}: no {about} line", path.display()))?.split(' '))
         .filter_map(|field| {
             let (name, value) = field.split_once('=')?;
             Some((name.to_owned(), value.parse().ok()?))
@@ -489,6 +498,19 @@ pub fn spawn_host_daemon(
     spawn(test_setup, socket, name, env, Memory::Host(host_memory))
 }
 
+/// cladefs: as [`spawn_daemon`], governed whatever the run's others are, in the cgroup `cgroup`: for
+/// a case about the governor.
+#[cfg(target_os = "linux")]
+pub fn spawn_governed_daemon(
+    test_setup: &TestSetup,
+    socket: &Path,
+    name: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+    cgroup: crate::cgroups::Cgroup,
+) -> anyhow::Result<std::process::Child> {
+    spawn(test_setup, socket, name, env, Memory::Governed(cgroup))
+}
+
 /// cladefs: a daemon a case spawned ([`spawn_daemon`]), which the case stops: killed, reaped and
 /// unregistered from the runner's cleanup ([`TestSetup::unregister_cleanup_pid`]) when stopped or
 /// dropped, so that a PID reused later is never signalled.
@@ -539,6 +561,9 @@ impl Drop for ManagedDaemon<'_> {
 
 /// What a test's daemon's memory is ([`spawn_daemon`]).
 enum Memory {
+    /// Governed, in this cgroup, whatever CLADEFSD_MEMORY says.
+    #[cfg(target_os = "linux")]
+    Governed(crate::cgroups::Cgroup),
     /// As production's: governed, unless CLADEFSD_MEMORY fixes it.
     Production,
     /// Fixed, at so many bytes, whatever CLADEFSD_MEMORY says.
@@ -736,6 +761,8 @@ fn spawn(
     let mut command = std::process::Command::new(bin);
     let fixed_by_run = || lookup_nonempty("CLADEFSD_MEMORY");
     match (memory, fixed_by_run()) {
+        #[cfg(target_os = "linux")]
+        (Memory::Governed(cgroup), _) => cgroup.enter_on_exec(&mut command),
         (Memory::Fixed(bytes), _) => {
             cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }
