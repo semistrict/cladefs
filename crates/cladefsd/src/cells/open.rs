@@ -83,7 +83,7 @@ pub(crate) async fn clean_failed(daemon: &Arc<Daemon>, cell: CellId, path: &Path
     if let Err(err) = cleaned.await {
         log::warn!("cladefsd: cleaning up {}, unmade, for later: {err}", path.display());
         if let Some(pool) = daemon.disk_pool() {
-            pool.leave(cell, path);
+            pool.leave(cell, path, crate::disks::Leftover::Making);
         }
     }
 }

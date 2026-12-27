@@ -375,8 +375,8 @@ pub(crate) async fn fork_version_with_fsync(
 /// cladefs: deletes `child`, at `path`, the new cell of a ForkCell that failed after making it,
 /// `failed` (board 16305; hotbed review 701 #4352, #4354): its directory here, and its head in the
 /// bucket, as DeleteCell would, so that a call answered with no ID leaves no cell behind to pin the
-/// version it forked. A child never made (the call failing before its directory was) is none to
-/// delete.
+/// version it forked. What a fault keeps from being deleted now, a later sweep deletes
+/// ([`crate::copies::sweep_all`]).
 pub(crate) async fn retire_failed_fork(
     daemon: &Arc<Daemon>,
     child: CellId,
@@ -384,14 +384,30 @@ pub(crate) async fn retire_failed_fork(
     failed: &CellError,
 ) {
     fail::fail_point!("cladefsd::retiring_fork");
-    match cladefs_core::caller::finish_to_end(delete_result(daemon, path.clone())).await {
-        Ok(_) => {}
-        Err(err) if err.errno == Errno::ENOENT => clean_failed(daemon, child, &path).await,
-        Err(err) => {
-            log::warn!(
-                "cladefsd: deleting the fork {child}, as its making failed ({failed}): {err}"
-            );
+    if let Err(err) = failed_fork_removed(daemon, child, &path).await {
+        log::warn!(
+            "cladefsd: deleting the fork {child}, as its making failed ({failed}), for later: {err}"
+        );
+        if let Some(pool) = daemon.disk_pool() {
+            pool.leave(child, &path, crate::disks::Leftover::Fork);
         }
+    }
+}
+
+/// Deletes `child`, at `path`, a cell whose fork failed: its directory and its head if it was made,
+/// else what its making left, if anything.
+pub(crate) async fn failed_fork_removed(
+    daemon: &Arc<Daemon>,
+    child: CellId,
+    path: &Path,
+) -> Result<(), Errno> {
+    match cladefs_core::caller::finish_to_end(delete_result(daemon, path.to_owned())).await {
+        Ok(_) => Ok(()),
+        Err(err) if err.errno == Errno::ENOENT => {
+            let _hold = hold_cell_alone(daemon, path).await?;
+            clean_unmade(daemon, child, path).await
+        }
+        Err(err) => Err(err.errno),
     }
 }
 

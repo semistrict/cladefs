@@ -140,6 +140,27 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     makings.insert(0, disk(true));
     makings.extend([disk(false), making]);
     kinds.push((alone, makings));
+    // Forks that do, each deleted once its disk works again, as no caller knows of it.
+    let write = Op::GuestWriteCommit {
+        cell_idx: 0,
+        commit: SimCommit::Uploaded,
+        size: WriteSize::Block4K,
+        burst_len: 2,
+        salt: 81,
+    };
+    let fork = Op::ForkCell {
+        cell_idx: 0,
+        ver_idx: 0,
+        target_host: 2,
+        target_tenant: 0,
+        persistent: true,
+        fsync: SimFsync::Ordered,
+        warm: false,
+    };
+    let mut forks = vec![making, write, Op::MakeVersion { cell_idx: 0, keep_last: 0 }, disk(true)];
+    forks.extend([fork; 8]);
+    forks.push(disk(false));
+    kinds.push((alone, forks));
     let tries = (1000..).zip(kinds.iter().cycle().take(kinds.len() * TRIES as usize));
     let schedule = |(seed, &(cfg, ref ops)): (u64, &(ClusterConfig, Vec<Op>))| {
         tape::encode_schedule(&base_schedule(seed, cfg, ops.clone()))

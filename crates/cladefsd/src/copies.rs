@@ -14,7 +14,7 @@
 
 use crate::Daemon;
 use crate::cells::{self, blocking};
-use crate::disks::{CellCopy, CopyState, DiskPool};
+use crate::disks::{CellCopy, CopyState, DiskPool, Leftover};
 use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
 use bucket_cell::layout::Head;
@@ -312,20 +312,32 @@ pub(crate) async fn remove(
 }
 
 /// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
-/// the one's before it, left unmade ([`cells::clean_unmade`]), and what hand-overs did ([`sweep`]).
+/// the one's before it, left unmade ([`cells::clean_unmade`]), what forks that failed did
+/// ([`cells::failed_fork_removed`]), the rest of a removal cut short, and what hand-overs did
+/// ([`sweep`]).
 /// What fails is left as it is, for the next sweep of them all: unmade, it opens as no cell.
 pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
     pool.list_rest().await;
     let mut cleaned = 0usize;
-    for (cell, path) in pool.leftovers() {
-        match clean(d, cell, &path).await {
+    for (cell, path, left) in pool.leftovers() {
+        let cleared = match left {
+            Leftover::Making => clean(d, cell, &path).await,
+            Leftover::Fork => cells::failed_fork_removed(d, cell, &path).await,
+            Leftover::Removal => match cells::drop_here_result(d, path.clone()).await {
+                Ok(_) => Ok(()),
+                // Whoever asked for the removal finished it since.
+                Err(err) if err.errno == Errno::ENOENT => Ok(()),
+                Err(err) => Err(err.errno),
+            },
+        };
+        match cleared {
             Ok(()) => {
                 pool.cleaned(&path);
                 cleaned += 1;
             }
             Err(err) => {
-                log::warn!("cladefsd: cleaning up {}, unmade, for later: {err}", path.display());
+                log::warn!("cladefsd: cleaning up {}, for later: {err}", path.display());
             }
         }
     }

@@ -139,13 +139,26 @@ pub(crate) enum Found {
     Nowhere,
 }
 
+/// What left a directory that could not be removed then, which says how a sweep clears it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leftover {
+    /// A making that failed or was cut short: cleaned up if it is unmade still.
+    Making,
+    /// A fork that failed, whose cell no caller was told of: deleted, made whole or not.
+    Fork,
+    /// A removal of an unmade cell that was cut short, a failed fork's or a drop: the rest of the
+    /// directory goes, and nothing of the bucket's but an ephemeral cell's head. It may be alive on
+    /// another host, and a deletion does its part in the bucket before the directory says so.
+    Removal,
+}
+
 /// What a disk's listing found in its tenants' directories.
 #[derive(Default)]
 struct Listed {
     copies: Vec<(CellId, CellCopy)>,
     /// Those a cell's making left unmade, among `copies` too, and those with nothing of a cell left
     /// in them, or not yet.
-    leftovers: Vec<(CellId, PathBuf)>,
+    leftovers: Vec<(CellId, PathBuf, Leftover)>,
     /// Names of a build before copies had theirs.
     unnamed: Vec<PathBuf>,
 }
@@ -209,7 +222,7 @@ pub(crate) struct DiskPool {
     copies: Mutex<BTreeMap<CellId, Vec<CellCopy>>>,
     /// The directories that makings left, and could not remove yet: a sweep's to clean up
     /// ([`crate::copies::sweep_all`]).
-    leftovers: Mutex<BTreeMap<PathBuf, CellId>>,
+    leftovers: Mutex<BTreeMap<PathBuf, (CellId, Leftover)>>,
     /// The disks whose cells a fault kept from being listed, by their place in `disks`: a cell not
     /// found may be there. A lookup that misses lists them again.
     unlisted: Mutex<BTreeSet<usize>>,
@@ -436,10 +449,10 @@ impl DiskPool {
 
     /// Adds what a listing found, but for what is known already, by who made it since.
     fn add_listed(&self, listed: Listed) {
-        for (cell, path) in listed.leftovers {
+        for (cell, path, left) in listed.leftovers {
             // One known is being made.
             if self.state(cell, &path).is_none() {
-                self.leave(cell, &path);
+                self.leave(cell, &path, left);
             }
         }
         let mut copies = self.copies.lock().unwrap();
@@ -451,15 +464,15 @@ impl DiskPool {
         }
     }
 
-    /// The directory at `path` is one that a making of `cell` left, and could not remove yet.
-    pub(crate) fn leave(&self, cell: CellId, path: &Path) {
-        self.leftovers.lock().unwrap().insert(path.to_owned(), cell);
+    /// The directory at `path`, of `cell`, is one that `left` left, and could not remove yet.
+    pub(crate) fn leave(&self, cell: CellId, path: &Path, left: Leftover) {
+        self.leftovers.lock().unwrap().insert(path.to_owned(), (cell, left));
     }
 
     /// Every directory that a making left ([`Self::leave`]) and nobody cleaned up since.
-    pub(crate) fn leftovers(&self) -> Vec<(CellId, PathBuf)> {
+    pub(crate) fn leftovers(&self) -> Vec<(CellId, PathBuf, Leftover)> {
         let leftovers = self.leftovers.lock().unwrap();
-        leftovers.iter().map(|(path, &cell)| (cell, path.clone())).collect()
+        leftovers.iter().map(|(path, &(cell, left))| (cell, path.clone(), left)).collect()
     }
 
     /// Nothing that a making left is at `path` any more.
@@ -896,23 +909,23 @@ async fn list(disk: &ManagedDisk) -> std::io::Result<Listed> {
             };
             let cell = CellId { tenant, id };
             match kept_in(&path).await? {
-                Some((state, unmade)) => {
-                    if unmade {
-                        listed.leftovers.push((cell, path.clone()));
+                Some((state, left)) => {
+                    if let Some(left) = left {
+                        listed.leftovers.push((cell, path.clone(), left));
                     }
                     listed.copies.push((cell, CellCopy { path, state }));
                 }
-                None => listed.leftovers.push((cell, path)),
+                None => listed.leftovers.push((cell, path, Leftover::Making)),
             }
         }
     }
     Ok(listed)
 }
 
-/// What the cell directory at `path` is, by the names in it, and whether its cell's making left it
-/// unmade: none if it has neither a cell's description nor what a making or a deletion leaves. One
+/// What the cell directory at `path` is, by the names in it, and what left it if it is unmade, for a
+/// sweep to clear: none if it has neither a cell's description nor what a making or a deletion leaves. One
 /// that a hand-over was bringing was made elsewhere: it is the sweep's.
-async fn kept_in(path: &Path) -> std::io::Result<Option<(CopyState, bool)>> {
+async fn kept_in(path: &Path) -> std::io::Result<Option<(CopyState, Option<Leftover>)>> {
     let (mut described, mut deleting, mut unmade) = (false, false, false);
     let mut state = CopyState::Cell;
     let mut names = host_fs::aio::read_dir(path).await?;
@@ -927,6 +940,7 @@ async fn kept_in(path: &Path) -> std::io::Result<Option<(CopyState, bool)>> {
             _ => {}
         }
     }
-    let unmade_here = unmade && !deleting && state != CopyState::Staged;
-    Ok((described || deleting || unmade).then_some((state, unmade_here)))
+    let left = if deleting { Leftover::Removal } else { Leftover::Making };
+    let left = (unmade && state != CopyState::Staged).then_some(left);
+    Ok((described || deleting || unmade).then_some((state, left)))
 }
