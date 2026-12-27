@@ -290,10 +290,12 @@ impl ExecCtx {
                 }
                 _ => {}
             }
-            assert!(
-                healing.elapsed() < HEALED_WITHIN,
-                "cell {idx}, its host decommissioned, has a head still: {place:?}"
-            );
+            if healing.elapsed() >= HEALED_WITHIN {
+                let head = self.head_of(idx).await;
+                panic!(
+                    "cell {idx}, its host decommissioned, has a head still: {place:?}, {head:?}"
+                );
+            }
             if !self.cluster.config.background_collector {
                 self.collected().await;
             }

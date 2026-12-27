@@ -1138,6 +1138,8 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.sync_cell(req)).await {
                 Ok(Ok(_)) => {
+                    // Of what a host that died and booted since this began still had.
+                    self.note_unasked_crashes().await;
                     self.model.cells[idx].promote_all_to_cold();
                     Outcome::Done
                 }
@@ -1202,6 +1204,8 @@ impl ExecCtx {
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_version(req)).await {
                 Ok(Ok(resp)) => {
                     let made = resp.into_inner().version;
+                    // Of what a host that died and booted since this began still had.
+                    self.note_unasked_crashes().await;
                     self.model.cells[idx].version_made(made, keep_last % 4);
                     self.observer().milestone("version_made");
                     Outcome::Done
