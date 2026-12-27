@@ -12,7 +12,7 @@ exports_files(["Cargo.toml"])
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
+    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*", "testdata/**/*"], allow_empty = True),
 )
 
 cargo_build_script(
@@ -154,6 +154,7 @@ cladefs_rust_test(
         "full",
         "testing",
     ],
+    compile_data = glob(["testdata/**"]),
     data = ["//:Cargo.lock", "//formats:all"],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),

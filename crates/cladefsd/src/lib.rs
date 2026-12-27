@@ -121,6 +121,7 @@ daemon_surfaces! {
 
 mod boot;
 pub mod cells;
+mod copies;
 pub(crate) mod peer_wal;
 mod versions;
 /// cladefs: what a simulated daemon's node says as it dies where a daemon's process exits for good

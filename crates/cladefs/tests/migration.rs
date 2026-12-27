@@ -6,7 +6,7 @@
 //! TASK-698.4, board 11369), by the calls a VM manager makes (`CellMove`): forked from a version on
 //! the first, written there while the second copies it in rounds, handed over once its guest is gone,
 //! read whole on the second, its head then the second's alone. A hand-over while its cell is open is
-//! refused, and so is one that was taken back.
+//! refused, and so is a move by an offer that ended.
 
 #![cfg(target_os = "linux")]
 
@@ -31,12 +31,9 @@ const BEFORE: u64 = 300;
 /// Extents written while the migration's rounds run.
 const DURING: u64 = 40;
 
-/// Canonical on-disk cell directory for `cell` on a host rooted at `host_dir`.
-fn cell_dir(host_dir: &Path, cell: CellId) -> PathBuf {
-    host_dir
-        .join("disk0/cells")
-        .join(base32_id::Padded(cell.tenant).to_string())
-        .join(base32_id::Padded(cell.id).to_string())
+/// The directories of `cell` on a host rooted at `host_dir`.
+fn cell_dirs(host_dir: &Path, cell: CellId) -> Vec<PathBuf> {
+    common::cell_dirs(&host_dir.join("disk0"), cell)
 }
 
 /// A daemon of a host: its process, its VM socket, a client of its control API, and its
@@ -163,7 +160,7 @@ impl Daemon {
         self.control.call(async |client| moving.pre_copy(client, 4).await).map(drop)
     }
 
-    /// Reserves the cells of `moving`, closed here, for its target.
+    /// Offers the cell of `moving`, closed here, to its target.
     fn start(&self, moving: &mut CellMove) -> Result<(), cladefs::Error> {
         self.control.call(async |client| moving.start(client).await)
     }
@@ -173,8 +170,8 @@ impl Daemon {
         self.control.call(async |client| moving.receive(client).await)
     }
 
-    /// Takes the cells of `moving` back; `EEXIST` if its target has them, and what this host has left
-    /// of them goes.
+    /// Ends `moving`, but for the cells it moved, which are `EEXIST`; and drops what this host has
+    /// left of it.
     fn abort(&self, moving: &CellMove) -> Result<(), cladefs::Error> {
         self.control.call(async |client| moving.abort(client).await).map(drop)
     }
@@ -255,14 +252,14 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     // A version on the source, its parent's extent inherited by the ephemeral cell forked from it.
     let (inherited, version) = source.based();
     let child = source.fork(&version);
-    let here = cell_dir(&hosts[0], child);
-    let there = cell_dir(&hosts[1], child);
+    let dirs = |host: usize| cell_dirs(&hosts[host], child);
     let source_inc = source.incarnation();
     let target_inc = target.incarnation();
     let initial_head = read_head(&bucket, child);
     assert!(!initial_head.deleted(), "newly forked ephemeral head is live");
     assert_eq!(initial_head.ephemeral_owner, Some(source_inc), "head names source incarnation");
-    assert!(initial_head.transfer.is_none(), "no pending transfer before hand-over");
+    assert_eq!(dirs(0).len(), 1);
+    assert_eq!(initial_head.copy, Some(cladefs_core::copies::at(&dirs(0)[0])));
     assert!(
         !initial_head.keks.is_empty(),
         "ephemeral fork head must carry a wrapped KEK (board 19189)"
@@ -301,12 +298,13 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert!(received.reused_bytes > 0, "nothing of the live copy was used");
     let moved = source.abort(&moving).unwrap_err();
     assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "the source answers that it moved");
-    assert!(!here.exists(), "the source's cell directory goes once it knows");
-    assert!(there.exists(), "the target's cell directory is installed once handed over");
+    assert_eq!(dirs(0), Vec::<PathBuf>::new(), "the source's directory goes once it knows");
+    assert_eq!(dirs(1).len(), 1, "the target's, and no other");
     let head = read_head(&bucket, child);
     assert!(!head.deleted(), "handed-over ephemeral head is live");
     assert_eq!(head.ephemeral_owner, Some(target_inc), "head names the target incarnation alone");
-    assert!(head.transfer.is_none(), "hand-over transfer settled and cleared");
+    assert_eq!(head.copy, Some(cladefs_core::copies::at(&dirs(1)[0])), "and its one directory");
+    assert_eq!(head.swaps, initial_head.swaps + 1, "a hand-over is one write of the head");
     assert_eq!(head.made.origin(), Some(origin), "origin preserved across hand-over");
     assert_eq!(head.keks, initial_head.keks, "wrapped KEKs preserved across hand-over");
     assert_eq!(head.deks, initial_head.deks, "DEKs preserved across hand-over");
@@ -386,12 +384,9 @@ impl Forked {
         self.dir.path().join(["source", "target"][host])
     }
 
-    fn here(&self) -> PathBuf {
-        cell_dir(&self.host(0), self.child)
-    }
-
-    fn there(&self) -> PathBuf {
-        cell_dir(&self.host(1), self.child)
+    /// The directories of the cell on host `host`.
+    fn dirs(&self, host: usize) -> Vec<PathBuf> {
+        cell_dirs(&self.host(host), self.child)
     }
 
     /// A move of the cell from the source to the target, of which nothing is done.
@@ -415,8 +410,7 @@ impl Forked {
         assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "{moved:#}");
         let owner = read_head(&self.bucket(), self.child).ephemeral_owner;
         assert_eq!(owner, Some(self.target.incarnation()));
-        assert!(!self.here().exists(), "the source keeps nothing of a cell handed over");
-        assert!(self.there().exists(), "the target has no directory of a cell handed over");
+        assert_eq!((self.dirs(0).len(), self.dirs(1).len()), (0, 1));
         let client = CellClient::connect_cell(&self.target.vms, self.child).unwrap();
         assert!(read(&client, self.inherited) == data(1), "the parent's extent read otherwise");
         for sequence in 1..=extents {
@@ -450,16 +444,16 @@ impl Forked {
     }
 
     /// Asserts the cell served on the source again, the target holding nothing of it: `<child>head`
-    /// owned by the source with no pending transfer, its permanent clone reference intact, and its
+    /// naming the source and its directory, its permanent clone reference intact, and its
     /// `extents` reading as written.
     fn assert_served_again(&self, extents: u64) {
-        assert!(!self.there().exists(), "the target holds no cell directory");
-        assert!(self.here().exists(), "the source keeps its cell directory");
+        assert_eq!(self.dirs(1), Vec::<PathBuf>::new(), "the target holds no directory of it");
+        assert_eq!(self.dirs(0).len(), 1, "the source keeps its one");
         let source_inc = self.source.incarnation();
         let head = read_head(&self.bucket(), self.child);
         assert!(!head.deleted(), "aborted hand-over leaves head live");
         assert_eq!(head.ephemeral_owner, Some(source_inc), "head names the source incarnation");
-        assert!(head.transfer.is_none(), "aborted transfer cleared from head");
+        assert_eq!(head.copy, Some(cladefs_core::copies::at(&self.dirs(0)[0])));
         let origin = head.made.origin().expect("ephemeral fork preserves its origin");
         assert!(
             clone_ref_exists(&self.bucket(), origin, self.child),
@@ -474,56 +468,39 @@ impl Forked {
     }
 }
 
-/// A hand-over whose target never answers leaves a pending `Transfer` in `<child>head` that names the
-/// target's incarnation: the cell opens nowhere, across its source's restart too, and no other
-/// hand-over of it begins. Told to take it back, the source clears the `Transfer` by one conditional
-/// write, and the hand-over is refused from then on: it serves the cell with all its extents, and
-/// hands it over anew, whole.
+/// A hand-over the target never answers writes nothing to the cell's head, and leaves the cell
+/// closed on the source, offered, across its restart too: no other hand-over of it begins. The
+/// source keeps it once it is told to, by one write of the head, which ends the offer, whose move is
+/// refused from then on: it serves the cell with all its extents, and hands it over anew, whole.
 #[test]
 fn a_hand_over_ended_leaves_the_source_serving() {
     let mut forked = forked(4);
-    let source_inc = forked.source.incarnation();
-    let target_inc = forked.target.incarnation();
-    let origin = read_head(&forked.bucket(), forked.child)
-        .made
-        .origin()
-        .expect("ephemeral fork records its origin");
+    let before = read_head(&forked.bucket(), forked.child);
+    let origin = before.made.origin().expect("ephemeral fork records its origin");
+    let head = |forked: &Forked| {
+        let head = read_head(&forked.bucket(), forked.child);
+        (head.swaps, head.ephemeral_owner, head.copy)
+    };
+    let unwritten = head(&forked);
 
     let mut moving = forked.copied();
-    let prepared = read_head(&forked.bucket(), forked.child);
-    assert_eq!(prepared.ephemeral_owner, Some(source_inc), "pre-copy leaves source as owner");
-    assert!(prepared.transfer.is_none(), "pre-copy does not reserve Transfer yet");
-    assert!(clone_ref_exists(&forked.bucket(), origin, forked.child));
-
+    assert_eq!(head(&forked), unwritten, "copying the live cell wrote its head");
     forked.target.kill();
     forked.source.start(&mut moving).unwrap();
-    let pending = read_head(&forked.bucket(), forked.child);
-    assert!(!pending.deleted());
-    assert_eq!(pending.ephemeral_owner, Some(source_inc), "source remains owner while pending");
-    let transfer = pending.transfer.as_ref().expect("a hand-over begun reserves Transfer");
-    assert_eq!(transfer.target_incarnation(), target_inc, "Transfer names target incarnation");
-    assert_eq!(transfer.decision(), None, "Transfer decision still undecided");
-    let opens = |forked: &Forked| CellClient::connect_cell(&forked.source.vms, forked.child);
-    assert!(opens(&forked).is_err(), "fenced by pending Transfer, it opens not");
-    // The source restarted keeps the cell fenced by `<child>head.transfer`.
-    forked.restart(0);
-    assert!(opens(&forked).is_err(), "fenced by pending Transfer across source restart");
-    let after_source_restart = read_head(&forked.bucket(), forked.child);
-    assert_eq!(after_source_restart.ephemeral_owner, Some(source_inc));
-    let transfer = after_source_restart
-        .transfer
-        .as_ref()
-        .expect("pending Transfer persists across source restart");
-    assert_eq!(transfer.target_incarnation(), target_inc);
-    assert_eq!(transfer.decision(), None);
+    assert_eq!(head(&forked), unwritten, "the offer wrote the head");
+    assert!(clone_ref_exists(&forked.bucket(), origin, forked.child));
 
+    // The source restarted knows of the offer by what it left in the cell's directory.
+    forked.restart(0);
     forked.restart(1);
-    assert!(!forked.there().exists(), "restarted target holds no uncommitted cell directory");
     let again = forked.source.start(&mut forked.planned()).unwrap_err();
-    assert_eq!(again.errno(), Some(cladefs::Errno::ESTALE), "handed over twice at once: {again:#}");
+    assert_eq!(again.errno(), Some(cladefs::Errno::EBUSY), "offered twice at once");
     forked.source.abort(&moving).unwrap();
+    let (swaps, owner, copy) = unwritten;
+    assert_eq!(head(&forked), (swaps + 1, owner, copy), "the offer still stands");
     let late = forked.target.receive(&moving).unwrap_err();
     assert_eq!(late.errno(), Some(cladefs::Errno::ESTALE), "{late:#}");
+    forked.target.abort(&moving).unwrap();
     forked.assert_served_again(4);
 
     let mut moving = forked.copied();
@@ -532,17 +509,41 @@ fn a_hand_over_ended_leaves_the_source_serving() {
     forked.assert_moved(&moving, 4);
 }
 
+/// A guest that opens the cell on its source takes it back from a hand-over that never ended, with
+/// nobody told to abort it: the offer ends by a write of the head first.
+#[test]
+fn a_guest_opening_an_offered_cell_takes_it_back() {
+    let mut forked = forked(2);
+    let before = read_head(&forked.bucket(), forked.child);
+    let mut moving = forked.copied();
+    forked.source.start(&mut moving).unwrap();
+    forked.restart(0);
+    let own = |sequence| ExtentId { cell: forked.child.id, sequence };
+    let client = CellClient::connect_cell(&forked.source.vms, forked.child).unwrap();
+    assert!(read(&client, own(2)) == data(2));
+    write(&client, own(3));
+    drop(client);
+    assert!(read_head(&forked.bucket(), forked.child).swaps > before.swaps, "still offered");
+    let late = forked.target.receive(&moving).unwrap_err();
+    assert_eq!(late.errno(), Some(cladefs::Errno::ESTALE), "{late:#}");
+    // Nothing is left of the hand-over to abort, on either.
+    forked.source.abort(&moving).unwrap();
+    forked.target.abort(&moving).unwrap();
+    forked.assert_served_again(3);
+}
+
 /// Board 19633: the calls of a hand-over's target, sent to its source by mistake, are refused, and
-/// leave the one copy of the cell, which they would clear as one of a target's from an earlier move.
+/// leave the one copy of the cell there.
 #[test]
 fn a_source_asked_as_the_target_keeps_the_cell() {
     let forked = forked(4);
     let mut moving = forked.planned();
     forked.source.allow(&moving).unwrap();
+    let kept = forked.dirs(0);
     let refused = |answer: Result<(), cladefs::Error>| {
         let refused = answer.unwrap_err();
         assert_eq!(refused.errno(), Some(cladefs::Errno::ESTALE), "{refused:#}");
-        assert!(forked.here().exists(), "the source removed the one copy of its cell");
+        assert_eq!(forked.dirs(0), kept, "the source removed the one copy of its cell");
     };
     refused(forked.source.pre_copy(&moving));
     forked.source.start(&mut moving).unwrap();
@@ -559,7 +560,7 @@ fn the_cells_of_a_vm_move_at_the_same_time() {
     let cells = [(forked.child, 2), (forked.fork_another(3), 3), (forked.fork_another(1), 1)];
     let source = (forked.source.incarnation(), forked.peers[0][0].as_str());
     let target = forked.target.incarnation();
-    let there = |host, cell| cell_dir(&forked.host(host), cell).exists();
+    let dirs = |host, cell| cell_dirs(&forked.host(host), cell).len();
     let forked = &forked;
     std::thread::scope(|vm| {
         for (cell, _) in cells {
@@ -571,8 +572,8 @@ fn the_cells_of_a_vm_move_at_the_same_time() {
                     let moved = forked.source.abort(&moving).unwrap_err();
                     let said = moved.errno();
                     assert_eq!(said, Some(cladefs::Errno::EEXIST), "asked {asked}: {moved:#}");
-                    let kept = (there(0, cell), there(1, cell));
-                    assert_eq!(kept, (false, true), "asked {asked}: {cell}");
+                    let kept = (dirs(0, cell), dirs(1, cell));
+                    assert_eq!(kept, (0, 1), "asked {asked}: {cell}");
                 }
             });
         }
@@ -587,7 +588,8 @@ fn the_cells_of_a_vm_move_at_the_same_time() {
 }
 
 /// A cell moved, came back, and was written to here. The abort of its first move, asked again as
-/// after an answer lost, takes nothing of it: it says that the cell is here, and removes no copy.
+/// after an answer lost, takes nothing of it: it says that the cell is here, and removes what the
+/// first offer left alone.
 #[test]
 fn an_abort_asked_again_leaves_a_cell_that_came_back() {
     use cladefs::Errno;
@@ -596,7 +598,7 @@ fn an_abort_asked_again_leaves_a_cell_that_came_back() {
     let mut away = forked.planned();
     forked.source.start(&mut away).unwrap();
     forked.target.receive(&away).unwrap();
-    // Not told yet, the source has its copy still.
+    // Not told yet, the source has the directory that it offered still.
     let mut back = CellMove::new(forked.child, (there, forked.peers[1][0].as_str()), here);
     forked.target.start(&mut back).unwrap();
     forked.source.receive(&back).unwrap();
@@ -608,8 +610,7 @@ fn an_abort_asked_again_leaves_a_cell_that_came_back() {
 
     for asked in ["first", "again"] {
         forked.source.abort(&away).unwrap();
-        let at = (forked.here().exists(), forked.there().exists());
-        assert_eq!(at, (true, false), "asked {asked}");
+        assert_eq!((forked.dirs(0).len(), forked.dirs(1).len()), (1, 0), "asked {asked}");
         let late = forked.target.receive(&away).unwrap_err();
         assert_eq!(late.errno(), Some(Errno::ESTALE), "asked {asked}: {late:#}");
     }
@@ -637,7 +638,7 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     forked.restart_with(1, &FAILING);
     let failed = forked.target.receive(&moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-    assert!(forked.here().exists(), "a hand-over that failed leaves the source its cell");
+    assert_eq!(forked.dirs(0).len(), 1, "a hand-over that failed leaves the source its cell");
 
     // The target failing with an errno that would say, were it an answer, that it refuses the cell
     // or who holds it: the hand-over is neither ended nor taken for done, and can be asked again.
@@ -652,7 +653,7 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
         forked.restart_with(1, &[("FAILPOINTS", &staging)]);
         let failed = forked.target.receive(&moving).unwrap_err();
         assert_eq!(failed.errno(), Some(said), "{failing:?}: {failed:#}");
-        assert!(forked.here().exists(), "{failing:?}: the source lost its cell");
+        assert_eq!(forked.dirs(0).len(), 1, "{failing:?}: the source lost its cell");
     }
     forked.restart(1);
     forked.target.receive(&moving).unwrap();
