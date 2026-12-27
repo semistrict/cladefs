@@ -228,10 +228,11 @@ type CladefsdClient interface {
 	// is of no more use, and a persistent one's holds up the source's drain. Succeeds once the
 	// copy is gone for good, and again when retried. Ask the host that StartCellHandover was asked
 	// of: a persistent cell's plan names no host, so that success says only that the host asked has
-	// no copy. Otherwise it removes nothing: FAILED_PRECONDITION (EBUSY) if the destination has yet
-	// to receive the cell, INTERNAL (EAGAIN) if the copy is in use for a moment, ESTALE if the move
-	// was aborted, the cell moved again or was deleted since, or the host asked has another copy
-	// than the one this move left, as the destination has.
+	// no copy. It removes nothing if it fails with one of these: FAILED_PRECONDITION (EBUSY) if the
+	// destination has yet to receive the cell, INTERNAL (EAGAIN) if the copy is in use for a moment,
+	// ESTALE if the move was aborted, the cell moved again or was deleted since, or the host asked
+	// has another copy than the one this move left, as the destination has. Any other failure, as
+	// of the disk (EIO), may leave the copy half removed, or not gone for good: ask again.
 	FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error)
 	// Cancels a move that the destination has not accepted. Resume the source only on success.
 	// Acceptance is irreversible: EEXIST says that the destination has the cell, and removes
@@ -1139,10 +1140,11 @@ type CladefsdServer interface {
 	// is of no more use, and a persistent one's holds up the source's drain. Succeeds once the
 	// copy is gone for good, and again when retried. Ask the host that StartCellHandover was asked
 	// of: a persistent cell's plan names no host, so that success says only that the host asked has
-	// no copy. Otherwise it removes nothing: FAILED_PRECONDITION (EBUSY) if the destination has yet
-	// to receive the cell, INTERNAL (EAGAIN) if the copy is in use for a moment, ESTALE if the move
-	// was aborted, the cell moved again or was deleted since, or the host asked has another copy
-	// than the one this move left, as the destination has.
+	// no copy. It removes nothing if it fails with one of these: FAILED_PRECONDITION (EBUSY) if the
+	// destination has yet to receive the cell, INTERNAL (EAGAIN) if the copy is in use for a moment,
+	// ESTALE if the move was aborted, the cell moved again or was deleted since, or the host asked
+	// has another copy than the one this move left, as the destination has. Any other failure, as
+	// of the disk (EIO), may leave the copy half removed, or not gone for good: ask again.
 	FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error)
 	// Cancels a move that the destination has not accepted. Resume the source only on success.
 	// Acceptance is irreversible: EEXIST says that the destination has the cell, and removes

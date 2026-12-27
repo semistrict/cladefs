@@ -806,7 +806,7 @@ What to do with each outcome:
 | `FinishCellHandover` fails with `EBUSY` | Undecided: the target has not received it | Call `ReceiveCellHandover` until it succeeds, then ask again. |
 | `FinishCellHandover` fails with `EAGAIN` | On the target, the source's copy in use for a moment | Ask again. |
 | `FinishCellHandover` fails with `ESTALE` | Moved again since or deleted, or this plan was aborted; or the call went to a host with a copy that this move did not leave, as the target | Go by the plan that moved it last: this one leaves alone what the host has of the cell. |
-| `FinishCellHandover` fails otherwise, or never answers | On the target, if `ReceiveCellHandover` had succeeded | Ask again. |
+| `FinishCellHandover` fails otherwise, or never answers | On the target, if `ReceiveCellHandover` had succeeded; the source's copy may be half removed | Ask again. |
 | `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late hand-over can take it | Open it on the source, or move it by a fresh plan. |
 | `AbortCellHandover` fails with `EEXIST` | On the target | Open it there, and call `FinishCellHandover` on the source: the abort removed nothing. |

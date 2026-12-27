@@ -2020,6 +2020,55 @@ async fn a_move_is_finished_once_no_power_loss_brings_its_copy_back() {
     }
 }
 
+// Nor does an ephemeral cell come back to a host, on another of its disks, before the copy that it
+// left there is gone for good: a power loss would bring back a second one, and the cell would open
+// from neither. Its first move's finishing found the disk failing, and was not asked again.
+#[madsim::test]
+async fn a_cell_comes_back_once_no_power_loss_brings_its_old_copy_back() {
+    use cladefs::cladefsd::control::proto::{DiskPlacementMode, SetDiskGovernanceRequest};
+    use cladefs::{Errno, cladefsd::control::errno};
+    use host_fs::{faults, may_outlive_a_crash};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let kept = Kept { extra_rw_disks: 1, ..Kept::ephemeral(2) };
+    let (nodes, roots) = hosts_keeping(2, &bucket, kept);
+    let mgr = manager();
+    let hosts = (host_incarnation(&nodes[0]).await, host_incarnation(&nodes[1]).await);
+    let (parent, cell) = write_ephemeral_cell(&nodes[0], &mgr, 42).await;
+    let source = nodes[0].id();
+    let copies = [0, 1].map(|disk| final_cell_path(&roots[0].join(format!("disk{disk}")), cell));
+    let there = host_fs::walk_disk(source);
+    let held = |copy: &PathBuf| there.contains_key(copy.strip_prefix("/").unwrap());
+    let disk = copies.iter().position(held).unwrap();
+    let (old, tenant) = (&copies[disk], copies[disk].parent().unwrap());
+
+    let away = rehoming(0x7a, cell, hosts);
+    moved_by(&mgr, &away, (1, 2)).await;
+    faults::fail_syncs(source, tenant);
+    assert_eq!(finish_of(&mgr, &away, 1).await, Err(Some(Errno::EIO)));
+    // The cell comes back to the other disk.
+    let draining = SetDiskGovernanceRequest {
+        id: format!("disk-{disk}"),
+        placement: Some(DiskPlacementMode::DiskPlacementDrain as i32),
+        ..Default::default()
+    };
+    let drained =
+        mgr.spawn(async move { connect(1).await.set_disk_governance(draining).await.map(drop) });
+    drained.await.unwrap().unwrap();
+    let back = reserved(&mgr, &rehoming(0x7b, cell, (hosts.1, hosts.0)), 2).await;
+    for asked in ["first", "again"] {
+        let refused = received(&mgr, &back, 1).await.unwrap_err();
+        assert_eq!(errno(&refused), Some(Errno::EIO), "asked {asked}: {refused}");
+        assert!(may_outlive_a_crash(source, old), "the old copy's removal was synced");
+        let head = head::get(&*bucket, CellId { tenant: 0, id: cell }).await.unwrap().unwrap();
+        assert_eq!(head.transfer.unwrap().decision(), None, "asked {asked}: it came back");
+    }
+    faults::heal_syncs(source, tenant);
+    received(&mgr, &back, 1).await.unwrap();
+    assert!(!may_outlive_a_crash(source, old), "a power loss brings the old copy back");
+    verify_ephemeral_cell(&nodes[0], parent, cell, 42).await;
+}
+
 // A plan of several cells, as builds before took, reserves none of them.
 #[madsim::test]
 async fn a_plan_of_two_cells_is_refused() {
