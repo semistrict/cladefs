@@ -74,8 +74,8 @@ pub(super) struct Move {
     told: Vec<Said>,
     /// Whether one of them ended it.
     over: bool,
-    /// The cells, and the tokens they move with, whose destination drained cleanly since, with their
-    /// heads out of reach: it answered for those that turn out to have moved.
+    /// The cells, and their tokens at whichever of the two hosts drained cleanly since, with their
+    /// heads out of reach: it answered for those that turn out to be its own.
     drained: BTreeSet<(usize, u64)>,
 }
 
@@ -652,8 +652,8 @@ impl ExecCtx {
                 }
                 Some(_) => {}
                 None => {
-                    let to = |m: &&mut Move| m.dst == host && m.cells.contains(&idx);
-                    if let Some(m) = self.moves.iter_mut().find(to) {
+                    let of = |m: &&mut Move| m.cells.contains(&idx);
+                    if let Some(m) = self.moves.iter_mut().find(of) {
                         m.drained.insert((idx, token));
                     }
                 }
@@ -923,25 +923,28 @@ impl ExecCtx {
                 self.note_promoted(idx, token);
             }
             Place::Persistent { token } => {
+                let planned = m.plan.iter().flat_map(|plan| &plan.cells);
+                let cell = self.model.cells[idx].cell;
+                let moved =
+                    planned.clone().any(|p| p.cell == cell && p.target_token == token && token > 0);
+                // Nobody used it since, nor has a move landed once either host was gone.
+                if token > 0 && m.drained.contains(&(idx, token)) {
+                    self.model.cells[idx].drained();
+                    self.observer().milestone(match moved {
+                        true => "moved_cells_host_drained_unread",
+                        false => "unmoved_cells_host_drained_unread",
+                    });
+                }
+                if !moved {
+                    self.model.cells[idx].settle_crash();
+                    return;
+                }
                 let since = if self.disk_losses(m.dst) != m.dst_losses {
                     Some(Crash::DiskLost)
                 } else {
                     let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
                     rebooted.then_some(Crash::PowerLost)
                 };
-                let planned = m.plan.iter().flat_map(|plan| &plan.cells);
-                let cell = self.model.cells[idx].cell;
-                let moved =
-                    planned.clone().any(|p| p.cell == cell && p.target_token == token && token > 0);
-                if !moved {
-                    self.model.cells[idx].settle_crash();
-                    return;
-                }
-                // It landed before the drain ended, as none lands once a host is gone.
-                if m.drained.contains(&(idx, token)) {
-                    self.model.cells[idx].drained();
-                    self.observer().milestone("moving_cells_host_drained_unread");
-                }
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
                 // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather
                 // than falsely promoting it to cold `durable`.
