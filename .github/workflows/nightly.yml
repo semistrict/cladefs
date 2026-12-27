@@ -481,8 +481,8 @@ jobs:
   # The full-stack simulation's soak (doc-24, TASK-685.8): the plan's seeds of each madsim
   # profile, new each night; a failing seed's replay command is in the log and the run's summary
   # (MADSIM_TEST_SEED=SEED), kept, once fixed, in crates/cladefs/tests/madsim-seeds. Its shards
-  # split one range (`scripts/madsim-seeds.py --shard`), so that the regression seeds, cold_base
-  # and the rule searches run once: 1,000 seeds a shard, as a seed's tests take some 6 s on a
+  # split one range (`scripts/madsim-seeds.py --shard`), so that the regression seeds, cold_base,
+  # the corpus and the rule searches run once: 1,000 seeds a shard, as a seed's tests take some 6 s on a
   # runner's 4 vCPUs, and 2,000 in one job outran its five hours (ci-0b9f7739).
   madsim-soak:
     name: madsim-soak (${{ matrix.shard }})

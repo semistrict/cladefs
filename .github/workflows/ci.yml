@@ -15,7 +15,7 @@
 #   critical path.
 # - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
-#   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `fuzz-madsim`,
+#   job (regression seeds + 20 fresh + `cold_base` and the corpus once, no rule searches), `fuzz`, `fuzz-madsim`,
 #   `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
 #   Coccinelle only when guest/cocci changed), plus path-filtered
 #   `guest`/`go`/`firecracker`/`worker`. macOS is skipped on PRs.

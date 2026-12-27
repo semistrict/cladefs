@@ -254,7 +254,8 @@ if part madsim; then
     # leaked as their node-local values are, stays in its process (their physical memory's mappings
     # and descriptors let go as each ends, board 2890). Every seed runs; failures of open bugs
     # (crates/cladefs/tests/madsim-known) are said as known, and any other fails the part
-    # (scripts/madsim-seeds.py, board 2912). Then cold_base once, and each rule search, `*_needs_*`,
+    # (scripts/madsim-seeds.py, board 2912). Then once cold_base and the simulator's corpus, whose
+    # schedules have seeds of their own, and each rule search, `*_needs_*`,
     # once (skipped when CLADEFS_MADSIM_SEARCHES=0, e.g. on PRs), its failure held to the same list
     # (board 16476). On macOS as on Linux.
     madsim_flags=()

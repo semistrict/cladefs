@@ -37,10 +37,16 @@ FAKE_BIN_TESTS = {
         "ephemeral_cells_survive_disk_faults",
         "ephemeral_cells_survive_crashes_and_migrations",
         "cold_base::cold_base_hydration",
+        "sim_corpus_reaches_all_modes_and_buggify_sites",
+        "sim_coverage_guided_smoke",
         "workloads::zombies::takes_needs_x",
         "workloads::zombies::takes_needs_y",
     ],
 }
+
+# What a run's seed changes nothing of, run once however many seeds there are.
+ONCE = {"cold_base::cold_base_hydration", "sim_corpus_reaches_all_modes_and_buggify_sites",
+        "sim_coverage_guided_smoke"}
 
 
 def panic(message, seed=6):
@@ -301,7 +307,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(status, 0, said)
         phases = self.phase_sequence(calls)
         self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1", "searches"])
-        self.assertEqual(phases[-2][1], {"cold_base::cold_base_hydration"})
+        self.assertEqual(phases[-2][1], ONCE)
         self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
         self.assertEqual(bazel_calls[0][0], "build")
         self.assertEqual(calls[0]["headroom"], "0")
@@ -355,9 +361,9 @@ class RunTest(unittest.TestCase):
         phases = self.phase_sequence(calls)
         self.assertEqual(phases[-1][0][0], "searches")
         self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
-        self.assertEqual(phases[-2][1], {"cold_base::cold_base_hydration"})
+        self.assertEqual(phases[-2][1], ONCE)
         for _, test_set in phases[:-2]:
-            self.assertFalse(any("_needs_" in t or t.startswith("cold_base::") for t in test_set))
+            self.assertFalse(any("_needs_" in t for t in test_set) or test_set & ONCE)
         self.assertIn("madsim: known, board 16476: its rule searches\n", said)
 
     def test_regression_seeds_overlapping_fresh_range_run_once(self):
@@ -375,7 +381,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(status, 0, said)
         phases = self.phase_sequence(calls)
         self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1"])
-        self.assertEqual(phases[-1][1], {"cold_base::cold_base_hydration"})
+        self.assertEqual(phases[-1][1], ONCE)
 
     def test_shard_splits_phases_disjointly_and_completely(self):
         s1, said1, calls1, _ = self.run_seeds({}, "--no-searches", "--shard", "1/2")
@@ -388,7 +394,7 @@ class RunTest(unittest.TestCase):
                          [("71", False), ("2", False), ("1", False)])
         self.assertEqual([key for key, _ in phases2],
                          [("1", True), ("3", False)])
-        self.assertEqual(phases1[-1][1], {"cold_base::cold_base_hydration"})
+        self.assertEqual(phases1[-1][1], ONCE)
         self.assertIn("madsim: 2 seeds, 0 new failures, 0 known", said1)
         self.assertIn("madsim: 2 seeds, 0 new failures, 0 known", said2)
 
