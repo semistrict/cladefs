@@ -1087,6 +1087,12 @@ impl Vm {
             }
         }
         self.check_image_healthy(index, "installing image pages")?;
+        // A page a guest came back to, not a node it first touches, installed whole.
+        if let [(offset, len)] = installs[..]
+            && len == page_size()
+        {
+            self.install_around(index, offset)?;
+        }
         drop(leases);
         self.maybe_spawn_deferred_reclaim(index);
         Ok(FaultOutcome::Resolved(Some(wake)))
