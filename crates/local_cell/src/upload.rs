@@ -1259,6 +1259,8 @@ fn upload_site(original_line: u32, probability: f64) -> bool {
 /// (the reverse of the uploader's original local declarations).
 #[derive(Default)]
 struct Slots {
+    /// How many segments go between checkpoints ([`Options::checkpoint_every`]).
+    checkpoint_every: u64,
     acknowledged_segments: u64,
     checkpointed: u64,
     /// The commit through which the bucket's acknowledgements go at once, uncoalesced: the latest
@@ -1332,7 +1334,6 @@ impl Slots {
 
     fn maybe_checkpoint(
         &mut self,
-        every: u64,
         site: u32,
         stop: bool,
         start: impl FnOnce() -> BoxFuture<'static, ()>,
@@ -1347,7 +1348,8 @@ impl Slots {
         // segments before the cell's checkpoint, is the collector's once they
         // are dropped (`forks_check_versions`).
         let due = self.acknowledged_segments > self.checkpointed
-            && (upload_site(site, 0.3) || self.acknowledged_segments - self.checkpointed >= every);
+            && (upload_site(site, 0.3)
+                || self.acknowledged_segments - self.checkpointed >= self.checkpoint_every);
         if due && self.checkpoint_work.is_none() && !stop {
             self.checkpointed = self.acknowledged_segments;
             self.checkpoint_work = Some(start());
@@ -1400,6 +1402,13 @@ struct UploadLoop {
 
 impl UploadLoop {
     fn new<D: Dir, B: bucket_cell::Bucket>(shared: &Shared<D, B>, writer: &Writer<B>) -> Self {
+        let mut checkpoint_every = shared.options.checkpoint_every;
+        // cladefs: BUGGIFY: every few segments for as long as the cell is open, so that a relocation
+        // round has the credit of those alone each time (board 20034): one checkpoint that comes
+        // early (`Slots::maybe_checkpoint`) leaves the next round's to add up.
+        if bucket_cell::buggify!(0.5) {
+            checkpoint_every = checkpoint_every.min(2 + bucket_cell::buggify::below(6));
+        }
         Self {
             segments: 0,
             // Seed `freed` from any uncheckpointed segment with frees replayed during takeover so
@@ -1407,7 +1416,7 @@ impl UploadLoop {
             // earlier uncleanly stopped opening (board 14284).
             freed: writer.recovered_freed(),
             in_flight: InFlight::new(writer.chain().next_segment()),
-            slots: Slots::default(),
+            slots: Slots { checkpoint_every, ..Slots::default() },
             interval_wait: None,
             relocating: None,
             relocate_wanted: false,
@@ -2283,12 +2292,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                             Err(err) => Err(err),
                         };
-                        state.slots.maybe_checkpoint(
-                            self.options.checkpoint_every,
-                            4223,
-                            stop,
-                            || Self::checkpointing(writer.clone()),
-                        );
+                        state
+                            .slots
+                            .maybe_checkpoint(4223, stop, || Self::checkpointing(writer.clone()));
                         state.slots.schedule_ack(
                             &state.in_flight,
                             &self.clock,
@@ -2313,9 +2319,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // acknowledgement (board 16813). Require `slots.acknowledged_segments > slots.checkpointed`
                 // so `checkpoint_every == 0` never re-schedules with no fresh acknowledgements
                 // (review 947 #5455).
-                state.slots.maybe_checkpoint(self.options.checkpoint_every, 4260, stop, || {
-                    Self::checkpointing(writer.clone())
-                });
+                state.slots.maybe_checkpoint(4260, stop, || Self::checkpointing(writer.clone()));
                 Ok(())
             }
             Happened::StateWritten(done) => {
