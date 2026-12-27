@@ -7,13 +7,15 @@
 #   1. Runs diff-guest-native (--abi) on real Linux as the ground-truth oracle.
 #   2. Boots diff-guest-fused (--abi) on 1, 2, and 4 CPUs and requires byte-for-byte identical
 #      output against real Linux.
-#   3. Creates a fresh XFS image, runs diff-guest-fused (--xfs /dev/wda) across seeds & CPU counts
-#      (exercising reflink FICLONE, writable MAP_SHARED over reflinked blocks, punch-hole,
-#      zero-range, copy_file_range, clean unmount), checks metadata with `xfs_repair -n`, and
-#      reboots read-only with `norecovery` (--xfs-verify) to prove clean unmount & persistence.
+#   3. Creates a fresh ext4 image, runs diff-guest-fused (--ext4 /dev/wda) across seeds & CPU counts
+#      (exercising writable MAP_SHARED, punched, zeroed, collapsed and inserted ranges,
+#      copy_file_range, clean unmount), checks metadata with `e2fsck -fn`, and reboots read-only
+#      with `norecovery` (--ext4-verify) to prove clean unmount & persistence.
 #
 #   fused_diff_test.sh NATIVE_BIN FUSED_BIN [--no-sandbox]
 set -euo pipefail
+# shellcheck source=gpl/tests/ext4_image.sh
+source gpl/tests/ext4_image.sh
 
 native_bin="$1"
 fused_bin="$2"
@@ -56,57 +58,41 @@ for seed in $seeds; do
     done
 done
 
-# ---- Part 2: XFS + reflink + MAP_SHARED + clean umount + xfs_repair + ro,norecovery ----
-mkfs_xfs="$(command -v mkfs.xfs || true)"
-xfs_repair="$(command -v xfs_repair || true)"
-for d in /usr/sbin /sbin; do
-    [[ -n "$mkfs_xfs" ]] || [[ ! -x "$d/mkfs.xfs" ]] || mkfs_xfs="$d/mkfs.xfs"
-    [[ -n "$xfs_repair" ]] || [[ ! -x "$d/xfs_repair" ]] || xfs_repair="$d/xfs_repair"
-done
-if [[ -z "$mkfs_xfs" || -z "$xfs_repair" ]]; then
-    echo "missing mkfs.xfs or xfs_repair (xfsprogs)" >&2
-    exit 1
-fi
-
+# ---- Part 2: ext4 + MAP_SHARED + clean umount + e2fsck + ro,norecovery ----
 for cpus in 1 2 4; do
     for seed in $seeds; do
-        img="$work/xfs-c$cpus-s$seed.img"
-        truncate -s 320M "$img"
-        "$mkfs_xfs" -q -f -m reflink=1 "$img"
+        img="$work/ext4-c$cpus-s$seed.img"
+        make_ext4 "$img"
 
-        rw_out="$work/xfs-rw-c$cpus-s$seed.out"
-        rw_err="$work/xfs-rw-c$cpus-s$seed.err"
+        rw_out="$work/ext4-rw-c$cpus-s$seed.out"
+        rw_err="$work/ext4-rw-c$cpus-s$seed.err"
         if ! timeout 180 "$fused_bin" --mem 256 --cpus "$cpus" --watchdog 120 "${sandbox_flag[@]}" \
-            --disk "$img" -- --xfs /dev/wda --seed "$seed" --ops "$ops" >"$rw_out" 2>"$rw_err"; then
-            echo "FAILED: diff-guest-fused --xfs seed=$seed cpus=$cpus" >&2
+            --disk "$img" -- --ext4 /dev/wda --seed "$seed" --ops "$ops" >"$rw_out" 2>"$rw_err"; then
+            echo "FAILED: diff-guest-fused --ext4 seed=$seed cpus=$cpus" >&2
             cat "$rw_err" >&2
             tail -60 "$rw_out" >&2
             exit 1
         fi
-        tr -d '\r' <"$rw_out" | grep -q "^DIFF-XFS-OK$" || {
-            echo "MISSING DIFF-XFS-OK (seed=$seed cpus=$cpus)" >&2
+        tr -d '\r' <"$rw_out" | grep -q "^DIFF-EXT4-OK$" || {
+            echo "MISSING DIFF-EXT4-OK (seed=$seed cpus=$cpus)" >&2
             cat "$rw_err" >&2
             tail -60 "$rw_out" >&2
             exit 1
         }
 
-        if ! "$xfs_repair" -n "$img" >"$work/repair.out" 2>&1; then
-            echo "FAILED: xfs_repair -n on XFS image after seed=$seed cpus=$cpus" >&2
-            cat "$work/repair.out" >&2
-            exit 1
-        fi
+        check_ext4 "$img" "after seed=$seed cpus=$cpus"
 
-        ro_out="$work/xfs-ro-c$cpus-s$seed.out"
-        ro_err="$work/xfs-ro-c$cpus-s$seed.err"
+        ro_out="$work/ext4-ro-c$cpus-s$seed.out"
+        ro_err="$work/ext4-ro-c$cpus-s$seed.err"
         if ! timeout 120 "$fused_bin" --mem 256 --cpus "$cpus" --watchdog 90 "${sandbox_flag[@]}" \
-            --disk "$img:ro" -- --xfs-verify /dev/wda --seed "$seed" --ops "$ops" >"$ro_out" 2>"$ro_err"; then
-            echo "FAILED: diff-guest-fused --xfs-verify seed=$seed cpus=$cpus" >&2
+            --disk "$img:ro" -- --ext4-verify /dev/wda --seed "$seed" --ops "$ops" >"$ro_out" 2>"$ro_err"; then
+            echo "FAILED: diff-guest-fused --ext4-verify seed=$seed cpus=$cpus" >&2
             cat "$ro_err" >&2
             tail -60 "$ro_out" >&2
             exit 1
         fi
-        tr -d '\r' <"$ro_out" | grep -q "^DIFF-XFS-VERIFY-OK$" || {
-            echo "MISSING DIFF-XFS-VERIFY-OK (seed=$seed cpus=$cpus)" >&2
+        tr -d '\r' <"$ro_out" | grep -q "^DIFF-EXT4-VERIFY-OK$" || {
+            echo "MISSING DIFF-EXT4-VERIFY-OK (seed=$seed cpus=$cpus)" >&2
             cat "$ro_err" >&2
             tail -60 "$ro_out" >&2
             exit 1

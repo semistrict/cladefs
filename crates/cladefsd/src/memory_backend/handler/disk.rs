@@ -1591,6 +1591,15 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
+        let discard = match self.checked_discard(index, at, len) {
+            Ok(discard) => discard,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        #[cfg(target_os = "linux")]
+        if self.holds_nothing(index, &discard)? {
+            bucket_cell::buggify::probe("fdisk_discard_of_nothing");
+            return Ok(Ok(()));
+        }
         // Fence: settle any active reclaim on this disk, pause commit queue, and drain queued async
         // `Ordered` commits before staging a discard so an earlier commit cannot overwrite a later
         // discard in `BlockDevice`.
@@ -1620,26 +1629,56 @@ impl Vm {
         result
     }
 
+    /// The bytes a discard of `len` at `at` of region `index`'s disk covers: `EROFS` if the disk is
+    /// read-only, `EIO` if a commit of it failed, and `EINVAL` if they aren't whole pages of it.
+    fn checked_discard(&self, index: usize, at: u64, len: u64) -> Result<Range<u64>, Errno> {
+        let ps = page_size();
+        let disk = self.regions[index].disk().expect("disk checked by caller");
+        if disk.read_only {
+            return Err(Errno::EROFS);
+        }
+        if disk.failed {
+            return Err(Errno::EIO);
+        }
+        let end = at.checked_add(len).filter(|&end| end <= disk.size).ok_or(Errno::EINVAL)?;
+        if len == 0 || !at.is_multiple_of(ps) || !len.is_multiple_of(ps) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(at..end)
+    }
+
+    /// Whether nothing is in `range` of region `index`'s disk to discard, as far as is known at once:
+    /// its window holds no page the guest wrote there, and its image stores nothing there. ext4
+    /// discards each free part of each block group, and waits for it, so that most discards of a
+    /// trim are such (board 20178).
+    ///
+    /// Asked with commits going on, and of the window first: a page written stays in it until the
+    /// image has it (reclaim takes none that a commit still holds), so that one on its way is met in
+    /// one or the other. What the guest writes there meanwhile is as if written after the discard.
+    #[cfg(target_os = "linux")]
+    fn holds_nothing(&self, index: usize, range: &Range<u64>) -> Result<bool, Error> {
+        let region = &self.regions[index];
+        let base = region.described.base_host_virt_addr;
+        let written = (self.guest.private_pages())
+            .and_then(|pages| pages.runs(base + range.start, base + range.end))
+            .map_err(|err| Error::io("the pages written of a discard", err))?;
+        let disk = region.disk().expect("disk checked by caller");
+        Ok(written.is_empty() && disk.blocks.known_empty(range.clone()))
+    }
+
     pub(super) fn discard_disk_inner(
         &mut self,
         index: usize,
         at: u64,
         len: u64,
     ) -> Result<Result<(), Errno>, Error> {
-        let ps = page_size();
+        // Again: a commit the fence waited for may have failed.
+        let end = match self.checked_discard(index, at, len) {
+            Ok(discard) => discard.end,
+            Err(errno) => return Ok(Err(errno)),
+        };
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         let size = disk.size;
-        if disk.read_only {
-            return Ok(Err(Errno::EROFS));
-        }
-        if disk.failed {
-            return Ok(Err(Errno::EIO));
-        }
-        let end = at.checked_add(len).filter(|&end| end <= size);
-        let Some(end) = end.filter(|_| len > 0 && at.is_multiple_of(ps) && len.is_multiple_of(ps))
-        else {
-            return Ok(Err(Errno::EINVAL));
-        };
         // Pending before any of its pages goes: a fault served meanwhile, of a page or a node not
         // held yet, reads zeros then, rather than put back for good what storage still holds.
         //

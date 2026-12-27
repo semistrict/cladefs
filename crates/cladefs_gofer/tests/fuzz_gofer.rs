@@ -8,7 +8,7 @@
 #![cfg(all(target_os = "linux", not(madsim)))]
 
 use cladefs_gofer::external_dax::DaxHostReader;
-use cladefs_gofer::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, MountCowState};
+use cladefs_gofer::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState};
 use cladefs_gofer::flipcall::{
     Endpoint, PacketWindowAllocator, host_page_size, round_up_to_page, validate_empty_json_object,
 };
@@ -435,8 +435,7 @@ fn fuzz_gofer_fiemap_cache_interception() {
         .seeds(vec![seed1, seed2]);
 
     let stats = fuzz_engine::run(cfg, |input| {
-        let mount_cow = MountCowState::new();
-        let session = FiemapSessionState::with_mount_cow(Arc::clone(&reader), mount_cow);
+        let session = FiemapSessionState::new(Arc::clone(&reader));
 
         let mut cur = InputCursor::new(input);
         for _ in 0..24 {

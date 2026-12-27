@@ -101,9 +101,9 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   sparse_shrink_tests.rs storage/device.rs storage/mod.rs
 
 crate cladefs_fskit production
-e2e //crates/cladefs_fskit:cladefs_fskit_test cladefs_fskit/src/lib.rs xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end
-  backing.rs config_dir.rs daemon.rs errno.rs ffi.rs fs_seed.rs lib.rs lisafs_client.rs
-  volume.rs xfs_seed.rs
+e2e //crates/cladefs_fskit:cladefs_fskit_test cladefs_fskit/src/lib.rs a_new_ext4_is_the_seed_with_an_identity_of_its_own_grown_to_its_device
+  backing.rs config_dir.rs daemon.rs errno.rs ext4_seed.rs ffi.rs fs_seed.rs lib.rs lisafs_client.rs
+  volume.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   setup.rs
 
@@ -122,8 +122,8 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 crate cladefs_lisafs_guest production
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
   lib.rs server.rs sys.rs wire.rs
-e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_reflink_stress_e2e
-  reflink_stress.rs
+e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_file_stress_e2e
+  file_stress.rs selftest.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   daemon.rs
 
@@ -207,6 +207,10 @@ hostile //crates/confine:confine_test confine/src/role/tests.rs the_gofer_is_ref
 e2e //crates/confine:confine_test confine/src/spawn/tests.rs a_child_is_given_only_what_its_parent_hands_it
   spawn.rs spawn/tests.rs
 
+crate ext4_layout production
+e2e //crates/cladefs:import_test cladefs/tests/import.rs an_ext4_import_has_an_inode_for_every_file
+  lib.rs
+
 crate extent_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   buffer.rs extent.rs fake_device.rs lib.rs
@@ -254,6 +258,10 @@ hostile //crates/gc_wasm:gc_wasm_test gc_wasm/src/lib.rs malformed_collection_ar
 
 crate gcs_proto production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+
+crate guest_disk production
+e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
   lib.rs
 
 crate host_fs production

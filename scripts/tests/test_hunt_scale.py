@@ -23,7 +23,7 @@ WORKFLOWS = [ROOT / ".github" / "workflows" / name for name in ("nightly.yml", "
 SCALE = script.load("hunt-scale")
 NIGHT = datetime.date(2026, 12, 15)
 # What a job reads of the plan: `fromJson(needs.plan.outputs.scale)` and the path past it.
-READ = re.compile(r"fromJson\(needs\.plan\.outputs\.scale\)((?:\.[a-z_]+)+)")
+READ = re.compile(r"fromJson\(needs\.plan\.outputs\.scale\)((?:\.[a-z0-9_]+)+)")
 
 
 def jobs(text):

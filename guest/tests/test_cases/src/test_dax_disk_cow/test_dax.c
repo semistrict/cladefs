@@ -4,10 +4,10 @@
 //
 // The fs/dax shared-read series' own test program (v6; sha256
 // de871b7e6b8c0481c50f40296baa874af600caf51693583bfe3fc11c1212120e, with
-// --keep and --check-kept), tested against dc802643f13e..c93c18bb0788 on
+// --keep, --check-kept and --unshared), tested against dc802643f13e..c93c18bb0788 on
 // v7.4-rc5 in /Volumes/srcdir/dax-test, kept as it is there so the two stay
 // one: test_dax_disk_cow.rs builds it into the guest's root filesystem and
-// runs it on XFS dax=always over /dev/vext0. Its fault-injection cases
+// runs it on XFS and ext4 dax=always over /dev/vext0. Its fault-injection cases
 // (failslab, fail_page_alloc) run on the debug guest kernel and print SKIP on
 // the others.
 #define _GNU_SOURCE
@@ -137,6 +137,28 @@ static int create_file(const char *path, size_t len, uint8_t salt)
 	return fd;
 }
 
+/* --unshared: clone_file() copies, for a filesystem that shares no extents. */
+static int g_unshared;
+
+static void copy_file(int fd, int src_fd)
+{
+	uint8_t buf[PAGE_SZ];
+	off_t at = 0;
+	ssize_t n;
+
+	while ((n = pread(src_fd, buf, sizeof(buf), at)) > 0) {
+		if (pwrite(fd, buf, (size_t)n, at) != n) {
+			perror("pwrite copy");
+			exit(1);
+		}
+		at += n;
+	}
+	if (n < 0) {
+		perror("pread copy");
+		exit(1);
+	}
+}
+
 static int clone_file(const char *path, int src_fd)
 {
 	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -144,7 +166,9 @@ static int clone_file(const char *path, int src_fd)
 		perror(path);
 		exit(1);
 	}
-	if (ioctl(fd, FICLONE, src_fd) < 0) {
+	if (g_unshared) {
+		copy_file(fd, src_fd);
+	} else if (ioctl(fd, FICLONE, src_fd) < 0) {
 		perror("FICLONE");
 		exit(1);
 	}
@@ -4196,6 +4220,8 @@ int main(int argc, char **argv)
 			only_invrace = 1;
 		else if (strcmp(argv[i], "--only-fsync-race") == 0)
 			only_fsync_race = 1;
+		else if (strcmp(argv[i], "--unshared") == 0)
+			g_unshared = 1;
 		else if (strcmp(argv[i], "--rounds") == 0 && i + 1 < argc &&
 			 atoi(argv[i + 1]) > 0)
 			g_race_rounds = atoi(argv[++i]);
@@ -4204,7 +4230,7 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--check-kept") == 0)
 			check_kept = 1;
 		else if (strncmp(argv[i], "--", 2) == 0) {
-			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace [--rounds N]|--only-fsync-race] [--keep] [DIR]\n"
+			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace [--rounds N]|--only-fsync-race|--unshared] [--keep] [DIR]\n"
 				"       %s --check-kept [DIR] < KEEP-lines\n",
 				argv[0], argv[0]);
 			return 2;
@@ -4237,6 +4263,12 @@ int main(int argc, char **argv)
 		failures += run_cow_write2_invalidate_race_test(dir);
 		failures += run_cow_write2_fault_race_test(dir);
 	} else if (only_fsync_race) {
+		failures += run_dax_fsync_fault_race_test(dir);
+	} else if (g_unshared) {
+		/* The cases that copy nothing on write.  Of those that wait for
+		 * a pin, the truncate alone frees the folio. */
+		failures += run_pinned_and_touched_test(dir, WAIT_TRUNCATE);
+		failures += run_non_cow_write_in_pmd_test(dir);
 		failures += run_dax_fsync_fault_race_test(dir);
 	} else {
 		failures += run_cow_in_pmd_test("cow_pmd_off0", dir, 0, 0);

@@ -83,12 +83,12 @@ final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             return
         }
         if let blockRes = resource as? FSBlockDeviceResource {
-            // CladeFS mounts XFS only: its superblock magic "XFSB" at offset 0.
+            // CladeFS mounts ext4 only: its superblock, at offset 1024, has the magic 0xEF53 at 0x38.
             var buf = [UInt8](repeating: 0, count: 4096)
             let ok = buf.withUnsafeMutableBytes { raw -> Bool in
                 (try? blockRes.read(into: raw, startingAt: 0, length: 4096)) != nil
             }
-            if ok && buf.starts(with: Array("XFSB".utf8)) {
+            if ok && buf[1080] == 0x53 && buf[1081] == 0xEF {
                 replyHandler(.usable(name: "LinuxVolume", containerID: containerID), nil)
             } else {
                 replyHandler(.notRecognized, nil)

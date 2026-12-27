@@ -17,7 +17,7 @@
 //! standard output and the side that reports them reads them there.
 //!
 //! sqlite_cladefs's `sqlite-bench` runs them against SQLite's unix VFS on the host's disk; the guest
-//! tests' `sqlite-xfs-dax-disk` through sqlite_cladefs's VFS on the host and in a VM on XFS with DAX.
+//! tests' `sqlite-ext4-dax-disk` through sqlite_cladefs's VFS on the host and in a VM on ext4 with DAX.
 
 use rusqlite::{Connection, params};
 use std::fmt;

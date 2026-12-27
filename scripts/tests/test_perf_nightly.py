@@ -259,7 +259,7 @@ class Regressions(unittest.TestCase):
 
 
 class Completeness(unittest.TestCase):
-    GROUPS = [{"cases": ["dax-disk-profile-16g", "pgbench-xfs-dax-disk"], "repeats": 1, "env": {}}]
+    GROUPS = [{"cases": ["dax-disk-profile-16g", "pgbench-ext4-dax-disk"], "repeats": 1, "env": {}}]
 
     def night(self, drop_case=None, drop_metric=None):
         cases = []
@@ -272,10 +272,10 @@ class Completeness(unittest.TestCase):
         return {"id": "n", "cases": cases}
 
     def test_every_case_and_gated_metric_is_there(self):
-        gates = {"dax-disk-sparse/16g-read/elapsed_ns": {}, "guest-bench/pgbench-xfs-dax-disk/pgbench.tps": {}}
+        gates = {"dax-disk-sparse/16g-read/elapsed_ns": {}, "guest-bench/pgbench-ext4-dax-disk/pgbench.tps": {}}
         perf_nightly.check_complete(self.night(), self.GROUPS, gates)
-        with self.assertRaisesRegex(ValueError, "guest-bench/pgbench-xfs-dax-disk"):
-            perf_nightly.check_complete(self.night(drop_case="pgbench-xfs-dax-disk"), self.GROUPS, gates)
+        with self.assertRaisesRegex(ValueError, "guest-bench/pgbench-ext4-dax-disk"):
+            perf_nightly.check_complete(self.night(drop_case="pgbench-ext4-dax-disk"), self.GROUPS, gates)
         with self.assertRaisesRegex(ValueError, "16g-read/elapsed_ns"):
             perf_nightly.check_complete(self.night(drop_metric="elapsed_ns"), self.GROUPS, gates)
         # A gate of a case the night doesn't measure (--only) asks for nothing.

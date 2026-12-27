@@ -4,20 +4,20 @@
 
 //! Hardened `wasm2c` AOT `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
 //!
-//! Mounts XFS alone, on local disk images, FSKit block devices or `cladefs` `Kind::Disk` cells,
+//! Mounts ext4 alone, on local disk images, FSKit block devices or `cladefs` `Kind::Disk` cells,
 //! inside a jailed `wasm2c` AOT `unkernel` whose kernel runs the fused guest's `lisafsd`, with zero
-//! V8, zero Node.js, zero VM hypervisor, and zero kernel extensions. A new XFS, a cell's or an
-//! image's, is the embedded seed grown in the guest ([`xfs_seed::make_xfs`]), never `mkfs`.
+//! V8, zero Node.js, zero VM hypervisor, and zero kernel extensions. A new ext4, a cell's or an
+//! image's, is the embedded seed grown in the guest ([`ext4_seed::make_ext4`]), never `mke2fs`.
 
 pub mod backing;
 mod config_dir;
 pub mod daemon;
 pub mod errno;
+pub mod ext4_seed;
 pub mod ffi;
 pub mod fs_seed;
 pub mod lisafs_client;
 pub mod volume;
-pub mod xfs_seed;
 
 pub use backing::{
     BlockBacking, CallbackBacking, CladefsCellBacking, FileBacking, ResourceTarget, open_target,
@@ -46,8 +46,8 @@ mod tests {
             ResourceTarget::File(PathBuf::from("/tmp/nonexistent-disk.img"))
         );
         assert_eq!(
-            ResourceTarget::parse("file:///tmp/my%20disk.xfs").unwrap(),
-            ResourceTarget::File(PathBuf::from("/tmp/my disk.xfs"))
+            ResourceTarget::parse("file:///tmp/my%20disk.ext4").unwrap(),
+            ResourceTarget::File(PathBuf::from("/tmp/my disk.ext4"))
         );
         assert_eq!(
             ResourceTarget::parse("cladefs://dir/var/lib/cladefs/cell1").unwrap(),
@@ -150,6 +150,79 @@ mod tests {
                 cache.approx_bytes(),
                 RO_CACHE_MAX_BYTES
             );
+        }
+    }
+
+    /// Ranges zeroed in a cell read as zeros to the byte, whatever their edges, and a large one
+    /// keeps nothing of itself in the cell: a growing ext4 zeroes 2 MiB for each group it adds.
+    #[test]
+    fn a_cell_zeroes_a_range_exactly_and_stores_none_of_a_large_one() {
+        const LEN: usize = 6 << 20;
+        let device = cladefs_fs::Storage::memory(64 << 20).into_device();
+        let blocks =
+            block_device::BlockDevice::open(device, block_device::Options::default()).unwrap();
+        blocks.resize(LEN as u64).unwrap();
+        let cell = CladefsCellBacking::from_block_device(blocks.clone(), false, None).unwrap();
+        let mut model: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8 + 1).collect();
+        cell.write_at(0, &model).unwrap();
+        const MIB: usize = 1 << 20;
+        for (at, len) in [
+            (0, 0),
+            (512, 512),
+            (3584, 1024),
+            (4096, MIB - 4096),
+            (MIB + 512, MIB),
+            (2 * MIB + 512, MIB + 4096),
+            (4 * MIB, 2 * MIB),
+        ] {
+            cell.write_zeroes(at as u64, len as u64).unwrap();
+            model[at..at + len].fill(0);
+        }
+        cell.flush().unwrap();
+        let mut read = vec![0; LEN];
+        cell.read_at(0, &mut read).unwrap();
+        assert!(
+            read == model,
+            "differs at {:?}",
+            read.iter().zip(&model).position(|(a, b)| a != b)
+        );
+        let stored =
+            blocks.committed_non_hole_runs_in(std::slice::from_ref(&(0..LEN as u64))).unwrap();
+        assert!(stored.iter().all(|range| range.end <= 4 * MIB as u64), "{stored:?}");
+        assert_refuses_zeroes_outside(&cell);
+        cell.read_at(0, &mut read).unwrap();
+        assert!(read == model, "a refused range changed the cell");
+    }
+
+    /// An image's file zeroes a range to the byte, and nothing of one it doesn't hold whole.
+    #[test]
+    fn a_file_zeroes_a_range_exactly_or_not_at_all() {
+        const LEN: usize = 200 << 10;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut model = vec![7; LEN];
+        std::fs::write(file.path(), &model).unwrap();
+        let image = FileBacking::open(file.path(), false).unwrap();
+        for (at, len) in [(0, 0), (3584, 1024), (8192, 100 << 10), (LEN - 512, 512), (LEN, 0)] {
+            image.write_zeroes(at as u64, len as u64).unwrap();
+            model[at..at + len].fill(0);
+        }
+        assert_refuses_zeroes_outside(&image);
+        assert!(std::fs::read(file.path()).unwrap() == model);
+    }
+
+    fn assert_refuses_zeroes_outside(backing: &dyn BlockBacking) {
+        let size = backing.disk_size();
+        for (at, len) in [
+            (size - 512, 1024),
+            (size, 1),
+            (size + 1, 0),
+            (0, size + 1),
+            (0, u64::MAX),
+            (u64::MAX - 1, 1),
+            (u64::MAX, 2),
+        ] {
+            let refused = backing.write_zeroes(at, len).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(libc::EINVAL), "{len} at {at}");
         }
     }
 
@@ -350,103 +423,88 @@ mod tests {
     }
 
     #[test]
-    fn xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end() {
+    fn a_new_ext4_is_the_seed_with_an_identity_of_its_own_grown_to_its_device() {
+        use ext4_seed::{EXT4_MAX_BYTES, EXT4_SEED_BYTES, Identity};
+
         let dir = tempfile::tempdir().unwrap();
-        let img1 = dir.path().join("cell1.xfs");
-        let img2 = dir.path().join("cell2.xfs");
-        let size = xfs_seed::XFS_SEED_MIN_BYTES + 128 * 1024 * 1024; // 428 MiB (> 300 MiB seed + 64 MiB log)
+        let image = |name: &str, size: u64| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            path
+        };
+        let size = EXT4_SEED_BYTES + (128 << 20);
 
-        for p in [&img1, &img2] {
-            let f = std::fs::File::create(p).unwrap();
-            f.set_len(size).unwrap();
+        // Both superblocks carry the identity, with a checksum that holds: CRC32C with no last
+        // inversion.
+        for name in ["cell1.ext4", "cell2.ext4"] {
+            let backing = FileBacking::open(&image(name, size), false).unwrap();
+            let identity = Identity::random().unwrap();
+            assert_ne!(identity.uuid, identity.hash_seed);
+            assert_ne!(identity, Identity::random().unwrap());
+            ext4_seed::write_seed(&backing, identity).unwrap();
+            for (block, at) in ext4_seed::SUPERBLOCKS {
+                let mut sb = [0u8; 1024];
+                backing.read_at(u64::from(block) * 4096 + at as u64, &mut sb).unwrap();
+                assert_eq!(sb[0x38..0x3a], 0xef53_u16.to_le_bytes());
+                assert_eq!(sb[0x68..0x78], identity.uuid);
+                assert_eq!(sb[0xec..0xfc], identity.hash_seed);
+                assert_eq!(sb[0x3fc..], (!fs_seed::crc32c(&sb[..0x3fc])).to_le_bytes());
+            }
         }
-
-        let b1 = FileBacking::open(&img1, false).unwrap();
-        let b2 = FileBacking::open(&img2, false).unwrap();
-        let u1 = fs_seed::random_uuid_v4().unwrap();
-        let u2 = fs_seed::random_uuid_v4().unwrap();
-        assert_ne!(u1, u2);
-
-        xfs_seed::format_xfs_backing(&b1, u1).unwrap();
-        xfs_seed::format_xfs_backing(&b2, u2).unwrap();
 
         // Undersized and read-only backings must fail hard.
-        let tiny_path = dir.path().join("tiny.xfs");
-        let tiny_file = std::fs::File::create(&tiny_path).unwrap();
-        tiny_file.set_len(16 * 1024 * 1024).unwrap();
-        let tiny_backing = FileBacking::open(&tiny_path, false).unwrap();
-        assert!(xfs_seed::format_xfs_backing(&tiny_backing, u1).is_err());
-        let ro_backing = FileBacking::open(&img2, true).unwrap();
-        assert!(xfs_seed::format_xfs_backing(&ro_backing, u1).is_err());
+        let identity = Identity::random().unwrap();
+        let tiny = FileBacking::open(&image("tiny.ext4", 16 << 20), false).unwrap();
+        assert!(ext4_seed::write_seed(&tiny, identity).is_err());
+        let read_only = FileBacking::open(&image("ro.ext4", size), true).unwrap();
+        assert!(ext4_seed::write_seed(&read_only, identity).is_err());
 
-        // `make_xfs`'s bounds, at their edges.
-        let (min, max) = (xfs_seed::XFS_SEED_MIN_BYTES, xfs_seed::XFS_SEED_MAX_BYTES);
+        // `make_ext4`'s bounds, at their edges.
+        let (min, max) = (EXT4_SEED_BYTES, EXT4_MAX_BYTES);
         for ok in [min, min + 4096, max - 4096, max] {
-            xfs_seed::check_xfs_size(ok).unwrap_or_else(|e| panic!("{ok} refused: {e:#}"));
+            ext4_seed::check_ext4_size(ok).unwrap_or_else(|e| panic!("{ok} refused: {e:#}"));
         }
         for bad in [0, 1, min - 4096, min + 1, max - 1, max + 4096, u64::MAX] {
-            assert!(xfs_seed::check_xfs_size(bad).is_err(), "{bad} accepted");
+            assert!(ext4_seed::check_ext4_size(bad).is_err(), "{bad} accepted");
         }
 
-        // A device holding no XFS is refused by name before any guest boots.
-        let plain = dir.path().join("plain.img");
-        std::fs::File::create(&plain).unwrap().set_len(1 << 20).unwrap();
+        // A device holding no ext4 is refused by name before any guest boots.
+        let plain = image("plain.img", 1 << 20);
         let plain_backing = open_target(&ResourceTarget::File(plain), true).unwrap();
         let refused =
             MountedVolume::mount_in_process(plain_backing, &MountConfig::new(PathBuf::new()))
                 .err()
-                .expect("a device without an XFS must be refused");
-        assert!(format!("{refused:#}").contains("XFS only"), "unexpected refusal: {refused:#}");
+                .expect("a device without an ext4 must be refused");
+        assert!(format!("{refused:#}").contains("ext4 only"), "unexpected refusal: {refused:#}");
 
-        // Verify all 4 AG superblocks carry the stamped UUID and a valid little-endian CRC32C.
-        for (backing, expected_uuid) in [(&b1, u1), (&b2, u2)] {
-            for ag_blk in [0u64, 19_200, 38_400, 57_600] {
-                let mut sb = [0u8; 512];
-                backing.read_at(ag_blk * 4096, &mut sb).unwrap();
-                assert_eq!(&sb[0..4], b"XFSB");
-                assert_eq!(&sb[32..48], &expected_uuid);
-                let stored_crc = u32::from_le_bytes(sb[224..228].try_into().unwrap());
-                sb[224..228].fill(0);
-                assert_eq!(stored_crc, fs_seed::crc32c(&sb), "AG {ag_blk} sb_crc mismatch");
-            }
-            let mut log_blk = [0u8; 4096];
-            backing.read_at(38_407 * 4096, &mut log_blk).unwrap();
-            assert_eq!(&log_blk[0..4], &0xfeed_babe_u32.to_be_bytes());
-            assert_eq!(&log_blk[304..320], &expected_uuid);
-            // Clean unmount record must preserve `h_lsn == h_tail_lsn` and `h_crc == 0`.
-            assert_eq!(&log_blk[16..24], &log_blk[24..32], "log h_tail_lsn corrupted");
-            assert_eq!(&log_blk[32..36], &[0u8; 4], "clean unmount h_crc must stay 0");
-        }
-
-        // With the fused guest, make a new XFS as cells and images are made (`make_xfs`: the seed
-        // grown by `XFS_IOC_FSGROWFSDATA` past 300 MiB), exercise 2.5 MiB bulk read/write, batch
+        // With the fused guest, make a new ext4 as cells and images are made (`make_ext4`: the seed
+        // grown past its own size), exercise 2.5 MiB bulk read/write, batch
         // syncfs, single-FD fsync and a clean-sync no-op, unmount, and remount RO.
         let Some(kernel) = fused_guest() else {
-            eprintln!("SKIPPED in-guest XFS grow check: set CLADEFS_UNKERNEL_W2C");
+            eprintln!("SKIPPED in-guest ext4 grow check: set CLADEFS_UNKERNEL_W2C");
             return;
         };
-        let grown = dir.path().join("grown.xfs");
-        std::fs::File::create(&grown).unwrap().set_len(size).unwrap();
-        xfs_seed::make_xfs(Arc::new(FileBacking::open(&grown, false).unwrap()), &kernel)
-            .expect("make_xfs");
+        let grown = image("grown.ext4", size);
+        ext4_seed::make_ext4(Arc::new(FileBacking::open(&grown, false).unwrap()), &kernel)
+            .expect("make_ext4");
         let bulk_len: usize = 2 * 1024 * 1024 + 512 * 1024 + 137;
         let bulk_byte = |i: usize| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8;
         {
             let backing = open_target(&ResourceTarget::File(grown.clone()), false).unwrap();
             let vol = MountedVolume::mount_in_process(backing, &MountConfig::new(kernel.clone()))
-                .expect("mount grown XFS");
+                .expect("mount grown ext4");
             let stfs = vol.statfs().expect("statfs after grow");
             let total_bytes = stfs.blocks * u64::try_from(stfs.block_size).unwrap();
             assert!(
-                total_bytes > xfs_seed::XFS_SEED_MIN_BYTES,
-                "expected grown XFS > 300 MiB, got {total_bytes}"
+                total_bytes > EXT4_SEED_BYTES,
+                "expected the ext4 to be larger than its seed, got {total_bytes}"
             );
             let f = vol.create_file(FSKIT_ROOT_ID, b"hello.txt", 0o644, 0, 0).expect("create");
-            assert_eq!(vol.write(f.item_id, 0, b"fresh xfs cell").expect("write"), 14);
-            vol.setxattr(f.item_id, b"com.apple.FinderInfo", b"XFSTAG", 0).expect("xfs setxattr");
+            assert_eq!(vol.write(f.item_id, 0, b"fresh new cell").expect("write"), 14);
+            vol.setxattr(f.item_id, b"com.apple.FinderInfo", b"FNDRTG", 0).expect("setxattr");
             assert_eq!(
-                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("xfs getxattr"),
-                b"XFSTAG"
+                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("getxattr"),
+                b"FNDRTG"
             );
 
             // Multi-packet bulk write + read (2.5 MiB + unaligned tail + short read).
@@ -471,12 +529,12 @@ mod tests {
                 let name = format!("file_{i:02}.txt");
                 let f =
                     vol.create_file(FSKIT_ROOT_ID, name.as_bytes(), 0o644, 0, 0).expect("create");
-                assert_eq!(vol.write(f.item_id, 0, b"fresh xfs file").expect("write"), 14);
+                assert_eq!(vol.write(f.item_id, 0, b"fresh new file").expect("write"), 14);
                 last_id = f.item_id;
             }
             vol.sync().expect("batch syncfs");
             vol.sync().expect("clean sync no-op");
-            assert_eq!(vol.write(last_id, 0, b"updated xfs!!!").expect("overwrite"), 14);
+            assert_eq!(vol.write(last_id, 0, b"updated file!!").expect("overwrite"), 14);
             vol.sync().expect("single-FD fsync");
             vol.unmount().expect("unmount");
         }
@@ -484,14 +542,14 @@ mod tests {
             let backing = open_target(&ResourceTarget::File(grown), true).unwrap();
             let mut ro_cfg = MountConfig::new(kernel);
             ro_cfg.read_only = true;
-            let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("remount XFS RO");
+            let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("remount ext4 RO");
             let f = vol.lookup(FSKIT_ROOT_ID, b"hello.txt").expect("lookup persisted");
             let mut buf = [0u8; 32];
             let n = vol.read(f.item_id, 0, &mut buf).expect("read persisted");
-            assert_eq!(&buf[..n], b"fresh xfs cell");
+            assert_eq!(&buf[..n], b"fresh new cell");
             assert_eq!(
-                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("xfs getxattr RO"),
-                b"XFSTAG"
+                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("getxattr RO"),
+                b"FNDRTG"
             );
             let bulk_f = vol.lookup(FSKIT_ROOT_ID, b"bulk.bin").expect("lookup bulk.bin");
             let mut bulk_dst = vec![0u8; bulk_len];
@@ -502,9 +560,9 @@ mod tests {
             let f0 = vol.lookup(FSKIT_ROOT_ID, b"file_00.txt").expect("lookup persisted 00");
             let f15 = vol.lookup(FSKIT_ROOT_ID, b"file_15.txt").expect("lookup persisted 15");
             let n0 = vol.read(f0.item_id, 0, &mut buf).expect("read persisted 00");
-            assert_eq!(&buf[..n0], b"fresh xfs file");
+            assert_eq!(&buf[..n0], b"fresh new file");
             let n15 = vol.read(f15.item_id, 0, &mut buf).expect("read persisted 15");
-            assert_eq!(&buf[..n15], b"updated xfs!!!");
+            assert_eq!(&buf[..n15], b"updated file!!");
             assert_eq!(
                 vol.create_file(FSKIT_ROOT_ID, b"ro_fail.txt", 0o644, 0, 0).unwrap_err(),
                 libc::EROFS
@@ -559,7 +617,7 @@ mod tests {
         assert!(combined[10240..].iter().all(|&b| b == 0));
     }
 
-    /// Reproducible throughput benchmark across `MountedVolume` on a fresh XFS image.
+    /// Reproducible throughput benchmark across `MountedVolume` on a fresh ext4 image.
     #[test]
     #[ignore = "throughput benchmark; run manually with CLADEFS_UNKERNEL_W2C"]
     fn bench_kwshm_vs_vsock_inline() {
@@ -574,11 +632,11 @@ mod tests {
         let mut rd_128k = vec![0u8; 128 * 1024];
         let mut rd_4k = vec![0u8; 4096];
 
-        let img = dir.path().join("bench_xfs.img");
+        let img = dir.path().join("bench_ext4.img");
         std::fs::File::create(&img).unwrap().set_len(1024 * 1024 * 1024).unwrap();
-        // A 1 GiB XFS, grown once before benchmarking.
-        xfs_seed::make_xfs(Arc::new(FileBacking::open(&img, false).unwrap()), &kernel)
-            .expect("make_xfs");
+        // A 1 GiB ext4, grown once before benchmarking.
+        ext4_seed::make_ext4(Arc::new(FileBacking::open(&img, false).unwrap()), &kernel)
+            .expect("make_ext4");
 
         let backing = open_target(&ResourceTarget::File(img), false).unwrap();
         let vol = MountedVolume::mount_in_process(backing, &MountConfig::new(kernel))
@@ -643,12 +701,12 @@ mod tests {
         vol.unmount().unwrap();
 
         eprintln!(
-            "BENCH fs=xfs mode=w2c-inline seq_write_1m_mib_s={seq_w_1m:.2} seq_read_1m_mib_s={seq_r_1m_hot:.2} seq_write_128k_mib_s={seq_w_128k:.2} seq_read_128k_mib_s={seq_r_128k_hot:.2} rand_read_4k_iops={rand_r_4k_iops:.1}"
+            "BENCH fs=ext4 mode=w2c-inline seq_write_1m_mib_s={seq_w_1m:.2} seq_read_1m_mib_s={seq_r_1m_hot:.2} seq_write_128k_mib_s={seq_w_128k:.2} seq_read_128k_mib_s={seq_r_128k_hot:.2} rand_read_4k_iops={rand_r_4k_iops:.1}"
         );
     }
 
     /// End-to-end hardened `wasm2c` `unkernel` mount test when `CLADEFS_UNKERNEL_W2C` and
-    /// `CLADEFS_FSKIT_TEST_IMG` (an XFS image or `cladefs://` URL) are provided in the environment.
+    /// `CLADEFS_FSKIT_TEST_IMG` (an ext4 image or `cladefs://` URL) are provided in the environment.
     #[test]
     fn end_to_end_unkernel_mount_if_configured() {
         let (Some(kernel), Ok(img)) = (fused_guest(), std::env::var("CLADEFS_FSKIT_TEST_IMG"))
