@@ -1228,6 +1228,9 @@ async fn accept(
         d.migrations.note_pending_install(m.cell, i.disk.clone(), i.stage.clone());
         i.install(d).await?;
         d.migrations.clear_pending_install(m.cell);
+        if bucket_cell::buggify!(0.20) {
+            return Err(Status::unavailable("buggify: the target took the cell, its answer lost"));
+        }
         return Ok(counts);
     }
     let mut guards = Vec::new();

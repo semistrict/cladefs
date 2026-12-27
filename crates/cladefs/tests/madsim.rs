@@ -858,7 +858,7 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
 /// persistent cells, pinned `VersionReader`, GC, shred, and live SanCov edges.
 #[test]
 fn sim_corpus_reaches_all_modes_and_buggify_sites() {
-    let (report, covered_edges) = sim::replay_corpus_and_report();
+    let sim::Replayed { report, covered_edges, astray } = sim::replay_corpus_and_report();
 
     if fuzz_engine::sancov_active() {
         assert!(
@@ -897,7 +897,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         .collect();
     assert!(never_done.is_empty(), "ops the unified corpus never got done, by tag: {never_done:?}");
 
-    for milestone in [
+    let required = [
         "wal_cell_created",
         "wal_attached_cross_zone",
         "wal_multipart_commit",
@@ -940,13 +940,16 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "final_ending_over",
         "final_shredding_settled",
         "final_version_verified",
-    ] {
-        assert!(
-            report.milestones.contains(milestone),
-            "unified corpus missed required milestone `{milestone}`; hit: {:?}",
-            report.milestones
-        );
-    }
+    ];
+    // All at once: one that goes missing hides no other.
+    let missed: Vec<_> =
+        required.into_iter().filter(|milestone| !report.milestones.contains(milestone)).collect();
+    assert!(
+        missed.is_empty() && astray.is_empty(),
+        "unified corpus missed required milestones {missed:?}, and its schedules what they are \
+         for: {astray:#?}; hit: {:?}",
+        report.milestones
+    );
 
     // Exercise compile-time exhaustiveness audits at runtime as well so dead-code elimination never
     // hides them.
@@ -2099,6 +2102,21 @@ fn committing(
     })
 }
 
+/// What `host` answers the abort of `moving`, asked from `manager` as in [`calling`].
+async fn aborted(
+    manager: &madsim::runtime::NodeHandle,
+    host: u8,
+    moving: &CellMove,
+) -> Result<(), cladefs::Errno> {
+    let moving = moving.clone();
+    let aborting = async move {
+        let moving = &moving;
+        calling(host, || async move { moving.abort(&mut connect(host).await).await.map(drop) })
+            .await
+    };
+    manager.spawn(aborting).await.unwrap()
+}
+
 /// What host `node`, its files at `root`, has of cell `cell` of tenant 0, by name: its directory,
 /// and those its hand-overs staged.
 async fn kept_of(node: &madsim::runtime::NodeHandle, root: &Path, cell: u64) -> Vec<String> {
@@ -2151,11 +2169,7 @@ async fn accepted_over_an_older_copy(restart: bool) {
     while kept_of(&node(1), &roots[1], child).await.is_empty() {
         receiving(&older).await;
     }
-    let aborting = calling(1, || {
-        let older = older.clone();
-        async move { older.abort(&mut connect(1).await).await.map(drop) }
-    });
-    assert_eq!(aborting.await, Ok(()));
+    assert_eq!(aborted(&manager, 1, &older).await, Ok(()));
 
     committing(&node(0), id, 2).await.unwrap();
     let newer = manager.spawn(beginning()).await.unwrap().unwrap();
@@ -2170,11 +2184,8 @@ async fn accepted_over_an_older_copy(restart: bool) {
     }
     let kept = kept_of(&node(1), &roots[1], child).await;
     assert_eq!(kept.len(), 1, "an older copy beside the one accepted: {kept:?}");
-    let telling = calling(2, || {
-        let newer = newer.clone();
-        async move { newer.abort(&mut connect(2).await).await.map(drop) }
-    });
-    assert_eq!(telling.await, Err(Errno::EEXIST), "accepted, it is not aborted");
+    let told = aborted(&manager, 2, &newer).await;
+    assert_eq!(told, Err(Errno::EEXIST), "accepted, it is not aborted");
     assert_eq!(kept_of(&node(1), &roots[1], child).await, kept, "the one copy of the cell");
     target_fault(&target, None);
     drop(target);
@@ -2202,11 +2213,7 @@ async fn an_aborted_hand_over_reserves_nothing_late() {
     let late = handover::Member { cell: id, source: found, holder: 1 << 40, token: 0 };
 
     let moving = manager.spawn(allowed_to_move(1, 2, child)).await.unwrap().unwrap();
-    let aborting = calling(1, || {
-        let moving = moving.clone();
-        async move { moving.abort(&mut connect(1).await).await.map(drop) }
-    });
-    assert_eq!(aborting.await, Ok(()));
+    assert_eq!(aborted(&manager, 1, &moving).await, Ok(()));
     let landed = handover::prepare(&*bucket, [7; 16], &[late]).await;
     assert!(matches!(landed, Err(bucket_cell::Error::Fenced)), "it landed: {:?}", landed.is_ok());
     committing(&source, id, 2).await.unwrap();
@@ -2255,7 +2262,10 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
             committing(source, round).await.unwrap();
         }
         let handed = handing.await.unwrap();
-        assert_eq!(handed.is_ok(), moved, "round {round}: {handed:?} beside {aborted:?}");
+        // It may have the cell and its answer be lost, never the other way around.
+        let lost = |status: &tonic::Status| status.message().contains("its answer lost");
+        let received = handed.is_ok() || handed.as_ref().is_err_and(lost);
+        assert_eq!(received, moved, "round {round}: {handed:?} beside {aborted:?}");
         if moved {
             (source, target) = (target, source);
         }
