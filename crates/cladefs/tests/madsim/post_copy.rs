@@ -712,6 +712,16 @@ async fn moved_by(
 }
 
 async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
+    made_uploading_every(mgr, kind, level, None).await
+}
+
+/// [`made_cell`], whose commits wait up to `interval` before they are uploaded, if it is said.
+async fn made_uploading_every(
+    mgr: &madsim::runtime::NodeHandle,
+    kind: CellKind,
+    level: FsyncLevel,
+    interval: Option<Duration>,
+) -> u64 {
     mgr.spawn(async move {
         let mut client = connect(1).await;
         let made = client
@@ -720,6 +730,7 @@ async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: Fsy
                 capacity: if kind == CellKind::Sqlite { sqlite::CAPACITY } else { 64 << 20 },
                 kind: kind as i32,
                 fsync: level as i32,
+                upload_interval_ms: interval.map(|every| every.as_millis() as u64),
                 ..Default::default()
             })
             .await
@@ -2431,9 +2442,15 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
         })
     };
 
-    let (plan, written) = written_plan(&nodes, &mgr, false, level).await;
-    let Written::Persistent { cell, sequence } = written else { unreachable!("asked for one") };
+    // Its last commit stays the source's alone until the target takes the cell: its upload's interval
+    // is an hour, and no BUGGIFY site closes its segment, or ends that interval, before then.
+    bucket_cell::buggify::disable();
+    let hour = Some(Duration::from_secs(3600));
+    let cell = made_uploading_every(&mgr, CellKind::Disk, level, hour).await;
+    let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+    let plan = placing(0x62, cell, (10, 12), &barrier);
     let offered = offering(&mgr, &plan, 1).await;
+    bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
     let taking = CreateCellRequest {
         tenant: 0,
         cell,
