@@ -884,8 +884,11 @@ class Nightly(unittest.TestCase):
 
     def test_it_uses_no_gcp(self):
         for gcp in ["google-github-actions", "gcloud", "GCE", "GCP", "gs://", "id-token",
-                    "test-gce.sh", "secrets."]:
+                    "test-gce.sh"]:
             self.assertNotIn(gcp, self.text)
+        # Only the shared R2 Bazel remote cache token is referenced (no GCP/cloud credentials).
+        self.assertEqual(set(re.findall(r"\bsecrets\.(\w+)", self.text)),
+                         {"BAZEL_REMOTE_CACHE_TOKEN"})
 
     def test_the_suite_is_built_once_for_its_parts(self):
         build = workflow_job(self.text, "guest-build")
