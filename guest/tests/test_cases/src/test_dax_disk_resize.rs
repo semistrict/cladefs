@@ -6,22 +6,25 @@
 //! window:
 //!
 //! 1. `grow`: boots a VM with a 1 GiB DAX window and a 320 MiB cell (`initial_disk = 320 MiB`),
-//!    formats XFS (with default `reflink=1`) and mounts it `-o dax=always`, writes `first`
+//!    makes an XFS (with default `reflink=1`) or an ext4 and mounts it under DAX, writes `first`
 //!    (8 MiB, synced), verifies online shrink (`ENOTSUP`) and past-window resize (`EINVAL`) are
 //!    refused, grows the cell online via `ResizeCell` to 768 MiB, waits for `/sys/block/vext0/size`
-//!    to reflect 768 MiB, runs `xfs_growfs /mnt/disk` while mounted, writes `second` (352 MiB —
-//!    larger than the initial 320 MiB disk!), clones `first` via `FICLONE` and CoW-overwrites the
-//!    clone, syncs, unmounts, and runs `xfs_repair -n`.
+//!    to reflect 768 MiB, runs `xfs_growfs` or `resize2fs` while mounted, writes `second` (352 MiB —
+//!    larger than the initial 320 MiB disk!), clones `first` via `FICLONE`, or copies it on ext4,
+//!    overwrites the clone, syncs, unmounts, and checks the filesystem.
 //! 2. `reopen`: boots a second VM on the same cell (1 GiB DAX window), verifies `/dev/vext0`
-//!    reopens at 768 MiB, mounts `-o dax=always`, and checks the source, clone and second file
+//!    reopens at 768 MiB, mounts it again, and checks the source, clone and second file
 //!    byte for byte.
 
+use crate::crash_harness::FsKind;
 use macros::{guest, host};
 
 #[cfg(feature = "guest")]
 mod coherence;
 
-pub struct TestDaxDiskResize;
+pub struct TestDaxDiskResize {
+    pub fs: FsKind,
+}
 
 const MIB: u64 = 1 << 20;
 const ROLE: &str = "CLADEFS_DAX_DISK_RESIZE_ROLE";
@@ -62,7 +65,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
+RUN apk add --no-cache e2fsprogs e2fsprogs-extra xfsprogs xfsprogs-extra util-linux
 ";
 
     fn resize_steps(
@@ -178,16 +181,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{disk_window, fs_bytes, is_dax};
+    use crate::crash_harness::guest::{MNT, mkfs, mount_dax, umount};
+    use crate::guest_dax::{disk_window, fs_bytes, fs_inodes, is_dax, run};
     use nix::libc;
-    use std::ffi::CString;
     use std::fs;
     use std::io::{BufReader, Read, Write};
     use std::os::fd::AsRawFd as _;
     use std::time::{Duration, Instant};
 
     const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt/disk";
     const FIRST: &str = "/mnt/disk/first";
     const FIRST_CLONE: &str = "/mnt/disk/first-clone";
     const SECOND: &str = "/mnt/disk/second";
@@ -211,33 +213,6 @@ mod guest {
         }
     }
 
-    fn mount_xfs() {
-        let source = CString::new(DEVICE).unwrap();
-        let target = CString::new(MNT).unwrap();
-        let data = CString::new("dax=always").unwrap();
-        // SAFETY: plain NUL-terminated C strings alive for the call.
-        let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), c"xfs".as_ptr(), 0, data.as_ptr().cast())
-        };
-        assert_eq!(ret, 0, "mount xfs -o dax=always: {}", std::io::Error::last_os_error());
-    }
-
-    fn umount() {
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: plain NUL-terminated C string alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
-
     fn write_file(path: &str, len: usize, seed: u8) {
         let mut file = fs::File::create(path).unwrap();
         for chunk_idx in 0..(len / MIB as usize) {
@@ -259,6 +234,20 @@ mod guest {
         }
         let mut extra = [0u8; 1];
         assert_eq!(file.read(&mut extra).unwrap(), 0, "{path} longer than {len}");
+    }
+
+    /// Makes `dst` hold what `src` does: its extents, shared, on XFS, and a copy on ext4.
+    fn clone(fs: FsKind, mut src: &fs::File, mut dst: &fs::File) {
+        match fs {
+            FsKind::Xfs => {
+                // SAFETY: `dst` and `src` are valid open FDs on the same XFS mount.
+                let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+                assert_eq!(ret, 0, "FICLONE: {}", std::io::Error::last_os_error());
+            }
+            FsKind::Ext4 => {
+                std::io::copy(&mut src, &mut dst).unwrap();
+            }
+        }
     }
 
     struct Host {
@@ -288,8 +277,8 @@ mod guest {
             match role.as_str() {
                 "grow" => {
                     assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-                    run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
-                    mount_xfs();
+                    mkfs(self.fs);
+                    mount_dax(self.fs);
                     let initial_fs = fs_bytes(MNT);
                     assert!(initial_fs <= INITIAL, "initial fs {initial_fs} <= {INITIAL}");
                     write_file(FIRST, FIRST_LEN, SOURCE_SEED);
@@ -306,22 +295,31 @@ mod guest {
                     assert_eq!(host.resize("grow"), "ok");
                     wait_for_disk_bytes(GROWN);
 
-                    // Grow XFS online while mounted with -o dax=always!
-                    run("xfs_growfs", &[MNT]);
+                    // Grow the filesystem online, mounted under DAX!
+                    match self.fs {
+                        FsKind::Xfs => run("xfs_growfs", &[MNT]),
+                        FsKind::Ext4 => run("resize2fs", &[DEVICE]),
+                    }
                     let grown_fs = fs_bytes(MNT);
                     assert!(
                         grown_fs > INITIAL * 2,
                         "grown fs {grown_fs} should exceed 2x initial ({})",
                         INITIAL * 2
                     );
+                    if matches!(self.fs, FsKind::Ext4) {
+                        // One for each 16 KiB, as of a disk made that large, but for the last
+                        // group's.
+                        let (inodes, want) = (fs_inodes(MNT), (GROWN - (128 * MIB)) >> 14);
+                        assert!(inodes >= want, "{inodes} inodes of {want} after growing");
+                    }
 
                     // Write more data than the original 320 MiB disk could ever hold.
                     write_file(SECOND, SECOND_LEN, 0x77);
                     assert!(is_dax(SECOND), "{SECOND} must be DAX");
-                    assert_eq!(disk_window(WINDOW).made, 0, "XFS writes built struct pages");
+                    assert_eq!(disk_window(WINDOW).made, 0, "writes built struct pages");
 
-                    // Clone `FIRST` after online `xfs_growfs` and mix mapped and positional
-                    // writes while the two files still share extents.
+                    // Clone `FIRST` after the growth and mix mapped and positional writes, on XFS
+                    // while the two files still share extents.
                     {
                         let src = fs::File::open(FIRST).unwrap();
                         let dst = fs::OpenOptions::new()
@@ -331,27 +329,22 @@ mod guest {
                             .truncate(true)
                             .open(FIRST_CLONE)
                             .unwrap();
-                        // SAFETY: `dst` and `src` are valid open FDs on the same XFS mount.
-                        let ret =
-                            unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
-                        assert_eq!(
-                            ret,
-                            0,
-                            "FICLONE {FIRST} -> {FIRST_CLONE}: {}",
-                            std::io::Error::last_os_error()
-                        );
+                        clone(self.fs, &src, &dst);
                         assert!(is_dax(FIRST_CLONE), "{FIRST_CLONE} must be DAX");
                         coherence::exercise(&dst);
                         assert!(disk_window(WINDOW).made > 0, "no DAX fault on a shared mapping");
                     }
                     verify_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     umount();
-                    run("xfs_repair", &["-n", DEVICE]);
+                    match self.fs {
+                        FsKind::Xfs => run("xfs_repair", &["-n", DEVICE]),
+                        FsKind::Ext4 => run("e2fsck", &["-f", "-n", DEVICE]),
+                    }
                     crate::guest_init::say_out("GROWN");
                 }
                 "reopen" => {
                     assert_eq!(disk_bytes(), GROWN, "reopened disk size must match GROWN");
-                    mount_xfs();
+                    mount_dax(self.fs);
                     assert!(
                         is_dax(FIRST) && is_dax(FIRST_CLONE) && is_dax(SECOND),
                         "files must still be DAX"
@@ -359,7 +352,7 @@ mod guest {
                     verify_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     verify_file(SECOND, SECOND_LEN, 0x77);
                     coherence::verify(&fs::File::open(FIRST_CLONE).unwrap());
-                    assert_eq!(disk_window(WINDOW).made, 0, "XFS reads built struct pages");
+                    assert_eq!(disk_window(WINDOW).made, 0, "reads built struct pages");
                     umount();
                     println!("OK");
                 }

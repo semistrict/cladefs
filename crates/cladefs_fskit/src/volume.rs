@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Mounted FSKit volume backed by the fused guest's `lisafsd` (`cladefs-guest lisafsd`, linked
-//! into the `unkernel` kernel) serving an XFS over `AF_VSOCK`: the hardened `wasm2c` AOT
+//! into the `unkernel` kernel) serving an ext4 over `AF_VSOCK`: the hardened `wasm2c` AOT
 //! subprocess `unkernel-fs-hardened` by default for untrusted images, optional in-process
 //! `libunkernel_w2c.a` FFI, or an external Unix-socket LISAFS proxy.
 
@@ -93,6 +93,13 @@ impl BlockDisk for BackingBlockDisk {
         self.backing.flush()
     }
 
+    fn write_zeroes(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        if self.read_only() {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+        }
+        self.backing.write_zeroes(offset, len)
+    }
+
     fn discard(&self, offset: u64, len: u64) -> std::io::Result<()> {
         if self.read_only() {
             return Ok(());
@@ -126,11 +133,14 @@ pub(crate) fn ino_to_item_id(root_ino: u64, ino: u64) -> u64 {
     }
 }
 
+/// The largest LISAFS message the guest takes: a read or write of 2 MiB crosses in one.
+const MAX_MESSAGE_SIZE: u32 = 2 << 20;
+
 const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONSOLE_TAIL: usize = 8192;
 
-/// Prefix Linux requires for user-space extended attributes on XFS.
+/// Prefix Linux requires for user-space extended attributes on ext4.
 const LINUX_USER_XATTR_PREFIX: &[u8] = b"user.";
 
 /// Selects which `unkernel` execution backend boots the guest Linux kernel.
@@ -158,8 +168,8 @@ pub struct MountConfig {
     pub memory_mib: u64,
     /// Mount read-only.
     pub read_only: bool,
-    /// Pass `--grow` alongside `--init-dev` so `lisafsd` grows the mounted XFS online
-    /// (`XFS_IOC_FSGROWFSDATA`) to fill the device, as a new XFS from the embedded seed needs.
+    /// Pass `--grow` alongside `--block-disk` so `lisafsd` grows the mounted ext4 to fill the
+    /// device, as a new ext4 from the embedded seed needs.
     /// Must stay `false` for normal mounts so existing user disk images are never grown unexpectedly.
     pub grow_fs: bool,
     /// Execution backend selection (default: [`MountBackend::Auto`]).
@@ -718,18 +728,18 @@ pub struct MountedVolume {
 }
 
 impl MountedVolume {
-    /// Boots an `unkernel` VM over `backing` and mounts its XFS inside it.
+    /// Boots an `unkernel` VM over `backing` and mounts its ext4 inside it.
     pub fn mount_in_process(backing: Arc<dyn BlockBacking>, config: &MountConfig) -> Result<Self> {
         let read_only = config.read_only || backing.read_only();
         // Verify the backing is readable before booting the guest kernel so backing I/O or
         // sandbox errors surface directly instead of turning into opaque guest block I/O panics.
         let mut probe = [0u8; 4096];
         backing.read_at(0, &mut probe).context("probing initial 4 KiB block of backing device")?;
-        // The guest's lisafsd mounts XFS alone: refuse any other filesystem here, by name, rather
+        // The guest's lisafsd mounts ext4 alone: refuse any other filesystem here, by name, rather
         // than as an opaque mount failure from inside the guest.
         ensure!(
-            probe.starts_with(b"XFSB"),
-            "not an XFS filesystem (no XFS superblock at offset 0): CladeFS mounts XFS only"
+            crate::ext4_seed::is_ext4(&probe),
+            "not an ext4 filesystem (no ext4 superblock at offset 1024): CladeFS mounts ext4 only"
         );
 
         let vsock_port = DEFAULT_VSOCK_PORT;
@@ -739,7 +749,7 @@ impl MountedVolume {
         let ro_flag = if read_only { " --read-only" } else { "" };
         let grow_flag = if config.grow_fs && !read_only { " --grow" } else { "" };
         let cmdline = format!(
-            "console=hvc0 quiet kw.smp=boot -- lisafsd --init-dev /dev/wda{grow_flag} --root /mnt/cell --vsock {vsock_port}{ro_flag}"
+            "console=hvc0 quiet kw.smp=boot -- lisafsd --block-disk /dev/wda{grow_flag} --max-message-size {MAX_MESSAGE_SIZE} --root /mnt/cell --vsock {vsock_port}{ro_flag}"
         );
 
         let selected = resolve_mount_backend(config, backing.as_ref())?;

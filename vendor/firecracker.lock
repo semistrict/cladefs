@@ -1114,6 +1114,7 @@ dependencies = [
  "cladefs_core",
  "confine",
  "event-listener",
+ "ext4_layout",
  "extent_device",
  "extent_frame",
  "fail",
@@ -1722,6 +1723,10 @@ dependencies = [
  "libc",
  "vmm-sys-util",
 ]
+
+[[package]]
+name = "ext4_layout"
+version = "0.1.0"
 
 [[package]]
 name = "extent_device"

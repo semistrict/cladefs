@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: kwdax: zero a large range by discarding it
+
+kwdax stored the zeros of every REQ_OP_WRITE_ZEROES in its window, where the host takes them for
+data: it commits them, uploads them and keeps them. ext4 zeroes the inode tables of the block groups
+a growth added, 2 MiB for each 128 MiB: 384 MiB for a cell grown to 24 GiB, most of it for inodes
+nobody makes.
+
+Discard the whole host pages of a large range, which read as zeros after, and store the rest. The
+block device driver of cladefs's virtual machines does the same (vext_disk_write_zeroes).
+
+---
+ drivers/block/kwdax.c | 40 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
+--- a/drivers/block/kwdax.c
++++ b/drivers/block/kwdax.c
+@@ -26,7 +26,9 @@
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/rwsem.h>
++#include <linux/sched.h>
+ #include <linux/sched/mm.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
+@@ -348,7 +350,19 @@ static int kwdax_rw(struct kwdax_dev *kd, struct bio *bio)
+ 	return err;
+ }
+ 
+-static int kwdax_write_zeroes(struct kwdax_dev *kd, u64 offset, u64 len)
++/*
++ * The least a zeroed range's whole host pages come to for it to be an UNMAP,
++ * not stores of zeros. What is stored is committed and kept by the host, and
++ * what is unmapped isn't, but an UNMAP is a call to the host and drops pages
++ * the next store faults in again: a filesystem zeroes each block it allocates
++ * under DAX just before a task writes there. A kernel thread's range is taken
++ * for one nobody waits for or writes next: ext4lazyinit's inode tables, 2 MiB
++ * for each block group a growth added.
++ */
++#define KWDAX_UNMAP_ZEROES_MIN		SZ_32M
++#define KWDAX_UNMAP_ZEROES_MIN_KTHREAD	SZ_1M
++
++static int kwdax_store_zeroes(struct kwdax_dev *kd, u64 offset, u64 len)
+ {
+ 	pgoff_t pgoff = offset >> PAGE_SHIFT;
+ 	long pages = DIV_ROUND_UP(offset_in_page(offset) + len, PAGE_SIZE);
+@@ -370,6 +384,30 @@ static int kwdax_write_zeroes(struct kwdax_dev *kd, u64 offset, u64 len)
+ 	return got < pages ? -EIO : 0;
+ }
+ 
++/*
++ * Zeroes all of [offset, offset + len), where a discard may leave some: the
++ * whole host pages of a large range are discarded, which read as zeros after,
++ * and the rest is stored.
++ */
++static int kwdax_write_zeroes(struct kwdax_dev *kd, u64 offset, u64 len)
++{
++	u64 end = offset + len;
++	u64 unmap_start = round_up(offset, kd->page_size);
++	u64 unmap_end = round_down(end, kd->page_size);
++	u64 min = current->flags & PF_KTHREAD ? KWDAX_UNMAP_ZEROES_MIN_KTHREAD :
++						KWDAX_UNMAP_ZEROES_MIN;
++	int err;
++
++	if (unmap_end < unmap_start || unmap_end - unmap_start < min)
++		return kwdax_store_zeroes(kd, offset, len);
++	err = kwdax_store_zeroes(kd, offset, unmap_start - offset);
++	if (!err)
++		err = kwdax_store_zeroes(kd, unmap_end, end - unmap_end);
++	if (!err)
++		err = kwdax_unmap_sync(kd, unmap_start, unmap_end - unmap_start);
++	return err;
++}
++
+ static void kwdax_submit_bio(struct bio *bio)
+ {
+ 	struct kwdax_dev *kd = bio->bi_bdev->bd_disk->private_data;

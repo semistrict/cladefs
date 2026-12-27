@@ -56,10 +56,10 @@ pub mod exp_flags {
     pub const NFSEXP_ROOTSQUASH: u32 = 0x0004;
     /// Squash all UIDs to `anonuid`.
     pub const NFSEXP_ALLSQUASH: u32 = 0x0008;
-    /// Asynchronous writes (intentionally clear so NFS `COMMIT`/`FILE_SYNC` flushes XFS ->
+    /// Asynchronous writes (intentionally clear so NFS `COMMIT`/`FILE_SYNC` flushes ext4 ->
     /// `kwdax` -> `CladefsDaxDisk::commit()`).
     pub const NFSEXP_ASYNC: u32 = 0x0010;
-    /// Disable subtree checking (required by XFS `EXPORT_OP_NOSUBTREECHK`).
+    /// Disable subtree checking: the export is the whole filesystem.
     pub const NFSEXP_NOSUBTREECHECK: u32 = 0x0400;
     /// Trust NLM requests without legacy portmapper/authd callbacks.
     pub const NFSEXP_NOAUTHNLM: u32 = 0x0800;

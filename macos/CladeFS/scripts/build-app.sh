@@ -5,7 +5,7 @@
 #
 # Builds the standalone CladeFS.app macOS FSKit bundle (zero V8, zero Node.js):
 #   0. Stages `unkernel-fs-hardened`: the fused guest (the `unkernel` kernel with `lisafsd` linked
-#      into it, compiled AOT by `wasm2c`), which mounts XFS. There is no separate guest binary.
+#      into it, compiled AOT by `wasm2c`), which mounts ext4. There is no separate guest binary.
 #   1. Builds `libcladefs_fskit.dylib` via Bazel.
 #   2. Builds `cladefs-setup` via Bazel.
 #   3. Builds & signs `CladeFS.app` (embedding `CladeFSExtension.appex`) with `xcodebuild`.
