@@ -86,7 +86,8 @@ pub struct StressConfig {
     pub enable_mmap: bool,
     /// Require that a mapping shows what is written to its file after it was made: Firecracker's
     /// guests, not `unkernel`'s. Its programs have no page tables, so a mapping of anything but one
-    /// written extent is a copy, stored back by `msync` and `munmap` (board 20354).
+    /// written extent, or at a fixed address, is a copy, stored back by `msync` and `munmap` (board
+    /// 20354).
     pub maps_follow_writes: bool,
     pub enable_threads: bool,
     pub require_dax: bool,
@@ -512,6 +513,11 @@ impl MmapSlice {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { base: base.cast(), map_len, delta, len })
+    }
+
+    /// Maps the first `len` bytes of the file, wherever the kernel puts them.
+    fn whole(file: &File, len: usize, writable: bool) -> io::Result<Self> {
+        Self::new(file, 0, len, writable)
     }
 
     /// Maps `len` bytes starting at file offset 0 at a 2 MiB-aligned virtual address so that a
@@ -998,8 +1004,12 @@ pub fn run_directed(
         file.write_all_at(&now, 0)?;
         file.sync_all()?;
         if cfg.enable_mmap {
-            let read = MmapSlice::new_pmd_aligned(&file, PMD, false)?;
-            let mut write = MmapSlice::new_pmd_aligned(&file, PMD, true)?;
+            // Only a PMD needs the alignment, which takes a mapping at a fixed address: of that,
+            // `unkernel` makes a copy whatever the file's extents (board 20354), and of any other
+            // over this file's one written extent, the disk's own bytes.
+            let map = if cfg.require_pmd { MmapSlice::new_pmd_aligned } else { MmapSlice::whole };
+            let read = map(&file, PMD, false)?;
+            let mut write = map(&file, PMD, true)?;
             if cfg.require_pmd {
                 verify_live_pmd_fault("pmd read", read.base, now[0])?;
                 verify_live_pmd_fault("pmd write", write.base, now[0])?;
