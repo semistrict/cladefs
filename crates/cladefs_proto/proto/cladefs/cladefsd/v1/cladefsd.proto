@@ -339,7 +339,7 @@ service Cladefsd {
   // or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
   rpc Serve9p(Serve9pRequest) returns (Serve9pResponse);
   // Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-  // unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+  // unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
   // writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
   rpc Stop9p(Stop9pRequest) returns (Stop9pResponse);
   // Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -353,7 +353,7 @@ service Cladefsd {
   // exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
   rpc ServeNfs(ServeNfsRequest) returns (ServeNfsResponse);
   // Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-  // unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+  // unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
   // and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
   rpc StopNfs(StopNfsRequest) returns (StopNfsResponse);
   // Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.

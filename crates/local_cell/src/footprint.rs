@@ -1300,9 +1300,8 @@ fn disk_full(disk: &HostDisk, extra: u64) -> Option<DiskFull> {
     if committed.saturating_add(cache) > allowance {
         disk.wake_governor();
     }
-    let band = disk.headroom() / 4;
-    (committed.saturating_add(cache.saturating_sub(band)).saturating_add(extra) > allowance)
-        .then_some(DiskFull::Disk)
+    let cache = cache.saturating_sub(disk.eviction_band());
+    (committed.saturating_add(cache).saturating_add(extra) > allowance).then_some(DiskFull::Disk)
 }
 
 /// A write admitted ([`Footprint::admit`]): what it holds of its cell's disk, allotment and every

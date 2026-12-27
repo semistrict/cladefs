@@ -110,24 +110,24 @@ typedef struct CladefsByteBuf {
     size_t cap;
 } CladefsByteBuf;
 
-// Mount the XFS on a file path or `file://` / `cladefs://` URL in the fused guest. A device
-// holding no XFS is refused by name.
+// Mount the ext4 on a file path or `file://` / `cladefs://` URL in the fused guest. A device
+// holding no ext4 is refused by name.
 CladefsVolume *cladefs_fskit_mount_target(
     const char *target,
     const CladefsMountConfig *config,
     char *err_buf,
     size_t err_cap);
 
-// Make a new XFS filling the existing image file `image_path` (its size, 300 MiB to 64 GiB and
-// 4 KiB aligned, is the XFS's): the embedded XFS seed, grown in the fused guest `kernel_path`.
-// Returns 0 once the XFS is unmounted and flushed, or a host POSIX errno (message in `err_buf`).
-int32_t cladefs_fskit_make_xfs(
+// Make a new ext4 filling the existing image file `image_path` (its size, 256 MiB to 64 GiB and
+// 4 KiB aligned, is the ext4's): the embedded ext4 seed, grown in the fused guest `kernel_path`.
+// Returns 0 once the ext4 is unmounted and flushed, or a host POSIX errno (message in `err_buf`).
+int32_t cladefs_fskit_make_ext4(
     const char *image_path,
     const char *kernel_path,
     char *err_buf,
     size_t err_cap);
 
-// Mount the XFS on a callback-backed block device (FSBlockDeviceResource) in the fused guest.
+// Mount the ext4 on a callback-backed block device (FSBlockDeviceResource) in the fused guest.
 CladefsVolume *cladefs_fskit_mount_block(
     const CladefsBlockCallbacks *callbacks,
     const CladefsMountConfig *config,
@@ -339,11 +339,11 @@ int32_t cladefs_daemon_status(
     char *bucket_buf,
     size_t bucket_cap);
 
-// Create a new persistent `Kind::Disk` cell on the running daemon holding a new XFS (the embedded
+// Create a new persistent `Kind::Disk` cell on the running daemon holding a new ext4 (the embedded
 // seed, grown in the fused guest `kernel_path`). `tenant == 0` selects the default macOS FSKit
-// tenant; `capacity_bytes` must be 300 MiB to 64 GiB and 4 KiB aligned. Writes the cell ID
+// tenant; `capacity_bytes` must be 256 MiB to 64 GiB and 4 KiB aligned. Writes the cell ID
 // (`<tenant>/<cell>`) into `cell_id_buf`.
-int32_t cladefs_daemon_create_xfs_cell(
+int32_t cladefs_daemon_create_ext4_cell(
     const CladefsDaemon *daemon,
     uint64_t tenant,
     uint64_t capacity_bytes,

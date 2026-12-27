@@ -1,17 +1,17 @@
 # CladeFS for macOS (Standalone FSKit + Hardened AOT `wasm2c` Unkernel)
 
-Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`) that mounts XFS, on local disk images and on `cladefs` `Kind::Disk` cells, in a fused guest: the `unkernel` kernel with the guest's LISAFS server (`cladefs-guest lisafsd`, wasm64) linked into it, AOT-compiled with WABT’s `wasm2c` into one executable, `unkernel-fs-hardened`.
+Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`) that mounts ext4, on local disk images and on `cladefs` `Kind::Disk` cells, in a fused guest: the `unkernel` kernel with the guest's LISAFS server (`cladefs-guest lisafsd`, wasm64) linked into it, AOT-compiled with WABT’s `wasm2c` into one executable, `unkernel-fs-hardened`.
 Zero V8, zero Node.js, and no guest binary, initramfs or Arm code.
-CladeFS supports XFS only.
+CladeFS supports ext4 only.
 
 ## Architecture
 
 - **`crates/unkernel_host` (`w2c`) & `crates/cladefs_fskit`**: Rust engine + C FFI (`libcladefs_fskit.dylib`)
-  - For local XFS disk images, spawns one hardened AOT `wasm2c` helper process per mount (`unkernel-fs-hardened --mem M --cpus N --blk-fd FD[:ro] --vsock-fd FD --sandbox --cmdline '… -- lisafsd --init-dev /dev/wda --root /mnt/cell --vsock 5641'`) providing two-layer defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an OS-sandboxed process), zero JIT / `MAP_JIT`, and clean GPL-2.0 process separation from BSD-3-Clause `libcladefs_fskit.dylib`.
+  - For local ext4 disk images, spawns one hardened AOT `wasm2c` helper process per mount (`unkernel-fs-hardened --mem M --cpus N --blk-fd FD[:ro] --vsock-fd FD --sandbox --cmdline '… -- lisafsd --block-disk /dev/wda --max-message-size 2097152 --root /mnt/cell --vsock 5641'`) providing two-layer defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an OS-sandboxed process), zero JIT / `MAP_JIT`, and clean GPL-2.0 process separation from BSD-3-Clause `libcladefs_fskit.dylib`.
     The kernel command line after `--` is the guest program's: its subcommand, then its arguments.
     It unmounts cleanly via `MID_INTERNAL_SHUTDOWN`.
-  - Refuses a device holding no XFS superblock by name, before any guest boots.
-  - Makes every new XFS, a local image's or a cell's, from an embedded XFS seed grown in the guest (`xfs_seed::make_xfs`, `lisafsd --grow`), never `mkfs`.
+  - Refuses a device holding no ext4 superblock by name, before any guest boots.
+  - Makes every new ext4, a local image's or a cell's, from an embedded ext4 seed grown in the guest (`ext4_seed::make_ext4`, `lisafsd --grow`), never `mkfs`.
   - Translates Linux wire flags/errnos and maps macOS xattrs into Linux's `user.*` namespace.
 - **`macos/CladeFS`**: SwiftUI host app + FSKit `.appex`
   - Bundles the fused guest `unkernel-fs-hardened` (code-signed on copy) inside `CladeFSExtension.appex/Contents/Resources/`.
@@ -43,7 +43,7 @@ UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app
    ```bash
    mkdir -p /tmp/mnt
 
-   # Raw XFS disk image — no hdiutil needed:
+   # Raw ext4 disk image — no hdiutil needed:
    mount -F -t cladefs /path/to/disk.img /tmp/mnt
 
    # Immutable bucket-backed hotbed cell version (read-only):
@@ -57,20 +57,20 @@ UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app
 ## Creating local images
 
 On macOS 27 or later, choose **New Disk Image…** (⌘N), choose a size, then choose **Create…** and save to a new filename.
-Images are sparse raw files with no partition table, each holding a new XFS: the embedded XFS seed (300 MiB), grown in the guest to fill the image.
-The size runs from 300 MiB to 64 GiB, the most the seed's allocation groups are grown to.
+Images are sparse raw files with no partition table, each holding a new ext4: the embedded ext4 seed (256 MiB), grown in the guest to fill the image.
+The size runs from 256 MiB to 64 GiB.
 No `mkfs`, no download and no object store is required.
-The app publishes the file only after the guest has unmounted the grown XFS cleanly.
+The app publishes the file only after the guest has unmounted the grown ext4 cleanly.
 
-With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed XFS cell the same way.
+With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed ext4 cell the same way.
 
 ### Testing images
 
-Run `macos/CladeFS/scripts/test-setup.sh --images` to create XFS images at the seed's size and grown past it, write a file, unmount, reopen read-only and verify the saved bytes and write refusal.
+Run `macos/CladeFS/scripts/test-setup.sh --images` to create ext4 images at the seed's size and grown past it, write a file, unmount, reopen read-only and verify the saved bytes and write refusal.
 It also checks the sizes refused and that an existing destination stays intact.
 
 After installing the build and enabling its extension on macOS 27 or later, add `--live` to test the same FSClient call used by the menu.
-It writes a file on a temporary XFS volume, unmounts it, remounts it read-only, checks the contents and verifies that opening the file for writing returns `EROFS`.
+It writes a file on a temporary ext4 volume, unmounts it, remounts it read-only, checks the contents and verifies that opening the file for writing returns `EROFS`.
 The test host leaves its own extension unembedded so macOS uses the installed copy.
 
 ## Optional object storage
@@ -109,7 +109,9 @@ Leave the forms unsaved.
 4. Click the other app to check that the form can go behind it.
    Reopen the form from the menu, close it with the red close button, then reopen it again and check that the draft is gone.
 
-## XFS only: embedded seed + online grow
+## ext4 only: embedded seed + online grow
 
-CladeFS mounts and makes XFS alone (the user's decision).
-To make a new XFS without `mkfs`, `crates/cladefs_fskit` writes a tiny RLE-encoded XFS v5 seed (`xfs_seed.bin`, 11,204 B for the 300 MiB minimum), stamps a fresh RFC 4122 v4 UUID into its 4 allocation-group superblocks and its log header (`META_UUID`) with their CRC32Cs, and, on a larger device, boots the fused guest once with `lisafsd --init-dev /dev/wda --grow`, whose `XFS_IOC_FSGROWFSDATA` grows it to fill the device.
+CladeFS mounts and makes ext4 alone (the user's decision, 2026-12-26: every cladefs disk is ext4).
+To make a new ext4 without `mke2fs`, `crates/cladefs_fskit` writes an embedded seed: the nonzero bytes, under 8 KiB, of an empty 256 MiB ext4 that `scripts/ext4-seed.py` made (`ext4_seed.bin`).
+It gives each a random UUID and directory hash seed, in both of the seed's superblocks, with their checksums; the metadata's other checksums don't depend on either (`metadata_csum_seed`).
+On a larger device it then boots the fused guest once with `lisafsd --block-disk /dev/wda --grow`, whose `EXT4_IOC_RESIZE_FS` grows it to fill the device.

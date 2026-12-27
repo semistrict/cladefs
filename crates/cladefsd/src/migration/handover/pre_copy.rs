@@ -61,8 +61,7 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         let matches = match m.mode {
             Mode::Persistent { source_token, .. } => h.token == source_token,
             Mode::Ephemeral { source_inc, .. } => {
-                h.end == 0
-                    && (h.ephemeral_owner == Some(source_inc) || h.promoting == Some(source_inc))
+                h.end == 0 && h.ephemeral_owner == Some(source_inc)
             }
         };
         if h.transfer.is_some() || !matches || h.deleted() || h.shredded {
@@ -258,10 +257,7 @@ pub(crate) async fn pre_copy(
                 {
                     let b = daemon_bucket_on(d).map_err(errno)?;
                     let h = held(&b, m.cell).await?;
-                    if h.head.transfer.is_none()
-                        && (h.head.ephemeral_owner == Some(source_inc)
-                            || h.head.promoting == Some(source_inc))
-                    {
+                    if h.head.transfer.is_none() && h.head.ephemeral_owner == Some(source_inc) {
                         remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
                     }
                 }

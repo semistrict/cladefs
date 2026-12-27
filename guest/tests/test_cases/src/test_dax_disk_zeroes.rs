@@ -164,6 +164,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::guest_dax::{make_ext4, run};
     use nix::libc;
     use std::ffi::{CStr, CString};
     use std::fs::{self, File};
@@ -361,21 +362,6 @@ mod guest {
         assert_eq!(ret, 0, "mounting the ext4: {}", std::io::Error::last_os_error());
     }
 
-    fn run(program: &str, args: &[&str]) {
-        let status = (std::process::Command::new(program).args(args))
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
-
-    fn make_ext4(bytes: u64) {
-        // Every inode table zeroed as it is made, none left to the mounted filesystem.
-        let options = "lazy_itable_init=0,lazy_journal_init=0,nodiscard";
-        let blocks = (bytes / PAGE).to_string();
-        run("mkfs.ext4", &["-q", "-F", "-b", "4096", "-E", options, DEVICE, &blocks]);
-    }
-
     /// Waits until each of the grown ext4's groups says its inode table is zeroed, which ext4's
     /// kernel thread begins up to 5 s after the growth: before, none of its writes would show.
     fn wait_for_zeroed_tables() {
@@ -402,7 +388,7 @@ mod guest {
     }
 
     fn grow() {
-        make_ext4(FS_MADE);
+        make_ext4(DEVICE, Some(FS_MADE));
         // With no pause from one group's table to the next: zeroing them is what's looked at.
         mount(c"dax,init_itable=0");
         let made = crate::guest_dax::fs_bytes(MNT);
@@ -484,7 +470,7 @@ mod guest {
             }
         }
         drop(disk);
-        make_ext4(FS_MADE);
+        make_ext4(DEVICE, Some(FS_MADE));
         mount(c"dax");
         for len in [PAGE, 16 * PAGE, MIB, 8 * MIB] {
             let writes = (256 * MIB / len).min(4096);

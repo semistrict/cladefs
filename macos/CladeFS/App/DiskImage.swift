@@ -5,12 +5,12 @@
 import AppKit
 import SwiftUI
 
-/// A new XFS disk image: the embedded XFS seed grown in the fused guest to the image's size
-/// (`cladefs_fskit_make_xfs`), never `mkfs`. CladeFS makes and mounts XFS only.
-enum XfsImage {
-    /// The seed's size (`XFS_SEED_MIN_BYTES`).
-    static let minimumMiB: UInt64 = 300
-    /// The largest XFS the seed grows to (`XFS_SEED_MAX_BYTES`, 64 GiB).
+/// A new ext4 disk image: the embedded ext4 seed grown in the fused guest to the image's size
+/// (`cladefs_fskit_make_ext4`), never `mkfs`. CladeFS makes and mounts ext4 only.
+enum Ext4Image {
+    /// The seed's size (`EXT4_SEED_BYTES`).
+    static let minimumMiB: UInt64 = 256
+    /// The largest ext4 the seed grows to (`EXT4_MAX_BYTES`, 64 GiB).
     static let maximumMiB: UInt64 = 64 * 1024
 
     static func create(at destination: URL, sizeMiB: UInt64) throws {
@@ -21,9 +21,9 @@ enum XfsImage {
         guard !fm.fileExists(atPath: destination.path) else {
             throw SetupError("An item with this name already exists. Choose a new name.")
         }
-        // Make the XFS only on a fresh sparse file. Publishing with RENAME_EXCL protects a file
+        // Make the ext4 only on a fresh sparse file. Publishing with RENAME_EXCL protects a file
         // that appeared while the guest was growing it, even after the Save sheet closed.
-        let work = destination.deletingLastPathComponent().appendingPathComponent(".mkxfs-\(UUID())")
+        let work = destination.deletingLastPathComponent().appendingPathComponent(".mkext4-\(UUID())")
         try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer {
             do { try fm.removeItem(at: work) }
@@ -36,13 +36,13 @@ enum XfsImage {
         try file.truncate(atOffset: sizeMiB << 20)
         try file.close()
 
-        // Returns once the grown XFS is unmounted and flushed to the temporary image.
+        // Returns once the grown ext4 is unmounted and flushed to the temporary image.
         let kernel = try locateBundledFusedGuest()
         var error = [CChar](repeating: 0, count: 4096)
         let rc = image.path.withCString { i in
-            kernel.withCString { k in cladefs_fskit_make_xfs(i, k, &error, error.count) }
+            kernel.withCString { k in cladefs_fskit_make_ext4(i, k, &error, error.count) }
         }
-        guard rc == 0 else { throw SetupError("Couldn’t make the XFS image. \(String(cString: error))") }
+        guard rc == 0 else { throw SetupError("Couldn’t make the ext4 image. \(String(cString: error))") }
         guard renamex_np(image.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: destination.path])
         }
@@ -60,15 +60,15 @@ struct NewDiskImageView: View {
     @State private var saved: URL?
 
     private var sizeMiB: UInt64? {
-        guard let size = UInt64(amount), size <= XfsImage.maximumMiB / unit,
-              size * unit >= XfsImage.minimumMiB else { return nil }
+        guard let size = UInt64(amount), size <= Ext4Image.maximumMiB / unit,
+              size * unit >= Ext4Image.minimumMiB else { return nil }
         return size * unit
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
-                LabeledContent("Format", value: "XFS")
+                LabeledContent("Format", value: "ext4")
                 HStack {
                     TextField("Size", text: $amount)
                     Picker("Unit", selection: $unit) {
@@ -81,7 +81,7 @@ struct NewDiskImageView: View {
             .formStyle(.grouped)
             .frame(height: 166)
             .disabled(busy || saved != nil)
-            Text(sizeMiB == nil ? "Enter a whole number between \(XfsImage.minimumMiB) MiB and \(XfsImage.maximumMiB / 1024) GiB." : "Grows CladeFS’s built-in XFS to the size you choose.")
+            Text(sizeMiB == nil ? "Enter a whole number between \(Ext4Image.minimumMiB) MiB and \(Ext4Image.maximumMiB / 1024) GiB." : "Grows CladeFS’s built-in ext4 to the size you choose.")
                 .foregroundStyle(.secondary)
             if let errorMessage { Text(errorMessage).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
@@ -122,7 +122,7 @@ struct NewDiskImageView: View {
                 }
                 do {
                     try await Task.detached(priority: .userInitiated) {
-                        try XfsImage.create(at: url, sizeMiB: sizeMiB)
+                        try Ext4Image.create(at: url, sizeMiB: sizeMiB)
                     }.value
                     saved = url
                     if mount {

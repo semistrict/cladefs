@@ -21,5 +21,5 @@ pub mod server;
 /// Distinct from port 564 (`kw9p` host-to-guest 9P).
 pub const DEFAULT_VSOCK_PORT: u32 = 5640;
 
-/// Default `AF_VSOCK` control port used to request clean unmount + shutdown in `--init-xfs` mode.
+/// Default `AF_VSOCK` control port used to request clean unmount + shutdown of a guest with a disk.
 pub const DEFAULT_SHUTDOWN_VSOCK_PORT: u32 = 5641;
