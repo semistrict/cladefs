@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A block-device cell as a disk, which stock ext4 or XFS mounts with DAX (doc-4's `F_DISK`, board 14870):
+//! A block-device cell as a disk, which stock ext4 mounts with DAX (doc-4's `F_DISK`, board 14870):
 //! the extent device's window is a pmem device's memory, the memory backend's, which serves it from
 //! the cell's image, and the guest's virtio-extent driver makes a disk of it, `/dev/vext0`.
 //!
@@ -35,7 +35,7 @@ pub enum TestDaxDisk {
     /// More separate discards, with no flush, than the daemon holds uncommitted.
     Discards,
     LargeSparse,
-    LargeXfs,
+    LargeExt4,
     /// Compare the same set of sparse I/Os on different window sizes and kernels.
     Profile(u64),
 }
@@ -44,7 +44,7 @@ impl TestDaxDisk {
     fn window(&self) -> u64 {
         match self {
             Self::Ext4 => 256 << 20,
-            Self::LargeSparse | Self::LargeXfs => 10 << 40,
+            Self::LargeSparse | Self::LargeExt4 => 10 << 40,
             Self::Sparse => 64 << 30,
             Self::Discards => 8 << 30,
             Self::Profile(window) => *window,
@@ -53,7 +53,7 @@ impl TestDaxDisk {
 
     #[cfg(feature = "host")]
     fn uses_oracle(&self) -> bool {
-        matches!(self, Self::Ext4 | Self::LargeXfs)
+        matches!(self, Self::Ext4 | Self::LargeExt4)
     }
 }
 
@@ -90,7 +90,7 @@ RUN apk add --no-cache e2fsprogs util-linux
         fn capacity(&self) -> u64 {
             match self {
                 // Match the default Firecracker launch plan, where cell capacity sizes the window.
-                Self::LargeSparse | Self::LargeXfs => self.window(),
+                Self::LargeSparse | Self::LargeExt4 => self.window(),
                 // Leave the small fixtures room for both the disk image and its tree.
                 _ => 2 * self.window(),
             }
@@ -107,7 +107,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             cladefsd: &Path,
         ) -> anyhow::Result<()> {
             let ram_mib = match self {
-                Self::LargeSparse | Self::LargeXfs => 4096,
+                Self::LargeSparse | Self::LargeExt4 => 4096,
                 _ => 512,
             };
             let mut vm = Vm::new(2, ram_mib)?;
@@ -158,11 +158,7 @@ RUN apk add --no-cache e2fsprogs util-linux
         }
 
         fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
-            let image = match *self {
-                Self::LargeXfs => "FROM alpine:3.22\nRUN apk add --no-cache xfsprogs util-linux\n",
-                _ => CONTAINERFILE,
-            };
-            Some(crate::rootfs::Image::new(image))
+            Some(crate::rootfs::Image::new(CONTAINERFILE))
         }
 
         fn timeout_secs(&self) -> u64 {
@@ -200,7 +196,7 @@ RUN apk add --no-cache e2fsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{disk_window, is_dax};
+    use crate::guest_dax::{disk_window, is_dax, run};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -242,15 +238,6 @@ mod guest {
         // SAFETY: a plain C string, alive for the call.
         let ret = unsafe { libc::umount(target.as_ptr()) };
         assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
-    }
-
-    /// Runs `program`, what it prints said on standard error: standard output is the test's.
-    fn run(program: &str, args: &[&str]) {
-        let status = (std::process::Command::new(program).args(args))
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
     }
 
     /// `FS_IOC_FIEMAP` of `struct fiemap` with 32 extents: `_IOWR('f', 11, struct fiemap)`.
@@ -364,12 +351,7 @@ mod guest {
 
     impl Test for TestDaxDisk {
         fn in_guest(self: Box<Self>) {
-            // Its driver adds the disk once the kernel booted, as init starts.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !std::path::Path::new("/sys/block/vext0").exists() {
-                assert!(std::time::Instant::now() < deadline, "no disk 30 s after boot");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            crate::guest_dax::wait_for_disk();
             let sectors = fs::read_to_string("/sys/block/vext0/size").unwrap();
             assert_eq!(
                 sectors.trim().parse::<u64>().unwrap(),
@@ -383,32 +365,29 @@ mod guest {
                 }
                 TestDaxDisk::Discards => return discards::exercise(DEVICE, self.window(), &role),
                 TestDaxDisk::Profile(window) => return sparse::profile(DEVICE, window, &role),
-                TestDaxDisk::Ext4 | TestDaxDisk::LargeXfs => {}
+                TestDaxDisk::Ext4 | TestDaxDisk::LargeExt4 => {}
             }
+            // Trimming an ext4 of 10 TiB takes minutes (board 20178): that one frees no block, and
+            // isn't trimmed.
+            let trims = matches!(*self, TestDaxDisk::Ext4);
             fs::create_dir_all(MNT).unwrap();
-            let xfs = matches!(*self, TestDaxDisk::LargeXfs);
             let mount_dax = || {
-                if xfs {
-                    mount(c"xfs", "dax=always");
-                    let capacity = crate::guest_dax::fs_bytes(MNT);
-                    crate::guest_init::complain_out(&format!("XFS {role} capacity={capacity}"));
-                    // XFS excludes its internal log from f_blocks.
-                    assert!(
-                        (self.window() - (2 << 30)..=self.window()).contains(&capacity),
-                        "XFS capacity {capacity}"
-                    );
-                } else {
-                    mount(c"ext4", "dax");
-                }
+                mount(c"ext4", "dax");
+                let capacity = crate::guest_dax::fs_bytes(MNT);
+                crate::guest_init::complain_out(&format!("ext4 {role} capacity={capacity}"));
+                // f_blocks leaves out what ext4 keeps for itself: its inode tables, a journal of 64
+                // MiB at most, and bitmaps and group descriptors, under 1/8192 of the disk.
+                let inode_tables = crate::guest_dax::fs_inodes(MNT) * 256;
+                let own = inode_tables + (64 << 20) + self.window() / 8192;
+                assert!(
+                    (self.window() - own..=self.window()).contains(&capacity),
+                    "ext4 capacity {capacity} of {}, its inode tables {inode_tables}",
+                    self.window()
+                );
             };
             match role.as_str() {
                 "write" => {
-                    if xfs {
-                        // The fresh cell already reads as zeros. Skip discarding the entire disk.
-                        run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]);
-                    } else {
-                        run("mkfs.ext4", &["-q", "-F", "-b", "4096", DEVICE]);
-                    }
+                    crate::guest_dax::make_ext4(DEVICE, None);
                     mount_dax();
                     let mut file = fs::File::create(WRITTEN).unwrap();
                     file.write_all(&pattern(0x5a)).unwrap();
@@ -422,7 +401,7 @@ mod guest {
                         disk_window(self.window()).made > 0,
                         "no DAX fault on a shared mapping"
                     );
-                    if !xfs {
+                    if trims {
                         write_and_trim_ext4();
                     }
                     fs::File::open(MNT).unwrap().sync_all().unwrap();
@@ -430,21 +409,21 @@ mod guest {
                     crate::guest_init::crash();
                 }
                 "read" => {
-                    if !xfs {
-                        mount(c"ext4", "");
-                        umount();
-                        run("e2fsck", &["-f", "-n", DEVICE]);
-                    }
+                    mount(c"ext4", "");
+                    umount();
+                    run("e2fsck", &["-f", "-n", DEVICE]);
                     mount_dax();
                     assert_eq!(fs::read(WRITTEN).unwrap(), pattern(0x5a), "{WRITTEN}");
                     assert_eq!(fs::read(MAPPED).unwrap(), pattern(0xa5), "{MAPPED}");
                     assert!(is_dax(WRITTEN) && is_dax(MAPPED), "the files, mounted again, DAX");
                     assert_eq!(disk_window(self.window()).made, 0, "reads built struct pages");
-                    if !xfs {
-                        verify_ext4();
-                    }
                     let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
-                    oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
+                    if trims {
+                        verify_ext4();
+                        oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
+                    } else {
+                        oracle.verify_nothing_freed("dax-disk-read-umounted", MNT);
+                    }
                     oracle.finish();
                     println!("OK");
                 }

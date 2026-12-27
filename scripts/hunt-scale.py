@@ -90,8 +90,8 @@ SCALES = {
         "unkernel": {
             "abi_secs": 30,
             "hostile_ops": 10_000,
-            "xfs_seeds": 4,
-            "xfs_ops": 200,
+            "ext4_seeds": 4,
+            "ext4_ops": 200,
             "crash_rounds": 6,
             "corrupt_cases": 48,
             "gofer_rounds": 3,
@@ -111,8 +111,8 @@ SCALES = {
         "unkernel": {
             "abi_secs": 300,
             "hostile_ops": 50_000,
-            "xfs_seeds": 12,
-            "xfs_ops": 300,
+            "ext4_seeds": 12,
+            "ext4_ops": 300,
             "crash_rounds": 20,
             "corrupt_cases": 160,
             "gofer_rounds": 10,
@@ -132,8 +132,8 @@ SCALES = {
         "unkernel": {
             "abi_secs": 3,
             "hostile_ops": 1_000,
-            "xfs_seeds": 1,
-            "xfs_ops": 50,
+            "ext4_seeds": 1,
+            "ext4_ops": 50,
             "crash_rounds": 2,
             "corrupt_cases": 8,
             "gofer_rounds": 1,
@@ -202,8 +202,8 @@ def plan(name, night):
             "seed": seed,
             "abi_secs": unkernel["abi_secs"],
             "hostile_ops": unkernel["hostile_ops"],
-            "xfs_seeds": unkernel["xfs_seeds"],
-            "xfs_ops": unkernel["xfs_ops"],
+            "ext4_seeds": unkernel["ext4_seeds"],
+            "ext4_ops": unkernel["ext4_ops"],
             "crash_rounds": unkernel["crash_rounds"],
             "corrupt_cases": unkernel["corrupt_cases"],
             "gofer_rounds": unkernel["gofer_rounds"],
@@ -458,7 +458,7 @@ def table(planned):
         ("F_DISK shadow fuzz", f"{fdisk['seeds']} seeds of {fdisk['ops']} ops x "
                                f"{len(fdisk['shards'])} shards"),
         ("proptest", f"{proptest['cases']:,} cases a test, from seed {proptest['seed']}"),
-        ("unkernel torture", f"ABI {unkernel['abi_secs']} s, {unkernel['xfs_seeds']} XFS seeds, "
+        ("unkernel torture", f"ABI {unkernel['abi_secs']} s, {unkernel['ext4_seeds']} ext4 seeds, "
                              f"{unkernel['crash_rounds']} crashes, {unkernel['corrupt_cases']} "
                              f"corrupt images, {unkernel['gofer_rounds']} gofer rounds"),
     ]

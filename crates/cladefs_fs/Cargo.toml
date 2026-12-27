@@ -13,7 +13,6 @@ tests-kms = ["testing", "cladefs_core/tests-kms"]
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 base32_id.workspace = true
 bitflags.workspace = true
 block_device.workspace = true
@@ -21,6 +20,7 @@ bucket_cell.workspace = true
 cladefs_core.workspace = true
 confine.workspace = true
 event-listener.workspace = true
+ext4_layout.workspace = true
 extent_frame.workspace = true
 fail = "0.5.1"
 flate2.workspace = true

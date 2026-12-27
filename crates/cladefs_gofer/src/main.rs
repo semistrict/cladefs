@@ -5,14 +5,14 @@
 //! `cladefs-gofer`: per-sandbox gVisor LISAFS/flipcall gofer (board 16864).
 //!
 //! Two operating modes:
-//! 1. **Cladefs XFS cell via `unkernel` + `cladefsd` VM socket:**
+//! 1. **Cladefs ext4 cell via `unkernel` + `cladefsd` VM socket:**
 //!    `cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel CLADEFS_UNKERNEL_DAX [--memory-mib N] [--cpus N] [--read-only] (--listen UNIX_SOCK | --io-fd FD)`,
 //!    whose helper's kernel runs `cladefs-guest lisafsd`, fused into it.
 //! 2. **Direct host directory (for testing gVisor LISAFS/flipcall interop without `unkernel`):**
 //!    `cladefs-gofer --root DIR --unconfined [--read-only] (--listen UNIX_SOCK | --io-fd FD)`
 //!
 //! It parses what a tenant controls (LISAFS from its client, and from `cladefs-lisafsd` in a guest
-//! a crafted XFS can take over; `FIEMAP` maps that drive its DAX reads), so it confines itself
+//! a crafted ext4 can take over; `FIEMAP` maps that drive its DAX reads), so it confines itself
 //! (board 17799): first it closes every descriptor it was handed but `--io-fd`; once its endpoint
 //! is open and its helper spawned, before its guest mounts the tenant's disk, it holds every
 //! thread of itself to `confine::Role::Gofer`, and fails hard if it can't. `--unconfined` is for a test or a debugging session alone, and says so;
@@ -228,7 +228,7 @@ fn main() {
     let starting = match GoferVm::spawn_external(&vm_socket, cell, &cfg) {
         Ok(starting) => starting,
         Err(err) => {
-            eprintln!("cladefs-gofer: starting unkernel XFS gofer: {err:#}");
+            eprintln!("cladefs-gofer: starting the unkernel guest: {err:#}");
             std::process::exit(1);
         }
     };
@@ -258,7 +258,7 @@ fn main() {
     let gofer_vm = match starting.ready() {
         Ok(vm) => vm,
         Err(err) => {
-            eprintln!("cladefs-gofer: starting unkernel XFS gofer: {err:#}");
+            eprintln!("cladefs-gofer: starting the unkernel guest: {err:#}");
             std::process::exit(1);
         }
     };

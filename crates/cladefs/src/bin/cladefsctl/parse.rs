@@ -174,7 +174,7 @@ fn usage() -> anyhow::Error {
      CAPACITY TENANT/CELL [TOKEN] | \
      cladefsctl place TENANT/CELL TOKEN | \
      cladefsctl sync TENANT/CELL | \
-     cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
+     cladefsctl import [--fs ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
      cladefsctl fork [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
      cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
@@ -191,13 +191,6 @@ fn usage() -> anyhow::Error {
      [--headroom SPEC|none] [--dirty-budget BYTES|none] \
      [--placement read_write|drain|read_only] | \
      cladefsctl set-peers [--bucket URL] [ADDRESS...] | \
-     cladefsctl migrate-ephemeral TENANT/CELL PEER | \
-     cladefsctl hand-over-ephemeral TENANT/CELL | \
-     cladefsctl wait-ephemeral-hand-over [--migration ID] TENANT/CELL | \
-     cladefsctl abort-ephemeral-migration TENANT/CELL | \
-     cladefsctl prepare-promote-ephemeral [--token TOKEN] TENANT/CELL | \
-     cladefsctl promote-ephemeral [--token TOKEN] TENANT/CELL | \
-     cladefsctl abort-promote-ephemeral TENANT/CELL | \
      cladefsctl memory-limit [--tenant TENANT] BYTES|none | \
      cladefsctl memory-weight TENANT WEIGHT | \
      cladefsctl in-flight [--tenant TENANT] BYTES|default | \
@@ -346,42 +339,6 @@ pub(super) enum Command {
     SetPeers {
         bucket: Option<String>,
         addresses: Vec<String>,
-    },
-    /// cladefs: an ephemeral cell's live migration begun, to `peer` (board 8585, hotbed
-    /// question 547).
-    Migrate {
-        cell: cladefs::CellId,
-        peer: String,
-    },
-    /// cladefs: an ephemeral cell migrating handed over to its target (board 8585).
-    HandOver {
-        cell: cladefs::CellId,
-    },
-    /// cladefs: waits on the target daemon until an incoming hand-over of `cell` is accepted
-    /// or fails (`WaitHandOver`).
-    WaitHandOver {
-        cell: cladefs::CellId,
-        migration: u64,
-    },
-    /// cladefs: a cell's migration ended (board 8577).
-    AbortMigration {
-        cell: cladefs::CellId,
-    },
-    /// cladefs: begins background pre-copy promotion of an ephemeral disk cell into its home
-    /// bucket (board 14975).
-    PreparePromote {
-        cell: cladefs::CellId,
-        token: u64,
-    },
-    /// cladefs: promotes a quiesced ephemeral disk cell into its home bucket (board 14975).
-    Promote {
-        cell: cladefs::CellId,
-        token: u64,
-    },
-    /// cladefs: cancels an in-progress pre-copy promotion of an ephemeral disk cell
-    /// (board 14975).
-    AbortPromote {
-        cell: cladefs::CellId,
     },
     /// cladefs: a tenant's memory limited, or every tenant's without one, or lifted without
     /// `bytes` (board 8585).
@@ -609,7 +566,7 @@ impl Command {
             ["import", ref rest @ ..] => {
                 use cladefs::cladefsd::control::proto::ImportFilesystem;
                 let mut t = bucket_cell::layout::DEFAULT_TENANT;
-                let mut filesystem = ImportFilesystem::Xfs;
+                let mut filesystem = ImportFilesystem::Ext4;
                 let mut make_version = false;
                 let mut ephemeral = false;
                 let mut r = rest;
@@ -625,7 +582,7 @@ impl Command {
                                 "xfs" => ImportFilesystem::Xfs,
                                 "raw" => ImportFilesystem::Raw,
                                 _ => {
-                                    bail!("unknown --fs {given:?} (expected xfs, ext4, or raw)")
+                                    bail!("unknown --fs {given:?} (expected ext4, xfs, or raw)")
                                 }
                             };
                             tail
@@ -740,29 +697,6 @@ impl Command {
                 bucket: None,
                 addresses: addresses.iter().map(|&address| address.into()).collect(),
             },
-            ["migrate-ephemeral", cell, peer] => {
-                Self::Migrate { cell: parse_cell(cell)?, peer: peer.to_owned() }
-            }
-            ["hand-over-ephemeral", cell] => Self::HandOver { cell: parse_cell(cell)? },
-            ["wait-ephemeral-hand-over", cell] => {
-                Self::WaitHandOver { cell: parse_cell(cell)?, migration: 0 }
-            }
-            ["wait-ephemeral-hand-over", "--migration", migration, cell] => Self::WaitHandOver {
-                cell: parse_cell(cell)?,
-                migration: number("MIGRATION", migration)?,
-            },
-            ["abort-ephemeral-migration", cell] => Self::AbortMigration { cell: parse_cell(cell)? },
-            ["prepare-promote-ephemeral", cell] => {
-                Self::PreparePromote { cell: parse_cell(cell)?, token: 0 }
-            }
-            ["prepare-promote-ephemeral", "--token", token, cell] => {
-                Self::PreparePromote { cell: parse_cell(cell)?, token: number("TOKEN", token)? }
-            }
-            ["promote-ephemeral", cell] => Self::Promote { cell: parse_cell(cell)?, token: 0 },
-            ["promote-ephemeral", "--token", token, cell] => {
-                Self::Promote { cell: parse_cell(cell)?, token: number("TOKEN", token)? }
-            }
-            ["abort-promote-ephemeral", cell] => Self::AbortPromote { cell: parse_cell(cell)? },
             ["memory-limit", ref rest @ ..] => {
                 let (tenant, bytes) = of_tenant(rest)?;
                 Self::MemoryLimit { tenant, bytes: bytes_or(bytes, "none")? }

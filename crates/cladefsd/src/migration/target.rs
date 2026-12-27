@@ -21,11 +21,11 @@ const MAX_MIGRATION_BYTES: u64 = 64 << 30;
 const NAME_MOST: usize = 255 - 1 - ".migrating-".len() - 16;
 
 /// How many cells currently hold a target-side `Taking` serialization guard.
-pub(super) fn being_taken(daemon: &Daemon) -> usize {
+pub(crate) fn being_taken(daemon: &Daemon) -> usize {
     daemon.migrations.taking.lock().unwrap().len()
 }
 
-/// Per-cell serialization guard for handover receive/abort, promotion, and deletion.
+/// Per-cell serialization guard for handover receive/abort and deletion.
 pub(crate) struct Taking {
     daemon: Arc<Daemon>,
     child: CellId,

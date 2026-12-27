@@ -963,7 +963,6 @@ name = "cladefs_fs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base32_id",
  "bitflags 2.13.2",
  "block_device",
@@ -971,6 +970,7 @@ dependencies = [
  "cladefs_core",
  "confine",
  "event-listener",
+ "ext4_layout",
  "extent_device",
  "extent_frame",
  "fail",
@@ -1004,7 +1004,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-task",
- "async-trait",
  "bucket_cell",
  "cladefs_core",
  "event-listener",
@@ -1408,11 +1407,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4_layout"
+version = "0.1.0"
+
+[[package]]
 name = "extent_device"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitflags 2.13.2",
  "event-listener",
  "formats",
@@ -3941,6 +3943,7 @@ dependencies = [
  "base32_id",
  "bucket_cell",
  "cladefs",
+ "ext4_layout",
  "extent_frame",
  "extent_keys",
  "futures",

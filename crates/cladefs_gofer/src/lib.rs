@@ -8,7 +8,7 @@
 //! - Connects to `cladefsd`'s existing tenant VM socket via `cladefs_wire::CellClient` and
 //!   [`external_dax::ExternalDaxDisk`] (zero changes to `cladefsd`, zero `unkernel` inside
 //!   `cladefsd`).
-//! - Boots `unkernel` (`unkernel_host::UnkernelVm`), mounts the XFS cell on `/dev/kwdax0`, and
+//! - Boots `unkernel` (`unkernel_host::UnkernelVm`), mounts the ext4 cell on `/dev/kwdax0`, and
 //!   launches `cladefs-lisafsd` inside the guest over `AF_VSOCK` ([`runtime::GoferVm`]).
 //! - Serves upstream gVisor's LISAFS Unix-socket + `flipcall` shared-memory channel protocol
 //!   directly to gVisor's Sentry ([`flipcall`], [`transport`]).

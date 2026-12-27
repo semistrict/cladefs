@@ -634,7 +634,7 @@ impl JournalPlan {
                         0,
                         &[blocks],
                         options,
-                        on_durable.take(),
+                        extent_device::for_call(on_durable.take()),
                     )
                     .await
             } else {
@@ -644,7 +644,7 @@ impl JournalPlan {
                         0,
                         &[blocks, &self.data[..]],
                         options,
-                        on_durable.take(),
+                        extent_device::for_call(on_durable.take()),
                     )
                     .await
             };
@@ -665,7 +665,7 @@ impl JournalPlan {
                     0,
                     &[&self.data[..]],
                     options,
-                    on_durable.take(),
+                    extent_device::for_call(on_durable.take()),
                 )
                 .await;
             return written

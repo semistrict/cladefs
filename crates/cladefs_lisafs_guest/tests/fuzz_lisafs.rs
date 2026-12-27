@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Coverage-guided fuzz tests for the LISAFS wire codec, superblock parser, and stateful server.
+//! Coverage-guided fuzz tests for the LISAFS wire codec and stateful server.
 
 use cladefs_lisafs_guest::wire::{
     self, CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, CreateCommon, Cursor, Dirent64,
@@ -16,10 +16,6 @@ use cladefs_lisafs_guest::wire::{
     MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, MessageLimit, MountResp,
     SOCK_HEADER_LEN, STATX_BASIC_STATS, STATX_MODE, STATX_SIZE, SetStatReq, SetStatResp,
     ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx, StatxTimestamp, Writer,
-};
-use cladefs_lisafs_guest::{
-    EXT4_FEATURE_INCOMPAT_64BIT, EXT4_SUPER_MAGIC, compute_ext4_growfs_target_blocks,
-    compute_growfs_target_blocks, parse_ext4_superblock_geometry,
 };
 use fuzz_engine::{FuzzConfig, InputCursor};
 use std::time::Duration;
@@ -121,28 +117,11 @@ fn wire_seeds() -> Vec<Vec<u8>> {
     w.fd_array(&[1, 2, 3, 4]).expect("fd array seed");
     seeds.push(w.into_vec());
 
-    // Valid 1024-byte ext4 superblock seed (both 32-bit and 64-bit variants).
-    let mut sb = vec![0u8; 1025];
-    sb[0] = 6;
-    sb[1 + 0x38..1 + 0x3a].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
-    sb[1 + 0x18..1 + 0x1c].copy_from_slice(&2u32.to_le_bytes());
-    sb[1 + 0x04..1 + 0x08].copy_from_slice(&8192u32.to_le_bytes());
-    sb[1 + 0x60..1 + 0x64].copy_from_slice(&EXT4_FEATURE_INCOMPAT_64BIT.to_le_bytes());
-    sb[1 + 0x150..1 + 0x154].copy_from_slice(&1u32.to_le_bytes());
-    seeds.push(sb);
-
     seeds
 }
 
 fn wire_dictionary() -> Vec<Vec<u8>> {
-    let mut dict = vec![
-        EXT4_SUPER_MAGIC.to_le_bytes().to_vec(),
-        EXT4_FEATURE_INCOMPAT_64BIT.to_le_bytes().to_vec(),
-        b"..".to_vec(),
-        b".".to_vec(),
-        b"/".to_vec(),
-        vec![0],
-    ];
+    let mut dict = vec![b"..".to_vec(), b".".to_vec(), b"/".to_vec(), vec![0]];
     for &mid in &[
         MID_ERROR,
         MID_MOUNT,
@@ -185,7 +164,7 @@ fn wire_dictionary() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn fuzz_lisafs_wire_and_superblock() {
+fn fuzz_lisafs_wire() {
     let cfg = FuzzConfig::new("cladefs_lisafs_wire")
         .max_len(16 * 1024)
         .heap_limit_bytes(32 * 1024 * 1024)
@@ -216,7 +195,7 @@ fn fuzz_lisafs_wire_and_superblock() {
         }
 
         // Dispatch by selector across every LISAFS wire type and roundtrip-verify every `Ok`.
-        match selector % 12 {
+        match selector % 10 {
             0 => {
                 if let Ok(v) = MountResp::decode(&mut Cursor::new(payload)) {
                     let mut w = Writer::new();
@@ -282,12 +261,6 @@ fn fuzz_lisafs_wire_and_superblock() {
                 }
             }
             6 => {
-                if let Ok((bs, blocks)) = parse_ext4_superblock_geometry(payload) {
-                    assert!(bs.is_power_of_two() && (1024..=65_536).contains(&bs));
-                    assert!(blocks > 0);
-                }
-            }
-            7 => {
                 if let Ok(v) = Statx::decode(&mut Cursor::new(payload)) {
                     let mut w = Writer::new();
                     v.encode(&mut w);
@@ -299,7 +272,7 @@ fn fuzz_lisafs_wire_and_superblock() {
                     assert_eq!(Inode::decode(&mut Cursor::new(w.as_slice())).unwrap(), v);
                 }
             }
-            8 => {
+            7 => {
                 if let Ok(v) = CreateCommon::decode(&mut Cursor::new(payload)) {
                     let mut w = Writer::new();
                     v.encode(&mut w);
@@ -311,7 +284,7 @@ fn fuzz_lisafs_wire_and_superblock() {
                     assert_eq!(StatFs::decode(&mut Cursor::new(w.as_slice())).unwrap(), v);
                 }
             }
-            9 => {
+            8 => {
                 if let Ok(v) = ChannelResp::decode(&mut Cursor::new(payload)) {
                     let mut w = Writer::new();
                     v.encode(&mut w);
@@ -323,7 +296,7 @@ fn fuzz_lisafs_wire_and_superblock() {
                     assert_eq!(ErrorResp::decode(&mut Cursor::new(w.as_slice())).unwrap(), v);
                 }
             }
-            10 => {
+            _ => {
                 if let Ok(v) = ShmInitReq::decode(&mut Cursor::new(payload)) {
                     let mut w = Writer::new();
                     v.encode(&mut w);
@@ -339,15 +312,6 @@ fn fuzz_lisafs_wire_and_superblock() {
                     v.encode(&mut w);
                     assert_eq!(ShmIoReq::decode(&mut Cursor::new(w.as_slice())).unwrap(), v);
                 }
-            }
-            _ => {
-                let mut c = InputCursor::new(payload);
-                let dev_bytes = c.u64();
-                let blocksize = c.u32();
-                let datablocks = c.u64();
-                let agblocks = c.u32();
-                let _xfs = compute_growfs_target_blocks(dev_bytes, blocksize, datablocks, agblocks);
-                let _ext4 = compute_ext4_growfs_target_blocks(dev_bytes, blocksize, datablocks);
             }
         }
     });
