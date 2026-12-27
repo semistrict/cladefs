@@ -170,11 +170,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             mut moving: CellMove,
             cells: &[cladefs::CellId],
         ) -> anyhow::Result<()> {
-            let errno = |err: &anyhow::Error| err.downcast_ref::<cladefs::Error>()?.errno();
             // Closing still, just after its VM's process ended.
             let deadline = Instant::now() + Duration::from_secs(30);
             while let Err(err) = self.ctrl.call(async |c| moving.start(c).await) {
-                if errno(&err) != Some(cladefs::Errno::EBUSY) || Instant::now() >= deadline {
+                if err.errno() != Some(cladefs::Errno::EBUSY) || Instant::now() >= deadline {
                     return Err(err).context(format!("offering {cells:?}"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -185,7 +184,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             // Their source has none left to take back, and drops what it has of them.
             let kept = self.ctrl.call(async |c| moving.abort(c).await);
             ensure!(
-                kept.as_ref().is_err_and(|err| errno(err) == Some(cladefs::Errno::EEXIST)),
+                kept.as_ref().is_err_and(|err| err.errno() == Some(cladefs::Errno::EEXIST)),
                 "{cells:?}, moved, are their source's still: {kept:?}"
             );
             for &cladefs::CellId { tenant, id: cell } in cells {
