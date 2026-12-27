@@ -2,15 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: how many cells a host holds (board 5581, board 5583): VMs booted or restored on XFS
+//! cladefs: how many cells a host holds (board 5581, board 5583): VMs booted or restored on ext4
 //! `F_DISK` DAX forks of one imported Alpine base, added until a limit is reached, and the count
 //! reported.
 //!
 //! One extent daemon, its memory governed as production's (TASK-358), imports a minimal Alpine
-//! image + guest agent as a versioned `Kind::Disk` XFS base (`ImportFilesystem::Xfs`). Each cell is
+//! image + guest agent as a versioned `Kind::Disk` ext4 base (`ImportFilesystem::Ext4`). Each cell is
 //! a Firecracker VM of `CLADEFS_CELLS_VCPUS` (default 1) vCPU(s), `CLADEFS_CELLS_VM_MIB` MiB
-//! (default 256) RAM, and a `CLADEFS_CELLS_WINDOW_MIB` MiB (default 1024) XFS-DAX root on
-//! `/dev/vext0` (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait`), placed in its own
+//! (default 256) RAM, and a `CLADEFS_CELLS_WINDOW_MIB` MiB (default 1024) ext4-DAX root on
+//! `/dev/vext0` (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rootwait`), placed in its own
 //! cgroup v2 leaf with `virtio-balloon` free-page reporting enabled.
 //!
 //! Each guest runs its probes once (warming its working set), reports readiness over vsock, and
@@ -41,7 +41,7 @@
 //!
 //! In `cells-per-host-dax-zygote` (board 7084), only one zygote VM boots on a fork of the base,
 //! warms its probes, signals `"ready-to-snap"`, and is paused and snapshotted via `persist_memory`
-//! (atomically committing dirty XFS-DAX pages into a disk version alongside the memory cell
+//! (atomically committing dirty ext4-DAX pages into a disk version alongside the memory cell
 //! version). Each VM of the ramp restores that snapshot with a forked memory cell (`Mappings`
 //! backend) and forked root disk version (`path_on_host: "0/0"`).
 
@@ -144,7 +144,7 @@ mod host {
         vcpus: u8,
         /// Guest RAM per VM, in MiB.
         vm_mib: u32,
-        /// XFS-DAX root capacity and pmem window size, in bytes (2 MiB aligned).
+        /// ext4-DAX root capacity and pmem window size, in bytes (2 MiB aligned).
         window: u64,
         /// Maximum VMs added per step.
         step: usize,
@@ -170,9 +170,8 @@ mod host {
             };
             let window_mib = count("CLADEFS_CELLS_WINDOW_MIB", 1024)?;
             ensure!(
-                window_mib >= 320 && window_mib.is_multiple_of(2),
-                "CLADEFS_CELLS_WINDOW_MIB must be an even MiB value >= 320 (XFS minimum), got \
-                 {window_mib}"
+                window_mib > 0 && window_mib.is_multiple_of(2),
+                "CLADEFS_CELLS_WINDOW_MIB must be an even MiB value, got {window_mib}"
             );
             let window = window_mib.checked_mul(MIB).with_context(|| {
                 format!("CLADEFS_CELLS_WINDOW_MIB={window_mib} overflows u64 bytes")
@@ -685,7 +684,7 @@ mod host {
             machine.memory_backend(&self.socket);
             machine.cell_id_served("root", fork, self.settings.window, 0, &self.socket);
             machine.disk_window(self.settings.window);
-            machine.xfs_dax_root();
+            machine.disk_root();
             machine.vsock(&listening.uds);
             let firecracker = machine
                 .spawn_api(&self.root, &self.test_setup.test_case, &name, &Vm::api_socket(&name))
@@ -934,7 +933,7 @@ mod host {
                         image: control_path(&layout),
                         reference: "cladefs/cells:1".into(),
                         tenant: 0,
-                        filesystem: ImportFilesystem::Xfs.into(),
+                        filesystem: ImportFilesystem::Ext4.into(),
                         make_version: true,
                         ephemeral: false,
                     })
@@ -942,7 +941,7 @@ mod host {
             })?;
             ensure!(imported_resp.version != 0, "expected non-zero version from import_image");
             let base = cladefs::CellId { tenant: imported_resp.tenant, id: imported_resp.cell };
-            eprintln!("cells-per-host: imported the XFS base in {:.1?}", imported.elapsed());
+            eprintln!("cells-per-host: imported the ext4 base in {:.1?}", imported.elapsed());
             let memory = HostMemory::new(daemon.id(), metrics);
             let mut host = Host {
                 test_setup,
@@ -1423,7 +1422,7 @@ mod guest {
     /// How many rounds go between guest `memory` reports (one per default 10 s window).
     const MEMORY_ROUNDS: u64 = 10;
 
-    /// Per-VM file overwritten and fsynced each second on the XFS-DAX fork root.
+    /// Per-VM file overwritten and fsynced each second on the ext4-DAX fork root.
     const PROBED: &str = "/var/cells-probe";
 
     struct Probes {
@@ -1471,7 +1470,7 @@ mod guest {
     }
 
     /// Signals readiness for snapshot without `FIFREEZE`: `persist_memory` atomically commits dirty
-    /// XFS-DAX disk pages alongside guest RAM while Firecracker is paused. Waits on the vsock
+    /// ext4-DAX disk pages alongside guest RAM while Firecracker is paused. Waits on the vsock
     /// connection, which Firecracker resets on snapshot restore, returning the restore instant.
     fn be_the_zygote() -> Instant {
         let mut host = connect();

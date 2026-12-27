@@ -15,17 +15,17 @@
 //!   lock's traffic, each transaction still committed, at commit phase two). The VFS refuses WAL
 //!   (its log would be memory) and keeps its journals in memory: each transaction is one commit
 //!   of the cell, whatever `synchronous` says.
-//! - **in a VM**: a Firecracker VM on a disk cell (`F_DISK`), which it formats XFS and mounts
+//! - **in a VM**: a Firecracker VM on a disk cell (`F_DISK`), which it formats ext4 and mounts
 //!   `dax=always`, running SQLite's unix VFS there: `vm-delete-full` (rollback journal,
 //!   `synchronous=FULL`), `vm-wal-full` (WAL, `synchronous=FULL`), and `vm-wal-normal` (WAL,
 //!   durable at checkpoints only: no commit is).
 //!
 //! Every configuration but `vm-wal-normal` makes each commit durable as cladefs makes a commit
-//! durable, a cell's commit: the direct ones through the VFS, the VM's through XFS's fsync, the
+//! durable, a cell's commit: the direct ones through the VFS, the VM's through ext4's fsync, the
 //! disk's flush.
 //! Both sides print their rows of `sqlite_workloads`'s table on standard output, the guest's
 //! through the console, and the case reports them, a comparison under them; and, with
-//! CLADEFS_BENCH_RESULTS, writes them there (`bench-sqlite-xfs-dax-disk.json`). A measurement, in
+//! CLADEFS_BENCH_RESULTS, writes them there (`bench-sqlite-ext4-dax-disk.json`). A measurement, in
 //! no suite: CLADEFS_SQLITE_SCALE multiplies the workloads' counts (1).
 
 use macros::{guest, host};
@@ -47,7 +47,7 @@ const DIRECT: &[(&str, &str)] = &[
     ),
 ];
 
-/// The VM's configurations, on XFS with DAX: each its name and its pragmas.
+/// The VM's configurations, on ext4 with DAX: each its name and its pragmas.
 #[cfg_attr(feature = "host", allow(dead_code))]
 const IN_VM: &[(&str, &str)] = &[
     ("vm-delete-full", "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL"),
@@ -55,7 +55,7 @@ const IN_VM: &[(&str, &str)] = &[
     ("vm-wal-normal", "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL"),
 ];
 
-/// The VM's disk, its DAX window: room for every configuration's database, and XFS's log.
+/// The VM's disk, its DAX window: room for every configuration's database, and ext4's journal.
 const WINDOW: u64 = 4 << 30;
 
 /// The workloads' scale.
@@ -103,7 +103,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs
+RUN apk add --no-cache e2fsprogs
 ";
 
     /// `sqlite_cladefs_grant`, as include/sqlite_cladefs.h declares it.
@@ -321,8 +321,8 @@ mod guest {
     impl Test for TestSqlite {
         fn in_guest(self: Box<Self>) {
             wait_for_disk(WINDOW);
-            mkfs(FsKind::Xfs);
-            mount_dax(FsKind::Xfs);
+            mkfs(FsKind::Ext4);
+            mount_dax(FsKind::Ext4);
             for &(config, pragmas) in IN_VM {
                 let dir = format!("{MNT}/{config}");
                 std::fs::create_dir_all(&dir).unwrap();

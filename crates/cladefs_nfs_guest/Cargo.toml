@@ -12,6 +12,7 @@ publish = false
 
 
 [dependencies]
+guest_disk.workspace = true
 libc.workspace = true
 
 [dev-dependencies]

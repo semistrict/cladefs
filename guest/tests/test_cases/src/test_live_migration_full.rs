@@ -10,7 +10,7 @@
 //!    - Cold-boots a VM on daemon A using `initrd_path` (zero virtio-blk drives), an **ephemeral**
 //!      standalone `Kind::Memory` cell served via `ServeMemory` (`Mappings`), an **ephemeral**
 //!      standalone `Kind::Disk` cell (`cladefs:rootfs`, `stream: {port, listener}` + DAX window,
-//!      XFS `-o dax=always`), `vsock`, `virtio-net` (when host permits TAP creation), and the
+//!      ext4 `-o dax`), `vsock`, `virtio-net` (when host permits TAP creation), and the
 //!      `T2A` custom CPU template (`cpu-config`) on AMD x86_64.
 //!    - **Hop 1 (daemon A -> daemon B):** `PreCopyCellHandover` of both cells while Firecracker is
 //!      running, whose guest goes on to mutate RAM & DAX files; the cutover pauses it, runs
@@ -20,7 +20,7 @@
 //!      `ServeMemory` of the memory cell and `PUT /snapshot/load` (`vsock_override`,
 //!      `network_overrides`, `cladefs_overrides` with `stream`, `clock_realtime: true`) -> resumes.
 //!    - **Hop 2 (daemon B -> daemon C):** the same again, of cells that were handed over before, and
-//!      verifies all guest RAM buffers, DAX files, `eth0` (when attached), and `xfs_repair -n`.
+//!      verifies all guest RAM buffers, DAX files, `eth0` (when attached), and `e2fsck -f -n`.
 //!
 //! 2. **`live-migration-oversized-ram`**:
 //!    - Cold-boots a VM with `initrd_path`, ephemeral `ServeMemory` (`Mappings`), `T2A` on x86_64,
@@ -67,7 +67,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
+RUN apk add --no-cache e2fsprogs util-linux
 ";
 
     const RAM_MIB: u32 = 512;
@@ -935,34 +935,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::crash_harness::FsKind;
+    use crate::crash_harness::guest::{fsck, mkfs, mount_dax, umount};
+    use crate::guest_dax::run;
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Write};
     use std::os::fd::FromRawFd;
-    use std::process::Command;
     use std::time::{Duration, Instant};
-
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt";
-
-    fn run(cmd: &str, args: &[&str]) {
-        let out = Command::new(cmd).args(args).output().unwrap_or_else(|e| panic!("{cmd}: {e}"));
-        assert!(
-            out.status.success(),
-            "{cmd} {args:?} failed ({}): stdout={} stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
-    }
-
-    fn mount_xfs() {
-        fs::create_dir_all(MNT).unwrap();
-        run("mount", &["-t", "xfs", "-o", "dax=always", DEVICE, MNT]);
-    }
-
-    fn umount() {
-        run("umount", &[MNT]);
-    }
 
     fn write_file(path: &str, data: &[u8], sync: bool) {
         let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(path).unwrap();
@@ -1076,14 +1055,14 @@ mod guest {
             run("ip", &["link", "set", "eth0", "up"]);
             udp_echo(&host_ip, host_port, "ping-hop0");
 
-            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
-            mount_xfs();
+            mkfs(FsKind::Ext4);
+            mount_dax(FsKind::Ext4);
 
             // Keep live heap buffers across all 3 hosts to verify guest RAM (both pre-copy and
             // cutover deltas) survives two full live-migration hops!
             let ram_boot = pattern(4 * MIB as usize, 0x11);
             let file_boot = pattern(2 * MIB as usize, 0x22);
-            write_file("/mnt/boot-file", &file_boot, true);
+            write_file("/mnt/disk/boot-file", &file_boot, true);
 
             let stream = connect_host(MULTI_PORT);
             let (cmd, stream) = hand_off(MULTI_PORT, stream, "hop0-ready");
@@ -1093,8 +1072,8 @@ mod guest {
             let ram_hop1 = pattern(4 * MIB as usize, 0x33);
             let file_hop1 = pattern(2 * MIB as usize, 0x44);
             let file_hop1_dirty = pattern(MIB as usize, 0x55);
-            write_file("/mnt/hop1-synced", &file_hop1, true);
-            write_file("/mnt/hop1-dirty", &file_hop1_dirty, false);
+            write_file("/mnt/disk/hop1-synced", &file_hop1, true);
+            write_file("/mnt/disk/hop1-dirty", &file_hop1_dirty, false);
 
             // Cutover 1 -> now running on node B!
             let (who, stream) = hand_off(MULTI_PORT, stream, "hop1-cutover-ready");
@@ -1103,9 +1082,9 @@ mod guest {
             udp_echo(&host_ip, host_port, "ping-hop1");
             assert_eq!(ram_boot, pattern(4 * MIB as usize, 0x11), "ram_boot corrupted on hop 1");
             assert_eq!(ram_hop1, pattern(4 * MIB as usize, 0x33), "ram_hop1 corrupted on hop 1");
-            verify_file("/mnt/boot-file", &file_boot);
-            verify_file("/mnt/hop1-synced", &file_hop1);
-            verify_file("/mnt/hop1-dirty", &file_hop1_dirty);
+            verify_file("/mnt/disk/boot-file", &file_boot);
+            verify_file("/mnt/disk/hop1-synced", &file_hop1);
+            verify_file("/mnt/disk/hop1-dirty", &file_hop1_dirty);
 
             // Notify node B verified, wait for hop 2 pre-copy resume.
             let (cmd2, stream) = hand_off(MULTI_PORT, stream, "hop1-verified");
@@ -1115,8 +1094,8 @@ mod guest {
             let ram_hop2 = pattern(4 * MIB as usize, 0x66);
             let file_hop2 = pattern(2 * MIB as usize, 0x77);
             let file_hop2_dirty = pattern(MIB as usize, 0x88);
-            write_file("/mnt/hop2-synced", &file_hop2, true);
-            write_file("/mnt/hop2-dirty", &file_hop2_dirty, false);
+            write_file("/mnt/disk/hop2-synced", &file_hop2, true);
+            write_file("/mnt/disk/hop2-dirty", &file_hop2_dirty, false);
 
             // Cutover 2 -> now running on node C!
             let (who2, mut stream) = hand_off(MULTI_PORT, stream, "hop2-cutover-ready");
@@ -1126,18 +1105,18 @@ mod guest {
             assert_eq!(ram_boot, pattern(4 * MIB as usize, 0x11), "ram_boot corrupted on hop 2");
             assert_eq!(ram_hop1, pattern(4 * MIB as usize, 0x33), "ram_hop1 corrupted on hop 2");
             assert_eq!(ram_hop2, pattern(4 * MIB as usize, 0x66), "ram_hop2 corrupted on hop 2");
-            verify_file("/mnt/boot-file", &file_boot);
-            verify_file("/mnt/hop1-synced", &file_hop1);
-            verify_file("/mnt/hop1-dirty", &file_hop1_dirty);
-            verify_file("/mnt/hop2-synced", &file_hop2);
-            verify_file("/mnt/hop2-dirty", &file_hop2_dirty);
+            verify_file("/mnt/disk/boot-file", &file_boot);
+            verify_file("/mnt/disk/hop1-synced", &file_hop1);
+            verify_file("/mnt/disk/hop1-dirty", &file_hop1_dirty);
+            verify_file("/mnt/disk/hop2-synced", &file_hop2);
+            verify_file("/mnt/disk/hop2-dirty", &file_hop2_dirty);
 
             let file_final = pattern(MIB as usize, 0x99);
-            write_file("/mnt/final-node-c", &file_final, true);
-            verify_file("/mnt/final-node-c", &file_final);
+            write_file("/mnt/disk/final-node-c", &file_final, true);
+            verify_file("/mnt/disk/final-node-c", &file_final);
 
             umount();
-            run("xfs_repair", &["-n", DEVICE]);
+            fsck(FsKind::Ext4);
             writeln!(stream, "done-hop2").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

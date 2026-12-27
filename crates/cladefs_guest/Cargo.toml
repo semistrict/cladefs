@@ -18,6 +18,7 @@ path = "src/main.rs"
 cladefs_9p_guest.workspace = true
 cladefs_lisafs_guest.workspace = true
 cladefs_nfs_guest.workspace = true
+guest_disk.workspace = true
 libc.workspace = true
 
 [lints]
