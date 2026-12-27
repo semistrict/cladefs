@@ -77,7 +77,7 @@ fn saves(ephemeral: bool) -> Vec<serde_json::Value> {
     let mut saved = Vec::new();
     for save in 0..SAVES {
         // Pages far apart, others each time: each in an extent that a later save rewrites.
-        let page = |n: u64| (n * 512 + save % 8) * ps;
+        let page = |n: u64| n * (RAM as u64 / 4) + save % 8 * ps;
         let runs: Vec<_> = (0..4).map(|n| page(n)..page(n) + ps).collect();
         let data = noise(save, ps as usize);
         let file = tempfile::tempfile().unwrap();
