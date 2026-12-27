@@ -31,7 +31,7 @@ const OTHER: u64 = 2;
 /// What the tests' hosts share: a bucket, its objects as object storage holds them, and a KMS,
 /// counting its calls, holding [`TENANT`]'s KEK: a [`LocalKms`], or another (board 2054). Its
 /// hosts run on the test's runtime.
-struct World<K: Kms = LocalKms> {
+pub(super) struct World<K: Kms = LocalKms> {
     objects: Arc<object_store::memory::InMemory>,
     bucket: Arc<ObjectBucket>,
     kms: Arc<Counted<K>>,
@@ -39,14 +39,14 @@ struct World<K: Kms = LocalKms> {
 }
 
 /// A host: its runtime, keys and all, and what its fetchers keep, whose keys are its runtime's.
-struct Host {
+pub(super) struct Host {
     runtime: Runtime,
     memory: Arc<Memory>,
     token: u64,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalKms::open(dir.path().join("kms")).unwrap();
         local.create(TENANT).unwrap();
@@ -63,7 +63,7 @@ impl<K: Kms> World<K> {
     }
 
     /// A host of placement `token`, its KMS this world's, unwrapping anew what it asks.
-    fn host(&self, token: u64) -> Host {
+    pub(super) fn host(&self, token: u64) -> Host {
         let memory = Memory::new();
         let kms: extent_keys::kms::Shared = self.kms.clone();
         let keys = keys::Host::new(keys::CachingKms::new(kms), memory.keys().clone());
@@ -149,7 +149,7 @@ async fn cancelled_deletion_preserves_close_upload() {
 
 /// A cell directory, made, of `cell`, of a cell several of these tests' cells share: none
 /// is the cell (doc-20), so that each opens.
-fn made(cell: CellId) -> MemDir {
+pub(super) fn made(cell: CellId) -> MemDir {
     let dir = MemDir::new();
     let description = Description { block_size: 4096, capacity: 1 << 30, cell };
     LocalCell::make(&dir, description, Some("memory:///encrypted"), None).unwrap();
@@ -167,7 +167,7 @@ async fn open_on<K: Kms>(
 
 /// The cell in `dir`, opened by `host` as [`open_on`] opens it, its uploader's options `options`
 /// but for its placement's token, `host`'s.
-async fn open_with<K: Kms>(
+pub(super) async fn open_with<K: Kms>(
     world: &World<K>,
     host: &Host,
     dir: &MemDir,
@@ -199,7 +199,7 @@ async fn open_with<K: Kms>(
 }
 
 /// Data that compresses not: from a xorshift generator seeded with `seed`.
-fn noise(seed: u64, len: usize) -> Vec<u8> {
+pub(super) fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..len)
         .map(|_| {
@@ -212,7 +212,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Writes `data` to `extent`, commits and waits for its upload ([`recorded`]).
-async fn written(
+pub(super) async fn written(
     cell: &LocalCell<MemDir>,
     uploader: &Uploader<MemDir>,
     extent: ExtentId,

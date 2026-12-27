@@ -320,7 +320,8 @@ The block device writes those blocks again in a flush of its own, which takes no
 That flush reads nothing, as the guest's own wait for it: it says what it lacks, which is read with nothing locked, and is tried again.
 The segments they were in are dead once that is acknowledged, as any whose extents are freed.
 So bytes are copied in one place, once, and an extent never moves: it is freed, or stays where it was written.
-A round writes no more than the cell uploaded of its own since the last, and nothing while the disk is under pressure: it doubles a cell's uploads at worst.
+The rounds write no more than the cell uploaded of its own, and nothing while the disk is under pressure: it doubles a cell's uploads at worst.
+It takes small segments only once its budget covers them all, or 8 MiB of them: a few cost more in tree nodes than they hold, and would use up what the others need.
 Extents inherited from a parent are not relocated.
 A cell with no block device open over it, such as one whose guest keeps its own tree, relocates nothing.
 

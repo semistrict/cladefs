@@ -12,8 +12,9 @@
 //!    `writer_keeps_recovery`), and deletes dead [`bucket_cell::layout::CellData`] objects when
 //!    inline cleanup is enabled.
 //! 2. Has the extents of its cell's sparse segments, under half live ([`LocalCell::sparse`]),
-//!    relocated, within a budget ([`Credit`]): no more bytes written than the cell uploaded of its
-//!    own since, and none while the cell's disk is under pressure.
+//!    relocated, and those of its small ones once it has many ([`LocalCell::coalescable_small`]),
+//!    within a budget ([`Credit`]): no more bytes written than the cell uploaded of its own, and
+//!    none while the cell's disk is under pressure.
 //!
 //! The cell copies nothing itself: an extent is all live to it, or freed, and only the block
 //! device over it knows which of an extent's blocks are live. So it asks the block device to empty
@@ -21,6 +22,7 @@
 //! flush, and frees them; and the segment they were in goes as any whose extents are freed does. A
 //! cell no block device takes requests of ([`LocalCell::relocations`]) relocates nothing.
 
+use crate::extents::Sparse;
 use crate::{Dir, Host, LocalCell};
 use bucket_cell::cleanup::{self, OriginKeep};
 use bucket_cell::fetch::{Budget, Limits, Priority, Slot};
@@ -401,10 +403,10 @@ fn pressed<D: Dir>(cell: &LocalCell<D>) -> bool {
 }
 
 /// Has the extents of `cell`'s sparse segments relocated, those with most dead bytes first, then
-/// those of its small ones, once it has many (board 16875), leaving alone the segments `pinned`
-/// says a kept state reads: [`REQUEST`] bytes of extents at a time, until it wrote `allowance` or
-/// the block device takes no more. Returns the bytes written.
-async fn relocate<D: Dir>(
+/// those of its small ones, once it has many (board 16875) and may write enough ([`worthwhile`]),
+/// leaving alone the segments `pinned` says a kept state reads: [`REQUEST`] bytes of extents at a
+/// time, until it wrote `allowance` or the block device takes no more. Returns the bytes written.
+pub(crate) async fn relocate<D: Dir>(
     cell: &LocalCell<D>,
     within: &Arc<Budget>,
     pinned: impl Fn(&str) -> bool,
@@ -427,21 +429,28 @@ async fn relocate<D: Dir>(
     if !ask(cell, within, &sparse, &mut spent).await {
         return Ok(spent.written);
     }
-    // Whole segments, smallest first, and two at least: one alone would become another as small.
-    let (mut together, mut segments, mut bytes) = (Vec::new(), 0, 0);
-    for segment in &small {
-        let extents = extents_of(&segment.key);
-        bytes += extents.iter().map(|(_, len)| len).sum::<u64>();
-        if bytes > spent.left() {
-            break;
-        }
-        segments += usize::from(!extents.is_empty());
-        together.extend(extents);
-    }
-    if segments >= 2 {
-        ask(cell, within, &together, &mut spent).await;
-    }
+    let small = worthwhile(&small, spent.left());
+    let small: Vec<_> = small.iter().flat_map(|segment| extents_of(&segment.key)).collect();
+    ask(cell, within, &small, &mut spent).await;
     Ok(spent.written)
+}
+
+/// Those of the segments `small`, smallest first, to relocate together with `left` bytes to write:
+/// as many as it covers, but none unless it covers them all, or a [`REQUEST`] of them, the credit
+/// kept for a later round. A few of them cost their nodes written again, several times what they hold
+/// if they are of a page or so, for no space freed; and each round doing so would leave no credit for
+/// the others, however dead.
+fn worthwhile(small: &[Sparse], left: u64) -> &[Sparse] {
+    let all: u64 = small.iter().map(|segment| segment.live).sum();
+    if left < all.min(REQUEST) {
+        return &[];
+    }
+    let mut bytes = 0;
+    let covered = small.iter().take_while(|segment| {
+        bytes += segment.live;
+        bytes <= left
+    });
+    &small[..covered.count()]
 }
 
 /// What a round wrote of what it may: more, if the last it asked for took more nodes than thought.
@@ -601,6 +610,18 @@ mod tests {
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();
         at
+    }
+
+    /// Small segments of more than a request are relocated once a round may write one, and as many
+    /// as it may write then: they are many once the versions that kept them are dropped.
+    #[test]
+    fn many_small_segments_are_relocated_as_far_as_a_round_may_write() {
+        let len = crate::extents::SMALL_SEGMENT_BYTES;
+        let small = vec![Sparse { key: String::new(), live: len, len }; 100];
+        assert_eq!(worthwhile(&small, REQUEST - 1).len(), 0);
+        assert_eq!(worthwhile(&small, REQUEST).len() as u64, REQUEST / len);
+        assert_eq!(worthwhile(&small, 3 * REQUEST + 1).len() as u64, 3 * REQUEST / len);
+        assert_eq!(worthwhile(&small, u64::MAX).len(), 100);
     }
 
     /// Rule `writer_lists_after`: inline cleanup must snapshot the writer's counted state BEFORE

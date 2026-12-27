@@ -87,6 +87,8 @@ mod ages;
 #[cfg(test)]
 mod encrypted;
 mod open;
+#[cfg(test)]
+mod relocating;
 mod runtime;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
