@@ -858,7 +858,7 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
 /// persistent cells, pinned `VersionReader`, GC, shred, and live SanCov edges.
 #[test]
 fn sim_corpus_reaches_all_modes_and_buggify_sites() {
-    let (report, covered_edges) = sim::replay_corpus_and_report();
+    let sim::Replayed { report, covered_edges, astray } = sim::replay_corpus_and_report();
 
     if fuzz_engine::sancov_active() {
         assert!(
@@ -897,7 +897,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         .collect();
     assert!(never_done.is_empty(), "ops the unified corpus never got done, by tag: {never_done:?}");
 
-    for milestone in [
+    let required = [
         "wal_cell_created",
         "wal_attached_cross_zone",
         "wal_multipart_commit",
@@ -940,13 +940,16 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "final_ending_over",
         "final_shredding_settled",
         "final_version_verified",
-    ] {
-        assert!(
-            report.milestones.contains(milestone),
-            "unified corpus missed required milestone `{milestone}`; hit: {:?}",
-            report.milestones
-        );
-    }
+    ];
+    // All at once: one that goes missing hides no other.
+    let missed: Vec<_> =
+        required.into_iter().filter(|milestone| !report.milestones.contains(milestone)).collect();
+    assert!(
+        missed.is_empty() && astray.is_empty(),
+        "unified corpus missed required milestones {missed:?}, and its schedules what they are \
+         for: {astray:#?}; hit: {:?}",
+        report.milestones
+    );
 
     // Exercise compile-time exhaustiveness audits at runtime as well so dead-code elimination never
     // hides them.
@@ -2175,7 +2178,7 @@ async fn a_wedged_target_keeps_the_cell_from_nobody() {
         let answered = madsim::time::timeout(Duration::from_secs(30), receiving).await;
         assert!(answered.is_err(), "a wedged target answered {answered:?}");
         let aborting = async { ended.abort(&mut connect(1).await).await };
-        madsim::time::timeout(PROMPT, aborting).await.expect("the source waits for its target")
+        within(PROMPT, aborting).await.expect("the source waits for its target")
     });
     ending.await.unwrap().unwrap();
     let read_all = |host: usize| {

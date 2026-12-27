@@ -43,8 +43,8 @@ pub fn all_seeds() -> Vec<Vec<u8>> {
 /// start from [`all_seeds`].
 pub fn rare_seeds() -> Vec<Vec<u8>> {
     const TRIES: u64 = 40;
-    // Hand-overs that the target took and never said so, a host lost to its restart, or with its
-    // disk, before anyone asks again: its source; or its target.
+    // Hand-overs that the target took and never said so (`handover::accept`'s site), a host lost to
+    // its restart, or with its disk, before anyone asks again: its source; or its target.
     let kinds = [
         hand_overs(None, crashed(1, false)),
         hand_overs(None, crashed(1, true)),
@@ -362,14 +362,15 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     out.extend(model_bookkeeping_seeds());
     out.extend(uploaded_extent_freed_seeds());
     out.extend(aimed_seeds().into_iter().map(|aimed| aimed.tape));
-    out.push(busy_owner_of_dead_backup_seed());
+    // One of each: what the others reach is the same.
+    out.extend(sought().map(|sought| (sought.schedule)(1)));
     out
 }
 
 /// A cell whose backup died with commits the bucket lacks, its owner still at a take that its caller
 /// gave up on: healed, the owner refuses the next for that take's sake, not for the Peer WAL's, and
 /// its head names the dead backup all the same (board 20041).
-fn busy_owner_of_dead_backup_seed() -> Vec<u8> {
+fn busy_owner_of_dead_backup(seed: u64) -> Vec<u8> {
     let write = |commit, burst_len, salt| Op::GuestWriteCommit {
         cell_idx: 0,
         commit,
@@ -404,7 +405,7 @@ fn busy_owner_of_dead_backup_seed() -> Vec<u8> {
     ];
     // Out of reach for so long that they are at it still some seconds after it heals.
     ops.extend([Op::AdvanceTime { millis: 4000 }; 5]);
-    tape::encode_schedule(&base_schedule(130, cfg, ops))
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// A writer whose bucket takes nothing goes as far ahead of it as its peer has room for, many small
@@ -562,51 +563,30 @@ pub fn aimed_seeds() -> Vec<Aimed> {
     out.extend(unanswered_forced_take_seeds());
     out.extend(refused_forced_take_seeds());
     out.extend(peer_wal_gone_seeds());
-    out.extend(hand_over_received_again_seeds());
     out.extend(rebooted_daemon_seeds());
-    out.extend(late_version_seeds());
     out
 }
 
-/// A version told made, dropped by a making asked for before it, which gave no answer and landed
-/// after it (board 20058): the bucket is out while that one is asked for, and it keeps one alone.
-fn late_version_seeds() -> Vec<Aimed> {
-    use BucketBackend::{GcsZonal, InMemory};
-    // Each has the first making wait long enough, once the bucket is back, for the other to land.
-    [(InMemory, 0), (InMemory, 3), (GcsZonal, 0)]
-        .map(|(bucket, seed)| Aimed {
-            tape: late_version(bucket, seed),
-            reaches: &["told_version_dropped_late"],
-        })
-        .into()
+/// A schedule for one thing that only some seeds reach, a crash or a wait having to fall just so.
+/// Which do, any change of the code changes: [`super::replay_corpus_and_report`] looks for one.
+pub struct Sought {
+    pub schedule: fn(u64) -> Vec<u8>,
+    /// The milestones that one seed must reach, all of them.
+    pub reaches: &'static [&'static str],
 }
 
-fn late_version(bucket: BucketBackend, seed: u64) -> Vec<u8> {
-    let mut cfg = ClusterConfig::standard_3host();
-    (cfg.ephemeral, cfg.buggify, cfg.bucket) = (false, false, bucket);
-    let ops = vec![
-        Op::CreateCell {
-            host: 1,
-            tenant: 0,
-            kind: SimCellKind::Disk,
-            fsync: SimFsync::Ordered,
-            ephemeral: false,
-            large_cap: false,
-            short_upload_interval: false,
+pub fn sought() -> [Sought; 3] {
+    [
+        Sought {
+            schedule: hand_over_received_again,
+            reaches: &["handover_received_again", "synced_beside_a_left_log"],
         },
-        Op::GuestWriteCommit {
-            cell_idx: 0,
-            commit: SimCommit::Uploaded,
-            size: WriteSize::Block4K,
-            burst_len: 1,
-            salt: 0x58,
+        Sought {
+            schedule: busy_owner_of_dead_backup,
+            reaches: &["final_take_refused_beside_dead_backup"],
         },
-        Op::BucketFault { level: BucketFaultLevel::BlackHole },
-        Op::MakeVersion { cell_idx: 0, keep_last: 1 },
-        Op::BucketFault { level: BucketFaultLevel::Healthy },
-        Op::MakeVersion { cell_idx: 0, keep_last: 0 },
-    ];
-    tape::encode_schedule(&base_schedule(seed, cfg, ops))
+        Sought { schedule: late_version, reaches: &["told_version_dropped_late"] },
+    ]
 }
 
 /// What a host tells of a cell that another host has a log of (board 20040). Host 1 commits what the
@@ -869,14 +849,40 @@ fn peer_wal_gone(seed: u64, gone: &[Op]) -> Vec<u8> {
     tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
+/// A version told made, dropped by a making asked for before it, which gave no answer and landed
+/// after it (board 20058): the bucket is out while that one is asked for, and it keeps one alone. It
+/// must wait long enough, once the bucket is back, for the other to land.
+fn late_version(seed: u64) -> Vec<u8> {
+    let mut cfg = ClusterConfig::standard_3host();
+    (cfg.ephemeral, cfg.buggify) = (false, false);
+    let ops = vec![
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 1,
+            salt: 0x58,
+        },
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        Op::MakeVersion { cell_idx: 0, keep_last: 1 },
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::MakeVersion { cell_idx: 0, keep_last: 0 },
+    ];
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
+}
+
 /// A hand-over whose target received it unanswering, and is asked again once its source's disk is
 /// lost: it has the log it was handed all the same, so what another host reads and syncs is not for
 /// good.
-fn hand_over_received_again_seeds() -> Vec<Aimed> {
-    let reaches = &["handover_received_again", "synced_beside_a_left_log"];
-    [2, 17].map(|seed| Aimed { tape: hand_over_received_again(seed), reaches }).into()
-}
-
 fn hand_over_received_again(seed: u64) -> Vec<u8> {
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
