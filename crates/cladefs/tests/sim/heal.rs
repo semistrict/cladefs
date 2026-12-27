@@ -14,7 +14,7 @@ use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{Ending, Publicness, is_loss_error, says_wal_held};
 use super::observer::{CoverageReport, Outcome};
-use super::reopening::is_staging;
+use super::reopening::{is_staging, received_named};
 use bucket_cell::layout::{CellId, Head, WalPeer};
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
@@ -25,6 +25,7 @@ use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
 use fuzz_engine::StateTrace;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 /// How long anything may take once every fault is healed: well past a take's wait for a lease of a
@@ -264,12 +265,15 @@ impl ExecCtx {
     }
 
     /// No host keeps what a making or a hand-over that failed left on its disk: healed, each clears
-    /// it with no restart (board 19734).
+    /// it with no restart (board 19734). But a persistent cell's copy, which a hand-over's target
+    /// received, only an abort asked of that target removes, and it refuses one once the cell has
+    /// moved on (board 19659): with that fixed, the manager here is to ask, and none may stay.
     async fn verify_nothing_staged(&self) {
         let healing = madsim::time::Instant::now();
         for h in 1..=self.host_count() {
             loop {
-                let staged = staged_on(self.cluster.host_node(h));
+                let mut staged = staged_on(self.cluster.host_node(h));
+                staged.retain(|dir| !self.received_of_persistent(dir));
                 if staged.is_empty() {
                     break;
                 }
@@ -278,6 +282,13 @@ impl ExecCtx {
                 madsim::time::sleep(AGAIN_AFTER).await;
             }
         }
+    }
+
+    /// Whether `dir` is a hand-over's staged copy of a cell the model knows for a persistent one.
+    fn received_of_persistent(&self, dir: &Path) -> bool {
+        received_named(dir).is_some_and(|cell| {
+            self.model.cells.iter().any(|known| known.cell == cell && !known.is_ephemeral())
+        })
     }
 
     /// `host`'s control API, which a healed host serves.

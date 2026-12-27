@@ -61,6 +61,13 @@ pub fn is_staging(path: &Path) -> bool {
     })
 }
 
+/// The ID of the cell whose copy, received by a hand-over's target, is staged in `dir`
+/// (`.handover-<group>-<cell>`, both in hexadecimal).
+pub fn received_named(dir: &Path) -> Option<u64> {
+    let (_group, cell) = dir.file_name()?.to_str()?.strip_prefix(".handover-")?.split_once('-')?;
+    u64::from_str_radix(cell, 16).ok()
+}
+
 /// A daemon booted on a copy of a live host's disk and bucket.
 pub struct Shadow {
     pub node: madsim::runtime::NodeHandle,
