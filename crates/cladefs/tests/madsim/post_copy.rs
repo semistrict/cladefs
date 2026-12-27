@@ -20,7 +20,7 @@ use bucket_cell::{
 use cladefs::{
     cladefsd::{
         Daemon,
-        control::proto::{PeerEndpoint, SetScopedPeersRequest},
+        control::proto::{DeleteCellRequest, PeerEndpoint, SetScopedPeersRequest},
         post_copy::{Endpoint, Incoming, Progress},
     },
     memory_backend::GuestRegion,
@@ -2492,6 +2492,84 @@ async fn a_start_after_its_abort_keeps_the_cell_from_no_guest() {
         let late = received(&mgr, &offered, 2).await.unwrap_err();
         assert!(late.message().contains("ended before its move"), "{late}");
         written.check(&nodes[0]).await;
+    }
+}
+
+/// A persistent cell taken on its target by its ID, at the token that its plan would move it to, as its
+/// move is asked for late: the target has none of what the source alone had, so it says that the plan
+/// didn't move the cell, whether a guest opened it there or not. One moved by its plan says so still.
+#[madsim::test]
+async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
+    use cladefs::cladefsd::control::errno;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let level = FsyncLevel::Ordered;
+    let open_on_target = |id: CellId| {
+        nodes[1].spawn(async move {
+            let g = guest().await;
+            g.open_cell(id).await.unwrap();
+            let next = g.next_sequence().await.unwrap();
+            g.close();
+            next
+        })
+    };
+
+    let (plan, written) = written_plan(&nodes, &mgr, false, level).await;
+    let Written::Persistent { cell, sequence } = written else { unreachable!("asked for one") };
+    let offered = offering(&mgr, &plan, 1, &[]).await;
+    let taking = CreateCellRequest {
+        tenant: 0,
+        cell,
+        token: Some(12),
+        capacity: 64 << 20,
+        kind: CellKind::Disk as i32,
+        fsync: level as i32,
+        ..Default::default()
+    };
+    mgr.spawn(async move { connect(2).await.create_cell(taking).await }).await.unwrap().unwrap();
+    for opened in [false, true] {
+        if opened {
+            let next = open_on_target(CellId { tenant: 0, id: cell }).await.unwrap();
+            assert!(next <= sequence, "the source's last commit is there");
+        }
+        let late = received(&mgr, &offered, 2).await.unwrap_err();
+        assert_eq!(errno(&late), Some(cladefs::Errno::ESTALE), "opened: {opened}: {late}");
+        assert!(late.message().contains("not by this plan's move"), "opened: {opened}: {late}");
+    }
+    assert_eq!(abort_of(&mgr, &plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
+
+    let (plan, written) = written_plan(&nodes, &mgr, false, level).await;
+    let offered = offering(&mgr, &plan, 1, &[]).await;
+    let moved = received(&mgr, &offered, 2).await.unwrap().answer;
+    open_on_target(written.id()).await.unwrap();
+    let again = received(&mgr, &offered, 2).await.unwrap().answer;
+    assert_eq!(moved.receipt, again.receipt);
+    written.check(&nodes[1]).await;
+}
+
+/// The abort of a plan whose cell was deleted says that there is no cell, on either host, offered
+/// before or not: its caller has nothing to open.
+#[madsim::test]
+async fn an_abort_says_that_a_cell_was_deleted() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for (ephemeral, offers) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        if offers {
+            offering(&mgr, &plan, 1, &[]).await;
+        }
+        let request = DeleteCellRequest { tenant: 0, cell: written.id().id };
+        let deleting = mgr.spawn(async move { connect(1).await.delete_cell(request).await });
+        deleting.await.unwrap().unwrap();
+        for host in [1, 2] {
+            let answer = abort_of(&mgr, &plan, host).await;
+            let told = format!("host {host}, ephemeral: {ephemeral}, offered: {offers}");
+            assert_eq!(answer, Err(Some(cladefs::Errno::ENOENT)), "{told}");
+        }
     }
 }
 

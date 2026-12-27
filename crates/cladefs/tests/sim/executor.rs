@@ -385,7 +385,7 @@ impl ExecCtx {
     /// Tells the model of a Peer WAL of cell `idx` that the next host to take it recovers nothing of:
     /// its head names none, the cell's commits uploaded or a take told to drop it landed whenever it
     /// did, or it was declared lost.
-    async fn note_peer_wal(&mut self, idx: usize) {
+    pub(super) async fn note_peer_wal(&mut self, idx: usize) {
         let cell = &self.model.cells[idx];
         if !cell.logs.in_peer_wal() {
             return;
@@ -2978,7 +2978,7 @@ pub(super) fn not_done(refused: Option<tonic::Status>) -> Outcome {
 }
 
 /// The request that takes `cell` with `token`, wherever it is asked.
-fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> CreateCellRequest {
+pub(super) fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> CreateCellRequest {
     take_cell_req(TakeSpec {
         tenant: cell.tenant,
         cell: cell.cell,

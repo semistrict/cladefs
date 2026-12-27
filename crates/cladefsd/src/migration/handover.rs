@@ -252,6 +252,44 @@ impl Plan {
             }
     }
 
+    /// A new copy for the cell to move to, which says that it was made for the plan
+    /// ([`Self::is_copy`]).
+    fn draw_copy(&self) -> u64 {
+        loop {
+            let copy = self.copy_of(cladefs_core::copies::draw());
+            if copy > cladefs_core::copies::UNNAMED {
+                return copy;
+            }
+        }
+    }
+
+    /// The copy of the plan's with the upper half of `drawn`, its lower half a digest of that and of
+    /// the plan.
+    fn copy_of(&self, drawn: u64) -> u64 {
+        const UPPER: u64 = !(u32::MAX as u64);
+        let upper = drawn & UPPER;
+        let digest: Digest32 = Sha256::new()
+            .chain_update(b"moved-cell-copy")
+            .chain_update(self.live)
+            .chain_update(upper.to_le_bytes())
+            .finalize()
+            .into();
+        upper | (u64::from_le_bytes(*digest.first_chunk().expect("a digest's length")) & !UPPER)
+    }
+
+    /// Whether `copy` was drawn for the plan: any other is taken for it once in 2^32.
+    fn is_copy(&self, copy: u64) -> bool {
+        self.copy_of(copy) == copy
+    }
+
+    /// Whether the plan moved the cell to where `head` has it. A head at its target's token says no
+    /// more than that something took the cell at it: a `CreateCell` there does too, without the
+    /// commits that the source alone had. The copy tells them apart for as long as the cell is in
+    /// it, whoever opened it since.
+    fn moved(&self, head: &Head) -> bool {
+        self.at_target(head) && head.copy.is_some_and(|copy| self.is_copy(copy))
+    }
+
     /// Checks the closed log that recovering a copy came to, `committed` its last commit: a
     /// hand-over's quiesced one is a lower bound on it. Detach drains outstanding ordered commits and
     /// relocation can advance it too. The source's writer epoch fences intervening takes. The digest
@@ -440,17 +478,18 @@ fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
     Ok(u64::from_le_bytes(hash.first_chunk().copied().ok_or_else(invalid)?))
 }
 
-/// Has the plan `req` move its cell no more: `EEXIST` if it did. The source opens the cell again, or
-/// removes what it has of one that left; the target drops what it staged.
+/// Has the plan `req` move its cell no more: `EEXIST` if the cell left its source, `ENOENT` if it was
+/// deleted. The source opens the cell again, or removes what it has of one that left; the target drops
+/// what it staged.
 pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     // Under the lock that an offer and a move of the cell hold to their end.
     pre_copy::cancel_plan(d, &p).await;
-    let left = {
+    let kept = {
         let _taking = target::taking(d, p.cell).await;
         match take_back(d, p.cell, &p.id).await? {
-            TakenBack::Kept => Some(false),
+            TakenBack::Kept => Ok(()),
             // Never offered here, or moved, or its marker went since: its head alone knows.
             TakenBack::NoOffer(looked) => {
                 #[cfg(madsim)]
@@ -460,21 +499,27 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
                 }
                 let head = head::get(&*b, p.cell).await.map_err(failed)?;
                 match head.filter(|head| !head.deleted()) {
-                    None => Some(looked.spent),
-                    Some(head) => looked.left(&p, &head, incarnation(d)),
+                    None => Err(saying(
+                        Errno::ENOENT,
+                        format!("cell {} was deleted, or never made", p.cell),
+                    )),
+                    Some(head) => match looked.left(&p, &head, incarnation(d)) {
+                        Some(false) => Ok(()),
+                        Some(true) => Err(errno(Errno::EEXIST)),
+                        None => Err(saying(
+                            Errno::EIO,
+                            format!(
+                                "cell {} may be on a disk that can't be read, so not aborted",
+                                p.cell
+                            ),
+                        )),
+                    },
                 }
             }
         }
     };
     sweep(d, p.cell).await;
-    match left {
-        Some(false) => Ok(()),
-        Some(true) => Err(errno(Errno::EEXIST)),
-        None => Err(saying(
-            Errno::EIO,
-            format!("cell {} may be on a disk that can't be read, so not aborted", p.cell),
-        )),
-    }
+    kept
 }
 
 /// What [`take_back`] found.
@@ -942,8 +987,9 @@ async fn stage(
     let head = &found.head;
     let copies = pool.copies(p.cell);
     if copies.iter().any(|copy| Some(copy_at(&copy.path)) == head.copy) {
-        if !p.at_target(head) {
-            return Err(stale());
+        if !p.moved(head) {
+            let said = format!("cell {} is here, and not by this plan's move", p.cell);
+            return Err(saying(Errno::ESTALE, said));
         }
         copies::forget_own_peer(d, p.cell, &found).await.map_err(errno)?;
         copies::settle(d, p.cell).await.map_err(errno)?.ok_or_else(stale)?;
@@ -1112,7 +1158,7 @@ pub(crate) async fn confirmed(
 ) -> Result<(), Status> {
     let b = daemon_bucket_on(d).map_err(errno)?;
     let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
-    if !p.at_target(&held(&b, p.cell).await?.head) {
+    if !p.moved(&held(&b, p.cell).await?.head) {
         return Err(stale());
     }
     let token = match p.mode {

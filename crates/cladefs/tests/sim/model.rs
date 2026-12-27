@@ -808,6 +808,21 @@ impl CellModel {
         // What its source lost since, crashing, the copy has.
         (self.crash, self.closing_refused, self.contested) = (None, false, false);
         self.opened_by_owner = false;
+        self.crashed_since(since);
+    }
+
+    /// It was taken on `host`, at `token`, from under its hand-over there, whose source's files stay
+    /// behind; `since` is the worst crash of that host's since.
+    pub fn taken_beside(&mut self, host: u8, token: u64, since: Option<Crash>) {
+        self.copy_gone(host);
+        self.on_left_copy = false;
+        self.taken(host, token, false);
+        (self.moving, self.crash) = (None, None);
+        self.crashed_since(since);
+    }
+
+    /// Its owner, which has it since a moment ago, crashed as `since` says, if it did.
+    fn crashed_since(&mut self, since: Option<Crash>) {
         self.needs_reopen = since.is_some();
         self.disk_lost = since == Some(Crash::DiskLost);
         if since.is_some() {

@@ -49,7 +49,7 @@ impl Scratch {
     pub(super) async fn new(d: &Arc<Daemon>, p: &Plan) -> Result<Self, Status> {
         let pool = pool(d)?;
         let disk = pool.pick_disk().map_err(errno)?;
-        let path = DiskPool::draw_dir(&disk, p.cell).await.map_err(errno)?;
+        let path = DiskPool::dir_of(&disk, p.cell, p.draw_copy()).await.map_err(errno)?;
         // Before the pool knows it: a sweep that found it first would take it for one that is gone.
         let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
         pool.set(p.cell, &path, CopyState::Staged);

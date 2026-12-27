@@ -778,11 +778,12 @@ What to do with each outcome:
 | Answer | Where the cell is | Do |
 |---|---|---|
 | `StartCellHandover` fails with `EBUSY` | On the source: open there still, or offered by another plan, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, or abort the other plan, then ask again; a cell left half promoted can't move. |
-| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | As its head says: the offer ended, or the plan names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
+| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | As its head says: the offer ended, or a `CreateCell` or another plan brought the cell to the target, or the plan names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
 | `ReceiveCellHandover` succeeds | On the target | Open it there. |
 | Any of these fails otherwise, or never answers | As its head says | Ask again with the same arguments, or call `AbortCellHandover` on the source, as often as it takes to get one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late move can land | Open it on the source, or move it by a fresh plan. |
-| It fails with `EEXIST` | On the target, or where another plan moved it since | Open it there. |
+| It fails with `EEXIST` | No longer on the source: on the target, or where another plan moved it, or a `CreateCell` took it | Open it there. `ReceiveCellHandover`, asked again, succeeds only while the cell is where this plan moved it. |
+| It fails with `ENOENT` | Nowhere: it was deleted | Nothing. |
 | It fails with `EIO` | On the source, on a disk that can't be read, and may move yet | Bring the disk back, then ask again. |
 
 - **An offer outlives its daemon.**
@@ -1013,6 +1014,7 @@ The VM manager then brings the VM together again, forward or back:
 3. **Otherwise, settle where each cell is:** call `AbortCellHandover` on the source with each plan, retried until it answers.
    - Success: the cell is on the source, and no late move can land.
    - `EEXIST`: the cell moved, and the destination has it.
+   - `ENOENT`: the cell was deleted.
    - `EIO`: a disk of the source's that may have the cell can't be read, so that a move may land yet.
      Bring the disk back and ask again.
 4. **Then bring the moved ones back**, with the VM still paused: hand each over by a fresh plan that lists the destination as source.

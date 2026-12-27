@@ -227,8 +227,9 @@ type CladefsdClient interface {
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
-	// if it moved: it stays moved. INTERNAL (EIO) while a disk of this host's that may have it can't
-	// be read: ask again. Resume the cell on the source only on success.
+	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+	// the source only on success.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
 	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
 	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
@@ -1147,8 +1148,9 @@ type CladefsdServer interface {
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
-	// if it moved: it stays moved. INTERNAL (EIO) while a disk of this host's that may have it can't
-	// be read: ask again. Resume the cell on the source only on success.
+	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+	// the source only on success.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
 	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
 	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one

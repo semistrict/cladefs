@@ -97,12 +97,14 @@ pub enum During {
     OpenOnSource,
     OpenOnTarget,
     DeleteOnSource,
+    /// Another call takes the persistent cell there, at the token that the move would give it.
+    TakeOnTarget,
     /// An operator takes the target's host for lost, and then it is.
     DecommissionTarget,
 }
 
 impl During {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Nothing,
         Self::CrashSource,
         Self::CrashTarget,
@@ -119,6 +121,7 @@ impl During {
         Self::OpenOnTarget,
         Self::DecommissionTarget,
         Self::DeleteOnSource,
+        Self::TakeOnTarget,
     ];
 
     pub fn from_index(i: u8) -> Self {

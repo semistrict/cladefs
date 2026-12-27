@@ -589,16 +589,20 @@ impl DiskPool {
         cell: CellId,
         state: CopyState,
     ) -> Result<PathBuf, Errno> {
-        let path = Self::draw_dir(disk, cell).await?;
+        let path = Self::dir_of(disk, cell, copies::draw()).await?;
         self.set(cell, &path, state);
         Ok(path)
     }
 
-    /// [`Self::new_dir`], known to no one but its caller yet, which says what it is
-    /// ([`Self::set`]) once it holds it.
-    pub(crate) async fn draw_dir(disk: &ManagedDisk, cell: CellId) -> Result<PathBuf, Errno> {
+    /// Where the directory of `copy`, a new one, goes on `disk`: known to no one but its caller yet,
+    /// which says what it is ([`Self::set`]) once it holds it.
+    pub(crate) async fn dir_of(
+        disk: &ManagedDisk,
+        cell: CellId,
+        copy: u64,
+    ) -> Result<PathBuf, Errno> {
         let tenant_dir = Self::ensure_tenant_dir(disk, cell.tenant).await?;
-        Ok(copies::path(&tenant_dir, cell, copies::draw()))
+        Ok(copies::path(&tenant_dir, cell, copy))
     }
 
     /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` or handover calls

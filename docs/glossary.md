@@ -312,6 +312,7 @@ A hand-over is of one cell; a VM's cells move at the same time, by one each: som
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Copy** (of a cell): One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good.
+The ID of one that a hand-over's target makes says which plan it was made for, by a digest in its lower half.
 The cell's record names the one that is the cell; any other is what a hand-over left, for the **sweep of copies** or `DropCell`.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 

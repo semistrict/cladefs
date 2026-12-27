@@ -921,6 +921,8 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "handover_taken_back",
         "cells_moved_together",
         "deleted_while_handed_over",
+        "taken_beside_its_hand_over",
+        "move_of_a_taken_cell_refused",
         "ephemeral_kept_from_a_replaced_host",
         "plan_aborted_late",
         "disk_taken_out",

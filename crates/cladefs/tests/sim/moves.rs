@@ -13,7 +13,7 @@
 use super::cluster::{Cluster, cells_marked, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::SimCommit;
-use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, verify_extents_on_guest};
+use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, taking, verify_extents_on_guest};
 use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
 use super::model::{CellModel, Crash, Ending};
 use super::observer::Outcome;
@@ -67,6 +67,10 @@ pub(super) struct Move {
     answer: Option<madsim::task::JoinHandle<Answered>>,
     /// Losses of the source's disk as it was asked: past one, only the head is left to say.
     src_losses: u64,
+    /// What asks for the move, once its source has offered the cell.
+    offered: Option<ReceiveCellHandoverRequest>,
+    /// Whether the cell was taken on the target meanwhile, at the token that the move would give it.
+    taken: Take,
     /// What each answer to its caller said, all of them true of where the cell ends up.
     told: Vec<Said>,
     /// Whether one of them ended it.
@@ -90,6 +94,25 @@ impl Move {
     fn target_token(&self) -> u64 {
         self.plan.cells[0].target_token
     }
+
+    /// Whether the cell, at the target's token, is there by a take, for all its caller was told.
+    fn was_taken(&self) -> bool {
+        match self.taken {
+            Take::No => false,
+            Take::Unsure => !self.told.contains(&Said::Target),
+            Take::Landed => true,
+        }
+    }
+}
+
+/// What came of a take asked for beside a hand-over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    /// None was asked for, or it was refused before it did anything.
+    No,
+    /// It failed otherwise, or gave no answer.
+    Unsure,
+    Landed,
 }
 
 /// A disk taken out of a host.
@@ -110,6 +133,8 @@ enum Said {
     Target,
     /// Not on the source any more.
     Left,
+    /// Deleted.
+    Deleted,
     /// The source lost its disk, and what it knew: the head says where it is.
     Nothing,
 }
@@ -219,6 +244,8 @@ impl ExecCtx {
             plan,
             answer: None,
             src_losses: self.disk_losses(src),
+            offered: None,
+            taken: Take::No,
             told: Vec::new(),
             over: false,
         }
@@ -279,6 +306,7 @@ impl ExecCtx {
             During::OpenOnSource => self.open_on_source(idx, src).await,
             During::OpenOnTarget => self.open_on_target(idx, dst).await,
             During::DeleteOnSource => self.delete_on_source(idx, src).await,
+            During::TakeOnTarget => self.take_on_target(idx, dst).await,
             During::DecommissionTarget => self.decommission_target(idx, src, dst).await,
         };
         if disturbed {
@@ -359,6 +387,64 @@ impl ExecCtx {
                 self.model.cells[idx].ending_unanswered(Ending::Delete);
                 false
             }
+        }
+    }
+
+    /// Takes the persistent cell on `dst` by its ID, at the token that its hand-over would have it at,
+    /// then asks for the move once more, late. The cell taken lacks what its source alone had, so
+    /// that nobody may say that it moved ([`Self::agrees`]). Whether it was taken.
+    async fn take_on_target(&mut self, idx: usize, dst: u8) -> bool {
+        if self.model.cells[idx].is_ephemeral() {
+            return false;
+        }
+        let mut taken = self.take_at_target(idx, dst).await;
+        // The move under way has the cell's name there perhaps: it ends with its daemon.
+        if taken == Take::No && self.stop_process(dst).await {
+            taken = self.take_at_target(idx, dst).await;
+        }
+        let (boots, losses) = (self.cluster.state.boots(dst), self.disk_losses(dst));
+        let Some(m) = self.moves.iter_mut().find(|m| m.cell == idx) else { return false };
+        m.taken = taken;
+        if taken == Take::Unsure {
+            let cell = &mut self.model.cells[idx];
+            cell.contested = true;
+            cell.demote_ordered_to_unsure();
+        }
+        if taken != Take::Landed {
+            return false;
+        }
+        // Its files are there from now on, for a crash to take.
+        (m.dst_boots, m.dst_losses) = (boots, losses);
+        let offered = m.offered.clone();
+        self.observer().milestone("taken_beside_its_hand_over");
+        let Ok(mut cli) = self.connect_on_manager(dst).await else { return true };
+        if let Some(offered) = offered {
+            let answered = self.answered(cli.receive_cell_handover(offered)).await;
+            if matches!(&answered, Some(Err(Refused(Some(Errno::ESTALE), _)))) {
+                self.observer().milestone("move_of_a_taken_cell_refused");
+            }
+            if let Some(m) = self.moves.iter_mut().find(|m| m.cell == idx) {
+                m.heard(answered);
+            }
+        }
+        true
+    }
+
+    async fn take_at_target(&mut self, idx: usize, dst: u8) -> Take {
+        let Some(token) = self.moves.iter().find(|m| m.cell == idx).map(Move::target_token) else {
+            return Take::No;
+        };
+        let Ok(mut cli) = self.connect_on_manager(dst).await else { return Take::No };
+        self.note_peer_wal(idx).await;
+        self.model.cells[idx].takes_asked.insert(token);
+        let taking = taking(&self.model.cells[idx], token, false);
+        match self.ask(cli.create_cell(taking)).await {
+            Ok(_) => Take::Landed,
+            // In the midst of its move, or there by it.
+            Err(Some(refused)) if matches!(errno(&refused), Some(Errno::EBUSY | Errno::EEXIST)) => {
+                Take::No
+            }
+            Err(_) => Take::Unsure,
         }
     }
 
@@ -663,6 +749,7 @@ impl ExecCtx {
                     self.observer().milestone("handover_moved_unanswered");
                     return Some(Said::Left);
                 }
+                Some(Err(Refused(Some(Errno::ENOENT), _))) => return Some(Said::Deleted),
                 // Its disk is out: brought back now and then, as an operator would.
                 Some(Err(Refused(Some(Errno::EIO), _)))
                     if madsim::rand::thread_rng().gen_bool(0.5) =>
@@ -684,7 +771,9 @@ impl ExecCtx {
             Place::Here(host) | Place::Lost(host) if host == m.src => At::Source,
             Place::Here(host) | Place::Lost(host) if host == m.dst => At::Target,
             Place::Persistent { token } if token == c.token => At::Source,
-            Place::Persistent { token } if m.target_token() == token => At::Target,
+            Place::Persistent { token } if m.target_token() == token && !m.was_taken() => {
+                At::Target
+            }
             Place::Persistent { token } if c.takes_asked.contains(&token) => At::Taken,
             Place::Gone if c.maybe_deleted => At::Taken,
             _ => panic!(
@@ -699,15 +788,17 @@ impl ExecCtx {
         let at = self.at(m, place);
         for said in &m.told {
             let agreed = match said {
-                Said::Source => at != At::Target,
-                Said::Target | Said::Left => at != At::Source,
+                Said::Source => at != At::Target && m.taken != Take::Landed,
+                Said::Target => at != At::Source && m.taken != Take::Landed,
+                Said::Left => at != At::Source,
+                Said::Deleted => matches!(place, Place::Gone | Place::Lost(_)),
                 Said::Nothing => true,
             };
             assert!(
                 agreed,
                 "cell {}, handed over from host {} to {}, is told {said:?} of {:?}, its head has \
-                 it {place:?}",
-                self.model.cells[m.cell].cell, m.src, m.dst, m.told
+                 it {place:?}, taken there: {:?}",
+                self.model.cells[m.cell].cell, m.src, m.dst, m.told, m.taken
             );
         }
     }
@@ -748,8 +839,12 @@ impl ExecCtx {
                     let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
                     rebooted.then_some(Crash::PowerLost)
                 };
-                if m.target_token() != token {
+                if m.target_token() != token || m.taken != Take::Landed && m.was_taken() {
                     self.model.cells[idx].settle_crash();
+                    return;
+                }
+                if m.taken == Take::Landed {
+                    self.model.cells[idx].taken_beside(m.dst, token, since);
                     return;
                 }
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
@@ -978,8 +1073,10 @@ impl ExecCtx {
                 };
             }
         };
+        let offered = receiving(plan, src, started);
+        let asked = Move { offered: Some(offered.clone()), ..asked };
         let answer = self.cluster.manager_handle().spawn(async move {
-            let received = dst_cli.receive_cell_handover(receiving(plan, src, started));
+            let received = dst_cli.receive_cell_handover(offered);
             let answered = madsim::time::timeout(ANSWER_TIMEOUT, received).await.ok()?;
             Some(answered.map(drop).map_err(Refused::from))
         });

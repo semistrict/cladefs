@@ -173,14 +173,20 @@ const EPHEMERAL_CELLS: std::ops::Range<u8> = 0..6;
 
 /// Makes ephemeral cells on host 1, each with a commit.
 fn ephemeral_cells() -> impl Iterator<Item = Op> {
-    EPHEMERAL_CELLS.flat_map(|cell_idx| {
+    written_cells(true)
+}
+
+/// As many cells as [`EPHEMERAL_CELLS`], ephemeral or persistent, each written on host 1 and none of it
+/// uploaded.
+fn written_cells(ephemeral: bool) -> impl Iterator<Item = Op> {
+    EPHEMERAL_CELLS.flat_map(move |cell_idx| {
         [
             Op::CreateCell {
                 host: 1,
                 tenant: 0,
                 kind: SimCellKind::Disk,
                 fsync: SimFsync::Ordered,
-                ephemeral: true,
+                ephemeral,
                 large_cap: false,
                 short_upload_interval: false,
             },
@@ -1334,6 +1340,28 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             action: HandoverAction::CommitWithoutPreCopy,
             with_others: false,
             beside: Beside { after: 2 + 3 * cell_idx, during: During::DeleteOnSource },
+        }));
+        ops.push(Op::NetworkFault { kind: NetFaultKind::Heal });
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
+    // 2h. Persistent cells taken on their target, each at the token that its plan would move it to,
+    //     before its move: cut off from its source, or as the move goes on. What is asked for the move
+    //     then says that the cell isn't there by it, as its last commits aren't.
+    for (seed, cut) in [(234, true), (235, false)] {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.buggify = false;
+        let mut ops: Vec<Op> = written_cells(false).collect();
+        if cut {
+            let kind = NetFaultKind::Shifting { host_a: 1, host_b: 2 };
+            ops.push(Op::NetworkFault { kind });
+        }
+        ops.extend(EPHEMERAL_CELLS.map(|cell_idx| Op::HandoverCell {
+            cell_idx,
+            target_host: 2,
+            action: HandoverAction::CommitWithoutPreCopy,
+            with_others: false,
+            beside: Beside { after: 1 + cell_idx, during: During::TakeOnTarget },
         }));
         ops.push(Op::NetworkFault { kind: NetFaultKind::Heal });
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
