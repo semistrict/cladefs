@@ -1795,7 +1795,7 @@ pub enum DeleteTarget<'a> {
     /// Local-only drop (`DropCell`): removes the local directory without deleting the bucket
     /// branch.
     LocalOnly,
-    /// The copy that a finished hand-over left at its source: like [`Self::LocalOnly`], but only
+    /// The copy that an accepted hand-over left at its source: like [`Self::LocalOnly`], but only
     /// while the directory is still a persistent cell's that placement `token` gave up. `ESTALE`
     /// otherwise, the directory untouched: the cell came back here since, under a later token.
     Left {

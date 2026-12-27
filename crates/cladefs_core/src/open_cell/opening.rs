@@ -24,14 +24,14 @@ const GIVEN_UP: [&str; 2] = ["migrating", local_cell::PROMOTING_MARKER];
 
 /// Whether the cell directory at `path` has one of [`GIVEN_UP`]: a `stat` that fails is its error, as
 /// a cell given up opened again here, beside its target's, is two owners (board 14722).
-async fn given_up(path: &Path) -> Result<bool, Error> {
+pub async fn given_up(path: &Path) -> Result<bool, Error> {
     for marker in GIVEN_UP {
         if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
             if marker == local_cell::PROMOTING_MARKER {
                 log::warn!(
-                    "cladefs: not opening {}: a build before left it half promoted; its cell is in \
-                     the bucket once its head says it is persistent, and this copy is to be \
-                     dropped; else only deleting the cell is left",
+                    "cladefs: neither opening nor moving {}: a build before left it half \
+                     promoted; its cell is in the bucket once its head says it is persistent, and \
+                     this copy is to be dropped; else only deleting the cell is left",
                     path.display()
                 );
             }

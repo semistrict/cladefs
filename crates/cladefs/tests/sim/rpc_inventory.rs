@@ -67,18 +67,6 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
     ("StartCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     ("ReceiveCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     ("AbortCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
-    (
-        "FinishVmMigration",
-        RpcCoverage::OutOfScope {
-            reason: "host-level VM RAM+cell migration ticket finalizer (covered by madsim/post_copy.rs)",
-        },
-    ),
-    (
-        "FinishHostMigration",
-        RpcCoverage::OutOfScope {
-            reason: "host-level migration admission close (covered by madsim/post_copy.rs)",
-        },
-    ),
     ("DeleteCell", RpcCoverage::Simulated { op: "DeleteCell" }),
     ("DropCell", RpcCoverage::Simulated { op: "DropCell" }),
     ("ResizeCell", RpcCoverage::Simulated { op: "ResizeCell" }),
@@ -175,7 +163,6 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
 /// Every `rpc` in `crates/cladefs_proto/proto/cladefs/peer/v1/peer.proto`.
 pub const PEER_RPCS: &[(&str, RpcCoverage)] = &[
     ("ReadCellTail", RpcCoverage::Simulated { op: "HandoverCell" }),
-    ("CheckCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     (
         "ReadGuestRam",
         RpcCoverage::OutOfScope {

@@ -9,16 +9,16 @@
 //! it.
 
 use super::post_copy::{
-    export_ram, final_cell_path, finish_vm, host_incarnation, receive_ram, serving,
+    abort_of, export_ram, final_cell_path, host_incarnation, left, made_cell, placing_quiesced,
+    receive_ram, received, rehoming, serving,
 };
 use super::*;
 use bucket_cell::faults::Odds;
-use bucket_cell::layout::CellId;
 use cladefs::cladefsd::control::proto::{
-    AbortCellHandoverRequest, CellHandover, CellKind, FinishHostMigrationRequest,
-    FinishVmMigrationRequest, FsyncLevel, HandoverCell, QuiesceCellHandoverRequest,
+    CellHandover, CellKind, FsyncLevel, QuiesceCellHandoverRequest, QuiesceCellHandoverResponse,
     ReceiveCellHandoverRequest, StartCellHandoverRequest,
 };
+use futures::future::join_all;
 use madsim::rand::Rng as _;
 use madsim::runtime::NodeHandle;
 
@@ -40,18 +40,6 @@ fn token(host: u8) -> u64 {
     u64::from(host) * 10
 }
 
-async fn made(manager: &NodeHandle, level: FsyncLevel) -> u64 {
-    let request = CreateCellRequest {
-        token: Some(token(1)),
-        capacity: 64 << 20,
-        kind: CellKind::Disk as i32,
-        fsync: level as i32,
-        ..Default::default()
-    };
-    let create = async move { connect(1).await.create_cell(request).await.unwrap().into_inner() };
-    manager.spawn(create).await.unwrap().cell
-}
-
 /// The VM's guest at a disk of its own, on one host: writing until it is paused.
 struct Guest {
     pause: futures::channel::oneshot::Sender<()>,
@@ -68,9 +56,8 @@ impl Guest {
 /// A disk whose guest is paused for a move, and closed.
 struct Paused {
     disk: Disk,
-    /// What the plan of the move says of its last writer.
-    committed: u64,
-    writer_epoch: u64,
+    /// What the plan of its move says of its last writer.
+    barrier: QuiesceCellHandoverResponse,
 }
 
 /// Runs the VM's guest at `disk` on `host`: it finds all that it ever committed, then commits more
@@ -102,52 +89,52 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
             }
             madsim::time::sleep(Duration::from_millis(100)).await;
         }
-        let (mut committed, mut writer_epoch) = (0, 0);
+        let mut barrier = QuiesceCellHandoverResponse::default();
         if !disk.ephemeral {
             let source_token = token(host);
             let request = QuiesceCellHandoverRequest { tenant: 0, cell, source_token };
             let quiesced = connect(host).await.quiesce_cell_handover(request).await;
-            let quiesced = quiesced.unwrap().into_inner();
-            (committed, writer_epoch) = (quiesced.committed, quiesced.writer_epoch);
+            barrier = quiesced.unwrap().into_inner();
         }
         g.close();
-        Paused { disk, committed, writer_epoch }
+        Paused { disk, barrier }
     });
     begun.await.unwrap();
     Guest { pause, writing }
 }
 
-/// Starts the move `plan` at its source, `from`, the VM's RAM exported as `transfer`: its cells'
-/// digests. A disk closed a moment ago may have its host write its record yet, clearing its backup
-/// peer, on which a start fails as if another writer had taken the cell (board 19987): the manager
-/// calls it off and starts it again.
-async fn started(from: u8, plan: &CellHandover, transfer: &[u8]) -> Vec<Vec<u8>> {
+/// Starts the move of a disk by `plan` at its source, `from`: what to have the target receive. A
+/// disk closed a moment ago may have its host write its record yet, clearing its backup peer, on
+/// which a start fails as if another writer had taken the cell (board 19987): nothing is reserved,
+/// and the manager asks again.
+async fn started(
+    manager: &NodeHandle,
+    from: u8,
+    plan: &CellHandover,
+) -> ReceiveCellHandoverRequest {
     for _ in 0..10 {
-        let request =
-            StartCellHandoverRequest { plan: Some(plan.clone()), transfer: transfer.to_vec() };
-        match connect(from).await.start_cell_handover(request).await {
-            Ok(started) => return started.into_inner().digests,
+        let request = StartCellHandoverRequest { plan: Some(plan.clone()) };
+        let starting = async move { connect(from).await.start_cell_handover(request).await };
+        match manager.spawn(starting).await.unwrap() {
+            Ok(started) => {
+                let digests = started.into_inner().digests;
+                let (plan, peer) = (Some(plan.clone()), peer(from).to_string());
+                return ReceiveCellHandoverRequest { plan, peer, digests };
+            }
             Err(err) => {
                 assert!(err.message().contains("another writer took the cell"), "{err}");
-                abort(from, plan.clone()).await;
             }
         }
     }
     panic!("the move never started");
 }
 
-async fn abort(from: u8, plan: CellHandover) {
-    let request = AbortCellHandoverRequest { plan: Some(plan) };
-    connect(from).await.abort_cell_handover(request).await.unwrap();
-}
-
-/// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on.
-/// The manager may call a first try off, and the target may crash as it receives: it asks again
-/// until the move is done.
+/// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on:
+/// each disk by a hand-over of its own, all at the same time. The manager may call a first try off,
+/// and the target may crash as it receives: it asks again until the move is done.
 async fn moved(
     nodes: &mut [NodeHandle],
     manager: &NodeHandle,
-    bucket: &ObjectBucket,
     from: u8,
     guests: Vec<Guest>,
 ) -> Vec<Guest> {
@@ -155,103 +142,50 @@ async fn moved(
     let [source, target] = &mut nodes[usize::from(from) - 1..usize::from(to)] else {
         unreachable!("two hosts, one after the other")
     };
-    let (source_incarnation, target_incarnation) =
-        (host_incarnation(source).await, host_incarnation(target).await);
-    let mut cells = Vec::new();
-    let mut disks = Vec::new();
+    let incarnations = (host_incarnation(source).await, host_incarnation(target).await);
+    let memory = u64::MAX - u64::from(from);
+    let (mut plans, mut disks) = (Vec::new(), Vec::new());
     for guest in guests {
-        let Paused { disk, committed, writer_epoch } = guest.paused().await;
-        cells.push(if disk.ephemeral {
-            HandoverCell {
-                cell: disk.cell,
-                source_incarnation,
-                target_incarnation,
-                ..Default::default()
-            }
-        } else {
-            HandoverCell {
-                cell: disk.cell,
-                source_token: token(from),
-                target_token: token(to),
-                committed,
-                writer_epoch,
-                ..Default::default()
-            }
+        let Paused { disk, barrier } = guest.paused().await;
+        plans.push(match disk.ephemeral {
+            true => rehoming(from, disk.cell, incarnations),
+            false => placing_quiesced(from, disk.cell, (token(from), token(to)), &barrier),
         });
         disks.push(disk);
     }
-    cells.sort_by_key(|cell| cell.cell);
-    // A disk whose backup peer is the target opens nowhere once that has crashed, though the hand-over
-    // brings all its commits (board 19969).
-    let mut target_backs = false;
-    for disk in disks.iter().filter(|disk| !disk.ephemeral) {
-        let head = bucket_cell::head::get(bucket, CellId { tenant: 0, id: disk.cell })
-            .await
-            .unwrap()
-            .unwrap();
-        target_backs |= head.wal_peer.is_some_and(|backup| backup.addr == peer(to).to_string());
-    }
-    let memory = u64::MAX - u64::from(from);
-    let transfer = export_ram(source, memory).await;
-    let plan =
-        CellHandover { source_memory_cell: memory, tenant: 0, secret: vec![from; 32], cells };
+    let exported = export_ram(source, memory).await;
 
-    let called_off = madsim::rand::thread_rng().gen_bool(0.25);
-    let crash_after = madsim::rand::thread_rng()
-        .gen_bool(if target_backs { 0.0 } else { 0.5 })
-        .then(|| Duration::from_micros(madsim::rand::thread_rng().gen_range(0..200_000)));
-    if called_off {
-        let mut plan = CellHandover { source_memory_cell: 0, ..plan.clone() };
-        plan.secret.fill(from + 100);
-        let trying = async move {
-            started(from, &plan, &[]).await;
-            abort(from, plan).await;
-        };
-        manager.spawn(trying).await.unwrap();
+    if madsim::rand::thread_rng().gen_bool(0.25) {
+        join_all(plans.iter().map(|plan| async move {
+            let trying = CellHandover { secret: vec![from + 100; 32], ..plan.clone() };
+            started(manager, from, &trying).await;
+            abort_of(manager, &trying, from).await.unwrap();
+        }))
+        .await;
     }
-    let (starting, ticket) = (plan.clone(), transfer.clone());
-    let starting = async move { started(from, &starting, &ticket).await };
-    let digests = manager.spawn(starting).await.unwrap();
-    let receive = ReceiveCellHandoverRequest {
-        plan: Some(plan.clone()),
-        peer: peer(from).to_string(),
-        digests,
-    };
-    if let Some(after) = crash_after {
-        let receive = receive.clone();
-        // Cut short, or done and its reply lost: asked again either way.
-        let receiving = async move { connect(to).await.receive_cell_handover(receive).await };
-        let _ = madsim::time::timeout(after, manager.spawn(receiving)).await;
+    let starting = plans.iter().map(|plan| started(manager, from, plan));
+    let receiving = join_all(starting).await;
+    if madsim::rand::thread_rng().gen_bool(0.5) {
+        // Cut short, each, or done and its reply lost: asked again either way.
+        let after = madsim::rand::thread_rng().gen_range(0..200_000);
+        let asking = receiving.iter().map(|receive| received(manager, receive, to));
+        let _ = madsim::time::timeout(Duration::from_micros(after), join_all(asking)).await;
         restart_host(target.id()).await;
         // Its old handle spawns on the incarnation that is gone.
         *target = madsim::runtime::Handle::current().get_node(target.id()).unwrap();
     }
-    let receiving = async move {
-        let received = connect(to).await.receive_cell_handover(receive).await;
-        received.unwrap().into_inner().receipt
-    };
-    let receipt = manager.spawn(receiving).await.unwrap();
-    let (_running, receiver) = receive_ram(target, from, memory, &transfer).await;
+    for installed in join_all(receiving.iter().map(|receive| received(manager, receive, to))).await
+    {
+        installed.unwrap();
+    }
+    receive_ram(target, from, memory, &exported.1).await;
     // Every disk's guest goes on: one that stayed away would leave the disk's last backup peer its
     // replica, which may be the source (board 19969).
     let mut guests = Vec::new();
     for disk in disks {
         guests.push(resumed(target, to, disk).await);
     }
-    let transfers = vec![transfer.clone()];
-    let finish = FinishVmMigrationRequest {
-        plan: Some(plan),
-        transfer,
-        receiver,
-        receipt,
-        peer: peer(to).to_string(),
-    };
-    let finishing = async move {
-        finish_vm(from, finish).await;
-        let sealed = FinishHostMigrationRequest { transfers };
-        connect(from).await.finish_host_migration(sealed).await.unwrap();
-    };
-    manager.spawn(finishing).await.unwrap();
+    left((&*source, from), manager, exported, plans.iter()).await;
     guests
 }
 
@@ -272,7 +206,7 @@ async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
     let mut guests = Vec::new();
     let mut persistent = Vec::new();
     for (tag, level) in [(1, FsyncLevel::Ordered), (2, FsyncLevel::Wal)] {
-        let cell = made(&manager, level).await;
+        let cell = made_cell(&manager, CellKind::Disk, level).await;
         persistent.push(cell);
         let disk = Disk { cell, ephemeral: false, tag, written: Vec::new() };
         guests.push(resumed(&nodes[0], 1, disk).await);
@@ -282,7 +216,7 @@ async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
     guests.push(resumed(&nodes[0], 1, disk).await);
 
     for host in 1..HOSTS {
-        guests = moved(&mut nodes, &manager, &bucket, host, guests).await;
+        guests = moved(&mut nodes, &manager, host, guests).await;
         let node = &nodes[usize::from(host) - 1];
         for &cell in &persistent {
             let left = final_cell_path(&roots[usize::from(host) - 1], cell);

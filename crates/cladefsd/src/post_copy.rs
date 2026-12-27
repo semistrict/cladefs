@@ -7,15 +7,11 @@
 //! Only the destination's fault loop installs bytes, so a background transfer
 //! cannot race a fault and overwrite a subsequent store from the guest.
 
-use crate::control::proto::{FinishHostMigrationRequest, FinishVmMigrationRequest};
-use crate::control::status;
 use crate::peers;
 use crate::peers::proto::{RamRegion, ReadGuestRamRequest, ReadGuestRamResponse};
 use cladefs_core::{CellId, Errno, pages::page_size};
 use cladefs_wire::memory_backend::GuestRegion;
-use prost::Message;
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tonic::Status;
@@ -56,169 +52,6 @@ impl crate::Daemon {
         #[cfg(not(madsim))]
         return &self.memory_backends.exports;
     }
-
-    /// Confirms that the VM and its cells are on the target, revokes its RAM's export, then drops
-    /// the persistent cells' copies left here. A retry of what failed part way drops what is left.
-    pub(crate) async fn finish_vm_migration(
-        self: &Arc<Self>,
-        vm: FinishVmMigrationRequest,
-    ) -> Result<(), Status> {
-        if self.confirm_vm_migration(&vm).await? {
-            return Ok(());
-        }
-        let plan = vm.plan.as_ref().ok_or_else(|| status(Errno::EINVAL))?;
-        crate::migration::handover::drop_left(self, plan).await?;
-        let mut state = self.ram_exports().transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(confirmed) = state.done.get_mut(vm.transfer.as_slice()) {
-            confirmed.dropped = true;
-        }
-        Ok(())
-    }
-
-    /// Confirms `vm` on its target, and says whether its cells' copies here are gone already.
-    async fn confirm_vm_migration(
-        self: &Arc<Self>,
-        vm: &FinishVmMigrationRequest,
-    ) -> Result<bool, Status> {
-        let exports = self.ram_exports();
-        let key: Ticket = vm.transfer.as_slice().try_into().map_err(|_| status(Errno::EINVAL))?;
-        let plan = vm.plan.as_ref().ok_or_else(|| status(Errno::EINVAL))?;
-        let digest: Ticket = Sha256::digest(vm.encode_to_vec()).into();
-        let memory = CellId { tenant: plan.tenant, id: plan.source_memory_cell };
-        let source = {
-            let state = exports.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(confirmed) = state.confirmed(&key, &digest).map_err(status)? {
-                return Ok(confirmed.dropped);
-            }
-            let source = state.active.get(&key).ok_or_else(|| status(Errno::ESTALE))?;
-            let expected: Ticket = Sha256::digest(plan.encode_to_vec()).into();
-            if source.backend.memory != memory
-                || source.plan.get() != Some(&expected)
-                || source.receipt.get().is_none_or(|r| r.as_slice() != vm.receipt)
-                || source.receiver.get().is_none_or(|r| r.as_slice() != vm.receiver)
-            {
-                return Err(status(Errno::ESTALE));
-            }
-            source.clone()
-        };
-
-        // Only this VM depends on these peers. Recheck the exact export
-        // after the network calls, under the lock that admits RAM reads.
-        crate::migration::handover::confirmed(self, plan, &vm.peer, &vm.receiver).await?;
-        let mut state = exports.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(confirmed) = state.confirmed(&key, &digest).map_err(status)? {
-            return Ok(confirmed.dropped);
-        }
-        if !state.active.get(&key).is_some_and(|s| Arc::ptr_eq(s, &source)) {
-            return Err(status(Errno::ESTALE));
-        }
-        if source.busy.available_permits() != READS {
-            return Err(status(Errno::EBUSY));
-        }
-        let cells = plan.cells.iter().map(|m| CellId { tenant: plan.tenant, id: m.cell });
-        if state.cells.contains(&memory)
-            || cells.clone().any(|c| c == memory || state.cells.contains(&c))
-        {
-            return Err(status(Errno::ESTALE));
-        }
-        state.cells.insert(memory);
-        state.cells.extend(cells);
-        state.done.insert(key, Confirmed { digest, dropped: false });
-        state.active.remove(&key);
-        Ok(false)
-    }
-
-    pub(crate) fn finish_host_migration(
-        &self,
-        req: FinishHostMigrationRequest,
-    ) -> Result<(), Status> {
-        #[cfg(madsim)]
-        let result = self.ram_exports().retire(&req);
-        #[cfg(not(madsim))]
-        let result = self.memory_backends.retire(&req);
-        result.map_err(status)
-    }
-}
-
-// Completion retains only IDs and hashes for the lifetime of this draining
-// daemon. In particular it holds no reference to guest memory or a peer.
-#[derive(Default)]
-struct Transfers {
-    active: HashMap<Ticket, Arc<Source>>,
-    done: HashMap<Ticket, Confirmed>,
-    cells: HashSet<CellId>,
-    retired: bool,
-}
-
-/// A VM confirmed on its target.
-struct Confirmed {
-    /// Its request's, which a retry repeats.
-    digest: Ticket,
-    /// Whether the copies of its cells that it left here are gone. The host isn't done until then:
-    /// one would fail its drain.
-    dropped: bool,
-}
-
-impl Transfers {
-    fn confirmed(&self, key: &Ticket, digest: &Ticket) -> Result<Option<&Confirmed>, Errno> {
-        match self.done.get(key) {
-            Some(previous) if previous.digest != *digest => Err(Errno::ESTALE),
-            previous => Ok(previous),
-        }
-    }
-}
-
-impl Exports {
-    pub(crate) fn bind_plan(&self, key: &[u8], memory: CellId, plan: Ticket) -> Result<(), Errno> {
-        let state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        let source = state.active.get(key).ok_or(Errno::ESTALE)?;
-        if source.backend.memory != memory || *source.plan.get_or_init(|| plan) != plan {
-            return Err(Errno::ESTALE);
-        }
-        Ok(())
-    }
-    pub(crate) fn prepared(&self, key: &[u8], receipt: Ticket) -> Result<(), Errno> {
-        let state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        let source = state.active.get(key).ok_or(Errno::ESTALE)?;
-        if *source.receipt.get_or_init(|| receipt) != receipt {
-            return Err(Errno::ESTALE);
-        }
-        Ok(())
-    }
-    pub(crate) fn received(&self, key: &[u8], tenant: u64) -> bool {
-        self.arrivals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|v| v.tenant == tenant && *v.done.borrow())
-    }
-    #[cfg(not(madsim))]
-    pub(crate) fn retired(&self) -> bool {
-        self.transfers.lock().unwrap_or_else(PoisonError::into_inner).retired
-    }
-
-    // Registration takes the live registry first too. A restart loses
-    // every completion, so an empty registry alone can never seal a host.
-    pub(crate) fn retire(&self, req: &FinishHostMigrationRequest) -> Result<(), Errno> {
-        let mut state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.active.is_empty()
-            || req.transfers.is_empty()
-            || req.transfers.len() != state.done.len()
-            || state.done.values().any(|vm| !vm.dropped)
-        {
-            return Err(Errno::EBUSY);
-        }
-        let mut seen = HashSet::new();
-        for key in &req.transfers {
-            let key: &Ticket = key.as_slice().try_into().map_err(|_| Errno::EINVAL)?;
-            if !state.done.contains_key(key) || !seen.insert(key) {
-                return Err(Errno::ESTALE);
-            }
-        }
-        state.retired = true;
-        Ok(())
-    }
 }
 
 type ReadRam = dyn Fn(u64, &mut [u8]) -> std::io::Result<()> + Send + Sync;
@@ -226,10 +59,7 @@ type ReadRam = dyn Fn(u64, &mut [u8]) -> std::io::Result<()> + Send + Sync;
 /// One export per connected VM, removed with its LiveGuard. A ticket can only
 /// be redeemed by the first receiving backend, even if a load is retried.
 #[derive(Default)]
-pub struct Exports {
-    transfers: Mutex<Transfers>,
-    arrivals: Mutex<HashMap<Ticket, std::sync::Weak<Arrival>>>,
-}
+pub struct Exports(Mutex<HashMap<Ticket, Source>>);
 
 struct Backend {
     memory: CellId,
@@ -240,21 +70,14 @@ struct Backend {
 struct Source {
     backend: Arc<Backend>,
     receiver: OnceLock<Ticket>,
-    plan: OnceLock<Ticket>,
-    receipt: OnceLock<Ticket>,
     busy: Arc<tokio::sync::Semaphore>,
-}
-
-struct Arrival {
-    tenant: u64,
-    receiver: Ticket,
-    done: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
 pub struct Endpoint {
     backend: Arc<Backend>,
-    incoming: Option<(Ticket, Arc<Arrival>)>,
+    /// The transfer its RAM comes by, and whether all of it has.
+    incoming: Option<(Ticket, tokio::sync::watch::Receiver<bool>)>,
 }
 
 impl Endpoint {
@@ -269,73 +92,62 @@ impl Endpoint {
             incoming: incoming.map(|i| {
                 (
                     i.request.transfer.as_slice().try_into().expect("validated ticket"),
-                    i.arrival.clone(),
+                    i.done.subscribe(),
                 )
             }),
         }
     }
 
-    pub async fn wait(self, key: &[u8]) -> Result<Vec<u8>, Errno> {
-        let (ticket, arrival) = self.incoming.ok_or(Errno::ESTALE)?;
+    pub async fn wait(self, key: &[u8]) -> Result<(), Errno> {
+        let (ticket, mut done) = self.incoming.ok_or(Errno::ESTALE)?;
         if ticket != key {
             return Err(Errno::ESTALE);
         }
-        arrival
-            .done
-            .clone()
-            .wait_for(|v| *v)
-            .await
-            .map(|_| arrival.receiver.to_vec())
-            .map_err(|_| Errno::EIO)
+        done.wait_for(|v| *v).await.map(drop).map_err(|_| Errno::EIO)
     }
 }
 
 impl Exports {
+    fn active(&self) -> std::sync::MutexGuard<'_, HashMap<Ticket, Source>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn start(&self, endpoint: &Endpoint) -> Result<Vec<u8>, Errno> {
-        if endpoint.incoming.as_ref().is_some_and(|(_, arrival)| !*arrival.done.borrow()) {
+        if endpoint.incoming.as_ref().is_some_and(|(_, done)| !*done.borrow()) {
             return Err(Errno::EBUSY);
         }
-        let mut state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.retired || state.cells.contains(&endpoint.backend.memory) {
-            return Err(Errno::ESTALE);
-        }
+        let mut active = self.active();
         if let Some((key, _)) =
-            state.active.iter().find(|(_, s)| Arc::ptr_eq(&s.backend, &endpoint.backend))
+            active.iter().find(|(_, s)| Arc::ptr_eq(&s.backend, &endpoint.backend))
         {
             return Ok(key.to_vec());
         }
         let ticket = ticket();
-        if state.active.contains_key(&ticket) || state.done.contains_key(&ticket) {
+        if active.contains_key(&ticket) {
             return Err(Errno::EAGAIN);
         }
-        state.active.insert(
+        active.insert(
             ticket,
-            Arc::new(Source {
+            Source {
                 backend: endpoint.backend.clone(),
                 receiver: OnceLock::new(),
-                plan: OnceLock::new(),
-                receipt: OnceLock::new(),
                 busy: Arc::new(tokio::sync::Semaphore::new(READS)),
-            }),
+            },
         );
         Ok(ticket.to_vec())
     }
 
     pub fn revoke(&self, endpoint: &Endpoint) {
-        self.transfers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active
-            .retain(|_, s| !Arc::ptr_eq(&s.backend, &endpoint.backend));
+        self.active().retain(|_, s| !Arc::ptr_eq(&s.backend, &endpoint.backend));
     }
 
     pub fn end(&self, endpoint: &Endpoint, key: &[u8]) -> Result<(), Errno> {
         let ticket: Ticket = key.try_into().map_err(|_| Errno::EINVAL)?;
-        let mut state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(source) = state.active.get(&ticket) else {
+        let mut active = self.active();
+        let Some(source) = active.get(&ticket) else {
             // A lost revoke response can be retried, but never acknowledge
             // an old ticket if a different export of this VM is still live.
-            return if state.active.values().any(|s| Arc::ptr_eq(&s.backend, &endpoint.backend)) {
+            return if active.values().any(|s| Arc::ptr_eq(&s.backend, &endpoint.backend)) {
                 Err(Errno::ESTALE)
             } else {
                 Ok(())
@@ -346,7 +158,7 @@ impl Exports {
         }
         let _idle =
             source.busy.clone().try_acquire_many_owned(READS as u32).map_err(|_| Errno::EBUSY)?;
-        state.active.remove(&ticket);
+        active.remove(&ticket);
         Ok(())
     }
 
@@ -365,9 +177,8 @@ impl Exports {
             .try_into()
             .map_err(|_| Status::invalid_argument("invalid receiver"))?;
         let (guest, addr, guard) = {
-            let state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-            let s = state
-                .active
+            let active = self.active();
+            let s = active
                 .get(&ticket)
                 .filter(|s| s.backend.memory.tenant == req.tenant)
                 .ok_or_else(|| Status::not_found("no RAM transfer"))?;
@@ -484,7 +295,6 @@ struct Flight {
 }
 
 pub struct Incoming {
-    arrival: Arc<Arrival>,
     regions: Vec<GuestRegion>,
     client: peers::Client,
     _channel: peers::PeerChannel,
@@ -516,15 +326,12 @@ impl Incoming {
         }
         let (client, channel) = peers::client_on(daemon, &peer)?;
         let (done, _) = tokio::sync::watch::channel(false);
-        let receiver = ticket();
-        let arrival = Arc::new(Arrival { tenant, receiver, done: done.subscribe() });
         let mut incoming = Self {
-            arrival: arrival.clone(),
             client,
             _channel: channel,
             request: ReadGuestRamRequest {
                 transfer,
-                receiver: receiver.to_vec(),
+                receiver: ticket().to_vec(),
                 tenant,
                 site: peers::site_on(daemon).to_owned(),
                 layout: layout(&regions),
@@ -553,10 +360,6 @@ impl Incoming {
         };
         Self::fetch(incoming.client.clone(), incoming.request.clone()).await?;
         incoming.request.layout.clear();
-        let mut arrivals =
-            daemon.ram_exports().arrivals.lock().unwrap_or_else(PoisonError::into_inner);
-        arrivals.retain(|_, old| old.strong_count() != 0);
-        arrivals.insert(receiver, Arc::downgrade(&arrival));
         Ok(incoming)
     }
 

@@ -432,29 +432,29 @@ pub(crate) enum Removal {
     Cell,
     /// This host's copy (`DropCell`): all there is of an ephemeral cell, whose head ends with it.
     Copy,
-    /// The copy a finished hand-over left at its source, whose placement was `token`'s
+    /// The copy an accepted hand-over left at its source, whose placement was `token`'s
     /// ([`DeleteTarget::Left`]): `ESTALE` for any other directory, left as it is.
     Left { token: u64 },
 }
 
 impl Daemon {
-    /// Drops the copy of the persistent cell `cell` that a finished hand-over left here, its
+    /// Drops the copy of the persistent cell `cell` that an accepted hand-over left here, its
     /// source, under the fencing token `token`: its commits are the target's, which uploads them,
     /// so that here they would only ever be commits the bucket lacks, which fail a drain (board
-    /// 19949). Nothing to do if it is gone, or if the cell came back since, under a later token:
-    /// a retry finds either.
+    /// 19949). Nothing to do if there is none, or if what is here is of another placement: the
+    /// target's own, on the target, or one that brought the cell back.
     pub(crate) async fn drop_left(self: &Arc<Self>, cell: CellId, token: u64) -> Result<(), Errno> {
         let Some(pool) = self.disk_pool() else { return Ok(()) };
         let Some(path) = super::find_managed_cell(pool, cell).await? else { return Ok(()) };
-        let came_back = || {
-            log::info!("cladefsd: cell {cell} came back since its move under token {token}");
+        let another = || {
+            log::info!("cladefsd: cell {cell} is here by another placement than token {token}'s");
             Ok(())
         };
-        // Asked before the cell is held, which a guest of the later placement may have open
+        // Asked before the cell is held, which a guest of that placement may have open
         // (`EBUSY`). What can't be read here is read again, and answered for, as it is removed.
         let placed = host_fs::blocking_async(|| local_cell::host_token(&path)).await;
         if placed.is_ok_and(|placed| placed.is_some_and(|placed| placed != token)) {
-            return came_back();
+            return another();
         }
         let dropped = delete_alone(self, path, Removal::Left { token }).await;
         if dropped.local_removed {
@@ -463,7 +463,7 @@ impl Daemon {
         match dropped.outcome.map_err(|err| err.errno) {
             Ok(_) | Err(Errno::ENOENT) => Ok(()),
             // No bucket is asked, whose own `ESTALE` this could be.
-            Err(Errno::ESTALE) => came_back(),
+            Err(Errno::ESTALE) => another(),
             Err(errno) => Err(errno),
         }
     }

@@ -303,7 +303,7 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 **Hand over**: Moving a cell's writing between hosts during live migration.
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
 A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token.
-The first cell in the group records one decision for all members.
+A hand-over is of one cell; a VM's cells move at the same time, by one each.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.
@@ -311,10 +311,8 @@ The receiving memory backend reads faulting pages from the paused source and act
 The VM manager waits for completion before retiring the source.
 
 **Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
-It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination, and removes the source’s directories of those cells, so the manager can stop that source VM.
-Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
+It is the VM manager's alone: cladefs moves each cell by a hand-over of its own, and each VM's RAM by post-copy, and knows neither which are one VM's nor which VMs are to leave.
+The manager fences scheduling, limits how many VMs move at once, and stops the source daemon once the last has left.
 Decommissioning the host is a separate step.
 
 **Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.

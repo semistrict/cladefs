@@ -24,17 +24,6 @@ impl Endpoint {
 }
 
 impl LiveBackends {
-    pub(crate) fn retire(
-        &self,
-        req: &crate::control::proto::FinishHostMigrationRequest,
-    ) -> Result<(), Errno> {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if !entries.is_empty() {
-            return Err(Errno::EBUSY);
-        }
-        self.exports.retire(req)
-    }
-
     pub(crate) fn start_copy(&self, path: &std::path::Path) -> Result<Vec<u8>, Errno> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         self.exports.start(&entries.get(path).ok_or(Errno::ENOENT)?.endpoint)
@@ -52,7 +41,7 @@ impl LiveBackends {
         &self,
         path: &std::path::Path,
         key: &[u8],
-    ) -> Result<Vec<u8>, Errno> {
+    ) -> Result<(), Errno> {
         self.get(path).ok_or(Errno::ENOENT)?.endpoint.wait(key).await
     }
 }
