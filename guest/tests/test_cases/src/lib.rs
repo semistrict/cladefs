@@ -40,6 +40,8 @@ mod test_dax_disk_lmdb_crash;
 use test_dax_disk_lmdb_crash::TestDaxDiskLmdbCrash;
 mod test_dax_disk_reflink;
 use test_dax_disk_reflink::TestDaxDiskReflink;
+mod test_dax_disk_relocation;
+use test_dax_disk_relocation::TestDaxDiskRelocation;
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_rocksdb_crash;
@@ -336,6 +338,11 @@ pub fn test_cases() -> Vec<TestCase> {
             "dax-disk-trim-profile-10t",
             &[Tag::Manual],
             Box::new(TestDaxDiskTrim { window: 10 << 40 }),
+        ),
+        TestCase::new(
+            "dax-disk-relocation",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskRelocation),
         ),
         TestCase::new(
             "dax-disk-resize",

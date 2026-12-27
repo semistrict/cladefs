@@ -1085,6 +1085,15 @@ pub fn create_disk_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladef
     create_cell_of(cladefsd, capacity, cladefs::cladefsd::control::proto::CellKind::Disk)
 }
 
+/// Syncs `cell` on the daemon at `cladefsd`: what it holds by now, uploaded.
+pub fn sync_cell(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()> {
+    use cladefs::cladefsd::control::proto::SyncCellRequest;
+    control(cladefsd)?.call(async |client| {
+        client.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await
+    })?;
+    Ok(())
+}
+
 /// cladefs: creates a new SQLite cell (`CellKind::Sqlite`) of `capacity` bytes on the daemon at
 /// `cladefsd` (default tenant 0), as a program on its host makes one to open through
 /// `libsqlite_cladefs_ext.so`, and returns its assigned [`cladefs::CellId`].

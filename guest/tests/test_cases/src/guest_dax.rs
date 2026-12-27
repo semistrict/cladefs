@@ -26,6 +26,27 @@ pub(crate) fn disk_window(len: u64) -> DiskWindow {
     DiskWindow { made: field("made "), made_ns: field("made_ns ") }
 }
 
+const PAGE: usize = 4096;
+
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct Page([u8; PAGE]);
+
+/// Bytes at an address O_DIRECT takes.
+pub(crate) struct Aligned(Vec<Page>, usize);
+
+impl Aligned {
+    pub(crate) fn new(len: u64, byte: u8) -> Self {
+        let len = len as usize;
+        Self(vec![Page([byte; PAGE]); len.div_ceil(PAGE)], len)
+    }
+
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the vector's pages, plain bytes one after another, are as long or longer.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.1) }
+    }
+}
+
 /// Waits for the disk, which its driver adds once the kernel booted, as init starts.
 pub(crate) fn wait_for_disk() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

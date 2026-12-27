@@ -164,7 +164,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{make_ext4, run};
+    use crate::guest_dax::{Aligned, make_ext4, run};
     use nix::libc;
     use std::ffi::{CStr, CString};
     use std::fs::{self, File};
@@ -190,24 +190,6 @@ mod guest {
     const BLKZEROOUT: libc::Ioctl = 0x127f;
     /// `EXT4_IOC_RESIZE_FS`: `_IOW('f', 16, __u64)`, of the filesystem's blocks.
     const EXT4_IOC_RESIZE_FS: libc::Ioctl = 0x4008_6610;
-
-    #[repr(C, align(4096))]
-    #[derive(Clone)]
-    struct Page([u8; PAGE as usize]);
-
-    /// Bytes at an address O_DIRECT takes.
-    struct Aligned(Vec<Page>, usize);
-
-    impl Aligned {
-        fn new(len: u64, byte: u8) -> Self {
-            Self(vec![Page([byte; PAGE as usize]); len.div_ceil(PAGE) as usize], len as usize)
-        }
-
-        fn bytes(&mut self) -> &mut [u8] {
-            // SAFETY: the vector's pages, plain bytes one after another, are as long or longer.
-            unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.1) }
-        }
-    }
 
     fn open(device: &str) -> File {
         (fs::OpenOptions::new().read(true).write(true))

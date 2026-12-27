@@ -42,6 +42,7 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | [dax-disk](../guest/tests/test_cases/src/test_dax_disk.rs) | ext4 on `/dev/vext0`, DAX writes and mmap, reset, journal replay, e2fsck and readback. |
 | `dax-disk-import-xfs`, `dax-disk-import-ext4` | Mount and check host-imported disk images. |
 | `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-live-migration` | Online growth, snapshot/restore and migration. |
+| `dax-disk-relocation` | A disk most of whose blocks are written over and over, relocated under its guest as that writes and reads on, and read back after a crash. |
 | `dax-disk-zeroes` | Zeroed ranges of every size read zeros after a crash, and growing an ext4 commits almost nothing (`dax-disk-zeroes-profile`, manual, measures what they cost). |
 | `dax-disk-trim-profile-64g`, `dax-disk-trim-profile-10t` | Manual: what a discard costs by what its range holds, and an ext4's trim, fresh, again and in use. |
 | `dax-disk-fio-powerloss-xfs`, `dax-disk-fio-powerloss-ext4` | `fio` `--verify=xxhash --verify_state_save=1` across `mmap`, `psync`, `io_uring`, `direct=0/1`, `fallocate=native`, 4 KiB–8 MiB, `SIGKILL`, cold restore, fsck and `--verify_only`. |

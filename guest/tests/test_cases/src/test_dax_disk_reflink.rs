@@ -60,15 +60,13 @@ mod host {
     use super::*;
     use crate::common::{
         ManagedDaemon, cladefs_guest_should_run, control, create_disk_cell, give_to_the_jail,
-        guest_kernel_slowness, setup_rootfs, spawn_host_daemon, wait_closed,
+        guest_kernel_slowness, setup_rootfs, spawn_host_daemon, sync_cell, wait_closed,
     };
     use crate::dax_oracle::{BARRIER_TIMEOUT, bind_oracle_listener, wait_vm_with_oracle};
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
-    use cladefs::cladefsd::control::proto::{
-        CellKind, CreateCellRequest, PlaceCellRequest, SyncCellRequest,
-    };
+    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest, PlaceCellRequest};
     use std::ffi::{CString, OsStr};
     use std::io::{BufRead, BufReader, Write};
     use std::net::SocketAddr;
@@ -84,13 +82,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     /// The disk nodes the daemon whose metrics are at `address` has reclaimed.
     fn reclaimed_nodes(address: SocketAddr) -> anyhow::Result<u64> {
         crate::measure::counter(address, "cladefsd_disk_reclaimed_nodes_total")
-    }
-
-    fn sync_cell(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()> {
-        control(cladefsd)?.call(async |client| {
-            client.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await
-        })?;
-        Ok(())
     }
 
     fn place_cold_cell(cladefsd: &Path, cell: cladefs::CellId, token: u64) -> anyhow::Result<()> {
