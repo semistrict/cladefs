@@ -1992,6 +1992,34 @@ async fn finishing_a_move_removes_only_the_copy_it_left() {
     verify_persistent_cell(&moving.nodes[0], cell, sequence).await;
 }
 
+// A move is finished only once the source's copy is gone for good: asked again after a sync of the
+// directory it was in failed, which finds no copy, the source answers only once a power loss brings
+// none back, either kind of cell's.
+#[madsim::test]
+async fn a_move_is_finished_once_no_power_loss_brings_its_copy_back() {
+    use cladefs::Errno;
+    use host_fs::{faults, may_outlive_a_crash};
+    let moving = both_kinds_moving().await;
+    let source = moving.nodes[0].id();
+    for (id, receiving) in moving.cells().into_iter().zip(&moving.moves) {
+        received(&moving.mgr, receiving, 2).await.unwrap();
+        let plan = receiving.plan.as_ref().unwrap();
+        let copy = final_cell_path(&moving.roots[0], id.id);
+        let tenant = copy.parent().unwrap();
+        faults::fail_syncs(source, tenant);
+        for asked in ["first", "again"] {
+            let answer = finish_of(&moving.mgr, plan, 1).await;
+            assert_eq!(answer, Err(Some(Errno::EIO)), "{id}, asked {asked}");
+            let there = host_fs::walk_disk(source);
+            assert!(!there.contains_key(copy.strip_prefix("/").unwrap()), "{id}: there still");
+            assert!(may_outlive_a_crash(source, &copy), "{id}: its removal was synced");
+        }
+        faults::heal_syncs(source, tenant);
+        assert_eq!(finish_of(&moving.mgr, plan, 1).await, Ok(()), "{id}");
+        assert!(!may_outlive_a_crash(source, &copy), "{id}: a power loss brings the copy back");
+    }
+}
+
 // A plan of several cells, as builds before took, reserves none of them.
 #[madsim::test]
 async fn a_plan_of_two_cells_is_refused() {

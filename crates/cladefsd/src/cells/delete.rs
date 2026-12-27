@@ -441,11 +441,14 @@ impl Daemon {
     /// Drops the copy of the persistent cell `cell` that an accepted hand-over left here, its
     /// source, under the fencing token `token`: its commits are the target's, which uploads them,
     /// so that here they would only ever be commits the bucket lacks, which fail a drain (board
-    /// 19949). Nothing to do if there is none. `ESTALE`, left as it is, if what is here is of
-    /// another placement: the target's own, on the target, or one made here since.
+    /// 19949). Done once it is gone for good, and if there is none. `ESTALE`, left as it is, if
+    /// what is here is of another placement: the target's own, on the target, or one made here
+    /// since.
     pub(crate) async fn drop_left(self: &Arc<Self>, cell: CellId, token: u64) -> Result<(), Errno> {
         let Some(pool) = self.disk_pool() else { return Ok(()) };
-        let Some(path) = super::find_managed_cell(pool, cell).await? else { return Ok(()) };
+        let Some(path) = super::find_managed_cell(pool, cell).await? else {
+            return pool.gone_for_good(cell).await;
+        };
         let another = || {
             log::info!("cladefsd: cell {cell} is here by another placement than token {token}'s");
             Err(Errno::ESTALE)
@@ -461,7 +464,7 @@ impl Daemon {
             pool.forget_cell(cell);
         }
         match dropped.outcome.map_err(|err| err.errno) {
-            Ok(_) | Err(Errno::ENOENT) => Ok(()),
+            Ok(_) | Err(Errno::ENOENT) => pool.gone_for_good(cell).await,
             // No bucket is asked, whose own `ESTALE` this could be.
             Err(Errno::ESTALE) => another(),
             Err(errno) => Err(errno),

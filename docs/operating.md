@@ -782,6 +782,7 @@ A VM's memory cell, if it is ephemeral, moves as any other of its cells.
    An ephemeral cell needs no `QuiesceCellHandover`, which refuses it.
 3. `ReceiveCellHandover(plan, peer, digests)` on the target copies what it lacks, syncs it to its own disk and takes the cell, `digests` being what `StartCellHandover` returned.
 4. `FinishCellHandover(plan)` on the source, once the target received the cell, removes the source's copy of it.
+   Keep which host the source is: a persistent cell's plan does not name it, and any host with no copy of the cell answers that it has none, which is success.
    To give the hand-over up before that, call `AbortCellHandover(plan)` on the source, which cancels it and says where the cell is.
 
 If one of a VM's cells can't move, abort its plan.
@@ -801,9 +802,10 @@ What to do with each outcome:
 | `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's, or this plan was aborted | Abort the other plan, then ask again, by a fresh plan if this one was aborted. |
 | `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | Undecided: the plan was aborted, or names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
 | `ReceiveCellHandover` succeeds | On the target | Open it there, and call `FinishCellHandover` on the source. |
-| `FinishCellHandover` succeeds | On the target, and the source's copy is gone | Nothing more: the move is over. |
-| `FinishCellHandover` fails with `EBUSY` | Undecided: the target has not received it; or on the target, the source's copy in use for a moment | Call `ReceiveCellHandover` until it succeeds, then ask again. |
-| `FinishCellHandover` fails with `ESTALE` | Moved again since or deleted, or this plan was aborted; or the call went to another host than the source | Go by the plan that moved it last: this one leaves alone what the host has of the cell. |
+| `FinishCellHandover` succeeds | On the target, and the host asked, the source, has no copy | Nothing more: the move is over. |
+| `FinishCellHandover` fails with `EBUSY` | Undecided: the target has not received it | Call `ReceiveCellHandover` until it succeeds, then ask again. |
+| `FinishCellHandover` fails with `EAGAIN` | On the target, the source's copy in use for a moment | Ask again. |
+| `FinishCellHandover` fails with `ESTALE` | Moved again since or deleted, or this plan was aborted; or the call went to a host with a copy that this move did not leave, as the target | Go by the plan that moved it last: this one leaves alone what the host has of the cell. |
 | `FinishCellHandover` fails otherwise, or never answers | On the target, if `ReceiveCellHandover` had succeeded | Ask again. |
 | `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late hand-over can take it | Open it on the source, or move it by a fresh plan. |

@@ -365,9 +365,11 @@ pub(crate) async fn start(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
 
 /// Ends, on its source, the plan's hand-over once the target took the cell: removes the copy it left
 /// here, of which what the bucket lacks is the target's to upload. Answered once the copy is gone,
-/// asked again too. Refused, nothing removed: while the target has yet to take the cell (`EBUSY`);
-/// and for good (`ESTALE`) if the hand-over was aborted, if the cell moved on or was deleted since,
-/// or if what this host has of the cell is not what this hand-over left, which may be its one copy.
+/// asked again too: of a persistent cell also by a host that never had one, as its plan names no
+/// host. Refused, nothing removed: while the target has yet to take the cell (`EBUSY`); while the
+/// copy is in use here (`EAGAIN`); and for good (`ESTALE`) if the hand-over was aborted, if the cell
+/// moved on or was deleted since, or if what this host has of the cell is not what this hand-over
+/// left, which may be its one copy.
 pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
@@ -385,13 +387,18 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
     if bucket_cell::buggify!(0.25) {
         return Err(Status::unavailable("buggify: the target has the cell, its old copy stays"));
     }
-    match p.mode {
+    let removed = match p.mode {
         Mode::Ephemeral { source_inc, .. } if source_inc != incarnation(d) => Err(stale()),
-        Mode::Ephemeral { .. } => remove_local_ephemeral(d, p.cell).await,
+        Mode::Ephemeral { .. } => remove_ephemeral_copy(d, p.cell).await,
         Mode::Persistent { source_token, .. } => {
             d.drop_left(p.cell, source_token).await.map_err(errno)
         }
-    }
+    };
+    removed.map_err(|err| match crate::control::errno(&err) {
+        // Not the `EBUSY` above, which sends the manager to the target.
+        Some(Errno::EBUSY) => saying(Errno::EAGAIN, "the source's old copy is in use".to_owned()),
+        _ => err,
+    })
 }
 
 /// Cancels the plan's hand-over, unless its target took the cell, and says where the cell is. It
@@ -495,47 +502,25 @@ async fn closed_source(
     Ok((placed == token).then_some(closed))
 }
 
-async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
+/// Removes this host's copy of ephemeral `cell`, which is another host's, as `<cell>head` proves: what
+/// a hand-over left at its source, or what one to here finds that an earlier one away left. It is
+/// gone for good then, also if an earlier removal of it was cut short (board 19189).
+async fn remove_ephemeral_copy(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
     let pool = pool(d)?;
-    if let Some(path) = cells::find_managed_cell(pool, cell).await.map_err(errno)? {
-        let _hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &path))
-            .await
-            .map_err(failed)?;
-    } else {
-        // A prior `remove_cell_dir_on` may have unlinked the directory in memory and then failed on
-        // `sync_dir(parent)` with a transient disk fault; sync any existing tenant directory on
-        // retry so a subsequent power loss cannot resurrect the removed cell (board 19189).
+    // Fails if a disk that may hold one is offline.
+    if cells::find_managed_cell(pool, cell).await.map_err(errno)?.is_some() {
         for disk in pool.disks() {
-            if let Some(parent) = DiskPool::cell_path(disk, cell).parent()
-                && aio::exists(parent).await.map_err(failed)?
-            {
-                aio::sync_dir(parent).await.map_err(failed)?;
+            let path = DiskPool::cell_path(disk, cell);
+            if !aio::exists(&path).await.map_err(failed)? {
+                continue;
             }
+            let _hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
+            host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &path))
+                .await
+                .map_err(failed)?;
         }
     }
-    pool.forget_cell(cell);
-    Ok(())
-}
-
-/// Removes any stale local copy of ephemeral `cell` on a hand-over's target once `<cell>head` in the
-/// bucket authoritatively proves that its source owns it: a leftover from an earlier hand-over away
-/// from this host whose local removal or parent-dir `fsync` was interrupted by a crash or transient
-/// disk fault (board 19189).
-async fn remove_stale_ephemeral_target(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
-    let pool = pool(d)?;
-    for disk in pool.disks() {
-        let stale_path = DiskPool::cell_path(disk, cell);
-        if !aio::exists(&stale_path).await.map_err(failed)? {
-            continue;
-        }
-        let _hold = cells::hold_cell_alone(d, &stale_path).await.map_err(errno)?;
-        host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &stale_path))
-            .await
-            .map_err(failed)?;
-        pool.forget_cell(cell);
-    }
-    Ok(())
+    pool.gone_for_good(cell).await.map_err(errno)
 }
 
 // Hash the same canonical sequence at source, in transit and on disk. The
@@ -969,7 +954,7 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
         if let Mode::Ephemeral { source_inc, .. } = p.mode
             && found.ephemeral_owner == Some(source_inc)
         {
-            remove_stale_ephemeral_target(d, p.cell).await?;
+            remove_ephemeral_copy(d, p.cell).await?;
         }
         stage::retire_others(d, p.cell, (p.id, p.stage_holder(target))).await.map_err(failed)?;
     }

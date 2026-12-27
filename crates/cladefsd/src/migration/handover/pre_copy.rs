@@ -258,7 +258,7 @@ async fn one_round(
         let b = daemon_bucket_on(d).map_err(errno)?;
         let h = held(&b, p.cell).await?.head;
         if h.transfer.is_none() && p.at_source(&h) {
-            remove_stale_ephemeral_target(d, p.cell).await?;
+            remove_ephemeral_copy(d, p.cell).await?;
         }
     }
     let install = Install::locate(d, p, None).await?;

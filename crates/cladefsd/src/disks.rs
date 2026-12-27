@@ -671,6 +671,27 @@ impl DiskPool {
         self.index.lock().unwrap().remove(&cell);
     }
 
+    /// Makes sure that `cell`, whose directory is on none of the pool's disks, stays gone, and
+    /// forgets it. Its removal may have ended before its parent directory was synced, which failed
+    /// or a crash came first: a power loss would bring it back, though a removal asked again finds
+    /// none (board 19189). So whoever answers that a cell is gone, having found none, asks this.
+    pub(crate) async fn gone_for_good(&self, cell: CellId) -> Result<(), Errno> {
+        self.forget_cell(cell);
+        for disk in &self.disks {
+            let path = Self::cell_path(disk, cell);
+            let Some(tenant) = path.parent() else { continue };
+            match host_fs::aio::sync_dir(tenant).await {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("cladefsd: syncing {}, which {cell} left: {err}", tenant.display());
+                    return Err(Errno::EIO);
+                }
+                // Not found: no cell of its tenant was ever on this disk.
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the managed disk ID whose `cells_dir` contains `path`, if any.
     pub(crate) fn disk_id_for_path(&self, path: &Path) -> Option<String> {
         self.disks.iter().find(|d| path.starts_with(&d.cells_dir)).map(|d| d.id.clone())
