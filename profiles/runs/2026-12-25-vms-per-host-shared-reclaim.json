@@ -1,0 +1,160 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-25-vms-per-host-shared-reclaim",
+  "recorded_at": "2026-12-25T22:18:59Z",
+  "kind": "benchmark",
+  "title": "VMs held by a 12 GiB host, memory reclaimed from the daemon and its VMs together",
+  "tags": [
+    "density",
+    "governor",
+    "reclaim",
+    "zram"
+  ],
+  "source": {
+    "commit": "211708ee2",
+    "branch": "t3/review-swap-cold-memory-detection",
+    "dirty": false,
+    "board_task": 14532,
+    "baseline_id": "2026-12-25-vms-per-host-reclaim-by-vm"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC 7443P",
+    "cpus": 48,
+    "filesystem": "hotbed workspace, a Firecracker VM of 12 GiB with nested KVM",
+    "isolated_bench": false,
+    "build_config": "bazel --config=musl-x86_64"
+  },
+  "command": "CLADEFS_CELLS_MAX=240 CLADEFS_CELLS_FILL=1 CLADEFS_CELLS_STEP=16 CLADEFS_CELLS_WINDOW_SECS=10 scripts/test-e2e.sh cells-per-host-dax",
+  "cases": [
+    {
+      "suite": "cells-per-host",
+      "name": "fill-12-gib",
+      "parameters": {
+        "host_mib": 11962,
+        "zram_mib": 11962,
+        "step_vms": 16,
+        "window_s": 10,
+        "dax": true
+      },
+      "metrics": [
+        {
+          "name": "vms_held",
+          "value": 145.0,
+          "unit": "count",
+          "direction": "higher_is_better",
+          "samples": [
+            149,
+            147,
+            144,
+            90,
+            105,
+            146
+          ]
+        },
+        {
+          "name": "swap_churn_full",
+          "value": 10.4,
+          "unit": "MiB/s",
+          "direction": "lower_is_better",
+          "samples": [
+            4.4,
+            10.1,
+            14.4,
+            13.2,
+            10.1,
+            10.7
+          ]
+        },
+        {
+          "name": "boot_p99",
+          "value": 795.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            750,
+            720,
+            1330,
+            810,
+            980,
+            780
+          ]
+        },
+        {
+          "name": "tick_p99",
+          "value": 1.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            1,
+            0,
+            0,
+            126,
+            128,
+            1
+          ]
+        },
+        {
+          "name": "fsync_p99",
+          "value": 1.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            1,
+            0,
+            1,
+            136,
+            181,
+            1
+          ]
+        },
+        {
+          "name": "vmm_pss_per_vm",
+          "value": 24.9,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            25.5,
+            24.3,
+            24.3,
+            60.7,
+            40.6,
+            24.2
+          ]
+        },
+        {
+          "name": "vm_reclaim",
+          "value": 10605.5,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            11117.0,
+            10395.0,
+            11366.0,
+            2673.0,
+            5142.0,
+            10816.0
+          ]
+        },
+        {
+          "name": "cpu_stolen",
+          "value": 14.5,
+          "unit": "%",
+          "direction": "informational",
+          "samples": [
+            9,
+            1,
+            20,
+            24,
+            31,
+            5
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "VMs started until four starts in a row were refused, 10 s apart. The samples pair up with those of the other record, in order: each two fills began at the same moment in two equal VMs of one host, so that its other work slowed both. Latencies are of the last step, with the host full. swap_churn_full is what moved to zram and back a second once no VM was admitted. Both sides ran under one harness, the candidate's."
+}

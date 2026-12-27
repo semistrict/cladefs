@@ -1268,8 +1268,13 @@ impl ExecCtx {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
                     Outcome::refused(&st)
                 }
-                Err(None) => {
+                // The daemon asked died, and its successor, up already, was asked nothing.
+                Err(None) if self.hung_up && self.rebooted.contains(&h) => {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
+                    Outcome::GaveUp
+                }
+                Err(None) => {
+                    self.model.cells[idx].version_unanswered(keep_last % 4);
                     Outcome::GaveUp
                 }
             }
@@ -1296,14 +1301,12 @@ impl ExecCtx {
             };
             // Whichever host lists them, those the cell's head names are among them.
             let c = &self.model.cells[idx];
-            for v in &c.versions {
-                let there = listed.iter().any(|listed| listed.id == v.id && listed.uploaded);
-                assert!(
-                    there != v.dropped || v.maybe_dropped,
-                    "version {} of cell {:x}, dropped: {}, listed on host {h}: {listed:?}",
-                    v.id,
-                    c.cell,
-                    v.dropped,
+            let uploaded = listed.iter().filter(|listed| listed.uploaded);
+            let uploaded: Vec<u64> = uploaded.map(|listed| listed.id).collect();
+            if let Some(why) = c.versions_unexplained(&uploaded) {
+                panic!(
+                    "cell {:x}'s versions listed on host {h}: {why}: {listed:?}, of {:?}",
+                    c.cell, c.versions
                 );
             }
             self.observer().milestone("versions_listed");

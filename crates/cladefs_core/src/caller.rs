@@ -128,6 +128,12 @@ pub async fn gone() {
     }
 }
 
+/// Whether the caller of the call this runs in has given up on its answer, as far as the daemon
+/// has heard: [`gone`] would complete at once.
+pub fn is_gone() -> bool {
+    gone().now_or_never().is_some()
+}
+
 /// Returns a `'static` future that resolves once the current control call's caller gives up
 /// ([`detached`]), or `None` outside a control call or inside [`finish_to_end`]. Suitable for
 /// forwarding to tasks spawned on another runtime (such as the bucket uploader runtime, board
