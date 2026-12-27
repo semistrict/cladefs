@@ -287,9 +287,9 @@ CLADEFS_GC_BIN=$(bazel_output --config="$musl_cfg" //crates/bucket_cell:cladefs-
 export CLADEFSCTL_BIN CLADEFS_GC_BIN
 musl_verify_static "$cladefsd_bin" "$CLADEFSCTL_BIN" "$CLADEFS_GC_BIN"
 # cladefs: SQLite's loadable extension, libsqlite_cladefs_ext.so, built for this host as a program
-# here loads it, for sqlite-xfs-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
+# here loads it, for sqlite-ext4-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
 # only for a run selecting that case, as no other loads it, unless SQLITE_CLADEFS_EXT names one.
-if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-xfs-dax-disk; then
+if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-ext4-dax-disk; then
     (cd "$root" && bazel build --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
     SQLITE_CLADEFS_EXT=$(bazel_output --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
     export SQLITE_CLADEFS_EXT
@@ -746,6 +746,45 @@ for (comm, call), count in sorted(seen.items()):
     print(f"{comm}\t{call}\t{count}")
 ' > "$results/seccomp-log.txt"
     echo "seccomp: $(wc -l < "$results/seccomp-log.txt") thread and call pairs refused" >&2
+fi
+# cladefs: the daemon's memory in huge pages is its page cache's slabs, which ask for them, and may have
+# them; none of it is its allocator's, which gives back only what is free of a whole one: an update of
+# mimalloc that asked for them doubled the memory of a daemon of 16 VMs (board 20299).
+#
+# What the page cache's slabs hold, in KiB, as the daemon last said; nothing of one that doesn't say it.
+page_cache_slabs() {
+    awk '/^memory: / {
+        for (i = 2; i <= NF; i++) { split($i, field, "="); bytes[field[1]] = field[2] }
+        if ("pages-spare" in bytes) print int((bytes["pages"] + bytes["pages-spare"]) / 1024)
+    }' "$results/$daemon_file-stats.txt" 2> /dev/null || true
+}
+host_thp=/sys/kernel/mm/transparent_hugepage
+if [[ $os != Linux || ! -d $host_thp || -n ${CLADEFSD_WRAP:-} || -z $(page_cache_slabs) ]]; then
+    # A wrapper's process may be another than its daemon's.
+    echo "the extent daemon's huge pages: not checked" >&2
+elif kill -0 "$daemon" 2> /dev/null; then
+    # What it said last may be of before its page cache shrank, which would hide as much of its
+    # allocator's: it looks five times a second, and says what changed. Tried again, as its page cache
+    # may grow after it said so.
+    for _ in 1 2 3 4 5; do
+        sleep 0.5
+        slabs=$(page_cache_slabs)
+        huge=$(as_root awk '$1 == "AnonHugePages:" { print $2 }' "/proc/$daemon/smaps_rollup")
+        (( huge > slabs )) || break
+    done
+    echo "the extent daemon: $huge KiB in huge pages, $slabs KiB in its page cache's slabs" >&2
+    # Before Linux 6.18 a host that gives them to all, or those of one size, gives them to the
+    # allocator, asked or not.
+    if (( huge > slabs )) &&
+        { ! grep -qsF '[always]' "$host_thp/enabled" "$host_thp"/hugepages-*/enabled ||
+            printf '6.18\n%s\n' "$(uname -r)" | sort -VC; }; then
+        echo "the extent daemon's allocator holds memory in huge pages" >&2
+        status=1
+    fi
+    if ! grep -q '^THP_enabled:[[:space:]]*1$' "/proc/$daemon/status"; then
+        echo "the extent daemon's page cache can't have huge pages: they are off for its process" >&2
+        status=1
+    fi
 fi
 # cladefs: stop the extent daemon before scanning its log so its buffered stderr lines are flushed
 # before the post-run log checks run.

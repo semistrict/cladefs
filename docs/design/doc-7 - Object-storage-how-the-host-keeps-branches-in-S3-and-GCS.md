@@ -205,7 +205,7 @@ A cell's head is two things, which a reader joins (`layout::Head`):
 
 - **The taking record**, `<C>head`: what made the cell, its wrapped keys, the epoch and holder of its writer's taking, the fencing token, and the WAL's backup peer.
   Every update is conditional on the version last read (`If-Match`, or a GCS generation).
-  It changes on a take, a placement raising its token, a deletion, a shredding, a key rotation, a promotion, a hand-over, or a change of backup peer, and never for a commit.
+  It changes on a take, a placement raising its token, a deletion, a shredding, a key rotation, a hand-over, or a change of backup peer, and never for a commit.
 - **The states** of each epoch, `<C>e/<E>/state/<n>`: where the cell ends, which epochs wrote which segments, the checkpoint, the versions, and the versions dropped.
   Each is written once, by its epoch's writer, one at a time, each built on the last.
 
@@ -233,7 +233,7 @@ Otherwise the writer is fenced, and stops for good.
 **Taking a cell**, to open it the first time, after a crash, or on another host:
 
 1. Claim the record, conditionally, at the next epoch.
-   Refused if the cell is deleted, shredded, still being forked or promoted, ephemeral, or promised to another host by a hand-over, or if the head's token is higher.
+   Refused if the cell is deleted, shredded, still being forked, ephemeral, or promised to another host by a hand-over, or if the head's token is higher.
 2. Freeze where the epoch before ends: its newest state, then a listing of its segments, walked from that state's end to the first one missing (rule `contiguous_prefix`: counting past a gap would name a segment that never landed), and back to the last that ends a commit.
 3. Recover, and write the first state of the new epoch, carrying the versions over (rule `versions_carried`).
    A version dropped whose cutting segment is past the old state's end stays dropped, because the old state says so (`dropped`, rule `dropped_named`); its footer alone would bring it back.
@@ -245,8 +245,9 @@ A take keeps the backup peer the record names until that peer's commits are uplo
 
 **Hand-over.**
 A live migration reserves the cell for a peer, in the record, at a higher token; until it is decided, no one else takes the cell.
-For a group of cells there is one decision, written on the first, so that all of them move or none does.
-They are reserved in the order of their IDs.
+The write that decides it also gives the cell to its target, or leaves it to its source.
+Cells of both kinds move so, each by a hand-over of its own; a VM's all at the same time.
+Builds before 2026-12-28 moved up to 64 cells by one decision, written on the first (`dead-ends/several-cells-by-one-hand-over.md`).
 
 **Minting.**
 A writer mints extent IDs from its epoch's own range (the epoch in the bits from 40 up).
@@ -565,7 +566,7 @@ That is as safe as a pass in full, because a pass's decision is a function of wh
 - What it reads under the prefix is in the listing.
   A new state, a take, a reference written or retired, each changes it.
 - A parent's checkpoint at an origin, which it reads elsewhere, is written once, and is kept by this cell's reference.
-- Whenever a pass went by anything else, it records no digest, and the next goes in full: a fork being made (its parent's head decides), an ephemeral cell or a promotion under way (a tombstone decides), an origin found lost.
+- Whenever a pass went by anything else, it records no digest, and the next goes in full: a fork being made (its parent's head decides), an ephemeral cell (a tombstone decides), an origin found lost.
 - Reader pins go stale with no change to the listing, so a look checks the dates it lists.
 
 The lease also records what the cell takes, by kind of object, which `cladefs-gc --usage` sums by tenant without listing them.
@@ -609,7 +610,7 @@ Its comment names the mutation of the model that removes it, if the model has it
 
 - **The model**, `crates/spec_models/src/bucket.rs` (Stateright), checks the protocol exhaustively in small worlds: takes, commits, versions, forks, deletions, passes and crashes.
   Losing data shows as `NoAckedLost` (an acknowledged commit missing) or `NothingNeededGone` (an object deleted that a live cell, a version or a fork reads).
-  `reader_pins.rs`, `peer_wal.rs`, `ephemeral.rs`, `promote.rs` and `host_migration.rs` beside it check their own protocols.
+  `reader_pins.rs`, `peer_wal.rs`, `ephemeral.rs` and `host_migration.rs` beside it check their own protocols.
   Run `bazel test //crates/spec_models:bucket_spec_test`, or `//crates/spec_models:all_specs`.
 - **The simulation** runs real daemons and collectors against a simulated bucket, under one seed, with faults in the bucket, the disks and the network, and hosts killed ([doc-24](<doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)).
   What the model takes for one step and the code does in many (a listing's pages, a recovery's reads) is the simulation's to check.

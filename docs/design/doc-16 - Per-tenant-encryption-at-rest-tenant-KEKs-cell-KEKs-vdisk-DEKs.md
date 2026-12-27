@@ -160,7 +160,7 @@ Only a reader holding no key at all, as the collector's marking is, takes an obj
 - **Memory** holds plaintext: the extent cache, DAX windows, unpacked parts.
   A VM's RAM moved between hosts goes under the peers' mutual TLS, and in the clear where `[peers].insecure_disable_mtls` turns TLS off.
 - **An ephemeral cell** is encrypted as any other.
-  Its local checkpoint keeps its wrapped keys, and it keeps those keys when it is promoted into the bucket.
+  Its local checkpoint keeps its wrapped keys.
 
 ## Who holds which key
 

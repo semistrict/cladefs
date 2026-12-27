@@ -302,7 +302,7 @@ impl ClusterState {
 }
 
 /// The cell whose directory at its own path `dir` is, as that names it.
-fn cell_named(dir: &Path) -> Option<CellId> {
+pub fn cell_named(dir: &Path) -> Option<CellId> {
     let tenant = dir.parent()?;
     let number = |dir: &Path| base32_id::parse_padded(dir.file_name()?.to_str()?);
     (tenant.parent()?.file_name()? == "cells").then_some(())?;

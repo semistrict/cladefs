@@ -39,8 +39,7 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
-/// The longest a booting daemon waits for its BUGGIFY's late start: past the 1.5 s a migration's
-/// prepares to it take to give up (`migration::PREPARE_TRIES`). Every boot may wait it, a boot
+/// The longest a booting daemon waits for its BUGGIFY's late start. Every boot may wait it, a boot
 /// started again after a failed one too, so that a try of a host whose boot fails costs up to 15 s
 /// (madsim's 1 to 10 s restart, then this): four tries fit in the minute a madsim test gives a
 /// host's control API to answer (`STARTED_WITHIN`), against six without it.
@@ -55,7 +54,7 @@ pub(super) async fn boot_embedded_with_vars(
 ) -> anyhow::Result<()> {
     // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
     // disk mount starts one host's process after its peers', so that a peer names it, and a
-    // manager asks of it, before it serves: a migration to it answered `ENOTCONN` meanwhile.
+    // manager asks of it, before it serves: a hand-over to it is refused meanwhile.
     if bucket_cell::buggify!(0.5) {
         bucket_cell::buggify::hold(LATE_BOOT_HOLD).await;
     }
@@ -244,9 +243,6 @@ pub(super) async fn boot_embedded_with_vars(
     if cleared > 0 {
         log::info!("cladefsd: cleared {cleared} cell directories a prior run left unmade");
     }
-    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
-        .await
-        .context("recovering ephemeral handover staging directories on boot")?;
 
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
     // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
@@ -298,6 +294,13 @@ pub(super) async fn boot_embedded_with_vars(
         }
         None => None,
     };
+
+    // Before anything serves, so that no opening finds a cell missing that a hand-over took; and
+    // once this host's backup store and peer address are known, by which a cell taken is freed of a
+    // backup that this host kept before it restarted.
+    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
+        .await
+        .context("settling what hand-overs left staged")?;
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board

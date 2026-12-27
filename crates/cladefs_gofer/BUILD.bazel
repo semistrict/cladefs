@@ -84,6 +84,7 @@ cladefs_rust_test(
     target_compatible_with = _COMPAT,
     deps = [
         "//crates/confine",
+        "//crates/ext4_layout",
         "//crates/libcladefs:libcladefs_for_test",
     ] + all_crate_deps(normal_dev = True),
 )
@@ -101,9 +102,9 @@ cladefs_rust_fuzz_test(
     ] + all_crate_deps(normal = True, normal_dev = True),
 )
 
-# Full VM end-to-end tests verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
+# Full VM end-to-end tests verifying the ext4's growth (17006), live private-DAX reclaim (17007),
 # single-commit fsync (17008), Bazel-built AOT wasm2c DAX helper, >16 GiB cell support (17016),
-# real-XFS reflink CoW FIEMAP invalidation, and the shipped `cladefs-gofer` confined (17799).
+# the FIEMAP cache over every kind of write to an ext4's files, and the shipped `cladefs-gofer` confined (17799).
 # The helper carries its guest (`cladefs-guest lisafsd`, fused into its kernel).
 cladefs_rust_test(
     name = "gofer_vm_e2e_test",
@@ -132,6 +133,7 @@ cladefs_rust_test(
     target_compatible_with = _COMPAT,
     deps = [
         "//crates/confine",
+        "//crates/ext4_layout",
         "//crates/libcladefs:libcladefs_for_test",
     ] + all_crate_deps(normal_dev = True),
 )

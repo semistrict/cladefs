@@ -259,9 +259,8 @@ mod host {
         Ok(metrics)
     }
 
-    /// The daemon's metrics at `address`, its unlabelled whole-numbered ones, each by its name,
-    /// `cladefsd_NAME`.
-    pub fn counters(address: SocketAddr) -> anyhow::Result<BTreeMap<String, u64>> {
+    /// The daemon's metrics at `address`, as it renders them.
+    fn scrape(address: SocketAddr) -> anyhow::Result<String> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to the daemon's metrics at {address}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -273,7 +272,25 @@ mod host {
             .with_context(|| format!("the daemon's metrics at {address}, read within 10 s"))?;
         let (head, body) = response.split_once("\r\n\r\n").context("the metrics' response")?;
         anyhow::ensure!(head.starts_with("HTTP/1.1 200"), "the daemon's metrics: {head}");
-        Ok((body.lines())
+        Ok(body.to_owned())
+    }
+
+    /// How many requests of `kind` the daemon at `address` has answered its VMs, and the seconds
+    /// they took it in all.
+    pub fn requests(address: SocketAddr, kind: &str) -> anyhow::Result<(u64, f64)> {
+        let body = scrape(address)?;
+        let value = |part: &str| {
+            let name = format!("cladefsd_request_duration_seconds_{part}{{kind=\"{kind}\"}} ");
+            (body.lines().find_map(|line| line.strip_prefix(&name)))
+                .with_context(|| format!("no metric {name}"))
+        };
+        Ok((value("count")?.trim().parse()?, value("sum")?.trim().parse()?))
+    }
+
+    /// The daemon's metrics at `address`, its unlabelled whole-numbered ones, each by its name,
+    /// `cladefsd_NAME`.
+    pub fn counters(address: SocketAddr) -> anyhow::Result<BTreeMap<String, u64>> {
+        Ok((scrape(address)?.lines())
             .filter_map(|line| {
                 let (name, value) = line.split_once(' ')?;
                 if !name.starts_with("cladefsd_") || name.contains('{') {

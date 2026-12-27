@@ -7,15 +7,22 @@
 //! - `create-ephemeral-memory GRPC_SOCK SIZE_BYTES [--tenant T]`
 //! - `serve-memory GRPC_SOCK CELL SOCKET_PATH [--persist-deadline-ms N]`
 //! - `vmm-session SOCKET_PATH SIZE_BYTES FIFO_PATH [--eager | --uffd | --auto] [--wp]`
+//! - `move STEP GRPC_SOCK ...`: a step of the hand-over of an ephemeral cell of any kind, asked of
+//!   the daemon it is for, as a VM manager does ([`CellMove`](cladefs::cladefsd::control::cell_move)):
+//!   `incarnation`; `plan CELL TARGET_INCARNATION SOURCE_PEER` on the source, which prints the MOVE
+//!   the others take; `pre-copy MOVE` on the target; `start MOVE` on the source, which prints it with
+//!   what was offered; `receive MOVE` on the target; `abort MOVE` on the source, which prints `KEPT`
+//!   or `MOVED`.
 //!
 //! Speaks the exact `Mappings` Unix-socket protocol Firecracker and `libmachine-firecracker` use,
 //! supporting both real `/dev/userfaultfd` lazy fault handling (with optional `uffd-wp`) and eager
-//! mode (`PrivatePages` file over `SCM_RIGHTS`) so live `PromoteEphemeralCell`, multi-hop memory
-//! forks, cache evictions, and power-loss crashes can be tested end-to-end on unmodified Linux.
+//! mode (`PrivatePages` file over `SCM_RIGHTS`) so multi-hop memory forks,
+//! cache evictions, and power-loss crashes can be tested end-to-end on unmodified Linux.
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod imp {
     use anyhow::{Context, Result, bail};
+    use cladefs::cladefsd::control::cell_move::{self, CellMove};
     use cladefs::cladefsd::control::{self, proto};
     use cladefs_wire::memory_backend::{self as protocol, Entry, FromVmm, GuestRegion, ToVmm};
     use std::collections::BTreeSet;
@@ -421,6 +428,49 @@ mod imp {
             .into_inner();
         let cell = cladefs::CellId { tenant: resp.tenant, id: resp.cell };
         println!("{cell}");
+        Ok(())
+    }
+
+    async fn cmd_move(args: &[String]) -> Result<()> {
+        const USAGE: &str = "usage: move incarnation GRPC_SOCK | \
+             move plan GRPC_SOCK CELL TARGET_INCARNATION SOURCE_PEER | \
+             move pre-copy|start|receive|abort GRPC_SOCK MOVE";
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let [step, grpc_sock, ref rest @ ..] = args[..] else { bail!(USAGE) };
+        let planned = |hex: &str| CellMove::from_hex(hex).context("MOVE is none this printed");
+        let mut daemon = control::connect(Path::new(grpc_sock))
+            .await
+            .with_context(|| format!("connecting to control socket {grpc_sock}"))?;
+        match (step, rest) {
+            ("incarnation", []) => {
+                println!("{}", cell_move::incarnation(&mut daemon).await?.into_inner());
+            }
+            ("plan", &[cell, target, peer]) => {
+                let source = cell_move::incarnation(&mut daemon).await?.into_inner();
+                let moving = CellMove::new(parse_cell(cell)?, (source, peer), target.parse()?);
+                moving.allow(&mut daemon).await.context("AllowCellPreCopy")?;
+                println!("{}", moving.to_hex());
+            }
+            ("pre-copy", &[moving]) => {
+                planned(moving)?.pre_copy(&mut daemon, 2).await.context("PreCopyCellHandover")?;
+            }
+            ("start", &[moving]) => {
+                let mut moving = planned(moving)?;
+                moving.start(&mut daemon).await.context("StartCellHandover")?;
+                println!("{}", moving.to_hex());
+            }
+            ("receive", &[moving]) => {
+                planned(moving)?.receive(&mut daemon).await.context("ReceiveCellHandover")?;
+            }
+            ("abort", &[moving]) => match planned(moving)?.abort(&mut daemon).await {
+                Ok(_) => println!("KEPT"),
+                Err(status) if control::errno(&status) == Some(cladefs::Errno::EEXIST) => {
+                    println!("MOVED");
+                }
+                Err(status) => return Err(status).context("AbortCellHandover"),
+            },
+            _ => bail!(USAGE),
+        }
         Ok(())
     }
 
@@ -1619,24 +1669,6 @@ mod imp {
     // reclaim + disconnect/drain stress mode (board 15725, 15734).
     // -------------------------------------------------------------------------
 
-    /// Fails the run as `report_uffd_corrupt` does if `status`, `call`'s answer, says data was
-    /// lost or corrupt; a refusal under faults it leaves to its caller.
-    fn report_if_data_lost(call: &str, status: &tonic::Status) {
-        let message = status.message().to_ascii_uppercase();
-        // As the chaos client classifies them: corruption by its errno (EBADMSG, EUCLEAN, sent
-        // as Internal with the errno in metadata), its code, or its words.
-        let corrupt_errno = control::errno(status).is_some_and(|errno| {
-            matches!(errno, cladefs::Errno::EBADMSG | cladefs::Errno::EUCLEAN)
-        });
-        if corrupt_errno
-            || status.code() == tonic::Code::DataLoss
-            || message.contains("CORRUPT")
-            || message.contains("DATA_LOSS")
-        {
-            report_uffd_corrupt(&format!("{call}: {status}"));
-        }
-    }
-
     fn report_uffd_corrupt(msg: &str) -> ! {
         bucket_cell::buggify::always_fail("uffd_vq_corrupt", msg);
         eprintln!("UFFD_CORRUPT {msg}");
@@ -2726,7 +2758,6 @@ mod imp {
         let mut seed: u64 = 42;
         let mut mem_bytes: u64 = 1024 * 1024;
         let mut window_bytes: u64 = 512 * 1024;
-        let mut promote_live = false;
         let mut reclaim_nodes: usize = 0;
 
         let mut i = 0;
@@ -2773,16 +2804,13 @@ mod imp {
                         .parse()
                         .context("parsing --window-bytes")?;
                 }
-                "--promote-live" => {
-                    promote_live = true;
-                }
                 "--reclaim-nodes" => {
                     reclaim_nodes = next_flag_val(args, &mut i, flag, inline_val)?
                         .parse()
                         .context("parsing --reclaim-nodes")?;
                 }
                 other => bail!(
-                    "unknown flag {other:?}; usage: commit-vq-stress [--vms PATH] [--control PATH] [--cell ID] [--disk-cell ID] [--rounds N] [--threads T] [--seed S] [--mem-bytes B] [--window-bytes B] [--promote-live] [--reclaim-nodes N]"
+                    "unknown flag {other:?}; usage: commit-vq-stress [--vms PATH] [--control PATH] [--cell ID] [--disk-cell ID] [--rounds N] [--threads T] [--seed S] [--mem-bytes B] [--window-bytes B] [--reclaim-nodes N]"
                 ),
             }
             i += 1;
@@ -3135,7 +3163,7 @@ mod imp {
             }));
         }
 
-        // Spawn concurrent commit + persist + governor reclaim + optional live promote thread.
+        // Spawn concurrent commit + persist + governor reclaim thread.
         let vmm_c = Arc::clone(&session.vmm);
         let stop_c = Arc::clone(&session.stop);
         let workers_done_c = Arc::clone(&workers_done);
@@ -3150,14 +3178,13 @@ mod imp {
         let mut disk_stream_c = session.disk_stream.take();
 
         let commit_thread = std::thread::spawn(move || {
-            // Without it no promotion nor reclaim would run: the thread panics, which its join
+            // Without it no reclaim would run: the thread panics, which its join
             // reports.
             let crt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("building the commit thread's runtime");
             let mut iter = 0u64;
-            let mut promoted = false;
             while !workers_done_c.load(Ordering::Acquire) && !stop_c.load(Ordering::Acquire) {
                 if let Some(ring) = vq.as_mut() {
                     let mut mask = dirty_c.swap(0, Ordering::AcqRel);
@@ -3242,52 +3269,6 @@ mod imp {
                         } else if ring.attach(&cq_rx).is_err() {
                             break;
                         }
-                    }
-                }
-
-                // Live ephemeral->bucket promotion while `ServeMemory` + UFFD workers are actively
-                // faulting and committing (`memory_backend::handle_swap` / `mem_handle_swap`).
-                if promote_live
-                    && !promoted
-                    && (iter == 1 || iter == 5)
-                    && !stop_c.load(Ordering::Acquire)
-                {
-                    let ok = crt.block_on(async {
-                        let Ok(mut daemon) = control::connect(&control_sock_c).await else {
-                            return false;
-                        };
-                        let prepared = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            daemon.prepare_ephemeral_promotion(
-                                proto::PrepareEphemeralPromotionRequest {
-                                    tenant: mem_cell.tenant,
-                                    cell: mem_cell.id,
-                                    token: 0,
-                                },
-                            ),
-                        )
-                        .await;
-                        // Data lost fails the run; any other refusal the promotion after answers
-                        // for, preparing what it must itself.
-                        if let Ok(Err(status)) = &prepared {
-                            report_if_data_lost("PrepareEphemeralPromotion", status);
-                        }
-                        let promoted = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            daemon.promote_ephemeral_cell(proto::PromoteEphemeralCellRequest {
-                                tenant: mem_cell.tenant,
-                                cell: mem_cell.id,
-                                token: 0,
-                            }),
-                        )
-                        .await;
-                        if let Ok(Err(status)) = &promoted {
-                            report_if_data_lost("PromoteEphemeralCell", status);
-                        }
-                        matches!(promoted, Ok(Ok(_)))
-                    });
-                    if ok {
-                        promoted = true;
                     }
                 }
 
@@ -3550,7 +3531,7 @@ mod imp {
         let args: Vec<String> = std::env::args().collect();
         if args.len() < 2 {
             bail!(
-                "usage: cladefs-memory-driver <create-ephemeral-memory|serve-memory|vmm-session|hostile-probe|fdisk-fuzz|commit-vq-stress|warm-version|fork-warm> ..."
+                "usage: cladefs-memory-driver <create-ephemeral-memory|serve-memory|vmm-session|move|hostile-probe|fdisk-fuzz|commit-vq-stress|warm-version|fork-warm> ..."
             );
         }
         match args[1].as_str() {
@@ -3561,6 +3542,10 @@ mod imp {
             "serve-memory" => {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 rt.block_on(cmd_serve_memory(&args[2..]))
+            }
+            "move" => {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                rt.block_on(cmd_move(&args[2..]))
             }
             "vmm-session" => cmd_vmm_session(&args[2..]),
             "hostile-probe" => cmd_hostile_probe(&args[2..]),

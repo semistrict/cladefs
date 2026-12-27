@@ -55,32 +55,20 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let mut grants = Vec::new();
-    for m in &p.cells {
-        let h = held(&b, m.cell).await?.head;
-        let matches = match m.mode {
-            Mode::Persistent { source_token, .. } => h.token == source_token,
-            Mode::Ephemeral { source_inc, .. } => {
-                h.end == 0
-                    && (h.ephemeral_owner == Some(source_inc) || h.promoting == Some(source_inc))
-            }
-        };
-        if h.transfer.is_some() || !matches || h.deleted() || h.shredded {
-            return Err(stale());
-        }
-        cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
-        grants.push((
-            m.cell,
-            Grant {
-                key: p.live,
-                mode: m.mode,
-                epoch: h.epoch,
-                stop: watch::channel(()).0,
-                at: Instant::now(),
-            },
-        ));
+    finish_pending_install(d, p.cell).await.map_err(errno)?;
+    let h = held(&b, p.cell).await?.head;
+    if h.transfer.is_some() || !p.at_source(&h) || (p.ephemeral() && h.end != 0) {
+        return Err(stale());
     }
-    d.migrations.pre_copy.grants.lock().unwrap().extend(grants);
+    refuse_given_up(&cells::managed_cell_dir(pool(d)?, p.cell).await.map_err(errno)?).await?;
+    let grant = Grant {
+        key: p.live,
+        mode: p.mode,
+        epoch: h.epoch,
+        stop: watch::channel(()).0,
+        at: Instant::now(),
+    };
+    d.migrations.pre_copy.grants.lock().unwrap().insert(p.cell, grant);
     Ok(())
 }
 
@@ -101,20 +89,16 @@ pub(super) fn authorized(
 // Revoke while a read is acquiring its hold or blocked on the wire.
 // Wait for the matching holds to drop before the manager reopens a writer.
 pub(super) async fn revoke(d: &Daemon, plan: &Plan) {
-    let mut stopping = Vec::new();
-    {
+    let revoked = {
         let mut grants = d.migrations.pre_copy.grants.lock().unwrap();
-        for m in &plan.cells {
-            if grants.get(&m.cell).is_some_and(|g| g.key == plan.live)
-                && let Some(g) = grants.remove(&m.cell)
-            {
-                g.stop.send_replace(());
-                stopping.push(g.stop);
-            }
+        match grants.get(&plan.cell).is_some_and(|g| g.key == plan.live) {
+            true => grants.remove(&plan.cell),
+            false => None,
         }
-    }
-    for stop in stopping {
-        stop.closed().await;
+    };
+    if let Some(grant) = revoked {
+        grant.stop.send_replace(());
+        grant.stop.closed().await;
     }
 }
 
@@ -178,11 +162,8 @@ pub(crate) async fn cancel(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         stop.send_replace(());
         stop.closed().await;
     }
-    for m in p.cells {
-        let _taking = target::taking(d, m.cell).await;
-        forget(d, m.cell, p.live).await?;
-    }
-    Ok(())
+    let _taking = target::taking(d, p.cell).await;
+    forget(d, p.cell, p.live).await
 }
 
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
@@ -211,7 +192,7 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
 }
 
 // Register the entire request before its first await. A cancellation can
-// arrive before a directory exists or between two members of a round.
+// arrive before a directory exists.
 struct Pull {
     daemon: Arc<Daemon>,
     key: Key,
@@ -228,6 +209,7 @@ pub(crate) async fn pre_copy(
     req: PreCopyCellHandoverRequest,
 ) -> Result<PreCopyCellHandoverResponse, Status> {
     let p = Plan::decode(req.plan.as_ref())?;
+    p.names_as_target(d)?;
     if !(1..=16).contains(&req.max_rounds) {
         return Err(invalid());
     }
@@ -245,74 +227,8 @@ pub(crate) async fn pre_copy(
         let d = &pull.daemon;
         let mut result = PreCopyCellHandoverResponse::default();
         for round in 1..=req.max_rounds {
-            let mut counts = Counts::default();
-            for &m in &p.cells {
-                let _taking = target::taking(d, m.cell).await;
-                if stop.has_changed().map_err(|_| stale())? {
-                    return Err(stale());
-                }
-                let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-                if let Mode::Ephemeral { source_inc, target_inc } = m.mode
-                    && source_inc != target_inc
-                    && cells::find_managed_cell(pool(d)?, m.cell).await.map_err(errno)?.is_some()
-                {
-                    let b = daemon_bucket_on(d).map_err(errno)?;
-                    let h = held(&b, m.cell).await?;
-                    if h.head.transfer.is_none()
-                        && (h.head.ephemeral_owner == Some(source_inc)
-                            || h.head.promoting == Some(source_inc))
-                    {
-                        remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
-                    }
-                }
-                let install = Install::locate(d, m, &p).await?;
-                if aio::exists(&install.path).await.map_err(failed)?
-                    || aio::exists(&install.stage).await.map_err(failed)?
-                {
-                    return Err(stale());
-                }
-                let state = &d.migrations.pre_copy;
-                let old = state.scratch.lock().unwrap().get(&m.cell).filter(|s| s.retiring || s.key != p.live).map(|s| s.key);
-                if let Some(key) = old {
-                    forget(d, m.cell, key).await?;
-                }
-                let tmp = match scratch(d, m.cell, p.live) {
-                    Some(tmp) => tmp,
-                    None => {
-                        let tmp = DiskPool::staging_path(&install.disk, m.cell.tenant)
-                            .await
-                            .map_err(errno)?;
-                        aio::create_dir(&tmp).await.map_err(failed)?;
-                        state.scratch.lock().unwrap().insert(
-                            m.cell,
-                            Scratch {
-                                key: p.live,
-                                path: tmp.clone(),
-                                have: Vec::new(),
-                                retiring: false,
-                                at: Instant::now(),
-                            },
-                        );
-                        tmp
-                    }
-                };
-                let pulled = tokio::select! {
-                    biased;
-                    _ = stop.changed() => Err(stale()),
-                    _ = tokio::time::sleep(Duration::from_secs(300)) => Err(Status::deadline_exceeded("live copy")),
-                    result = install.pull(d, &p, &req.peer, None, &tmp) => result,
-                };
-                match pulled {
-                    Ok(n) => counts.add(n),
-                    Err(err) => {
-                        forget(d, m.cell, p.live).await?;
-                        return Err(err);
-                    }
-                }
-                if let Some(s) = state.scratch.lock().unwrap().get_mut(&m.cell) {
-                    s.at = Instant::now();
-                }
-            }
+            let counts = one_round(d, &p, &req.peer, &mut stop).await?;
+            super::count(&super::COUNTS.rounds, 1);
             result.rounds = round;
             result.transferred_bytes += counts.sent;
             result.last_round_bytes = counts.sent;
@@ -326,16 +242,87 @@ pub(crate) async fn pre_copy(
     .await
 }
 
+/// Copies what the cell's scratch lacks of it, open at `peer`.
+async fn one_round(
+    d: &Arc<Daemon>,
+    p: &Plan,
+    peer: &str,
+    stop: &mut watch::Receiver<()>,
+) -> Result<Counts, Status> {
+    let _taking = target::taking(d, p.cell).await;
+    if stop.has_changed().map_err(|_| stale())? {
+        return Err(stale());
+    }
+    let _reservation = every_disk(d)?.reserve_cell(p.cell).map_err(errno)?;
+    if p.ephemeral() && cells::find_managed_cell(pool(d)?, p.cell).await.map_err(errno)?.is_some() {
+        let b = daemon_bucket_on(d).map_err(errno)?;
+        let h = held(&b, p.cell).await?.head;
+        if h.transfer.is_none() && p.at_source(&h) {
+            remove_stale_ephemeral_target(d, p.cell).await?;
+        }
+    }
+    let install = Install::locate(d, p, None).await?;
+    if aio::exists(&install.stage.installed()).await.map_err(failed)?
+        || aio::exists(&install.stage.path()).await.map_err(failed)?
+    {
+        return Err(stale());
+    }
+    let state = &d.migrations.pre_copy;
+    let old = state
+        .scratch
+        .lock()
+        .unwrap()
+        .get(&p.cell)
+        .filter(|s| s.retiring || s.key != p.live)
+        .map(|s| s.key);
+    if let Some(key) = old {
+        forget(d, p.cell, key).await?;
+    }
+    let tmp = match scratch(d, p.cell, p.live) {
+        Some(tmp) => tmp,
+        None => {
+            let tmp =
+                DiskPool::staging_path(&install.stage.disk, p.cell.tenant).await.map_err(errno)?;
+            aio::create_dir(&tmp).await.map_err(failed)?;
+            state.scratch.lock().unwrap().insert(
+                p.cell,
+                Scratch {
+                    key: p.live,
+                    path: tmp.clone(),
+                    have: Vec::new(),
+                    retiring: false,
+                    at: Instant::now(),
+                },
+            );
+            tmp
+        }
+    };
+    let pulled = tokio::select! {
+        biased;
+        _ = stop.changed() => Err(stale()),
+        _ = tokio::time::sleep(Duration::from_secs(300)) => {
+            Err(Status::deadline_exceeded("live copy"))
+        }
+        result = install.pull(d, p, peer, None, &tmp) => result,
+    };
+    match pulled {
+        Ok(counts) => {
+            if let Some(s) = state.scratch.lock().unwrap().get_mut(&p.cell) {
+                s.at = Instant::now();
+            }
+            Ok(counts)
+        }
+        Err(err) => {
+            forget(d, p.cell, p.live).await?;
+            Err(err)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
     pub(super) sent: u64,
     pub(super) reused: u64,
-}
-impl Counts {
-    pub(super) fn add(&mut self, other: Self) {
-        self.sent += other.sent;
-        self.reused += other.reused;
-    }
 }
 
 // Bind saved bytes to their exact location. File length is deliberately absent:

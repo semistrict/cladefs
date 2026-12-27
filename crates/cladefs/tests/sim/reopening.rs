@@ -11,7 +11,7 @@ use super::cluster::{Cluster, ClusterState, HostSeat, boot_cluster_host};
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::SimCellKind;
 use super::executor::{ExecCtx, connect_guest_of, open_cell_of};
-use super::model::{Migrating, is_loss_error};
+use super::model::is_loss_error;
 use super::observer::Outcome;
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -51,9 +51,11 @@ pub struct Disks {
     pub still_staging: bool,
 }
 
-/// Whether `path` is the directory of a cell being made or received, not yet where it belongs.
+/// Whether `path` is the directory of a cell being made or received, not yet where it belongs: or,
+/// of a hand-over that was not accepted, never to be.
 pub fn is_staging(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".staging-"))
+    let named = |name: &str| name.starts_with(".staging-") || name.starts_with(".handover-");
+    path.file_name().is_some_and(|name| named(&name.to_string_lossy()))
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
@@ -345,11 +347,7 @@ impl ExecCtx {
         for &cell in held.cells.keys().chain(held.failed.keys()) {
             let known = self.model.cells.iter().find(|known| known.cell == cell.id);
             let elsewhere = known.is_none_or(|known| {
-                let moving = known.ephemeral.as_ref();
-                known.owner != h
-                    || !known.surely_its_owners()
-                    || known.maybe_deleted
-                    || moving.is_some_and(|e| e.migrating != Migrating::No || e.maybe_on.is_some())
+                known.owner != h || !known.surely_its_owners() || known.maybe_deleted
             });
             let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.id };
             let head = bucket_cell::head::get(bucket, id).await.expect("a copied bucket reads");

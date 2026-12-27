@@ -68,10 +68,11 @@ pub fn fault_injection_should_run() -> ShouldRun {
 pub fn guest_kernel_slowness() -> anyhow::Result<f64> {
     match std::env::var("CLADEFS_GUEST_KERNEL_BUILD").unwrap_or_default().as_str() {
         "" | "release" => Ok(1.0),
-        "debug" | "rust-checks" | "coverage" | "xfs-debug" => Ok(1.5),
+        "debug" | "rust-checks" | "coverage" | "xfs-debug" | "ext4-debug" => Ok(1.5),
         "kasan" => Ok(4.0),
         kind => anyhow::bail!(
-            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, coverage or rust-checks, not {kind:?}"
+            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, ext4-debug, coverage or \
+             rust-checks, not {kind:?}"
         ),
     }
 }
@@ -1055,33 +1056,6 @@ pub fn serve_forked_memory_with_diffs(
     })?;
     let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
     serve_memory(&control, fork, socket, diff_files)?;
-    Ok(fork)
-}
-
-/// cladefs: forks `persisted` into a new **ephemeral** memory cell on `cladefsd` and serves it at
-/// `socket` as a restored VM's memory backend.
-pub fn serve_ephemeral_forked_memory(
-    cladefsd: &Path,
-    persisted: PersistedMemory,
-    socket: &Path,
-) -> anyhow::Result<cladefs::CellId> {
-    use cladefs::cladefsd::control::proto::ForkCellRequest;
-    let control = control(cladefsd)?;
-    let PersistedMemory { tenant, cell, version, .. } = persisted;
-    #[allow(deprecated)]
-    let forked = control.call(async |client| {
-        client
-            .fork_cell(ForkCellRequest {
-                version,
-                tenant,
-                cell,
-                persistent: Some(false),
-                ..Default::default()
-            })
-            .await
-    })?;
-    let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
-    serve_memory(&control, fork, socket, &[])?;
     Ok(fork)
 }
 

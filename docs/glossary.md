@@ -300,16 +300,19 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 **Parent** / **Child**: The cell a fork came from, and the cell it made.
 Dropping a version that has children keeps its data until they go.
 
-**Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded until promoted, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
-It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and may be **promoted** into its home bucket (`PromoteEphemeralCell`).
+**Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
+It survives what keeps the host's disk, supports host-local in-place suspend/resume, and moves to another host by hand-over.
+It is ephemeral until it is deleted.
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
-**Promote** (an ephemeral cell): Migrating an ephemeral disk or memory cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
+**Half promoted**: Of a cell whose promotion a build before 2026-12-26 began and didn't end.
+To **promote** an ephemeral cell was to turn it into a persistent one under the same ID; no build does it any more (`dead-ends/in-place-promotion-of-ephemeral-cells.md`).
+Its record says `promoting`: it is ephemeral while no state of it holds a segment, and persistent once one does.
 
 **Hand over**: Moving a cell's writing between hosts during live migration.
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
 A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token.
-The first cell in the group records one decision for all members.
+A hand-over is of one cell; a VM's cells move at the same time, by one each.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.
@@ -317,9 +320,9 @@ The receiving memory backend reads faulting pages from the paused source and act
 The VM manager waits for completion before retiring the source.
 
 **Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
+The manager fences scheduling and inventories each source memory cell with that VM’s writable disk and SQLite cells, each of which moves by a hand-over of its own.
 It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM.
+`FinishVmMigration` confirms one VM’s RAM and one of its cells on the destination; once each cell is confirmed, the manager can stop that source VM.
 Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
 Decommissioning the host is a separate step.
 
@@ -411,8 +414,9 @@ _Avoid_: packing, sealing
 
 **Part**: A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 
-**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB): past it, an `Fsync::Wal` commit waits for the bucket.
-It is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
+**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::RecoveryLimit`): 1 GiB, or 256 MiB until its bucket is at storage 14.
+Past it, an `Fsync::Wal` commit waits for the bucket.
+256 MiB is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
 _Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever its peer holds)
 
 **Upload**: Putting a write-ahead log's segment into the bucket.

@@ -95,73 +95,66 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Cladefsd_CreateCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/CreateCell"
-	Cladefsd_ImportImage_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/ImportImage"
-	Cladefsd_ImportMemory_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ImportMemory"
-	Cladefsd_ForkCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/ForkCell"
-	Cladefsd_WarmVersion_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/WarmVersion"
-	Cladefsd_ServeMemory_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/ServeMemory"
-	Cladefsd_StartMemoryPostCopy_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/StartMemoryPostCopy"
-	Cladefsd_ServePostCopyMemory_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ServePostCopyMemory"
-	Cladefsd_WaitMemoryPostCopy_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/WaitMemoryPostCopy"
-	Cladefsd_AllowCellPreCopy_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/AllowCellPreCopy"
-	Cladefsd_CancelCellPreCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/CancelCellPreCopy"
-	Cladefsd_PreCopyCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/PreCopyCellHandover"
-	Cladefsd_QuiesceCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/QuiesceCellHandover"
-	Cladefsd_StartCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
-	Cladefsd_ReceiveCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
-	Cladefsd_AbortCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
-	Cladefsd_FinishVmMigration_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/FinishVmMigration"
-	Cladefsd_FinishHostMigration_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/FinishHostMigration"
-	Cladefsd_EndMemoryPostCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
-	Cladefsd_DeleteCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
-	Cladefsd_DropCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/DropCell"
-	Cladefsd_ResizeCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/ResizeCell"
-	Cladefsd_PlaceCell_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/PlaceCell"
-	Cladefsd_MakePublic_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/MakePublic"
-	Cladefsd_MakeVersion_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/MakeVersion"
-	Cladefsd_ListVersions_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ListVersions"
-	Cladefsd_DropVersions_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/DropVersions"
-	Cladefsd_ShareVersion_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ShareVersion"
-	Cladefsd_SyncCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/SyncCell"
-	Cladefsd_StatCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/StatCell"
-	Cladefsd_GetCellDiskUsage_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/GetCellDiskUsage"
-	Cladefsd_ListCells_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ListCells"
-	Cladefsd_GetCounters_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/GetCounters"
-	Cladefsd_GetStats_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/GetStats"
-	Cladefsd_Grant_FullMethodName                     = "/cladefs.cladefsd.v1.Cladefsd/Grant"
-	Cladefsd_Revoke_FullMethodName                    = "/cladefs.cladefsd.v1.Cladefsd/Revoke"
-	Cladefsd_SetMemoryLimit_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/SetMemoryLimit"
-	Cladefsd_SetMemoryWeight_FullMethodName           = "/cladefs.cladefsd.v1.Cladefsd/SetMemoryWeight"
-	Cladefsd_SetTenantInFlight_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/SetTenantInFlight"
-	Cladefsd_ShrinkMemory_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ShrinkMemory"
-	Cladefsd_SetDiskLimit_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/SetDiskLimit"
-	Cladefsd_SetDiskWeight_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/SetDiskWeight"
-	Cladefsd_GetTenantDisk_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/GetTenantDisk"
-	Cladefsd_SetScopedPeers_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/SetScopedPeers"
-	Cladefsd_ShredCell_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ShredCell"
-	Cladefsd_ForgetTenantKeys_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ForgetTenantKeys"
-	Cladefsd_ShredTenant_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/ShredTenant"
-	Cladefsd_ReloadKms_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ReloadKms"
-	Cladefsd_DecommissionHost_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/DecommissionHost"
-	Cladefsd_ListEphemeralHosts_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ListEphemeralHosts"
-	Cladefsd_MigrateEphemeralCell_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/MigrateEphemeralCell"
-	Cladefsd_HandOverEphemeralCell_FullMethodName     = "/cladefs.cladefsd.v1.Cladefsd/HandOverEphemeralCell"
-	Cladefsd_AbortEphemeralMigration_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortEphemeralMigration"
-	Cladefsd_ListDisks_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ListDisks"
-	Cladefsd_SetDiskGovernance_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/SetDiskGovernance"
-	Cladefsd_WaitEphemeralHandOver_FullMethodName     = "/cladefs.cladefsd.v1.Cladefsd/WaitEphemeralHandOver"
-	Cladefsd_PrepareEphemeralPromotion_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/PrepareEphemeralPromotion"
-	Cladefsd_PromoteEphemeralCell_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/PromoteEphemeralCell"
-	Cladefsd_AbortEphemeralPromotion_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortEphemeralPromotion"
-	Cladefsd_Serve9P_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/Serve9p"
-	Cladefsd_Stop9P_FullMethodName                    = "/cladefs.cladefsd.v1.Cladefsd/Stop9p"
-	Cladefsd_List9PExports_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/List9pExports"
-	Cladefsd_ServeNfs_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/ServeNfs"
-	Cladefsd_StopNfs_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/StopNfs"
-	Cladefsd_ListNfsExports_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ListNfsExports"
-	Cladefsd_ServeVmCells_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ServeVmCells"
-	Cladefsd_VerifyDiskDax_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/VerifyDiskDax"
+	Cladefsd_CreateCell_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/CreateCell"
+	Cladefsd_ImportImage_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/ImportImage"
+	Cladefsd_ImportMemory_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ImportMemory"
+	Cladefsd_ForkCell_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ForkCell"
+	Cladefsd_WarmVersion_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/WarmVersion"
+	Cladefsd_ServeMemory_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/ServeMemory"
+	Cladefsd_StartMemoryPostCopy_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/StartMemoryPostCopy"
+	Cladefsd_ServePostCopyMemory_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/ServePostCopyMemory"
+	Cladefsd_WaitMemoryPostCopy_FullMethodName  = "/cladefs.cladefsd.v1.Cladefsd/WaitMemoryPostCopy"
+	Cladefsd_AllowCellPreCopy_FullMethodName    = "/cladefs.cladefsd.v1.Cladefsd/AllowCellPreCopy"
+	Cladefsd_CancelCellPreCopy_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/CancelCellPreCopy"
+	Cladefsd_PreCopyCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/PreCopyCellHandover"
+	Cladefsd_QuiesceCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/QuiesceCellHandover"
+	Cladefsd_StartCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
+	Cladefsd_ReceiveCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
+	Cladefsd_AbortCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
+	Cladefsd_FinishVmMigration_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/FinishVmMigration"
+	Cladefsd_FinishHostMigration_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/FinishHostMigration"
+	Cladefsd_EndMemoryPostCopy_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
+	Cladefsd_DeleteCell_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
+	Cladefsd_DropCell_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/DropCell"
+	Cladefsd_ResizeCell_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ResizeCell"
+	Cladefsd_PlaceCell_FullMethodName           = "/cladefs.cladefsd.v1.Cladefsd/PlaceCell"
+	Cladefsd_MakePublic_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/MakePublic"
+	Cladefsd_MakeVersion_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/MakeVersion"
+	Cladefsd_ListVersions_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ListVersions"
+	Cladefsd_DropVersions_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/DropVersions"
+	Cladefsd_ShareVersion_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ShareVersion"
+	Cladefsd_SyncCell_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/SyncCell"
+	Cladefsd_StatCell_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/StatCell"
+	Cladefsd_GetCellDiskUsage_FullMethodName    = "/cladefs.cladefsd.v1.Cladefsd/GetCellDiskUsage"
+	Cladefsd_ListCells_FullMethodName           = "/cladefs.cladefsd.v1.Cladefsd/ListCells"
+	Cladefsd_GetCounters_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/GetCounters"
+	Cladefsd_GetStats_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/GetStats"
+	Cladefsd_Grant_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/Grant"
+	Cladefsd_Revoke_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/Revoke"
+	Cladefsd_SetMemoryLimit_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/SetMemoryLimit"
+	Cladefsd_SetMemoryWeight_FullMethodName     = "/cladefs.cladefsd.v1.Cladefsd/SetMemoryWeight"
+	Cladefsd_SetTenantInFlight_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/SetTenantInFlight"
+	Cladefsd_ShrinkMemory_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ShrinkMemory"
+	Cladefsd_SetDiskLimit_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/SetDiskLimit"
+	Cladefsd_SetDiskWeight_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/SetDiskWeight"
+	Cladefsd_GetTenantDisk_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/GetTenantDisk"
+	Cladefsd_SetScopedPeers_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/SetScopedPeers"
+	Cladefsd_ShredCell_FullMethodName           = "/cladefs.cladefsd.v1.Cladefsd/ShredCell"
+	Cladefsd_ForgetTenantKeys_FullMethodName    = "/cladefs.cladefsd.v1.Cladefsd/ForgetTenantKeys"
+	Cladefsd_ShredTenant_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/ShredTenant"
+	Cladefsd_ReloadKms_FullMethodName           = "/cladefs.cladefsd.v1.Cladefsd/ReloadKms"
+	Cladefsd_DecommissionHost_FullMethodName    = "/cladefs.cladefsd.v1.Cladefsd/DecommissionHost"
+	Cladefsd_ListEphemeralHosts_FullMethodName  = "/cladefs.cladefsd.v1.Cladefsd/ListEphemeralHosts"
+	Cladefsd_ListDisks_FullMethodName           = "/cladefs.cladefsd.v1.Cladefsd/ListDisks"
+	Cladefsd_SetDiskGovernance_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/SetDiskGovernance"
+	Cladefsd_Serve9P_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/Serve9p"
+	Cladefsd_Stop9P_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/Stop9p"
+	Cladefsd_List9PExports_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/List9pExports"
+	Cladefsd_ServeNfs_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ServeNfs"
+	Cladefsd_StopNfs_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/StopNfs"
+	Cladefsd_ListNfsExports_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/ListNfsExports"
+	Cladefsd_ServeVmCells_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ServeVmCells"
+	Cladefsd_VerifyDiskDax_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/VerifyDiskDax"
 )
 
 // CladefsdClient is the client API for Cladefsd service.
@@ -225,15 +218,17 @@ type CladefsdClient interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Reserve closed persistent cells on the source. No SyncCell is required.
+	// Reserve a closed cell on the source. No SyncCell is required.
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
 	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply.
+	// Retry the same request after a restart or a lost reply. Start the VM only once
+	// this succeeded for each of its cells.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+	// succeeded, stop this source VM. Retry the same request on reply loss.
 	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
 	// close admission. No destination contact or cell data is needed here.
@@ -397,8 +392,8 @@ type CladefsdClient interface {
 	ReloadKms(ctx context.Context, in *ReloadKmsRequest, opts ...grpc.CallOption) (*ReloadKmsResponse, error)
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
 	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
-	// from then on and the collector ends the heads of its ephemeral cells and unfinished
-	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+	// from then on and the collector ends the heads of its ephemeral
+	// cells. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
 	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
 	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
 	// bucket out of reach fails it (INTERNAL, EIO).
@@ -408,58 +403,12 @@ type CladefsdClient interface {
 	// decommissioned, in the buckets the registry records (board 8521): for an operator to find a
 	// lost host's incarnation without its disk or its log. A head's read a cell.
 	ListEphemeralHosts(ctx context.Context, in *ListEphemeralHostsRequest, opts ...grpc.CallOption) (*ListEphemeralHostsResponse, error)
-	// Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
-	// (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
-	// kept segments as they come while its guest runs. Returns the migration's ID.
-	// HandOverEphemeralCell ends it, or AbortEphemeralMigration. EBUSY while another migration of
-	// the cell is under way. Serves ephemeral cells only; bucket-backed cells are refused
-	// (FAILED_PRECONDITION, ENOTSUP) and move through the bucket instead (SyncCell on source,
-	// CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
-	MigrateEphemeralCell(ctx context.Context, in *MigrateEphemeralCellRequest, opts ...grpc.CallOption) (*MigrateEphemeralCellResponse, error)
-	// Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
-	// (EBUSY otherwise: its guest paused, its VM process gone or cell released). Accepted, the cell
-	// directory here goes and its reference is retired; refused, it serves the cell again (EAGAIN).
-	// Asked again after a failure or a restart, it asks the other again, which answers as it did.
-	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
-	// move through the bucket instead.
-	HandOverEphemeralCell(ctx context.Context, in *HandOverEphemeralCellRequest, opts ...grpc.CallOption) (*HandOverEphemeralCellResponse, error)
-	// Ends the live migration of an ephemeral cell (board 8577). Serves ephemeral cells only;
-	// bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
-	AbortEphemeralMigration(ctx context.Context, in *AbortEphemeralMigrationRequest, opts ...grpc.CallOption) (*AbortEphemeralMigrationResponse, error)
 	// Lists all managed host disks and their live per-disk governance state (caps, headroom,
 	// allowance, usage, spare, pressure, health, placement; hotbed question 547).
 	ListDisks(ctx context.Context, in *ListDisksRequest, opts ...grpc.CallOption) (*ListDisksResponse, error)
 	// Updates per-disk governance (hard cap, part-cache cap, headroom, dirty budget, placement mode)
 	// live at runtime for one managed disk identified by its configured `id` (hotbed question 547).
 	SetDiskGovernance(ctx context.Context, in *SetDiskGovernanceRequest, opts ...grpc.CallOption) (*SetDiskGovernanceResponse, error)
-	// Waits on the target daemon until an incoming ephemeral live migration hand-over for
-	// `(tenant, cell)` is accepted and ready to open, or fails (refused, aborted, idle-reaped, or
-	// superseded). Returns at once if `(tenant, cell)` is already present locally as an ephemeral
-	// cell with no migration for it under way, or if the named migration has already reached a
-	// terminal outcome. Respects caller cancellation and deadlines, and returns UNAVAILABLE if the
-	// daemon begins draining. Serves ephemeral cells only; bucket-backed cells are refused
-	// (FAILED_PRECONDITION, ENOTSUP).
-	WaitEphemeralHandOver(ctx context.Context, in *WaitEphemeralHandOverRequest, opts ...grpc.CallOption) (*WaitEphemeralHandOverResponse, error)
-	// Begins background pre-copy promotion of an ephemeral cell (disk or memory) into its home
-	// bucket while the guest may still be running (board 14975): creates the cell's bucket head and
-	// clone reference (if forked), then periodically packs and uploads live sealed extents as an
-	// unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
-	// delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
-	// refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
-	// promotion is under way.
-	PrepareEphemeralPromotion(ctx context.Context, in *PrepareEphemeralPromotionRequest, opts ...grpc.CallOption) (*PrepareEphemeralPromotionResponse, error)
-	// Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
-	// cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
-	// pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
-	// ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
-	// ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
-	// before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
-	// produce bucket versions without killing the VM. Refuses while a peer live migration is under
-	// way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
-	PromoteEphemeralCell(ctx context.Context, in *PromoteEphemeralCellRequest, opts ...grpc.CallOption) (*PromoteEphemeralCellResponse, error)
-	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
-	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
-	AbortEphemeralPromotion(ctx context.Context, in *AbortEphemeralPromotionRequest, opts ...grpc.CallOption) (*AbortEphemeralPromotionResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
 	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -468,7 +417,7 @@ type CladefsdClient interface {
 	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
 	Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error)
 	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
 	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	Stop9P(ctx context.Context, in *Stop9PRequest, opts ...grpc.CallOption) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -482,7 +431,7 @@ type CladefsdClient interface {
 	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
 	ServeNfs(ctx context.Context, in *ServeNfsRequest, opts ...grpc.CallOption) (*ServeNfsResponse, error)
 	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
 	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	StopNfs(ctx context.Context, in *StopNfsRequest, opts ...grpc.CallOption) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
@@ -1020,36 +969,6 @@ func (c *cladefsdClient) ListEphemeralHosts(ctx context.Context, in *ListEphemer
 	return out, nil
 }
 
-func (c *cladefsdClient) MigrateEphemeralCell(ctx context.Context, in *MigrateEphemeralCellRequest, opts ...grpc.CallOption) (*MigrateEphemeralCellResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(MigrateEphemeralCellResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_MigrateEphemeralCell_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) HandOverEphemeralCell(ctx context.Context, in *HandOverEphemeralCellRequest, opts ...grpc.CallOption) (*HandOverEphemeralCellResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(HandOverEphemeralCellResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_HandOverEphemeralCell_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) AbortEphemeralMigration(ctx context.Context, in *AbortEphemeralMigrationRequest, opts ...grpc.CallOption) (*AbortEphemeralMigrationResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(AbortEphemeralMigrationResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_AbortEphemeralMigration_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *cladefsdClient) ListDisks(ctx context.Context, in *ListDisksRequest, opts ...grpc.CallOption) (*ListDisksResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListDisksResponse)
@@ -1064,46 +983,6 @@ func (c *cladefsdClient) SetDiskGovernance(ctx context.Context, in *SetDiskGover
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetDiskGovernanceResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_SetDiskGovernance_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) WaitEphemeralHandOver(ctx context.Context, in *WaitEphemeralHandOverRequest, opts ...grpc.CallOption) (*WaitEphemeralHandOverResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(WaitEphemeralHandOverResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_WaitEphemeralHandOver_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) PrepareEphemeralPromotion(ctx context.Context, in *PrepareEphemeralPromotionRequest, opts ...grpc.CallOption) (*PrepareEphemeralPromotionResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(PrepareEphemeralPromotionResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_PrepareEphemeralPromotion_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) PromoteEphemeralCell(ctx context.Context, in *PromoteEphemeralCellRequest, opts ...grpc.CallOption) (*PromoteEphemeralCellResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(PromoteEphemeralCellResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_PromoteEphemeralCell_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) AbortEphemeralPromotion(ctx context.Context, in *AbortEphemeralPromotionRequest, opts ...grpc.CallOption) (*AbortEphemeralPromotionResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(AbortEphemeralPromotionResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_AbortEphemeralPromotion_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1254,15 +1133,17 @@ type CladefsdServer interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Reserve closed persistent cells on the source. No SyncCell is required.
+	// Reserve a closed cell on the source. No SyncCell is required.
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
 	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply.
+	// Retry the same request after a restart or a lost reply. Start the VM only once
+	// this succeeded for each of its cells.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+	// succeeded, stop this source VM. Retry the same request on reply loss.
 	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
 	// close admission. No destination contact or cell data is needed here.
@@ -1426,8 +1307,8 @@ type CladefsdServer interface {
 	ReloadKms(context.Context, *ReloadKmsRequest) (*ReloadKmsResponse, error)
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
 	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
-	// from then on and the collector ends the heads of its ephemeral cells and unfinished
-	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+	// from then on and the collector ends the heads of its ephemeral
+	// cells. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
 	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
 	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
 	// bucket out of reach fails it (INTERNAL, EIO).
@@ -1437,58 +1318,12 @@ type CladefsdServer interface {
 	// decommissioned, in the buckets the registry records (board 8521): for an operator to find a
 	// lost host's incarnation without its disk or its log. A head's read a cell.
 	ListEphemeralHosts(context.Context, *ListEphemeralHostsRequest) (*ListEphemeralHostsResponse, error)
-	// Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
-	// (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
-	// kept segments as they come while its guest runs. Returns the migration's ID.
-	// HandOverEphemeralCell ends it, or AbortEphemeralMigration. EBUSY while another migration of
-	// the cell is under way. Serves ephemeral cells only; bucket-backed cells are refused
-	// (FAILED_PRECONDITION, ENOTSUP) and move through the bucket instead (SyncCell on source,
-	// CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
-	MigrateEphemeralCell(context.Context, *MigrateEphemeralCellRequest) (*MigrateEphemeralCellResponse, error)
-	// Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
-	// (EBUSY otherwise: its guest paused, its VM process gone or cell released). Accepted, the cell
-	// directory here goes and its reference is retired; refused, it serves the cell again (EAGAIN).
-	// Asked again after a failure or a restart, it asks the other again, which answers as it did.
-	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
-	// move through the bucket instead.
-	HandOverEphemeralCell(context.Context, *HandOverEphemeralCellRequest) (*HandOverEphemeralCellResponse, error)
-	// Ends the live migration of an ephemeral cell (board 8577). Serves ephemeral cells only;
-	// bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
-	AbortEphemeralMigration(context.Context, *AbortEphemeralMigrationRequest) (*AbortEphemeralMigrationResponse, error)
 	// Lists all managed host disks and their live per-disk governance state (caps, headroom,
 	// allowance, usage, spare, pressure, health, placement; hotbed question 547).
 	ListDisks(context.Context, *ListDisksRequest) (*ListDisksResponse, error)
 	// Updates per-disk governance (hard cap, part-cache cap, headroom, dirty budget, placement mode)
 	// live at runtime for one managed disk identified by its configured `id` (hotbed question 547).
 	SetDiskGovernance(context.Context, *SetDiskGovernanceRequest) (*SetDiskGovernanceResponse, error)
-	// Waits on the target daemon until an incoming ephemeral live migration hand-over for
-	// `(tenant, cell)` is accepted and ready to open, or fails (refused, aborted, idle-reaped, or
-	// superseded). Returns at once if `(tenant, cell)` is already present locally as an ephemeral
-	// cell with no migration for it under way, or if the named migration has already reached a
-	// terminal outcome. Respects caller cancellation and deadlines, and returns UNAVAILABLE if the
-	// daemon begins draining. Serves ephemeral cells only; bucket-backed cells are refused
-	// (FAILED_PRECONDITION, ENOTSUP).
-	WaitEphemeralHandOver(context.Context, *WaitEphemeralHandOverRequest) (*WaitEphemeralHandOverResponse, error)
-	// Begins background pre-copy promotion of an ephemeral cell (disk or memory) into its home
-	// bucket while the guest may still be running (board 14975): creates the cell's bucket head and
-	// clone reference (if forked), then periodically packs and uploads live sealed extents as an
-	// unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
-	// delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
-	// refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
-	// promotion is under way.
-	PrepareEphemeralPromotion(context.Context, *PrepareEphemeralPromotionRequest) (*PrepareEphemeralPromotionResponse, error)
-	// Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
-	// cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
-	// pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
-	// ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
-	// ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
-	// before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
-	// produce bucket versions without killing the VM. Refuses while a peer live migration is under
-	// way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
-	PromoteEphemeralCell(context.Context, *PromoteEphemeralCellRequest) (*PromoteEphemeralCellResponse, error)
-	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
-	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
-	AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
 	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -1497,7 +1332,7 @@ type CladefsdServer interface {
 	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
 	Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error)
 	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
 	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	Stop9P(context.Context, *Stop9PRequest) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -1511,7 +1346,7 @@ type CladefsdServer interface {
 	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
 	ServeNfs(context.Context, *ServeNfsRequest) (*ServeNfsResponse, error)
 	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
 	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
 	StopNfs(context.Context, *StopNfsRequest) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
@@ -1699,32 +1534,11 @@ func (UnimplementedCladefsdServer) DecommissionHost(context.Context, *Decommissi
 func (UnimplementedCladefsdServer) ListEphemeralHosts(context.Context, *ListEphemeralHostsRequest) (*ListEphemeralHostsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListEphemeralHosts not implemented")
 }
-func (UnimplementedCladefsdServer) MigrateEphemeralCell(context.Context, *MigrateEphemeralCellRequest) (*MigrateEphemeralCellResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method MigrateEphemeralCell not implemented")
-}
-func (UnimplementedCladefsdServer) HandOverEphemeralCell(context.Context, *HandOverEphemeralCellRequest) (*HandOverEphemeralCellResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method HandOverEphemeralCell not implemented")
-}
-func (UnimplementedCladefsdServer) AbortEphemeralMigration(context.Context, *AbortEphemeralMigrationRequest) (*AbortEphemeralMigrationResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method AbortEphemeralMigration not implemented")
-}
 func (UnimplementedCladefsdServer) ListDisks(context.Context, *ListDisksRequest) (*ListDisksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListDisks not implemented")
 }
 func (UnimplementedCladefsdServer) SetDiskGovernance(context.Context, *SetDiskGovernanceRequest) (*SetDiskGovernanceResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetDiskGovernance not implemented")
-}
-func (UnimplementedCladefsdServer) WaitEphemeralHandOver(context.Context, *WaitEphemeralHandOverRequest) (*WaitEphemeralHandOverResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method WaitEphemeralHandOver not implemented")
-}
-func (UnimplementedCladefsdServer) PrepareEphemeralPromotion(context.Context, *PrepareEphemeralPromotionRequest) (*PrepareEphemeralPromotionResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method PrepareEphemeralPromotion not implemented")
-}
-func (UnimplementedCladefsdServer) PromoteEphemeralCell(context.Context, *PromoteEphemeralCellRequest) (*PromoteEphemeralCellResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method PromoteEphemeralCell not implemented")
-}
-func (UnimplementedCladefsdServer) AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method AbortEphemeralPromotion not implemented")
 }
 func (UnimplementedCladefsdServer) Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Serve9P not implemented")
@@ -2671,60 +2485,6 @@ func _Cladefsd_ListEphemeralHosts_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Cladefsd_MigrateEphemeralCell_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(MigrateEphemeralCellRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).MigrateEphemeralCell(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_MigrateEphemeralCell_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).MigrateEphemeralCell(ctx, req.(*MigrateEphemeralCellRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_HandOverEphemeralCell_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(HandOverEphemeralCellRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).HandOverEphemeralCell(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_HandOverEphemeralCell_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).HandOverEphemeralCell(ctx, req.(*HandOverEphemeralCellRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_AbortEphemeralMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(AbortEphemeralMigrationRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).AbortEphemeralMigration(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_AbortEphemeralMigration_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).AbortEphemeralMigration(ctx, req.(*AbortEphemeralMigrationRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _Cladefsd_ListDisks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListDisksRequest)
 	if err := dec(in); err != nil {
@@ -2757,78 +2517,6 @@ func _Cladefsd_SetDiskGovernance_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).SetDiskGovernance(ctx, req.(*SetDiskGovernanceRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_WaitEphemeralHandOver_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(WaitEphemeralHandOverRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).WaitEphemeralHandOver(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_WaitEphemeralHandOver_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).WaitEphemeralHandOver(ctx, req.(*WaitEphemeralHandOverRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_PrepareEphemeralPromotion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(PrepareEphemeralPromotionRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).PrepareEphemeralPromotion(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_PrepareEphemeralPromotion_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).PrepareEphemeralPromotion(ctx, req.(*PrepareEphemeralPromotionRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_PromoteEphemeralCell_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(PromoteEphemeralCellRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).PromoteEphemeralCell(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_PromoteEphemeralCell_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).PromoteEphemeralCell(ctx, req.(*PromoteEphemeralCellRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_AbortEphemeralPromotion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(AbortEphemeralPromotionRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).AbortEphemeralPromotion(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_AbortEphemeralPromotion_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).AbortEphemeralPromotion(ctx, req.(*AbortEphemeralPromotionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3174,40 +2862,12 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Cladefsd_ListEphemeralHosts_Handler,
 		},
 		{
-			MethodName: "MigrateEphemeralCell",
-			Handler:    _Cladefsd_MigrateEphemeralCell_Handler,
-		},
-		{
-			MethodName: "HandOverEphemeralCell",
-			Handler:    _Cladefsd_HandOverEphemeralCell_Handler,
-		},
-		{
-			MethodName: "AbortEphemeralMigration",
-			Handler:    _Cladefsd_AbortEphemeralMigration_Handler,
-		},
-		{
 			MethodName: "ListDisks",
 			Handler:    _Cladefsd_ListDisks_Handler,
 		},
 		{
 			MethodName: "SetDiskGovernance",
 			Handler:    _Cladefsd_SetDiskGovernance_Handler,
-		},
-		{
-			MethodName: "WaitEphemeralHandOver",
-			Handler:    _Cladefsd_WaitEphemeralHandOver_Handler,
-		},
-		{
-			MethodName: "PrepareEphemeralPromotion",
-			Handler:    _Cladefsd_PrepareEphemeralPromotion_Handler,
-		},
-		{
-			MethodName: "PromoteEphemeralCell",
-			Handler:    _Cladefsd_PromoteEphemeralCell_Handler,
-		},
-		{
-			MethodName: "AbortEphemeralPromotion",
-			Handler:    _Cladefsd_AbortEphemeralPromotion_Handler,
 		},
 		{
 			MethodName: "Serve9p",

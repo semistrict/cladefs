@@ -40,6 +40,7 @@ fn main() {
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod linux_main {
     use anyhow::{Context as _, Result, anyhow, bail, ensure};
+    use cladefs::cladefsd::control::cell_move::{self, CellMove};
     use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
     use cladefs::cladefsd::control::{self, proto};
     use cladefs::extent_requests::protocol as doc4;
@@ -982,7 +983,6 @@ mod linux_main {
             "WarmVersion" => op_warm_version(state, req).await,
             "ShrinkMemory" => op_shrink_memory(state, req).await,
             "PlaceCell" => op_place_cell(state, req).await,
-            "PromoteCell" => op_promote_cell(state, req).await,
             "MigrateCell" => op_migrate_cell(state, req).await,
             "ResizeCell" => op_resize_cell(state, req).await,
             "BlockDiscardAndResize" => op_block_discard_and_resize(state, req).await,
@@ -1917,245 +1917,66 @@ mod linux_main {
         }
     }
 
-    async fn op_promote_cell(state: &AgentState, req: &Value) -> Value {
-        let tenant = req_u64(req, "tenant", 0);
-        let cell = req_u64(req, "cell", 0);
-        let token = req_u64(req, "token", 0);
-        let phase = req_str(req, "phase").unwrap_or("full");
-        if cell == 0 {
-            return transient_reply("PromoteCell requires non-zero cell");
-        }
-        let mut client = match state.control_client().await {
-            Ok(c) => c,
-            Err(e) => return transient_reply(e),
-        };
-        match phase {
-            "prepare" => {
-                let grpc_req = proto::PrepareEphemeralPromotionRequest { tenant, cell, token };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.prepare_ephemeral_promotion(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) => {
-                        let r = resp.into_inner();
-                        json!({
-                            "ok": true,
-                            "phase": "prepare",
-                            "tenant": r.tenant,
-                            "cell": r.cell,
-                            "bucket": state.home_bucket,
-                        })
-                    }
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("PrepareEphemeralPromotion", &status)
-                    }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("PrepareEphemeralPromotion timeout")
-                    }
-                }
-            }
-            "abort" => {
-                let grpc_req = proto::AbortEphemeralPromotionRequest { tenant, cell };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.abort_ephemeral_promotion(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => json!({ "ok": true, "phase": "abort" }),
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("AbortEphemeralPromotion", &status)
-                    }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("AbortEphemeralPromotion timeout")
-                    }
-                }
-            }
-            _ => {
-                if phase == "full" {
-                    let prepared = tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        client.prepare_ephemeral_promotion(
-                            proto::PrepareEphemeralPromotionRequest { tenant, cell, token },
-                        ),
-                    )
-                    .await;
-                    // A fatal refusal fails the step; any other the promotion after answers for,
-                    // preparing what it must itself.
-                    if let Ok(Err(status)) = &prepared {
-                        let reply = classify_tonic_status("PrepareEphemeralPromotion", status);
-                        if reply.get("fatal").and_then(Value::as_bool) == Some(true) {
-                            return reply;
-                        }
-                    }
-                }
-                if req_bool(req, "close_first", true) {
-                    // Whether it was open: closed now either way; no error.
-                    let _ = state.close_cell_now((tenant, cell)).await;
-                }
-                let grpc_req = proto::PromoteEphemeralCellRequest { tenant, cell, token };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.promote_ephemeral_cell(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) => {
-                        let r = resp.into_inner();
-                        json!({
-                            "ok": true,
-                            "phase": "promote",
-                            "tenant": r.tenant,
-                            "cell": r.cell,
-                            "bucket": state.home_bucket,
-                            "segments_uploaded": r.segments_uploaded,
-                            "extents_uploaded": r.extents_uploaded,
-                            "bytes_uploaded": r.bytes_uploaded,
-                        })
-                    }
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("PromoteEphemeralCell", &status)
-                    }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("PromoteEphemeralCell timeout")
-                    }
-                }
-            }
-        }
-    }
-
+    /// A step of the move of an ephemeral cell, each asked of the host it is for: `incarnation` of
+    /// the target, `plan` of the source, `pre-copy` of the target, `start` of the source, `receive`
+    /// of the target, and `abort` of the source, which says whether the cell has moved.
     async fn op_migrate_cell(state: &AgentState, req: &Value) -> Value {
         let tenant = req_u64(req, "tenant", 0);
         let cell = req_u64(req, "cell", 0);
-        let phase = req_str(req, "phase").unwrap_or("start");
-        if cell == 0 {
-            return transient_reply("MigrateCell requires non-zero cell");
-        }
+        let phase = req_str(req, "phase").unwrap_or("incarnation");
+        let moving = req_str(req, "move").and_then(CellMove::from_hex);
         let mut client = match state.control_client().await {
             Ok(c) => c,
             Err(e) => return transient_reply(e),
         };
-        match phase {
-            "start" => {
-                let Some(peer) = req_str(req, "peer") else {
-                    return transient_reply("MigrateCell(start) requires peer");
-                };
-                let grpc_req =
-                    proto::MigrateEphemeralCellRequest { peer: peer.to_owned(), tenant, cell };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.migrate_ephemeral_cell(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) => {
-                        json!({ "ok": true, "phase": "start", "migration": resp.into_inner().migration })
-                    }
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("MigrateEphemeralCell", &status)
-                    }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("MigrateEphemeralCell timeout")
-                    }
+        let client = &mut client;
+        let stepped = async {
+            let done = json!({ "ok": true, "phase": phase });
+            match (phase, moving) {
+                ("incarnation", _) => {
+                    let incarnation = cell_move::incarnation(client).await?.into_inner();
+                    Ok(json!({ "ok": true, "phase": phase, "incarnation": incarnation }))
                 }
-            }
-            "handover" => {
-                if req_bool(req, "close_first", true) {
+                ("plan", _) => {
+                    let source = cell_move::incarnation(client).await?.into_inner();
+                    let peer = req_str(req, "peer").unwrap_or_default();
+                    let moved = cladefs::CellId { tenant, id: cell };
+                    let target = req_u64(req, "incarnation", 0);
+                    let moving = CellMove::new(moved, (source, peer), target);
+                    moving.allow(client).await?;
+                    Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
+                }
+                ("pre-copy", Some(moving)) => moving.pre_copy(client, 2).await.map(|_| done),
+                ("start", Some(mut moving)) => {
                     // Whether it was open: closed now either way; no error.
                     let _ = state.close_cell_now((tenant, cell)).await;
+                    moving.start(client).await?;
+                    Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
                 }
-                let grpc_req = proto::HandOverEphemeralCellRequest { tenant, cell };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.hand_over_ephemeral_cell(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => json!({ "ok": true, "phase": "handover" }),
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("HandOverEphemeralCell", &status)
+                ("receive", Some(moving)) => moving.receive(client).await.map(|_| done),
+                ("abort", Some(moving)) => match moving.abort(client).await {
+                    Ok(_) => Ok(json!({ "ok": true, "phase": phase, "moved": false })),
+                    Err(status) if control::errno(&status) == Some(Errno::EEXIST) => {
+                        Ok(json!({ "ok": true, "phase": phase, "moved": true }))
                     }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("HandOverEphemeralCell timeout")
-                    }
-                }
+                    Err(status) => Err(status),
+                },
+                _ => Ok(transient_reply(format!("MigrateCell({phase:?}) requires its move"))),
             }
-            "wait" => {
-                let migration = req_u64(req, "migration", 0);
-                let grpc_req = proto::WaitEphemeralHandOverRequest { tenant, cell, migration };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.wait_ephemeral_hand_over(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) => {
-                        let r = resp.into_inner();
-                        json!({ "ok": true, "phase": "wait", "migration": r.migration, "tenant": r.tenant, "cell": r.cell })
-                    }
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("WaitEphemeralHandOver", &status)
-                    }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("WaitEphemeralHandOver timeout")
-                    }
+        };
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, stepped).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
                 }
+                classify_tonic_status(&format!("MigrateCell({phase})"), &status)
             }
-            "abort" => {
-                let grpc_req = proto::AbortEphemeralMigrationRequest { tenant, cell };
-                match tokio::time::timeout(
-                    DEFAULT_RPC_TIMEOUT,
-                    client.abort_ephemeral_migration(grpc_req),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => json!({ "ok": true, "phase": "abort" }),
-                    Ok(Err(status)) => {
-                        if is_transport_status(&status) {
-                            state.invalidate_control().await;
-                        }
-                        classify_tonic_status("AbortEphemeralMigration", &status)
-                    }
-                    // Timed out: answered as a transient failure, naming the call.
-                    Err(_) => {
-                        state.invalidate_control().await;
-                        transient_reply("AbortEphemeralMigration timeout")
-                    }
-                }
+            // Timed out: answered as a transient failure, naming the step.
+            Err(_) => {
+                state.invalidate_control().await;
+                transient_reply(format!("MigrateCell({phase}) timeout"))
             }
-            other => transient_reply(format!("unknown MigrateCell phase {other:?}")),
         }
     }
 
@@ -5226,22 +5047,21 @@ mod linux_main {
                 }
                 () = &mut sleep => None,
             },
-            "promote" => tokio::select! {
-                r = client.prepare_ephemeral_promotion(proto::PrepareEphemeralPromotionRequest {
-                    tenant,
-                    cell: cell.max(1),
-                    token,
-                }) => Some(r.map(|_| ())),
-                () = &mut sleep => None,
-            },
-            "migrate" => tokio::select! {
-                r = client.migrate_ephemeral_cell(proto::MigrateEphemeralCellRequest {
-                    peer,
-                    tenant,
-                    cell: cell.max(1),
-                }) => Some(r.map(|_| ())),
-                () = &mut sleep => None,
-            },
+            // Offered to a host that doesn't take it, the offer given up half-way and taken back.
+            "migrate" => {
+                let source = cell_move::incarnation(&mut client).await;
+                // Of no daemon's incarnation, the offer is refused, which is an answer too.
+                let source = source.map_or(0, |source| source.into_inner());
+                let offered = cladefs::CellId { tenant, id: cell.max(1) };
+                let mut moving = CellMove::new(offered, (source, &peer), source ^ 1);
+                let started = tokio::select! {
+                    r = moving.start(&mut client) => Some(r.map(|_| ())),
+                    () = &mut sleep => None,
+                };
+                // Refused of a cell that isn't this host's; whoever opens it here ends the offer.
+                let _ = tokio::time::timeout(DEFAULT_RPC_TIMEOUT, moving.abort(&mut client)).await;
+                started
+            }
             "create_cell" => tokio::select! {
                 r = client.create_cell(proto::CreateCellRequest {
                     capacity,
@@ -5813,9 +5633,8 @@ mod linux_main {
         tenant: u64,
         cell: u64,
         owner_host_idx: usize,
-        token: u64,
-        promoted: bool,
-        migrating_to: Option<(usize, u64)>,
+        /// The move under way, or left so by a host that didn't answer, and where to.
+        moving: Option<(usize, String)>,
     }
 
     struct SharedModel {
@@ -6725,14 +6544,14 @@ mod linux_main {
         }
     }
 
-    async fn do_fork_promote_migrate(
+    async fn do_fork_migrate(
         ctx: &OrchestrateCtx,
         clients: &mut AgentClients,
         rng: &mut ChaosRng,
         slot_idx: usize,
     ) {
         // Either create an ephemeral fork from a version of `slot_idx` OR act on an existing
-        // ephemeral fork (Promote / Migrate / HandOver / Abort / Delete).
+        // ephemeral fork (Migrate / HandOver / Abort / Delete).
         let existing_eph = {
             let m = ctx.model.lock().await;
             if m.ephemerals.is_empty() {
@@ -6779,15 +6598,12 @@ mod linux_main {
                     if ephemeral {
                         let delete_excess = {
                             let mut m = ctx.model.lock().await;
-                            let tok = m.alloc_token();
                             if m.ephemerals.len() < 4 {
                                 m.ephemerals.push(EphemeralCell {
                                     tenant: f_tenant,
                                     cell: f_cell,
                                     owner_host_idx: host_idx,
-                                    token: tok,
-                                    promoted: false,
-                                    migrating_to: None,
+                                    moving: None,
                                 });
                                 false
                             } else {
@@ -6843,9 +6659,8 @@ mod linux_main {
         let Some((eph_idx, eph)) = existing_eph else {
             return;
         };
-        let action = rng.range(100);
-        if eph.promoted || action >= 88 {
-            // Delete retired/promoted ephemeral child.
+        if rng.chance(12) {
+            // Delete the ephemeral child.
             let _ = clients
                 .call(
                     ctx,
@@ -6858,113 +6673,83 @@ mod linux_main {
             if let Some(pos) = m.ephemerals.iter().position(|e| e.cell == eph.cell) {
                 m.ephemerals.remove(pos);
             }
-        } else if action < 48 {
-            // Migrate ephemeral cell across hosts (start -> handover + wait, or abort).
-            let dst = 1 - eph.owner_host_idx;
-            if let Some((mig_dst, mig_id)) = eph.migrating_to {
-                if rng.chance(70) {
-                    let h_res = clients
-                        .call(
-                            ctx,
-                            eph.owner_host_idx,
-                            &json!({ "op": "MigrateCell", "tenant": eph.tenant, "cell": eph.cell, "phase": "handover", "close_first": true }),
-                            Duration::from_secs(3),
-                        )
-                        .await;
-                    if h_res.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
-                        == Some(true)
-                    {
-                        // Chaos: call records a fatal answer itself; a lost or refused one is the
-                        // chaos's.
-                        let _ = clients
-                            .call(
-                                ctx,
-                                mig_dst,
-                                &json!({ "op": "MigrateCell", "tenant": eph.tenant, "cell": eph.cell, "phase": "wait", "migration": mig_id }),
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        ctx.probes.inc_migrations();
-                        let mut m = ctx.model.lock().await;
-                        if let Some(e) = m.ephemerals.get_mut(eph_idx)
-                            && e.cell == eph.cell
-                        {
-                            e.owner_host_idx = mig_dst;
-                            e.migrating_to = None;
-                        }
-                    }
-                } else {
-                    // Chaos: call records a fatal answer itself; a lost or refused one is the
-                    // chaos's.
-                    let _ = clients
-                        .call(
-                            ctx,
-                            eph.owner_host_idx,
-                            &json!({ "op": "MigrateCell", "tenant": eph.tenant, "cell": eph.cell, "phase": "abort" }),
-                            Duration::from_secs(2),
-                        )
-                        .await;
-                    let mut m = ctx.model.lock().await;
-                    if let Some(e) = m.ephemerals.get_mut(eph_idx)
-                        && e.cell == eph.cell
-                    {
-                        e.migrating_to = None;
-                    }
-                }
-            } else {
-                let peer = ctx.cfg.peer_addrs[dst].clone();
-                if let Some(resp) = clients
-                    .call(
-                        ctx,
-                        eph.owner_host_idx,
-                        &json!({ "op": "MigrateCell", "tenant": eph.tenant, "cell": eph.cell, "peer": peer, "phase": "start" }),
-                        Duration::from_secs(3),
-                    )
-                    .await
-                    && resp.get("ok").and_then(Value::as_bool) == Some(true)
-                {
-                    let mig_id = req_u64(&resp, "migration", 0);
-                    ctx.probes.inc_migrations();
-                    let mut m = ctx.model.lock().await;
-                    if let Some(e) = m.ephemerals.get_mut(eph_idx) && e.cell == eph.cell {
-                        e.migrating_to = Some((dst, mig_id));
-                    }
-                }
-            }
         } else {
-            // Promote ephemeral cell into bucket (prepare / abort / full).
-            let phase = match rng.range(3) {
-                0 => "prepare",
-                1 => "abort",
-                _ => "full",
-            };
-            ctx.probes.inc_place_races();
-            if let Some(resp) = clients
-                .call(
-                    ctx,
-                    eph.owner_host_idx,
-                    &json!({
-                        "op": "PromoteCell",
-                        "tenant": eph.tenant,
-                        "cell": eph.cell,
-                        "token": eph.token,
-                        "phase": phase,
-                        "close_first": rng.chance(70),
-                    }),
-                    Duration::from_secs(3),
-                )
-                .await
-                && resp.get("ok").and_then(Value::as_bool) == Some(true)
-                && phase == "full"
-            {
-                let mut m = ctx.model.lock().await;
-                if let Some(e) = m.ephemerals.get_mut(eph_idx)
-                    && e.cell == eph.cell
-                {
-                    e.promoted = true;
+            // Move the ephemeral cell across hosts: copied ahead, then handed over or given up.
+            let src = eph.owner_host_idx;
+            let (moving, owner) = match &eph.moving {
+                Some((dst, plan)) => {
+                    let dst = *dst;
+                    if rng.chance(70)
+                        && let Some(started) =
+                            move_step(ctx, clients, src, &eph, "start", plan).await
+                        && let Some(offered) = req_str(&started, "move")
+                    {
+                        // Refused or lost, its source says next.
+                        let _ = move_step(ctx, clients, dst, &eph, "receive", offered).await;
+                    }
+                    let settled = move_step(ctx, clients, src, &eph, "abort", plan).await;
+                    match settled.map(|said| req_bool(&said, "moved", false)) {
+                        Some(true) => {
+                            ctx.probes.inc_migrations();
+                            (None, dst)
+                        }
+                        Some(false) => (None, src),
+                        None => (eph.moving.clone(), src),
+                    }
                 }
+                None => {
+                    let dst = 1 - src;
+                    let Some(plan) = move_begun(ctx, clients, (src, dst), &eph).await else {
+                        return;
+                    };
+                    (Some((dst, plan)), src)
+                }
+            };
+            let mut m = ctx.model.lock().await;
+            if let Some(e) = m.ephemerals.get_mut(eph_idx)
+                && e.cell == eph.cell
+            {
+                (e.moving, e.owner_host_idx) = (moving, owner);
             }
         }
+    }
+
+    /// Asks `host_idx` for a step of the move `moving` of `eph`: its answer, unless it refused it,
+    /// or gave none.
+    async fn move_step(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        host_idx: usize,
+        eph: &EphemeralCell,
+        phase: &str,
+        moving: &str,
+    ) -> Option<Value> {
+        let req = json!({ "op": "MigrateCell", "tenant": eph.tenant, "cell": eph.cell, "phase": phase, "move": moving });
+        let reply = clients.call(ctx, host_idx, &req, Duration::from_secs(3)).await?;
+        req_bool(&reply, "ok", false).then_some(reply)
+    }
+
+    /// Plans the move of `eph` from `src` to `dst`, and has it copied ahead.
+    async fn move_begun(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        (src, dst): (usize, usize),
+        eph: &EphemeralCell,
+    ) -> Option<String> {
+        let target = move_step(ctx, clients, dst, eph, "incarnation", "").await?;
+        let req = json!({
+            "op": "MigrateCell",
+            "tenant": eph.tenant,
+            "cell": eph.cell,
+            "phase": "plan",
+            "incarnation": req_u64(&target, "incarnation", 0),
+            "peer": ctx.cfg.peer_addrs[src],
+        });
+        let planned = clients.call(ctx, src, &req, Duration::from_secs(3)).await?;
+        let plan = req_str(&planned, "move")?.to_owned();
+        // Copied ahead or not, the hand-over copies what is left.
+        let _ = move_step(ctx, clients, dst, eph, "pre-copy", &plan).await;
+        Some(plan)
     }
 
     async fn do_block_discard_resize(
@@ -7173,7 +6958,7 @@ mod linux_main {
         } else if roll < 58 {
             do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
         } else if roll < 73 {
-            do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
+            do_fork_migrate(ctx, clients, rng, slot_idx).await;
         } else if roll < 88 {
             do_cancel_mid_rpc(
                 ctx,
@@ -7183,7 +6968,6 @@ mod linux_main {
                 &[
                     "warm_version",
                     "place_cell",
-                    "promote",
                     "migrate",
                     "create_cell",
                     "fork",
@@ -7228,7 +7012,7 @@ mod linux_main {
             )
             .await;
         } else if roll < 96 {
-            do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
+            do_fork_migrate(ctx, clients, rng, slot_idx).await;
         } else {
             do_delete_and_recreate_slot(ctx, clients, rng, slot_idx).await;
         }
@@ -7565,7 +7349,7 @@ mod linux_main {
         } else if roll < 46 {
             do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
         } else if roll < 58 {
-            do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
+            do_fork_migrate(ctx, clients, rng, slot_idx).await;
         } else if roll < 70 {
             do_verify_extents(ctx, clients, rng, slot_idx, false).await;
         } else if roll < 76 {
@@ -7581,7 +7365,6 @@ mod linux_main {
                 &[
                     "warm_version",
                     "place_cell",
-                    "promote",
                     "migrate",
                     "create_cell",
                     "fork",
@@ -7963,7 +7746,7 @@ mod linux_main {
         } else if roll < 76 {
             do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
         } else if roll < 85 {
-            do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
+            do_fork_migrate(ctx, clients, rng, slot_idx).await;
         } else if roll < 92 {
             do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
         } else if roll < 96 {
@@ -7972,7 +7755,7 @@ mod linux_main {
                 clients,
                 rng,
                 slot_idx,
-                &["shrink_memory", "upload", "fork", "migrate", "promote", "warm_version"],
+                &["shrink_memory", "upload", "fork", "migrate", "warm_version"],
             )
             .await;
         } else {

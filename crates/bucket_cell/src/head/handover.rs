@@ -2,195 +2,83 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Publication of a group hand-over in the bucket. Before pausing, reserve
-//! the source takings in increasing cell order. While reserved, only the
-//! source can publish progress. After a durable peer decision, publish it
-//! once on the first member and resolve that member LAST. This work can
-//! outlive the pause. Recovery sees either the decision or a reservation
-//! requiring the peer journal. Silence is never evidence of an abort.
+//! A cell's hand-over in the bucket, by two writes of its head: its source [`reserve`]s it for the
+//! target, and [`resolve`] decides whose it is, for either to ask. Both kinds of cell move so, and
+//! differ in what names whose they are alone: a placement's holder and token, or a host's
+//! incarnation. While a cell is reserved no other write takes, ends or places it. Silence is never
+//! evidence of an abort: only the head says how a hand-over ended.
 
 use super::*;
 use layout::{Decision, Transfer};
 
-/// One currently held cell and the placement the receiver has reserved.
-pub struct Member {
+/// A cell as its source holds it, and what will name it its target's: the holder and the token of
+/// the target's placement, or, of an ephemeral cell, the target's incarnation and no token.
+pub struct Offer {
     pub cell: CellId,
     pub source: Held,
     pub holder: u64,
     pub token: u64,
 }
 
-/// Reserve before cutover. The caller owns the source writers exclusively
-/// across the CAS and replaces their held records with the returned ones.
-/// Persist the unique group ID and first cell before calling. On an ambiguous
-/// error, recover by that ID, never by preparing again against new ETags.
-pub async fn prepare(
-    bucket: &impl Bucket,
-    group: [u8; 16],
-    members: &[Member],
-) -> Result<Vec<Held>, Error> {
-    let first = members.first().ok_or(Error::Stale)?;
-    if members.len() > 64 || !members.is_sorted_by(|a, b| a.cell.id < b.cell.id) {
+/// Reserves a cell for the target of hand-over `id`, the source's writer closed. On an ambiguous
+/// error, end `id` by [`resolve`], and never reserve again against a new version of the head.
+pub async fn reserve(bucket: &impl Bucket, id: [u8; 16], offer: &Offer) -> Result<Held, Error> {
+    let head = &offer.source.head;
+    if head.transfer.is_some() {
         return Err(Error::Stale);
     }
-    let roster: Vec<_> = members.iter().map(|m| (m.cell.id, m.source.head.swaps)).collect();
-    let mut plans = Vec::with_capacity(members.len());
-    // Preflight every member. A refused group must change nothing.
-    for member in members {
-        let head = &member.source.head;
-        if member.cell.tenant != first.cell.tenant || head.transfer.is_some() {
-            return Err(Error::Stale);
-        }
-        let plan = Transfer::new(group, roster.clone(), member.holder, member.token);
-        let next = Head { transfer: Some(plan), ..head.clone() };
-        Record::of(&next).encode_for_storage(bucket.ratchet().storage())?;
-        plans.push(next);
-    }
-    let mut reserved = Vec::with_capacity(members.len());
-    for (member, next) in members.iter().zip(plans) {
-        reserved.push(swap(bucket, member.cell, &member.source, next).await?);
-    }
-    Ok(reserved)
+    let cell = (offer.cell.id, head.swaps);
+    let transfer = Transfer::new(id, vec![cell], offer.holder, offer.token);
+    let next = Head { transfer: Some(transfer), ..head.clone() };
+    swap(bucket, offer.cell, &offer.source, next).await
 }
 
 async fn held(bucket: &impl Bucket, cell: CellId) -> Result<Held, Error> {
     read(bucket, cell).await?.into_held()?.ok_or(Error::NoCell)
 }
 
-fn coordinator(head: &Head, first: CellId, group: [u8; 16]) -> Result<&Transfer, Error> {
-    head.transfer
-        .as_ref()
-        .filter(|t| t.group() == group && t.members().first().is_some_and(|m| m.0 == first.id))
-        .ok_or(Error::Stale)
-}
-
-/// Mirror the peer journal's **durable** outcome. Accept requires the source
-/// to be quiescent and fenced locally, the target's WAL tail synced and its
-/// journal committed. Abort requires proof the receiver cannot start. Only
-/// the caller that owns that decision may publish it. Never decide on timeout.
-pub async fn publish(
-    bucket: &impl Bucket,
-    first: CellId,
-    group: [u8; 16],
-    decision: Decision,
-) -> Result<(), Error> {
-    let source = held(bucket, first).await?;
-    let plan = coordinator(&source.head, first, group)?;
-    if let Some(previous) = plan.decision() {
-        return if previous == decision { Ok(()) } else { Err(Error::Stale) };
-    }
-    if decision == Decision::Accept {
-        for &(id, _) in plan.members().iter().skip(1) {
-            let other = held(bucket, CellId { id, ..first }).await?;
-            let transfer = other.head.transfer.as_ref().ok_or(Error::Stale)?;
-            if transfer.group() != group || transfer.members() != plan.members() {
-                return Err(Error::Stale);
-            }
-        }
-    }
-    let next = Head { transfer: Some(plan.decided(decision)), ..source.head.clone() };
-    write_record(bucket, first, &source.read(), next, true).await.map_err(swap_error)?;
-    Ok(())
-}
-
-/// Publish the chosen placements. A crash after any prefix leaves the
-/// coordinator in place and every remaining member fenced. A caller finding
-/// no matching reservation must check the actual placements against its
-/// durable journal, never interpret disappearance as a particular outcome.
-pub async fn recover(
-    bucket: &impl Bucket,
-    first: CellId,
-    group: [u8; 16],
-) -> Result<Decision, Error> {
-    let anchor = held(bucket, first).await?;
-    let plan = coordinator(&anchor.head, first, group)?;
-    let decision = plan.decision().ok_or(Error::Stale)?;
-    for &(id, before) in plan.members().iter().skip(1) {
-        let cell = CellId { id, ..first };
-        let old = held(bucket, cell).await?;
-        match &old.head.transfer {
-            Some(t) if t.group() == group && t.members() == plan.members() => {
-                settle(bucket, cell, &old, t, decision).await?;
-            }
-            // Already settled, or the exact conditional prepare can no
-            // longer land. Do not modify a later transfer of the same cell.
-            _ if old.head.swaps > before => continue,
-            None if decision == Decision::Abort && old.head.swaps == before => {
-                // A prepare whose reply was lost could still land. Fence its
-                // ETag before removing the decision on the coordinator.
-                swap(bucket, cell, &old, old.head.clone()).await?;
-            }
-            _ => return Err(Error::Stale),
-        }
-    }
-    settle(bucket, first, &anchor, plan, decision).await?;
-    Ok(decision)
-}
-
-/// Atomically decides and settles a single-member handover in one `<C>head` CAS:
-/// - On `Decision::Accept`, moves `ephemeral_owner` or `promoting` to `target_incarnation` (or
-///   advances persistent `(epoch, holder, token)`) and clears `transfer = None`.
-/// - On `Decision::Abort`, clears `transfer = None` while leaving ownership unchanged.
+/// Decides hand-over `id` of `cell`, unless it is decided already, and gives the cell to whom it is
+/// decided for, all in one write. Returns the decision that stands, with the head as it leaves it;
+/// none if the cell is not reserved: whoever asks reads from the head how `id` ended, if it ever
+/// began. Fails with [`Error::Stale`] if another hand-over reserves the cell.
 ///
-/// If a competing CAS already resolved the transfer, re-reads `<C>head` and reports the winning
-/// outcome when unambiguous (e.g., if `Decision::Abort` raced with the target's `Decision::Accept`
-/// and ownership moved to `expected_target_inc`, returns `Ok(Decision::Accept)`).
-pub async fn resolve_single(
+/// To accept, the target has the whole cell on its disk, synced. To abort takes nothing: the target
+/// can't accept from then on.
+///
+/// A build before 2026-12-28 wrote the decision first, and gave the cell away by another write. If
+/// it accepted, only the target, who asks to accept, makes that write: until the target has seen the
+/// reservation, nothing else tells it that what it staged is the cell. Whoever asks to abort finds
+/// the cell reserved still, and accepted.
+///
+/// Such a build may have reserved several cells by one hand-over, too, whose decision the first has
+/// for all. None does any more, and this fails with [`Error::Stale`] for those: that build ends
+/// them.
+pub async fn resolve(
     bucket: &impl Bucket,
     cell: CellId,
-    group: [u8; 16],
+    id: [u8; 16],
     decision: Decision,
-    expected_source_inc: u64,
-    expected_target_inc: u64,
-) -> Result<Decision, Error> {
-    let old = held(bucket, cell).await?;
-    let Some(transfer) = old.head.transfer.as_ref() else {
-        if old.head.ephemeral_owner == Some(expected_target_inc)
-            || old.head.promoting == Some(expected_target_inc)
-        {
-            return Ok(Decision::Accept);
+) -> Result<(Option<Decision>, Head), Error> {
+    let mut fenced = false;
+    loop {
+        let old = held(bucket, cell).await?;
+        let Some(transfer) = &old.head.transfer else { return Ok((None, old.head)) };
+        if transfer.group() != id || !transfer.alone() {
+            return Err(Error::Stale);
         }
-        if old.head.ephemeral_owner == Some(expected_source_inc)
-            || old.head.promoting == Some(expected_source_inc)
-        {
-            return Ok(Decision::Abort);
-        }
-        return Err(Error::Stale);
-    };
-    if transfer.group() != group
-        || transfer.members().len() != 1
-        || transfer.members()[0].0 != cell.id
-    {
-        return Err(Error::Stale);
-    }
-    if let Some(previous) = transfer.decision() {
-        settle(bucket, cell, &old, transfer, previous).await?;
-        return Ok(previous);
-    }
-    match settle(bucket, cell, &old, transfer, decision).await {
-        Ok(()) => Ok(decision),
-        Err(Error::Fenced) => {
-            let now = held(bucket, cell).await?.head;
-            if let Some(t) = now.transfer.as_ref().filter(|t| t.group() == group)
-                && let Some(decided) = t.decision()
-            {
-                return Ok(decided);
+        let decision = match (transfer.decision(), decision) {
+            (Some(Decision::Accept), Decision::Abort) => {
+                return Ok((Some(Decision::Accept), old.head));
             }
-            if now.transfer.is_none() {
-                if now.ephemeral_owner == Some(expected_target_inc)
-                    || now.promoting == Some(expected_target_inc)
-                {
-                    return Ok(Decision::Accept);
-                }
-                if now.ephemeral_owner == Some(expected_source_inc)
-                    || now.promoting == Some(expected_source_inc)
-                {
-                    return Ok(Decision::Abort);
-                }
-            }
-            Err(Error::Fenced)
+            (Some(decided), _) => decided,
+            (None, asked) => asked,
+        };
+        match settle(bucket, cell, &old, transfer, decision).await {
+            Ok(head) => return Ok((Some(decision), head)),
+            // Another write came first: the other host's decision, or the source's last progress.
+            Err(Error::Fenced) if !fenced => fenced = true,
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -200,13 +88,11 @@ async fn settle(
     old: &Held,
     transfer: &Transfer,
     decision: Decision,
-) -> Result<(), Error> {
+) -> Result<Head, Error> {
     let mut next = Head { transfer: None, ..old.head.clone() };
     if decision == Decision::Accept {
         if next.ephemeral_owner.is_some() {
             next.ephemeral_owner = Some(transfer.target_incarnation());
-        } else if next.promoting.is_some() {
-            next.promoting = Some(transfer.target_incarnation());
             next.token = 0;
         } else {
             let (holder, token) = transfer.target();
@@ -218,6 +104,21 @@ async fn settle(
             // clears `wal_peer` (`upload_before_clear`).
         }
     }
+    let settled = write_record(bucket, cell, &old.read(), next, true).await.map_err(swap_error)?;
+    Ok(settled.head)
+}
+
+/// Leaves the reservation of `cell` as a build before 2026-12-28 that stopped half-way did: decided,
+/// the cell given to nobody yet.
+#[cfg(any(test, feature = "testing"))]
+pub async fn leave_decided(
+    bucket: &impl Bucket,
+    cell: CellId,
+    decision: Decision,
+) -> Result<(), Error> {
+    let old = held(bucket, cell).await?;
+    let transfer = old.head.transfer.as_ref().ok_or(Error::Stale)?.decided(decision);
+    let next = Head { transfer: Some(transfer), ..old.head.clone() };
     write_record(bucket, cell, &old.read(), next, true).await.map_err(swap_error)?;
     Ok(())
 }
@@ -228,173 +129,138 @@ mod tests {
     use crate::object_bucket::ObjectBucket;
     use std::sync::Arc;
 
+    const DECISIONS: [Decision; 2] = [Decision::Abort, Decision::Accept];
+
+    fn bucket() -> ObjectBucket {
+        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+    }
+
     #[tokio::test]
-    async fn one_decision_survives_each_prefix_of_publication() {
-        for decision in [Decision::Abort, Decision::Accept] {
-            for prefix in 0..=2 {
-                let store = Arc::new(object_store::memory::InMemory::new());
-                let open = || ObjectBucket::new(store.clone(), "");
-                let bucket = open();
-                let mut members = Vec::new();
-                for (n, kind) in [(1, Kind::Disk), (2, Kind::Memory), (3, Kind::Sqlite)] {
-                    let cell = layout::test_cell(n);
-                    let durable = kind != Kind::Memory;
-                    crate::lifecycle::create(&bucket, cell, 1).await.unwrap();
-                    let mut source = take(
-                        &bucket,
-                        cell,
-                        read(&bucket, cell).await.unwrap(),
-                        &Taking {
-                            holder: n,
-                            token: 20,
-                            kind: Some(kind),
-                            level: Some(if durable {
-                                layout::Fsync::Wal
-                            } else {
-                                layout::Fsync::Ordered
-                            }),
-                            peer_wal_enabled: durable,
-                            ..Taking::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                    if durable {
-                        let peer = layout::WalPeer {
-                            epoch: source.head.epoch,
-                            incarnation: layout::new_wal_uuid_v7(),
-                            addr: "127.0.0.1:7070".into(),
-                        };
-                        let attached = Head { wal_peer: Some(peer), ..source.head.clone() };
-                        source = swap(&bucket, cell, &source, attached).await.unwrap();
-                    }
-                    members.push(Member { cell, source, holder: 100 + n, token: 21 });
-                }
-                let group = [7; 16];
-                let first = members[0].cell;
-                let reserved = prepare(&bucket, group, &members).await.unwrap();
-                assert!(matches!(recover(&bucket, first, group).await, Err(Error::Stale)));
-                for member in &members {
-                    let source = &member.source.head;
-                    crate::states::count(&bucket, member.cell, (source.epoch, source.holder))
-                        .await
-                        .unwrap();
-                }
-                publish(&bucket, first, group, decision).await.unwrap();
-                for member in &members {
-                    let source = &member.source.head;
-                    let counted =
-                        crate::states::count(&bucket, member.cell, (source.epoch, source.holder))
-                            .await;
-                    match decision {
-                        Decision::Accept => assert!(
-                            matches!(counted, Err(Error::Fenced)),
-                            "source still counts {}",
-                            member.cell
-                        ),
-                        Decision::Abort => counted.unwrap(),
-                    }
-                }
+    async fn a_persistent_cells_hand_over_moves_its_placement_or_nothing() {
+        for (decision, kind) in
+            DECISIONS.into_iter().flat_map(|d| [(d, Kind::Disk), (d, Kind::Sqlite)])
+        {
+            // As this build leaves the head, and as one before did that crashed once it had decided.
+            for decided_before in [false, true] {
+                let bucket = bucket();
+                let cell = layout::test_cell(1);
+                crate::lifecycle::create(&bucket, cell, 1).await.unwrap();
+                let taking = Taking {
+                    holder: 1,
+                    token: 20,
+                    kind: Some(kind),
+                    level: Some(layout::Fsync::Wal),
+                    peer_wal_enabled: true,
+                    ..Taking::default()
+                };
+                let found = read(&bucket, cell).await.unwrap();
+                let source = take(&bucket, cell, found, &taking).await.unwrap();
+                let peer = layout::WalPeer {
+                    epoch: source.head.epoch,
+                    incarnation: layout::new_wal_uuid_v7(),
+                    addr: "127.0.0.1:7070".into(),
+                };
+                let attached = Head { wal_peer: Some(peer), ..source.head.clone() };
+                let source = swap(&bucket, cell, &source, attached).await.unwrap();
+                let old = source.head.clone();
+
+                let id = [7; 16];
+                let offer = Offer { cell, source, holder: 101, token: 21 };
+                reserve(&bucket, id, &offer).await.unwrap();
+                let source_counts = || crate::states::count(&bucket, cell, (old.epoch, old.holder));
+                source_counts().await.unwrap();
+                let another = resolve(&bucket, cell, [8; 16], decision).await;
+                assert!(matches!(another, Err(Error::Stale)), "another hand-over ended it");
                 let contrary = match decision {
                     Decision::Accept => Decision::Abort,
                     Decision::Abort => Decision::Accept,
                 };
-                assert!(matches!(
-                    publish(&bucket, first, group, contrary).await,
-                    Err(Error::Stale)
-                ));
-                for (member, old) in members.iter().zip(&reserved).skip(1).take(prefix) {
-                    settle(
-                        &bucket,
-                        member.cell,
-                        old,
-                        old.head.transfer.as_ref().unwrap(),
-                        decision,
-                    )
-                    .await
-                    .unwrap();
+                let asked = if decided_before {
+                    leave_decided(&bucket, cell, decision).await.unwrap();
+                    contrary
+                } else {
+                    decision
+                };
+
+                let (made, mut now) = resolve(&bucket, cell, id, asked).await.unwrap();
+                assert_eq!(made, Some(decision));
+                if (decision, asked) == (Decision::Accept, Decision::Abort) {
+                    // Its target's to give effect to, which finds what it staged by it.
+                    let reserved = now.transfer.as_ref().map(Transfer::group);
+                    assert_eq!((reserved, now.epoch), (Some(id), old.epoch));
+                    (_, now) = resolve(&bucket, cell, id, decision).await.unwrap();
                 }
-                drop(reserved);
-                drop(bucket);
-                let restarted = open();
-                assert_eq!(recover(&restarted, first, group).await.unwrap(), decision);
-                for member in members {
-                    let now = held(&restarted, member.cell).await.unwrap().head;
-                    assert!(now.transfer.is_none());
-                    let old = member.source.head;
-                    let expected = match decision {
-                        Decision::Accept => (old.epoch + 1, member.holder, member.token),
-                        Decision::Abort => (old.epoch, old.holder, old.token),
-                    };
-                    assert_eq!((now.epoch, now.holder, now.token), expected);
-                    // Its backup peer kept, till the destination uploads what it holds.
-                    assert_eq!(now.wal_peer, old.wal_peer);
-                    if decision == Decision::Accept {
-                        assert!(matches!(
-                            check_takeable(member.cell, &now, old.token, None, false),
-                            Err(Error::Stale)
-                        ));
+                let expected = match decision {
+                    Decision::Accept => (old.epoch + 1, 101, 21),
+                    Decision::Abort => (old.epoch, old.holder, old.token),
+                };
+                assert_eq!((now.epoch, now.holder, now.token), expected);
+                assert!(now.transfer.is_none());
+                // Its backup peer kept, till the destination uploads what it holds.
+                assert_eq!(now.wal_peer, old.wal_peer);
+                match decision {
+                    Decision::Accept => {
+                        assert!(matches!(source_counts().await, Err(Error::Fenced)));
+                        let taken = check_takeable(cell, &now, old.token, None);
+                        assert!(matches!(taken, Err(Error::Stale)));
                     }
+                    Decision::Abort => source_counts().await.unwrap(),
                 }
+                // Asked again, either way, it changes nothing.
+                let (made, again) = resolve(&bucket, cell, id, contrary).await.unwrap();
+                assert_eq!((made, again.swaps), (None, now.swaps));
             }
         }
     }
 
     #[tokio::test]
-    async fn ephemeral_and_promoting_handover_moves_incarnation_or_aborts() {
-        for decision in [Decision::Abort, Decision::Accept] {
-            for promoting in [false, true] {
-                let store = Arc::new(object_store::memory::InMemory::new());
-                let bucket = ObjectBucket::new(store, "");
+    async fn an_ephemeral_cells_handover_moves_incarnation_or_aborts() {
+        for decision in DECISIONS {
+            for half_promoted in [false, true] {
+                let bucket = bucket();
                 let cell = layout::test_cell(9);
                 crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None)
                     .await
                     .unwrap();
-                if promoting {
-                    let keys = crate::lifecycle::PromoteKeys {
-                        owner: 7,
-                        kek: None,
-                        deks: Vec::new(),
-                        inherited: Vec::new(),
-                    };
-                    crate::lifecycle::promote_ephemeral(
-                        &bucket,
-                        cell,
-                        Kind::Disk,
-                        None,
-                        101,
-                        &keys,
-                    )
-                    .await
-                    .unwrap();
+                if half_promoted {
+                    crate::testing::leave_half_promoted(&bucket, cell).await;
                 }
                 let source = held(&bucket, cell).await.unwrap();
-                let group = [0xab; 16];
-                prepare(&bucket, group, &[Member { cell, source, holder: 202, token: 0 }])
-                    .await
-                    .unwrap();
-                // Cannot promote or delete while handover is pending.
+                let id = [0xab; 16];
+                let offer = Offer { cell, source, holder: 202, token: 0 };
+                reserve(&bucket, id, &offer).await.unwrap();
+                // Not deleted while handover is pending.
                 assert!(matches!(
                     crate::lifecycle::delete_ephemeral(&bucket, cell, 101, 7).await,
                     Err(Error::Stale)
                 ));
-                let outcome =
-                    resolve_single(&bucket, cell, group, decision, 101, 202).await.unwrap();
-                assert_eq!(outcome, decision);
-                let now = held(&bucket, cell).await.unwrap().head;
+                let (made, now) = resolve(&bucket, cell, id, decision).await.unwrap();
+                assert_eq!(made, Some(decision));
                 assert!(now.transfer.is_none());
                 let expected = match decision {
                     Decision::Accept => 202,
                     Decision::Abort => 101,
                 };
-                if promoting {
-                    assert_eq!(now.promoting, Some(expected));
-                    assert_eq!(now.ephemeral_owner, None);
-                } else {
-                    assert_eq!(now.ephemeral_owner, Some(expected));
-                    assert_eq!(now.promoting, None);
-                }
+                assert_eq!(now.ephemeral_owner, Some(expected));
             }
         }
+    }
+
+    /// A reservation of several cells, of a build before: read, and ended by no build after.
+    #[tokio::test]
+    async fn a_hand_over_of_several_cells_is_left_to_the_build_that_began_it() {
+        let bucket = bucket();
+        let cell = layout::test_cell(9);
+        crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None).await.unwrap();
+        let source = held(&bucket, cell).await.unwrap();
+        let (id, cells) = ([3; 16], vec![(cell.id, source.head.swaps), (cell.id + 1, 0)]);
+        let transfer = Some(Transfer::new(id, cells, 202, 0));
+        let reserved = Head { transfer, ..source.head.clone() };
+        let reserved = swap(&bucket, cell, &source, reserved).await.unwrap();
+        for decision in DECISIONS {
+            let ended = resolve(&bucket, cell, id, decision).await;
+            assert!(matches!(ended, Err(Error::Stale)));
+        }
+        assert_eq!(held(&bucket, cell).await.unwrap().head.swaps, reserved.head.swaps);
     }
 }

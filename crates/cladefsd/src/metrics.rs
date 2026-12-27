@@ -146,12 +146,11 @@
 //!   OK, or none, their stream cut; and how long they took, to their answer's end (a stream's
 //!   whole life). `cladefsd_grpc_client_*`, alike, the calls it made of its peers
 //!   (`super::grpc`).
-//! - `cladefsd_migrations{state}`: live migrations under way, from this host `preparing` or
-//!   `moving`, to it `taking`; `cladefsd_migrations_total{outcome}`, those from it `prepared`,
-//!   `aborted` (their prepare failed), `accepted`, `refused` and `given_up` by their targets;
-//!   `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`,
-//!   `cladefsd_migration_taken_bytes_total` and `cladefsd_migrations_taken_given_up_total`, their
-//!   rounds, the bytes sent and taken, and those to it given up (`super::migration`).
+//! - `cladefsd_migrations{state="taking"}`: the cells that a call of a hand-over holds now;
+//!   `cladefsd_migrations_total{outcome}`, the cells `offered` by this host to others, `taken_back`
+//!   by it, and `moved_here` from others; `cladefsd_migration_rounds_total`,
+//!   `cladefsd_migration_sent_bytes_total` and `cladefsd_migration_taken_bytes_total`, the rounds of
+//!   live copies to it, and the bytes it sent and took (`super::migration`).
 //! - `cladefsd_page_cache_bytes`, `cladefsd_page_cache_dirty_bytes`,
 //!   `cladefsd_page_cache_writeback_bytes`, `cladefsd_page_cache_stuck_bytes`,
 //!   `cladefsd_page_cache_limit_bytes` and `cladefsd_page_cache_dirty_limit_bytes`: the cells'
@@ -1493,49 +1492,38 @@ fn render_upload_dispatch(daemon: &Daemon, out: &mut String) {
 /// from the daemon's start, 0 until it has any.
 fn render_subsystems(daemon: &Daemon, out: &mut String) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (preparing, moving, taking) = crate::migration::under_way_on(daemon);
     let name = "cladefsd_migrations";
-    let help = "Migrations under way: from this host, being prepared, or moving (its rounds, then \
-                its hand-over); to it, being taken.";
+    let help = "Cells that a call of a hand-over, from this host or to it, holds now.";
     family(out, name, "gauge", help);
-    for (state, count) in [("preparing", preparing), ("moving", moving), ("taking", taking)] {
-        let _ = writeln!(out, "{name}{{state=\"{state}\"}} {count}");
-    }
+    let taking = crate::migration::target::being_taken(daemon);
+    let _ = writeln!(out, "{name}{{state=\"taking\"}} {taking}");
     let counts = &crate::migration::COUNTS;
     let name = "cladefsd_migrations_total";
-    let help = "Migrations from this host, by what came of them: prepared at their targets, \
-                aborted as their prepare failed, accepted and refused at their hand-overs, and \
-                given up by their targets.";
+    let help = "Cells handed over between this host and others: offered by this host, taken back \
+                by it, and moved here from others.";
     family(out, name, "counter", help);
     for (outcome, count) in [
-        ("prepared", &counts.prepared),
-        ("aborted", &counts.aborted),
-        ("accepted", &counts.accepted),
-        ("refused", &counts.refused),
-        ("given_up", &counts.given_up),
+        ("offered", &counts.offered),
+        ("taken_back", &counts.taken_back),
+        ("moved_here", &counts.moved_here),
     ] {
         let _ = writeln!(out, "{name}{{outcome=\"{outcome}\"}} {}", count.load(Relaxed));
     }
-    let migration: [(&str, &str, u64); 4] = [
+    let migration: [(&str, &str, u64); 3] = [
         (
             "cladefsd_migration_rounds_total",
-            "Rounds of migrations from this host, each sending the kept segments not sent yet.",
+            "Rounds of live copies to this host, each of what changed since the last.",
             counts.rounds.load(Relaxed),
         ),
         (
             "cladefsd_migration_sent_bytes_total",
-            "Bytes of cells' files migrations from this host sent.",
+            "Bytes of cells' files sent to other hosts for hand-overs.",
             counts.sent_bytes.load(Relaxed),
         ),
         (
             "cladefsd_migration_taken_bytes_total",
-            "Bytes of cells' files migrations to this host wrote.",
+            "Bytes of cells' files hand-overs to this host wrote.",
             counts.taken_bytes.load(Relaxed),
-        ),
-        (
-            "cladefsd_migrations_taken_given_up_total",
-            "Migrations to this host given up: aborted by their sources, or idle too long.",
-            counts.taken_given_up.load(Relaxed),
         ),
     ];
     for (name, help, value) in migration {

@@ -1546,7 +1546,7 @@ fn spawn_cold_harvest(daemon: &Arc<Daemon>) {
 
 /// cladefs: what the disk governor leaves free of a filesystem, as `[disk].headroom` or
 /// `[[disks]].headroom` says.
-pub use bucket_cell::host_disk::DiskHeadroom;
+pub use bucket_cell::host_disk::{DiskHeadroom, pressure_threshold};
 
 /// cladefs: the headroom `value` gives, if any: bytes, or `N%` of each filesystem; refused
 /// otherwise.
@@ -1578,14 +1578,7 @@ pub fn disk_allowance(held: u64, free: u64, in_flight: u64, headroom: u64) -> u6
 }
 
 /// cladefs: whether a disk whose cells leave `spare` of its allowance is under pressure, `was` it
-/// as the last look found it: entered under `headroom`, left only past it and a quarter more, so
-/// that a disk at its edge doesn't urge its uploaders on and off at every look.
+/// as the last look found it ([`pressure_threshold`]).
 pub fn pressured(was: bool, spare: u64, headroom: u64) -> bool {
     spare < pressure_threshold(was, headroom)
-}
-
-/// Use the same threshold to apportion upload lag as to decide pressure
-/// so a disk recovering in the hysteresis band still throttles its writers.
-pub(super) fn pressure_threshold(was: bool, headroom: u64) -> u64 {
-    if was { headroom.saturating_add(headroom / 4) } else { headroom }
 }

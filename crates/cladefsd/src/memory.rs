@@ -306,9 +306,11 @@ pub fn held_parts() -> &'static Arc<local_cell::HeldParts> {
 pub(super) struct Held {
     /// The extent cache's arenas.
     pub slabs: u64,
-    /// The cells' page cache's pages, and of them those dirty.
+    /// The cells' page cache's pages, and of them those dirty; and the room for more in the slabs
+    /// that hold them, which is no cache's.
     pub pages: u64,
     pub pages_dirty: u64,
+    pub pages_spare: u64,
     /// The parts held for framings ([`held_parts_on`]).
     pub held_parts: u64,
     /// The framings' buffers, those of framings under way and those kept for the next.
@@ -334,12 +336,14 @@ pub(super) struct Held {
 impl Held {
     /// What `daemon`'s holders hold now.
     pub(super) fn on(daemon: &Daemon) -> Self {
-        let pages = daemon.host.local().pages().usage();
+        let page_cache = daemon.host.local().pages();
+        let pages = page_cache.usage();
         let fetch = cladefs_core::bucket::memory_on(&daemon.host);
         Self {
             slabs: daemon.host.slabs().arenas_bytes(),
             pages: pages.held,
             pages_dirty: pages.dirty,
+            pages_spare: page_cache.spare_bytes(),
             held_parts: held_parts_on(daemon).bytes(),
             framing_in_use: local_cell::framing_buffers_in_use_bytes(),
             framing_kept: local_cell::framing_buffers_bytes(),
@@ -375,12 +379,13 @@ impl std::fmt::Display for Held {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "slabs={} pages={} pages-dirty={} held-parts={} framing-in-use={} framing-kept={} \
-             recent={} tails={} decoded-kept={} versions={} disk-commits={} block-buffers={} \
-             uploads={} in-flight={} extents={}",
+            "slabs={} pages={} pages-dirty={} pages-spare={} held-parts={} framing-in-use={} \
+             framing-kept={} recent={} tails={} decoded-kept={} versions={} disk-commits={} \
+             block-buffers={} uploads={} in-flight={} extents={}",
             self.slabs,
             self.pages,
             self.pages_dirty,
+            self.pages_spare,
             self.held_parts,
             self.framing_in_use,
             self.framing_kept,
@@ -1262,8 +1267,11 @@ pub const MMAP_THRESHOLD: usize = 1 << 20;
 /// at its peak (TASK-317), what the host's OOM killer took it for. On musl, mimalloc v3's arenas
 /// likewise hold objects up to 2 GiB for 1000 ms before purging; setting the arena cap just below
 /// [`MMAP_THRESHOLD`] routes large buffers straight to OS `mmap`/`munmap` on free, and lowering
-/// `purge_delay` to 10 ms returns freed sub-threshold arena slices promptly.
+/// `purge_delay` to 10 ms returns freed sub-threshold arena slices promptly: each page of them, as
+/// none is in a huge page ([`huge_pages_only_if_advised`]).
 pub fn return_large_allocations() {
+    #[cfg(target_os = "linux")]
+    huge_pages_only_if_advised();
     #[cfg(target_env = "gnu")]
     {
         // SAFETY: mallopt changes the allocator's settings, which every allocation after reads.
@@ -1289,6 +1297,31 @@ pub fn return_large_allocations() {
             );
             libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, 10);
         }
+    }
+}
+
+/// cladefs: has the process hold in transparent huge pages only what it asks to hold in them, the
+/// page cache's slabs ([`local_cell::pages`]), whatever its host's
+/// `/sys/kernel/mm/transparent_hugepage/enabled` says. What the allocator holds is better in small
+/// ones, each given back once it is free. mimalloc's `no_thp`, with which it asks for none (board
+/// 20299), turned them off for the whole process as it started, the slabs too.
+#[cfg(target_os = "linux")]
+fn huge_pages_only_if_advised() {
+    // Of <linux/prctl.h> since Linux 6.18, which the libc crate doesn't have yet.
+    const PR_THP_DISABLE_EXCEPT_ADVISED: libc::c_ulong = 1 << 1;
+    let disable = |disabled: libc::c_ulong, flags: libc::c_ulong| {
+        let unused: libc::c_ulong = 0;
+        // SAFETY: Sets how the process's memory is backed, never what it holds; its every argument
+        // is a word, as the C function reads them.
+        match unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, disabled, flags, unused, unused) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    // An older kernel goes by its host's setting: the same, unless that is `always`.
+    let set = disable(1, PR_THP_DISABLE_EXCEPT_ADVISED).or_else(|_| disable(0, 0));
+    if let Err(err) = set {
+        log::warn!("cladefsd: the page cache's slabs are in small pages: {err}");
     }
 }
 
