@@ -133,16 +133,27 @@ impl OpenCellDevice {
         Self { unwaited: true, ..self }
     }
 
+    /// `error`, a commit's that was to set `root`, marked [`BeforeCommit`] if the cell doesn't hold
+    /// that root: it is open, and knows. A cell refuses every commit while its host's disk refuses
+    /// one before it, for a moment maybe, and what commits to it may try again then (board 19753).
+    fn refused(&self, root: Option<&[u8]>, error: Error) -> Error {
+        let unmade = |root| self.cell.root().is_ok_and(|held| held != root);
+        match root {
+            Some(root) if unmade(root) => error.context(BeforeCommit),
+            _ => error,
+        }
+    }
+
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
-    /// starts a pass of the image's own bucket's collector, if one is due. Refused before it began,
-    /// it says so ([`BeforeCommit`]).
+    /// starts a pass of the image's own bucket's collector, if one is due. One that failed before it
+    /// began, or that the cell refused ([`Self::refused`]), says so ([`BeforeCommit`]).
     async fn commit(
         &self,
         root: Option<&[u8]>,
         capacity: Option<u64>,
         commit: Commit,
     ) -> Result<(), Error> {
-        let (cell, root) = (self.cell.clone(), root.map(<[u8]>::to_vec));
+        let (cell, new_root) = (self.cell.clone(), root.map(<[u8]>::to_vec));
         let request = match commit {
             Commit::Ordered if self.lag == UploadLag::OnGuestAdmission => {
                 CommitRequest::AdmittedDisk
@@ -152,11 +163,8 @@ impl OpenCellDevice {
             commit => CommitRequest::Commit(commit),
         };
         let committing = async move {
-            let committed = cell.commit_as(root.as_deref(), capacity, request).await;
-            committed.map_err(|(phase, errno)| match phase {
-                WriteCommitPhase::Write => Error::new(errno).context(BeforeCommit),
-                WriteCommitPhase::Commit => Error::new(errno),
-            })
+            let committed = cell.commit_as(new_root.as_deref(), capacity, request).await;
+            committed.map_err(|(phase, errno)| (phase, Error::new(errno)))
         };
         let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
         // Dedicated OS threads (`CommitWorker` for DAX `BlockDevice` cells, where `self.cached` is
@@ -164,18 +172,34 @@ impl OpenCellDevice {
         // avoid a per-flush cross-thread `tokio::spawn` handoff. Fxfs/tokio callers keep spawning
         // onto the bucket runtime off Fxfs's executor (board 5614, board 6525).
         #[cfg(not(madsim))]
-        if self.cached && tokio::runtime::Handle::try_current().is_err() {
-            runtime.block_on(committing)?;
+        let committed = if self.cached && tokio::runtime::Handle::try_current().is_err() {
+            runtime.block_on(committing)
         } else {
-            cladefs_core::bucket::unconstrained(runtime.spawn(committing)).await??;
-        }
+            joined(cladefs_core::bucket::unconstrained(runtime.spawn(committing)).await)
+        };
         #[cfg(madsim)]
-        cladefs_core::bucket::unconstrained(runtime.spawn(committing)).await??;
+        let committed =
+            joined(cladefs_core::bucket::unconstrained(runtime.spawn(committing)).await);
+        committed.map_err(|(phase, error)| match phase {
+            WriteCommitPhase::Write => error.context(BeforeCommit),
+            WriteCommitPhase::Commit => self.refused(root, error),
+        })?;
         if let Some(collecting) = &self.collecting {
             collecting.after_commit();
         }
         Ok(())
     }
+}
+
+/// How a commit failed, and in what phase.
+type Failed = (WriteCommitPhase, Error);
+
+/// What the task of a commit came to: it may have begun it, if it panicked.
+fn joined<E>(committed: Result<Result<(), Failed>, E>) -> Result<(), Failed>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    committed.unwrap_or_else(|err| Err((WriteCommitPhase::Commit, Error::new(err))))
 }
 
 impl Device for OpenCellDevice {
@@ -321,7 +345,7 @@ impl Device for OpenCellDevice {
                             .with_context(|| format!("writing {extent:?} at {offset}"));
                     }
                     Err((WriteCommitPhase::Commit, errno)) => {
-                        return Err(Error::new(errno));
+                        return Err(self.refused(write_opts.root, Error::new(errno)));
                     }
                 }
             }

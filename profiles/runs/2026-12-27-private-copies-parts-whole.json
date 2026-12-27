@@ -1,0 +1,151 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-27-private-copies-parts-whole",
+  "recorded_at": "2026-12-27T00:36:00Z",
+  "kind": "benchmark",
+  "title": "VMs' private copies of the shared cache on a full 6 GiB host: the rest of its part with it",
+  "tags": [
+    "density",
+    "governor",
+    "reclaim",
+    "soak",
+    "zram"
+  ],
+  "source": {
+    "commit": "da35c6b0d",
+    "branch": "t3/review-swap-cold-memory-detection",
+    "dirty": false,
+    "board_task": 19891,
+    "baseline_id": "2026-12-27-private-copies-page-a-fault"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "hotbed workspace, a Firecracker VM of 6 GiB with nested KVM",
+    "isolated_bench": false,
+    "build_config": "bazel --config=musl-x86_64"
+  },
+  "command": "CLADEFS_CELLS_MAX=32 CLADEFS_CELLS_HOLD_SECS=900 scripts/full-host-soak.sh",
+  "cases": [
+    {
+      "suite": "cells-per-host",
+      "name": "soak-6-gib-4-gib-zram",
+      "parameters": {
+        "host_mib": 5926,
+        "zram_mib": 4096,
+        "vms_at_most": 32,
+        "hold_s": 900,
+        "dax": true
+      },
+      "metrics": [
+        {
+          "name": "vm_private_copies_10_min",
+          "value": 123.0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "vm_private_memory_10_min",
+          "value": 5125.0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "available_10_min",
+          "value": 821.0,
+          "unit": "MiB",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "cache_mapped_by_vms_10_min",
+          "value": 1000.0,
+          "unit": "MiB",
+          "direction": "informational"
+        },
+        {
+          "name": "vm_private_copies_end",
+          "value": 164.0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "vm_private_memory_end",
+          "value": 5349.0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "available_end",
+          "value": 516.0,
+          "unit": "MiB",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "python_p50",
+          "value": 388.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            377.5,
+            399.5,
+            351.0,
+            443.5
+          ]
+        },
+        {
+          "name": "git_p50",
+          "value": 80.25,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            79.5,
+            85.0,
+            71.0,
+            81.0
+          ]
+        },
+        {
+          "name": "reclaimed",
+          "value": 3.45,
+          "unit": "MiB/s",
+          "direction": "lower_is_better",
+          "samples": [
+            4.03,
+            5.37,
+            2.87,
+            2.49
+          ]
+        },
+        {
+          "name": "swap_in",
+          "value": 3.0,
+          "unit": "MiB/s",
+          "direction": "lower_is_better",
+          "samples": [
+            3.04,
+            4.39,
+            2.96,
+            2.05
+          ]
+        },
+        {
+          "name": "daemon_cpu",
+          "value": 0.335,
+          "unit": "%",
+          "direction": "lower_is_better",
+          "samples": [
+            0.33,
+            0.34,
+            0.33,
+            0.35
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "scripts/full-host-soak.sh is pull request 445's. Read from /proc/PID/smaps and status of every VM process each 30 s, the VMs still being started for the first two minutes. vm_private_copies: pages of the daemon's cache a VM process holds a private copy of, in memory (Anonymous of the memfd's mappings) and swapped out (VmSwap less the swap of the VMs' other mappings; Swap of those mappings counts the cache's own swapped pages too). vm_private_memory: RssAnon and VmSwap. The other side of the pair ran at the same moment on the same machine. Samples are the median minute of each quarter of the hold. The memory left goes down on both sides, as the VMs' own memory grows and zram is as full as the governor lets it be."
+}

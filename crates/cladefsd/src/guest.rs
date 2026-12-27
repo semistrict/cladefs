@@ -236,36 +236,64 @@ impl Guest {
             .version)
     }
 
-    /// Has the daemon keep its cell's disk image, as a direct SQLite database or a gofer has it:
-    /// the image's size.
-    pub async fn block_attach(&self) -> Result<u64, Errno> {
-        Ok(BlockAttached::decode(&self.call(&Request::BlockAttach).await?.header)?.size)
+    /// Attaches its cell's block image, which the daemon keeps for it (`BLOCK_ATTACH`): its size.
+    pub async fn attach_block_image(&self) -> Result<u64, Errno> {
+        let reply = self.call(&Request::BlockAttach).await?;
+        Ok(BlockAttached::decode(&reply.header)?.size)
     }
 
-    /// Commits `runs`, the bytes at each offset, to its attached disk image, resized to `size` if
-    /// given: complete once flushed if `sync`, once uploaded if `uploaded` too.
-    pub async fn block_commit(
+    /// Writes `data` at `offset` in the block image, made `size` bytes, and commits it
+    /// (`BLOCK_COMMIT`), with the parts sent before it: answered once it is on the daemon's queue,
+    /// or in the cell if `sync`.
+    pub async fn commit_blocks(
         &self,
-        runs: &[(u64, Vec<u8>)],
+        offset: u64,
+        data: &[u8],
+        size: u64,
+        sync: bool,
+    ) -> Result<(), Errno> {
+        self.commit_runs(&[(offset, data)], Some(size), (sync, false)).await
+    }
+
+    /// Writes `runs`, the bytes at each offset, in the block image, made `size` bytes if given, and
+    /// commits them (`BLOCK_COMMIT`): answered once they are in the cell if `sync`, once uploaded if
+    /// `uploaded` too.
+    pub async fn commit_runs(
+        &self,
+        runs: &[(u64, &[u8])],
+        size: Option<u64>,
+        level: (bool, bool),
+    ) -> Result<(), Errno> {
+        self.send_blocks(runs, size, level, false).await
+    }
+
+    /// Sends `data`, to go at `offset` in the block image, as a part of the commit
+    /// [`Guest::commit_blocks`] makes next (`BLOCK_COMMIT_MORE`).
+    pub async fn send_part(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        self.send_blocks(&[(offset, data)], None, (false, false), true).await
+    }
+
+    async fn send_blocks(
+        &self,
+        runs: &[(u64, &[u8])],
         size: Option<u64>,
         (sync, uploaded): (bool, bool),
+        more: bool,
     ) -> Result<(), Errno> {
-        let data: Vec<u8> = runs.iter().flat_map(|(_, bytes)| bytes).copied().collect();
-        let runs = runs
-            .iter()
-            .map(|(offset, bytes)| BlockRun { offset: *offset, len: bytes.len() as u64 });
+        let data = runs.iter().map(|(_, bytes)| *bytes).collect::<Vec<_>>().concat();
+        let runs = runs.iter().map(|&(offset, bytes)| BlockRun { offset, len: bytes.len() as u64 });
         let (runs, data) = (runs.collect(), Data::Inline(&data));
-        let more = false;
-        self.call(&Request::BlockCommit { runs, data, size, sync, uploaded, more }).await.map(drop)
+        let commit = Request::BlockCommit { runs, data, size, sync, uploaded, more };
+        self.call(&commit).await.map(drop)
     }
 
-    /// Discards `len` bytes at `offset` of its attached disk image, with its next commit.
-    pub async fn block_discard(&self, offset: u64, len: u64) -> Result<(), Errno> {
+    /// Discards `len` bytes at `offset` in the block image, with its next commit (`BLOCK_DISCARD`).
+    pub async fn discard_blocks(&self, offset: u64, len: u64) -> Result<(), Errno> {
         self.call(&Request::BlockDiscard { offset, len }).await.map(drop)
     }
 
-    /// `len` bytes at `offset` of its attached disk image.
-    pub async fn block_read(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
+    /// `len` bytes at `offset` in the block image, once what is on the daemon's queue is in it.
+    pub async fn read_blocks(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
         Ok(self.call(&Request::BlockFault { offset, len, read: true }).await?.payload)
     }
 

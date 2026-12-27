@@ -53,6 +53,7 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | `dax-disk-xfs-cow`, `dax-disk-ext4-faults` | The guest kernel's DAX patches: copy-on-write faults and writes on XFS; on both, a truncate waiting for a pinned page, stores into 2 MiB entries, and fsyncs racing faults. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
 | `pgbench-ext4-dax-disk` | PostgreSQL on ext4 with DAX. |
+| [shared-reclaim](../guest/tests/test_cases/src/test_shared_reclaim.rs) | A governed daemon short of memory takes the cold side, the cache's or the VM's own RAM, whichever that is, and the VM shares the cache it comes back to rather than hold copies of it. |
 | `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
 | `ext4-loop-persists` | Nightly virtio-blk baseline on a loop device, checking readback after a guest reset. |
 

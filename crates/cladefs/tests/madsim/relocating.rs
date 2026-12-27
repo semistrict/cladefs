@@ -159,7 +159,7 @@ impl Asked {
 
 /// `pages` of `guest`'s attached image, each whole and as it was written.
 async fn read(guest: &Guest, pages: std::ops::Range<u64>) -> Result<Image, Errno> {
-    let bytes = guest.block_read(pages.start * PAGE, (pages.end - pages.start) * PAGE).await?;
+    let bytes = guest.read_blocks(pages.start * PAGE, (pages.end - pages.start) * PAGE).await?;
     assert_eq!(bytes.len() as u64, (pages.end - pages.start) * PAGE);
     let read = bytes.chunks_exact(PAGE as usize).zip(pages).map(|(page, number)| {
         let tag = u64::from_le_bytes(page[..8].try_into().unwrap());
@@ -183,8 +183,9 @@ async fn write(
     size: Option<u64>,
     level: (bool, bool),
 ) -> Result<(), Errno> {
-    let runs: Vec<_> = pages.iter().map(|(page, tag)| (page * PAGE, page_of(*tag))).collect();
-    guest.block_commit(&runs, size, level).await
+    let pages: Vec<_> = pages.iter().map(|(page, tag)| (page * PAGE, page_of(*tag))).collect();
+    let runs: Vec<_> = pages.iter().map(|(offset, bytes)| (*offset, bytes.as_slice())).collect();
+    guest.commit_runs(&runs, size, level).await
 }
 
 /// Writes and commits as `writes` says, noting each commit before it is asked for, as one not
@@ -203,7 +204,7 @@ async fn write_on(guest: &Guest, asked: &Mutex<Asked>, writes: Writes) -> Result
             let discarded = (from..from + thread_rng().gen_range(1..=8)).map(|page| (page, 0));
             let discarded: BTreeMap<u64, u64> = discarded.collect();
             asked.lock().unwrap().commit(&discarded);
-            guest.block_discard(from * PAGE, discarded.len() as u64 * PAGE).await?;
+            guest.discard_blocks(from * PAGE, discarded.len() as u64 * PAGE).await?;
         }
         let versioned = match drawn && thread_rng().gen_ratio(1, 30) {
             true => {
@@ -254,7 +255,7 @@ async fn attached(cell: u64, version: Option<u64>) -> Guest {
             None => guest.open_cell(id).await,
         };
         let failed = match opened {
-            Ok(_) => match guest.block_attach().await {
+            Ok(_) => match guest.attach_block_image().await {
                 Ok(_) => return guest,
                 Err(errno) => errno,
             },

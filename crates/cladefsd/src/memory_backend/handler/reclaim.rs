@@ -2522,6 +2522,16 @@ impl Vm {
         Ok(())
     }
 
+    /// Whether a reclaim or a discard's collapse holds back writes to any of `addresses` now, as
+    /// [`Self::check_reclaim_wp`] does a fault's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn writes_held_back(&self, addresses: &Range<u64>) -> bool {
+        [&self.reclaim.wp, &self.reclaim.collapse_wp].into_iter().flatten().any(|wp| {
+            (wp.protect_ranges.iter())
+                .any(|r| wp.base + r.start < addresses.end && addresses.start < wp.base + r.end)
+        })
+    }
+
     /// Checks `fault` against any active `self.reclaim.wp` or `self.reclaim.collapse_wp` UFFD-WP
     /// write freeze:
     /// - Returns `Some(None)` if `fault` is a `WP` fault inside `protect_ranges` (deferring it to

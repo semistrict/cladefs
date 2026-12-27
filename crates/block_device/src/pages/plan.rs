@@ -1110,16 +1110,17 @@ impl Plan {
 /// How a plan's writing failed ([`Plan::write`]).
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// Writing its extents, before any barrier: the device holds what it held, and what it wrote,
-    /// which no root names.
+    /// Writing its extents, or committing the root, which the device says it doesn't hold
+    /// ([`extent_device::BeforeCommit`]): it holds what it held, and what it wrote, which no root
+    /// names.
     Writing(Error),
     /// Committing the root: whether the device holds it, its next opening finds.
     Committing(Error),
 }
 
 impl Failure {
-    /// That of a commit of the root, alone or with the last write: writing, if it was refused before
-    /// it began.
+    /// That of a commit of the root, alone or with the last write: writing, if the device doesn't
+    /// hold the root.
     pub(super) fn from_commit(error: Error) -> Self {
         if error.is::<extent_device::BeforeCommit>() {
             Self::Writing(error)
