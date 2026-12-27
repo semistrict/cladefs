@@ -364,8 +364,8 @@ static DISK: DiskMetrics = DiskMetrics {
 static UFFD_FAULT_QUEUE: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS));
 
 /// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
-/// Prometheus metrics (board 15485).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+/// Prometheus metrics (boards 15485, 20101).
+#[cfg_attr(any(not(any(target_os = "linux", target_os = "macos")), madsim), allow(dead_code))]
 pub(crate) fn record_disk_commit(
     committed_bytes: u64,
     wp_ns: u64,
@@ -395,8 +395,8 @@ pub(crate) fn record_disk_reclaim(nodes: u64, bytes: u64, reclaim_ns: u64) {
     DISK.reclaim_ns.fetch_add(reclaim_ns, Ordering::Relaxed);
 }
 
-/// Records a `BlockDevice::flush` phase delta into live Prometheus metrics (board 15485).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+/// Records a `BlockDevice::flush` phase delta into live Prometheus metrics (boards 15485, 20101).
+#[cfg_attr(any(not(any(target_os = "linux", target_os = "macos")), madsim), allow(dead_code))]
 pub(crate) fn record_disk_flush(delta: block_device::FlushStats) {
     if delta.flushes == 0 {
         return;

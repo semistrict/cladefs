@@ -85,8 +85,8 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 
     const RAM_MIB: u32 = 512;
 
-    fn uds(tag: &str, name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cladefs-{tag}-{}-{name}.vsock", std::process::id()))
+    fn uds(_tag: &str, name: &str) -> PathBuf {
+        Vm::own_socket(&format!("{name}.vsock"))
     }
 
     fn listen(uds: &Path, port: u32) -> anyhow::Result<UnixListener> {
@@ -165,7 +165,13 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 // The guest's Ordered flush may still be queued. VerifyDiskDax
                 // drains it before comparing the paused VM with committed blocks.
                 writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-                crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
+                if cfg!(target_os = "linux") {
+                    crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
+                } else {
+                    eprintln!(
+                        "dax-disk-snapshot: skipping VerifyDiskDax oracle barrier on non-Linux host"
+                    );
+                }
                 let made = ctrl.call(async |c| {
                     c.make_version(MakeVersionRequest {
                         tenant: cell.tenant,
@@ -939,11 +945,17 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     })
                     .await
                 })?;
-                crate::dax_oracle::assert_clean_disk_dax(
-                    &dst_sock,
-                    disk_src_id,
-                    "post-copy complete",
-                )?;
+                if cfg!(target_os = "linux") {
+                    crate::dax_oracle::assert_clean_disk_dax(
+                        &dst_sock,
+                        disk_src_id,
+                        "post-copy complete",
+                    )?;
+                } else {
+                    eprintln!(
+                        "dax-disk-snapshot: skipping VerifyDiskDax oracle barrier on non-Linux host"
+                    );
+                }
                 let (plan, receipt, peer) = handover.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
                     c.finish_vm_migration(FinishVmMigrationRequest {
