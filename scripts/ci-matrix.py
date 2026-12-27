@@ -27,8 +27,8 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + the VM tests (`guest/tests`) + shuttle/loom +
   strict libmachine + madsim; PRs that change only the VM tests run it too), one
-  Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
-  `fuzz-madsim`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
+  Bazel `madsim` job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base`, no rule
+  searches), `fuzz`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
   firecracker-lock, Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
@@ -190,6 +190,7 @@ def linux_entry(name, parts, **overrides):
         "madsim_seeds": 20,
         "madsim_searches": 0,
         "madsim_shard": "",
+        "madsim_targeted_regressions": False,
         "fuzz_secs": "",
     }
     entry.update(overrides)
@@ -236,15 +237,12 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             skip_fuse=not full,
             cache_key="latency",
         ))
-        # A job each: their configs share no build of cladefs's crates. Nor a cache: a key that
-        # began "fuzz-" would be one the fuzz job falls back to.
-        for part, cache_key in (("fuzz", "fuzz"), ("fuzz-madsim", "madsim_fuzz")):
-            linux.append(linux_entry(
-                part,
-                part,
-                cache_key=cache_key,
-                fuzz_secs="5" if full else "2",
-            ))
+        linux.append(linux_entry(
+            "fuzz",
+            "fuzz",
+            cache_key="fuzz",
+            fuzz_secs="5" if full else "2",
+        ))
 
     # Lints the VM tests too, which build against the daemon's crates: a change to either.
     if want("rust") or want("vm_tests"):
@@ -256,19 +254,27 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         ))
 
     if want("madsim"):
+        # `fuzz-madsim` builds the exact same `--config=madsim` graph as `madsim` and runs in ~8s:
+        # running both in one job avoids duplicating a full `--config=madsim` build and runner slot.
         if full:
             linux.append(linux_entry(
                 "madsim",
                 "madsim",
+                cache_key="madsim",
                 madsim_seeds=200,
                 madsim_searches=1,
+                madsim_targeted_regressions=False,
+                fuzz_secs="5",
             ))
         else:
             linux.append(linux_entry(
                 "madsim",
                 "madsim",
+                cache_key="madsim",
                 madsim_seeds=20,
                 madsim_searches=0,
+                madsim_targeted_regressions=True,
+                fuzz_secs="2",
             ))
 
     if want("shuttle"):
@@ -355,6 +361,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         "run_ops_examples": want("ops_examples"),
         "run_firecracker_series": run_firecracker_series,
         "run_unkernel_sanitizers": run_unkernel_sanitizers,
+        "save_cache": full,
     }
 
 
@@ -403,6 +410,7 @@ def main(argv=None):
         "run_ops_examples": "true" if result["run_ops_examples"] else "false",
         "run_firecracker_series": "true" if result["run_firecracker_series"] else "false",
         "run_unkernel_sanitizers": "true" if result["run_unkernel_sanitizers"] else "false",
+        "save_cache": "true" if result["save_cache"] else "false",
     }
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as fh:

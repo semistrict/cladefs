@@ -52,8 +52,45 @@ def panic(message, seed=6):
 
 class ParseTest(unittest.TestCase):
     def test_regression_seeds_are_each_lines_first_word(self):
-        text = "# SEED what\n#\n3       TASK-699: a probe\n\n71      board 2934: # a marker\n"
-        self.assertEqual(seeds.regression_seeds(text), [3, 71])
+        text = (
+            "# SEED what\n#\n"
+            "3       @swarms_of_faults_keep_what_was_told TASK-699: a probe\n\n"
+            "71      board 2934: # a marker\n"
+            "115     @a_test,b_test mixed\n"
+        )
+        self.assertEqual(seeds.regression_seeds(text), [3, 71, 115])
+        self.assertEqual(seeds.regression_entries(text), [
+            (3, ("swarms_of_faults_keep_what_was_told",)),
+            (71, None),
+            (115, ("a_test", "b_test")),
+        ])
+        with self.assertRaisesRegex(ValueError, r"madsim-seeds:1: empty @target selector"):
+            seeds.regression_entries("3 @ empty\n")
+
+    def test_the_repositorys_regression_targets_exist_in_madsim_sources(self):
+        """Every `@test` selector in crates/cladefs/tests/madsim-seeds must name a live test in
+        one of the five madsim_test binaries so renames cannot silently turn a seed into a no-op."""
+        sources = "\n".join(
+            path.read_text()
+            for path in [
+                seeds.ROOT / "crates/node_local/tests/madsim.rs",
+                seeds.ROOT / "crates/host_fs/tests/madsim.rs",
+                seeds.ROOT / "crates/bucket_cell/tests/madsim.rs",
+                seeds.ROOT / "crates/local_cell/tests/madsim.rs",
+                seeds.ROOT / "crates/cladefs/tests/madsim.rs",
+                *sorted((seeds.ROOT / "crates/cladefs/tests/madsim").rglob("*.rs")),
+            ]
+        )
+        entries = seeds.regression_entries(seeds.REGRESSIONS.read_text())
+        self.assertTrue(entries)
+        for seed, targets in entries:
+            self.assertIsNotNone(targets, f"seed {seed} missing @target")
+            for target in targets:
+                fn_name = target.rsplit("::", 1)[-1]
+                self.assertTrue(
+                    f"fn {fn_name}(" in sources or f"needs!({fn_name}," in sources,
+                    f"seed {seed} names missing test {target}",
+                )
 
     def test_known_failures_are_a_board_a_test_and_a_panic(self):
         listed = seeds.known(KNOWN)
@@ -445,15 +482,45 @@ class RunTest(unittest.TestCase):
         self.assertIn("unrecognized option", str(rejected.exception.code))
         self.assertFalse((self.dir / "calls").exists())
 
+    def test_targeted_regressions_scope_only_non_fresh_seeds_and_fail_on_unknown(self):
+        (self.dir / "seeds").write_text(
+            "# SEED @target\n"
+            "71 @ephemeral_cells_survive_disk_faults board 2934\n"
+            "2  @ephemeral_cells_survive_disk_faults overlaps fresh range\n"
+        )
+        status, said, calls, _ = self.run_seeds({}, "--no-searches", "--targeted-regressions")
+        self.assertEqual(status, 0, said)
+        phases = self.phase_sequence(calls)
+        by_seed = {seed: tests for (seed, _), tests in phases[:-1]}
+        self.assertEqual(by_seed["71"], {"ephemeral_cells_survive_disk_faults"})
+        # Seed 2 is in 1..=3, so it runs the full simulated suite despite having a @target.
+        self.assertGreater(len(by_seed["2"]), 1)
+        self.assertIn("uploaded_commits_survive_attrition", by_seed["2"])
+
+        # Unknown @target must fail hard rather than silently skipping.
+        (self.dir / "calls").unlink(missing_ok=True)
+        (self.dir / "seeds").write_text("71 @nonexistent_test board 2934\n")
+        status, _, calls, _ = self.run_seeds({}, "--no-searches", "--targeted-regressions")
+        self.assertIn("unknown test 'nonexistent_test'", str(status))
+        self.assertEqual(calls, [])
+
+    def test_pipelined_pool_runs_all_phases_with_multiple_workers(self):
+        status, said, calls, _ = self.run_seeds({}, "--no-searches", "--jobs", "3")
+        self.assertEqual(status, 0, said)
+        # 4 seeds * 7 simulated tests + 1 cold_base test = 29 test calls total.
+        self.assertEqual(len(calls), 4 * 7 + 1)
+        self.assertIn("madsim: 4 seeds, 0 new failures, 0 known", said)
+
     def test_rule_searches_use_search_timeout_not_seed_timeout(self):
         seen_timeouts = []
-        real_run_phase = seeds.run_phase
+        real_run_phases = seeds.run_phases
 
-        def spy_run_phase(tests, seed, listed, **kwargs):
-            seen_timeouts.append((seed, kwargs["timeout_secs"]))
-            return real_run_phase(tests, seed, listed, **kwargs)
+        def spy_run_phases(phase_runs, listed, **kwargs):
+            for seed, _, _, timeout_secs in phase_runs:
+                seen_timeouts.append((seed, timeout_secs))
+            return real_run_phases(phase_runs, listed, **kwargs)
 
-        with mock.patch.object(seeds, "run_phase", side_effect=spy_run_phase):
+        with mock.patch.object(seeds, "run_phases", side_effect=spy_run_phases):
             status, said, _, _ = self.run_seeds({})
         self.assertEqual(status, 0, said)
         self.assertEqual(seen_timeouts[-1], (None, seeds.SEARCH_TIMEOUT_SECS))
