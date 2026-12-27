@@ -84,9 +84,18 @@ impl Stage {
         Ok(named)
     }
 
-    /// Whether this host has the copy, staged or installed.
-    pub(super) async fn present(&self) -> io::Result<bool> {
-        Ok(aio::exists(&self.path()).await? || aio::exists(&self.installed()).await?)
+    /// Checks that this host has the copy, before the head is settled for it: staged, or installed
+    /// and placed by `token`, a persistent cell's. A directory of the cell alone says nothing: its
+    /// source has one, too, and may be asked by mistake.
+    pub(super) async fn check_here(&self, d: &Daemon, token: Option<u64>) -> Result<(), Status> {
+        if aio::exists(&self.path()).await.map_err(failed)? {
+            return Ok(());
+        }
+        let path = self.installed();
+        if !aio::exists(&path).await.map_err(failed)? {
+            return Err(Status::data_loss("this host lacks the copy it accepted"));
+        }
+        validate(d, &path, self.cell, token).await.map(drop)
     }
 
     /// Makes it the cell's directory, the head of the cell saying that it is this host's: by `token`,

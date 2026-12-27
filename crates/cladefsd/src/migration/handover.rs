@@ -332,6 +332,7 @@ pub(crate) async fn start(
     req: Option<CellHandover>,
     transfer: Vec<u8>,
 ) -> Result<Vec<u8>, Status> {
+    let asked = tokio::time::Instant::now();
     let p = Plan::decode(req.as_ref())?;
     match (p.memory, transfer.as_slice()) {
         (None, []) => {}
@@ -348,7 +349,7 @@ pub(crate) async fn start(
     let b = daemon_bucket_on(d).map_err(errno)?;
     finish_pending_install(d, p.cell).await.map_err(errno)?;
     let _preparing = target::taking(d, p.cell).await;
-    if d.migrations.aborted(&p.id) {
+    if d.migrations.overtaken(&p.id, asked) {
         // Its abort came first, and answered that nothing moves the cell by this plan any more.
         return Err(stale());
     }
@@ -1012,11 +1013,9 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
     }
     let mut now = found;
     if now.transfer.is_some() {
-        if !i.stage.present().await.map_err(failed)? {
-            // Accepted by an earlier build, and its copy gone. Nothing but the reservation says which
-            // copy is the cell, if that turns up.
-            return Err(Status::data_loss("this host lacks the copy it accepted"));
-        }
+        // Accepted by an earlier build, its copy may be gone, or another host's. Nothing but the
+        // reservation says which copy is the cell.
+        i.stage.check_here(d, p.target_token()).await?;
         // Noted before the cell is this host's: from then on its stage is all there is of it, and an
         // opening that found none would go on from the bucket, without what the stage has.
         i.stage = i.stage.named_for(p.stage_holder(target)).await.map_err(failed)?;

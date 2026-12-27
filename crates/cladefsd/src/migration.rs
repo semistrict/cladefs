@@ -65,8 +65,8 @@ const HOLES_MOST: usize = 4096;
 /// Default idle timeout for pre-copy scratch and grants.
 pub const IDLE: Duration = Duration::from_secs(300);
 
-/// How long a daemon remembers that it aborted a hand-over: far longer than any start of one that the
-/// abort overtook can wait, for the cell's lock or the bucket.
+/// How long a daemon remembers that it aborted a hand-over, and the longest that a start may have
+/// waited for its cell's lock, so that it finds any abort that overtook it.
 const ABORTED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Per-target fault injection for deterministic madsim handover crash/timeout tests.
@@ -129,8 +129,10 @@ impl State {
         self.aborted.lock().unwrap().insert(id, Instant::now());
     }
 
-    fn aborted(&self, id: &handover::Id) -> bool {
-        self.aborted.lock().unwrap().contains_key(id)
+    /// Whether an abort of `id` overtook its start, asked at `asked`, or may have. Under the cell's
+    /// `taking`, which an abort holds as it is noted.
+    fn overtaken(&self, id: &handover::Id, asked: Instant) -> bool {
+        asked.elapsed() >= ABORTED_KEPT || self.aborted.lock().unwrap().contains_key(id)
     }
 
     fn forget_aborted(&self) {

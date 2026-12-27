@@ -2247,7 +2247,7 @@ enum Meanwhile {
     AskedAgain,
     /// The source is asked to abort it.
     Aborted,
-    /// The target is asked again while what it staged is not to be found.
+    /// The target is asked again while what it staged is not to be found, then the source by mistake.
     AskedWithoutTheStage,
 }
 
@@ -2288,9 +2288,11 @@ async fn installs_what_the_build_before_took(meanwhile: Meanwhile) {
             let back = away.iter().cloned().map(|(stage, aside)| (aside, stage)).collect();
             renamed(&moving.nodes[1], away).await;
             for (id, receiving) in moving.cells().into_iter().zip(&moving.moves) {
-                received(&moving.mgr, receiving, 2).await.unwrap_err();
-                let head = head::get(&*moving.bucket, id).await.unwrap().unwrap();
-                assert!(head.transfer.is_some(), "{id} was given to a host without its copy");
+                for asked in [2, 1] {
+                    received(&moving.mgr, receiving, asked).await.unwrap_err();
+                    let head = head::get(&*moving.bucket, id).await.unwrap().unwrap();
+                    assert!(head.transfer.is_some(), "{id} given away by host {asked}");
+                }
             }
             renamed(&moving.nodes[1], back).await;
         }
