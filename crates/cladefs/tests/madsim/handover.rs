@@ -79,7 +79,8 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
 
         mgr.spawn(async move {
             let refused = |what: &str, err: tonic::Status| {
-                assert!(err.message().contains("ESTALE"), "round {round}, {what}: {err}");
+                let errno = cladefs::cladefsd::control::errno(&err);
+                assert_eq!(errno, Some(cladefs::Errno::ESTALE), "round {round}, {what}: {err}");
             };
             let copy = connect(2).await.pre_copy_cell_handover(pre_copy(&plan)).await;
             refused("a live copy", copy.unwrap_err());
