@@ -2285,108 +2285,117 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
 }
 
 /// What a target staged for an offer that ended is never the cell, whatever becomes of the next one:
-/// it moves with the older copy still there, on a disk that is out meanwhile, or beside it on the
-/// same; the target is cut short once that landed, and started again or not. Asked to abort in
-/// between, it says that the cell moved (board 20351).
+/// it moves with the older copy still beside it on the same disk, and the target is cut short once that
+/// landed. Asked to abort, it says that the cell moved (board 20351).
 #[madsim::test]
 async fn a_target_opens_the_copy_that_moved() {
-    use cladefs::{Errno, cladefsd::migration::TargetFault};
-    for (disk_out, restarts) in [(false, false), (false, true), (true, true)] {
-        let (bucket, gate) = world();
-        gate.set(Odds::NONE);
-        let kept = Kept { extra_rw_disks: u8::from(disk_out), ..Kept::ephemeral(2) };
-        let (mut nodes, roots) = hosts_keeping(2, &bucket, kept);
-        let mgr = manager();
-        let target = nodes[1].id();
-        let (older, written) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
-        let id = written.id();
-        let disks = match disk_out {
-            true => vec![roots[1].join("disk0"), roots[1].join("disk1")],
-            false => vec![roots[1].clone()],
-        };
-        let tenants: Vec<_> = disks
-            .iter()
-            .map(|disk| disk.join("cells").join(base32_id::Padded(0).to_string()))
-            .collect();
-        // The target's directories of the cell, on each disk.
-        let copies = async |node: &madsim::runtime::NodeHandle| {
-            let tenants = tenants.clone();
-            let listing = node.spawn(async move {
-                host_fs::may_block(|| {
-                    let count = |tenant: &PathBuf| {
-                        let found = match host_fs::read_dir(tenant) {
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
-                            found => found.unwrap(),
-                        };
-                        let names = found
-                            .map(|entry| entry.unwrap().file_name().to_str().unwrap().to_owned());
-                        names
-                            .filter_map(|name| cladefs_core::copies::parse(&name))
-                            .filter(|&(cell, _)| cell == id.id)
-                            .count()
-                    };
-                    tenants.iter().map(count).collect::<Vec<_>>()
-                })
-            });
-            listing.await.unwrap()
-        };
+    opens_the_copy_that_moved(false, false).await;
+}
 
-        arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
-        let offered = offering(&mgr, &older, 1, &[]).await;
-        let receiving = mgr.spawn(receive_cell(offered));
-        held(&nodes[1], 1).await;
-        let staged = copies(&nodes[1]).await;
-        assert_eq!(staged.iter().sum::<usize>(), 1, "{staged:?}");
-        let holding = &tenants[staged.iter().position(|&copies| copies == 1).unwrap()];
-        kill_down(target).await;
-        receiving.abort();
-        if disk_out {
-            host_fs::faults::kill_disk(target, holding);
-        }
-        node_local::start(target);
+#[madsim::test]
+async fn a_restarted_target_opens_the_copy_that_moved() {
+    opens_the_copy_that_moved(false, true).await;
+}
+
+/// The older copy is on a disk that is out as the cell moves, and back since.
+#[madsim::test]
+async fn a_restarted_target_opens_the_copy_that_moved_not_one_on_a_disk_come_back() {
+    opens_the_copy_that_moved(true, true).await;
+}
+
+async fn opens_the_copy_that_moved(disk_out: bool, restarts: bool) {
+    use cladefs::{Errno, cladefsd::migration::TargetFault};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let kept = Kept { extra_rw_disks: u8::from(disk_out), ..Kept::ephemeral(2) };
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, kept);
+    let mgr = manager();
+    let target = nodes[1].id();
+    let (older, written) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let id = written.id();
+    let disks = match disk_out {
+        true => vec![roots[1].join("disk0"), roots[1].join("disk1")],
+        false => vec![roots[1].clone()],
+    };
+    let tenants: Vec<_> = disks
+        .iter()
+        .map(|disk| disk.join("cells").join(base32_id::Padded(0).to_string()))
+        .collect();
+    // The target's directories of the cell, on each disk.
+    let copies = async |node: &madsim::runtime::NodeHandle| {
+        let tenants = tenants.clone();
+        let listing = node.spawn(async move {
+            host_fs::may_block(|| {
+                let count = |tenant: &PathBuf| {
+                    let found = match host_fs::read_dir(tenant) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+                        found => found.unwrap(),
+                    };
+                    let names =
+                        found.map(|entry| entry.unwrap().file_name().to_str().unwrap().to_owned());
+                    names
+                        .filter_map(|name| cladefs_core::copies::parse(&name))
+                        .filter(|&(cell, _)| cell == id.id)
+                        .count()
+                };
+                tenants.iter().map(count).collect::<Vec<_>>()
+            })
+        });
+        listing.await.unwrap()
+    };
+
+    arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
+    let offered = offering(&mgr, &older, 1, &[]).await;
+    let receiving = mgr.spawn(receive_cell(offered));
+    held(&nodes[1], 1).await;
+    let staged = copies(&nodes[1]).await;
+    assert_eq!(staged.iter().sum::<usize>(), 1, "{staged:?}");
+    let holding = &tenants[staged.iter().position(|&copies| copies == 1).unwrap()];
+    kill_down(target).await;
+    receiving.abort();
+    if disk_out {
+        host_fs::faults::kill_disk(target, holding);
+    }
+    node_local::start(target);
+    nodes[1] = madsim::runtime::Handle::current().get_node(target).unwrap();
+    nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
+    // Its offer ends only now that the target's boot is past its sweep.
+    assert_eq!(abort_of(&mgr, &older, 1).await, Ok(()));
+
+    let extent = cladefs::ExtentId { cell: id.id, sequence: 2 };
+    let writing = nodes[0].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id).await.unwrap();
+        g.write(extent, 0, &block_of(51, 2)).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        g.close();
+    });
+    writing.await.unwrap();
+    let mut newer = older.clone();
+    newer.secret[31] ^= 1;
+    arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
+    let offered = offering(&mgr, &newer, 1, &[]).await;
+    let err = received(&mgr, &offered, 2).await.unwrap_err();
+    assert!(err.message().contains("interrupted after its move"), "{err}");
+    if disk_out {
+        host_fs::faults::revive_disk(target, holding);
+    }
+    assert_eq!(copies(&nodes[1]).await.iter().sum::<usize>(), 2, "no older copy to tell apart");
+    if restarts {
+        restart_host(target).await;
         nodes[1] = madsim::runtime::Handle::current().get_node(target).unwrap();
         nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
-        // Its offer ends only now that the target's boot is past its sweep.
-        assert_eq!(abort_of(&mgr, &older, 1).await, Ok(()));
-
-        let extent = cladefs::ExtentId { cell: id.id, sequence: 2 };
-        let writing = nodes[0].spawn(async move {
-            let g = guest().await;
-            g.open_cell(id).await.unwrap();
-            g.write(extent, 0, &block_of(51, 2)).await.unwrap();
-            g.commit(cladefs::Commit::Ordered).await.unwrap();
-            g.close();
-        });
-        writing.await.unwrap();
-        let mut newer = older.clone();
-        newer.secret[31] ^= 1;
-        arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
-        let offered = offering(&mgr, &newer, 1, &[]).await;
-        let err = received(&mgr, &offered, 2).await.unwrap_err();
-        assert!(err.message().contains("interrupted after its move"), "{err}");
-        if disk_out {
-            host_fs::faults::revive_disk(target, holding);
-        }
-        assert_eq!(copies(&nodes[1]).await.iter().sum::<usize>(), 2, "no older copy to tell apart");
-        if restarts {
-            restart_host(target).await;
-            nodes[1] = madsim::runtime::Handle::current().get_node(target).unwrap();
-            nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
-        }
-        assert_eq!(abort_of(&mgr, &newer, 2).await, Err(Some(Errno::EEXIST)));
-        assert_eq!(copies(&nodes[1]).await.iter().sum::<usize>(), 1, "the older copy stays");
-        written.check(&nodes[1]).await;
-        let reading = nodes[1].spawn(async move {
-            let g = guest().await;
-            g.open_cell(id).await.unwrap();
-            assert!(g.read(extent, 0, 4096).await.unwrap() == block_of(51, 2));
-            g.close();
-        });
-        reading.await.unwrap();
-        for node in nodes {
-            kill_down(node.id()).await;
-        }
     }
+    assert_eq!(abort_of(&mgr, &newer, 2).await, Err(Some(Errno::EEXIST)));
+    assert_eq!(copies(&nodes[1]).await.iter().sum::<usize>(), 1, "the older copy stays");
+    written.check(&nodes[1]).await;
+    let reading = nodes[1].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id).await.unwrap();
+        assert!(g.read(extent, 0, 4096).await.unwrap() == block_of(51, 2));
+        g.close();
+    });
+    reading.await.unwrap();
 }
 
 /// The target loses its disk with a plan's cell offered to it, and comes back at the address the plan
