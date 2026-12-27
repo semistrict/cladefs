@@ -127,6 +127,11 @@ impl During {
     pub fn from_index(i: u8) -> Self {
         Self::ALL[usize::from(i) % Self::ALL.len()]
     }
+
+    /// Its place among [`Self::ALL`], for [`Self::from_index`].
+    pub fn index(self) -> u8 {
+        Self::ALL.iter().position(|&during| during == self).expect("every one is among them") as u8
+    }
 }
 
 /// How a hand-over goes beside other steps: `during` comes a while `after` it was asked for, and

@@ -344,8 +344,13 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
     out.push(classify_ratchet_policy(c.ratchet_policy) | (started << 1) | low_limit);
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    for op in &schedule.ops {
-        out.extend_from_slice(&encode_op(*op));
+    // What a tape can't say would be another step, or none, and nothing would tell.
+    assert!(schedule.ops.len() <= MAX_TAPE_OPS, "{} ops are too many", schedule.ops.len());
+    for &op in &schedule.ops {
+        let record = encode_op(op);
+        let decoded = decode_op(&record, c.host_count);
+        assert_eq!(encode_op(decoded), record, "{op:?} is decoded as {decoded:?}");
+        out.extend_from_slice(&record);
     }
     out
 }
@@ -446,7 +451,7 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
                 HandoverAction::PreCopyAndLeave => 4,
             };
             let a = a << 1 | u8::from(with_others);
-            [tag, cell_idx, h(target_host), a, beside.after, beside.during as u8]
+            [tag, cell_idx, h(target_host), a, beside.after, beside.during.index()]
         }
         Op::DrainHost { host, restart_after } => [tag, h(host), u8::from(restart_after), 0, 0, 0],
         Op::SetPeers { host, peer_mask } => [tag, h(host), peer_mask, 0, 0, 0],
