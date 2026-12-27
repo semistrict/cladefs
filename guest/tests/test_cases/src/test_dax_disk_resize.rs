@@ -116,8 +116,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra xfsprogs xfsprogs-extra util-li
         vm.guest_kernel()?;
         vm.cell_id_served("disk", cell, INITIAL, 0, cladefsd);
         vm.disk_window(WINDOW);
-        let uds = std::env::temp_dir()
-            .join(format!("cladefs-dax-resize-{}-{role}.vsock", std::process::id()));
+        let uds = Vm::own_socket(&format!("rsz-{role}.vsock"));
         let _ = std::fs::remove_file(format!("{}_{PORT}", uds.display()));
         vm.vsock(&uds);
         let resizer = if with_resize_server {
