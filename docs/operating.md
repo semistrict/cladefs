@@ -365,9 +365,13 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
-A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host of a build before 2026-12-25 reads off it.
+A backup peer holds at most 1 GiB of a cell that object storage lacks, once the bucket is at storage version 14.
+Before that it holds at most 256 MiB, as much as a replacement host of a build before 2026-12-25 reads off it.
 Later builds read any amount, a record at a time, onto the replacement host's disk.
-A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where such a host could not take it over.
+A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead.
+What a peer holds counts against its disk's `cap`, but never takes the disk's `headroom`, which is left to the peer's own cells.
+It does make the tenants' weighted shares smaller while the disk is under pressure, so that a tenant past its share is refused writes sooner.
+A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for 1 GiB for each cell that may be that far behind at once.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 

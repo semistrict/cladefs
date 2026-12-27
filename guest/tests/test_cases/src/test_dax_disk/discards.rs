@@ -30,16 +30,20 @@ pub(super) fn exercise(device: &str, window: u64, role: &str) {
         .parse()
         .unwrap();
     assert!(2 * DISCARDS * unit <= window, "{DISCARDS} discards of {unit} bytes in {window}");
-    // Of data, some of the discarded units, over all of them, and the one after each, kept: the one
-    // refused among them, which only the driver's asking again discards, and its neighbours.
+    // Looked at, some of the discarded units, over all of them, and the one after each, kept: the
+    // one refused among them, which only the driver's asking again discards, and its neighbours.
     let refused = HELD - 1..=HELD + 1;
     let marked: std::collections::BTreeSet<u64> =
         (0..DISCARDS).step_by(997).chain(refused).chain([DISCARDS - 1]).collect();
     let kept = |i: u64| (2 * i + 1) * unit;
     if writing {
-        for &i in &marked {
-            disk.write_all_at(&Page([0x5a; PAGE]).0, 2 * i * unit).unwrap();
-            disk.write_all_at(&Page([0xa5; PAGE]).0, kept(i)).unwrap();
+        // Data in every unit: a discard of nothing is done at once, and none of those held.
+        const CHUNK: usize = 256;
+        let pages = Box::new([const { Page([0x5a; PAGE]) }; CHUNK]);
+        // SAFETY: pages of plain bytes, one after another, alive for as long as `pages`.
+        let data = unsafe { std::slice::from_raw_parts(pages.as_ptr().cast::<u8>(), CHUNK * PAGE) };
+        for at in (0..2 * DISCARDS * unit).step_by(data.len()) {
+            disk.write_all_at(data, at).unwrap();
         }
         disk.sync_all().unwrap();
         // Written, and not flushed: the driver commits it with the discards.

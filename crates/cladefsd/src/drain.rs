@@ -259,7 +259,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // holding the calls and connections waited for below for their length (board 18482).
     cladefs_core::host_cell::stop_buckets_on(&daemon.host);
     // cladefs: stop remote exports before disconnecting established VM storage connections so
-    // `unkernel` workers flush and commit their XFS disks cleanly over their cell-scoped VM
+    // `unkernel` workers flush and commit their disks cleanly over their cell-scoped VM
     // sockets (board 16073, review 575 #3683).
     let exports_failed = tokio::time::timeout(
         within.saturating_sub(began.elapsed()),

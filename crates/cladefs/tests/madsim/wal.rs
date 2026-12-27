@@ -13,6 +13,7 @@
 //!   spurious takeover refusal while backup is unreachable.
 //! - Orphaned replica self-drain on backup controlled shutdown after writer loss.
 //! - Double-node loss refusal (`WalHeld`) until operator `declare-wal-lost`.
+//! - A backup's disk nearly full: the writer waits for the bucket, and the backup's own cells write.
 //! - Cross-AZ failure-domain preference (`[peers].zone`).
 
 use super::device::MadsimGuestDevice;
@@ -23,8 +24,9 @@ use super::{
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::control::proto::{
-    CellKind, CreateCellRequest, DropCellRequest, FsyncLevel, GetStatsRequest, ListVersionsRequest,
-    ResizeCellRequest, StatCellRequest, SyncCellRequest,
+    CellKind, CreateCellRequest, DropCellRequest, FsyncLevel, GetStatsRequest, ListDisksRequest,
+    ListVersionsRequest, ResizeCellRequest, SetDiskGovernanceRequest, StatCellRequest,
+    SyncCellRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1002,6 +1004,170 @@ async fn peer_wal_backup_crash_falls_back_to_bucket_and_swaps_to_new_peer() {
     wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
     mgr.spawn(async move { take_wal_cell(b2, cell, 20, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[(b2 - 1) as usize].clone(), cell, expected).await;
+}
+
+/// What becomes of a writer that waits for the bucket, its backup's disk having no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    /// The bucket is back.
+    GoesOn,
+    /// Its host is lost, disk and all, and then the bucket is back.
+    IsLost,
+}
+
+/// The bucket takes nothing, and a writer commits more than its backup's disk has room for: the
+/// backup's own cell writes on all the while in what headroom its disk leaves, and no commit the
+/// writer was answered is lost, nor does any fail.
+async fn backup_disk_nearly_full(ending: Waiting) {
+    const CAP: u64 = 8 << 20;
+    const HEADROOM: u64 = 2 << 20;
+    const LEN: usize = 96 << 10;
+    const COMMITS: usize = 2 * CAP as usize / LEN;
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peer_wal(3));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    mgr.spawn(async {
+        for h in 1..=3 {
+            let _ = connect(h).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let cell = create_wal_disk(&mgr).await;
+    let answered = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let (attached_tx, attached_rx) = futures::channel::oneshot::channel();
+    let (go_on_tx, go_on_rx) = futures::channel::oneshot::channel();
+    let told = Arc::clone(&answered);
+    let writer = nodes[0].spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await);
+        let (mut attached, mut go_on) = (Some(attached_tx), Some(go_on_rx));
+        for _ in 0..COMMITS {
+            let seq = g.next_sequence().await.unwrap();
+            let mut bytes = vec![0; LEN];
+            madsim::rand::RngCore::fill_bytes(&mut madsim::rand::thread_rng(), &mut bytes);
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &bytes).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            told.lock().unwrap().insert(seq, bytes);
+            if let (Some(attached), Some(go_on)) = (attached.take(), go_on.take()) {
+                attached.send(()).unwrap();
+                go_on.await.unwrap();
+            }
+        }
+        g.close();
+    });
+    attached_rx.await.unwrap();
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    let backup = host_index_for_addr(&attached.addr, 3);
+    let replacement = if backup == 2 { 3 } else { 2 };
+    let backup_node = &nodes[(backup - 1) as usize];
+
+    // The backup's own cell, open, on a disk of little room.
+    let own = mgr
+        .spawn(async move {
+            let mut client = connect(backup).await;
+            let made = client.create_cell(CreateCellRequest {
+                fsync: FsyncLevel::Ordered as i32,
+                ..take_wal_request(0, 1, false)
+            });
+            let own = made.await.unwrap().into_inner().cell;
+            let governed = SetDiskGovernanceRequest {
+                id: "disk-0".to_owned(),
+                cap_bytes: Some(CAP),
+                headroom_bytes: Some(HEADROOM),
+                ..Default::default()
+            };
+            client.set_disk_governance(governed).await.unwrap();
+            let bound = Bound::new(Duration::from_secs(5));
+            loop {
+                let disks = client.list_disks(ListDisksRequest {}).await.unwrap().into_inner();
+                let disk = disks.disks.iter().find(|disk| disk.id == "disk-0").unwrap();
+                if disk.headroom_bytes == HEADROOM && disk.allowance_bytes <= CAP {
+                    break own;
+                }
+                assert!(!bound.passed(), "the disk isn't governed as asked, {bound}: {disk:?}");
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    let opened = backup_node.spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, own).await);
+        g
+    });
+    let own_guest = opened.await.unwrap();
+
+    // The writer goes on until it is answered no more.
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    go_on_tx.send(()).unwrap();
+    let count = || answered.lock().unwrap().len();
+    let bound = Bound::new(Duration::from_secs(120));
+    loop {
+        let before = count();
+        madsim::time::sleep(Duration::from_secs(5)).await;
+        if count() == before {
+            break;
+        }
+        assert!(!bound.passed(), "the writer is answered on and on, {bound}");
+    }
+    let by_backup = count() - 1;
+    assert!(by_backup > 0 && by_backup < COMMITS - 1, "{by_backup} commits answered of {COMMITS}");
+    assert!(!writer.is_finished(), "a commit failed with the bucket and the backup's disk");
+
+    // It wouldn't be let write a block, had the backup taken what it had room for.
+    let wrote = backup_node.spawn(async move {
+        let sequence = own_guest.next_sequence().await.unwrap();
+        let extent = cladefs::ExtentId { cell: own, sequence };
+        let bytes = wal_block(900, sequence, LEN);
+        let wrote = own_guest.write(extent, 0, &bytes).await;
+        (own_guest, extent, bytes, wrote)
+    });
+    let (own_guest, extent, bytes, wrote) = wrote.await.unwrap();
+    assert_eq!(wrote, Ok(()), "the backup's own cell, with {by_backup} commits of another's kept");
+
+    match ending {
+        Waiting::GoesOn => {
+            faults.set(Odds::NONE);
+            let ended = within(Duration::from_secs(60), writer).await;
+            ended.expect("the writer waits for good").unwrap();
+            assert_eq!(count(), COMMITS);
+            wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
+        }
+        Waiting::IsLost => {
+            writer.abort();
+            kill_down(nodes[0].id()).await;
+            host_fs::lose(nodes[0].id());
+            faults.set(Odds::NONE);
+        }
+    }
+    mgr.spawn(async move { take_wal_cell(replacement, cell, 20, false).await.unwrap() })
+        .await
+        .unwrap();
+    let expected = answered.lock().unwrap().clone();
+    verify_blocks(nodes[(replacement - 1) as usize].clone(), cell, expected).await;
+
+    let kept = backup_node.spawn(async move {
+        own_guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let got = own_guest.read(extent, 0, LEN as u64).await.unwrap();
+        check_bytes(&got, &bytes, 0, "the backup's own cell");
+        own_guest.close();
+    });
+    kept.await.unwrap();
+}
+
+#[madsim::test]
+async fn peer_wal_writer_waits_as_its_backups_disk_fills_and_goes_on() {
+    backup_disk_nearly_full(Waiting::GoesOn).await;
+}
+
+#[madsim::test]
+async fn peer_wal_writer_lost_as_its_backups_disk_is_full_loses_no_answered_commit() {
+    backup_disk_nearly_full(Waiting::IsLost).await;
 }
 
 /// Has a guest of host 1 commit to `cell` what its backup peer alone gets, the bucket out, and

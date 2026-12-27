@@ -54,14 +54,19 @@ const FRAME_HEADER_LEN: usize = 12;
 pub const MAX_RECORD_BYTES: usize = 64 << 20;
 /// Maximum own extents carried by a single commit record.
 pub const MAX_OWN_EXTENTS: usize = 4096;
-/// The most a peer holds of a cell, in bytes of its files (256 MiB): the recovery limit of every
-/// daemon, but a test's lower one ([`PeerWalStore::open`]). A taker reads any number, a record at a
-/// time ([`ReplicaRecords`]); those of the builds before 2026-12-25 held all of it in memory, and
-/// refuse more. It can be raised once none of them may take a cell.
-pub const MAX_RECOVERY_BYTES: u64 = 256 << 20;
+/// The most a peer holds of a cell, in bytes of its files (1 GiB): what one cell far ahead of its
+/// bucket may take of its peer's disk, and what a host taking it has to read. A taker itself reads
+/// any number, a record at a time ([`ReplicaRecords`]).
+pub const MAX_RECOVERY_BYTES: u64 = 1 << 30;
+/// The most until every host that may take a cell reads so (256 MiB): those of the builds before
+/// [`STREAMED_TAKES`] held all they read in memory, and refuse more.
+pub const MAX_RECOVERY_BYTES_AT_ONCE: u64 = 256 << 20;
 /// Those builds refuse more records than this too. A record takes a block at least, so what is
 /// within the bytes is within the records.
-const _: () = assert!(MAX_RECOVERY_BYTES / DIRECT_BLOCK <= 65_536);
+const _: () = assert!(MAX_RECOVERY_BYTES_AT_ONCE / DIRECT_BLOCK <= 65_536);
+/// The first storage version whose every reader reads a peer a record at a time: a host of an
+/// earlier build takes no cell of a bucket at it.
+const STREAMED_TAKES: u32 = 14;
 /// How much a peer reads of a replica's file at once, unless a record is longer.
 const READ_AT_ONCE: u64 = 1 << 20;
 
@@ -431,9 +436,15 @@ struct Charge {
 }
 
 impl Charge {
-    fn of(disk: &Arc<HostDisk>, bytes: u64) -> Self {
-        disk.wal.add(bytes);
-        Self { disk: Arc::clone(disk), bytes: AtomicU64::new(bytes) }
+    /// Of nothing yet.
+    fn none(disk: &Arc<HostDisk>) -> Self {
+        Self { disk: Arc::clone(disk), bytes: AtomicU64::new(0) }
+    }
+
+    /// Of `bytes`, if the disk has room for them.
+    fn admitted(disk: &Arc<HostDisk>, bytes: u64) -> Option<Self> {
+        let admitted = disk.admit_backup(bytes);
+        admitted.then(|| Self { disk: Arc::clone(disk), bytes: AtomicU64::new(bytes) })
     }
 
     /// Counts what `other` does in its place.
@@ -673,10 +684,37 @@ impl CellBackup {
     }
 }
 
+/// The most bytes of a cell a peer holds (rule `bounded_backlog`).
+#[derive(Clone, Debug)]
+pub enum RecoveryLimit {
+    /// What every host that may take a cell of a bucket reads, at the storage version this says it
+    /// is at: more, with no restart, once the bucket is ratcheted to [`STREAMED_TAKES`].
+    Of(Arc<formats::Ratchet>),
+    /// As a test or a benchmark says.
+    Fixed(u64),
+}
+
+impl RecoveryLimit {
+    /// The limit now. It only rises.
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Of(ratchet) if ratchet.storage() >= STREAMED_TAKES => MAX_RECOVERY_BYTES,
+            Self::Of(_) => MAX_RECOVERY_BYTES_AT_ONCE,
+            Self::Fixed(bytes) => *bytes,
+        }
+    }
+}
+
+impl From<u64> for RecoveryLimit {
+    fn from(bytes: u64) -> Self {
+        Self::Fixed(bytes)
+    }
+}
+
 /// Process-scoped NVMe backup store owned by a `cladefsd` instance.
 pub struct PeerWalStore {
     incarnation: [u8; 16],
-    recovery_limit: u64,
+    recovery_limit: RecoveryLimit,
     disks: Vec<PeerWalDisk>,
     draining: AtomicBool,
     cells: Mutex<BTreeMap<CellId, CellBackup>>,
@@ -699,8 +737,11 @@ impl std::fmt::Debug for PeerWalStore {
 impl PeerWalStore {
     /// Initializes a process-scoped Peer WAL store across `disks`, minting a fresh random UUIDv7
     /// `incarnation` and wiping any stale `<disk>/peer-wal/` scratch directories left by a prior
-    /// process. It holds up to `recovery_limit` bytes of a cell ([`MAX_RECOVERY_BYTES`]).
-    pub async fn open(disks: Vec<PeerWalDisk>, recovery_limit: u64) -> Result<Arc<Self>, Error> {
+    /// process. It holds up to `recovery_limit` of a cell.
+    pub async fn open(
+        disks: Vec<PeerWalDisk>,
+        recovery_limit: impl Into<RecoveryLimit>,
+    ) -> Result<Arc<Self>, Error> {
         ensure!(!disks.is_empty(), "PeerWalStore requires at least one managed disk");
         for disk in &disks {
             let dir = disk.root.join(PEER_WAL_SUBDIR);
@@ -718,7 +759,7 @@ impl PeerWalStore {
         }
         Ok(Arc::new(Self {
             incarnation: new_wal_uuid_v7(),
-            recovery_limit,
+            recovery_limit: recovery_limit.into(),
             disks,
             draining: AtomicBool::new(false),
             cells: Mutex::new(BTreeMap::new()),
@@ -733,9 +774,9 @@ impl PeerWalStore {
         self.incarnation
     }
 
-    /// The most bytes of a cell it holds.
+    /// The most bytes of a cell it holds now.
     pub fn recovery_limit(&self) -> u64 {
-        self.recovery_limit
+        self.recovery_limit.bytes()
     }
 
     /// Whether this backup peer is draining (`SIGTERM`) and rejecting new sessions.
@@ -856,9 +897,8 @@ impl PeerWalStore {
             let active = cells.get_mut(&cell).ok_or_else(|| not_open.clone())?.of(session)?;
             // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
             // an older build, to what every taker reads (rule `bounded_backlog`).
-            let held = active.held();
-            if held.saturating_add(write_len) > self.recovery_limit {
-                let limit = self.recovery_limit;
+            let (held, limit) = (active.held(), self.recovery_limit());
+            if held.saturating_add(write_len) > limit {
                 let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
                 if !active.reopened {
                     bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
@@ -866,10 +906,12 @@ impl PeerWalStore {
                 return Err(refused);
             }
             let disk = &self.disks[active.disk_idx];
-            if !self.admit_bytes(&disk.host_disk, write_len) {
+            // Its writer waits for the bucket then, where a cell of this host's would be refused its
+            // guest's writes.
+            let Some(charge) = Charge::admitted(&disk.host_disk, write_len) else {
+                bucket_cell::buggify::probe("peer_wal.refused_for_its_own_cells");
                 return Err(PeerWalError::ResourceExhausted);
-            }
-            let charge = Charge::of(&disk.host_disk, write_len);
+            };
             let path = active.dir.join(format!("{:020}.log", record.segment));
             match active.segments.get(&record.segment) {
                 Some(seg) => (Some(Arc::clone(&seg.file)), seg.offset, charge, path),
@@ -892,7 +934,7 @@ impl PeerWalStore {
                     .create(true)
                     .truncate(true)
                     .open(&path)?;
-                let file = ReplicaFile { file, path, charge: Charge::of(&charge.disk, 0) };
+                let file = ReplicaFile { file, path, charge: Charge::none(&charge.disk) };
                 let written = direct::bypass(&file.file, &file.path)
                     .and_then(|()| file.append(buf.bytes(), offset, charge));
                 if written.is_err() {
@@ -967,7 +1009,7 @@ impl PeerWalStore {
         let files: VecDeque<Reading> = segments
             .map(|segment| Reading { file: Arc::clone(&segment.file), at: 0, len: segment.offset })
             .collect();
-        let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit);
+        let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit());
         if held > limit {
             // Every commit in it was answered, and a host of an earlier build can't take the cell.
             bucket_cell::buggify::violated(|| {
@@ -1112,29 +1154,13 @@ impl PeerWalStore {
         }
     }
 
+    /// The disk with the most room for a new replica; none, if none has any.
     fn pick_disk(&self) -> Result<usize, PeerWalError> {
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, disk) in self.disks.iter().enumerate() {
-            let spare = disk_spare(&disk.host_disk);
-            if best.is_none_or(|(_, best_spare)| spare > best_spare) {
-                best = Some((idx, spare));
-            }
-        }
-        best.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
+        let rooms = self.disks.iter().map(|disk| disk.host_disk.spare_for_new_backup());
+        let most = rooms.enumerate().filter(|&(_, room)| room > 0);
+        let most = most.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
+        most.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
     }
-
-    fn admit_bytes(&self, disk: &HostDisk, bytes: u64) -> bool {
-        disk_spare(disk) >= bytes
-    }
-}
-
-fn disk_spare(disk: &HostDisk) -> u64 {
-    let allowance = disk.allowance();
-    let effective = match disk.cap() {
-        Some(cap) => allowance.min(cap),
-        None => allowance,
-    };
-    effective.saturating_sub(disk.cells.charged()).saturating_sub(disk.wal.get())
 }
 
 fn replica_dir(root: &Path, cell: CellId, writer_epoch: u64) -> PathBuf {
@@ -1167,7 +1193,7 @@ pub trait PeerWalStream: Send + Sync {
 /// Transport-agnostic client interface used by `local_cell` writers and recovery to talk to
 /// remote backup peers (backed by mTLS gRPC in `cladefsd::peers`, or in-memory mocks in tests).
 pub trait PeerWalClient: Send + Sync {
-    /// The most bytes of a cell that a backup peer may hold ([`MAX_RECOVERY_BYTES`]).
+    /// The most bytes of a cell that a backup peer may hold now ([`RecoveryLimit`]).
     fn recovery_limit(&self) -> u64;
     /// Picks a candidate backup peer address from the live peer list, excluding addresses in
     /// `exclude` and preferring a distinct `zone` / failure domain when configured.
@@ -1395,6 +1421,15 @@ mod tests {
         assert!(encode_frame(&empty_rec).is_err());
     }
 
+    /// A host of a build that reads storage 13 may refuse a cell whose peer holds more than 256 MiB
+    /// of it, which would lose what the peer answered.
+    #[test]
+    fn a_peer_holds_more_only_once_no_host_that_refuses_it_may_take_a_cell() {
+        let at = |storage| RecoveryLimit::Of(Arc::new(formats::Ratchet::at(storage))).bytes();
+        assert_eq!([12, 13].map(at), [256 << 20; 2]);
+        assert_eq!([14, 15, u32::MAX].map(at), [MAX_RECOVERY_BYTES; 3]);
+    }
+
     #[test]
     fn store_enforces_incarnation_open_epoch_fence_trim_and_wipe_on_restart() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1466,6 +1501,100 @@ mod tests {
             let store2 = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             assert_ne!(store2.incarnation(), inc1);
             assert!(!store2.check_incarnation(inc1));
+        });
+    }
+
+    /// A replica takes its disk's spare bytes down to the headroom, and not one more, and begins only
+    /// where it may take some past the point a pressure ends at.
+    #[tokio::test]
+    async fn a_replica_leaves_its_disks_headroom() {
+        const HEADROOM: u64 = 64 << 10;
+        const BEGINS: u64 = HEADROOM + HEADROOM / 4;
+        let tmp = tempfile::tempdir().unwrap();
+        let host_disk = HostDisk::in_memory(Default::default);
+        let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk: host_disk.clone() };
+        let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
+        let cell = CellId { tenant: 1, id: 42 };
+        let [first, second] = [sample_record(1, 0), sample_record(2, 1)];
+        let bytes = first.frame_bytes().unwrap();
+
+        for allowance in [0, 1, HEADROOM, BEGINS] {
+            host_disk.govern(allowance, HEADROOM, false);
+            let refused = store.open_replica(cell, 2, 0).await.map(drop);
+            assert_eq!(refused, Err(PeerWalError::ResourceExhausted), "with {allowance} spare");
+        }
+        host_disk.govern(BEGINS + 1, HEADROOM, false);
+        let session = store.open_replica(cell, 2, 0).await.unwrap();
+
+        for allowance in [0, HEADROOM, HEADROOM + bytes - 1] {
+            host_disk.govern(allowance, HEADROOM, false);
+            let refused = store.append(&session, &first).await;
+            assert_eq!(refused, Err(PeerWalError::ResourceExhausted), "with {allowance} spare");
+        }
+        host_disk.govern(HEADROOM + bytes, HEADROOM, false);
+        store.append(&session, &first).await.unwrap();
+        assert_eq!(host_disk.spare(), HEADROOM);
+        let refused = store.append(&session, &second).await;
+        assert_eq!(refused, Err(PeerWalError::ResourceExhausted));
+        store.trim(&session, 0).await;
+        store.append(&session, &second).await.unwrap();
+    }
+
+    /// Backups that outrun the part cache's eviction are refused before a cell's write is.
+    #[test]
+    fn backups_never_have_a_cells_write_refused_for_the_part_cache() {
+        let disk = HostDisk::in_memory(Default::default);
+        let cell = crate::footprint::Footprint::new(None, Some(Arc::clone(&disk)));
+        let headroom = 32 * cell.admitted(DIRECT_BLOCK, DIRECT_BLOCK);
+        disk.govern(4 * headroom, headroom, false);
+        // All the cells leave, as a warm cache takes, and never evicted.
+        disk.cache.set(disk.spare());
+        while disk.admit_backup(DIRECT_BLOCK) {}
+        assert!(disk.wal.get() > 0);
+        cell.admit(DIRECT_BLOCK, DIRECT_BLOCK).expect("room for its own cell");
+    }
+
+    /// Of a cell's write and a backup's record weighed at once, with room for either alone, one sees
+    /// the other.
+    #[test]
+    fn a_write_and_a_backup_never_take_the_same_room() {
+        const ROUNDS: u64 = 100_000;
+        let disk = HostDisk::in_memory(Default::default);
+        let cell = crate::footprint::Footprint::new(None, Some(Arc::clone(&disk)));
+        let (write, record) = (cell.admitted(DIRECT_BLOCK, DIRECT_BLOCK), DIRECT_BLOCK);
+        disk.govern(write + record - 1, 0, false);
+        let (begun, ended) = (AtomicU64::new(0), AtomicU64::new(0));
+        let reaches = |count: &AtomicU64, round| {
+            let mut spins = 0_u32;
+            while count.load(Ordering::Acquire) < round {
+                spins += 1;
+                if spins.is_multiple_of(1 << 12) {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        };
+        let kept = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    reaches(&begun, round);
+                    kept.store(disk.admit_backup(record), Ordering::Relaxed);
+                    ended.store(round, Ordering::Release);
+                }
+            });
+            let mut both = 0;
+            for round in 1..=ROUNDS {
+                begun.store(round, Ordering::Release);
+                let wrote = cell.admit(DIRECT_BLOCK, DIRECT_BLOCK);
+                reaches(&ended, round);
+                let kept = kept.load(Ordering::Relaxed);
+                both += u64::from(kept && wrote.is_ok());
+                if kept {
+                    disk.wal.sub(record);
+                }
+            }
+            assert_eq!(both, 0, "of {ROUNDS} rounds, the disk's room was given twice");
         });
     }
 

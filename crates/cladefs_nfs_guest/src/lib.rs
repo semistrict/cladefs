@@ -8,7 +8,7 @@
 //! NFSv4 server (v4.0 for macOS `mount_nfs`, v4.1/v4.2 for Linux `mount -t nfs4`) on loopback
 //! TCP `127.0.0.1:2049`, answers `sunrpc` cache upcalls strictly confined to `--root /mnt/cell`
 //! exported as the NFSv4 root (`fsid=0`), and shuts `knfsd` down cleanly on `SIGTERM` so the
-//! XFS cell unmounts without `EBUSY`.
+//! ext4 cell unmounts without `EBUSY`.
 
 #[cfg(target_os = "linux")]
 pub mod daemon;
@@ -24,8 +24,8 @@ pub const DEFAULT_NFS_PORT: u16 = 2049;
 /// `127.0.0.1:2049`.
 pub const DEFAULT_VSOCK_PORT: u32 = 2049;
 
-/// Default `AF_VSOCK` control port used to request clean `knfsd` stop + unmount in `--init-xfs`
-/// mode.
+/// Default `AF_VSOCK` control port used to request clean `knfsd` stop + unmount of a guest
+/// with a disk.
 pub const DEFAULT_SHUTDOWN_VSOCK_PORT: u32 = 2050;
 
 /// Default number of kernel `nfsd` worker threads inside the `unkernel` guest.

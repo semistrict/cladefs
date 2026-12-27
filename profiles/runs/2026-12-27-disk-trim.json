@@ -1,0 +1,576 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-27-disk-trim",
+  "recorded_at": "2026-12-27T09:40:00Z",
+  "kind": "microbench",
+  "title": "Trimming a DAX disk: a discard of nothing is answered at once",
+  "tags": [
+    "dax",
+    "discard",
+    "ext4",
+    "f-disk",
+    "trim"
+  ],
+  "source": {
+    "commit": "5b356cbd5",
+    "branch": "t3/trim-of-nothing",
+    "dirty": true,
+    "board_task": 20178,
+    "baseline_id": "2026-12-27-disk-trim-before"
+  },
+  "environment": {
+    "host": "ubu1",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "guest 6.18.65",
+    "cpu_model": "AMD EPYC",
+    "cpus": 8,
+    "filesystem": "ext4 with DAX on F_DISK",
+    "isolated_bench": true,
+    "build_config": "bazel --config=release, musl guest"
+  },
+  "command": "scripts/test-e2e.sh dax-disk-trim-profile-10t dax-disk-trim-profile-64g",
+  "cases": [
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-untouched",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 138.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            138,
+            139
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-untouched-4k",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 137.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            123,
+            152
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-discarded",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 138.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            130,
+            146
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-a-block-in-each",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 265.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            273,
+            257
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-a-block-committed-away",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 167.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            189,
+            145
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-ext4-fresh",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 181.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            193,
+            170
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 81920.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            81920,
+            81920
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-ext4-again",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 153.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            153,
+            154
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 81920.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            81920,
+            81920
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-ext4-in-use",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 143.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            136,
+            150
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 81920.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            81920,
+            81920
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "10t-daemon",
+      "parameters": {
+        "disk_bytes": 10995116277760,
+        "side": "daemon"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 25.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            24,
+            26
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 244615.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            244615,
+            244615
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-untouched",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 148.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            142,
+            154
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-untouched-4k",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 144.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            144,
+            144
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-discarded",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 142.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            139,
+            145
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-a-block-in-each",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 261.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            273,
+            250
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-a-block-committed-away",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 361.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            328,
+            394
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 128.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            128,
+            128
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-ext4-fresh",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 155.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            170,
+            141
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 512.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            512,
+            512
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-ext4-again",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 135.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            134,
+            137
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 512.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            512,
+            512
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-ext4-in-use",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "guest"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 1345.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            200,
+            2491
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 512.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            512,
+            512
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-trim-profile",
+      "name": "64g-daemon",
+      "parameters": {
+        "disk_bytes": 68719476736,
+        "side": "daemon"
+      },
+      "metrics": [
+        {
+          "name": "discard_mean",
+          "value": 304.5,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            48,
+            561
+          ]
+        },
+        {
+          "name": "discards",
+          "value": 2285.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            2285,
+            2285
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Two rounds a side, in the order old, new, new, old. The guest's raw cases discard 128 ranges, one a block group; its ext4 cases trim a whole filesystem, but stop after 20 s, which the daemon before did at half of the 10 TiB one (81,920 discards). 'daemon' is the daemon's own time of a discard, over all the cases of a disk. 64g-ext4-in-use and 64g-daemon vary by seconds in all between rounds of one side, so that they compare nothing. The rest of a discard is the way between guest and daemon."
+}

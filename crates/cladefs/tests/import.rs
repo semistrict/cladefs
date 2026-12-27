@@ -283,6 +283,76 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     assert_eq!(wrong_kind.errno(), Some(Errno::EINVAL), "{wrong_kind}");
 }
 
+/// An ext4 of `size` bytes, imported from a directory of `files` empty files, as `dumpe2fs` tells
+/// of it.
+fn dumped_ext4_import(size: u64, files: u64) -> String {
+    use cladefs::import::{DiskFs, DiskImporter};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host_root = dir.path().join("root");
+    std::fs::create_dir_all(&host_root).unwrap();
+    for i in 0..files {
+        std::fs::write(host_root.join(format!("file-{i}")), b"").unwrap();
+    }
+    let mut importer = DiskImporter::new(size, DiskFs::Ext4).unwrap();
+    importer.apply_host_dir(&host_root).unwrap();
+    let img = dir.path().join("out.ext4");
+    importer.write_to_image_file(&img).unwrap();
+    let out = Command::new(common::host_tool("dumpe2fs")).arg(&img).output().unwrap();
+    assert!(out.status.success(), "dumpe2fs: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// What a line of `dumpe2fs`'s says of the filesystem's `what`: `Free inodes:              4096`.
+fn dumped_field<'a>(said: &'a str, what: &str) -> &'a str {
+    let value = |line: &'a str| line.strip_prefix(what)?.strip_prefix(':');
+    said.lines().find_map(value).unwrap_or_else(|| panic!("no {what}: {said}")).trim()
+}
+
+/// An imported ext4 keeps its metadata together at its start (`ext4_layout`), and has a journal no
+/// larger than it needs: a change of a small file then dirties few of the disk's extents.
+#[test]
+fn an_ext4_import_packs_its_metadata() {
+    const DISK: u64 = 32 << 30;
+    let said = dumped_ext4_import(DISK, 1);
+    // `  Block bitmap at 1033 (+1033)`, `  Inode table at 1545-2056 (bg #0 + 1545)`.
+    let ends: Vec<u64> = ["Block bitmap at ", "Inode bitmap at ", "Inode table at "]
+        .iter()
+        .flat_map(|what| said.lines().filter_map(move |line| line.split_once(what)))
+        .map(|(_, at)| {
+            let blocks = at.split([' ', ',']).next().unwrap();
+            blocks.rsplit('-').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    // Of each of its groups, 128 MiB, two bitmaps and a table.
+    assert_eq!(ends.len() as u64, 3 * (DISK >> 27), "{said}");
+    let end = ends.iter().max().unwrap() * 4096;
+    assert!(end < DISK / 32, "the metadata's end is at {end} of {DISK}");
+    assert_eq!(dumped_field(&said, "Total journal size"), "64M");
+}
+
+/// An ext4 makes all its inodes at first. A small disk gets as many as its files need and as many
+/// again, beside those ext4 keeps for itself, though twice its files are just those of a group.
+#[test]
+fn an_ext4_import_has_an_inode_for_every_file() {
+    const FILES: u64 = 4095;
+    let said = dumped_ext4_import(48 << 20, FILES);
+    let free: u64 = dumped_field(&said, "Free inodes").parse().unwrap();
+    assert!(free >= FILES, "{said}");
+}
+
+/// Every group a growth adds has as many inodes as the first ones, whose number the first size
+/// decides: a disk smaller than a group has those of a whole one, an inode for each 16 KiB, and one
+/// of a group and too little for another no more than those.
+#[test]
+fn a_small_ext4_import_grows_with_enough_inodes() {
+    for size in [48 << 20, 129 << 20, 132 << 20, 320 << 20] {
+        let said = dumped_ext4_import(size, 1);
+        assert_eq!(dumped_field(&said, "Inodes per group"), "8192", "{size}: {said}");
+    }
+}
+
 /// `DiskFs::Xfs` formats with XFS's modern `reflink=1` default (`XFS_SB_FEAT_RO_COMPAT_REFLINK`)
 /// while keeping `metadir=0` (`XFS_SB_FEAT_INCOMPAT_METADIR` unset) for Linux < 6.13 host/guest
 /// compatibility.

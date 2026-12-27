@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `cladefs_fskit`:
-//! - Sparse RLE filesystem seed decoding and superblock validation (`xfs_seed`, `fs_seed`),
-//!   seeded from `xfs_seed.bin`
+//! - Sparse RLE filesystem seed decoding and superblock validation (`ext4_seed`, `fs_seed`),
+//!   seeded from `ext4_seed.bin`
 //! - `LisafsClient` untrusted guest wire response decoders over an in-memory mock stream
 //! - `ResourceTarget::parse` URL parser and Linux->host errno mapping
 
@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use cladefs_fskit::backing::ResourceTarget;
 use cladefs_fskit::errno::linux_errno_to_host;
+use cladefs_fskit::ext4_seed::{Identity, SUPERBLOCKS, parse_seed};
 use cladefs_fskit::fs_seed::{crc32c, decode_seed_blocks};
 use cladefs_fskit::lisafs_client::LisafsClient;
-use cladefs_fskit::xfs_seed::parse_and_stamp_xfs_seed;
 use cladefs_lisafs_guest::wire::{
     CreateCommon, Dirent64, ErrorResp, Inode, MID_CLOSE, MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR,
     MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC,
@@ -30,55 +30,50 @@ use fuzz_engine::{FuzzConfig, InputCursor};
 #[global_allocator]
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 
-const XFS_SEED_BIN: &[u8] = include_bytes!("../src/xfs_seed.bin");
+const EXT4_SEED: &[u8] = include_bytes!("../src/ext4_seed.bin");
+
+/// ext4's checksum of the superblock `sb`: CRC32C with no last inversion.
+fn superblock_checksum(sb: &[u8]) -> [u8; 4] {
+    (!crc32c(&sb[..0x3fc])).to_le_bytes()
+}
 
 #[test]
-fn fuzz_xfs_seed_parser() {
-    // Also include a compact crafted 5-block XFS seed (4 AG superblocks + clean unmount log).
+fn fuzz_ext4_seed_parser() {
+    // The least that parses: two superblocks alone.
+    let mut sb = [0u8; 1024];
+    sb[0x38..0x3a].copy_from_slice(&0xef53_u16.to_le_bytes());
+    sb[0x60..0x64].copy_from_slice(&0x2000_u32.to_le_bytes());
+    let checksum = superblock_checksum(&sb);
+    sb[0x3fc..].copy_from_slice(&checksum);
     let mut crafted = Vec::new();
-    let mut sb = [0u8; 512];
-    sb[0..4].copy_from_slice(b"XFSB");
-    let sb_crc = crc32c(&sb);
-    sb[224..228].copy_from_slice(&sb_crc.to_le_bytes());
-    for ag_blk in [0u32, 19_200, 38_400, 57_600] {
-        crafted.extend_from_slice(&ag_blk.to_le_bytes());
-        crafted.extend_from_slice(&0u16.to_le_bytes());
-        crafted.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+    for (block, at) in SUPERBLOCKS {
+        crafted.extend_from_slice(&block.to_le_bytes());
+        crafted.extend_from_slice(&u16::try_from(at).unwrap().to_le_bytes());
+        crafted.extend_from_slice(&1024u16.to_le_bytes());
         crafted.extend_from_slice(&sb);
     }
-    let mut log_hdr = [0u8; 320];
-    log_hdr[0..4].copy_from_slice(&0xfeed_babe_u32.to_be_bytes());
-    crafted.extend_from_slice(&38_407u32.to_le_bytes());
-    crafted.extend_from_slice(&0u16.to_le_bytes());
-    crafted.extend_from_slice(&(log_hdr.len() as u16).to_le_bytes());
-    crafted.extend_from_slice(&log_hdr);
+    let identity = Identity { uuid: *b"0123456789abcdef", hash_seed: *b"fedcba9876543210" };
+    assert!(parse_seed(EXT4_SEED, identity).is_ok());
+    assert!(parse_seed(&crafted, identity).is_ok());
 
-    let uuid = [
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x40, 0x11, 0x82, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-        0x99,
-    ];
-
-    let cfg = FuzzConfig::new("cladefs_fskit::xfs_seed")
+    let cfg = FuzzConfig::new("cladefs_fskit::ext4_seed")
         .max_len(14 * 1024)
         .max_duration(Duration::from_secs(2))
-        .seed_bytes(XFS_SEED_BIN.to_vec())
+        .seed_bytes(EXT4_SEED.to_vec())
         .seed_bytes(crafted)
-        .dictionary(vec![b"XFSB".to_vec(), 0xfeed_babe_u32.to_be_bytes().to_vec()]);
+        .dictionary(vec![0xef53_u16.to_le_bytes().to_vec(), 0x2000_u32.to_le_bytes().to_vec()]);
 
     let stats = fuzz_engine::run(cfg, |input| {
-        if let Ok(blocks) = parse_and_stamp_xfs_seed(input, uuid) {
-            for ag_blk in [0u32, 19_200, 38_400, 57_600] {
-                let blk = blocks.get(&ag_blk).expect("validated XFS seed must have AG superblock");
-                assert_eq!(&blk[32..48], &uuid);
-                let mut check = [0u8; 512];
-                check.copy_from_slice(&blk[0..512]);
-                let stored = u32::from_le_bytes(check[224..228].try_into().unwrap());
-                check[224..228].fill(0);
-                assert_eq!(stored, crc32c(&check));
+        if let Ok(blocks) = parse_seed(input, identity) {
+            for (block, at) in SUPERBLOCKS {
+                let sb = &blocks[&block][at..at + 1024];
+                assert_eq!(sb[0x68..0x78], identity.uuid);
+                assert_eq!(sb[0xec..0xfc], identity.hash_seed);
+                assert_eq!(sb[0x3fc..], superblock_checksum(sb));
             }
         }
         // The decoder alone, at a block size the seed doesn't use, so that its bounds are fuzzed
-        // apart from the XFS checks after it.
+        // apart from the superblocks' checks after it.
         let _ = decode_seed_blocks::<512>("small", input);
     });
 
@@ -339,7 +334,7 @@ fn fuzz_resource_target_urls_and_errno() {
         .seed_bytes(b"cladefs://version/0/1234/42?config=/tmp/cfg&bucket=s3://b".to_vec())
         .seed_bytes(b"cladefs://version/0/dec:309055293751347/42?grpc=/tmp/c.sock".to_vec())
         .seed_bytes(b"cladefs://cell/1/1234?grpc=/tmp/c.sock".to_vec())
-        .seed_bytes(b"file:///tmp/my%20disk.xfs".to_vec())
+        .seed_bytes(b"file:///tmp/my%20disk.ext4".to_vec())
         .dictionary(vec![
             b"cladefs://".to_vec(),
             b"file://".to_vec(),
