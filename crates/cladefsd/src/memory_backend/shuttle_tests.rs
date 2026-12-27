@@ -25,14 +25,10 @@ use std::sync::atomic::{AtomicBool, Ordering as StdOrdering};
 #[test]
 fn vq_fast_path_commit_races_revoke_pause_and_reclaim_protect() {
     let body = || {
-        let flush = Arc::new(FlushShared::<()> {
-            state: Mutex::new(FlushState::default()),
-            condvar: Condvar::new(),
-            bell: Arc::new(Bell::new().unwrap()),
-            wake_pool: OnceLock::new(),
-            vq_bells: Mutex::new(Vec::new()),
-            memory: DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
-        });
+        let flush = Arc::new(FlushShared::<()>::new(
+            DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
+            Arc::new(Bell::new().unwrap()),
+        ));
         let mk_state = move || VqDiskState::<()> {
             disk_id: 42,
             blocks: (),

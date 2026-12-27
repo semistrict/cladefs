@@ -1266,8 +1266,13 @@ impl ExecCtx {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
                     Outcome::refused(&st)
                 }
-                Err(None) => {
+                // The daemon asked died, and its successor, up already, was asked nothing.
+                Err(None) if self.hung_up && self.rebooted.contains(&h) => {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
+                    Outcome::GaveUp
+                }
+                Err(None) => {
+                    self.model.cells[idx].version_unanswered(keep_last % 4);
                     Outcome::GaveUp
                 }
             }
@@ -1294,14 +1299,12 @@ impl ExecCtx {
             };
             // Whichever host lists them, those the cell's head names are among them.
             let c = &self.model.cells[idx];
-            for v in &c.versions {
-                let there = listed.iter().any(|listed| listed.id == v.id && listed.uploaded);
-                assert!(
-                    there != v.dropped || v.maybe_dropped,
-                    "version {} of cell {:x}, dropped: {}, listed on host {h}: {listed:?}",
-                    v.id,
-                    c.cell,
-                    v.dropped,
+            let uploaded = listed.iter().filter(|listed| listed.uploaded);
+            let uploaded: Vec<u64> = uploaded.map(|listed| listed.id).collect();
+            if let Some(why) = c.versions_unexplained(&uploaded) {
+                panic!(
+                    "cell {:x}'s versions listed on host {h}: {why}: {listed:?}, of {:?}",
+                    c.cell, c.versions
                 );
             }
             self.observer().milestone("versions_listed");
@@ -2865,7 +2868,6 @@ impl ExecCtx {
                 source_incarnation: incarnations.0,
                 target_incarnation: incarnations.1,
             }],
-            source_memory_cell: 0,
         };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
@@ -2957,7 +2959,7 @@ impl ExecCtx {
             target_lost: false,
             public: self.model.cells[idx].public(),
         }));
-        let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+        let starting = StartCellHandoverRequest { plan: Some(plan.clone()) };
         let digests = match self.answer(src_cli.start_cell_handover(starting)).await {
             Ok(started) => started.digests,
             Err(outcome) => return outcome,

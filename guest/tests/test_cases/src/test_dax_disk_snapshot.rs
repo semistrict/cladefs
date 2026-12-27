@@ -69,12 +69,12 @@ mod host {
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
-        DropVersionsRequest, EndMemoryPostCopyRequest, FinishHostMigrationRequest,
-        FinishVmMigrationRequest, GetStatsRequest, HandoverCell, ListCellsRequest,
-        ListVersionsRequest, MakeVersionRequest, PlaceCellRequest, PreCopyCellHandoverRequest,
-        QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest,
-        ServeMemoryRequest, ServePostCopyMemoryRequest, StartCellHandoverRequest,
-        StartMemoryPostCopyRequest, SyncCellRequest, WaitMemoryPostCopyRequest,
+        DropVersionsRequest, EndMemoryPostCopyRequest, GetStatsRequest, HandoverCell,
+        ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
+        PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
+        ResizeCellRequest, ServeMemoryRequest, ServePostCopyMemoryRequest,
+        StartCellHandoverRequest, StartMemoryPostCopyRequest, SyncCellRequest,
+        WaitMemoryPostCopyRequest,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -727,7 +727,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 let mut secret = vec![0; 32];
                 std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
                 let plan = CellHandover {
-                    source_memory_cell: src_mem.id,
                     tenant: disk_src.0,
                     secret,
                     cells: vec![HandoverCell {
@@ -821,18 +820,13 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
                 })
             };
-            let handover = if let (Some(quiesced), Some(ticket), Some(peers)) =
-                (quiesced, &transfer, &peers)
-            {
+            let paused = if let (Some(quiesced), Some(peers)) = (quiesced, &peers) {
                 let mut plan = live_plan.context("missing live disk plan")?;
                 plan.cells[0].committed = quiesced.committed;
                 plan.cells[0].writer_epoch = quiesced.writer_epoch;
                 let started = src_ctrl.call(async |c| {
-                    c.start_cell_handover(StartCellHandoverRequest {
-                        plan: Some(plan.clone()),
-                        transfer: ticket.clone(),
-                    })
-                    .await
+                    c.start_cell_handover(StartCellHandoverRequest { plan: Some(plan.clone()) })
+                        .await
                 })?;
                 let installed = dst_ctrl.call(async |c| {
                     c.receive_cell_handover(ReceiveCellHandoverRequest {
@@ -843,7 +837,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     .await
                 })?;
                 ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
-                Some((plan, installed.receipt, peers[1].clone(), src_fc))
+                Some(src_fc)
             } else {
                 src_ctrl.call(async |c| {
                     c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
@@ -869,7 +863,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     })
                     .await
                 })?;
-
                 None
             };
             let mem_dst = memory_socket("dst");
@@ -942,7 +935,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
             resumed_vsock(probe)?;
 
             if let Some(ticket) = &transfer {
-                let arrived = dst_ctrl.call(async |c| {
+                dst_ctrl.call(async |c| {
                     c.wait_memory_post_copy(WaitMemoryPostCopyRequest {
                         tenant: dst_mem.tenant,
                         cell: dst_mem.id,
@@ -955,26 +948,15 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     disk_src_id,
                     "post-copy complete",
                 )?;
-                let (plan, receipt, peer, src_fc) = handover.context("missing disk hand-over")?;
+                let src_fc = paused.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
-                    c.finish_vm_migration(FinishVmMigrationRequest {
-                        plan: Some(plan),
+                    c.end_memory_post_copy(EndMemoryPostCopyRequest {
+                        tenant: src_mem.tenant,
+                        cell: src_mem.id,
                         transfer: ticket.clone(),
-                        receiver: arrived.receiver,
-                        receipt,
-                        peer,
                     })
                     .await
                 })?;
-                let busy = src_ctrl
-                    .call(async |c| {
-                        c.finish_host_migration(FinishHostMigrationRequest {
-                            transfers: vec![ticket.clone()],
-                        })
-                        .await
-                    })
-                    .unwrap_err();
-                ensure!(busy.errno() == Some(cladefs::Errno::EBUSY), "live source: {busy}");
                 for (ctrl, mem) in [(&src_ctrl, src_mem), (&dst_ctrl, dst_mem)] {
                     let list = ctrl.call(async |c| {
                         c.list_versions(ListVersionsRequest { tenant: mem.tenant, cell: mem.id })
@@ -986,25 +968,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 drop(stream);
                 src_fc.kill()?;
                 drop_source()?;
-                // The VM process has exited. The daemon may still be unregistering it.
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    match src_ctrl.call(async |c| {
-                        c.finish_host_migration(FinishHostMigrationRequest {
-                            transfers: vec![ticket.clone()],
-                        })
-                        .await
-                    }) {
-                        Ok(_) => break,
-                        Err(e)
-                            if e.errno() == Some(cladefs::Errno::EBUSY)
-                                && std::time::Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
                 // Remove the entire peer before touching cold RAM. A late
                 // request to the source must not be necessary even for pages
                 // that never faulted while the destination was live.
