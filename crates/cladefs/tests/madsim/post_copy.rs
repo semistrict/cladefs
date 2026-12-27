@@ -20,7 +20,7 @@ use bucket_cell::{
 use cladefs::{
     cladefsd::{
         Daemon,
-        control::proto::{PeerEndpoint, SetScopedPeersRequest},
+        control::proto::{PeerEndpoint, SetScopedPeersRequest, cladefsd_client::CladefsdClient},
         post_copy::{Endpoint, Incoming, Progress},
     },
     memory_backend::GuestRegion,
@@ -585,16 +585,39 @@ async fn reserved(
     ReceiveCellHandoverRequest { plan, digests, peer: peer(source).to_string() }
 }
 
+/// What `target` answers `receiving`, asked again while a seed loses the answer that it took the
+/// cell, as a manager does: and whether one was, as the next counts no bytes.
+async fn answered(
+    target: &mut CladefsdClient<tonic::transport::Channel>,
+    receiving: ReceiveCellHandoverRequest,
+) -> Result<(ReceiveCellHandoverResponse, bool), tonic::Status> {
+    let mut lost = false;
+    loop {
+        match target.receive_cell_handover(receiving.clone()).await {
+            Err(status) if status.message().contains("its answer lost") => lost = true,
+            answer => return answer.map(|installed| (installed.into_inner(), lost)),
+        }
+    }
+}
+
 /// What host `target` answers `receiving`.
 async fn received(
     mgr: &madsim::runtime::NodeHandle,
     receiving: &ReceiveCellHandoverRequest,
     target: u8,
 ) -> Result<ReceiveCellHandoverResponse, tonic::Status> {
+    received_counted(mgr, receiving, target).await.map(|(installed, _)| installed)
+}
+
+/// The same, and whether an answer was lost ([`answered`]).
+async fn received_counted(
+    mgr: &madsim::runtime::NodeHandle,
+    receiving: &ReceiveCellHandoverRequest,
+    target: u8,
+) -> Result<(ReceiveCellHandoverResponse, bool), tonic::Status> {
     let receiving = receiving.clone();
-    let answer =
-        mgr.spawn(async move { connect(target).await.receive_cell_handover(receiving).await });
-    answer.await.unwrap().map(tonic::Response::into_inner)
+    let answer = mgr.spawn(async move { answered(&mut connect(target).await, receiving).await });
+    answer.await.unwrap()
 }
 
 /// Has the daemon of `node` stop a hand-over to it at `fault`.
@@ -1128,9 +1151,8 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                     let digests = started.into_inner().digests;
                     let receiving =
                         ReceiveCellHandoverRequest { plan, peer: peer(1).to_string(), digests };
-                    let installed = target.receive_cell_handover(receiving).await.unwrap();
-                    let installed = installed.into_inner();
-                    assert!(installed.reused_bytes > 0 && installed.transferred_bytes > 0);
+                    let (installed, lost) = answered(&mut target, receiving).await.unwrap();
+                    assert!(lost || installed.reused_bytes > 0 && installed.transferred_bytes > 0);
                     assert!(target.pre_copy_cell_handover(req).await.is_err());
                 }
                 (first, last)
@@ -1239,8 +1261,10 @@ async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
             assert_eq!((head.token, head.transfer.unwrap().decision()), (10, None));
             received(&mgr, &receiving, 2).await.unwrap();
         } else {
-            let installed = received(&mgr, &receiving, 2).await.unwrap();
-            assert!(installed.reused_bytes > 0 && installed.transferred_bytes < cold.unwrap());
+            let (installed, lost) = received_counted(&mgr, &receiving, 2).await.unwrap();
+            assert!(
+                lost || installed.reused_bytes > 0 && installed.transferred_bytes < cold.unwrap()
+            );
             let obsolete = final_cell_path(&roots[1], id.id).join("obsolete");
             let left =
                 nodes[1].spawn(async move { host_fs::aio::exists(&obsolete).await.unwrap() });
@@ -1346,7 +1370,7 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
     let h = head::get(&*bucket, CellId { tenant: 0, id: cell }).await.unwrap().unwrap();
     assert_eq!(h.transfer.unwrap().decision(), None);
     mgr.spawn(async move {
-        connect(2).await.receive_cell_handover(request).await.unwrap();
+        answered(&mut connect(2).await, request).await.unwrap();
     })
     .await
     .unwrap();
