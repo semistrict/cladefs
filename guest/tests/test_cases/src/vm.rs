@@ -580,7 +580,7 @@ impl Vm {
     /// socket's path is short (SUN_LEN), and qualified by PID, per-process run token, and monotonic
     /// call sequence so PID reuse across runs or repeated spawns in one test never collide with a
     /// stale socket (board 14649).
-    fn own_socket(name: &str) -> PathBuf {
+    pub(crate) fn own_socket(name: &str) -> PathBuf {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU32, Ordering};
         static RUN: OnceLock<u32> = OnceLock::new();
@@ -1916,11 +1916,7 @@ pub fn verify_clean_console(
             saw_ok = true;
         }
     }
-    ensure!(
-        !saw_failed,
-        "phase {phase} guest agent failed or panicked: see {}",
-        console.display()
-    );
+    ensure!(!saw_failed, "phase {phase} guest agent failed or panicked: see {}", console.display());
     ensure!(
         saw_ok,
         "phase {phase} guest exited without completing ({}): see {}",
@@ -1943,9 +1939,8 @@ pub fn verify_crash_console(phase: &str, console: &Path) -> anyhow::Result<()> {
         console.display()
     );
     let stderr = without_kernel_lines(&guest_stderr(&raw));
-    if let Some(line) = stderr
-        .lines()
-        .find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
+    if let Some(line) =
+        stderr.lines().find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
     {
         anyhow::bail!(
             "phase {phase} guest panicked before SIGKILL (see {}): {}",
@@ -2175,7 +2170,7 @@ mod tests {
 
     // A sibling test can fork between bind and close. Shut down the shared socket so even
     // a child that hasn't reached exec yet can't keep it listening (boards 15814, 17143).
-    fn leave_stale_socket(listener: UnixListener) {
+    fn leave_stale_socket(listener: UnixListener, path: &Path) {
         use nix::sys::socket::{Shutdown, shutdown};
         use std::os::fd::AsRawFd;
 
@@ -2186,6 +2181,21 @@ mod tests {
             Err(nix::errno::Errno::ENOTCONN) => {}
             Err(err) => panic!("shutting down test API listener: {err}"),
         }
+        drop(listener);
+        // Board 20503: on macOS, `shutdown` on a listening socket returns `ENOTCONN`, so a child
+        // forked by a sibling test between `bind` and `drop` may briefly hold an inherited copy
+        // until its `exec`. Wait for that listener to close before probing the stale socket.
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while api_socket_has_live_listener(path).unwrap_or(false)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
     }
 
     /// Board 14649: `Vm::api_socket` produces distinct paths per call that fit `SUN_LEN`,
@@ -2212,7 +2222,7 @@ mod tests {
         );
         assert!(live_path.exists(), "live socket must not be unlinked");
 
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &live_path);
         assert!(live_path.exists());
         clean_stale_api_socket(&live_path).unwrap();
         assert!(!live_path.exists(), "stale socket must be removed before spawning Firecracker");
@@ -2230,7 +2240,7 @@ mod tests {
         let listener = UnixListener::bind(&drop_api).unwrap();
         #[cfg(target_os = "linux")]
         let _inherited_drop = listener.try_clone().unwrap();
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &drop_api);
         dropped.api = drop_api.clone();
         dropped.api_inode = socket_inode(&drop_api).unwrap();
         assert!(drop_api.exists());
@@ -2243,7 +2253,7 @@ mod tests {
         let listener = UnixListener::bind(&wait_api).unwrap();
         #[cfg(target_os = "linux")]
         let _inherited_wait = listener.try_clone().unwrap();
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &wait_api);
         waited.api = wait_api.clone();
         waited.api_inode = socket_inode(&wait_api).unwrap();
         let (status, _) = waited.wait().unwrap();
@@ -2256,11 +2266,11 @@ mod tests {
         // over `replaced_api` so Linux ext4/tmpfs cannot recycle the freed inode.
         let mut replaced = firecracker(dir.path(), &["true"]);
         let replaced_api = dir.path().join("replaced.api");
-        leave_stale_socket(UnixListener::bind(&replaced_api).unwrap());
+        leave_stale_socket(UnixListener::bind(&replaced_api).unwrap(), &replaced_api);
         replaced.api = replaced_api.clone();
         replaced.api_inode = socket_inode(&replaced_api).unwrap();
         let replacement_stage = dir.path().join("replaced.api.new");
-        leave_stale_socket(UnixListener::bind(&replacement_stage).unwrap());
+        leave_stale_socket(UnixListener::bind(&replacement_stage).unwrap(), &replacement_stage);
         let replacement_inode = socket_inode(&replacement_stage).unwrap();
         assert_ne!(
             replacement_inode, replaced.api_inode,
@@ -2279,7 +2289,7 @@ mod tests {
         // after child exit must NOT unlink the active replacement listener.
         let mut recycled = firecracker(dir.path(), &["true"]);
         let recycled_api = dir.path().join("recycled.api");
-        leave_stale_socket(UnixListener::bind(&recycled_api).unwrap());
+        leave_stale_socket(UnixListener::bind(&recycled_api).unwrap(), &recycled_api);
         recycled.api = recycled_api.clone();
         recycled.api_inode = socket_inode(&recycled_api).unwrap();
         std::fs::remove_file(&recycled_api).unwrap();
@@ -2310,7 +2320,9 @@ mod tests {
     /// Rust panics, silent early reboots, and kernel warnings even when Firecracker exits 0.
     #[test]
     fn wait_clean_rejects_panics_and_early_reboots_on_exit_zero() {
-        use crate::{AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+        use crate::{
+            AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START,
+        };
 
         let dir = tempfile::Builder::new().prefix("wait-clean").tempdir().unwrap();
 
@@ -2331,7 +2343,8 @@ mod tests {
         assert_eq!(guest_stdout(&std::fs::read(&console).unwrap()), "FSX_PHASE_OK tight\n");
 
         // 2. Kernel soft-lockup panic with reboot=k (exit status 0) fails naming the complaint.
-        let softlockup = b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
+        let softlockup =
+            b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
                            [   53.507191] Kernel panic - not syncing: softlockup: hung tasks\r\n";
         let err = spawn_with_console("softlockup", &["true"], softlockup)
             .wait_clean("tight")
@@ -2350,7 +2363,10 @@ mod tests {
             .wait_clean("verify")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("phase verify guest agent failed or panicked"), "unexpected err: {err}");
+        assert!(
+            err.contains("phase verify guest agent failed or panicked"),
+            "unexpected err: {err}"
+        );
 
         // 4. Kernel panic without BUG:/Oops: line (e.g. init death) still fails naming Kernel panic.
         let init_panic = b"[    1.234567] Kernel panic - not syncing: Attempted to kill init!\r\n";
@@ -2368,9 +2384,8 @@ mod tests {
         assert!(err.contains("exited without completing"), "unexpected err: {err}");
 
         // 6. Kernel warning even when guest reached AGENT_EXIT_OK fails immediately.
-        let warn_ok = format!(
-            "[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n"
-        );
+        let warn_ok =
+            format!("[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n");
         let err = spawn_with_console("warn", &["true"], warn_ok.as_bytes())
             .wait_clean("tight")
             .unwrap_err()

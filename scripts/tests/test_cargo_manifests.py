@@ -241,6 +241,47 @@ class CargoManifestsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             eval_cfg("cfg(some_unknown_flag)")
 
+    def test_dev_dep_does_not_shadow_optional_normal_dep_feature_activation(self):
+        # Board 19083: a feature enabling `X/feat` must activate an optional normal dep `X` even
+        # when the same crate also declares `X` as a required dev-dependency.
+        edited = dict(self.member_texts)
+        edited["crates/extent_device"] = (
+            edited["crates/extent_device"]
+            + '\n[features]\nopt-rand-via-slash = ["rand/small_rng"]\n'
+        )
+        # Turn on `opt-rand-via-slash` from `default` so `_synthesize_canonical_workspace` resolves
+        # it and records `rand` as an active normal dependency of `extent_device`.
+        edited["crates/extent_device"] = edited["crates/extent_device"].replace(
+            'opt-rand-via-slash = ["rand/small_rng"]',
+            'default = ["opt-rand-via-slash"]\nopt-rand-via-slash = ["rand/small_rng"]',
+        )
+        # Ensure extent_device has optional normal rand + required dev rand.
+        if "[dependencies]" in edited["crates/extent_device"] and "rand =" not in edited["crates/extent_device"].split("[dev-dependencies]")[0]:
+            edited["crates/extent_device"] = edited["crates/extent_device"].replace(
+                "[dependencies]\n",
+                '[dependencies]\nrand = { workspace = true, optional = true }\n',
+                1,
+            )
+        if "[dev-dependencies]" not in edited["crates/extent_device"]:
+            edited["crates/extent_device"] += "\n[dev-dependencies]\nrand.workspace = true\n"
+        elif "rand" not in edited["crates/extent_device"].split("[dev-dependencies]")[1]:
+            edited["crates/extent_device"] = edited["crates/extent_device"].replace(
+                "[dev-dependencies]\n",
+                "[dev-dependencies]\nrand.workspace = true\n",
+                1,
+            )
+        _, _, members_json = self.bzl["_synthesize_canonical_workspace"](
+            self.root_text, self.lock_text, edited
+        )
+        members = json.loads(members_json) if isinstance(members_json, str) else members_json
+        normal_deps = [
+            d for d in members["crates/extent_device"]["deps"] if d["sec"] == "normal"
+        ]
+        self.assertTrue(
+            any(d["dep_key"] == "rand" for d in normal_deps),
+            f"expected optional normal dep rand to be activated despite required dev-dep rand, got {normal_deps}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
