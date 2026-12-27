@@ -606,7 +606,7 @@ pub(super) async fn start_at(host: u8, plan: CellHandover) -> ReceiveCellHandove
 }
 
 /// [`start_at`], from `mgr`.
-async fn offering(
+pub(super) async fn offering(
     mgr: &madsim::runtime::NodeHandle,
     plan: &CellHandover,
     host: u8,

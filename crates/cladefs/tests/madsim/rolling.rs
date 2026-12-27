@@ -9,8 +9,8 @@
 //! it.
 
 use super::post_copy::{
-    abort_of, export_ram, host_incarnation, left, made_cell, placing, receive_ram, received,
-    rehoming, serving,
+    abort_of, export_ram, host_incarnation, left, made_cell, offering, placing, receive_ram,
+    received, rehoming, serving,
 };
 use super::sim::cluster::dirs_of;
 use super::wal::opened;
@@ -18,7 +18,7 @@ use super::*;
 use bucket_cell::faults::Odds;
 use cladefs::cladefsd::control::proto::{
     CellHandover, CellKind, FsyncLevel, QuiesceCellHandoverRequest, QuiesceCellHandoverResponse,
-    ReceiveCellHandoverRequest, StartCellHandoverRequest, StartCellHandoverResponse,
+    ReceiveCellHandoverRequest,
 };
 use futures::future::join_all;
 use madsim::rand::Rng as _;
@@ -104,30 +104,23 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
     Guest { pause, writing }
 }
 
-/// Starts the move of a disk by `plan` at its source, `from`: what to have the target receive. A
-/// disk closed a moment ago may have its host write its record yet, clearing its backup peer, on
-/// which a start fails as if another writer had taken the cell (board 19987): nothing is reserved,
-/// and the manager asks again.
-async fn started(
+/// Has host `to` receive the disk that `plan` moves from host `from`, by `offered`. Its source, having
+/// closed it a moment ago, may write its record yet, to take its backup peer out of it, which ends the
+/// offer though nobody took the disk (board 19987): the manager then asks for another.
+async fn arrived(
     manager: &NodeHandle,
-    from: u8,
+    (from, to): (u8, u8),
     plan: &CellHandover,
-) -> ReceiveCellHandoverRequest {
+    mut offered: ReceiveCellHandoverRequest,
+) {
     for _ in 0..10 {
-        let request = StartCellHandoverRequest { plan: Some(plan.clone()) };
-        let starting = async move { connect(from).await.start_cell_handover(request).await };
-        match manager.spawn(starting).await.unwrap() {
-            Ok(started) => {
-                let StartCellHandoverResponse { digests, offers } = started.into_inner();
-                let (plan, peer) = (Some(plan.clone()), peer(from).to_string());
-                return ReceiveCellHandoverRequest { plan, peer, digests, offers };
-            }
-            Err(err) => {
-                assert!(err.message().contains("another writer took the cell"), "{err}");
-            }
+        match received(manager, &offered, to).await {
+            Ok(_) => return,
+            Err(err) => assert!(err.message().contains("ended before its move"), "{err}"),
         }
+        offered = offering(manager, plan, from).await;
     }
-    panic!("the move never started");
+    panic!("no offer of the disk lasted until its move");
 }
 
 /// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on:
@@ -159,26 +152,24 @@ async fn moved(
     if madsim::rand::thread_rng().gen_bool(0.25) {
         join_all(plans.iter().map(|plan| async move {
             let trying = CellHandover { secret: vec![from + 100; 32], ..plan.clone() };
-            started(manager, from, &trying).await;
+            offering(manager, &trying, from).await;
             abort_of(manager, &trying, from).await.unwrap();
         }))
         .await;
     }
-    let starting = plans.iter().map(|plan| started(manager, from, plan));
-    let receiving = join_all(starting).await;
+    let starting = plans.iter().map(|plan| offering(manager, plan, from));
+    let offered = join_all(starting).await;
     if madsim::rand::thread_rng().gen_bool(0.5) {
         // Cut short, each, or done and its reply lost: asked again either way.
         let after = madsim::rand::thread_rng().gen_range(0..200_000);
-        let asking = receiving.iter().map(|receive| received(manager, receive, to));
+        let asking = offered.iter().map(|offered| received(manager, offered, to));
         let _ = madsim::time::timeout(Duration::from_micros(after), join_all(asking)).await;
         restart_host(target.id()).await;
         // Its old handle spawns on the incarnation that is gone.
         *target = madsim::runtime::Handle::current().get_node(target.id()).unwrap();
     }
-    for installed in join_all(receiving.iter().map(|receive| received(manager, receive, to))).await
-    {
-        installed.unwrap();
-    }
+    let arriving = plans.iter().zip(offered);
+    join_all(arriving.map(|(plan, offered)| arrived(manager, (from, to), plan, offered))).await;
     receive_ram(target, from, memory, &exported.1).await;
     // Every disk's guest goes on: one that stayed away would leave the disk's last backup peer its
     // replica, which may be the source (board 19969).
