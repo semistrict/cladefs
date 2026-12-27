@@ -127,6 +127,17 @@ Framing by copy instead wrote a sandbox workload's bytes 1.90 times over, agains
 Parts compressed ahead of framing are held as plaintext, in memory alone.
 Encrypting them at that point would need the object's subkeys drawn before its framing starts, and would keep nothing from the host that it does not hold already.
 
+### Swap
+
+A daemon that governs its memory has the host's kernel swap out cold memory: its cached pages and its VMs' RAM, all of it decrypted.
+So such a host may swap to zram, which is memory, and to nothing else: its daemon refuses to start, by name, beside a swap device or file that isn't zram, or a zram that writes back to a disk (`governor::swap`).
+On a disk that data would outlive its VMs and the host's boot, and no shredding would reach it.
+
+An encrypted swap device is refused too.
+Its key is none of a tenant's, so shredding wouldn't reach what it holds before the key goes, and the daemon can't tell a random key made at each boot from one kept beside the disk.
+
+A daemon given its memory's size asks for no swapping and checks nothing: its host's swap is the operator's to keep off disks.
+
 ### What stays in the clear
 
 - **Authenticated:** footers, tables, checkpoints (an ephemeral cell's too) and logs.

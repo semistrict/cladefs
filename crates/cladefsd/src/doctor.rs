@@ -28,8 +28,11 @@ pub struct Needs {
     pub governed: bool,
     /// Optional explicit `[memory].floor` in bytes (default: `limit / 8`).
     pub floor: Option<u64>,
-    /// Whether VM cgroups are delegated to `cladefsd`'s user (`[memory].vm_cgroup_delegated`).
+    /// Whether the cgroup over the daemon and its VMs is delegated to `cladefsd`'s user
+    /// (`[memory].vm_cgroup_delegated`).
     pub vm_cgroup_delegated: bool,
+    /// The daemon whose cgroup is looked at, this process if none is given, as it boots.
+    pub daemon: Option<libc::pid_t>,
 }
 
 /// How much a check failing matters.
@@ -80,37 +83,41 @@ pub fn examine(needs: Needs) -> Report {
         }
         check("memory pressure (PSI)", Severity::Warning, psi());
         check("swap sizing", Severity::Warning, swap_sizing());
+        check("daemon's own memory limits", Severity::Warning, own_memory_limits(needs.daemon));
+        check("daemon's cold memory", Severity::Warning, own_swap(needs.daemon));
     }
     #[cfg(not(all(target_os = "linux", not(madsim), not(feature = "tests-kms"))))]
     let _ = needs;
     Report { findings }
 }
 
-/// Checks whether a live VM process (`<pid>`) or cgroup v2 path (`<rel>` or
-/// `/sys/fs/cgroup/<rel>`) is properly placed and writable for `cladefsd`'s proactive TMO VM
-/// `memory.reclaim` (`cladefsd --doctor --vm <PID|CGROUP>`).
-pub fn examine_vm(target: &str) -> Report {
+/// Checks whether a live VM process (`<pid>`) or cgroup v2 path (`<path>` or
+/// `/sys/fs/cgroup/<path>`) is placed as shared reclaim (`governor::reclaim`) needs it: in a cgroup
+/// of its own, whose pressure the kernel says, and which may swap; and whether its `memory.reclaim`
+/// and that of the cgroup over it and `daemon`, this process if none is given, may be written
+/// (`cladefsd --doctor --vm <PID|CGROUP> --daemon <PID>`).
+pub fn examine_vm(target: &str, daemon: Option<libc::pid_t>) -> Report {
     #[cfg(all(target_os = "linux", not(madsim)))]
     {
-        examine_vm_linux(target)
+        examine_vm_linux(target, daemon)
     }
     #[cfg(not(all(target_os = "linux", not(madsim))))]
     {
-        let _ = target;
+        let _ = (target, daemon);
         Report {
             findings: vec![Finding {
                 check: "VM cgroup v2",
                 severity: Severity::Required,
-                found: Err("proactive VM cgroup reclaim is Linux-only".into()),
+                found: Err("shared memory reclaim is Linux-only".into()),
             }],
         }
     }
 }
 
-/// Normalizes a cgroup path argument (`/sys/fs/cgroup/foo/bar`, `/foo/bar`, or `foo/bar`) into a
-/// validated relative cgroup v2 path, rejecting root (`/`) and path traversal (`..`).
+/// The cgroup path (`governor::cgroup`) of an argument `/sys/fs/cgroup/foo/bar`, `/foo/bar` or
+/// `foo/bar`: neither the root nor one that leaves the mount (`..`).
 #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
-fn normalize_vm_cgroup_rel(raw: &str) -> Result<String, String> {
+fn vm_cgroup_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix("/sys/fs/cgroup").unwrap_or(trimmed).trim_matches('/');
     if stripped.is_empty() {
@@ -126,58 +133,63 @@ fn normalize_vm_cgroup_rel(raw: &str) -> Result<String, String> {
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn examine_vm_linux(target: &str) -> Report {
-    use crate::governor::{
-        VM_RECLAIM_MIN_RESIDENT, VM_RECLAIM_PSI_LIMIT_BPS, VM_RECLAIM_STEP_MAX, VmCgroupStats,
-        cgroup_v2_path_of, effective_cgroup_swap_room, read_cgroup_u64, read_psi, swap_free_of,
-        swap_total_of, vm_reclaim_swap_reserve, vm_reclaim_target,
+fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
+    use crate::governor::reclaim::{
+        HostSwap, MIN_RESIDENT, PSI_LIMIT_BPS, VmCgroup, stalls, vm_share,
     };
-    use std::path::Path;
+    use crate::governor::{cgroup, read_psi};
 
     let mut findings = Vec::new();
     let mut check = |check, severity, found| findings.push(Finding { check, severity, found });
 
-    let rel = if !target.is_empty() && target.chars().all(|c| c.is_ascii_digit()) {
-        let proc_path = format!("/proc/{target}/cgroup");
-        // cladefs: outside the simulation: procfs, and none of this is built under madsim.
-        match std::fs::read_to_string(&proc_path) {
-            Err(err) => Err(format!("reading {proc_path}: {err}")),
-            Ok(raw) => match cgroup_v2_path_of(&raw) {
-                Some(rel) => Ok(rel.to_owned()),
-                None => Err(format!(
-                    "PID {target} is in the root cgroup (/) or not in unified cgroup v2 ({}); \
-                     place each VM in its own leaf cgroup v2",
-                    raw.trim()
-                )),
-            },
+    let own = match cgroup::of_process(daemon) {
+        Ok(own) => own,
+        Err(err) => {
+            check("daemon's cgroup", Severity::Required, Err(err));
+            return Report { findings };
         }
-    } else {
-        normalize_vm_cgroup_rel(target)
     };
+    let own_dir = cgroup::dir(&own);
+    let whose = match daemon {
+        Some(pid) => format!("process {pid}'s"),
+        None => "this process's: name a running daemon's with --daemon PID".to_owned(),
+    };
+    check("daemon's cgroup", Severity::Required, Ok(format!("{} ({whose})", own_dir.display())));
 
-    let rel = match rel {
-        Ok(rel) => rel,
+    let path = match target.parse::<libc::pid_t>() {
+        // No process ID is a cgroup's path.
+        Err(_) => vm_cgroup_path(target),
+        Ok(pid) => cgroup::of_process(Some(pid)).and_then(|path| vm_cgroup_path(&path)),
+    };
+    let path = match path {
+        Ok(path) => path,
         Err(err) => {
             check("VM cgroup v2 leaf", Severity::Required, Err(err));
             return Report { findings };
         }
     };
 
-    let dir = Path::new("/sys/fs/cgroup").join(&rel);
-    // cladefs: outside the simulation: procfs, and none of this is built under madsim.
-    let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|s| cgroup_v2_path_of(&s).map(str::to_owned));
-    let leaf_check = if !dir.is_dir() {
-        Err(format!("{} does not exist or is not a directory", dir.display()))
-    } else if own_cgroup
-        .as_ref()
-        .is_some_and(|own| own == &rel || own.starts_with(&format!("{rel}/")))
-    {
+    let dir = cgroup::dir(&path);
+    let within = match cgroup::children(&dir) {
+        Ok(within) => within,
+        Err(err) => {
+            check("VM cgroup v2 leaf", Severity::Required, Err(err));
+            return Report { findings };
+        }
+    };
+    let leaf_check = if !within.is_empty() {
         Err(format!(
-            "{} is cladefsd's own cgroup or ancestor ({}); VMs must live in separate leaf cgroups",
+            "{} has cgroups of its own ({}): each VM must be in a leaf cgroup of its own, whose \
+             memory pressure is the VM's alone",
             dir.display(),
-            own_cgroup.as_deref().unwrap_or("")
+            within.join(", ")
+        ))
+    } else if cgroup::holds(&path, &own) {
+        Err(format!(
+            "{} is the daemon's own cgroup, or over it ({}): each VM must be in a leaf cgroup of \
+             its own, whose memory pressure is the VM's alone",
+            dir.display(),
+            own_dir.display()
         ))
     } else {
         Ok(dir.display().to_string())
@@ -188,47 +200,42 @@ fn examine_vm_linux(target: &str) -> Report {
         return Report { findings };
     }
 
-    let current_bytes = read_cgroup_u64(&dir.join("memory.current"));
-    let swap_current_bytes = read_cgroup_u64(&dir.join("memory.swap.current")).unwrap_or(0);
-    let reclaim_path = dir.join("memory.reclaim");
-    // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
-    let mem_ctrl = match (current_bytes, reclaim_path.exists()) {
-        (Some(cur), true) => Ok(format!(
+    let current_bytes = cgroup::read_u64(&dir.join("memory.current"));
+    let swapped = cgroup::read_u64(&dir.join("memory.swap.current")).unwrap_or(0);
+    let mem_ctrl = match current_bytes {
+        Some(current) => Ok(format!(
             "memory.current={} MiB, memory.swap.current={} MiB",
-            cur >> 20,
-            swap_current_bytes >> 20
+            current >> 20,
+            swapped >> 20
         )),
-        (None, _) => Err(format!(
+        None => Err(format!(
             "cannot read {}/memory.current (enable +memory in parent cgroup.subtree_control)",
-            dir.display()
-        )),
-        (Some(_), false) => Err(format!(
-            "{}/memory.reclaim missing (needs Linux 6.1+ cgroup v2 memory controller)",
             dir.display()
         )),
     };
     check("VM memory controller", Severity::Required, mem_ctrl);
 
     let psi = read_psi(&dir.join("memory.pressure"));
+    let limit = f64::from(PSI_LIMIT_BPS) / 100.0;
     let psi_check = match psi {
         Some(p) => Ok(format!(
-            "some avg10={:.2}%, full avg10={:.2}% (TMO gate < {:.2}%)",
+            "some avg10={:.2}%, full avg10={:.2}% (under pressure from {limit:.2}%)",
             f64::from(p.some_avg10_bps) / 100.0,
             f64::from(p.full_avg10_bps) / 100.0,
-            f64::from(VM_RECLAIM_PSI_LIMIT_BPS) / 100.0,
         )),
         None => Err(format!(
-            "cannot read {}/memory.pressure (TMO skips VMs without observable PSI; check CONFIG_PSI)",
+            "cannot read {}/memory.pressure: no cold memory is reclaimed for a VM whose pressure \
+             the kernel doesn't say (check CONFIG_PSI)",
             dir.display()
         )),
     };
     check("VM cgroup PSI", Severity::Required, psi_check);
 
-    let swap_room = effective_cgroup_swap_room(&dir);
+    let swap_room = cgroup::swap_room(&path);
     let swap_check = match swap_room {
         Some(0) => Err(format!(
             "effective memory.swap.max headroom is 0 bytes on {} or an ancestor: set \
-             memory.swap.max=max (or non-zero) so TMO can compress cold pages into zram",
+             memory.swap.max=max (or non-zero) so that its cold pages can be compressed into zram",
             dir.display()
         )),
         Some(room) => Ok(format!("{} MiB free within cgroup memory.swap.max", room >> 20)),
@@ -236,57 +243,55 @@ fn examine_vm_linux(target: &str) -> Report {
     };
     check("VM swap headroom", Severity::Required, swap_check);
 
-    // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
-    let reclaim_access = match std::fs::OpenOptions::new().write(true).open(&reclaim_path) {
-        Ok(_) => Ok(format!("{} writable by current user", reclaim_path.display())),
-        Err(err) => Err(format!(
-            "cannot open {} for write: {err} (run cladefsd with CAP_DAC_OVERRIDE or delegate \
-             VM cgroups to cladefsd's user and set [memory].vm_cgroup_delegated)",
-            reclaim_path.display()
-        )),
+    let reclaim_access = |dir: &std::path::Path, whose: &str| {
+        let reclaim = dir.join("memory.reclaim");
+        // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
+        match std::fs::OpenOptions::new().write(true).open(&reclaim) {
+            Ok(_) => Ok(format!("{} writable by the current user", reclaim.display())),
+            Err(err) => Err(format!(
+                "cannot open {} for write, {whose}: {err} (Linux 6.1 or later; run cladefsd with \
+                 CAP_DAC_OVERRIDE, or give its user that file and set \
+                 [memory].vm_cgroup_delegated)",
+                reclaim.display()
+            )),
+        }
     };
-    check("VM memory.reclaim access", Severity::Required, reclaim_access);
+    let over = cgroup::dir(&cgroup::common(&own, &[&path]));
+    let shared = reclaim_access(&over, "of the lowest cgroup over the daemon and this VM");
+    check("shared memory.reclaim access", Severity::Required, shared);
+    let vms_own = reclaim_access(&dir, "of this VM's cgroup");
+    check("VM's memory.reclaim access", Severity::Required, vms_own);
 
     // cladefs: outside the simulation: procfs, and none of this is built under madsim.
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let host_swap_free = swap_free_of(&meminfo);
-    let host_swap_total = swap_total_of(&meminfo);
-    let reserve = vm_reclaim_swap_reserve(host_swap_total);
-    let tmo_status = if host_swap_free <= reserve {
+    let swap = HostSwap::of(&meminfo);
+    let share = if swap.room() == 0 {
         Err(format!(
-            "host SwapFree={} MiB <= reserve={} MiB (SwapTotal={} MiB): TMO paused until host \
-             swap has headroom",
-            host_swap_free >> 20,
-            reserve >> 20,
-            host_swap_total >> 20
+            "host SwapFree={} MiB <= reserve={} MiB (SwapTotal={} MiB): nothing is reclaimed until \
+             host swap has headroom",
+            swap.free >> 20,
+            swap.reserve() >> 20,
+            swap.total >> 20
         ))
-    } else if let Some(cur) = current_bytes {
-        let stats = VmCgroupStats {
-            current_bytes: cur,
-            swap_current_bytes: 0,
-            swap_max_bytes: swap_room,
-            psi,
-        };
-        let step = vm_reclaim_target(stats, host_swap_free, host_swap_total, VM_RECLAIM_STEP_MAX);
-        if step > 0 {
-            Ok(format!("eligible now (would request up to {} MiB on pressure)", step >> 20))
-        } else if cur <= VM_RECLAIM_MIN_RESIDENT {
+    } else if let Some(current_bytes) = current_bytes {
+        let share = vm_share(VmCgroup { current_bytes, swap_room, psi }).min(swap.room());
+        if share > 0 {
+            Ok(format!("up to {} MiB a second, as the host runs short", share >> 20))
+        } else if current_bytes <= MIN_RESIDENT {
             Ok(format!(
-                "ready (resident {} MiB <= {} MiB hot floor; skipped until it grows)",
-                cur >> 20,
-                VM_RECLAIM_MIN_RESIDENT >> 20
+                "none while it holds {} MiB, within the {} MiB of a VM's working set",
+                current_bytes >> 20,
+                MIN_RESIDENT >> 20
             ))
-        } else if psi
-            .is_some_and(|p| p.some_avg10_bps >= VM_RECLAIM_PSI_LIMIT_BPS || p.full_avg10_bps > 0)
-        {
-            Ok("ready (currently busy: PSI above 1.00% TMO gate; will reclaim when idle)".into())
+        } else if psi.is_some_and(stalls) {
+            Ok(format!("none now, as it is under memory pressure (from {limit:.2}%)"))
         } else {
-            Ok("ready (below minimum 4 MiB reclaim step)".into())
+            Ok("none, as it is too small, or may swap too little".into())
         }
     } else {
         Ok("waiting on memory controller".into())
     };
-    check("VM TMO status", Severity::Warning, tmo_status);
+    check("VM's share of shared reclaim", Severity::Warning, share);
 
     Report { findings }
 }
@@ -418,7 +423,7 @@ fn governed_floor(configured: Option<u64>) -> Result<u64, String> {
 }
 
 /// Whether the kernel says how long memory pressure stalled tasks (PSI, `CONFIG_PSI`), which the
-/// governor goes by, or guesses from watermarks without, as VM reclaim passes VMs over.
+/// governor goes by, or guesses from watermarks without, as shared reclaim asks for nothing.
 #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
 fn psi() -> Result<String, String> {
     // The real kernel's /proc, outside the simulation, as the cfg above says.
@@ -426,13 +431,13 @@ fn psi() -> Result<String, String> {
         Ok(_) => Ok("/proc/pressure/memory".into()),
         Err(err) => Err(format!(
             "reading /proc/pressure/memory: {err}: the governor goes by watermarks alone, and \
-             reclaims no VM's memory (a kernel with CONFIG_PSI, not psi=0)"
+             reclaims no cold memory (a kernel with CONFIG_PSI, not psi=0)"
         )),
     }
 }
 
-/// Advisory check that host logical swap is sized for high-density TMO zram compression (at least
-/// half of `MemTotal`, with `MemTotal` recommended by `cladefsd --setup-host`).
+/// Advisory check that host logical swap is sized for many idle VMs' memory, compressed in zram (at
+/// least half of `MemTotal`, with `MemTotal` recommended by `cladefsd --setup-host`).
 #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
 fn swap_sizing() -> Result<String, String> {
     // cladefs: outside the simulation: procfs, and not built under madsim.
@@ -452,11 +457,75 @@ fn swap_sizing() -> Result<String, String> {
         ))
     } else {
         Err(format!(
-            "SwapTotal is {} MiB (< 50% of {} MiB MemTotal): high-density TMO compresses ~30-40 \
-             MiB/VM into zram (~37 GiB logical for 1,000 VMs); size zstd zram to MemTotal via \
-             `cladefsd --setup-host`",
+            "SwapTotal is {} MiB (< 50% of {} MiB MemTotal): each idle VM leaves ~30-40 MiB in \
+             zram (~37 GiB logical for 1,000 VMs); size zstd zram to MemTotal via `cladefsd \
+             --setup-host`",
             swap_total >> 20,
             total >> 20
         ))
+    }
+}
+
+/// Whether shared reclaim can take the daemon's cold memory, its cache's, and tell it from its
+/// VMs' RAM: by what of it is in swap, which the root cgroup doesn't count.
+#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+fn own_swap(daemon: Option<libc::pid_t>) -> Result<String, String> {
+    use crate::governor::cgroup;
+    let own = cgroup::of_process(daemon)?;
+    let swapped = cgroup::dir(&own).join("memory.swap.current");
+    match (cgroup::read_u64(&swapped), cgroup::swap_room(&own)) {
+        (None, _) => Err(format!(
+            "no {}: run the daemon in a cgroup of its own, not the root's, or its cold cache stays \
+             in memory at its VMs' expense",
+            swapped.display()
+        )),
+        (_, Some(0)) => Err(format!(
+            "memory.swap.max leaves {} nothing to swap: remove it (MemorySwapMax= of its unit), or \
+             its cold cache stays in memory at its VMs' expense",
+            cgroup::dir(&own).display()
+        )),
+        (Some(bytes), _) => Ok(format!("may be swapped, {} MiB of it is", bytes >> 20)),
+    }
+}
+
+/// Whether the daemon's own cgroup leaves its memory to the governor and to shared reclaim: its
+/// cache is its VMs', which use it from their cgroups. Protected there (`memory.min`,
+/// `memory.low`), the kernel keeps cold cache and takes the VMs' memory for it; limited there
+/// (`memory.high`, `memory.max`), it takes the daemon's at the limit, however hot, seeing no VM use
+/// it (measured: board 14532).
+#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+fn own_memory_limits(daemon: Option<libc::pid_t>) -> Result<String, String> {
+    use crate::governor::cgroup;
+    let dir = cgroup::dir(&cgroup::of_process(daemon)?);
+    let set = |file: &str, unset: Option<u64>| {
+        let limit = cgroup::read_limit(&dir.join(file)).filter(|limit| *limit != unset)?;
+        Some(limit.map_or_else(|| format!("{file}=max"), |bytes| format!("{file}={bytes}")))
+    };
+    let protected: Vec<String> =
+        ["memory.min", "memory.low"].iter().filter_map(|file| set(file, Some(0))).collect();
+    let limited: Vec<String> =
+        ["memory.high", "memory.max"].iter().filter_map(|file| set(file, None)).collect();
+    let mut wrong = Vec::new();
+    if !protected.is_empty() {
+        wrong.push(format!(
+            "{} keeps the daemon's cold cache in memory at its VMs' expense",
+            protected.join(", ")
+        ));
+    }
+    if !limited.is_empty() {
+        wrong.push(format!(
+            "{} has the kernel swap the daemon's cache out at that limit, however hot, whatever \
+             the host has free",
+            limited.join(", ")
+        ));
+    }
+    match wrong.is_empty() {
+        true => Ok(format!("none set on {}", dir.display())),
+        false => Err(format!(
+            "{} on {}: remove them (MemoryMin=, MemoryLow=, MemoryHigh=, MemoryMax= of its unit), \
+             as the governor bounds a governed daemon's memory",
+            wrong.join("; "),
+            dir.display()
+        )),
     }
 }
