@@ -886,9 +886,9 @@ class Nightly(unittest.TestCase):
         for gcp in ["google-github-actions", "gcloud", "GCE", "GCP", "gs://", "id-token",
                     "test-gce.sh"]:
             self.assertNotIn(gcp, self.text)
-        # Only the shared R2 Bazel remote cache token is referenced (no GCP/cloud credentials).
+        # Only the bucket-scoped R2 Bazel remote cache credentials are referenced (no GCP creds).
         self.assertEqual(set(re.findall(r"\bsecrets\.(\w+)", self.text)),
-                         {"BAZEL_REMOTE_CACHE_TOKEN"})
+                         {"R2_BAZEL_CACHE_ACCESS_KEY_ID", "R2_BAZEL_CACHE_SECRET_ACCESS_KEY"})
 
     def test_the_suite_is_built_once_for_its_parts(self):
         build = workflow_job(self.text, "guest-build")
@@ -1592,3 +1592,144 @@ class BazelAction(unittest.TestCase):
             self.assertTrue(action.exists())
             self.assertFalse(mid_entry.exists())
             self.assertTrue(new_entry.exists())
+
+    def test_r2_s3_loopback_proxy_signs_and_forwards_cas_and_ac(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        import http.server
+        import threading
+        import time
+        import urllib.error
+        import urllib.request
+
+        store = {}
+        seen_headers = []
+
+        class MockR2(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                seen_headers.append(("PUT", self.path, dict(self.headers)))
+                expected = self.headers.get("x-amz-content-sha256", "")
+                if expected != "UNSIGNED-PAYLOAD" and hashlib.sha256(body).hexdigest() != expected:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                store[self.path] = body
+                self.send_response(200)
+                self.end_headers()
+
+            def do_HEAD(self):
+                seen_headers.append(("HEAD", self.path, dict(self.headers)))
+                if self.path not in store:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(store[self.path])))
+                self.end_headers()
+
+            def do_GET(self):
+                seen_headers.append(("GET", self.path, dict(self.headers)))
+                if self.path not in store:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = store[self.path]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_s3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockR2)
+        t = threading.Thread(target=mock_s3.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (mock_s3.shutdown(), mock_s3.server_close()))
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        ready = tmp / "ready"
+        pidf = tmp / "pid"
+        proxy = subprocess.Popen(
+            ["node", str(ROOT / ".github/actions/bazel/r2-proxy.mjs"),
+             "--ready-file", str(ready), "--pid-file", str(pidf)],
+            env={
+                "PATH": os.environ["PATH"],
+                "R2_ENDPOINT": f"http://127.0.0.1:{mock_s3.server_address[1]}",
+                "R2_BUCKET": "test-bucket",
+                "R2_ACCESS_KEY_ID": "AKIA_TEST",
+                "R2_SECRET_ACCESS_KEY": "secret_test_key",
+            },
+        )
+        self.addCleanup(lambda: (proxy.terminate(), proxy.wait(timeout=5)))
+        for _ in range(50):
+            if ready.exists() and ready.read_text().strip():
+                break
+            time.sleep(0.05)
+        base = ready.read_text().strip()
+        self.assertTrue(base.startswith("http://127.0.0.1:"))
+
+        # 1. CAS PUT/HEAD/GET with SHA-256 verification and SigV4 header.
+        blob = b"hello-bazel-cas" * 10
+        h = hashlib.sha256(blob).hexdigest()
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/cas/{h}", data=blob, method="PUT")) as r:
+            self.assertEqual(r.status, 200)
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/cas/{h}", method="HEAD")) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(int(r.headers["Content-Length"]), len(blob))
+        with urllib.request.urlopen(f"{base}/cas/{h}") as r:
+            self.assertEqual(r.read(), blob)
+        put_hdrs = {k.lower(): v for k, v in seen_headers[0][2].items()}
+        self.assertTrue(put_hdrs["authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIA_TEST/"))
+        self.assertEqual(put_hdrs["x-amz-content-sha256"], h)
+
+        # 2. Tampered CAS blob rejected with 400.
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/cas/{h}", data=b"bad", method="PUT"))
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        # 3. AC PUT uses UNSIGNED-PAYLOAD and round-trips cleanly.
+        ac_h = hashlib.sha256(b"action").hexdigest()
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/ac/{ac_h}", data=b"result", method="PUT")) as r:
+            self.assertEqual(r.status, 200)
+        with urllib.request.urlopen(f"{base}/ac/{ac_h}") as r:
+            self.assertEqual(r.read(), b"result")
+
+        # 4. Invalid path -> 404.
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"{base}/other/not-a-hash")
+        self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
+
+    def test_ci_linux_test_runs_with_unset_extra_args(self):
+        """Steps that invoke scripts/ci-linux-test.sh without setting EXTRA_ARGS (such as
+        test-heavy's Simulator fuzz tests step) must not fail under `set -u`."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        stub = tmp / "scripts" / "test.sh"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+        stub.chmod(0o755)
+
+        runner = ROOT / "scripts" / "ci-linux-test.sh"
+        base_env = {"PATH": os.environ["PATH"], "CLADEFS_TEST_PARTS": "scripts"}
+
+        done = subprocess.run(
+            ["bash", str(runner)], cwd=tmp, env=base_env, capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast"])
+
+        done = subprocess.run(
+            ["bash", str(runner)],
+            cwd=tmp,
+            env={**base_env, "EXTRA_ARGS": "--foo --bar"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast", "--foo", "--bar"])
