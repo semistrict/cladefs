@@ -730,13 +730,14 @@ What to do with each outcome:
 
 | Answer | Where the cells are | Do |
 |---|---|---|
-| `StartCellHandover` fails with `EBUSY` | On the source: one is open there still | Close it, then ask again. |
+| `StartCellHandover` fails with `EBUSY` | On the source: one is open there still, or [was left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, then ask again; one left half promoted can't move. |
 | `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's | Abort the other plan, then ask again. |
+| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | Undecided: the plan was aborted, or names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move them by a fresh plan. |
 | `ReceiveCellHandover` succeeds | On the target | Open them there, and call `AbortCellHandover` on the source to remove its copies. |
-| Either fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
+| Any of these fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late hand-over can take them | Open them on the source, or move them by a fresh plan. |
 | `AbortCellHandover` fails with `EEXIST` | On the target | Open them there: the source's copies of the ephemeral ones are removed. |
-| `AbortCellHandover` fails with `ESTALE` | Moved again since, one of them at least, by another plan | Go by the plan that moved each last: this one's abort leaves alone every cell the source has. |
+| `AbortCellHandover` fails with `ESTALE` | Taken by the target, which crashed before it had installed them all, or moved again since, one of them at least, by another plan | Call `ReceiveCellHandover` again with the same arguments. If that fails with `ESTALE` too, go by the plan that moved each last: this one's abort leaves alone every cell the source has. |
 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
 It doesn't say whether the target took the cells.
