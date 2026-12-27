@@ -442,7 +442,13 @@ pub fn send_nonblocking<M: Message, E: From<FrameError>>(
 /// Receives a frame: its message, and the descriptors attached to it.
 pub fn recv<M: Message>(stream: &UnixStream) -> Result<(M, Vec<File>), FrameError> {
     let mut header = [0u8; 4];
-    let (read, fds) = crate::scm::recv_memory(stream, &mut header, 0).map_err(FrameError::Io)?;
+    let (read, fds) = loop {
+        match crate::scm::recv_memory(stream, &mut header, 0) {
+            Ok(res) => break res,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(FrameError::Io(err)),
+        }
+    };
     if read == 0 {
         return Err(FrameError::Gone);
     }
@@ -525,4 +531,39 @@ pub fn try_recv_with_fds(
     buf: &mut [u8],
 ) -> std::io::Result<(usize, Vec<File>)> {
     crate::scm::recv_memory(stream, buf, libc::MSG_DONTWAIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_recv_retries_eintr_while_nonblocking_still_checks_step() {
+        let _scenario = fail::FailScenario::setup();
+        let (tx, rx) = UnixStream::pair().unwrap();
+
+        // Blocking `recv` retries EINTR before receiving the frame (board 17924).
+        let msg = FromVmm::Mapped { id: 7 };
+        send(&tx, &msg, &[]).unwrap();
+        fail::cfg("scm::recv_memory_eintr", "2*return->off").unwrap();
+        let (got, fds): (FromVmm, Vec<File>) = recv(&rx).unwrap();
+        assert_eq!(got, msg);
+        assert!(fds.is_empty());
+
+        // Nonblocking `recv_nonblocking` still yields control to `on_step` on every EINTR so
+        // callers enforce deadlines.
+        send(&tx, &msg, &[]).unwrap();
+        fail::cfg("scm::recv_memory_eintr", "2*return->off").unwrap();
+        let mut steps = 0usize;
+        let (got, fds): (FromVmm, Vec<File>) =
+            recv_nonblocking(&rx, |need_poll| -> Result<(), FrameError> {
+                assert!(!need_poll);
+                steps += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got, msg);
+        assert!(fds.is_empty());
+        assert!(steps >= 3, "expected on_step on each EINTR retry plus final read, got {steps}");
+    }
 }
