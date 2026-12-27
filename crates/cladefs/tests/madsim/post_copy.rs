@@ -527,9 +527,9 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
 
 use cladefs::cladefsd::{
     control::proto::{
-        CellHandover, CellKind, FsyncLevel, HandoverCell, QuiesceCellHandoverRequest,
-        QuiesceCellHandoverResponse, ReceiveCellHandoverRequest, ReceiveCellHandoverResponse,
-        StartCellHandoverRequest,
+        CellHandover, CellKind, FsyncLevel, HandoverCell, PlaceCellRequest,
+        QuiesceCellHandoverRequest, QuiesceCellHandoverResponse, ReceiveCellHandoverRequest,
+        ReceiveCellHandoverResponse, StartCellHandoverRequest,
     },
     migration::{TargetFault, target_fault},
 };
@@ -1938,6 +1938,12 @@ async fn an_abort_removes_only_the_copy_its_move_left() {
         moving.nodes[host].spawn(asking)
     };
     for host in [2, 1, 2, 1] {
+        // Nor if a control plane cut off since, placing the cell late where it was, has the target
+        // take its copy for the one it was of.
+        let late = PlaceCellRequest { tenant: 0, cell, token: 10, require_fsync: None };
+        let late = mgr.spawn(async move { connect(2).await.place_cell(late).await });
+        let refused = late.await.unwrap().unwrap_err();
+        assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(cladefs::Errno::ESTALE));
         assert_eq!(abort_of(mgr, &first, host).await, Err(Some(cladefs::Errno::EEXIST)));
         assert!(has(1).await.unwrap(), "the target's copy went, asked of host {host}");
     }

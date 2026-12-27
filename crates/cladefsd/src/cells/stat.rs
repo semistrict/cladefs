@@ -11,7 +11,8 @@ use super::*;
 /// live bucket-backed cell whose record carries a lower token (doc-33, boards 16432, 16433,
 /// review 859 findings 5027, 5028). When `require_fsync` is `Some(Fsync::Wal)`, verifies
 /// atomically under the exclusive cell hold that the cell's bucket head is `Fsync::Wal`
-/// (returning `ENOTSUP` otherwise) before mutating local or bucket state.
+/// (returning `ENOTSUP` otherwise) before mutating local or bucket state. `ESTALE`, and nothing
+/// changed, if a later placement has the cell here (board 20470).
 pub(crate) async fn place(
     daemon: &Arc<Daemon>,
     path: PathBuf,
@@ -82,6 +83,19 @@ pub(crate) async fn place(
     let (meta, hint) = blocking(move || {
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
+        }
+        // One never placed is its host's, whose token `local_cell` doesn't know.
+        let unplaced = local_cell::host_token(&place_path)
+            .map_err(|err| stat_failed(&place_path, err))?
+            .is_none();
+        if unplaced {
+            let own = cladefs_core::bucket::host_token_on(&host).map_err(|err| {
+                log::error!("cladefsd: placing {}: {err}", place_path.display());
+                Errno::EIO
+            })?;
+            if token < own {
+                return Err(Errno::ESTALE);
+            }
         }
         Ok(local_cell::place_host_local_with_hint_on(host.local(), &place_path, token, false)
             .map_err(cladefs_core::Error::new)

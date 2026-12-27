@@ -238,10 +238,10 @@ pub use framing::{
 #[cfg(not(madsim))]
 pub use host::create_host_with;
 pub use host::{
-    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, RemovedAfterSyncError,
-    SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell, UnmadeDescription,
-    UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
-    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
+    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, PlacedLater,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell,
+    UnmadeDescription, UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir,
+    create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
     host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,

@@ -9,7 +9,7 @@
 //! real `bucket_cell::collector::Collector`, real Peer WAL streams, real ephemeral live migrations,
 //! and real GCS/in-memory buckets, while feeding protocol transitions into [`ProtocolObserver`].
 
-use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, peer};
+use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, cells_on, control, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
@@ -2602,32 +2602,29 @@ impl ExecCtx {
                     let asked = self.ask(cli.create_cell(req)).await.map(drop);
                     let copied = matches!(&asked, Err(Some(st))
                         if st.code() == tonic::Code::AlreadyExists);
-                    // A hand-over's target may have taken the cell, unanswered: its copy is the cell
-                    // then, which a stale token keeps from opening, and from being received again,
-                    // until it is placed anew (board 20470).
-                    let handed_here = self.model.cells[idx]
-                        .handing
-                        .as_ref()
-                        .is_some_and(|handing| handing.target == h);
-                    if copied && handed_here {
-                        return Outcome::Skipped;
-                    }
                     let fenced = if copied {
-                        // Its copy is there still: a manager of its time places it. Told so or
-                        // not, the later taking keeps the cell: the copy opens to no writer.
+                        // Its copy is there still: a manager of its time places it. Refused, the
+                        // copy is a later placement's, the cell's own maybe (board 20470). Told
+                        // so or not, the later taking keeps the cell: the copy opens to no writer.
                         let placing = PlaceCellRequest {
                             tenant,
                             cell: cell_id,
                             token: stale_tok,
                             require_fsync: None,
                         };
-                        if let Err(outcome) = self.answer(cli.place_cell(placing)).await {
-                            return outcome;
-                        }
-                        match self.open_guest_on(idx, h).await {
-                            Ok(_) => false,
-                            Err(Errno::ESTALE) => true,
-                            Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
+                        match self.ask(cli.place_cell(placing)).await {
+                            Ok(_) => match self.open_guest_on(idx, h).await {
+                                Ok(_) => false,
+                                Err(Errno::ESTALE) => true,
+                                Err(e) => {
+                                    return Outcome::Failed { at_commit: false, errno: e.raw() };
+                                }
+                            },
+                            Err(Some(st)) if st.message().contains("ESTALE") => {
+                                self.observer().milestone("stale_placement_refused");
+                                true
+                            }
+                            Err(refused) => return not_done(refused),
                         }
                     } else {
                         match asked {
@@ -3013,8 +3010,9 @@ impl ExecCtx {
         match self.ask(cli.abort_cell_handover(AbortCellHandoverRequest { plan })).await {
             Ok(_) => panic!("taken back, once its target had it: {:?}", self.model.cells[idx]),
             Err(Some(st)) if st.code() == tonic::Code::AlreadyExists => {
-                let left = cells_marked(self.cluster.host_node(source), local_cell::DESCRIPTION);
-                assert!(!left.contains_key(&id), "host {source} kept its copy of {id}");
+                // Nor its directory, of a removal cut short: that is in the cell's way back.
+                let left = cells_on(self.cluster.host_node(source));
+                assert!(!left.contains(&id), "host {source} kept its copy of {id}");
                 if !ephemeral {
                     self.model.cells[idx].copy_gone(source);
                 }

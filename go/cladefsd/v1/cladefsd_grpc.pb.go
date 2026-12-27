@@ -246,7 +246,8 @@ type CladefsdClient interface {
 	ResizeCell(ctx context.Context, in *ResizeCellRequest, opts ...grpc.CallOption) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it.
+	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
+	// changed, if this host has the cell by a later placement.
 	PlaceCell(ctx context.Context, in *PlaceCellRequest, opts ...grpc.CallOption) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -1137,7 +1138,8 @@ type CladefsdServer interface {
 	ResizeCell(context.Context, *ResizeCellRequest) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it.
+	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
+	// changed, if this host has the cell by a later placement.
 	PlaceCell(context.Context, *PlaceCellRequest) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
