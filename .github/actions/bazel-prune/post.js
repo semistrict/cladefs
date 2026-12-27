@@ -5,10 +5,32 @@
 // Runs after the job's Bazel steps finish and before actions/cache's post-job save tars the
 // cache directories, keeping saved disk and repository caches bounded within GitHub's 10 GiB cap.
 const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
 const pruner = path.resolve(__dirname, "..", "bazel", "prune-disk-cache.py");
+
+// Stop the background R2 S3 loopback proxy (if started by ./.github/actions/bazel).
+const proxyDir = path.join(os.homedir(), ".cache", "cladefs-bazel");
+const proxyPidFile = path.join(proxyDir, "r2-proxy.pid");
+if (fs.existsSync(proxyPidFile)) {
+  const pid = Number(fs.readFileSync(proxyPidFile, "utf8").trim());
+  if (Number.isInteger(pid) && pid > 1) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Already exited.
+    }
+  }
+  for (const name of ["r2-proxy.pid", "r2-proxy.url"]) {
+    try {
+      fs.unlinkSync(path.join(proxyDir, name));
+    } catch {
+      // Ignore cleanup race.
+    }
+  }
+}
 
 function runPruner(args) {
   execFileSync("python3", [pruner, ...args], { stdio: "inherit" });

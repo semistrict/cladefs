@@ -1266,8 +1266,13 @@ impl ExecCtx {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
                     Outcome::refused(&st)
                 }
-                Err(None) => {
+                // The daemon asked died, and its successor, up already, was asked nothing.
+                Err(None) if self.hung_up && self.rebooted.contains(&h) => {
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
+                    Outcome::GaveUp
+                }
+                Err(None) => {
+                    self.model.cells[idx].version_unanswered(keep_last % 4);
                     Outcome::GaveUp
                 }
             }
@@ -1294,14 +1299,12 @@ impl ExecCtx {
             };
             // Whichever host lists them, those the cell's head names are among them.
             let c = &self.model.cells[idx];
-            for v in &c.versions {
-                let there = listed.iter().any(|listed| listed.id == v.id && listed.uploaded);
-                assert!(
-                    there != v.dropped || v.maybe_dropped,
-                    "version {} of cell {:x}, dropped: {}, listed on host {h}: {listed:?}",
-                    v.id,
-                    c.cell,
-                    v.dropped,
+            let uploaded = listed.iter().filter(|listed| listed.uploaded);
+            let uploaded: Vec<u64> = uploaded.map(|listed| listed.id).collect();
+            if let Some(why) = c.versions_unexplained(&uploaded) {
+                panic!(
+                    "cell {:x}'s versions listed on host {h}: {why}: {listed:?}, of {:?}",
+                    c.cell, c.versions
                 );
             }
             self.observer().milestone("versions_listed");
@@ -2602,6 +2605,16 @@ impl ExecCtx {
                     let asked = self.ask(cli.create_cell(req)).await.map(drop);
                     let copied = matches!(&asked, Err(Some(st))
                         if st.code() == tonic::Code::AlreadyExists);
+                    // A hand-over's target may have taken the cell, unanswered: its copy is the cell
+                    // then, which a stale token keeps from opening, and from being received again,
+                    // until it is placed anew (board 20470).
+                    let handed_here = self.model.cells[idx]
+                        .handing
+                        .as_ref()
+                        .is_some_and(|handing| handing.target == h);
+                    if copied && handed_here {
+                        return Outcome::Skipped;
+                    }
                     let fenced = if copied {
                         // Its copy is there still: a manager of its time places it. Told so or
                         // not, the later taking keeps the cell: the copy opens to no writer.
@@ -2855,7 +2868,6 @@ impl ExecCtx {
                 source_incarnation: incarnations.0,
                 target_incarnation: incarnations.1,
             }],
-            source_memory_cell: 0,
         };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
@@ -2947,7 +2959,7 @@ impl ExecCtx {
             target_lost: false,
             public: self.model.cells[idx].public(),
         }));
-        let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+        let starting = StartCellHandoverRequest { plan: Some(plan.clone()) };
         let digests = match self.answer(src_cli.start_cell_handover(starting)).await {
             Ok(started) => started.digests,
             Err(outcome) => return outcome,
@@ -2986,15 +2998,16 @@ impl ExecCtx {
         let outlived = ephemeral && cell.disk_lost;
         let plan = cell.handing.as_ref().map(|handing| handing.plan.clone());
         cell.handed_over(true);
-        let lost = cell.lost;
+        assert!(
+            !cell.lost,
+            "LOST CELL: accepted in the name of a host whose disk was lost (board 19633): {cell:?}"
+        );
         if !ephemeral {
             return;
         }
-        self.observer().milestone(match (lost, outlived) {
-            // Board 19633.
-            (true, _) => "ephemeral_handed_over_to_lost_host",
-            (false, true) => "ephemeral_outlived_its_source",
-            (false, false) => "ephemeral_handed_over",
+        self.observer().milestone(match outlived {
+            true => "ephemeral_outlived_its_source",
+            false => "ephemeral_handed_over",
         });
         let Ok(mut cli) = self.connect_on_manager(source).await else { return };
         match self.ask(cli.abort_cell_handover(AbortCellHandoverRequest { plan })).await {
@@ -3055,6 +3068,10 @@ impl ExecCtx {
             Ok(_) => {
                 self.handing_aborted(idx);
                 self.observer().milestone("handover_aborted_late");
+                let cell = &self.model.cells[idx];
+                if handing.target_lost && cell.is_ephemeral() && !cell.lost {
+                    self.observer().milestone("ephemeral_kept_from_a_replaced_host");
+                }
                 return Ok(());
             }
             Err(None) => return Err(refused + "aborting: no answer"),
@@ -3076,7 +3093,7 @@ impl ExecCtx {
         match head {
             Some(head) if head.transfer.is_some() => Err(format!("{refused}; {head:?}")),
             head if moved => {
-                // Excused while board 19633 is open: a target that lost its disk since accepts still.
+                // Unless its target took it, unanswered, and lost its disk since.
                 if !handing.target_lost {
                     return Err(format!("{refused}, its target placed: {head:?}"));
                 }

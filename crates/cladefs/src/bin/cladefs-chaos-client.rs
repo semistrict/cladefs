@@ -1940,9 +1940,9 @@ mod linux_main {
                 ("plan", _) => {
                     let source = cell_move::incarnation(client).await?.into_inner();
                     let peer = req_str(req, "peer").unwrap_or_default();
-                    let cells = [cladefs::CellId { tenant, id: cell }];
+                    let moved = cladefs::CellId { tenant, id: cell };
                     let target = req_u64(req, "incarnation", 0);
-                    let moving = CellMove::new(&cells, (source, peer), target);
+                    let moving = CellMove::new(moved, (source, peer), target);
                     moving.allow(client).await?;
                     Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
                 }
@@ -5052,8 +5052,8 @@ mod linux_main {
                 let source = cell_move::incarnation(&mut client).await;
                 // Of no daemon's incarnation, the offer is refused, which is an answer too.
                 let source = source.map_or(0, |source| source.into_inner());
-                let cells = [cladefs::CellId { tenant, id: cell.max(1) }];
-                let mut moving = CellMove::new(&cells, (source, &peer), source ^ 1);
+                let offered = cladefs::CellId { tenant, id: cell.max(1) };
+                let mut moving = CellMove::new(offered, (source, &peer), source ^ 1);
                 let started = tokio::select! {
                     r = moving.start(&mut client) => Some(r.map(|_| ())),
                     () = &mut sleep => None,

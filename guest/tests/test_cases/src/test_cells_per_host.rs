@@ -35,22 +35,42 @@
 //! - **latency:<probe|boot|cell>**: p99 past budget two windows in a row;
 //! - **max**: `CLADEFS_CELLS_MAX` (default 1000) VMs held.
 //!
+//! The room runs out just as the governor would start to reclaim, so that such a ramp says nothing
+//! of reclaim. `CLADEFS_CELLS_FILL=1` goes on past the room, and past latency, which each step
+//! still says, in whole steps, until the daemon refuses every fork for [`REFUSALS`] windows in a
+//! row or `CLADEFS_CELLS_MAX` are held: how many VMs reclaim makes room for, and how they fare.
+//! With nothing cold left and no VM started, the governor is to leave the VMs' memory alone, mostly:
+//! a fill fails if it reclaims more than [`CHURN`] bytes a second then.
+//!
 //! A VM exiting unexpectedly, hanging up, going silent for [`SILENT_SECS`], failing to become ready
-//! within `CLADEFS_CELLS_READY_SECS` (default 120), or the daemon letting a VM process go is a bug
-//! (test failure), never a limit.
+//! within `CLADEFS_CELLS_READY_SECS` (default 120) or to stop within [`TURN_SECS`] of being told
+//! to, or the daemon letting a VM process go is a bug (test failure), never a limit. A case that
+//! failed while its host was denied CPU time says so too (`stolen`).
 //!
 //! In `cells-per-host-dax-zygote` (board 7084), only one zygote VM boots on a fork of the base,
 //! warms its probes, signals `"ready-to-snap"`, and is paused and snapshotted via `persist_memory`
 //! (atomically committing dirty ext4-DAX pages into a disk version alongside the memory cell
 //! version). Each VM of the ramp restores that snapshot with a forked memory cell (`Mappings`
 //! backend) and forked root disk version (`path_on_host: "0/0"`).
+//!
+//! In `cells-per-host-soak` and `cells-per-host-soak-zygote` (board 19927), of VMs booted and
+//! restored alike, each works as a sandbox does besides ([`work`]), and the host, filled as by
+//! `CLADEFS_CELLS_FILL=1`, is held full for `CLADEFS_CELLS_HOLD_SECS` (default 7200; `soak`).
 
 use macros::{guest, host};
+
+#[host]
+mod soak;
+#[host]
+mod stolen;
+mod work;
 
 pub struct TestCellsPerHost {
     /// Whether each VM restores a snapshotted zygote (`cells-per-host-dax-zygote`) rather than
     /// cold-booting (`cells-per-host-dax`).
     pub zygote: bool,
+    /// Whether each VM works, and the host is held full (`cells-per-host-soak`).
+    pub soak: bool,
 }
 
 /// The vsock port a guest reports readiness, probes, and memory on (`crate::measure`'s is 5056).
@@ -71,9 +91,29 @@ const BOOT_BUDGET_MS: u64 = 10_000;
 #[cfg_attr(feature = "guest", allow(dead_code))]
 const CELL_BUDGET_MS: u64 = 100;
 
-/// How long a ready guest may stay silent before the case fails it as hung.
+/// How many windows in a row may start no VM, each fork refused, before a fill ends: with the
+/// default window, longer than the governor's longest pause between passes of reclaim (32 s).
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const REFUSALS: usize = 4;
+
+/// The most a second that the governor may reclaim once a fill's host is full and its last VMs have
+/// settled (32 MiB): it took twice that, all of it in use, before it went by what comes back.
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const CHURN: u64 = 32 << 20;
+
+/// How often the VMs of a soak run their probes: seldom enough that one asleep goes cold.
+#[cfg_attr(feature = "host", allow(dead_code))]
+const SOAK_PROBE_SECS: u64 = 10;
+
+/// How long a ready guest may stay silent before the case fails it as hung, whether it spoke again
+/// after or not.
 #[cfg_attr(feature = "guest", allow(dead_code))]
 const SILENT_SECS: u64 = 60;
+
+/// The longest a VM's turn of work may take ([`work`]), and so how long the VMs told to stop may
+/// take to: one in the midst of a turn ends it first.
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const TURN_SECS: u64 = 300;
 
 /// Formats a guest's per-round probe timings (microseconds) in [`PROBES`] order.
 #[cfg_attr(feature = "host", allow(dead_code))]
@@ -130,9 +170,10 @@ mod host {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    const MIB: u64 = 1 << 20;
+    pub(super) const MIB: u64 = 1 << 20;
 
     /// Minimal Alpine 3.22 rootfs; `setup_rootfs` installs `/guest-agent`.
     const CONTAINERFILE: &str = "FROM alpine:3.22\n";
@@ -156,10 +197,17 @@ mod host {
         window_secs: u64,
         /// Per-VM readiness timeout after spawn, in seconds.
         ready_secs: u64,
+        /// Whether the ramp goes on past the governor's room and past latency's budgets.
+        fill: bool,
+        /// How long a soak's host is held as the ramp left it, in seconds ([`soak::hold`]); none
+        /// of a ramp's, whose VMs do no work.
+        hold_secs: u64,
     }
 
     impl Settings {
-        fn from_env() -> anyhow::Result<Self> {
+        /// Those the environment names, else a ramp's, or a `soak`'s: filled, held for two hours,
+        /// and its windows longer, as its VMs' probes run every [`SOAK_PROBE_SECS`].
+        fn from_env(soak: bool) -> anyhow::Result<Self> {
             let count = |name: &str, default: u64| -> anyhow::Result<u64> {
                 match std::env::var(name) {
                     Ok(value) if !value.is_empty() => {
@@ -183,14 +231,17 @@ mod host {
                 step: usize::try_from(count("CLADEFS_CELLS_STEP", 16)?)?,
                 max: usize::try_from(count("CLADEFS_CELLS_MAX", 1000)?)?,
                 floor: usize::try_from(count("CLADEFS_CELLS_FLOOR", 1)?)?,
-                window_secs: count("CLADEFS_CELLS_WINDOW_SECS", 10)?,
-                ready_secs: count("CLADEFS_CELLS_READY_SECS", 120)?,
+                window_secs: count("CLADEFS_CELLS_WINDOW_SECS", if soak { 30 } else { 10 })?,
+                ready_secs: count("CLADEFS_CELLS_READY_SECS", if soak { 300 } else { 120 })?,
+                fill: count("CLADEFS_CELLS_FILL", soak.into())? != 0,
+                hold_secs: if soak { count("CLADEFS_CELLS_HOLD_SECS", 7200)? } else { 0 },
             };
             ensure!(settings.vcpus >= 1, "CLADEFS_CELLS_VCPUS is 1 at least");
             ensure!(settings.vm_mib >= 1, "CLADEFS_CELLS_VM_MIB is 1 at least");
             ensure!(settings.step >= 1, "CLADEFS_CELLS_STEP is 1 at least");
             ensure!(settings.max >= 1, "CLADEFS_CELLS_MAX is 1 at least");
             ensure!(settings.window_secs >= 1, "CLADEFS_CELLS_WINDOW_SECS is 1 at least");
+            ensure!(!soak || settings.hold_secs >= 1, "CLADEFS_CELLS_HOLD_SECS is 1 at least");
             Ok(settings)
         }
     }
@@ -247,11 +298,13 @@ mod host {
         room_before: u64,
         held: usize,
         past: Option<&'static str>,
+        /// The steps in a row that a refused fork left without a VM.
+        refusals: usize,
     }
 
     impl Ramp {
         fn new(settings: Settings, room_before: u64) -> Self {
-            Self { settings, room_before, held: 0, past: None }
+            Self { settings, room_before, held: 0, past: None, refusals: 0 }
         }
 
         fn per_vm(&self, room: u64) -> Option<u64> {
@@ -259,9 +312,12 @@ mod host {
         }
 
         fn next(&self, room: u64) -> Next {
-            let Settings { step, max, .. } = self.settings;
+            let Settings { step, max, fill, .. } = self.settings;
             if self.held >= max {
                 return Next::Stop(Limit::Max);
+            }
+            if fill {
+                return Next::Add(step.min(max - self.held));
             }
             let Some(per_vm) = self.per_vm(room) else { return Next::Add(1) };
             let fits = room / per_vm.max(1);
@@ -272,8 +328,17 @@ mod host {
             Next::Add(half.min(step).min(max - self.held))
         }
 
+        /// Whether a step that started `started` VMs, a fork `refused` if one was, found the host
+        /// full: at once, unless a fill, which leaves reclaim time to make room.
+        fn full(&mut self, started: usize, refused: bool) -> bool {
+            self.refusals = if refused && started == 0 { self.refusals + 1 } else { 0 };
+            refused && (!self.settings.fill || self.refusals == REFUSALS)
+        }
+
         fn judged(&mut self, running: usize, past: Option<&'static str>) -> Verdict {
-            match (past, self.past) {
+            // A VM that says nothing is no latency.
+            let stops = |probe: &&str| !self.settings.fill || *probe == "samples";
+            match (past.filter(stops), self.past) {
                 (None, _) => {
                     (self.held, self.past) = (running, None);
                     Verdict::Held
@@ -293,7 +358,7 @@ mod host {
     }
 
     /// Nearest-rank `p`th percentile, or 0 if empty.
-    fn percentile(values: &mut [u64], p: u64) -> u64 {
+    pub(super) fn percentile(values: &mut [u64], p: u64) -> u64 {
         if values.is_empty() {
             return 0;
         }
@@ -397,17 +462,59 @@ mod host {
     }
 
     #[derive(Default)]
-    struct Heard {
-        samples: Vec<[u64; PROBES.len()]>,
+    pub(super) struct Heard {
+        pub(super) samples: Vec<[u64; PROBES.len()]>,
+        /// A soak's turns of work, each which of [`work::TURNS`] and its microseconds.
+        pub(super) turns: Vec<(usize, u64)>,
         sampled_vms: BTreeSet<usize>,
         vms: BTreeMap<usize, Guest>,
+    }
+
+    impl Heard {
+        /// The VMs that once ended no turn of work for `long`, the time since they were ready
+        /// counted for their first.
+        pub(super) fn no_turn_for(&self, long: Duration) -> Vec<usize> {
+            (self.vms.iter())
+                .filter(|(_, guest)| guest.turns.longest(guest.ready_at) > long)
+                .map(|(vm, _)| *vm)
+                .collect()
+        }
+    }
+
+    /// Something a guest is to do again and again: when it last did, and the longest it took to do
+    /// it again, so that a pause too long is found out however soon it ended.
+    #[derive(Default)]
+    struct Recurring {
+        last: Option<Instant>,
+        longest: Duration,
+    }
+
+    impl Recurring {
+        /// It did it at `now`: again, or for the first time since `began`.
+        fn did(&mut self, now: Instant, began: Option<Instant>) {
+            self.longest = self.longest_by(now, began);
+            self.last = Some(now);
+        }
+
+        /// The longest it went without so far, the time since it last did it, or `began`, counted.
+        fn longest(&self, began: Option<Instant>) -> Duration {
+            self.longest_by(Instant::now(), began)
+        }
+
+        fn longest_by(&self, now: Instant, began: Option<Instant>) -> Duration {
+            let since = self.last.or(began).map(|last| now.saturating_duration_since(last));
+            self.longest.max(since.unwrap_or_default())
+        }
     }
 
     #[derive(Default)]
     struct Guest {
         ready_ms: Option<u64>,
         ready_at: Option<Instant>,
-        last: Option<Instant>,
+        /// Its probes, and what goes with them, saying something.
+        said: Recurring,
+        /// Its ending a turn of work, which says nothing of its probes.
+        turns: Recurring,
         gone: Option<String>,
         memory: Option<BTreeMap<String, u64>>,
     }
@@ -421,6 +528,11 @@ mod host {
                 if let Some(micros) = probe_of(&line) {
                     heard.samples.push(micros);
                     heard.sampled_vms.insert(vm);
+                } else if let Some(turn) = work::turn_of(&line) {
+                    heard.turns.push(turn);
+                    let guest = heard.vms.entry(vm).or_default();
+                    guest.turns.did(now, guest.ready_at);
+                    continue;
                 } else if let Some(ms) = line.strip_prefix("ready uptime_ms=") {
                     let ms = ms.parse().map_err(|_| format!("it said {line:?}"))?;
                     let guest = heard.vms.entry(vm).or_default();
@@ -431,7 +543,7 @@ mod host {
                 } else {
                     return Err(format!("it said {line:?}"));
                 }
-                heard.vms.entry(vm).or_default().last = Some(now);
+                heard.vms.entry(vm).or_default().said.did(now, None);
             }
             Err("it hung up".to_owned())
         })()
@@ -498,11 +610,13 @@ mod host {
         hear(vm, stream, heard);
     }
 
-    struct Cell {
+    pub(super) struct Cell {
         name: String,
         firecracker: Firecracker,
         to_guest: Option<UnixStream>,
         to_guest_rx: Option<mpsc::Receiver<UnixStream>>,
+        /// What hears its guest, to the end.
+        hearing: JoinHandle<()>,
     }
 
     impl Cell {
@@ -519,8 +633,8 @@ mod host {
     }
 
     #[derive(Default)]
-    struct Cells {
-        list: Vec<Cell>,
+    pub(super) struct Cells {
+        pub(super) list: Vec<Cell>,
         cancel: Arc<AtomicBool>,
     }
 
@@ -588,14 +702,14 @@ mod host {
 
     /// Owns the spawned `cladefsd` child process and ensures it is killed and reaped on any early
     /// return (hotbed review 542, finding #3500).
-    struct DaemonGuard(Option<std::process::Child>);
+    pub(super) struct DaemonGuard(Option<std::process::Child>);
 
     impl DaemonGuard {
         fn new(child: std::process::Child) -> Self {
             Self(Some(child))
         }
 
-        fn id(&self) -> u32 {
+        pub(super) fn id(&self) -> u32 {
             self.0.as_ref().expect("daemon still running").id()
         }
 
@@ -617,14 +731,20 @@ mod host {
         }
     }
 
-    struct Host<'a> {
+    /// Whether `err` is the daemon's, that the host's memory is full: a limit, not a failure.
+    fn refused(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<cladefs::Error>().and_then(cladefs::Error::errno)
+            == Some(cladefs::Errno::ENOMEM)
+    }
+
+    pub(super) struct Host<'a> {
         test_setup: &'a TestSetup,
         root: PathBuf,
         socket: PathBuf,
         base: cladefs::CellId,
         base_version: u64,
-        daemon: DaemonGuard,
-        memory: HostMemory,
+        pub(super) daemon: DaemonGuard,
+        pub(super) memory: HostMemory,
         settings: Settings,
         zygote: Option<Zygote>,
     }
@@ -642,6 +762,19 @@ mod host {
             let cached =
                 *gauges.get("cladefsd_memory_bytes").context("no cladefsd_memory_bytes")?;
             Ok(room(host.available, cached, headroom, kept))
+        }
+
+        /// What the governor had the kernel reclaim so far, in bytes.
+        fn reclaimed(&self) -> anyhow::Result<u64> {
+            let gauges = self.memory.gauges()?;
+            let bytes = gauges.get("cladefsd_vm_reclaim_bytes_total");
+            bytes.copied().context("no cladefsd_vm_reclaim_bytes_total")
+        }
+
+        /// What the daemon says each of its holders of memory holds, in bytes, as of its stats
+        /// file's last turn: its cache (`slabs`) and what of its own memory it can name.
+        pub(super) fn daemon_holds(&self) -> anyhow::Result<BTreeMap<String, u64>> {
+            crate::common::stats_line(&self.test_setup.tmp_dir.join("cladefsd-stats.txt"), "memory")
         }
 
         fn vm_dir(&self) -> anyhow::Result<&Path> {
@@ -686,9 +819,16 @@ mod host {
             machine.disk_window(self.settings.window);
             machine.disk_root();
             machine.vsock(&listening.uds);
-            let firecracker = machine
-                .spawn_api(&self.root, &self.test_setup.test_case, &name, &Vm::api_socket(&name))
-                .with_context(|| format!("booting {name}"))?;
+            let api = Vm::api_socket(&name);
+            let firecracker =
+                match machine.spawn_api(&self.root, &self.test_setup.test_case, &name, &api) {
+                    // The host filled up since the fork, by the VMs started just before.
+                    Err(err) if refused(&err) => {
+                        eprintln!("cells-per-host: {name}'s boot refused: {err:#}");
+                        return Ok(None);
+                    }
+                    booted => booted.with_context(|| format!("booting {name}"))?,
+                };
             Ok(Some(Started { name, firecracker, listening, restore_started: None, cell_ms }))
         }
 
@@ -703,10 +843,7 @@ mod host {
                 &mem_socket,
             ) {
                 Ok(cell) => cell,
-                Err(err)
-                    if err.downcast_ref::<cladefs::Error>().and_then(cladefs::Error::errno)
-                        == Some(cladefs::Errno::ENOMEM) =>
-                {
+                Err(err) if refused(&err) => {
                     eprintln!("cells-per-host: {name}'s memory fork refused: {err:#}");
                     return Ok(None);
                 }
@@ -852,8 +989,9 @@ mod host {
         }
     }
 
-    fn check(
-        step: usize,
+    /// Fails, saying what of, if a VM or the daemon failed by `when`.
+    pub(super) fn check(
+        when: &str,
         cells: &mut Cells,
         heard: &Mutex<Heard>,
         host: &Host,
@@ -864,7 +1002,7 @@ mod host {
             let kind = failure.split_once(':').map_or("check", |(kind, _)| kind);
             measured.failed(kind, failure.clone());
         }
-        ensure!(failed.is_empty(), "step {step}: {}", failed.join("; "));
+        ensure!(failed.is_empty(), "{when}: {}", failed.join("; "));
         Ok(())
     }
 
@@ -879,26 +1017,28 @@ mod host {
             let guest = heard.vms.get(&vm);
             if let Some(gone) = guest.and_then(|guest| guest.gone.as_ref()) {
                 failed.push(format!("vm: {}'s guest: {gone}", cell.name));
-            } else if let Some(last) = guest.and_then(|guest| guest.last)
-                && last.elapsed() > Duration::from_secs(SILENT_SECS)
-            {
-                failed.push(format!(
-                    "vm: {}'s guest said nothing for {:.0} s",
-                    cell.name,
-                    last.elapsed().as_secs_f64()
-                ));
+            } else if let Some(guest) = guest {
+                failed.extend(silent(&cell.name, guest.said.longest(None)));
             }
         }
         failed.extend(host.let_go()?.into_iter().map(|line| format!("let go: {line}")));
         Ok(failed)
     }
 
+    /// The failure of the VM `name`, whose guest's probes said nothing for `longest` at most, if any.
+    fn silent(name: &str, longest: Duration) -> Option<String> {
+        let secs = longest.as_secs_f64();
+        (secs > SILENT_SECS as f64)
+            .then(|| format!("vm: {name}'s guest's probes said nothing for {secs:.0} s"))
+    }
+
     fn image(root: &Path, layout: &Path) -> anyhow::Result<()> {
         for mount_point in ["dev", "proc", "sys", "tmp", "var"] {
             std::fs::create_dir_all(root.join(mount_point))?;
         }
+        // A package's hard links as files of their own: an import without root takes none.
         let tar = std::process::Command::new("tar")
-            .args(["--numeric-owner", "--owner=0", "--group=0", "-C"])
+            .args(["--numeric-owner", "--owner=0", "--group=0", "--hard-dereference", "-C"])
             .arg(root)
             .args(["-cf", "-", "."])
             .output()
@@ -910,7 +1050,7 @@ mod host {
 
     impl TestCellsPerHost {
         fn run(&self, test_setup: &TestSetup, measured: &mut Measured) -> anyhow::Result<()> {
-            let settings = Settings::from_env()?;
+            let settings = Settings::from_env(self.soak)?;
             eprintln!("cells-per-host: {settings:?}, zygote {}", self.zygote);
             cladefs::cladefsd::raise_open_files_limit().context("raising the open files' limit")?;
             let dir = &test_setup.tmp_dir;
@@ -983,6 +1123,9 @@ mod host {
             let kvm_before = kvm_tables()?;
             let mut ramp = Ramp::new(settings, host.room()?);
             let (mut step, mut last, mut full) = (0, None, false);
+            // When the first window without a VM started ended, and what was reclaimed by then: in
+            // that one, cold memory of the last ones started may still go.
+            let mut settled: Option<(Instant, u64)> = None;
             let mut pending_boots: Vec<u64> = Vec::new();
             let mut pending_cell_work: Vec<u64> = Vec::new();
             let limit = loop {
@@ -1001,6 +1144,7 @@ mod host {
                 let mut began = Vec::new();
                 let mut restore_started = Vec::new();
                 let mut cell_work = Vec::new();
+                let mut refused = false;
                 let spawned = Instant::now();
                 for vm in first..first + added {
                     let started_at = Instant::now();
@@ -1015,7 +1159,7 @@ mod host {
                             let (tx, rx) = mpsc::sync_channel(1);
                             let cancel = cells.cancel.clone();
                             let heard = heard.clone();
-                            std::thread::spawn(move || {
+                            let hearing = std::thread::spawn(move || {
                                 accept_and_hear(
                                     vm, listening, started_at, within, cancel, heard, tx,
                                 );
@@ -1025,18 +1169,20 @@ mod host {
                                 firecracker,
                                 to_guest: None,
                                 to_guest_rx: Some(rx),
+                                hearing,
                             });
                             began.push(started_at);
                             restore_started.push(restored);
                             cell_work.push(cell_ms);
                         }
                         None => {
-                            full = true;
+                            refused = true;
                             break;
                         }
                     }
                 }
                 let started_count = cells.list.len() - first;
+                full = ramp.full(started_count, refused);
                 // If an ENOMEM refused the very first fork of a batch (including step 1 with zero
                 // running VMs), stop immediately without observing an empty/unchanged step or
                 // dividing by zero (hotbed review 542, finding #3494).
@@ -1069,7 +1215,7 @@ mod host {
                     if let Some(ready) = ready.iter().copied().collect::<Option<Vec<u64>>>() {
                         break ready;
                     }
-                    check(step, &mut cells, &heard, host, measured)?;
+                    check(&format!("step {step}"), &mut cells, &heard, host, measured)?;
                     let late = (ready.iter().zip(&began))
                         .position(|(ready, began)| ready.is_none() && began.elapsed() >= within);
                     if let Some(late) = late {
@@ -1108,7 +1254,7 @@ mod host {
                     let mut h = heard.lock().unwrap();
                     (std::mem::take(&mut h.samples), std::mem::take(&mut h.sampled_vms))
                 };
-                check(step, &mut cells, &heard, host, measured)?;
+                check(&format!("step {step}"), &mut cells, &heard, host, measured)?;
                 let running = cells.list.len();
                 let missing_vms = sampled_vms.len() < running;
                 let (past, judged) =
@@ -1139,11 +1285,27 @@ mod host {
                     Verdict::Again => {}
                     Verdict::Stop(limit) => break limit,
                 }
+                if ramp.refusals == 0 {
+                    settled = None;
+                } else if settled.is_none() {
+                    settled = Some((Instant::now(), host.reclaimed()?));
+                }
             };
+            let churn = match settled {
+                Some((since, before)) => {
+                    let bytes = host.reclaimed()?.saturating_sub(before);
+                    (bytes as f64 / since.elapsed().as_secs_f64()) as u64
+                }
+                None => 0,
+            };
+            let holding = Duration::from_secs(settings.hold_secs);
+            if !holding.is_zero() {
+                soak::hold(host, &mut cells, &heard, holding, measured)?;
+            }
             // Verify clean guest shutdown before emitting the completion line consumed by
             // `scripts/cells-per-host.py` so a failed shutdown can never be certified as passing
             // (hotbed review 542, finding #3497).
-            self.stop(&mut cells, measured)?;
+            self.stop(&mut cells, &heard, measured)?;
             eprintln!("cells-per-host: held={} limit={limit}", ramp.held);
             measured.higher("cells.held", "VMs", ramp.held as f64);
             if let Some((per_vm, mut boots, mut cell_work, judged)) = last {
@@ -1154,6 +1316,13 @@ mod host {
                     measured.lower(format!("cells.{name}_p99"), "ms", p99 as f64);
                 }
             }
+            eprintln!("cells-per-host: churn_mib_s={:.1}", churn as f64 / MIB as f64);
+            ensure!(
+                churn <= CHURN,
+                "the governor reclaims {} MiB a second of a full host with no VM started: memory in \
+                 use, over and over",
+                churn / MIB
+            );
             ensure!(
                 ramp.held >= settings.floor,
                 "held {} VMs, fewer than CLADEFS_CELLS_FLOOR's {}",
@@ -1163,7 +1332,13 @@ mod host {
             Ok(())
         }
 
-        fn stop(&self, cells: &mut Cells, measured: &mut Measured) -> anyhow::Result<()> {
+        /// Has every VM stop, within [`TURN_SECS`] of being told, and end as it is to.
+        fn stop(
+            &self,
+            cells: &mut Cells,
+            heard: &Mutex<Heard>,
+            measured: &mut Measured,
+        ) -> anyhow::Result<()> {
             cells.cancel.store(true, Ordering::Relaxed);
             for cell in &mut cells.list {
                 if let Some(to_guest) = cell.to_guest() {
@@ -1172,12 +1347,36 @@ mod host {
                     }
                 }
             }
+            let told = Instant::now();
             let mut failed = Vec::new();
-            for cell in cells.list.drain(..) {
-                let (status, console) = cell.firecracker.wait()?;
-                let said = crate::vm::guest_stdout(&std::fs::read(&console)?);
-                if !status.success() || !said.lines().any(|line| line == "OK cell") {
-                    failed.push(format!("vm: {} exited {status}, saying {said:?}", cell.name));
+            for (vm, mut cell) in cells.list.drain(..).enumerate() {
+                let left = Duration::from_secs(TURN_SECS).saturating_sub(told.elapsed());
+                if cell.firecracker.exits_within(left)? {
+                    let (status, console) = cell.firecracker.wait()?;
+                    let said = crate::vm::guest_stdout(&std::fs::read(&console)?);
+                    if !status.success() || !said.lines().any(|line| line == "OK cell") {
+                        failed.push(format!("vm: {} exited {status}, saying {said:?}", cell.name));
+                    }
+                } else {
+                    let console = cell.firecracker.kill()?;
+                    failed.push(format!(
+                        "vm: {} hadn't stopped {TURN_SECS} s after it was told to: see {}",
+                        cell.name,
+                        console.display()
+                    ));
+                }
+                // All that its guest said, a probe or a turn that began before the last check among
+                // it. Since its last word it is to say nothing, however long its last turn took.
+                if cell.hearing.join().is_err() {
+                    failed.push(format!("vm: what heard {}'s guest panicked", cell.name));
+                }
+                let heard = heard.lock().unwrap();
+                if let Some(guest) = heard.vms.get(&vm) {
+                    failed.extend(silent(&cell.name, guest.said.longest));
+                    if guest.turns.longest > soak::TURN_WITHIN {
+                        let longest = guest.turns.longest;
+                        failed.push(format!("vm: {} took no turn in {longest:?}", cell.name));
+                    }
                 }
                 let api = Vm::api_socket(&cell.name);
                 match std::fs::remove_file(&api) {
@@ -1208,25 +1407,38 @@ mod host {
         }
 
         fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
-            Some(crate::rootfs::Image::new(CONTAINERFILE))
+            let containerfile = if self.soak { work::CONTAINERFILE } else { CONTAINERFILE };
+            Some(crate::rootfs::Image::new(containerfile))
         }
 
         fn timeout_secs(&self) -> u64 {
-            if self.zygote { 3 * 3600 } else { 5400 }
+            // A hold that isn't a count fails the case as it runs.
+            let hold = Settings::from_env(self.soak).map_or(0, |settings| settings.hold_secs);
+            hold + if self.zygote { 3 * 3600 } else { 5400 }
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
             let mut measured = Measured::new(&test_setup.test_case);
+            let stolen = stolen::Watch::start();
             let ran = self.run(&test_setup, &mut measured);
             if let Err(err) = &ran {
                 eprintln!("{err:#}");
                 if !measured.has_failed() {
                     measured.failed("error", format!("{err:#}"));
                 }
+                if let Some(starved) = stolen.starved() {
+                    eprintln!("cells-per-host: {starved}");
+                    measured.failed("starved", starved);
+                }
             }
             if let Err(err) = measured.save() {
                 eprintln!("{err:#}");
                 std::process::exit(1);
+            }
+            if ran.is_ok() {
+                // The last word, once nothing more can fail: scripts/cells-per-host.py takes no
+                // other for a pass.
+                eprintln!("cells-per-host: passed");
             }
             std::process::exit(if ran.is_ok() { 0 } else { 1 });
         }
@@ -1250,6 +1462,8 @@ mod host {
                 floor: 1,
                 window_secs: 10,
                 ready_secs: 120,
+                fill: false,
+                hold_secs: 0,
             }
         }
 
@@ -1305,6 +1519,35 @@ mod host {
             assert_eq!(ramp.held, 33);
             assert_eq!(Limit::Latency("echo").to_string(), "latency:echo");
             assert_eq!(Limit::Full.to_string(), "full");
+        }
+
+        #[test]
+        fn a_fill_goes_past_the_room_and_latency_but_not_a_silent_vm() {
+            let mut ramp = Ramp::new(Settings { fill: true, max: 40, ..settings() }, 20 * GIB);
+            assert_eq!(ramp.next(20 * GIB), Next::Add(16));
+            assert_eq!(ramp.judged(16, Some("cell")), Verdict::Held);
+            assert_eq!(ramp.next(0), Next::Add(16));
+            assert_eq!(ramp.judged(32, Some("samples")), Verdict::Again);
+            assert_eq!(ramp.judged(32, Some("samples")), Verdict::Stop(Limit::Latency("samples")));
+            assert_eq!(ramp.judged(32, None), Verdict::Held);
+            assert_eq!(ramp.next(0), Next::Add(8));
+            assert_eq!(ramp.judged(40, None), Verdict::Held);
+            assert_eq!(ramp.next(0), Next::Stop(Limit::Max));
+        }
+
+        #[test]
+        fn a_refused_fork_ends_a_ramp_at_once_and_a_fill_once_none_is_taken_for_long() {
+            assert!(!Ramp::new(settings(), 20 * GIB).full(16, false));
+            assert!(Ramp::new(settings(), 20 * GIB).full(3, true));
+            let mut fill = Ramp::new(Settings { fill: true, ..settings() }, 20 * GIB);
+            for _ in 1..REFUSALS {
+                assert!(!fill.full(0, true));
+            }
+            assert!(!fill.full(1, true));
+            for _ in 1..REFUSALS {
+                assert!(!fill.full(0, true));
+            }
+            assert!(fill.full(0, true));
         }
 
         #[test]
@@ -1415,8 +1658,8 @@ mod guest {
     use std::io::{BufRead, BufReader, Read as _, Write};
     use std::os::unix::fs::FileExt as _;
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     /// How many rounds go between guest `memory` reports (one per default 10 s window).
@@ -1463,6 +1706,27 @@ mod guest {
         }
     }
 
+    /// Tells the host `line`, whole, whichever of the guest's threads tell it.
+    fn tell(host: &Mutex<fs::File>, line: std::fmt::Arguments) {
+        host.lock().unwrap().write_all(format!("{line}\n").as_bytes()).expect("telling the host");
+    }
+
+    /// Takes turn after turn, idle between them, telling the host of each, until `stop`.
+    fn take_turns(mut work: work::Work, to_host: &Mutex<fs::File>, stop: &AtomicBool) {
+        loop {
+            let (idle, turn) = work.next();
+            let until = Instant::now() + idle;
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(left.min(Duration::from_secs(1)));
+            }
+            let micros = work.turn(turn);
+            tell(to_host, format_args!("{}", work::turn_line(turn, micros)));
+        }
+    }
+
     fn uptime_ms() -> u64 {
         let uptime = fs::read_to_string("/proc/uptime").expect("/proc/uptime");
         let secs: f64 = uptime.split(' ').next().unwrap().parse().expect("/proc/uptime's seconds");
@@ -1495,19 +1759,20 @@ mod guest {
             // Warm the boot/probe working set before readiness or zygote snapshot.
             probes.round(Duration::ZERO);
             let restored_at = self.zygote.then(be_the_zygote);
-            let mut to_host = connect();
+            let work = self.soak.then(work::Work::new);
+            let to_host = connect();
+            let from_host = to_host.try_clone().expect("the connection, to read");
+            let to_host = Arc::new(Mutex::new(to_host));
             let ready_ms = match restored_at {
                 Some(at) => at.elapsed().as_millis() as u64,
                 None => uptime_ms(),
             };
-            writeln!(to_host, "ready uptime_ms={ready_ms}").expect("telling the host");
-            let memory = |to_host: &mut fs::File| {
-                writeln!(to_host, "memory {}", crate::measure::itself()).expect("telling the host")
-            };
-            memory(&mut to_host);
+            tell(&to_host, format_args!("ready uptime_ms={ready_ms}"));
+            let memory = || tell(&to_host, format_args!("memory {}", crate::measure::itself()));
+            memory();
             let stop = Arc::new(AtomicBool::new(false));
             let told = std::thread::spawn({
-                let (stop, from_host) = (stop.clone(), to_host.try_clone().unwrap());
+                let stop = stop.clone();
                 move || {
                     let mut said = String::new();
                     BufReader::new(from_host).read_line(&mut said).expect("hearing the host");
@@ -1515,25 +1780,37 @@ mod guest {
                     stop.store(true, Ordering::Relaxed);
                 }
             });
+            let working = work.map(|work| {
+                let (to_host, stop) = (to_host.clone(), stop.clone());
+                std::thread::spawn(move || take_turns(work, &to_host, &stop))
+            });
+            let every = Duration::from_secs(if self.soak { SOAK_PROBE_SECS } else { 1 });
             let mut due = Instant::now();
             for round in 1.. {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                due += Duration::from_secs(1);
+                due += every;
                 let now = Instant::now();
                 if let Some(wait) = due.checked_duration_since(now) {
                     std::thread::sleep(wait);
                 }
                 let late = Instant::now().saturating_duration_since(due);
-                if late >= Duration::from_secs(1) {
+                if late >= every {
                     due = Instant::now();
                 }
                 let micros = probes.round(late);
-                writeln!(to_host, "{}", probe_line(&micros)).expect("telling the host");
+                tell(&to_host, format_args!("{}", probe_line(&micros)));
                 if round % MEMORY_ROUNDS == 0 {
-                    memory(&mut to_host);
+                    memory();
                 }
+                // A turn that failed fails the guest, not its thread alone.
+                if working.as_ref().is_some_and(|working| working.is_finished()) {
+                    break;
+                }
+            }
+            if let Some(working) = working {
+                working.join().expect("the work");
             }
             told.join().unwrap();
             println!("OK cell");

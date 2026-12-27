@@ -51,6 +51,9 @@ pub(crate) struct DiskCommitMemory {
     next_waiter_id: AtomicU64,
     #[cfg(target_os = "linux")]
     waiters: Mutex<Vec<(u64, std::sync::Weak<Bell>)>>,
+    /// How many VMs' queues are stuck behind a batch their disk refuses ([`StuckQueue`]).
+    #[cfg(target_os = "linux")]
+    stuck_queues: AtomicUsize,
     #[cfg(target_os = "linux")]
     workers: Mutex<Vec<std::sync::Weak<dyn DiskCommitQueue>>>,
 }
@@ -78,6 +81,8 @@ impl DiskCommitMemory {
             next_waiter_id: AtomicU64::new(1),
             #[cfg(target_os = "linux")]
             waiters: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            stuck_queues: AtomicUsize::new(0),
             #[cfg(target_os = "linux")]
             workers: Mutex::new(Vec::new()),
         });
@@ -286,7 +291,7 @@ impl DiskCommitMemory {
     #[cfg(target_os = "linux")]
     pub(super) fn try_reserve_active(self: &Arc<Self>, bytes: usize) -> Option<CommitReservation> {
         if bytes == 0 {
-            return Some(CommitReservation { bytes: 0, memory: Arc::clone(self) });
+            return Some(CommitReservation { bytes: 0, past: None, memory: Arc::clone(self) });
         }
         let want = bytes as u64;
         let active_limit = self.limit.load(Ordering::Relaxed);
@@ -309,11 +314,28 @@ impl DiskCommitMemory {
             ) {
                 Ok(_) => {
                     self.record_peak();
-                    return Some(CommitReservation { bytes, memory: Arc::clone(self) });
+                    return Some(CommitReservation { bytes, past: None, memory: Arc::clone(self) });
                 }
                 Err(observed) => cur = observed,
             }
         }
+    }
+
+    /// Reserves `bytes` whether or not there is room, as the one of its VM's that `past` is.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reserve_past_limit(
+        self: &Arc<Self>,
+        bytes: usize,
+        past: PastBudget,
+    ) -> CommitReservation {
+        self.add_active(bytes);
+        CommitReservation { bytes, past: Some(past), memory: Arc::clone(self) }
+    }
+
+    /// Whether what is reserved may be so until a disk in trouble works again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_stuck_queues(&self) -> bool {
+        self.stuck_queues.load(Ordering::Acquire) > 0
     }
 
     #[cfg(target_os = "linux")]
@@ -379,6 +401,48 @@ impl DiskCommitMemory {
     }
 }
 
+/// A VM's queue stuck behind a batch its disk refuses, which holds what it reserved of the budget
+/// until the disk takes it.
+#[cfg(target_os = "linux")]
+pub(super) struct StuckQueue(Arc<DiskCommitMemory>);
+
+#[cfg(target_os = "linux")]
+impl StuckQueue {
+    /// Those waiting for the budget look again, as they may go past it now.
+    pub(super) fn on(memory: &Arc<DiskCommitMemory>) -> Self {
+        memory.stuck_queues.fetch_add(1, Ordering::AcqRel);
+        memory.wake_waiters();
+        Self(Arc::clone(memory))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StuckQueue {
+    fn drop(&mut self) {
+        self.0.stuck_queues.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The one reservation a VM may have past the budget, from when it is made until its bytes are let
+/// go of: copied into, queued, and in the cell.
+#[cfg(target_os = "linux")]
+pub(super) struct PastBudget(Arc<AtomicBool>);
+
+#[cfg(target_os = "linux")]
+impl PastBudget {
+    /// The VM's whose `is_taken` says whether it has one: none if so.
+    pub(super) fn take(is_taken: &Arc<AtomicBool>) -> Option<Self> {
+        (!is_taken.swap(true, Ordering::AcqRel)).then(|| Self(Arc::clone(is_taken)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PastBudget {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Scoped guard unregistering a blocked VM's bell and decrementing `DiskCommitMemory::waiting`
 /// when it finishes waiting.
 #[cfg(target_os = "linux")]
@@ -401,6 +465,7 @@ impl Drop for CommitWaitGuard<'_> {
 #[cfg(target_os = "linux")]
 pub(super) struct CommitReservation {
     bytes: usize,
+    past: Option<PastBudget>,
     memory: Arc<DiskCommitMemory>,
 }
 
@@ -421,13 +486,15 @@ impl CommitReservation {
         } else if reserved > actual {
             memory.sub_active(reserved - actual);
         }
-        CommitBuf { buf, charged: actual, memory: Some(memory) }
+        CommitBuf { buf, charged: actual, past: self.past.take(), memory: Some(memory) }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for CommitReservation {
     fn drop(&mut self) {
+        // Before those waiting for the budget are woken, as in `CommitBuf`'s.
+        drop(self.past.take());
         if self.bytes > 0 {
             self.memory.sub_active(self.bytes);
         }
@@ -441,6 +508,7 @@ impl Drop for CommitReservation {
 pub(super) struct CommitBuf {
     pub(super) buf: Vec<u8>,
     pub(super) charged: usize,
+    pub(super) past: Option<PastBudget>,
     pub(super) memory: Option<Arc<DiskCommitMemory>>,
 }
 
@@ -489,7 +557,7 @@ impl CommitBuf {
 #[cfg(target_os = "linux")]
 impl From<Vec<u8>> for CommitBuf {
     fn from(buf: Vec<u8>) -> Self {
-        Self { buf, charged: 0, memory: None }
+        Self { buf, charged: 0, past: None, memory: None }
     }
 }
 
@@ -512,6 +580,7 @@ impl std::ops::DerefMut for CommitBuf {
 #[cfg(target_os = "linux")]
 impl Drop for CommitBuf {
     fn drop(&mut self) {
+        drop(self.past.take());
         if self.charged > 0
             && let Some(memory) = &self.memory
         {

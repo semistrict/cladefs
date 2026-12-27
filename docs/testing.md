@@ -52,6 +52,7 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | `dax-disk-xfs-cow`, `dax-disk-ext4-faults` | The guest kernel's DAX patches: copy-on-write faults and writes on XFS; on both, a truncate waiting for a pinned page, stores into 2 MiB entries, and fsyncs racing faults. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
 | `pgbench-ext4-dax-disk` | PostgreSQL on ext4 with DAX. |
+| [shared-reclaim](../guest/tests/test_cases/src/test_shared_reclaim.rs) | A governed daemon short of memory takes the cold side, the cache's or the VM's own RAM, whichever that is, and the VM shares the cache it comes back to rather than hold copies of it. |
 | `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
 | `ext4-loop-persists` | Nightly virtio-blk baseline on a loop device, checking readback after a guest reset. |
 
@@ -124,6 +125,14 @@ The `manual` tag lists additional cases, including benchmarks.
 Select a benchmark by name in the prebuilt Linux invocation above.
 `pgbench-ext4-dax-disk` is on `F_DISK`; compare it with the `pgbench-ext4-dax-pmem` and virtio-blk cases, on other devices.
 Its forked, density, profile, locks and no-fsync variants are separate cases in [test_pgbench.rs](../guest/tests/test_cases/src/test_pgbench.rs).
+
+`cells-per-host-dax` counts the VMs a host holds.
+`cells-per-host-soak` fills a host with VMs that work as sandboxes do (Python, a compiler, git, files and RAM of their own, long sleeps), then holds it full for two hours or `CLADEFS_CELLS_HOLD_SECS`.
+`cells-per-host-soak-zygote` does so with VMs restored of one snapshot, which share its RAM in the daemon's cache.
+Each fails if a VM reads back anything but what it wrote, if the governor reclaims memory in use over and over, or if the last quarter of the hold is worse than the first.
+A run that fails with `starved` was denied CPU time by the machine under its host: its VMs hang then, whatever cladefs does, so run it again where there is room.
+Run them with [scripts/full-host-soak.sh](../scripts/full-host-soak.sh), the first of which hotbed's schedule `full-host-soak` does each night, on a machine whose memory it may fill.
+They run on hotbed alone, never on GitHub Actions, whose `guest` job only compiles them and runs the harness's unit tests.
 
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
 [guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json`, the run in `summary.json`, and its host's CPU in `run.json`.

@@ -1064,7 +1064,7 @@ impl Plan {
                 device.write_slices_with_opts(extent, offset, &slices[..n], options).await
             };
             written.map_err(|error| match commits {
-                Some(_) => Failure::from_fused_commit(error),
+                Some(_) => Failure::from_commit(error),
                 None => Failure::Writing(error.context(format!("writing {extent:?} at {offset}"))),
             })?;
         }
@@ -1074,8 +1074,8 @@ impl Plan {
                     Some(cap) => device
                         .commit_root_with_capacity(root, cap)
                         .await
-                        .map_err(Failure::Committing)?,
-                    None => device.commit_root(root).await.map_err(Failure::Committing)?,
+                        .map_err(Failure::from_commit)?,
+                    None => device.commit_root(root).await.map_err(Failure::from_commit)?,
                 }
                 if let Some(cb) = on_durable.take() {
                     cb();
@@ -1095,15 +1095,16 @@ impl Plan {
 /// How a plan's writing failed ([`Plan::write`]).
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// Writing its extents, before any barrier: the device holds what it held, and what it wrote,
-    /// which no root names.
+    /// Writing its extents, or committing the root, which the device says it doesn't hold
+    /// ([`extent_device::BeforeCommit`]): it holds what it held, and what it wrote, which no root
+    /// names.
     Writing(Error),
     /// Committing the root: whether the device holds it, its next opening finds.
     Committing(Error),
 }
 
 impl Failure {
-    pub(super) fn from_fused_commit(error: Error) -> Self {
+    pub(super) fn from_commit(error: Error) -> Self {
         if error.is::<extent_device::BeforeCommit>() {
             Self::Writing(error)
         } else {

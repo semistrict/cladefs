@@ -72,8 +72,8 @@ RUN apk add --no-cache e2fsprogs util-linux
 
     const RAM_MIB: u32 = 512;
 
-    fn uds(tag: &str, name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cladefs-{tag}-{}-{name}.vsock", std::process::id()))
+    fn uds(_tag: &str, name: &str) -> PathBuf {
+        Vm::own_socket(&format!("{name}.vsock"))
     }
 
     fn listen(uds: &Path, port: u32) -> anyhow::Result<UnixListener> {
@@ -147,52 +147,59 @@ RUN apk add --no-cache e2fsprogs util-linux
             Ok(nodes)
         }
 
-        /// Begins moving `cells` to `to`, which copies what it can of them while a VM has them open
-        /// here.
-        fn begin_moving(&self, to: &Self, cells: &[cladefs::CellId]) -> anyhow::Result<CellMove> {
+        /// Begins moving `cells` to `to`, by a move each, which copies what it can of its cell while
+        /// a VM has it open here.
+        fn begin_moving(
+            &self,
+            to: &Self,
+            cells: &[cladefs::CellId],
+        ) -> anyhow::Result<Vec<(cladefs::CellId, CellMove)>> {
             let source = self.ctrl.call(async |c| cell_move::incarnation(c).await)?;
             let target = to.ctrl.call(async |c| cell_move::incarnation(c).await)?;
-            let moving = CellMove::new(cells, (source, &self.peer), target);
-            self.ctrl
-                .call(async |c| moving.allow(c).await)
-                .with_context(|| format!("letting {cells:?} be copied"))?;
-            to.ctrl
-                .call(async |c| moving.pre_copy(c, 3).await)
-                .with_context(|| format!("copying {cells:?} ahead"))?;
-            Ok(moving)
+            let begin = |&cell: &cladefs::CellId| {
+                let moving = CellMove::new(cell, (source, &self.peer), target);
+                self.ctrl
+                    .call(async |c| moving.allow(c).await)
+                    .with_context(|| format!("letting {cell:?} be copied"))?;
+                to.ctrl
+                    .call(async |c| moving.pre_copy(c, 3).await)
+                    .with_context(|| format!("copying {cell:?} ahead"))?;
+                Ok((cell, moving))
+            };
+            cells.iter().map(begin).collect()
         }
 
-        /// Hands `cells`, whose VM is gone, over to `to` by `moving`: each is there, whole, and not
+        /// Hands the cells of `moves`, whose VM is gone, over to `to`: each is there, whole, and not
         /// here.
         fn hand_over(
             &self,
             to: &Self,
-            mut moving: CellMove,
-            cells: &[cladefs::CellId],
+            moves: Vec<(cladefs::CellId, CellMove)>,
         ) -> anyhow::Result<()> {
-            // Closing still, just after its VM's process ended.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while let Err(err) = self.ctrl.call(async |c| moving.start(c).await) {
-                if err.errno() != Some(cladefs::Errno::EBUSY) || Instant::now() >= deadline {
-                    return Err(err).context(format!("offering {cells:?}"));
+            for (cell, mut moving) in moves {
+                // Closing still, just after its VM's process ended.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while let Err(err) = self.ctrl.call(async |c| moving.start(c).await) {
+                    if err.errno() != Some(cladefs::Errno::EBUSY) || Instant::now() >= deadline {
+                        return Err(err).context(format!("offering {cell:?}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            to.ctrl
-                .call(async |c| moving.receive(c).await)
-                .with_context(|| format!("taking {cells:?}"))?;
-            // Their source has none left to take back, and drops what it has of them.
-            let kept = self.ctrl.call(async |c| moving.abort(c).await);
-            ensure!(
-                kept.as_ref().is_err_and(|err| err.errno() == Some(cladefs::Errno::EEXIST)),
-                "{cells:?}, moved, are their source's still: {kept:?}"
-            );
-            for &cladefs::CellId { tenant, id: cell } in cells {
+                to.ctrl
+                    .call(async |c| moving.receive(c).await)
+                    .with_context(|| format!("taking {cell:?}"))?;
+                // Its source has none left to take back, and drops what it has of it.
+                let kept = self.ctrl.call(async |c| moving.abort(c).await);
+                ensure!(
+                    kept.as_ref().is_err_and(|err| err.errno() == Some(cladefs::Errno::EEXIST)),
+                    "{cell:?}, moved, is its source's still: {kept:?}"
+                );
+                let cladefs::CellId { tenant, id } = cell;
                 let stat = to
                     .ctrl
-                    .call(async |c| c.stat_cell(StatCellRequest { tenant, cell }).await)
-                    .with_context(|| format!("asking for {cell}, moved"))?;
-                ensure!(stat.ephemeral, "{cell}, moved, is not ephemeral: {stat:?}");
+                    .call(async |c| c.stat_cell(StatCellRequest { tenant, cell: id }).await)
+                    .with_context(|| format!("asking for {cell:?}, moved"))?;
+                ensure!(stat.ephemeral, "{cell:?}, moved, is not ephemeral: {stat:?}");
             }
             Ok(())
         }
@@ -557,7 +564,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             hear(&mut BufReader::new(stream_a2.try_clone()?), "hop1-cutover-ready")?;
 
             // Cutover 1: pause -> Full for_migration snapshot -> release rootfs -> the VM's process
-            // ended -> hand-over of both cells.
+            // ended -> hand-over of each cell.
             fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap1 = dir.join("hop1.state");
             let kept = fc_a.persist_memory_for_migration(&snap1)?;
@@ -566,7 +573,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             fc_a.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
             drop(stream_a2);
             fc_a.kill()?;
-            node_a.hand_over(node_b, moving, &cells)?;
+            node_a.hand_over(node_b, moving)?;
             tap_a.deactivate()?;
             tap_b.activate(&host_cidr, GW_MAC)?;
 
@@ -616,7 +623,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             hear(&mut BufReader::new(stream_b2.try_clone()?), "hop2-cutover-ready")?;
 
             // Cutover 2: pause -> Full for_migration snapshot -> release rootfs -> the VM's process
-            // ended -> hand-over of both cells.
+            // ended -> hand-over of each cell.
             fc_b.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap2 = dir.join("hop2.state");
             let kept = fc_b.persist_memory_for_migration(&snap2)?;
@@ -625,7 +632,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             fc_b.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
             drop(stream_b2);
             fc_b.kill()?;
-            node_b.hand_over(node_c, moving, &cells)?;
+            node_b.hand_over(node_c, moving)?;
             tap_b.deactivate()?;
             tap_c.activate(&host_cidr, GW_MAC)?;
 
@@ -806,7 +813,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             let kept = fc_src.persist_memory_for_migration(&snap)?;
             ensure!(kept.ephemeral && kept.cell == mem_cell.id, "oversized kept memory: {kept:?}");
             fc_src.kill()?;
-            src.hand_over(dst, moving, &[mem_cell])?;
+            src.hand_over(dst, moving)?;
 
             let uds_dst = uds("lmovr", "dst");
             let listen_dst = listen(&uds_dst, OVERSIZED_PORT)?;

@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Per-VM cgroup v2 leaf placement on Linux so `machined`'s embedded `cladefsd` TMO+zram governor
-//! can observe each Firecracker VM's PSI (`memory.pressure`) and proactively compress cold pages
-//! into zram via `memory.reclaim`.
+//! Per-VM cgroup v2 leaf placement on Linux, so that the memory governor of `machined`'s embedded
+//! `cladefsd` sees each Firecracker VM's own memory pressure (`memory.pressure`), by which it says
+//! how much cold memory it has the kernel move to zram (`cladefsd::governor::reclaim`).
 //!
-//! Each VM is placed in a leaf directory outside `machined`'s own cgroup (because `cladefsd`'s
-//! governor intentionally skips its own cgroup and ancestors) with `+memory` enabled and
+//! Each VM is placed in a leaf directory outside `machined`'s own cgroup (a VM in the daemon's
+//! cgroup has no pressure of its own, and adds nothing) with `+memory` enabled and
 //! `memory.swap.max` left unrestricted. Placement fails hard by default unless the operator
 //! explicitly opted into `allow_ungoverned_cgroup` (`--allow-ungoverned-cgroup`). On VM teardown
 //! the empty leaf directory is removed, and stale empty leaves from a previous crash are swept on
@@ -104,7 +104,7 @@ impl VmCgroup {
             }
             Err(err) => Err(format!(
                 "placing VM {machine_name:?} (pid {pid}) into cgroup {}: {err} \
-                 (pass --allow-ungoverned-cgroup to run without TMO+zram per-VM reclaim)",
+                 (pass --allow-ungoverned-cgroup to run without its cold memory moved to zram)",
                 base.display()
             )),
         }

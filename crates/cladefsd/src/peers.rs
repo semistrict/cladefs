@@ -1615,18 +1615,6 @@ impl Server {
         crate::migration::handover::read(&self.daemon, req).await.map(Response::new)
     }
 
-    async fn check_cell_handover_rpc(
-        &self,
-        request: Request<proto::CheckCellHandoverRequest>,
-    ) -> Result<Response<proto::CheckCellHandoverResponse>, Status> {
-        let req = request.into_inner();
-        if req.site != self.site {
-            return Err(Status::failed_precondition("different peer sites"));
-        }
-        crate::migration::handover::check(&self.daemon, req).await?;
-        Ok(Response::new(proto::CheckCellHandoverResponse {}))
-    }
-
     async fn read_guest_ram_rpc(
         &self,
         request: Request<proto::ReadGuestRamRequest>,
@@ -1761,8 +1749,6 @@ boxed_service! {
 
         rpc read_cell_tail(proto::ReadCellTailRequest)
             -> crate::migration::handover::Tail = read_cell_tail_rpc;
-        rpc check_cell_handover(proto::CheckCellHandoverRequest)
-            -> proto::CheckCellHandoverResponse = check_cell_handover_rpc;
         rpc read_guest_ram(proto::ReadGuestRamRequest)
             -> proto::ReadGuestRamResponse = read_guest_ram_rpc;
         rpc get_part(GetPartRequest) -> GetPartResponse = get_part_rpc;

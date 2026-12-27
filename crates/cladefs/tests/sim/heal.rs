@@ -12,7 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Ending, Publicness, is_loss_error, says_wal_held};
+use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::is_staging;
 use bucket_cell::layout::{CellId, Head, WalPeer};
@@ -306,20 +306,15 @@ impl ExecCtx {
         }
     }
 
-    /// Settles the hand-over cell `idx` is under, if any, trying a while; or finds it stranded.
+    /// Settles the hand-over cell `idx` is under, if any, trying a while.
     async fn settle_handing_healed(&mut self, idx: usize) {
         let healing = madsim::time::Instant::now();
         while let Err(why) = self.settle_handing(idx).await {
-            if healing.elapsed() >= HEALED_WITHIN {
-                assert!(
-                    self.stranded(idx, &why).await,
-                    "a hand-over settles not, healed ({why}): {:?}",
-                    self.model.cells[idx]
-                );
-                self.model.cells[idx].handing_stranded();
-                self.observer().milestone("handover_stranded");
-                break;
-            }
+            assert!(
+                healing.elapsed() < HEALED_WITHIN,
+                "a hand-over settles not, healed ({why}): {:?}",
+                self.model.cells[idx]
+            );
             madsim::time::sleep(AGAIN_AFTER).await;
         }
     }
@@ -333,7 +328,7 @@ impl ExecCtx {
         let head = self.head_healed(id).await;
         if cell.lost {
             // On its host's disk alone, which was lost: only the decommissioning of its host ends
-            // its head. Or its hand-over stranded, which its settling told.
+            // its head.
             return self.observer().milestone("final_ephemeral_lost");
         }
         let gone = head.as_ref().is_none_or(|head| head.deleted() || head.shredded);
@@ -360,30 +355,13 @@ impl ExecCtx {
         self.observer().milestone("final_cell_verified");
     }
 
-    /// Whether the hand-over of cell `idx`, which settles not for `why` though its target was asked
-    /// again and again with nothing failing, is stranded: accepted by a target whose disk, lost
-    /// since it began, held the only copy of what it was to install. Excused while board 19887 is
-    /// open.
-    async fn stranded(&self, idx: usize, why: &str) -> bool {
-        let cell = &self.model.cells[idx];
-        let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.cell };
-        let target_lost = cell.handing.as_ref().is_some_and(|handing| handing.target_lost);
-        let head = self.head_healed(id).await;
-        let decision = head.and_then(|head| head.transfer?.decision());
-        target_lost
-            && decision == Some(bucket_cell::layout::Decision::Accept)
-            && why.contains("No such file or directory")
-    }
-
     /// Holds an ephemeral cell against the model: on its host's disk alone.
     async fn verify_surviving_ephemeral(&mut self, idx: usize) {
         let cell = self.model.cells[idx].clone();
         let id = CellId { tenant: cell.tenant, id: cell.cell };
         let guest = match self.open_healed(idx).await {
             Ok(guest) => guest,
-            Err(_) if cell.maybe_deleted => {
-                return self.observer().milestone("final_cell_maybe_deleted");
-            }
+            Err(errno) if cell.maybe_deleted => return self.settle_half_deleted(idx, errno).await,
             Err(errno) => panic!(
                 "ephemeral cell opens not, healed ({errno:?}): {cell:?}, its head {:?}",
                 self.head_healed(id).await
@@ -391,6 +369,26 @@ impl ExecCtx {
         };
         self.verify_healed(idx, guest).await;
         self.observer().milestone("final_ephemeral_verified");
+        if cell.maybe_deleted {
+            self.observer().milestone("ephemeral_outlived_its_refused_deletion");
+        }
+    }
+
+    /// Has the deletion of ephemeral cell `idx`, once refused, done at last, as the cell opens not
+    /// (`errno`). A deletion ends the cell's head before it touches its directory: with its head
+    /// live, the cell is lost, which another deletion, asked first, would hide.
+    async fn settle_half_deleted(&mut self, idx: usize, errno: Errno) {
+        let cell = &self.model.cells[idx];
+        let id = CellId { tenant: cell.tenant, id: cell.cell };
+        let head = self.head_healed(id).await;
+        assert!(
+            head.as_ref().is_none_or(|head| head.deleted() || head.shredded),
+            "LOST CELL {id}: ephemeral, it opens not ({errno:?}), and its deletion, refused, never \
+             ended it: {cell:?}, its head {head:?}"
+        );
+        self.model.cells[idx].ending = Some(Ending::Delete);
+        self.settle_ending(idx).await;
+        self.observer().milestone("final_cell_maybe_deleted");
     }
 
     /// Reads all the model knows of cell `idx` through `guest`, and closes it.
@@ -672,29 +670,65 @@ impl ExecCtx {
         }
     }
 
-    /// Reads every version of cell `idx` the model knows is there.
+    /// Reads every version of cell `idx` that its manager was told of and its head names, once the
+    /// head names all it must.
     async fn verify_versions(&mut self, idx: usize) {
         let cell = self.model.cells[idx].clone();
         // A Memory cell's versions are opened by forking them, not by a reader.
         if cell.deleted || cell.maybe_deleted || cell.kind == super::SimCellKind::Memory {
             return;
         }
-        for version in cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped) {
+        let named = self.versions_named(&cell).await;
+        let told = |id: &u64| cell.versions.iter().any(|version| version.id == *id);
+        let pruned = |version: &VersionSnapshot| {
+            version.maybe_pruned.is_some() && !version.maybe_dropped && !named.contains(&version.id)
+        };
+        // The making that dropped it left a version, which its manager never heard of.
+        if cell.late_keeps.contains_key(&cell.owner)
+            && cell.versions.iter().any(pruned)
+            && !named.iter().all(told)
+        {
+            self.observer().milestone("told_version_dropped_late");
+        }
+        for version in cell.versions.iter().filter(|version| named.contains(&version.id)) {
             let healing = madsim::time::Instant::now();
             let reader = loop {
                 match self.open_version_on(cell.owner, idx, version).await {
-                    Ok(reader) => break reader,
+                    Ok(reader) => break Some(reader),
                     // Its bucket may hold a request for longer than an opening is given.
                     Err(Errno::ETIMEDOUT) if healing.elapsed() < HEALED_WITHIN => {}
-                    Err(errno) => panic!(
-                        "version {} of cell {} opens not, healed: {errno:?}",
-                        version.id, cell.cell
-                    ),
+                    Err(errno) => {
+                        // A drop that gave no answer may land only now.
+                        let named = self.versions_named(&cell).await;
+                        assert!(
+                            !named.contains(&version.id),
+                            "version {} of cell {} opens not, healed: {errno:?}; its head names \
+                             {named:?}",
+                            version.id,
+                            cell.cell
+                        );
+                        break None;
+                    }
                 }
             };
+            let Some(reader) = reader else { continue };
             let served = verify_live_reader(&self.cluster, reader, true).await;
             assert!(served, "a healed host died as a version was read");
             self.observer().milestone("final_version_verified");
         }
+    }
+
+    /// The versions that `cell`'s head names, which what became of the cell must explain.
+    async fn versions_named(&self, cell: &CellModel) -> Vec<u64> {
+        let head = self.head_healed(CellId { tenant: cell.tenant, id: cell.cell }).await;
+        let versions = head.map(|head| head.versions).unwrap_or_default();
+        let named: Vec<u64> = versions.iter().map(|version| version.id).collect();
+        if let Some(why) = cell.versions_unexplained(&named) {
+            panic!(
+                "cell {}'s head, healed: {why}: {versions:?}, of {:?}",
+                cell.cell, cell.versions
+            );
+        }
+        named
     }
 }

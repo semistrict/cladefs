@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-27-private-copies-page-a-fault",
+  "recorded_at": "2026-12-26T22:56:00Z",
+  "kind": "benchmark",
+  "title": "VMs' private copies of the shared cache on a full 6 GiB host: a page a fault, as the daemon gave it back",
+  "tags": [
+    "density",
+    "governor",
+    "reclaim",
+    "soak",
+    "zram"
+  ],
+  "source": {
+    "commit": "d71db9d8a",
+    "branch": "t3/review-swap-cold-memory-detection",
+    "dirty": false,
+    "board_task": 19891,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "ubu1",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 16,
+    "filesystem": "hotbed workspace, a Firecracker VM of 6 GiB with nested KVM",
+    "isolated_bench": false,
+    "build_config": "bazel --config=musl-x86_64"
+  },
+  "command": "CLADEFS_CELLS_MAX=32 CLADEFS_CELLS_HOLD_SECS=900 scripts/full-host-soak.sh",
+  "cases": [
+    {
+      "suite": "cells-per-host",
+      "name": "soak-6-gib-4-gib-zram",
+      "parameters": {
+        "host_mib": 5926,
+        "zram_mib": 4096,
+        "vms_at_most": 32,
+        "hold_s": 900,
+        "dax": true
+      },
+      "metrics": [
+        {
+          "name": "vm_private_copies_10_min",
+          "value": 742.0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "vm_private_memory_10_min",
+          "value": 5537.0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "available_10_min",
+          "value": 582.0,
+          "unit": "MiB",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "cache_mapped_by_vms_10_min",
+          "value": 593.0,
+          "unit": "MiB",
+          "direction": "informational"
+        }
+      ]
+    }
+  ],
+  "notes": "scripts/full-host-soak.sh is pull request 445's. Read from /proc/PID/smaps and status of every VM process each 30 s, the VMs still being started for the first two minutes. vm_private_copies: pages of the daemon's cache a VM process holds a private copy of, in memory (Anonymous of the memfd's mappings) and swapped out (VmSwap less the swap of the VMs' other mappings; Swap of those mappings counts the cache's own swapped pages too). vm_private_memory: RssAnon and VmSwap. Stopped after 11 minutes; its pair with main's daemon showed 50 MiB of copies."
+}
