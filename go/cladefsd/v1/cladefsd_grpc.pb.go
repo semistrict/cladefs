@@ -110,6 +110,7 @@ const (
 	Cladefsd_QuiesceCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/QuiesceCellHandover"
 	Cladefsd_StartCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
 	Cladefsd_ReceiveCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
+	Cladefsd_FinishCellHandover_FullMethodName  = "/cladefs.cladefsd.v1.Cladefsd/FinishCellHandover"
 	Cladefsd_AbortCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
 	Cladefsd_EndMemoryPostCopy_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
 	Cladefsd_DeleteCell_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
@@ -220,12 +221,19 @@ type CladefsdClient interface {
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
 	// On the destination, pull the local logs, sync, accept and install.
 	// Retry the same request after a restart or a lost reply. Start the VM only once
-	// this succeeded for each of its cells. Once it has, the source's copy of the cell is of
-	// no more use, and a persistent one's holds up the source's drain: have AbortCellHandover
-	// remove it.
+	// this succeeded for each of its cells. Once it has, end the move with FinishCellHandover on
+	// the source.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
-	// Resume the source only on success. Acceptance is irreversible: EEXIST says that the
-	// destination has the cell, and, of the source, that its old copy is gone.
+	// On the source, once the destination received the cell: removes the source's old copy, which
+	// is of no more use, and a persistent one's holds up the source's drain. Succeeds once the
+	// copy is gone, and again when retried. Otherwise it removes nothing: FAILED_PRECONDITION
+	// (EBUSY) if the destination has yet to receive the cell, ESTALE if the move was aborted, the
+	// cell moved again or was deleted since, or the host asked has another copy than the one this
+	// move left, as the destination has.
+	FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error)
+	// Cancels a move that the destination has not accepted. Resume the source only on success.
+	// Acceptance is irreversible: EEXIST says that the destination has the cell, and removes
+	// nothing. End such a move with FinishCellHandover.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -608,6 +616,16 @@ func (c *cladefsdClient) ReceiveCellHandover(ctx context.Context, in *ReceiveCel
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReceiveCellHandoverResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_ReceiveCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FinishCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_FinishCellHandover_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1112,12 +1130,19 @@ type CladefsdServer interface {
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
 	// On the destination, pull the local logs, sync, accept and install.
 	// Retry the same request after a restart or a lost reply. Start the VM only once
-	// this succeeded for each of its cells. Once it has, the source's copy of the cell is of
-	// no more use, and a persistent one's holds up the source's drain: have AbortCellHandover
-	// remove it.
+	// this succeeded for each of its cells. Once it has, end the move with FinishCellHandover on
+	// the source.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
-	// Resume the source only on success. Acceptance is irreversible: EEXIST says that the
-	// destination has the cell, and, of the source, that its old copy is gone.
+	// On the source, once the destination received the cell: removes the source's old copy, which
+	// is of no more use, and a persistent one's holds up the source's drain. Succeeds once the
+	// copy is gone, and again when retried. Otherwise it removes nothing: FAILED_PRECONDITION
+	// (EBUSY) if the destination has yet to receive the cell, ESTALE if the move was aborted, the
+	// cell moved again or was deleted since, or the host asked has another copy than the one this
+	// move left, as the destination has.
+	FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error)
+	// Cancels a move that the destination has not accepted. Resume the source only on success.
+	// Acceptance is irreversible: EEXIST says that the destination has the cell, and removes
+	// nothing. End such a move with FinishCellHandover.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -1400,6 +1425,9 @@ func (UnimplementedCladefsdServer) StartCellHandover(context.Context, *StartCell
 }
 func (UnimplementedCladefsdServer) ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReceiveCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishCellHandover not implemented")
 }
 func (UnimplementedCladefsdServer) AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortCellHandover not implemented")
@@ -1817,6 +1845,24 @@ func _Cladefsd_ReceiveCellHandover_Handler(srv interface{}, ctx context.Context,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).ReceiveCellHandover(ctx, req.(*ReceiveCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_FinishCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinishCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).FinishCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_FinishCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).FinishCellHandover(ctx, req.(*FinishCellHandoverRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2650,6 +2696,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReceiveCellHandover",
 			Handler:    _Cladefsd_ReceiveCellHandover_Handler,
+		},
+		{
+			MethodName: "FinishCellHandover",
+			Handler:    _Cladefsd_FinishCellHandover_Handler,
 		},
 		{
 			MethodName: "AbortCellHandover",

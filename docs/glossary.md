@@ -304,6 +304,7 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
 A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token.
 A hand-over is of one cell; a VM's cells move at the same time, by one each.
+Once the target has the cell, the source **finishes** the hand-over (`FinishCellHandover`), which removes its old copy; before that, it can only be **aborted** (`AbortCellHandover`), which leaves the cell at its source.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.

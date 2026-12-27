@@ -980,6 +980,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "final_ephemeral_lost",
         "handover_committed",
         "handover_aborted_half_dropped",
+        "handover_finished_too_soon",
         "version_made",
         "fork_created",
         "version_reader_pinned",
@@ -1979,8 +1980,8 @@ async fn started(source: u8, moving: CellMove) -> Result<CellMove, tonic::Status
 }
 
 /// Hands the cells of `moving` over from host `source` to host `target`, each call asked again as in
-/// [`answering`], and tells the source, which drops what it has left of them: what was answered, by
-/// its errno.
+/// [`answering`], and has the source remove what it has left of them: what was answered, by its
+/// errno.
 async fn handed_over(
     (source, target): (u8, u8),
     moving: CellMove,
@@ -1990,10 +1991,8 @@ async fn handed_over(
     let moving = &started(source, moving).await.map_err(errno)?;
     let receiving = || async move { moving.receive(&mut connect(target).await).await };
     answering(target, receiving).await.map_err(errno)?;
-    let telling = || async move { moving.abort(&mut connect(source).await).await };
-    let told = answering(source, telling).await.map(drop).map_err(errno);
-    assert_eq!(told, Err(Some(cladefs::Errno::EEXIST)), "the source doesn't know that it moved");
-    Ok(())
+    let finishing = || async move { moving.finish(&mut connect(source).await).await };
+    answering(source, finishing).await.map(drop).map_err(errno)
 }
 
 /// An ephemeral cell forked on host 1, `host`, of a version of a base there whose block it
@@ -2305,7 +2304,7 @@ async fn reserves_nothing_late(asked: u8, open: bool) {
 
 /// Board 19631, 19658: AbortCellHandover's answer holds whatever becomes of the hand-over it
 /// raced: a cell it says is kept is the source's for good, with what a guest commits there since,
-/// and one it says moved is the target's.
+/// and one it says moved is the target's, its source's copy removed or there still as it comes back.
 #[madsim::test]
 async fn an_abort_beside_its_hand_over_has_the_last_word() {
     use cladefs::Errno;
@@ -2325,7 +2324,7 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
         let starting =
             async move { started(source, migrating(source, target, child).await?).await };
         let moving = manager.spawn(starting).await.unwrap().unwrap();
-        let received = moving.clone();
+        let (received, finished) = (moving.clone(), moving.clone());
         let handing =
             manager.spawn(async move { received.receive(&mut connect(target).await).await });
         let wait = Duration::from_millis(madsim::rand::random::<u64>() % 3000);
@@ -2351,6 +2350,15 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
         let received = handed.is_ok() || handed.as_ref().is_err_and(lost);
         assert_eq!(received, moved, "round {round}: {handed:?} beside {aborted:?}");
         if moved {
+            if madsim::rand::random() {
+                let finishing = async move {
+                    let finished = &finished;
+                    let finishing =
+                        || async move { finished.finish(&mut connect(source).await).await };
+                    calling(source, finishing).await.map(drop)
+                };
+                assert_eq!(manager.spawn(finishing).await.unwrap(), Ok(()), "round {round}");
+            }
             (source, target) = (target, source);
         }
         let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();

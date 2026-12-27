@@ -5,9 +5,10 @@
 //! Hand-over of a cell, persistent or ephemeral: one plan, one cell, the same steps. The source
 //! [`start`]s it, which reserves the cell in the bucket. The target ([`receive`]) copies it to its
 //! own disk, syncs it, takes it by one write of the cell's head, and installs what it copied
-//! ([`stage`]), which a boot or the cell's next opening finishes if a crash cut it short. The kinds
-//! differ in what names whose the cell is ([`Mode`]), and in that a persistent one's own description
-//! gets its new token as it is installed.
+//! ([`stage`]), which a boot or the cell's next opening finishes if a crash cut it short. Then the
+//! source [`finish`]es it, which removes the copy it left; or, before the target took the cell, its
+//! [`abort`] cancels it. The kinds differ in what names whose the cell is ([`Mode`]), and in that a
+//! persistent one's own description gets its new token as it is installed.
 //!
 //! A VM's cells move at the same time, a plan each, which its manager keeps until each has ended.
 
@@ -362,7 +363,39 @@ pub(crate) async fn start(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     Ok(digest)
 }
 
-/// Ends the plan's hand-over, unless its target took the cell, and says where the cell is.
+/// Ends, on its source, the plan's hand-over once the target took the cell: removes the copy it left
+/// here, of which what the bucket lacks is the target's to upload. Answered once the copy is gone,
+/// asked again too. Refused, nothing removed: while the target has yet to take the cell (`EBUSY`);
+/// and for good (`ESTALE`) if the hand-over was aborted, if the cell moved on or was deleted since,
+/// or if what this host has of the cell is not what this hand-over left, which may be its one copy.
+pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
+    let p = Plan::decode(req.as_ref())?;
+    let b = daemon_bucket_on(d).map_err(errno)?;
+    // The cell may be on its way back here, by another plan.
+    let _taking = target::taking(d, p.cell).await;
+    let head = held(&b, p.cell).await?.head;
+    if !p.at_target(&head) {
+        let pending = head.transfer.as_ref().is_some_and(|transfer| transfer.group() == p.id);
+        return Err(match pending {
+            true => saying(Errno::EBUSY, "the target has yet to receive the cell".to_owned()),
+            false => stale(),
+        });
+    }
+    // The disk fails part way: the manager asks again.
+    if bucket_cell::buggify!(0.25) {
+        return Err(Status::unavailable("buggify: the target has the cell, its old copy stays"));
+    }
+    match p.mode {
+        Mode::Ephemeral { source_inc, .. } if source_inc != incarnation(d) => Err(stale()),
+        Mode::Ephemeral { .. } => remove_local_ephemeral(d, p.cell).await,
+        Mode::Persistent { source_token, .. } => {
+            d.drop_left(p.cell, source_token).await.map_err(errno)
+        }
+    }
+}
+
+/// Cancels the plan's hand-over, unless its target took the cell, and says where the cell is. It
+/// removes no copy of a cell that moved ([`finish`]).
 pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
@@ -375,7 +408,14 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     if ended == Some(Decision::Abort) {
         count(&COUNTS.taken_back, 1);
     } else if ended == Some(Decision::Accept) || p.at_target(&head) {
-        left_for_target(d, &p, &head).await?;
+        pre_copy::forget(d, p.cell, p.live).await?;
+        // On the target, the stage is the one copy of the cell if its install was cut short: kept,
+        // for the cell's next opening to install.
+        for stage in stage::of_cell(d, p.cell).await.map_err(failed)? {
+            if stage.id == p.id {
+                d.migrations.note_pending_install(stage);
+            }
+        }
         return Err(errno(Errno::EEXIST));
     } else if p.at_source(&head) {
         fence(d, &b, &p).await?;
@@ -387,31 +427,6 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     pre_copy::forget(d, p.cell, p.live).await?;
     stage::discard(d, p.cell, p.id).await.map_err(failed)?;
     d.migrations.note_aborted(p.id);
-    Ok(())
-}
-
-/// Clears up after a hand-over that was accepted, `head` the cell's. On its source, removes the copy
-/// it left: what the bucket lacks of that is the target's to upload. On its target, keeps the stage,
-/// the one copy of the cell if its install was cut short, for the cell's next opening to install.
-async fn left_for_target(d: &Arc<Daemon>, p: &Plan, head: &Head) -> Result<(), Status> {
-    pre_copy::forget(d, p.cell, p.live).await?;
-    for stage in stage::of_cell(d, p.cell).await.map_err(failed)? {
-        if stage.id == p.id {
-            d.migrations.note_pending_install(stage);
-        }
-    }
-    if head.ephemeral_owner.is_some_and(|owner| owner != incarnation(d)) {
-        remove_local_ephemeral(d, p.cell).await?;
-    }
-    if let Mode::Persistent { source_token, .. } = p.mode {
-        // The disk fails part way: the manager asks again.
-        if bucket_cell::buggify!(0.25) {
-            return Err(Status::unavailable(
-                "buggify: the target has the cell, its old copy stays",
-            ));
-        }
-        d.drop_left(p.cell, source_token).await.map_err(errno)?;
-    }
     Ok(())
 }
 

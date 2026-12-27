@@ -955,7 +955,7 @@ fn uploaded_extent_freed_seeds() -> Vec<Vec<u8>> {
 }
 
 /// Seeds focused on ephemeral live migration, aborts, decommission, and persistent cell handover
-/// (pre-copy / cancel / quiesce / receive / abort).
+/// (pre-copy / cancel / quiesce / receive / finish / abort).
 pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
     let mut out = Vec::new();
 

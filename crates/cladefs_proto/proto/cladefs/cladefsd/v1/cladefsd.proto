@@ -143,12 +143,19 @@ service Cladefsd {
   rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
   // On the destination, pull the local logs, sync, accept and install.
   // Retry the same request after a restart or a lost reply. Start the VM only once
-  // this succeeded for each of its cells. Once it has, the source's copy of the cell is of
-  // no more use, and a persistent one's holds up the source's drain: have AbortCellHandover
-  // remove it.
+  // this succeeded for each of its cells. Once it has, end the move with FinishCellHandover on
+  // the source.
   rpc ReceiveCellHandover(ReceiveCellHandoverRequest) returns (ReceiveCellHandoverResponse);
-  // Resume the source only on success. Acceptance is irreversible: EEXIST says that the
-  // destination has the cell, and, of the source, that its old copy is gone.
+  // On the source, once the destination received the cell: removes the source's old copy, which
+  // is of no more use, and a persistent one's holds up the source's drain. Succeeds once the
+  // copy is gone, and again when retried. Otherwise it removes nothing: FAILED_PRECONDITION
+  // (EBUSY) if the destination has yet to receive the cell, ESTALE if the move was aborted, the
+  // cell moved again or was deleted since, or the host asked has another copy than the one this
+  // move left, as the destination has.
+  rpc FinishCellHandover(FinishCellHandoverRequest) returns (FinishCellHandoverResponse);
+  // Cancels a move that the destination has not accepted. Resume the source only on success.
+  // Acceptance is irreversible: EEXIST says that the destination has the cell, and removes
+  // nothing. End such a move with FinishCellHandover.
   rpc AbortCellHandover(AbortCellHandoverRequest) returns (AbortCellHandoverResponse);
   // Revoke source access after completion or before resuming an aborted source.
   // On abort, stop the target first. Never resume both VMs.
@@ -1721,6 +1728,10 @@ message ReceiveCellHandoverResponse {
   uint64 transferred_bytes = 2; // payload pulled by this call
   uint64 reused_bytes = 3; // payload supplied by pre-copy during this call
 }
+message FinishCellHandoverRequest {
+  CellHandover plan = 1;
+}
+message FinishCellHandoverResponse {}
 message AbortCellHandoverRequest {
   CellHandover plan = 1;
 }

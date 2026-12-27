@@ -66,6 +66,7 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
     ("QuiesceCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     ("StartCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     ("ReceiveCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
+    ("FinishCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     ("AbortCellHandover", RpcCoverage::Simulated { op: "HandoverCell" }),
     ("DeleteCell", RpcCoverage::Simulated { op: "DeleteCell" }),
     ("DropCell", RpcCoverage::Simulated { op: "DropCell" }),

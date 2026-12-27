@@ -173,8 +173,12 @@ impl Daemon {
         self.control.call(async |client| moving.receive(client).await)
     }
 
-    /// Takes the cells of `moving` back; `EEXIST` if its target has them, and what this host has left
-    /// of them goes.
+    /// Removes what this host has left of the cells of `moving`, which its target has.
+    fn finish(&self, moving: &CellMove) -> Result<(), cladefs::Error> {
+        self.control.call(async |client| moving.finish(client).await).map(drop)
+    }
+
+    /// Takes the cells of `moving` back; `EEXIST` if its target has them.
     fn abort(&self, moving: &CellMove) -> Result<(), cladefs::Error> {
         self.control.call(async |client| moving.abort(client).await).map(drop)
     }
@@ -301,7 +305,9 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert!(received.reused_bytes > 0, "nothing of the live copy was used");
     let moved = source.abort(&moving).unwrap_err();
     assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "the source answers that it moved");
-    assert!(!here.exists(), "the source's cell directory goes once it knows");
+    assert!(here.exists(), "an abort removed the source's cell directory");
+    source.finish(&moving).unwrap();
+    assert!(!here.exists(), "the source's cell directory goes as the move is finished");
     assert!(there.exists(), "the target's cell directory is installed once handed over");
     let head = read_head(&bucket, child);
     assert!(!head.deleted(), "handed-over ephemeral head is live");
@@ -409,10 +415,9 @@ impl Forked {
     }
 
     /// Asserts that `moving` moved the cell, whose first `extents` read as written on the target, and
-    /// that the source, told, keeps nothing of it.
+    /// that the source, the move finished, keeps nothing of it.
     fn assert_moved(&self, moving: &CellMove, extents: u64) {
-        let moved = self.source.abort(moving).unwrap_err();
-        assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "{moved:#}");
+        self.source.finish(moving).unwrap();
         let owner = read_head(&self.bucket(), self.child).ephemeral_owner;
         assert_eq!(owner, Some(self.target.incarnation()));
         assert!(!self.here().exists(), "the source keeps nothing of a cell handed over");
@@ -552,7 +557,8 @@ fn a_source_asked_as_the_target_keeps_the_cell() {
 }
 
 /// A VM's cells move at the same time, each by a plan of its own. The source asked to take each back
-/// says that it moved, and keeps nothing of it: asked again too, as after an answer lost.
+/// says that it moved, and keeps nothing of it once the move is finished: asked again too, as after
+/// an answer lost.
 #[test]
 fn the_cells_of_a_vm_move_at_the_same_time() {
     let forked = forked(2);
@@ -571,6 +577,7 @@ fn the_cells_of_a_vm_move_at_the_same_time() {
                     let moved = forked.source.abort(&moving).unwrap_err();
                     let said = moved.errno();
                     assert_eq!(said, Some(cladefs::Errno::EEXIST), "asked {asked}: {moved:#}");
+                    forked.source.finish(&moving).unwrap();
                     let kept = (there(0, cell), there(1, cell));
                     assert_eq!(kept, (false, true), "asked {asked}: {cell}");
                 }
@@ -586,10 +593,11 @@ fn the_cells_of_a_vm_move_at_the_same_time() {
     }
 }
 
-/// A cell moved, came back, and was written to here. The abort of its first move, asked again as
-/// after an answer lost, takes nothing of it: it says that the cell is here, and removes no copy.
+/// A cell moved, came back, and was written to here. The end of its first move, asked again as after
+/// an answer lost, takes nothing of it: its abort says that the cell is here, and to finish it is
+/// refused.
 #[test]
-fn an_abort_asked_again_leaves_a_cell_that_came_back() {
+fn a_move_ended_again_leaves_a_cell_that_came_back() {
     use cladefs::Errno;
     let forked = forked(2);
     let (here, there) = (forked.source.incarnation(), forked.target.incarnation());
@@ -600,14 +608,15 @@ fn an_abort_asked_again_leaves_a_cell_that_came_back() {
     let mut back = CellMove::new(forked.child, (there, forked.peers[1][0].as_str()), here);
     forked.target.start(&mut back).unwrap();
     forked.source.receive(&back).unwrap();
-    let left = forked.target.abort(&back).unwrap_err();
-    assert_eq!(left.errno(), Some(Errno::EEXIST), "{left:#}");
+    forked.target.finish(&back).unwrap();
     let client = CellClient::connect_cell(&forked.source.vms, forked.child).unwrap();
     write(&client, ExtentId { cell: forked.child.id, sequence: 3 });
     drop(client);
 
     for asked in ["first", "again"] {
         forked.source.abort(&away).unwrap();
+        let refused = forked.source.finish(&away).unwrap_err();
+        assert_eq!(refused.errno(), Some(Errno::ESTALE), "asked {asked}: {refused:#}");
         let at = (forked.here().exists(), forked.there().exists());
         assert_eq!(at, (true, false), "asked {asked}");
         let late = forked.target.receive(&away).unwrap_err();

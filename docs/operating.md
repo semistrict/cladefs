@@ -730,11 +730,11 @@ A VM's memory cell, if it is ephemeral, moves as any other of its cells.
 2. **At cutover, once the VM has closed its cells:** `StartCellHandover(plan)` on the source reserves the cell for the target.
    An ephemeral cell needs no `QuiesceCellHandover`, which refuses it.
 3. `ReceiveCellHandover(plan, peer, digests)` on the target copies what it lacks, syncs it to its own disk and takes the cell, `digests` being what `StartCellHandover` returned.
-4. `AbortCellHandover(plan)` on the source ends the hand-over and says where the cell is.
-   Call it after a hand-over that succeeded too: it removes the source's copy of the cell.
+4. `FinishCellHandover(plan)` on the source, once the target received the cell, removes the source's copy of it.
+   To give the hand-over up before that, call `AbortCellHandover(plan)` on the source, which cancels it and says where the cell is.
 
-If one of a VM's cells can't move, abort its plan, and move those that did back by plans of their own.
-The aborts have removed the source's old copies of those by then, which would be in their way.
+If one of a VM's cells can't move, abort its plan.
+Finish the plans of those that did, and move them back by plans of their own.
 
 A host with a disk offline takes no cell: `PreCopyCellHandover` and `ReceiveCellHandover` fail with `EIO` there, as the disk may hold an older copy of it.
 Start `cladefsd` again once the disk is back, or taken out of its configuration.
@@ -749,10 +749,14 @@ What to do with each outcome:
 | `StartCellHandover` fails with `EBUSY` | On the source: open there still, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, then ask again; a cell left half promoted can't move. |
 | `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's, or this plan was aborted | Abort the other plan, then ask again, by a fresh plan if this one was aborted. |
 | `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | Undecided: the plan was aborted, or names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
-| `ReceiveCellHandover` succeeds | On the target | Open it there, and call `AbortCellHandover` on the source, which removes its copy. |
-| Any of these fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
+| `ReceiveCellHandover` succeeds | On the target | Open it there, and call `FinishCellHandover` on the source. |
+| `FinishCellHandover` succeeds | On the target, and the source's copy is gone | Nothing more: the move is over. |
+| `FinishCellHandover` fails with `EBUSY` | Undecided: the target has not received it; or on the target, the source's copy in use for a moment | Call `ReceiveCellHandover` until it succeeds, then ask again. |
+| `FinishCellHandover` fails with `ESTALE` | Moved again since or deleted, or this plan was aborted; or the call went to another host than the source | Go by the plan that moved it last: this one leaves alone what the host has of the cell. |
+| `FinishCellHandover` fails otherwise, or never answers | On the target, if `ReceiveCellHandover` had succeeded | Ask again. |
+| `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late hand-over can take it | Open it on the source, or move it by a fresh plan. |
-| `AbortCellHandover` fails with `EEXIST` | On the target | Open it there: the source's copy is removed. |
+| `AbortCellHandover` fails with `EEXIST` | On the target | Open it there, and call `FinishCellHandover` on the source: the abort removed nothing. |
 | `AbortCellHandover` fails with `ESTALE` | Moved again since, by another plan, or reserved by one | Go by the plan that moved it last: this one's abort leaves alone what the source has of the cell. |
 
 Go by the abort's answer on the source.
@@ -965,9 +969,9 @@ For **each VM**, use the following sequence.
    Record completion and stop this paused source VM.
    Other VMs can still be running or copying.
 8. Remove the source's old copies of the cells.
-   Call `AbortCellHandover` on the source with each cell's plan, until it answers `EEXIST`: the destination has the cell, and the copy is gone.
+   Call `FinishCellHandover` on the source with each cell's plan, until it succeeds: the copy is gone.
    A persistent cell's old copy may hold commits that the bucket lacks and only the destination uploads now: left there, it makes the source's drain fail.
-   Asked late, once the cell has moved on or come back, it removes nothing and answers `ESTALE`: a copy that is still there then goes with `DropCell`, which names no plan and must not be called once the cell is back.
+   Asked late, once the cell has moved on, come back or been deleted, it removes nothing and answers `ESTALE`: a copy that is still there then goes with `DropCell`, which names no plan and must not be called once the cell is back.
 
 After the last of the VMs it inventoried has left, the manager stops the source daemon with SIGTERM.
 The daemon exits cleanly if nothing it had answered for is on its disk alone.
@@ -985,7 +989,7 @@ To cancel before acceptance, stop the destination attempt, call `AbortCellHandov
 Once that succeeds, call `AbortCellHandover` on the destination to remove staged files.
 Revoke the RAM export, reopen the source cells and resume.
 Use a fresh plan for another move.
-An accepted cell cannot roll back: if another of the VM's can't move, move it back by a plan of its own, once `AbortCellHandover` with its first plan has removed the source's old copy.
+An accepted cell cannot roll back: if another of the VM's can't move, move it back by a plan of its own, once `FinishCellHandover` with its first plan has removed the source's old copy.
 If the outcome is ambiguous, leave the source paused.
 Never force-drop the WAL to unblock migration.
 

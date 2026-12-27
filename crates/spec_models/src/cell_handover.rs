@@ -4,6 +4,7 @@
 
 //! The hand-over of a cell to another host: its source gives it up at a commit, closed, and its
 //! target copies it, syncs the copy, takes the cell by one write of its head, and installs the copy.
+//! Its source removes the copy it left once the hand-over is finished.
 //! A hand-over is of one cell, and shares nothing with another's, so that one cell is all there is to
 //! model of a VM's.
 
@@ -29,6 +30,8 @@ pub enum Rule {
     Accepted,
     /// A cell that is the target's opens there once its stage is installed.
     Staged,
+    /// The source removes its copy only of a cell that is the target's.
+    Finished,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -74,6 +77,8 @@ pub struct State {
     pub installed: bool,
     /// Opened on the target.
     pub opened: bool,
+    /// The source removed its copy.
+    pub finished: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -90,6 +95,7 @@ pub enum Action {
     Restart,
     Install,
     Open,
+    Finish,
 }
 
 impl State {
@@ -113,6 +119,11 @@ impl State {
     pub fn opens_whole(&self) -> bool {
         !self.opened || self.installed
     }
+
+    /// The source has the cell for as long as it is its own.
+    pub fn kept(&self) -> bool {
+        !self.finished || self.phase == Phase::Accepted
+    }
 }
 
 impl Model for CellHandoverModel {
@@ -129,6 +140,7 @@ impl Model for CellHandoverModel {
                 synced: false,
                 installed: false,
                 opened: false,
+                finished: false,
             })
             .collect()
     }
@@ -176,6 +188,10 @@ impl Model for CellHandoverModel {
         if !self.on(Rule::Accepted) || s.phase == Phase::Accepted {
             actions.push(Action::Install);
         }
+        let begun = !matches!(s.phase, Phase::Running | Phase::Quiesced);
+        if begun && (!self.on(Rule::Finished) || s.phase == Phase::Accepted) {
+            actions.push(Action::Finish);
+        }
         actions.push(Action::Restart);
     }
 
@@ -196,6 +212,7 @@ impl Model for CellHandoverModel {
             Action::Restart => {}
             Action::Install => s.installed = true,
             Action::Open => s.opened = true,
+            Action::Finish => s.finished = true,
         }
         Some(s)
     }
@@ -206,6 +223,7 @@ impl Model for CellHandoverModel {
             Property::always("Durable", |_, s: &State| s.durable()),
             Property::always("Exclusive", |_, s: &State| s.exclusive()),
             Property::always("OpensWhole", |_, s: &State| s.opens_whole()),
+            Property::always("Kept", |_, s: &State| s.kept()),
         ]
     }
 }
@@ -218,6 +236,7 @@ pub fn run_all(threads: usize) {
         ("cell-handover/NoAccepted", Rule::Accepted, "Exclusive", |_, s| s.exclusive()),
         ("cell-handover/NoCommit", Rule::Commit, "Continuity", |_, s| s.continuity()),
         ("cell-handover/NoComplete", Rule::Complete, "Durable", |_, s| s.durable()),
+        ("cell-handover/NoFinished", Rule::Finished, "Kept", |_, s| s.kept()),
         ("cell-handover/NoRecheck", Rule::Recheck, "Durable", |_, s| s.durable()),
         ("cell-handover/NoSerial", Rule::Serial, "Durable", |_, s| s.durable()),
         ("cell-handover/NoStaged", Rule::Staged, "OpensWhole", |_, s| s.opens_whole()),
@@ -233,6 +252,8 @@ pub fn run_all(threads: usize) {
         ("cell-handover/ReachesAdvance", "ReachesAdvance", |_, s| {
             s.phase == Phase::Accepted && s.recovered == 2
         }),
+        // Before the target installed its copy, too, which is on its disk by then.
+        ("cell-handover/ReachesFinish", "ReachesFinish", |_, s| s.finished && !s.installed),
         ("cell-handover/ReachesOpening", "ReachesOpening", |_, s| s.opened),
         ("cell-handover/ReachesStaleStage", "ReachesStaleStage", |_, s| {
             s.phase == Phase::Reserved && s.copied == CopyState::Stale

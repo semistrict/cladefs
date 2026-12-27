@@ -30,18 +30,20 @@ use super::rpc::{
 use super::tape;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
+use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover,
     CreateCellRequest, DecommissionHostRequest, DeleteCellRequest, DiskPlacementMode,
-    DropCellRequest, DropVersionsRequest, ForgetTenantKeysRequest, GetCellDiskUsageRequest,
-    GetCountersRequest, GetStatsRequest, GetTenantDiskRequest, GrantRequest, HandoverCell,
-    ListCellsRequest, ListDisksRequest, ListEphemeralHostsRequest, ListVersionsRequest,
-    MakePublicRequest, MakeVersionRequest, PlaceCellRequest, PreCopyCellHandoverRequest,
-    QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest, RevokeRequest,
-    SetDiskLimitRequest, SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest,
-    SetTenantInFlightRequest, ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest,
-    StartCellHandoverRequest, StatCellRequest, SyncCellRequest, WarmVersionRequest,
+    DropCellRequest, DropVersionsRequest, FinishCellHandoverRequest, ForgetTenantKeysRequest,
+    GetCellDiskUsageRequest, GetCountersRequest, GetStatsRequest, GetTenantDiskRequest,
+    GrantRequest, HandoverCell, ListCellsRequest, ListDisksRequest, ListEphemeralHostsRequest,
+    ListVersionsRequest, MakePublicRequest, MakeVersionRequest, PlaceCellRequest,
+    PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
+    ResizeCellRequest, RevokeRequest, SetDiskLimitRequest, SetDiskWeightRequest,
+    SetMemoryLimitRequest, SetMemoryWeightRequest, SetTenantInFlightRequest, ShareVersionRequest,
+    ShredCellRequest, ShrinkMemoryRequest, StartCellHandoverRequest, StatCellRequest,
+    SyncCellRequest, WarmVersionRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::{CellId, Errno, ExtentId};
@@ -2961,6 +2963,16 @@ impl ExecCtx {
         self.model.cells[idx].handing_started(digests.clone());
 
         if action == HandoverAction::StartAndAbort {
+            // Finished before its target has it, the source would lose the one copy of the cell.
+            let finishing = FinishCellHandoverRequest { plan: Some(plan.clone()) };
+            match self.ask(src_cli.finish_cell_handover(finishing)).await {
+                Ok(_) => panic!("finished, never received: {:?}", self.model.cells[idx]),
+                Err(Some(status)) if errno(&status) == Some(Errno::EBUSY) => {
+                    self.observer().milestone("handover_finished_too_soon");
+                }
+                // Failed or unanswered, as any call.
+                Err(_) => {}
+            }
             let aborting = AbortCellHandoverRequest { plan: Some(plan) };
             return match self.answer(src_cli.abort_cell_handover(aborting)).await {
                 Ok(_) => {
@@ -3007,9 +3019,15 @@ impl ExecCtx {
         if !ephemeral {
             self.model.cells[idx].copy_in_doubt(source);
         }
-        match self.ask(cli.abort_cell_handover(AbortCellHandoverRequest { plan })).await {
-            Ok(_) => panic!("taken back, once its target had it: {:?}", self.model.cells[idx]),
-            Err(Some(st)) if st.code() == tonic::Code::AlreadyExists => {
+        // An abort that comes too late takes nothing back.
+        if madsim::rand::random() {
+            let aborting = AbortCellHandoverRequest { plan: plan.clone() };
+            if self.ask(cli.abort_cell_handover(aborting)).await.is_ok() {
+                panic!("taken back, once its target had it: {:?}", self.model.cells[idx]);
+            }
+        }
+        match self.ask(cli.finish_cell_handover(FinishCellHandoverRequest { plan })).await {
+            Ok(_) => {
                 // Nor its directory, of a removal cut short: that is in the cell's way back.
                 let left = cells_on(self.cluster.host_node(source));
                 assert!(!left.contains(&id), "host {source} kept its copy of {id}");

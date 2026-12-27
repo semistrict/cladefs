@@ -188,12 +188,9 @@ RUN apk add --no-cache e2fsprogs util-linux
                 to.ctrl
                     .call(async |c| moving.receive(c).await)
                     .with_context(|| format!("taking {cell:?}"))?;
-                // Its source has none left to take back, and drops what it has of it.
-                let kept = self.ctrl.call(async |c| moving.abort(c).await);
-                ensure!(
-                    kept.as_ref().is_err_and(|err| err.errno() == Some(cladefs::Errno::EEXIST)),
-                    "{cell:?}, moved, is its source's still: {kept:?}"
-                );
+                self.ctrl
+                    .call(async |c| moving.finish(c).await)
+                    .with_context(|| format!("removing what {cell:?} left at its source"))?;
                 let cladefs::CellId { tenant, id } = cell;
                 let stat = to
                     .ctrl

@@ -62,7 +62,8 @@ pub enum StaleAsk {
 }
 
 /// Cell handover actions (`AllowCellPreCopy`, `PreCopyCellHandover`,
-/// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `AbortCellHandover`).
+/// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `FinishCellHandover`,
+/// `AbortCellHandover`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandoverAction {
     PreCopyAndCommit,
@@ -209,7 +210,7 @@ pub enum Op {
         inc_idx: u8,
     },
 
-    // --- Cell handover, of either kind (pre-copy / quiesce / receive / abort) ---
+    // --- Cell handover, of either kind (pre-copy / quiesce / receive / finish / abort) ---
     HandoverCell {
         cell_idx: u8,
         target_host: u8,

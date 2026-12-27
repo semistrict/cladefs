@@ -852,7 +852,7 @@ pub(super) async fn left(
     let ending = async move { serving().await.ram_exports().end(&vm, &ticket).unwrap() };
     source.spawn(ending).await.unwrap();
     for plan in plans {
-        assert_eq!(abort_of(mgr, plan, from).await, Err(Some(cladefs::Errno::EEXIST)));
+        finish_of(mgr, plan, from).await.unwrap();
     }
 }
 
@@ -1881,8 +1881,7 @@ async fn moved_by(
     received(mgr, &receiving, target).await.unwrap();
 }
 
-/// What host `host` answers the abort of `plan`, asked again while a seed has it fail to remove the
-/// copy that it is the source of, as a manager does.
+/// What host `host` answers the abort of `plan`.
 pub(super) async fn abort_of(
     mgr: &madsim::runtime::NodeHandle,
     plan: &CellHandover,
@@ -1890,10 +1889,23 @@ pub(super) async fn abort_of(
 ) -> Result<(), Option<cladefs::Errno>> {
     use cladefs::cladefsd::control::{errno, proto::AbortCellHandoverRequest};
     let aborting = AbortCellHandoverRequest { plan: Some(plan.clone()) };
+    let answer = mgr.spawn(async move { connect(host).await.abort_cell_handover(aborting).await });
+    answer.await.unwrap().map(drop).map_err(|status| errno(&status))
+}
+
+/// What host `host` answers the finishing of `plan`, asked again while a seed has it fail to remove
+/// the copy, as a manager does.
+async fn finish_of(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    host: u8,
+) -> Result<(), Option<cladefs::Errno>> {
+    use cladefs::cladefsd::control::{errno, proto::FinishCellHandoverRequest};
+    let finishing = FinishCellHandoverRequest { plan: Some(plan.clone()) };
     let answer = mgr.spawn(async move {
         let mut asked = connect(host).await;
         loop {
-            match asked.abort_cell_handover(aborting.clone()).await {
+            match asked.finish_cell_handover(finishing.clone()).await {
                 Err(status) if status.message().contains("its old copy stays") => {}
                 answer => return answer,
             }
@@ -1918,46 +1930,64 @@ async fn an_abort_says_that_a_persistent_cell_moved_on() {
     for asked in ["first", "again"] {
         let answer = abort_of(&mgr, &first, 1).await;
         assert_eq!(answer, Err(Some(cladefs::Errno::ESTALE)), "asked {asked}");
+        // Nor is there what the first left, to say that it is gone.
+        let answer = finish_of(&mgr, &first, 1).await;
+        assert_eq!(answer, Err(Some(cladefs::Errno::ESTALE)), "asked {asked}");
     }
 }
 
-// An abort once the target has the cell removes the source's copy, and no other: not the target's
-// own, which has a commit that the bucket lacks, nor, asked late, the one that the cell came back
-// with, a guest at it.
+// Finishing a move removes the copy it left at its source, of either kind, and no other: not the one
+// copy of a cell not received yet, nor the target's own, which has a commit that the bucket lacks,
+// nor, asked late, the one that the cell came back with, a guest at it. An abort removes none.
 #[madsim::test]
-async fn an_abort_removes_only_the_copy_its_move_left() {
+async fn finishing_a_move_removes_only_the_copy_it_left() {
+    use cladefs::Errno;
     let moving = both_kinds_moving().await;
     let mgr = &moving.mgr;
-    let (cell, sequence) = moving.persistent;
-    let first = moving.moves[0].plan.clone().unwrap();
-    received(mgr, &moving.moves[0], 2).await.unwrap();
-    let copies = [&moving.roots[0], &moving.roots[1]].map(|root| final_cell_path(root, cell));
-    let has = |host: usize| {
-        let copy = copies[host].clone();
+    let has = |host: usize, cell: CellId| {
+        let copy = final_cell_path(&moving.roots[host], cell.id);
         let asking = async move { host_fs::aio::exists(&copy).await.unwrap() };
-        moving.nodes[host].spawn(asking)
+        let asked = moving.nodes[host].spawn(asking);
+        async { asked.await.unwrap() }
     };
-    for host in [2, 1, 2, 1] {
-        // Nor if a control plane cut off since, placing the cell late where it was, has the target
-        // take its copy for the one it was of.
-        let late = PlaceCellRequest { tenant: 0, cell, token: 10, require_fsync: None };
-        let late = mgr.spawn(async move { connect(2).await.place_cell(late).await });
-        let refused = late.await.unwrap().unwrap_err();
-        assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(cladefs::Errno::ESTALE));
-        assert_eq!(abort_of(mgr, &first, host).await, Err(Some(cladefs::Errno::EEXIST)));
-        assert!(has(1).await.unwrap(), "the target's copy went, asked of host {host}");
+    for (id, receiving) in moving.cells().into_iter().zip(&moving.moves) {
+        let plan = receiving.plan.as_ref().unwrap();
+        assert_eq!(finish_of(mgr, plan, 1).await, Err(Some(Errno::EBUSY)), "{id}, not received");
+        received(mgr, receiving, 2).await.unwrap();
+        for host in [2, 1] {
+            assert_eq!(abort_of(mgr, plan, host).await, Err(Some(Errno::EEXIST)), "{id}");
+        }
+        assert!(has(0, id).await, "{id}: its abort, or its finishing too soon, removed the copy");
+        for (host, answer) in
+            [(2, Err(Some(Errno::ESTALE))), (1, Ok(())), (2, Err(Some(Errno::ESTALE))), (1, Ok(()))]
+        {
+            assert_eq!(finish_of(mgr, plan, host).await, answer, "{id}, asked of host {host}");
+            assert!(has(1, id).await, "{id}: the target's copy went, asked of host {host}");
+        }
+        assert!(!has(0, id).await, "{id}: the source kept its copy");
     }
-    assert!(!has(0).await.unwrap(), "the source kept its copy");
+
+    let (cell, sequence) = moving.persistent;
+    let id = CellId { tenant: 0, id: cell };
+    let first = moving.moves[0].plan.as_ref().unwrap();
+    // A control plane cut off since places the cell late where it was: the target does not take its
+    // copy for the one the move left.
+    let late = PlaceCellRequest { tenant: 0, cell, token: 10, require_fsync: None };
+    let late = mgr.spawn(async move { connect(2).await.place_cell(late).await });
+    let refused = late.await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::ESTALE));
+    assert_eq!(finish_of(mgr, first, 2).await, Err(Some(Errno::ESTALE)));
+    assert!(has(1, id).await, "the target's copy, placed late, went");
 
     moved_by(mgr, &placing(0x68, cell, (12, 14)), (2, 1)).await;
     let opening = async move {
         let guest = guest().await;
-        guest.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+        guest.open_cell(id).await.unwrap();
         guest
     };
     let back = moving.nodes[0].spawn(opening).await.unwrap();
-    assert_eq!(abort_of(mgr, &first, 1).await, Err(Some(cladefs::Errno::ESTALE)));
-    assert!(has(0).await.unwrap(), "a late abort removed the cell that came back");
+    assert_eq!(finish_of(mgr, first, 1).await, Err(Some(Errno::ESTALE)));
+    assert!(has(0, id).await, "finished late, a move removed the cell that came back");
     moving.nodes[0].spawn(async move { back.close() }).await.unwrap();
     verify_persistent_cell(&moving.nodes[0], cell, sequence).await;
 }
@@ -2265,6 +2295,8 @@ async fn installs_what_the_build_before_took(meanwhile: Meanwhile) {
             for receiving in &moving.moves {
                 let answer = abort_of(&moving.mgr, receiving.plan.as_ref().unwrap(), 1).await;
                 assert_eq!(answer, Err(Some(cladefs::Errno::EEXIST)));
+                let answer = finish_of(&moving.mgr, receiving.plan.as_ref().unwrap(), 1).await;
+                assert_eq!(answer, Err(Some(cladefs::Errno::EBUSY)), "not the target's yet");
             }
         }
         Meanwhile::AskedWithoutTheStage => {
@@ -2424,6 +2456,9 @@ async fn a_vm_goes_back_whole(stuck: usize) {
         assert_eq!(answers[i].is_err(), i == stuck, "{:?}", answers[i]);
         let answer = abort_of(mgr, receiving.plan.as_ref().unwrap(), 1).await;
         assert_eq!(answer, expected[usize::from(i != stuck)]);
+        if i != stuck {
+            finish_of(mgr, receiving.plan.as_ref().unwrap(), 1).await.unwrap();
+        }
     }
     let ((persistent, sequence), (parent, ephemeral)) = (moving.persistent, moving.ephemeral);
     let back = if stuck == 0 {

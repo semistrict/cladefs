@@ -13,7 +13,7 @@
 //! 2. `fuzz_peer_wal`: distributed Peer WAL (`Fsync::Wal`, drains, handoffs, crashes, double loss,
 //!    cross-AZ, 96 KiB multi-part under bucket BlackHole).
 //! 3. `fuzz_ephemeral_and_handover`: ephemeral cells, live migration, host decommission,
-//!    and persistent cell handover (pre-copy / cancel / quiesce / receive / abort).
+//!    and persistent cell handover (pre-copy / cancel / quiesce / receive / finish / abort).
 //! 4. `fuzz_gc_forks_and_cleanup`: versions, cross-host/cross-tenant forks, pinned `VersionReader`s,
 //!    writer inline cleanup, `cladefs-gc` collector passes (including dying collector), and shred.
 

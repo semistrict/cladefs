@@ -85,8 +85,15 @@ impl CellMove {
         target.receive_cell_handover(self.0.clone()).await
     }
 
-    /// Has the source take the cell back: `EEXIST` if the target has it, the source's copy of it then
-    /// removed.
+    /// Has the source remove the copy it left, the target having the cell since [`CellMove::receive`].
+    pub async fn finish(
+        &self,
+        source: &mut CladefsdClient<Channel>,
+    ) -> Result<Response<FinishCellHandoverResponse>, Status> {
+        source.finish_cell_handover(FinishCellHandoverRequest { plan: self.0.plan.clone() }).await
+    }
+
+    /// Has the source take the cell back, the move cancelled: `EEXIST` if the target has it.
     pub async fn abort(
         &self,
         source: &mut CladefsdClient<Channel>,
