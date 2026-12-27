@@ -3681,6 +3681,11 @@ mod tests {
             let options = Options { max_extent_blocks: 8 };
             let holder = DeviceHolder::new(FakeDevice::new(1 << 14, BS as u32));
             let mut bd = BlockDevice::open(holder, options).unwrap();
+            let reopened = |bd: Arc<BlockDevice>| {
+                let next = bd.device().take_when_dropped();
+                drop(bd);
+                BlockDevice::open(block_on(next), options).unwrap()
+            };
             let mut written = std::collections::BTreeSet::new();
             let check = |bd: &BlockDevice, written: &std::collections::BTreeSet<u64>, all_read| {
                 let around = written.iter().flat_map(|&at| [at..at + 1, at.saturating_sub(1)..at]);
@@ -3707,9 +3712,16 @@ mod tests {
                 }
                 bd.flush().unwrap();
                 check(&bd, &written, false)?;
-                let next = bd.device().take_when_dropped();
-                drop(bd);
-                bd = BlockDevice::open(block_on(next), options).unwrap();
+                bd = reopened(bd);
+                check(&bd, &written, false)?;
+                // A block the journal holds is read without the nodes over it: a discard of one
+                // stored, not of those `written`, folds the journal into them.
+                let spare = (0..).find(|block| !written.contains(block)).unwrap() * BS;
+                bd.write(spare, &[1; BS as usize]).unwrap();
+                bd.flush().unwrap();
+                bd.discard(spare, BS).unwrap();
+                bd.flush().unwrap();
+                bd = reopened(bd);
                 check(&bd, &written, false)?;
                 for &block in &written {
                     bd.read(block * BS, &mut [0; BS as usize]).unwrap();
