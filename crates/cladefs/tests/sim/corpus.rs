@@ -677,7 +677,6 @@ pub struct Aimed {
 /// The schedules that [`super::replay_corpus_and_report`] holds to what they are for.
 pub fn aimed_seeds() -> Vec<Aimed> {
     let mut out = left_log_seeds();
-    out.extend(unanswered_forced_take_seeds());
     out.extend(refused_forced_take_seeds());
     out.extend(peer_wal_gone_seeds());
     out
@@ -691,8 +690,9 @@ pub struct Sought {
     pub reaches: &'static [&'static str],
 }
 
-pub fn sought() -> [Sought; 4] {
+pub fn sought() -> [Sought; 5] {
     [
+        Sought { schedule: unanswered_forced_take, reaches: &["wal_dropped_by_a_dying_daemon"] },
         Sought {
             schedule: handed_over_from_a_lost_disk,
             reaches: &["handover_committed", "synced_beside_a_left_log"],
@@ -815,8 +815,9 @@ fn left_log_seeds() -> Vec<Aimed> {
 }
 
 /// A take told to drop the Peer WAL whose host dies of a crash cut, before it answers and at any
-/// point of it (board 20040): the WAL may be gone, though nobody was told so.
-fn unanswered_forced_take_seeds() -> Vec<Aimed> {
+/// point of it (board 20040), sought for one past its change of the head: the WAL may be gone,
+/// though nobody was told so.
+fn unanswered_forced_take(seed: u64) -> Vec<u8> {
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
     let ops = vec![
@@ -840,14 +841,7 @@ fn unanswered_forced_take_seeds() -> Vec<Aimed> {
         Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: true },
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
     ];
-    // Each cuts the take short past its change of the head.
-    let seeds = [9, 18, 44, 73, 176, 270].into_iter();
-    seeds
-        .map(|seed| Aimed {
-            tape: tape::encode_schedule(&base_schedule(seed, cfg, ops.clone())),
-            reaches: &["wal_dropped_by_a_dying_daemon"],
-        })
-        .collect()
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// A take told to drop the Peer WAL, refused as its host's disk fails: before it changes the head,
