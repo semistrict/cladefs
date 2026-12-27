@@ -66,8 +66,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: release-${{ matrix.musl }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
       - name: Build static musl cladefsd, cladefsctl, machined, and firecracker
         run: >-
           bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
@@ -138,8 +140,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: release-machined-darwin-arm64
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
       - name: Build machined
         run: |
           set -euo pipefail
@@ -172,8 +176,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: release-gc-collector
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
       - name: Build and pack the collector
         run: |
           set -euo pipefail
