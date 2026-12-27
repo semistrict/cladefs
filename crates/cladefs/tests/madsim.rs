@@ -2126,7 +2126,10 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
             committing(source, round).await.unwrap();
         }
         let handed = handing.await.unwrap();
-        assert_eq!(handed.is_ok(), moved, "round {round}: {handed:?} beside {aborted:?}");
+        // It may have the cell and its answer be lost, never the other way around.
+        let lost = |status: &tonic::Status| status.message().contains("its answer lost");
+        let received = handed.is_ok() || handed.as_ref().is_err_and(lost);
+        assert_eq!(received, moved, "round {round}: {handed:?} beside {aborted:?}");
         if moved {
             (source, target) = (target, source);
         }
