@@ -19,9 +19,10 @@
 #   read-only so faster subsets (`unit`, `scripts`) cannot lock out madsim/shuttle crates.
 #   `--repo_contents_cache=` disables Bazel 9's multi-GiB unpacked `contents/` directory so only
 #   compact compressed archives are cached.
-# - Shared remote cache (Cloudflare R2 via `remote-cache-url` + `remote-cache-token`, or Hotbed's
-#   worker-level REAPI cache): when configured, Bazel streams action results and CAS blobs directly
-#   with `--remote_download_toplevel`, skipping per-job `bazel-disk-v3-*` tarballs and their
+# - Shared remote cache (Cloudflare R2 S3 API via a local loopback SigV4 proxy in `r2-proxy.mjs`,
+#   or Hotbed's worker-level REAPI cache): when configured, Bazel streams action results and CAS
+#   blobs directly with `--remote_download_toplevel` (up to 5 GiB per blob, avoiding Cloudflare
+#   Workers' 100 MiB request body cap), skipping per-job `bazel-disk-v3-*` tarballs and their
 #   768 MiB pruning cap so all PRs and `main` share full builds without GitHub's 10 GiB LRU churn.
 # - Disk cache (`bazel-disk-v3-*`) is the fallback when no `--remote_cache` is active (e.g. fork
 #   PRs without secrets), scoped strictly to `inputs.cache-key` and skipped for `scripts` (which
@@ -34,12 +35,20 @@ inputs:
     description: Key prefix for the Bazel disk cache
     required: false
     default: bazel
-  remote-cache-url:
-    description: Optional HTTPS Bazel remote cache URL (e.g. Cloudflare R2 Worker)
+  r2-endpoint:
+    description: Optional Cloudflare R2 S3 endpoint URL (https://<account>.r2.cloudflarestorage.com)
     required: false
     default: ''
-  remote-cache-token:
-    description: Optional Bearer token for the HTTPS Bazel remote cache
+  r2-bucket:
+    description: Optional Cloudflare R2 bucket name for the Bazel remote cache
+    required: false
+    default: ''
+  r2-access-key-id:
+    description: Optional bucket-scoped R2 S3 Access Key ID
+    required: false
+    default: ''
+  r2-secret-access-key:
+    description: Optional bucket-scoped R2 S3 Secret Access Key
     required: false
     default: ''
   save-cache:
@@ -56,8 +65,10 @@ runs:
       env:
         CACHE_KEY: ${{ inputs.cache-key }}
         RUNNER_OS: ${{ runner.os }}
-        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
-        REMOTE_CACHE_TOKEN: ${{ inputs.remote-cache-token }}
+        R2_ENDPOINT: ${{ inputs.r2-endpoint }}
+        R2_BUCKET: ${{ inputs.r2-bucket }}
+        R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
         SAVE_CACHE: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
@@ -96,7 +107,9 @@ runs:
           fi
         done
         use_r2_cache=false
-        if [[ $query_only != true && $has_worker_remote_cache != true && -n $REMOTE_CACHE_URL && -n $REMOTE_CACHE_TOKEN ]]; then
+        if [[ $query_only != true && $has_worker_remote_cache != true \
+              && -n $R2_ENDPOINT && -n $R2_BUCKET \
+              && -n $R2_ACCESS_KEY_ID && -n $R2_SECRET_ACCESS_KEY ]]; then
           use_r2_cache=true
         fi
         echo "use-r2-cache=$use_r2_cache" >> "$GITHUB_OUTPUT"
@@ -182,8 +195,10 @@ runs:
       env:
         USE_DISK_CACHE: ${{ steps.cache-meta.outputs.use-disk-cache }}
         USE_R2_CACHE: ${{ steps.cache-meta.outputs.use-r2-cache }}
-        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
-        REMOTE_CACHE_TOKEN: ${{ inputs.remote-cache-token }}
+        R2_ENDPOINT: ${{ inputs.r2-endpoint }}
+        R2_BUCKET: ${{ inputs.r2-bucket }}
+        R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
       run: |
         set -euo pipefail
         # Pin BAZELISK_HOME to the actions/cache path (~/.cache/bazelisk) so Bazelisk does not
@@ -202,25 +217,47 @@ runs:
         # A stale manifest makes every clean job splice again. Cargo metadata
         # downloads its own crates even on a Bazel repository cache hit (board 18004).
         # Regenerate locally with `bazel query @crates//:all` for workspace changes.
-        touch "$HOME/.bazelrc"
-        chmod 600 "$HOME/.bazelrc"
         cat >> "$HOME/.bazelrc" <<EOF
         common --lockfile_mode=error
         common --repository_cache=$HOME/.cache/cladefs-bazel/repo
         common --repo_contents_cache=
         EOF
         if [[ $USE_R2_CACHE == true ]]; then
+          proxy_dir="$HOME/.cache/cladefs-bazel"
+          proxy_ready="$proxy_dir/r2-proxy.url"
+          proxy_pid="$proxy_dir/r2-proxy.pid"
+          proxy_log="$proxy_dir/r2-proxy.log"
+          rm -f "$proxy_ready" "$proxy_pid"
+          nohup node "$GITHUB_ACTION_PATH/r2-proxy.mjs" \
+            --ready-file "$proxy_ready" --pid-file "$proxy_pid" \
+            >"$proxy_log" 2>&1 </dev/null &
+          bg_pid=$!
+          proxy_url=""
+          for _ in $(seq 1 300); do
+            if [[ -s $proxy_ready ]]; then
+              proxy_url=$(cat "$proxy_ready")
+              break
+            fi
+            if ! kill -0 "$bg_pid" 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [[ -z $proxy_url ]]; then
+            echo "bazel: r2-proxy failed to start (pid $bg_pid alive=$(kill -0 "$bg_pid" 2>/dev/null && echo yes || echo no)):" >&2
+            cat "$proxy_log" >&2 || true
+            exit 1
+          fi
           {
-            printf 'build --remote_cache=%s\n' "$REMOTE_CACHE_URL"
-            printf 'build "--remote_header=Authorization=Bearer %s"\n' "$REMOTE_CACHE_TOKEN"
+            printf 'build --remote_cache=%s\n' "$proxy_url"
             cat <<'EOF'
         build --remote_download_toplevel
-        build --remote_timeout=60s
+        build --remote_timeout=120s
         build --remote_retries=3
         build --remote_local_fallback
         EOF
           } >> "$HOME/.bazelrc"
-          echo "Configured shared R2 Bazel remote cache ($REMOTE_CACHE_URL)"
+          echo "Configured direct R2 S3 Bazel remote cache ($R2_BUCKET via $proxy_url)"
         elif [[ $USE_DISK_CACHE == true ]]; then
           mkdir -p "$HOME/.cache/cladefs-bazel/disk"
           python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" "$HOME/.cache/cladefs-bazel/disk"

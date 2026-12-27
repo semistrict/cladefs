@@ -21,14 +21,14 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
   FUSE disk tests run via `scripts/test-fuse-disks.sh`).
-- `musl-release` and `object-stores` are skipped on PRs
-  and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
-  `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
-- Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
+- `object-stores`, `soak`, `fuzz`, and `RPC latency` are skipped on PRs
+  and run post-merge on `push: main` / nightly (`hunt.yml` also runs `soak` 30m/night).
+  `musl-release` runs on nightly (`schedule`), `workflow_dispatch`, and `release.yml`.
+- Rust PRs run one warm Bazel `unit` job (remaining tests, FUSE and RPC latency excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + the VM tests (`guest/tests`) + shuttle/loom +
   strict libmachine + madsim; PRs that change only the VM tests run it too), one
   Bazel `madsim` job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base`, no rule
-  searches), `fuzz`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
+  searches), `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
   firecracker-lock, Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
@@ -136,18 +136,6 @@ PATTERNS = {
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
     ),
-    # What cladefsd's soak is the oracle of: the upload lag bound, the host disk's pressure that is
-    # it, and uploads' memory, the page cache's flusher, the bucket's faults, the daemon's cells and
-    # memory budget, and the soak with its helpers. A PR changing them runs it, as push does: #89
-    # (board 17329) unbounded the lag, merged, and left CI's soak red on main for 13 pushes, then
-    # Hunt's, until a later PR set the soak a bound again (board 17466).
-    "soak": re.compile(
-        r"^(crates/local_cell/src/(uploads?(\.rs$|/)|(footprint|pages)\.rs$)|"
-        r"crates/bucket_cell/src/(faults|host_disk|object_bucket)\.rs$|"
-        r"crates/cladefs_core/src/(bucket|open_cell)\.rs$|"
-        r"crates/cladefsd/src/(cells/|(cells|daemon|disk|governor|memory|process)\.rs$)|"
-        rf"crates/cladefsd/src/tests(\.rs$|/(soak|f_disk)\.rs$)|{CI_SELF})"
-    ),
     "firecracker_series": re.compile(
         r"^(vendor/firecracker($|\.(base|rewrites)$)|scripts/firecracker-series-check\.sh$)"
     ),
@@ -217,6 +205,20 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 workspace_targets=SUITE_TARGETS,
                 free_disk=True,
             ))
+            linux.append(linux_entry(
+                "RPC latency",
+                "workspace",
+                packages=TEST_RUNTIME_PACKAGES,
+                workspace_targets=LATENCY_TARGET,
+                skip_fuse=False,
+                cache_key="latency",
+            ))
+            linux.append(linux_entry(
+                "fuzz",
+                "fuzz",
+                cache_key="fuzz",
+                fuzz_secs="5",
+            ))
         else:
             linux.append(linux_entry(
                 "unit",
@@ -228,21 +230,6 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 skip_fuse=True,
                 unit_targets=SUITE_TARGETS,
             ))
-        linux.append(linux_entry(
-            "RPC latency",
-            "workspace" if full else "unit",
-            packages=TEST_RUNTIME_PACKAGES,
-            workspace_targets=LATENCY_TARGET if full else "",
-            unit_targets="" if full else LATENCY_TARGET,
-            skip_fuse=not full,
-            cache_key="latency",
-        ))
-        linux.append(linux_entry(
-            "fuzz",
-            "fuzz",
-            cache_key="fuzz",
-            fuzz_secs="5" if full else "2",
-        ))
 
     # Lints the VM tests too, which build against the daemon's crates: a change to either.
     if want("rust") or want("vm_tests"):
@@ -353,8 +340,8 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         "linux": linux,
         "macos": macos,
         "run_object_stores": full,
-        "run_soak": want("soak"),
-        "run_musl_release": full,
+        "run_soak": full,
+        "run_musl_release": event in WHOLE_TREE_EVENTS,
         "run_firecracker_lock": want("firecracker_lock"),
         "run_deny": want("deny"),
         "run_proto_compat": run_proto_compat,
