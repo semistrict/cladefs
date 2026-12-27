@@ -3806,6 +3806,7 @@ mod tests {
     #[test]
     fn abort_staged_tolerates_flush_error_and_exact_orphan_scan_reclaims_wide_span() {
         use extent_device::DeviceFuture;
+        use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
 
         struct ExactOrphanDevice {
             inner: Arc<FakeDevice>,
@@ -3813,7 +3814,7 @@ mod tests {
         }
 
         impl Device for ExactOrphanDevice {
-            fn allocate_buffer(&self, size: usize) -> DeviceFuture<'_, extent_device::Buffer> {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
                 self.inner.allocate_buffer(size)
             }
             fn block_size(&self) -> u32 {
@@ -3826,7 +3827,7 @@ mod tests {
                 &'a self,
                 extent: ExtentId,
                 offset: u64,
-                buffer: extent_device::MutableBufferRef<'a>,
+                buffer: MutableBufferRef<'a>,
             ) -> DeviceFuture<'a, Result<(), Error>> {
                 self.inner.read(extent, offset, buffer)
             }
@@ -3834,7 +3835,7 @@ mod tests {
                 &'a self,
                 extent: ExtentId,
                 offset: u64,
-                buffer: extent_device::BufferRef<'a>,
+                buffer: BufferRef<'a>,
                 write_opts: extent_device::WriteOptions<'a>,
             ) -> DeviceFuture<'a, Result<(), Error>> {
                 self.inner.write_with_opts(extent, offset, buffer, write_opts)
