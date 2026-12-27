@@ -2195,11 +2195,26 @@ async fn accepted_over_an_older_copy(restart: bool) {
     committing(&node(1), id, 3).await.unwrap();
 }
 
-/// A reservation of a cell that its source, crashed since, had on its way to the bucket lands not once
-/// the hand-over's abort answered that the cell is kept: it would leave the cell reserved, with nobody
-/// to end that.
 #[madsim::test]
 async fn an_aborted_hand_over_reserves_nothing_late() {
+    reserves_nothing_late(1, false).await;
+}
+
+#[madsim::test]
+async fn an_abort_reserves_nothing_late_of_a_cell_opened_again() {
+    reserves_nothing_late(1, true).await;
+}
+
+#[madsim::test]
+async fn an_abort_asked_of_the_target_reserves_nothing_late() {
+    reserves_nothing_late(2, false).await;
+}
+
+/// A reservation of a cell that its source, crashed since, had on its way to the bucket lands not once
+/// the hand-over's abort, `asked` of either host, answered that the cell is kept: it would leave the
+/// cell reserved, with nobody to end that. Nor if a guest has the cell `open` again by then, whose
+/// opening and commits write nothing of its head.
+async fn reserves_nothing_late(asked: u8, open: bool) {
     use bucket_cell::head::{self, handover};
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
@@ -2213,9 +2228,18 @@ async fn an_aborted_hand_over_reserves_nothing_late() {
     let late = handover::Member { cell: id, source: found, holder: 1 << 40, token: 0 };
 
     let moving = manager.spawn(allowed_to_move(1, 2, child)).await.unwrap().unwrap();
-    assert_eq!(aborted(&manager, 1, &moving).await, Ok(()));
+    let opening = async move {
+        let guest = guest().await;
+        guest.open_cell(id).await.unwrap();
+        guest
+    };
+    let reopened = if open { Some(source.spawn(opening).await.unwrap()) } else { None };
+    assert_eq!(aborted(&manager, asked, &moving).await, Ok(()));
     let landed = handover::prepare(&*bucket, [7; 16], &[late]).await;
     assert!(matches!(landed, Err(bucket_cell::Error::Fenced)), "it landed: {:?}", landed.is_ok());
+    if let Some(guest) = reopened {
+        source.spawn(async move { guest.close() }).await.unwrap();
+    }
     committing(&source, id, 2).await.unwrap();
 }
 

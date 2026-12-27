@@ -2056,6 +2056,109 @@ async fn write_ephemeral_cell(
     (parent, child)
 }
 
+/// Moves the closed cells of `plan` from host `source` to host `target`, whose source is not told.
+async fn moved_by(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    (source, target): (u8, u8),
+) {
+    use cladefs::cladefsd::control::proto::ReceiveCellHandoverRequest;
+    let plan = Some(plan.clone());
+    mgr.spawn(async move {
+        let starting = StartCellHandoverRequest { plan: plan.clone(), transfer: vec![] };
+        let started = connect(source).await.start_cell_handover(starting).await.unwrap();
+        let (digests, peer) = (started.into_inner().digests, peer(source).to_string());
+        let receiving = ReceiveCellHandoverRequest { plan, digests, peer };
+        connect(target).await.receive_cell_handover(receiving).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// What host `host` answers the abort of `plan`.
+async fn abort_of(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    host: u8,
+) -> Result<(), Option<cladefs::Errno>> {
+    use cladefs::cladefsd::control::{errno, proto::AbortCellHandoverRequest};
+    let aborting = AbortCellHandoverRequest { plan: Some(plan.clone()) };
+    let answer =
+        mgr.spawn(async move { connect(host).await.abort_cell_handover(aborting).await }).await;
+    answer.unwrap().map(drop).map_err(|status| errno(&status))
+}
+
+/// A plan, its secret of `secret`s, that moves cell `cell` of tenant 0 from `tokens.0` to `tokens.1`.
+fn placing(secret: u8, cell: u64, tokens: (u64, u64)) -> CellHandover {
+    let (source_token, target_token) = tokens;
+    let cells = vec![HandoverCell { cell, source_token, target_token, ..Default::default() }];
+    CellHandover { source_memory_cell: 0, tenant: 0, secret: vec![secret; 32], cells }
+}
+
+// Of a persistent and an ephemeral cell that moved together, the first moved on: the abort of the
+// plan that moved both, answered late, says that it knows no longer where they are, not that its
+// target has them. It removes the source's copy of the ephemeral one all the same.
+#[madsim::test]
+async fn an_abort_says_that_a_persistent_member_moved_on() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3));
+    let mgr = manager();
+    let persistent = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let (parent, ephemeral) = write_ephemeral_cell(&nodes[0], &mgr, 42).await;
+    let mut both = placing(0x71, persistent, (10, 12));
+    both.cells.push(HandoverCell {
+        cell: ephemeral,
+        source_incarnation: host_incarnation(&nodes[0]).await,
+        target_incarnation: host_incarnation(&nodes[1]).await,
+        ..Default::default()
+    });
+    both.cells.sort_by_key(|cell| cell.cell);
+    moved_by(&mgr, &both, (1, 2)).await;
+    moved_by(&mgr, &placing(0x72, persistent, (12, 14)), (2, 3)).await;
+
+    for asked in ["first", "again"] {
+        let answer = abort_of(&mgr, &both, 1).await;
+        assert_eq!(answer, Err(Some(cladefs::Errno::ESTALE)), "asked {asked}");
+        let left = final_cell_path(&roots[0], ephemeral);
+        let left = nodes[0].spawn(async move { host_fs::aio::exists(&left).await.unwrap() });
+        assert!(!left.await.unwrap(), "asked {asked}: the source kept its ephemeral copy");
+    }
+    verify_ephemeral_cell(&nodes[1], parent, ephemeral, 42).await;
+}
+
+// A persistent cell's abort asked of a host whose copy of it an earlier move left writes nothing of
+// its head, which the cell's writer, on the plan's source, would be fenced by.
+#[madsim::test]
+async fn an_abort_asked_where_an_old_copy_is_fences_no_writer() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peers(3));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let id = CellId { tenant: 0, id: cell };
+    moved_by(&mgr, &placing(0x73, cell, (10, 12)), (1, 2)).await;
+
+    let commit = move |guest: cladefs::cladefsd::guest::Guest| async move {
+        let sequence = guest.next_sequence().await.unwrap();
+        let extent = cladefs::ExtentId { cell, sequence };
+        guest.write(extent, 0, &block_of(31, sequence)).await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        guest
+    };
+    let opening = async move {
+        let guest = guest().await;
+        guest.open_cell(id).await.unwrap();
+        commit(guest).await
+    };
+    let writer = nodes[1].spawn(opening).await.unwrap();
+    let before = head::get(&*bucket, id).await.unwrap().unwrap().swaps;
+    assert_eq!(abort_of(&mgr, &placing(0x74, cell, (12, 14)), 1).await, Ok(()));
+    let after = head::get(&*bucket, id).await.unwrap().unwrap().swaps;
+    assert_eq!(after, before, "an abort asked elsewhere wrote the head of an open cell");
+    nodes[1].spawn(async move { commit(writer).await.close() }).await.unwrap();
+}
+
 async fn verify_ephemeral_cell(
     host: &madsim::runtime::NodeHandle,
     parent: u64,

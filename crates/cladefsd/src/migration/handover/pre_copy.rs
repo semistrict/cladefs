@@ -227,6 +227,7 @@ pub(crate) async fn pre_copy(
     req: PreCopyCellHandoverRequest,
 ) -> Result<PreCopyCellHandoverResponse, Status> {
     let p = Plan::decode(req.plan.as_ref())?;
+    p.names_as_target(d)?;
     if !(1..=16).contains(&req.max_rounds) {
         return Err(invalid());
     }

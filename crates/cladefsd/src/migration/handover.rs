@@ -231,6 +231,21 @@ impl Plan {
             .then_some(CellId { tenant: req.tenant, id: req.source_memory_cell });
         Ok(Self { live: pre_copy::key(req), key, group: group(&key), first, memory, cells })
     }
+
+    /// Refuses a plan that names another host than this one as the target of its ephemeral cells:
+    /// its source, asked by mistake, would clear the one copy of a cell as a stale one of a target's,
+    /// and a machine that has the address of one lost would take the cell in that one's name, which
+    /// no host opens it by (board 19633). That the cells' heads agree with the plan says nothing of
+    /// who is asked.
+    fn names_as_target(&self, d: &Daemon) -> Result<(), Status> {
+        let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
+        let named = |m: &Placement| match m.mode {
+            Mode::Ephemeral { target_inc, .. } => target_inc == here,
+            // Its tokens name no host, and no copy of it is cleared for one to come (`EEXIST`).
+            Mode::Persistent { .. } => true,
+        };
+        if self.cells.iter().all(named) { Ok(()) } else { Err(stale()) }
+    }
 }
 
 fn pool(d: &Daemon) -> Result<&Arc<DiskPool>, Status> {
@@ -484,25 +499,22 @@ async fn take_back(b: &ObjectBucket, p: &Plan) -> Result<(), Status> {
 }
 
 /// Fences the reservation of `p`'s first cell, which its head has not: a conditional write of it may
-/// be on its way still, sent by a daemon of this host that crashed, and would, once `p`'s abort had
-/// answered, leave the cell reserved with nobody to end that. Only on the source, and only while the
-/// cell is closed as `p` began: never bumps the head under a reopened writer, or as a target cleans
-/// up.
+/// be on its way still, sent by a daemon of the source that crashed, and would, once `p`'s abort had
+/// answered, leave the cell reserved with nobody to end that. The others are reserved after it.
 async fn fence_first(d: &Arc<Daemon>, b: &ObjectBucket, p: &Plan) -> Result<(), Status> {
     let first = p.cells.first().ok_or_else(invalid)?;
-    if let Mode::Ephemeral { source_inc, .. } = first.mode
-        && source_inc != cladefs_core::ephemeral_host::incarnation_on(&d.host)
-    {
-        return Ok(());
-    }
-    let Some(path) = cells::find_managed_cell(pool(d)?, p.first).await.map_err(errno)? else {
-        return Ok(());
-    };
-    let _closed = match cells::hold_cell_alone(d, &path).await {
-        Ok(closed) => closed,
-        // A writer has it open, reopened since.
-        Err(Errno::EBUSY) => return Ok(()),
-        Err(err) => return Err(errno(err)),
+    let _closed = match first.mode {
+        // Neither its writer nor its opening writes its head: a write of it here fences nobody but
+        // the reservation, asked of any host, the cell open or not, and nothing else fences that.
+        Mode::Ephemeral { .. } => None,
+        // Its writer would be fenced, so only where the cell is, and closed. An opening since took
+        // it, a write of its head.
+        Mode::Persistent { source_token, .. } => {
+            match closed_source(d, first.cell, source_token).await? {
+                Some(closed) => Some(closed),
+                None => return Ok(()),
+            }
+        }
     };
     let current = held(b, p.first).await?;
     if current.head.transfer.is_some() {
@@ -519,6 +531,37 @@ async fn fence_first(d: &Arc<Daemon>, b: &ObjectBucket, p: &Plan) -> Result<(), 
         head::swap(b, p.first, &current, current.head.clone()).await.map_err(failed)?;
     }
     Ok(())
+}
+
+/// Persistent cell `cell` held closed, if this host is the source that has it by `token`: not if it
+/// is open here, nor if what this host has of it is what another placement left.
+async fn closed_source(
+    d: &Arc<Daemon>,
+    cell: CellId,
+    token: u64,
+) -> Result<Option<cells::AloneHold>, Status> {
+    let Some(path) = cells::find_managed_cell(pool(d)?, cell).await.map_err(errno)? else {
+        return Ok(None);
+    };
+    let closed = match cells::hold_cell_alone(d, &path).await {
+        Ok(closed) => closed,
+        Err(Errno::EBUSY) => return Ok(None),
+        Err(err) => return Err(errno(err)),
+    };
+    // Its tombstone says it, of one whose drop was cut short.
+    let described = aio::exists(path.join(local_cell::DESCRIPTION)).await.map_err(failed)?;
+    let placed = host_fs::blocking_async(|| match described {
+        true => local_cell::host_token(&path).map(Some),
+        false => Ok(local_cell::host_deleted_bucket_cell(&path)?.map(|(_, placed, ..)| placed)),
+    });
+    let placed = match placed.await.map_err(failed)? {
+        Some(Some(placed)) => placed,
+        Some(None) => cladefs_core::bucket::host_token_on(&d.host)
+            .map_err(|refused| failed(anyhow::Error::msg(refused)))?,
+        // Nothing of it is left but its directory.
+        None => return Ok(None),
+    };
+    Ok((placed == token).then_some(closed))
 }
 
 /// Removes what this host staged of `p`'s cells, a hand-over that ended with nothing moved.
@@ -569,18 +612,25 @@ async fn keep_accepted(d: &Arc<Daemon>, p: &Plan) -> Result<(), Status> {
 }
 
 /// What `p`'s abort answers if its target has any of its ephemeral cells, as their heads say: that it
-/// has them (`EEXIST`), or, if others have moved again since, that `p` says nothing of them any more
-/// (`ESTALE`). Removes this host's directories of those that are another's now, and of no other: one
-/// may have come back since, with what its guest wrote here after (board 20351). A persistent cell's
-/// stays until it is dropped, as any copy of one that another placement took.
+/// has all of `p`'s (`EEXIST`), or, if others have moved again since, persistent ones among them,
+/// that `p` says nothing of them any more (`ESTALE`). Removes this host's directories of the
+/// ephemeral ones that are another's now, and of no other: one may have come back since, with what
+/// its guest wrote here after (board 20351). A persistent cell's stays until it is dropped, as any
+/// copy of one that another placement took.
 async fn moved(d: &Arc<Daemon>, b: &ObjectBucket, p: &Plan) -> Result<Option<Status>, Status> {
     let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
     let (mut theirs, mut others) = (0, 0);
     let mut left = Vec::new();
     // Every head is read before anything goes.
     for m in &p.cells {
-        let Mode::Ephemeral { target_inc, .. } = m.mode else { continue };
         let h = held(b, m.cell).await?.head;
+        let target_inc = match m.mode {
+            Mode::Ephemeral { target_inc, .. } => target_inc,
+            Mode::Persistent { target_token, .. } => {
+                others += u32::from(h.token != target_token);
+                continue;
+            }
+        };
         match h.ephemeral_owner == Some(target_inc) {
             true => theirs += 1,
             false => others += 1,
@@ -1141,6 +1191,7 @@ pub(crate) async fn receive(
         std::future::pending::<()>().await;
     }
     let p = Plan::decode(req.as_ref())?;
+    p.names_as_target(d)?;
     if digests.len() != p.cells.len() || digests.iter().any(|v| v.len() != 32) {
         return Err(invalid());
     }

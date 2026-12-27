@@ -532,6 +532,25 @@ fn a_hand_over_ended_leaves_the_source_serving() {
     forked.assert_moved(&moving, 4);
 }
 
+/// Board 19633: the calls of a hand-over's target, sent to its source by mistake, are refused, and
+/// leave the one copy of the cell, which they would clear as one of a target's from an earlier move.
+#[test]
+fn a_source_asked_as_the_target_keeps_the_cell() {
+    let forked = forked(4);
+    let mut moving = forked.planned();
+    forked.source.allow(&moving).unwrap();
+    let refused = |answer: Result<(), cladefs::Error>| {
+        let refused = answer.unwrap_err();
+        assert_eq!(refused.errno(), Some(cladefs::Errno::ESTALE), "{refused:#}");
+        assert!(forked.here().exists(), "the source removed the one copy of its cell");
+    };
+    refused(forked.source.pre_copy(&moving));
+    forked.source.start(&mut moving).unwrap();
+    refused(forked.source.receive(&moving).map(drop));
+    forked.target.receive(&moving).unwrap();
+    forked.assert_moved(&moving, 4);
+}
+
 /// The source asked to take back several ephemeral cells their target has by then says so, and keeps
 /// nothing of any of them: asked again too, as after an answer lost.
 #[test]
