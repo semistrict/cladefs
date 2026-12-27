@@ -806,7 +806,8 @@ async fn receive_ram(target: &madsim::runtime::NodeHandle, memory: u64, ticket: 
     let key = ticket.to_vec();
     let receiving = target.spawn(async move {
         let source = (peer(1).to_string(), key.clone());
-        let mut copy = Incoming::bind(&serving().await, 0, regions(0), source).await.unwrap();
+        let daemon = serving().await;
+        let mut copy = Incoming::bind(&daemon, 0, regions(0), source).await.unwrap();
         let of = CellId { tenant: 0, id: memory };
         let endpoint = Endpoint::new(of, regions(0), |_, _| unreachable!(), Some(&copy));
         let mut data = vec![0xff; RAM];
