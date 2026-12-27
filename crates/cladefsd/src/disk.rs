@@ -504,6 +504,8 @@ async fn govern_disks(
         share(
             daemon,
             disk,
+            // The threshold that decides the pressure, so that a disk recovering in the band above
+            // its headroom still throttles its writers.
             (allowance, crate::governor::pressure_threshold(was, headroom)),
             pressure,
         );

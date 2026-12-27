@@ -139,15 +139,17 @@ service Cladefsd {
   // With the guest paused, make its last commit local and skip the upload
   // wait on release. Release and reopen even when cancelling the move.
   rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
-  // Reserve closed persistent cells on the source. No SyncCell is required.
+  // Reserve a closed cell on the source. No SyncCell is required.
   rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
   // On the destination, pull the local logs, sync, accept and install.
-  // Retry the same request after a restart or a lost reply.
+  // Retry the same request after a restart or a lost reply. Start the VM only once
+  // this succeeded for each of its cells.
   rpc ReceiveCellHandover(ReceiveCellHandoverRequest) returns (ReceiveCellHandoverResponse);
   // Resume the source only on success. Acceptance is irreversible.
   rpc AbortCellHandover(AbortCellHandoverRequest) returns (AbortCellHandoverResponse);
-  // Confirm one VM's RAM and persistent cells and revoke just its export.
-  // Once this succeeds, stop this source VM. Retry the same request on reply loss.
+  // Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+  // bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+  // succeeded, stop this source VM. Retry the same request on reply loss.
   rpc FinishVmMigration(FinishVmMigrationRequest) returns (FinishVmMigrationResponse);
   // After all source VMs exit, check the completed tickets and permanently
   // close admission. No destination contact or cell data is needed here.
@@ -336,7 +338,7 @@ service Cladefsd {
   // or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
   rpc Serve9p(Serve9pRequest) returns (Serve9pResponse);
   // Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
-  // unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+  // unless `force` is set. Cleanly stops the in-guest 9P server, unmounts ext4, syncs, and commits
   // writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
   rpc Stop9p(Stop9pRequest) returns (Stop9pResponse);
   // Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
@@ -350,7 +352,7 @@ service Cladefsd {
   // exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
   rpc ServeNfs(ServeNfsRequest) returns (ServeNfsResponse);
   // Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
-  // unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+  // unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts ext4, syncs,
   // and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
   rpc StopNfs(StopNfsRequest) returns (StopNfsResponse);
   // Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
@@ -1646,12 +1648,13 @@ message WaitMemoryPostCopyResponse {
 
 // Persist this exact plan in the VM manager before issuing the first call.
 // Use a fresh random secret per attempt, even on retry after an abort.
+// It moves one cell. Move a VM's at the same time, by a plan each.
 message CellHandover {
   bytes secret = 1; // 32 random bytes, never log
   uint64 tenant = 2;
-  repeated HandoverCell cells = 3; // 1..64, strictly increasing IDs
-  // One VM's source memory cell, in this tenant. Its RAM ticket must
-  // match at StartCellHandover. Zero only for a storage-only hand-over.
+  repeated HandoverCell cells = 3; // exactly one (EINVAL otherwise)
+  // The source memory cell of the VM whose cell it is, in this tenant. Its RAM ticket
+  // must match at StartCellHandover. Zero only for a storage-only hand-over.
   uint64 source_memory_cell = 4;
 }
 
@@ -1707,7 +1710,7 @@ message StartCellHandoverRequest {
   bytes transfer = 2; // Bind to this VM's StartMemoryPostCopy ticket for host retirement.
 }
 message StartCellHandoverResponse {
-  repeated bytes digests = 1; // SHA-256 in plan order, forward over the control plane
+  repeated bytes digests = 1; // the cell's SHA-256 alone, forward over the control plane
 }
 message ReceiveCellHandoverRequest {
   CellHandover plan = 1;
@@ -1725,8 +1728,9 @@ message AbortCellHandoverRequest {
 }
 message AbortCellHandoverResponse {}
 
-// One VM in a host drain. The manager inventories its writable disk and
-// SQLite cells in plan, under the same tenant as the source memory cell.
+// One cell of a VM in a host drain. The manager inventories the VM's writable disk
+// and SQLite cells, each in a plan under the same tenant as the source memory cell.
+// Start them all before finishing any: a cell started after the last finished is refused.
 // Fence scheduling and finish any separate hand-overs of ephemeral cells first.
 message FinishVmMigrationRequest {
   bytes transfer = 1;

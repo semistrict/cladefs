@@ -314,7 +314,7 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 **Hand over**: Moving a cell's writing between hosts during live migration.
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
 A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token.
-The first cell in the group records one decision for all members.
+A hand-over is of one cell; a VM's cells move at the same time, by one each.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.
@@ -322,9 +322,9 @@ The receiving memory backend reads faulting pages from the paused source and act
 The control plane waits for completion before letting the source end.
 
 **Host migration**: Moving the running VMs off a host before it ends, as every host in production does.
-The control plane fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
+The control plane fences scheduling and inventories each source memory cell with that VM’s writable disk and SQLite cells, each of which moves by a hand-over of its own.
 It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so that the source VM can be stopped.
+`FinishVmMigration` confirms one VM’s RAM and one of its cells on the destination; once each cell is confirmed, the source VM can be stopped.
 Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
 The daemon's drain comes after, and decommissioning the host is a separate step.
 _Avoid_: evacuation; drain (the daemon's alone, which moves nothing)
@@ -417,8 +417,9 @@ _Avoid_: packing, sealing
 
 **Part**: A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 
-**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB): past it, an `Fsync::Wal` commit waits for the bucket.
-It is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
+**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::RecoveryLimit`): 1 GiB, or 256 MiB until its bucket is at storage 14.
+Past it, an `Fsync::Wal` commit waits for the bucket.
+256 MiB is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
 _Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever its peer holds)
 
 **Upload**: Putting a write-ahead log's segment into the bucket.

@@ -135,28 +135,33 @@ Look at the last container alone: one that drained and was started again in the 
 
 ### A move cut short
 
-A VM's disks change hands at one point, the destination's **acceptance** in `ReceiveCellHandover`, and its RAM only later.
-At the deadline, the control plane finds out which side of that point each unfinished move is on.
-Only two answers prove anything: a successful `AbortCellHandover` on the source, and a successful `ReceiveCellHandover`, each for the move's own plan.
-Any other answer, `ESTALE` included, says neither.
+Each of a VM's cells changes hands on its own, at the destination's **acceptance** in `ReceiveCellHandover`, and the VM's RAM only later.
+At the deadline, some of an unfinished move's cells may be the destination's already and others still the source's.
+The control plane finds out which, cell by cell, each by its own plan.
 
-1. **`StartCellHandover` was never called:** the disks are the source's.
-   Cancel the pre-copy, stop the VM, and upload as in step 2.
-2. **Otherwise call `AbortCellHandover` on the source.**
-   If it succeeds, the disks are the source's.
-   Stop the VM there, then call `SyncCell` on the source for each cell of the plan.
-   `QuiesceCellHandover` has the cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
+1. **A cell whose `StartCellHandover` was never called** is the source's.
+   Cancel its pre-copy.
+2. **For any other, call `AbortCellHandover` on the source,** and go by its answer:
+   - Success: the cell is the source's, and no late hand-over can take it.
+   - `EEXIST`: the cell is the destination's.
+   - Anything else says neither: ask again, or retry the same `ReceiveCellHandover` on the destination, whose success also says that the cell is the destination's.
+3. **Stop the VM,** unless every one of its cells is the destination's and `WaitMemoryPostCopy` has succeeded there: then the move has only to be finished.
+   RAM that hasn't all arrived goes with the source.
+4. **Call `SyncCell` on the source for each persistent cell that stayed there.**
+   `QuiesceCellHandover` has a cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
    Leave time for it before `sandbox-host` exits, and treat a cell it fails for as one whose host was lost.
-3. **If the abort does anything else, retry the same `ReceiveCellHandover` on the destination.**
-   If it succeeds, the disks are the destination's, and the VM must never start on the source again.
-   RAM that hasn't all arrived (`WaitMemoryPostCopy` hasn't succeeded) goes with the source: stop the VM on the destination and start it there from its disks, as after a crash.
-4. **If neither succeeds,** as with the bucket out of reach, nobody knows.
-   Start the VM nowhere, keep the plan and its digests, and let the source end.
+5. **Start the VM from its disks, as after a crash:** on the destination, if any of its cells is there, which then [takes the others as a stopped VM's](#starting-a-stopped-vm-on-another-host).
+   Never start it on the source again once one of its cells has left.
 
-Once the source is gone, settle what is left on the destination.
+An ephemeral cell that stayed on the source ends with it, unless a fresh plan still moves it in time.
+
+If a cell gets no such answer, as with the bucket out of reach, nobody knows where it is.
+Start the VM nowhere, keep the cell's plan and its digest, and let the source end.
+
+Once the source is gone, settle such a cell on the destination.
 Retry `ReceiveCellHandover` first: it succeeds if the destination had accepted, which needs nothing more of the source.
-If it doesn't, call `AbortCellHandover` on the destination until it succeeds.
-That frees the cells and brings back nothing: any host can then take them as a lost host's, with what the bucket and a `WAL` cell's backup peer have.
+If it doesn't, call `AbortCellHandover` on the destination until it succeeds, or fails with `EEXIST`: the cell is the destination's then.
+Its success frees the cell and brings back nothing: any host can then take it as a lost host's, with what the bucket and a `WAL` cell's backup peer have.
 
 `FinishVmMigration` needs the live receiver, so don't wait for it here, nor for `FinishHostMigration`.
 
@@ -191,8 +196,9 @@ That frees the cells and brings back nothing: any host can then take them as a l
 - After a completed hand-over, the source keeps its copies of the persistent cells moved, and its drain counts commits it never uploaded itself as left behind, exiting `1`.
   Call `DropCell` on the source for each of them, once `FinishVmMigration` has succeeded.
 - A Peer WAL replica that no writer releases can use up the whole of `drain_secs`, leaving the host's own cells no time to upload.
-- A destination whose disk is lost after it accepted a group, before the placements settled, strands the group's cells: they open on no host.
-  Never end a destination with a hand-over under way.
+- A cell that has moved is uploaded by its new host only once something opens it there, and that host's drain passes over it if nothing has.
+  Until then, commits that the bucket lacked can be lost with that host, even one that drains cleanly.
+  So open every cell on the destination as soon as it has arrived, and never end a destination before that.
 - VMs move live only between builds with the same `VIRTIO_EXTENT_VERSION`.
   A rollout that changes it must [stop them and boot them again](#rolling-out-a-build).
 
@@ -252,6 +258,8 @@ Key release build properties:
 
 - **Allocator (`mimalloc`):** `musl`'s default `mallocng` allocator contends heavily under multi-threaded allocation; `musl` builds use `mimalloc` as `#[global_allocator]` with runtime OS page-size detection (one `aarch64-unknown-linux-musl` binary runs on both 4 KiB and 16 KiB kernels).
   At startup, `cladefsd::memory::return_large_allocations()` tunes `mimalloc` so freed segment buffers and 1 MiB parts return to the OS promptly (`RssAnon` stays within its budget).
+  The allocator asks for no transparent huge pages (`no_thp`): with them it gives back only what is free of a whole 2 MiB, and the daemon holds about twice the memory.
+  Only the daemon's page cache asks for them, so leave the host's `/sys/kernel/mm/transparent_hugepage/enabled` at `madvise`, and each `hugepages-*/enabled` beside it at `inherit` or `madvise`; on a host kernel older than 6.18, `always` in any of them puts the allocator's memory in huge pages too.
 - **Static ELF + `.debug_line`:** Release builds keep line-table debuginfo (`-Cdebuginfo=1`, unstripped, zlib-compressed debug sections via `crates/cladefs/build.rs` and `crates/bucket_cell/build.rs`), panic unwinding (so a cell panic halts that cell cleanly), overflow checks, and frame pointers (`-Cforce-frame-pointers=yes` for `perf` and `/z/pprof`; `crates/cladefs_core/build/stamp.rs` refuses a release build without frame pointers or with test features such as `testing` or `tests-kms`).
   `scripts/build-musl.sh` verifies with `readelf` that each binary has no `PT_INTERP` or `DT_NEEDED` and retains `.debug_line`.
 - **Verification:** `cladefsctl --version` and `cladefsd_build_info{commit}` report the commit with no `-dirty` suffix; `readelf -S` lists `.debug_line`; `ldd` reports `not a dynamic executable` (or `statically linked`).
@@ -518,9 +526,13 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
-A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host of a build before 2026-12-25 reads off it.
+A backup peer holds at most 1 GiB of a cell that object storage lacks, once the bucket is at storage version 14.
+Before that it holds at most 256 MiB, as much as a replacement host of a build before 2026-12-25 reads off it.
 Later builds read any amount, a record at a time, onto the replacement host's disk.
-A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where such a host could not take it over.
+A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead.
+What a peer holds counts against its disk's `cap`, but never takes the disk's `headroom`, which is left to the peer's own cells.
+It does make the tenants' weighted shares smaller while the disk is under pressure, so that a tenant past its share is refused writes sooner.
+A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for 1 GiB for each cell that may be that far behind at once.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 
@@ -868,36 +880,49 @@ A host-local suspend is for a VM that resumes before then.
 ### Peer live migration of ephemeral cells
 
 Ephemeral cells, disk and memory, forked or standalone, move directly between same-site peers sharing a bucket (`[peers]`), by the same calls that move bucket-backed cells between hosts ([Moving a host's VMs](#moving-a-hosts-vms)).
-A plan may list cells of both kinds.
+A plan moves one cell.
+Move a VM's cells at the same time, each by a plan of its own, and start the VM on the target only once every one of them has arrived.
 An ephemeral cell's entry names its hosts instead of its tokens: `source_incarnation` and `target_incarnation`, which `GetStats` on each host returns as `incarnation`, with both tokens zero.
-A VM's memory cell, if it is ephemeral, moves as any other cell of the plan.
+A VM's memory cell, if it is ephemeral, moves as any other of its cells.
 
 1. **While the guest runs:** `AllowCellPreCopy(plan)` on the source, then `PreCopyCellHandover(plan, peer)` on the target, `peer` being the source's peer address.
    This is optional: it makes the pause shorter.
    `CancelCellPreCopy(plan)` on each gives it up.
-2. **At cutover, once the VM has closed its cells:** `StartCellHandover(plan)` on the source reserves them for the target.
-   Ephemeral cells need no `QuiesceCellHandover`, which refuses them.
-3. `ReceiveCellHandover(plan, peer, digests)` on the target copies what it lacks, syncs it to its own disk and takes the cells, `digests` being what `StartCellHandover` returned.
-4. `AbortCellHandover(plan)` on the source ends the hand-over and says where the cells are.
-   Call it after a hand-over that succeeded too: it removes the source's copies.
+2. **At cutover, once the VM has closed its cells:** `StartCellHandover(plan)` on the source reserves the cell for the target.
+   An ephemeral cell needs no `QuiesceCellHandover`, which refuses it.
+3. `ReceiveCellHandover(plan, peer, digests)` on the target copies what it lacks, syncs it to its own disk and takes the cell, `digests` being what `StartCellHandover` returned.
+4. `AbortCellHandover(plan)` on the source ends the hand-over and says where the cell is.
+   Call it after a hand-over that succeeded too: it removes the source's copy of an ephemeral cell.
 
-From `StartCellHandover` until the target took the cells or `AbortCellHandover` took them back, they open on no host (`EBUSY` on the source, `ENOENT` on the target).
+If one of a VM's cells can't move, abort its plan, and move those that did back by plans of their own.
+The source still has its old copy of a persistent cell that moved: remove it with `DropCell` before that cell comes back.
+
+A host with a disk offline takes no cell: `PreCopyCellHandover` and `ReceiveCellHandover` fail with `EIO` there, as the disk may hold an older copy of it.
+Start `cladefsd` again once the disk is back, or taken out of its configuration.
+
+From `StartCellHandover` until the target took the cell or `AbortCellHandover` took it back, it opens on no host (`EBUSY` on the source, `ENOENT` on the target).
 The reservation is in the bucket: it outlives a restart of either daemon.
 
 What to do with each outcome:
 
-| Answer | Where the cells are | Do |
+| Answer | Where the cell is | Do |
 |---|---|---|
-| `StartCellHandover` fails with `EBUSY` | On the source: one is open there still | Close it, then ask again. |
-| `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's | Abort the other plan, then ask again. |
-| `ReceiveCellHandover` succeeds | On the target | Open them there, and call `AbortCellHandover` on the source to remove its copies. |
-| Either fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
-| `AbortCellHandover` succeeds | On the source, and no late hand-over can take them | Open them on the source, or move them by a fresh plan. |
-| `AbortCellHandover` fails with `EEXIST` | On the target | Open them there: the source's copies of the ephemeral ones are removed. |
+| `StartCellHandover` fails with `EBUSY` | On the source: open there still, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, then ask again; a cell left half promoted can't move. |
+| `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's, or this plan was aborted | Abort the other plan, then ask again, by a fresh plan if this one was aborted. |
+| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | Undecided: the plan was aborted, or names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
+| `ReceiveCellHandover` succeeds | On the target | Open it there, and call `AbortCellHandover` on the source, which removes its copy of an ephemeral cell. |
+| Any of these fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
+| `AbortCellHandover` succeeds | On the source, and no late hand-over can take it | Open it on the source, or move it by a fresh plan. |
+| `AbortCellHandover` fails with `EEXIST` | On the target | Open it there: the source's copy, of an ephemeral cell, is removed. |
+| `AbortCellHandover` fails with `ESTALE` | Moved again since, by another plan, or reserved by one | Go by the plan that moved it last: this one's abort leaves alone what the source has of the cell. |
+
+Go by the abort's answer on the source.
+On the target, a success says only that nothing is staged there any more: if the cell is persistent, a reservation that the source sent as it crashed may still land, until the source's abort succeeds.
 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
-It doesn't say whether the target took the cells.
+It doesn't say whether the target took the cell.
 Ask again: a hand-over the target did take answers as it did.
+A target that crashed once the cell was its own installs it as it starts, before it serves.
 
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
@@ -917,6 +942,28 @@ When a pod that held ephemeral cells is gone, call `DecommissionHost(incarnation
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
 
+### Hand-overs of several cells that an earlier build began
+
+Builds before 2026-12-28 moved up to 64 cells by one plan.
+This build takes a plan of one cell, and refuses more with `EINVAL`.
+It reads a reservation of several cells and doesn't end it: `ReceiveCellHandover` and `AbortCellHandover` fail, and the cells open nowhere.
+Before upgrading a host, finish or abort every such hand-over it takes part in, with the build that began it.
+
+One of a single persistent cell may have been left accepted, but not finished.
+`AbortCellHandover` on its source fails with `EEXIST`, and the cell is reserved until its target finishes it: as the target starts with this build, or when `ReceiveCellHandover` is asked again.
+
+### Going back to a build before 2026-12-28
+
+A target that crashed as a persistent cell became its own finishes that as it starts, but only with this build: an earlier one leaves what was staged of the cell on the disk, and the cell doesn't open there.
+Before you start an earlier build on a host, stop `cladefsd` and look for such directories on each of its disks:
+
+```sh
+ls -d DISK/cells/*/.handover-*-*-*
+```
+
+If there is one, start this build once more, end the hand-over that it is of, if that is undecided still, and look again.
+If an earlier build runs there already, go back to this one before any host takes the cell: taken from the bucket, it lacks what its source had not uploaded.
+
 ### Cells an earlier build left half promoted
 
 Builds before 2026-12-26 could promote an ephemeral cell: turn it into a persistent one under the same ID.
@@ -925,7 +972,7 @@ This build can't, and a cell whose promotion was cut short is one of these:
 - **Its promotion had not reached the bucket:** the cell is ephemeral, and opens, moves and is deleted as any other.
 - **All its data had reached the bucket:** the cell is persistent, and any host takes it as any persistent cell.
   If its old host still has a copy marked `promoting`, `DropCell` there removes the copy alone.
-- **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening it fails with `EBUSY`, and the daemon logs why.
+- **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening or moving it fails with `EBUSY`, and the daemon logs why.
   Delete it, or finish its promotion with the build that began it.
 
 ## Live migration of bucket-backed cells
@@ -938,10 +985,10 @@ Both hosts must share a bucket and a [peer site](#peer-networking-and-sites), an
 This is the only way to move a running VM.
 One that can't move so, as to another peer site, is stopped and [started there from its disks](#starting-a-stopped-vm-on-another-host).
 
-A move takes a VM's cells as one group.
-Each member's taking record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
-The first member's record carries the group's decision, acceptance or abort, until all other placements have been published.
-While the decision is pending, keep the source paused.
+A move takes a VM's cells at the same time, each by a hand-over of its own.
+The cell's record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
+One more write of that record ends it: by acceptance, which gives the cell to the target, or by an abort.
+While any of a VM's cells is undecided, keep the source paused.
 A timeout leaves the outcome unknown.
 
 ### Transferring live RAM
@@ -1012,17 +1059,16 @@ Choose the limit for the available network, disk and memory capacity, and for al
 
 For **each VM**, use the following sequence.
 
-1. Record one `CellHandover` plan in the control plane's durable inventory, not on either host.
-   Set `source_memory_cell` to the ID of this VM's memory cell.
-   Include only this VM's writable disks and SQLite cells.
+1. Record a `CellHandover` plan for each of this VM's writable disks and SQLite cells in the control plane's durable inventory, not on either host.
+   Set `source_memory_cell` in each to the ID of this VM's memory cell.
    No two plans may claim the same cell.
-   Use a fresh secret of 32 random bytes, one tenant, and 1–64 disk and SQLite cells in increasing ID order.
-   Include each current placement token and a strictly higher target token.
+   Use a fresh secret of 32 random bytes in each, the cell's current placement token and a strictly higher target token.
    Keep secrets, tickets, and receipts out of logs.
-   Give the plan to exactly one destination.
-2. **While the VM is running**, call `AllowCellPreCopy` on the source with that plan.
+   Give all plans of the VM to one destination, and no plan to another.
+   Make each of the calls below for all of them at the same time.
+2. **While the VM is running**, call `AllowCellPreCopy` on the source with each plan.
    Leave `committed` and `writer_epoch` zero for now.
-   Call `PreCopyCellHandover` on the destination with the same plan, the source peer address, `max_rounds` (1–16) and `stop_below_bytes`.
+   Call `PreCopyCellHandover` on the destination with the same plans, the source peer address, `max_rounds` (1–16) and `stop_below_bytes`.
    Each round makes ordered commits local, then copies new or changed 1 MiB chunks directly from the source.
    The VM and SQLite can keep writing.
    The source remains the sole writer and its normal uploads continue.
@@ -1030,28 +1076,28 @@ For **each VM**, use the following sequence.
    A round stops the loop if its new payload is at most the threshold.
    `transferred_bytes` counts all payload sent in the call.
    Compare `last_round_bytes` and `reused_bytes` to decide whether to pause, run more rounds or defer the move.
-   Wait for the call to finish before pausing.
+   Wait for every call to finish before pausing.
    Pre-copy is optional.
    Skipping it means sending the full local tail during the pause.
 3. Prepare fresh memory, pause, capture state with `post_copy` and start the RAM export as above.
    Stop writes to SQLite.
    **Before releasing each open cell**, call `QuiesceCellHandover` on the source with its tenant, ID and current token.
-   Put both `committed` and `writer_epoch` in its plan entry.
+   Put both `committed` and `writer_epoch` in its plan.
    Use zeros only for a cell that was already closed.
    If the writer has yet to acquire the cell, retry `EAGAIN` before release.
    The barrier makes the last commit local and lets close skip waiting for upload.
    Release disks with `PATCH /cladefs/{id}` and close SQLite.
    Even on cancellation, close and reopen quiesced cells before allowing writes again.
-4. Save the final plan durably, then pass the RAM ticket and plan to `StartCellHandover` on the source.
-   It checks that the ticket belongs to the plan's memory cell before reserving the group, then returns file digests in plan order.
+4. Save the final plans durably, then pass the RAM ticket and each plan to `StartCellHandover` on the source.
+   It checks that the ticket belongs to the plan's memory cell before reserving the cell, then returns the digest of its files.
    The closed log must reach at least the quiesced commit, and the cell must have closed with every commit it answered (`DATA_LOSS` otherwise).
    A change of writer invalidates the plan even if the placement token stayed the same and all commits uploaded.
-   Save the digests with the plan.
+   Save each digest with its plan.
    Keep the source paused and its memory export live.
-5. Send that plan, the digests and the source peer address to `ReceiveCellHandover` on the destination.
+5. Send each plan, its digest and the source peer address to `ReceiveCellHandover` on the destination.
    The receiver asks for chunks it lacks or whose contents changed, including writes captured at the pause.
-   It removes files that disappeared during upload, verifies the entire reconstructed directory against each closed source digest and syncs it to disk.
-   It publishes acceptance once for the group, installs all directories, then settles the placements.
+   It removes files that disappeared during upload, verifies the entire reconstructed directory against the closed source's digest and syncs it to disk.
+   One write of the cell's record then gives it the cell, and it installs the directory.
    The source stays authoritative until acceptance.
    The destination holds a durable copy by then.
    No `SyncCell` or `CreateCell` is needed for those disks.
@@ -1060,16 +1106,16 @@ For **each VM**, use the following sequence.
    A segment still needed by local recovery can overlap data already uploaded.
    The receive response reports transferred and reused payload for this attempt.
    An already completed retry returns the receipt and zero bytes.
-6. Save the receipt from `ReceiveCellHandover`.
+6. Save the receipt from each `ReceiveCellHandover`, and go on only once every one has succeeded.
    Set up `ServePostCopyMemory`, load the captured state and resume on the destination as above.
    Wait for `WaitMemoryPostCopy` and retain its receiver ID.
-7. Save a `FinishVmMigrationRequest` with the plan, RAM ticket, receiver ID, installation receipt and destination peer.
-   Call **`FinishVmMigration` on the source**.
-   It checks the live receiver, installed cells and settled placements, then revokes only this VM's export.
+7. Save a `FinishVmMigrationRequest` for each cell, with its plan and installation receipt, the RAM ticket, the receiver ID and the destination peer.
+   Call **`FinishVmMigration` on the source** with each.
+   It checks the live receiver, the installed cell and its settled placement; the call for the last cell revokes only this VM's export.
    Skip `EndMemoryPostCopy` on this path.
    Retry the same request on reply loss or while a read is in flight.
-   After success, record completion and stop this paused source VM.
-   Then call `DropCell` on the source for each persistent cell of the plan.
+   After the success of all of them, record completion and stop this paused source VM.
+   Then call `DropCell` on the source for each of its persistent cells.
    The copies left there are out of date, and [its drain would count them as not uploaded](#known-limits).
    Other VMs can still be running or copying.
 
@@ -1084,19 +1130,19 @@ What every host needs before `sandbox-host` exits is that its VM processes have 
 A source daemon restart loses volatile RAM, tickets and completion records.
 A fresh daemon cannot certify a previous drain, even if it has no live VMs.
 
-**To cancel while the VM is still running**, stop scheduling rounds and call `CancelCellPreCopy` on the source and then the destination with the original plan.
+**To cancel while the VM is still running**, stop scheduling rounds and call `CancelCellPreCopy` on the source and then the destination with each original plan.
 This revokes the grant and discards staging without changing the bucket head.
 Live grants and temporary files expire after `[peers].migration_idle_secs` of inactivity (five minutes by default) or a daemon restart.
 Repeat pre-copy with a fresh grant before pausing if staging was lost.
-Use the same secret, cell list and tokens when filling in the writer barriers.
+Use the same secret, cell and tokens when filling in the writer barriers.
 
-If a receive times out or the destination restarts, retry the same receive with the original plan and digests before opening any cells.
-After acceptance the destination can finish installation from its own disk.
+If a receive times out or the destination restarts, retry the same receive with the original plan and digest before opening any cells.
+After acceptance the destination finishes installation from its own disk, by itself if it restarted.
 To cancel before acceptance, stop the destination attempt, call `AbortCellHandover` on the source and retry a lost reply with the same plan.
 Once that succeeds, call `AbortCellHandover` on the destination to remove staged files.
 Revoke the RAM export, reopen the source cells and resume.
 Use a fresh plan for another move.
-An accepted group cannot roll back.
+An accepted cell cannot roll back: if another of the VM's can't move, move it back by a plan of its own, once `DropCell` has removed the source's old copy.
 If the outcome is ambiguous, leave the source paused.
 Never force-drop the WAL to unblock migration.
 

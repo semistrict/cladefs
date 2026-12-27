@@ -479,19 +479,20 @@ mod handoff {
 
     /// Leaves `cell` with a pending hand-over from [`HOST`] to [`TARGET`].
     async fn prepare_hand_over(bucket: &impl Bucket, cell: CellId) {
-        use bucket_cell::head::handover::{Member, prepare};
+        use bucket_cell::head::handover::{Offer, reserve};
         let source = bucket_cell::head::read(bucket, cell).await.unwrap().into_held();
         let source = source.unwrap().unwrap();
-        let member = Member { cell, source, holder: TARGET, token: 0 };
-        prepare(bucket, HAND_OVER, &[member]).await.unwrap();
+        let offer = Offer { cell, source, holder: TARGET, token: 0 };
+        reserve(bucket, HAND_OVER, &offer).await.unwrap();
     }
 
     /// Hands `cell` over from [`HOST`] to [`TARGET`].
     async fn hand_over(bucket: &impl Bucket, cell: CellId) {
-        use bucket_cell::head::handover::resolve_single;
+        use bucket_cell::head::handover::resolve;
         prepare_hand_over(bucket, cell).await;
         let decision = layout::Decision::Accept;
-        resolve_single(bucket, cell, HAND_OVER, decision, HOST, TARGET).await.unwrap();
+        let (made, _) = resolve(bucket, cell, HAND_OVER, decision).await.unwrap();
+        assert_eq!(made, Some(decision));
     }
 
     /// The child of the fork that keeps the origin at first.

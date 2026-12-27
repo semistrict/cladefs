@@ -19,8 +19,8 @@ use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use host_fs::aio;
 use local_cell::peer_wal::{
-    InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalError,
-    PeerWalStore, PeerWalStream, ReplicaRecords,
+    InProcessPeerWalClient, MAX_RECOVERY_BYTES, MAX_RECOVERY_BYTES_AT_ONCE, PeerWalClient,
+    PeerWalDisk, PeerWalError, PeerWalStore, PeerWalStream, RecoveryLimit, ReplicaRecords,
 };
 use object_store::memory::InMemory;
 use std::ffi::OsString;
@@ -154,14 +154,23 @@ impl Cluster {
     }
 
     /// One whose peer holds at most `limit` bytes of a cell.
-    async fn recovering(limit: u64) -> Self {
+    async fn recovering(limit: impl Into<RecoveryLimit>) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let of = dir.path().to_owned();
+        let disk = host_fs::blocking_async(move || HostDisk::of(&of)).await.unwrap();
+        Self::kept_on(dir, disk, limit).await
+    }
+
+    /// One whose peer has `disk`, and is held to `limit`.
+    async fn kept_on(
+        dir: tempfile::TempDir,
+        disk: Arc<HostDisk>,
+        limit: impl Into<RecoveryLimit>,
+    ) -> Self {
         let gated = Arc::new(Gated::over(Arc::new(InMemory::new())));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "peer-wal"));
         let root = dir.path().join("peer");
         aio::create_dir(&root).await.unwrap();
-        let of = root.clone();
-        let disk = host_fs::blocking_async(move || HostDisk::of(&of)).await.unwrap();
         let disks = vec![PeerWalDisk { root, host_disk: disk.clone() }];
         let store = PeerWalStore::open(disks, limit).await.unwrap();
         let client = InProcessPeerWalClient::new("peer:1", store);
@@ -406,6 +415,29 @@ async fn a_commit_waiting_for_room_goes_on_once_the_bucket_takes_segments() {
     cluster.a_taker_finds(last + 3).await;
 }
 
+/// A peer whose disk is nearly full takes no more of a writer's commits, which wait for the bucket
+/// and fail none, and leaves its own cells what they slow down in as their disk fills.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_waits_for_the_bucket_and_leaves_its_peers_cells_their_headroom() {
+    // The peer's alone: the writer's cell is on the filesystem's.
+    let disk = HostDisk::in_memory(Default::default);
+    disk.govern(2 * LOW, LOW, false);
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::kept_on(dir, disk, MAX_RECOVERY_BYTES).await;
+    let (open, last) = cluster.ahead_of_its_bucket().await;
+    assert!(1 < last && last < ENOUGH, "the peer answered {last} commits");
+    let spare = cluster.disk.spare();
+    assert!(spare >= LOW, "{spare} bytes left the peer's own cells, of {LOW}");
+    let mut waiting = std::pin::pin!(commit(&open, last + 2));
+    let answer = timeout(A_WHILE, &mut waiting).await;
+    assert!(answer.is_err(), "answered with no room on the peer and no bucket: {answer:?}");
+
+    cluster.gated.no_segments.store(false, Relaxed);
+    timeout(SOON, waiting).await.expect("the commit waits for good").unwrap();
+    timeout(SOON, open.wait_uploaded()).await.unwrap().unwrap();
+    cluster.a_taker_finds(last + 2).await;
+}
+
 /// A commit larger than a peer may hold is the bucket's alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_larger_than_a_taker_reads_goes_to_the_bucket() {
@@ -448,12 +480,13 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// A host takes a cell whose peer has more of it than the host may hold in memory, and more than
-/// it could once read off a peer at all.
+/// it could once read off a peer at all: a bucket at storage 14 lets its writer go on past that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_takeover_takes_no_more_memory_the_more_its_peer_has() {
     const COMMIT: usize = 4 << 20;
-    const COMMITS: u64 = MAX_RECOVERY_BYTES / COMMIT as u64 + 8;
-    let cluster = Cluster::recovering(u64::MAX).await;
+    const COMMITS: u64 = MAX_RECOVERY_BYTES_AT_ONCE / COMMIT as u64 + 8;
+    let ratcheted = RecoveryLimit::Of(Arc::new(formats::Ratchet::at(14)));
+    let cluster = Cluster::recovering(ratcheted).await;
     let open = cluster.opened_by("first").await.unwrap();
     write(&open, 1, &pattern(1, BLOCK)).await;
     open.commit(Some(&[1])).await.unwrap();
@@ -463,7 +496,7 @@ async fn a_takeover_takes_no_more_memory_the_more_its_peer_has() {
         timeout(SOON, open.commit_ordered(Some(&[n as u8]))).await.unwrap().unwrap();
     }
     let held = cluster.disk.wal.get();
-    assert!(held > MAX_RECOVERY_BYTES, "the peer has but {} MiB", held >> 20);
+    assert!(held > MAX_RECOVERY_BYTES_AT_ONCE, "the peer has but {} MiB", held >> 20);
     let taken = cluster.opened_by("taker").await.unwrap();
     assert_eq!(taken.root(), Ok(vec![1 + COMMITS as u8]));
     let mut data = vec![0; COMMIT];

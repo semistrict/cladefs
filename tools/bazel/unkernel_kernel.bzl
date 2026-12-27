@@ -1308,14 +1308,13 @@ trap 'rm -rf "$work"' EXIT
 tc="$root/{tc_root}"
 export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
 
-# The training disk: a fresh XFS (mkfs.xfs from the build host's xfsprogs, scripts/host-packages.txt,
-# as the kernel's other host tools are), which the workload mounts and fills. It is in sbin, which
-# an action's PATH may leave out.
-mkfs_xfs="$(command -v mkfs.xfs || true)"
-for d in /usr/sbin /sbin; do [[ -n "$mkfs_xfs" ]] || {{ [[ -x "$d/mkfs.xfs" ]] && mkfs_xfs="$d/mkfs.xfs"; }}; done
-[[ -n "$mkfs_xfs" ]] || {{ echo "PGO training needs mkfs.xfs (xfsprogs) on the build host" >&2; exit 1; }}
+# The training disk: a fresh ext4 (mke2fs from the build host's e2fsprogs), which the workload mounts,
+# grows and fills. It is in sbin, which an action's PATH may leave out.
+mke2fs="$(command -v mke2fs || true)"
+for d in /usr/sbin /sbin; do [[ -n "$mke2fs" ]] || {{ [[ -x "$d/mke2fs" ]] && mke2fs="$d/mke2fs"; }}; done
+[[ -n "$mke2fs" ]] || {{ echo "PGO training needs mke2fs (e2fsprogs) on the build host" >&2; exit 1; }}
 truncate -s {disk_mib}M "$work/train.img"
-"$mkfs_xfs" -q -f "$work/train.img"
+"$mke2fs" -q -F -t ext4 -b 4096 "$work/train.img"
 
 LLVM_PROFILE_FILE="$work/train-%p-%m.profraw" timeout {timeout} \\
     "$root/{bin}" --mem {mem_mib} --cpus {cpus} --disk "$work/train.img" -- {workload} \\
