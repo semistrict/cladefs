@@ -388,6 +388,7 @@ fn make_restore(
         root_dax_window_bytes,
         balloon,
         nested_virtualization: false,
+        disable_pause_exits: false,
         memory_backend_socket: restore.memory_backend_socket.clone(),
         cpu_template: String::new(),
         extra_disks: restored_extra_disks,
