@@ -15,7 +15,7 @@ use cladefs_core::{CellId, Errno, pages::page_size};
 use cladefs_wire::memory_backend::GuestRegion;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tonic::Status;
@@ -57,25 +57,32 @@ impl crate::Daemon {
         return &self.memory_backends.exports;
     }
 
+    /// Finishes one cell of a VM's: with the last of those whose hand-overs were bound to its
+    /// ticket ([`Exports::bind_plan`]), the VM's move, whose RAM nothing reads any more then.
     pub(crate) async fn finish_vm_migration(
         self: &Arc<Self>,
         vm: FinishVmMigrationRequest,
     ) -> Result<(), Status> {
         let exports = self.ram_exports();
         let key: Ticket = vm.transfer.as_slice().try_into().map_err(|_| status(Errno::EINVAL))?;
-        let plan = vm.plan.as_ref().ok_or_else(|| status(Errno::EINVAL))?;
+        let plan = crate::migration::handover::Plan::decode(vm.plan.as_ref())?;
         let digest: Ticket = Sha256::digest(vm.encode_to_vec()).into();
-        let memory = CellId { tenant: plan.tenant, id: plan.source_memory_cell };
+        let memory = plan.memory.ok_or_else(|| status(Errno::EINVAL))?;
         let source = {
             let state = exports.transfers.lock().unwrap_or_else(PoisonError::into_inner);
             if state.completed(&key, &digest).map_err(status)? {
                 return Ok(());
             }
             let source = state.active.get(&key).ok_or_else(|| status(Errno::ESTALE))?;
-            let expected: Ticket = Sha256::digest(plan.encode_to_vec()).into();
+            let cells = source.cells();
+            let moving = cells.get(&plan.cell).ok_or_else(|| status(Errno::ESTALE))?;
+            if moving.finished == Some(digest) {
+                return Ok(());
+            }
             if source.backend.memory != memory
-                || source.plan.get() != Some(&expected)
-                || source.receipt.get().is_none_or(|r| r.as_slice() != vm.receipt)
+                || moving.finished.is_some()
+                || moving.plan != plan.key
+                || moving.receipt.is_none_or(|r| r.as_slice() != vm.receipt)
                 || source.receiver.get().is_none_or(|r| r.as_slice() != vm.receiver)
             {
                 return Err(status(Errno::ESTALE));
@@ -85,7 +92,7 @@ impl crate::Daemon {
 
         // Only this VM depends on these peers. Recheck the exact export
         // after the network calls, under the lock that admits RAM reads.
-        crate::migration::handover::confirmed(self, plan, &vm.peer, &vm.receiver).await?;
+        crate::migration::handover::confirmed(self, &plan, &vm.peer, &vm.receiver).await?;
         let mut state = exports.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         if state.completed(&key, &digest).map_err(status)? {
             return Ok(());
@@ -93,19 +100,23 @@ impl crate::Daemon {
         if !state.active.get(&key).is_some_and(|s| Arc::ptr_eq(s, &source)) {
             return Err(status(Errno::ESTALE));
         }
-        if source.busy.available_permits() != READS {
-            return Err(status(Errno::EBUSY));
+        let mut cells = source.cells();
+        let last = cells.iter().all(|(cell, m)| *cell == plan.cell || m.finished.is_some());
+        if last {
+            if source.busy.available_permits() != READS {
+                return Err(status(Errno::EBUSY));
+            }
+            if std::iter::once(&memory).chain(cells.keys()).any(|c| state.cells.contains(c)) {
+                return Err(status(Errno::ESTALE));
+            }
         }
-        let cells = plan.cells.iter().map(|m| CellId { tenant: plan.tenant, id: m.cell });
-        if state.cells.contains(&memory)
-            || cells.clone().any(|c| c == memory || state.cells.contains(&c))
-        {
-            return Err(status(Errno::ESTALE));
+        cells.get_mut(&plan.cell).ok_or_else(|| status(Errno::ESTALE))?.finished = Some(digest);
+        if last {
+            state.cells.insert(memory);
+            state.cells.extend(cells.keys());
+            state.done.insert(key, cells.values().filter_map(|m| m.finished).collect());
+            state.active.remove(&key);
         }
-        state.cells.insert(memory);
-        state.cells.extend(cells);
-        state.done.insert(key, digest);
-        state.active.remove(&key);
         Ok(())
     }
 
@@ -126,7 +137,8 @@ impl crate::Daemon {
 #[derive(Default)]
 struct Transfers {
     active: HashMap<Ticket, Arc<Source>>,
-    done: HashMap<Ticket, Ticket>,
+    /// The hash of each request that finished one of the VM's cells, by its ticket.
+    done: HashMap<Ticket, HashSet<Ticket>>,
     cells: HashSet<CellId>,
     retired: bool,
 }
@@ -134,28 +146,45 @@ struct Transfers {
 impl Transfers {
     fn completed(&self, key: &Ticket, digest: &Ticket) -> Result<bool, Errno> {
         match self.done.get(key) {
-            Some(previous) if previous != digest => Err(Errno::ESTALE),
-            previous => Ok(previous.is_some()),
+            None => Ok(false),
+            Some(finished) if finished.contains(digest) => Ok(true),
+            Some(_) => Err(Errno::ESTALE),
         }
     }
 }
 
 impl Exports {
-    pub(crate) fn bind_plan(&self, key: &[u8], memory: CellId, plan: Ticket) -> Result<(), Errno> {
+    /// Binds hand-over `plan` of `cell` to the ticket `key` of the VM's RAM: the VM has moved once
+    /// each cell bound has. A cell that moves by another plan needs a new ticket.
+    pub(crate) fn bind_plan(
+        &self,
+        key: &[u8],
+        memory: CellId,
+        cell: CellId,
+        plan: Ticket,
+    ) -> Result<(), Errno> {
         let state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         let source = state.active.get(key).ok_or(Errno::ESTALE)?;
-        if source.backend.memory != memory || *source.plan.get_or_init(|| plan) != plan {
+        if source.backend.memory != memory {
             return Err(Errno::ESTALE);
         }
-        Ok(())
+        let bound = Moving { plan, receipt: None, finished: None };
+        match source.cells().entry(cell).or_insert(bound).plan == plan {
+            true => Ok(()),
+            false => Err(Errno::ESTALE),
+        }
     }
-    pub(crate) fn prepared(&self, key: &[u8], receipt: Ticket) -> Result<(), Errno> {
+
+    /// Notes the receipt that the target gives for `cell` once it has installed it.
+    pub(crate) fn prepared(&self, key: &[u8], cell: CellId, receipt: Ticket) -> Result<(), Errno> {
         let state = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         let source = state.active.get(key).ok_or(Errno::ESTALE)?;
-        if *source.receipt.get_or_init(|| receipt) != receipt {
-            return Err(Errno::ESTALE);
+        let mut cells = source.cells();
+        let moving = cells.get_mut(&cell).ok_or(Errno::ESTALE)?;
+        match *moving.receipt.get_or_insert(receipt) == receipt {
+            true => Ok(()),
+            false => Err(Errno::ESTALE),
         }
-        Ok(())
     }
     pub(crate) fn received(&self, key: &[u8], tenant: u64) -> bool {
         self.arrivals
@@ -211,9 +240,24 @@ struct Backend {
 struct Source {
     backend: Arc<Backend>,
     receiver: OnceLock<Ticket>,
-    plan: OnceLock<Ticket>,
-    receipt: OnceLock<Ticket>,
+    /// The cells that move with it. Locked under the registry's lock.
+    cells: Mutex<BTreeMap<CellId, Moving>>,
     busy: Arc<tokio::sync::Semaphore>,
+}
+
+impl Source {
+    fn cells(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, Moving>> {
+        self.cells.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One cell of a VM's, on its way.
+struct Moving {
+    /// The hash of its plan.
+    plan: Ticket,
+    receipt: Option<Ticket>,
+    /// The hash of the request that finished it.
+    finished: Option<Ticket>,
 }
 
 struct Arrival {
@@ -284,8 +328,7 @@ impl Exports {
             Arc::new(Source {
                 backend: endpoint.backend.clone(),
                 receiver: OnceLock::new(),
-                plan: OnceLock::new(),
-                receipt: OnceLock::new(),
+                cells: Mutex::default(),
                 busy: Arc::new(tokio::sync::Semaphore::new(READS)),
             }),
         );

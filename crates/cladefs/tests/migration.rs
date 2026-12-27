@@ -283,7 +283,7 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     for sequence in 1..=BEFORE {
         write(&client, own(sequence));
     }
-    let mut moving = CellMove::new(&[child], (source_inc, &source_at), target_inc);
+    let mut moving = CellMove::new(child, (source_inc, &source_at), target_inc);
     source.allow(&moving).unwrap();
     std::thread::scope(|scope| {
         let copying = scope.spawn(|| target.pre_copy(&moving));
@@ -397,7 +397,7 @@ impl Forked {
     /// A move of the cell from the source to the target, of which nothing is done.
     fn planned(&self) -> CellMove {
         let source = (self.source.incarnation(), self.peers[0][0].as_str());
-        CellMove::new(&[self.child], source, self.target.incarnation())
+        CellMove::new(self.child, source, self.target.incarnation())
     }
 
     /// A move of the cell from the source to the target, which copied it already.
@@ -532,32 +532,88 @@ fn a_hand_over_ended_leaves_the_source_serving() {
     forked.assert_moved(&moving, 4);
 }
 
-/// The source asked to take back several ephemeral cells their target has by then says so, and keeps
-/// nothing of any of them: asked again too, as after an answer lost.
+/// Board 19633: the calls of a hand-over's target, sent to its source by mistake, are refused, and
+/// leave the one copy of the cell, which they would clear as one of a target's from an earlier move.
 #[test]
-fn a_source_told_that_several_cells_moved_keeps_none_of_them() {
-    let forked = forked(2);
-    let other = forked.fork_another(3);
-    let cells = [forked.child, other];
-    let source = (forked.source.incarnation(), forked.peers[0][0].as_str());
-    let mut moving = CellMove::new(&cells, source, forked.target.incarnation());
+fn a_source_asked_as_the_target_keeps_the_cell() {
+    let forked = forked(4);
+    let mut moving = forked.planned();
+    forked.source.allow(&moving).unwrap();
+    let refused = |answer: Result<(), cladefs::Error>| {
+        let refused = answer.unwrap_err();
+        assert_eq!(refused.errno(), Some(cladefs::Errno::ESTALE), "{refused:#}");
+        assert!(forked.here().exists(), "the source removed the one copy of its cell");
+    };
+    refused(forked.source.pre_copy(&moving));
     forked.source.start(&mut moving).unwrap();
+    refused(forked.source.receive(&moving).map(drop));
     forked.target.receive(&moving).unwrap();
+    forked.assert_moved(&moving, 4);
+}
+
+/// A VM's cells move at the same time, each by a plan of its own. The source asked to take each back
+/// says that it moved, and keeps nothing of it: asked again too, as after an answer lost.
+#[test]
+fn the_cells_of_a_vm_move_at_the_same_time() {
+    let forked = forked(2);
+    let cells = [(forked.child, 2), (forked.fork_another(3), 3), (forked.fork_another(1), 1)];
+    let source = (forked.source.incarnation(), forked.peers[0][0].as_str());
+    let target = forked.target.incarnation();
     let there = |host, cell| cell_dir(&forked.host(host), cell).exists();
-    for asked in ["first", "again"] {
-        let moved = forked.source.abort(&moving).unwrap_err();
-        assert_eq!(moved.errno(), Some(cladefs::Errno::EEXIST), "asked {asked}: {moved:#}");
-        for cell in cells {
-            assert_eq!((there(0, cell), there(1, cell)), (false, true), "asked {asked}: {cell}");
+    let forked = &forked;
+    std::thread::scope(|vm| {
+        for (cell, _) in cells {
+            vm.spawn(move || {
+                let mut moving = CellMove::new(cell, source, target);
+                forked.source.start(&mut moving).unwrap();
+                forked.target.receive(&moving).unwrap();
+                for asked in ["first", "again"] {
+                    let moved = forked.source.abort(&moving).unwrap_err();
+                    let said = moved.errno();
+                    assert_eq!(said, Some(cladefs::Errno::EEXIST), "asked {asked}: {moved:#}");
+                    let kept = (there(0, cell), there(1, cell));
+                    assert_eq!(kept, (false, true), "asked {asked}: {cell}");
+                }
+            });
         }
-    }
-    for (cell, extents) in [(forked.child, 2), (other, 3)] {
+    });
+    for (cell, extents) in cells {
         let client = CellClient::connect_cell(&forked.target.vms, cell).unwrap();
         for sequence in 1..=extents {
             let extent = ExtentId { cell: cell.id, sequence };
             assert!(read(&client, extent) == data(sequence), "{cell}'s extent {sequence}");
         }
     }
+}
+
+/// A cell moved, came back, and was written to here. The abort of its first move, asked again as
+/// after an answer lost, takes nothing of it: it says that the cell is here, and removes no copy.
+#[test]
+fn an_abort_asked_again_leaves_a_cell_that_came_back() {
+    use cladefs::Errno;
+    let forked = forked(2);
+    let (here, there) = (forked.source.incarnation(), forked.target.incarnation());
+    let mut away = forked.planned();
+    forked.source.start(&mut away).unwrap();
+    forked.target.receive(&away).unwrap();
+    // Not told yet, the source has its copy still.
+    let mut back = CellMove::new(forked.child, (there, forked.peers[1][0].as_str()), here);
+    forked.target.start(&mut back).unwrap();
+    forked.source.receive(&back).unwrap();
+    let left = forked.target.abort(&back).unwrap_err();
+    assert_eq!(left.errno(), Some(Errno::EEXIST), "{left:#}");
+    let client = CellClient::connect_cell(&forked.source.vms, forked.child).unwrap();
+    write(&client, ExtentId { cell: forked.child.id, sequence: 3 });
+    drop(client);
+
+    for asked in ["first", "again"] {
+        forked.source.abort(&away).unwrap();
+        let at = (forked.here().exists(), forked.there().exists());
+        assert_eq!(at, (true, false), "asked {asked}");
+        let late = forked.target.receive(&away).unwrap_err();
+        assert_eq!(late.errno(), Some(Errno::ESTALE), "asked {asked}: {late:#}");
+    }
+    forked.assert_served_again(3);
 }
 
 /// Board 19531: a read of the bucket that fails for a moment, on the source as a hand-over starts
