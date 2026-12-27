@@ -2297,7 +2297,7 @@ fn apply_disk_dirty_outcome(
     disk_size: u64,
     unit: u64,
     reply: Result<(u64, Option<OwnedFd>), super::DiskDirtyError>,
-) -> Result<(), Errno> {
+) -> Result<u64, Errno> {
     let (units, file) = match reply {
         Ok(reply) => reply,
         Err(super::DiskDirtyError::Retryable(errno)) => return Err(errno),
@@ -2321,28 +2321,30 @@ fn finish_dirty_disk_transfer(
     unit: u64,
     units: u64,
     file: Option<OwnedFd>,
-) -> Result<(), Errno> {
+) -> Result<u64, Errno> {
     if units == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let res = match file {
         None => Err(Errno::EINVAL),
         Some(_) if units > disk_size / unit => Err(Errno::EINVAL),
         Some(file) => apply_dirty_disk_file(blocks, file, units, unit, disk_size),
     };
-    if let Err(errno) = res {
-        // Abandon this failed batch. Preserve the original request error.
-        let _ = blocks.abort_staged();
-        *failed = true;
-        return Err(errno);
+    match res {
+        Ok(applied_bytes) => Ok(applied_bytes),
+        Err(errno) => {
+            // Abandon this failed batch. Preserve the original request error.
+            let _ = blocks.abort_staged();
+            *failed = true;
+            Err(errno)
+        }
     }
-    Ok(())
 }
 
 /// Reads `units` `(offset: u64, data: [u8; unit])` records from `fd` (untrusted VM process file)
 /// and writes or discards each unit in `blocks`. Validates that `fd` is a regular file of exact
 /// expected size and that every record's offset is valid before mutating `blocks` (hotbed review
-/// 270 finding 1493).
+/// 270 finding 1493). Returns the number of dirty disk bytes applied (board 20101).
 #[cfg(any(target_os = "macos", test))]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn apply_dirty_disk_file(
@@ -2351,9 +2353,10 @@ fn apply_dirty_disk_file(
     units: u64,
     unit: u64,
     disk_size: u64,
-) -> Result<(), Errno> {
+) -> Result<u64, Errno> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let unit_len = usize::try_from(unit).map_err(|_| Errno::EINVAL)?;
+    let applied_bytes = units.checked_mul(unit).ok_or(Errno::EINVAL)?;
     let record_len = 8u64.checked_add(unit).ok_or(Errno::EINVAL)?;
     let expected_len = units.checked_mul(record_len).ok_or(Errno::EINVAL)?;
     // outside the simulation: wraps the received SCM_RIGHTS descriptor from the VM process.
@@ -2406,5 +2409,5 @@ fn apply_dirty_disk_file(
         }
         done = done.checked_add(1).ok_or(Errno::EINVAL)?;
     }
-    Ok(())
+    Ok(applied_bytes)
 }

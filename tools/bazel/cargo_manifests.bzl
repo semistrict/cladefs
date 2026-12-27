@@ -691,14 +691,18 @@ def _resolve_workspace_features(members):
     for _ in range(max_iters):
         changed = False
         for name, m in members.items():
-            dep_by_key = {d["dep_key"]: d for d in m["deps"]}
+            # Keep every section entry per dep_key so a non-optional dev-dependency never shadows
+            # an optional normal dependency of the same key (board 19083).
+            deps_by_key = {}
+            for d in m["deps"]:
+                deps_by_key.setdefault(d["dep_key"], []).append(d)
             for f in list(active_feats[name].keys()):
                 if f == "failpoints":
                     continue
                 for item in m["features"].get(f, []):
                     if item.startswith("dep:"):
                         dk = item[4:]
-                        if dk not in dep_by_key:
+                        if dk not in deps_by_key:
                             fail("cargo_manifests: feature '{}' of '{}' references unknown dep '{}'".format(
                                 f,
                                 name,
@@ -711,36 +715,47 @@ def _resolve_workspace_features(members):
                         dp, _, fp = item.partition("/")
                         weak = dp.endswith("?")
                         dk = dp[:-1] if weak else dp
-                        d = dep_by_key.get(dk)
-                        if not d:
+                        ds = deps_by_key.get(dk)
+                        if not ds:
                             fail("cargo_manifests: feature '{}' of '{}' references unknown dep '{}' in '{}'".format(
                                 f,
                                 name,
                                 dk,
                                 item,
                             ))
-                        if not weak and d["optional"] and dk not in active_opt_deps[name]:
+                        has_optional = False
+                        has_required = False
+                        for d in ds:
+                            if d["optional"]:
+                                has_optional = True
+                            else:
+                                has_required = True
+                        if not weak and has_optional and dk not in active_opt_deps[name]:
                             active_opt_deps[name][dk] = True
                             changed = True
-                        is_active = (not d["optional"]) or (dk in active_opt_deps[name])
+                        is_active = has_required or (dk in active_opt_deps[name])
                         if is_active:
-                            if d["is_internal"] and d["real_pkg"] in members:
-                                if fp != "failpoints" and fp not in active_feats[d["real_pkg"]]:
-                                    active_feats[d["real_pkg"]][fp] = True
-                                    changed = True
-                            elif not d["is_internal"]:
-                                if not (d["real_pkg"] == "fail" and fp == "failpoints"):
-                                    fset = extra_ext_feats[name].setdefault(dk, {})
-                                    if fp not in fset:
-                                        fset[fp] = True
+                            for d in ds:
+                                if d["is_internal"] and d["real_pkg"] in members:
+                                    if fp != "failpoints" and fp not in active_feats[d["real_pkg"]]:
+                                        active_feats[d["real_pkg"]][fp] = True
                                         changed = True
+                                elif not d["is_internal"]:
+                                    if not (d["real_pkg"] == "fail" and fp == "failpoints"):
+                                        fset = extra_ext_feats[name].setdefault(dk, {})
+                                        if fp not in fset:
+                                            fset[fp] = True
+                                            changed = True
                     else:
                         if item in m["features"] and item != "failpoints" and item not in active_feats[name]:
                             active_feats[name][item] = True
                             changed = True
-                        if item in dep_by_key and dep_by_key[item]["optional"] and item not in active_opt_deps[name]:
-                            active_opt_deps[name][item] = True
-                            changed = True
+                        if item in deps_by_key and item not in active_opt_deps[name]:
+                            for d in deps_by_key[item]:
+                                if d["optional"]:
+                                    active_opt_deps[name][item] = True
+                                    changed = True
+                                    break
             for d in m["deps"]:
                 if d["optional"] and d["dep_key"] in active_opt_deps[name] and d["is_internal"] and d["real_pkg"] in members:
                     tgt = d["real_pkg"]

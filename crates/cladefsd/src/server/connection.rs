@@ -113,12 +113,11 @@ pub(super) fn start_connection_scoped(
         #[cfg(not(madsim))]
         let _conn_doing = conn_doing;
         let _counted = counted;
-        let _connected = connected;
         #[cfg(not(madsim))]
-        run_connection(stream, tenant, connector, wire_opening, closing_rx).await;
+        run_connection(stream, tenant, connector, connected, wire_opening, closing_rx).await;
         #[cfg(madsim)]
-        run_connection(stream, tenant, connector).await;
-        drop((_connected, _counted));
+        run_connection(stream, tenant, connector, connected).await;
+        drop(_counted);
         #[cfg(not(madsim))]
         drop(_conn_doing);
         // Its waiter gone: nothing to tell.
@@ -144,6 +143,7 @@ pub(super) async fn run_connection(
     stream: crate::wire::Stream,
     tenant: Arc<Tenant>,
     connector: Connector,
+    connected: crate::drain::Doing,
     #[cfg(not(madsim))] wire_opening: Option<crate::embedded::WireOpeningGuard>,
     #[cfg(not(madsim))] closing_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
@@ -175,7 +175,7 @@ pub(super) async fn run_connection(
         }
     };
     let (alive, gone_for_good) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
-    let alive = Arc::new(alive);
+    let alive = Arc::new(ConnectionAlive { _gone: alive, _connected: Some(connected) });
     let connection = Arc::new_cyclic(|this| Connection {
         this: this.clone(),
         tenant,

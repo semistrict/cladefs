@@ -133,6 +133,13 @@ impl NodeLevel {
     }
 
     pub(super) fn decode(self, index: u64, block: Box<[u8]>) -> Result<Node, Error> {
+        if block.len() != self.block_size {
+            anyhow::bail!(
+                "tree node reader returned {} bytes, expected {}",
+                block.len(),
+                self.block_size
+            );
+        }
         Tree::decode(block, (self.level, index), self.child_count(index))
     }
 
@@ -152,7 +159,6 @@ impl NodeLevel {
         self.decode(index, block)
     }
 
-    // Warming accepts the callback's block length (board 17928).
     pub(super) async fn warm<F, Fut>(
         self,
         index: u64,
@@ -567,12 +573,6 @@ impl Tree {
                     let Some(block) = read_node(at.extent, offset, block_size).await? else {
                         return Ok(false);
                     };
-                    if block.len() != block_size {
-                        anyhow::bail!(
-                            "tree node reader returned {} bytes, expected {block_size}",
-                            block.len()
-                        );
-                    }
                     geometry.decode(index, block)?
                 } else {
                     geometry.empty(index)

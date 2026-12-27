@@ -14,18 +14,18 @@
 # - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
 #   `firecracker-series`, `unkernel-sanitizers`) are path-gated via `changes` outputs and never block `test` on the
 #   critical path.
-# - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
+# - Rust PRs run one warm `unit` job (remaining tests, FUSE and RPC latency excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base`, no rule searches),
-#   `fuzz`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
+#   `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
 #   Coccinelle only when guest/cocci changed), plus path-filtered
 #   `guest`/`go`/`firecracker`/`worker`. macOS is skipped on PRs.
-# - Heavy/post-merge checks (full workspace, soak, musl-release, object-stores,
-#   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
-#   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
-#   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
-#   checks (`soak` in ci-matrix.py, board 17466); macos (madsim/shuttle) and 2,000-seed madsim
-#   soak run in nightly.yml; 30m soak runs in hunt.yml.
+# - Heavy/post-merge checks (full workspace, RPC latency, fuzz, soak, object-stores,
+#   full macos workspace/guest, full 200-seed madsim + rule searches) run on push to
+#   main, workflow_dispatch and nightly (`schedule`); `musl-release` runs on nightly (`schedule`),
+#   `workflow_dispatch`, and `release.yml`; `formats`' proto compat runs on push (it compares
+#   commits); macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m soak runs
+#   in hunt.yml.
 #
 # GitHub Actions runs this workflow, and runs every job every time. hotbed, which ran it until
 # 2026-12-19 and still can (`hotbed ci run`), reuses a job's pass on the same Git tree. There a job
@@ -48,14 +48,12 @@ on:
     - cron: '30 0 * * *'
   workflow_dispatch:
 
-# cladefs: on main, one run at a time going to its end so a stream of pushes never cancels slow
-# jobs before they finish (board 16231); on pull requests, cancel superseded pushes immediately so
-# obsolete commits don't burn runners and queue newer pushes behind them. The nightly run has a
-# group of its own: in main's, a push queued behind it would replace it, as a group keeps one
-# pending run.
+# cladefs: cancel superseded pushes immediately on both pull requests and main so rapid merges
+# don't hold 15+ runners back-to-back (Bazel actions upload incrementally to the R2 remote cache
+# as each action finishes). The nightly (`schedule`) run keeps its own group and never cancels.
 concurrency:
   group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 # cladefs: the token reads the repository and nothing more (board 8603), as no job writes to it (firecracker-forward's gh
 # reads a public fork's history);
@@ -214,8 +212,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Test wasm2c file barriers, park runtime, and source bundle
         if: matrix.parts == 'scripts'
@@ -309,8 +309,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: scripts/test.sh
         env:
@@ -347,8 +349,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Test wasm2c file barriers and park runtime on macOS
         if: matrix.parts == 'workspace'
@@ -376,8 +380,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: object-stores
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The S3 tests, against RustFS
         run: scripts/test-rustfs.sh
@@ -393,9 +399,8 @@ jobs:
         run: scripts/test-openbao.sh
 
   # TASK-330.3: the extent daemon against a degraded bucket, five minutes of it, its VM processes
-  # writing all the while (cladefsd::tests::soak). Runs on push to main, workflow_dispatch and
-  # nightly, and on PRs touching what it checks (`soak` in scripts/ci-matrix.py, board 17466);
-  # Hunt runs it for 30 minutes every night.
+  # writing all the while (cladefsd::tests::soak). Runs post-merge on push to main,
+  # workflow_dispatch and nightly; Hunt runs it for 30 minutes every night.
   soak:
     needs: [changes]
     if: needs.changes.outputs.run_soak == 'true'
@@ -412,8 +417,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: soak
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The daemon against a degraded bucket, five minutes
         run: |
@@ -584,8 +591,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: unkernel-sanitizers
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The fused guest's tests under TSan
         run: bazel test --config=unkernel-tsan --test_output=errors //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
@@ -599,8 +608,8 @@ jobs:
   # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
   # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
   # repo cache; arm64 cladefsctl and Firecracker are smoke-tested under qemu-aarch64-static.
-  # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~21
-  # runner-min/PR).
+  # Runs on nightly (`schedule`), workflow_dispatch, and release.yml (skipped on PRs and regular
+  # pushes to main to save ~30 runner-min per merge).
   musl-release:
     name: musl release (${{ matrix.target }})
     needs: [changes]
@@ -636,8 +645,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Build and verify static musl binaries
         run: >-

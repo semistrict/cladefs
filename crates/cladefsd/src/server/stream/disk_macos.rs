@@ -174,7 +174,7 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) async fn pull_and_apply_dirty_disk(&self, disk: &mut DaxDisk) -> Result<(), Errno> {
+    pub(super) async fn pull_and_apply_dirty_disk(&self, disk: &mut DaxDisk) -> Result<u64, Errno> {
         let reply = self.request_disk_dirty().await;
         let unit = cladefs_core::dax::map_unit();
         apply_disk_dirty_outcome(&disk.blocks, &mut disk.failed, disk.size, unit, reply)
@@ -271,7 +271,9 @@ impl Connection {
                 // Pull and apply dirty guest pages coherently before flushing the resize so
                 // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board
                 // 15269, hotbed review 270 finding 1494).
-                self.pull_and_apply_dirty_disk(disk).await?;
+                let t_pull = std::time::Instant::now();
+                let committed_bytes = self.pull_and_apply_dirty_disk(disk).await?;
+                let read_ns = t_pull.elapsed().as_nanos() as u64;
                 if let Err(err) = disk.blocks.resize(capacity) {
                     log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
                     // Abandon this failed batch. Preserve the original request error.
@@ -279,6 +281,8 @@ impl Connection {
                     disk.failed = true;
                     return Err(Errno::EIO);
                 }
+                let flush_before = disk.blocks.flush_stats();
+                let t_flush = std::time::Instant::now();
                 self.flush_dax_disk_with_capacity(
                     disk,
                     open_cell,
@@ -286,6 +290,10 @@ impl Connection {
                     growth.as_ref().map(|_| target_cap),
                 )
                 .await?;
+                let flush_ns = t_flush.elapsed().as_nanos() as u64;
+                let flush_delta = disk.blocks.flush_stats().saturating_sub(flush_before);
+                crate::metrics::record_disk_commit(committed_bytes, 0, read_ns, 0, flush_ns);
+                crate::metrics::record_disk_flush(flush_delta);
                 Ok(())
             }
             .await;
@@ -319,8 +327,16 @@ impl Connection {
         if disk.failed {
             return Err(Errno::EIO);
         }
-        self.pull_and_apply_dirty_disk(disk).await?;
+        let t_pull = std::time::Instant::now();
+        let committed_bytes = self.pull_and_apply_dirty_disk(disk).await?;
+        let read_ns = t_pull.elapsed().as_nanos() as u64;
+        let flush_before = disk.blocks.flush_stats();
+        let t_flush = std::time::Instant::now();
         self.flush_dax_disk(disk, &open_cell).await?;
+        let flush_ns = t_flush.elapsed().as_nanos() as u64;
+        let flush_delta = disk.blocks.flush_stats().saturating_sub(flush_before);
+        crate::metrics::record_disk_commit(committed_bytes, 0, read_ns, 0, flush_ns);
+        crate::metrics::record_disk_flush(flush_delta);
         Ok(())
     }
 

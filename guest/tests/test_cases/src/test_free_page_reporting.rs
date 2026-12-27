@@ -104,8 +104,7 @@ mod host {
             let dir = root.parent().context("the root has no parent")?;
             let metrics = dir.join("metrics.json");
             // A Unix socket's path is short.
-            let uds =
-                std::env::temp_dir().join(format!("cladefs-fpr-{}.vsock", std::process::id()));
+            let uds = Vm::own_socket("fpr.vsock");
             let listener = UnixListener::bind(format!("{}_{PORT}", uds.display()))?;
             let mut vm = Vm::new(1, 512)?;
             vm.guest_kernel()?;
