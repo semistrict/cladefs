@@ -17,7 +17,7 @@ Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to thir
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, its wasm64 musl, + cladefs patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, ext4-DAX, `knfsd`, its wasm64 musl, + cladefs patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/` |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | cladefs's host of the fused guest and its DAX device | GPL-2.0 OR BSD-3-Clause | `gpl/host/`, `gpl/cladefs_unkernel_dax/` |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **`cladefs-guest`** (fused into the kernel) and Rust's std for wasm64 | BSD-3-Clause; MIT OR Apache-2.0 | `crates/cladefs_guest/`, `crates/cladefs_*_guest/`, `tools/rust_wasm64/`, Rust 1.101.0's rust-src |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **rekernel**'s patches to Rust's std and libc for wasm64 Linux | MIT OR Apache-2.0 | `examples/codex-wasm64/patches/` of `https://github.com/semistrict/rekernel` (pinned in `tools/bazel/unkernel.bzl` as `_REKERNEL_COMMIT`) |
@@ -54,7 +54,7 @@ From the repository root on Linux (canonical pinned, Bazel-cached targets — do
 bazel build //gpl:cladefs-unkernel-dax
 # Output: bazel-bin/gpl/cladefs-unkernel-dax
 
-# 2. Standalone hardened XFS wasm2c subprocess for FSKit / kwblk mounts, as a Linux executable (no
+# 2. Standalone hardened ext4 wasm2c subprocess for FSKit / kwblk mounts, as a Linux executable (no
 #    target builds the macOS one that CladeFS.app bundles):
 bazel build //gpl:unkernel-fs-hardened
 # Output: bazel-bin/gpl/out/unkernel-fs-hardened
@@ -62,7 +62,7 @@ bazel build //gpl:unkernel-fs-hardened
 
 ### Verify a named version through both export protocols
 
-On Linux with XFS tools installed, the following test imports a file into XFS, boots both `Serve9p` and `ServeNfs` exports via `//gpl:cladefs-unkernel-dax`, and verifies reads over TCP, pinned-version isolation across deletion/GC, `EBUSY` on stop with active clients, and release on disconnect:
+On Linux with e2fsprogs 1.47.1 or later installed, the following test imports a file into ext4, boots both `Serve9p` and `ServeNfs` exports via `//gpl:cladefs-unkernel-dax`, and verifies reads over TCP, pinned-version isolation across deletion/GC, `EBUSY` on stop with active clients, and release on disconnect:
 
 ```sh
 bazel test --config=sim //crates/cladefsd:version_exports_test

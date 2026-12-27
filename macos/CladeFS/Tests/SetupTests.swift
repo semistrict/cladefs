@@ -47,7 +47,7 @@ struct SetupTests {
     @MainActor
     static func checkLiveMount(in root: URL) async throws {
         let image = root.appendingPathComponent("GuestTest-\(UUID()).img")
-        try XfsImage.create(at: image, sizeMiB: XfsImage.minimumMiB)
+        try Ext4Image.create(at: image, sizeMiB: Ext4Image.minimumMiB)
         let payload = Data("Written through FSKit".utf8)
         for readOnly in [false, true] {
             print("Mounting through FSClient (readOnly=\(readOnly))")
@@ -73,17 +73,17 @@ struct SetupTests {
             }
             try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
         }
-        print("Verified live FSKit XFS write and read-only remount")
+        print("Verified live FSKit ext4 write and read-only remount")
     }
 
-    /// New XFS images, the seed alone and grown in the guest, each mounted read-write, written,
-    /// and remounted read-only; and the sizes and destinations `XfsImage` refuses.
+    /// New ext4 images, the seed alone and grown in the guest, each mounted read-write, written,
+    /// and remounted read-only; and the sizes and destinations `Ext4Image` refuses.
     static func checkImages(in root: URL) throws {
         let fm = FileManager.default
         let kernel = try locateBundledFusedGuest()
-        for sizeMiB in [XfsImage.minimumMiB, XfsImage.minimumMiB + 128] {
+        for sizeMiB in [Ext4Image.minimumMiB, Ext4Image.minimumMiB + 128] {
             let image = root.appendingPathComponent("test \(sizeMiB) MiB.img")
-            try XfsImage.create(at: image, sizeMiB: sizeMiB)
+            try Ext4Image.create(at: image, sizeMiB: sizeMiB)
             let bytes = try fm.attributesOfItem(atPath: image.path)[.size] as! NSNumber
             precondition(bytes.uint64Value == sizeMiB << 20)
             func mount(readOnly: Bool) throws -> OpaquePointer {
@@ -98,9 +98,9 @@ struct SetupTests {
             let volume = try mount(readOnly: false)
             var info = CladefsStatFs()
             let status = cladefs_fskit_statfs(volume, &info)
-            // The guest grew the XFS to fill the image: past the seed's size when the image is.
+            // The guest grew the ext4 to fill the image: past the seed's size when the image is.
             let total = info.total_blocks * info.block_size
-            precondition(sizeMiB == XfsImage.minimumMiB || total > XfsImage.minimumMiB << 20)
+            precondition(sizeMiB == Ext4Image.minimumMiB || total > Ext4Image.minimumMiB << 20)
             let name = Array("test.txt".utf8)
             let payload = Array("Saved in the guest".utf8)
             var item = CladefsStat()
@@ -117,13 +117,13 @@ struct SetupTests {
             precondition(count == payload.count && buffer == payload)
             precondition(cladefs_fskit_write(reopened, item.item_id, 0, payload, payload.count, &count) == EROFS)
             precondition(cladefs_fskit_unmount(reopened) == 0)
-            print("Mounted a new \(sizeMiB) MiB XFS")
+            print("Mounted a new \(sizeMiB) MiB ext4")
         }
-        for sizeMiB in [0, 1, XfsImage.minimumMiB - 1, XfsImage.maximumMiB + 1] {
+        for sizeMiB in [0, 1, Ext4Image.minimumMiB - 1, Ext4Image.maximumMiB + 1] {
             let image = root.appendingPathComponent("refused \(sizeMiB).img")
             do {
-                try XfsImage.create(at: image, sizeMiB: sizeMiB)
-                preconditionFailure("made a \(sizeMiB) MiB XFS")
+                try Ext4Image.create(at: image, sizeMiB: sizeMiB)
+                preconditionFailure("made a \(sizeMiB) MiB ext4")
             } catch is SetupError {
                 precondition(!fm.fileExists(atPath: image.path))
             }
@@ -132,7 +132,7 @@ struct SetupTests {
         let original = Data("keep this".utf8)
         try original.write(to: existing)
         do {
-            try XfsImage.create(at: existing, sizeMiB: 512)
+            try Ext4Image.create(at: existing, sizeMiB: 512)
             preconditionFailure("replaced an existing file")
         } catch is SetupError {
             let contents = try Data(contentsOf: existing)

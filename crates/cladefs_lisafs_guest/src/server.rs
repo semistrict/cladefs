@@ -1418,7 +1418,7 @@ impl Session {
         }
 
         // Fail closed unless the kernel explicitly reports `STATX_ATTR_DAX` on this inode:
-        // XFS with `dax=always` can silently disable DAX and fall back to the guest page cache
+        // a filesystem with `dax=always` can silently disable DAX and fall back to the guest page cache
         // on non-DAX devices, in which case host-side DAX bypass reads would observe stale bytes.
         let mut stx = std::mem::MaybeUninit::<LinuxStatx>::zeroed();
         // SAFETY: `raw_fd` is valid, `""` is NUL-terminated, and `stx` is a 256-byte `struct statx`.

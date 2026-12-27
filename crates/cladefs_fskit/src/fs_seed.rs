@@ -3,13 +3,13 @@
 // found in the LICENSE file.
 
 //! Sparse filesystem seed utilities (RLE block decoder, Castagnoli CRC32C, and RFC 4122 v4 UUID
-//! generation) used by [`crate::xfs_seed`].
+//! generation) used by [`crate::ext4_seed`].
 
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
 
 /// Pure-Rust Castagnoli CRC32C (polynomial `0x82F6_3B78`, initial `0xFFFF_FFFF`, final XOR
-/// `0xFFFF_FFFF`), matching Linux `xfs_cksum` (`crc32c`).
+/// `0xFFFF_FFFF`), the usual CRC-32C.
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &byte in data {

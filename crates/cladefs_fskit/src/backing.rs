@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Synchronous [`BlockBacking`] implementations for the macOS FSKit `unkernel` engine (`kwblk`):
-//! - [`FileBacking`]: local XFS disk image file (`.img`, `.xfs`)
+//! - [`FileBacking`]: local ext4 disk image file (`.img`, `.ext4`)
 //! - [`CallbackBacking`]: FSKit `FSBlockDeviceResource` via C read/write/flush callbacks
 //! - [`CladefsCellBacking`]: a `cladefs` `Kind::Disk` cell opened from a local cell directory,
 //!   an immutable bucket-backed cell version (`cladefs://version/...`), or a `cladefsd` VM socket.
@@ -17,17 +17,23 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
+use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unkernel_host::DAX_PAGE_SIZE;
+use unkernel_host::block::{range_within, write_zeros_with};
 
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB).
 const MAX_EXTENT_BLOCKS: u32 = 512;
 
+/// The least range of a cell's to be zeroed that is discarded, not stored as zeros: ext4's inode
+/// tables, 2 MiB for each block group a growth adds, few of them ever used.
+const DISCARD_ZEROES_MIN: u64 = 1 << 20;
+
 /// Dedicated non-zero tenant ID used when mounting default-tenant (`tenant == 0`) versions or
-/// creating default-tenant macOS XFS cells through the per-machine `cladefsd` control socket
+/// creating default-tenant macOS ext4 cells through the per-machine `cladefsd` control socket
 /// (`Grant` rejects tenant 0).
 pub(crate) const FSKIT_TENANT_ID: u64 = 0x0046_534b_4954_0001;
 
@@ -38,7 +44,7 @@ const STANDALONE_PART_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Parsed mount target from an FSKit resource path or `cladefs://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceTarget {
-    /// Local raw XFS disk image file (`.img`, `.xfs`).
+    /// Local raw ext4 disk image file (`.img`, `.ext4`).
     File(PathBuf),
     /// Standalone `cladefs` cell directory (local, S3, or GCS bucket referenced by its descriptor).
     CladefsDir { dir: PathBuf },
@@ -284,13 +290,21 @@ pub trait BlockBacking: Send + Sync + 'static {
     /// Flushes durable writes to the backing store.
     fn flush(&self) -> io::Result<()>;
 
+    /// Makes the `len` bytes at `offset` zeros, all of them, or none if they aren't all the
+    /// image's.
+    fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
+        write_zeros_with(range_within(self.disk_size(), offset, len)?, |at, zeros| {
+            self.write_at(at, zeros)
+        })
+    }
+
     /// Optional discard/TRIM notification.
     fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
 }
 
-/// Local XFS disk image file backing (`.img`, `.xfs`).
+/// Local ext4 disk image file backing (`.img`, `.ext4`).
 pub struct FileBacking {
     file: File,
     size: u64,
@@ -1478,6 +1492,23 @@ impl BlockBacking for CladefsCellBacking {
             }
             CellBackend::Daemon(daemon) => daemon.flush(),
         }
+    }
+
+    fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
+        let store = |range| write_zeros_with(range, |at, zeros| self.write_at(at, zeros));
+        let Range { start, end } = range_within(self.size, offset, len)?;
+        let block_size = match &self.backend {
+            CellBackend::Local(blocks) => blocks.block_size(),
+            CellBackend::Daemon(daemon) => daemon.block_size,
+        };
+        let whole = start.next_multiple_of(block_size)..end / block_size * block_size;
+        if self.read_only || whole.end < whole.start || whole.end - whole.start < DISCARD_ZEROES_MIN
+        {
+            return store(start..end);
+        }
+        store(start..whole.start)?;
+        store(whole.end..end)?;
+        self.discard(whole.start, whole.end - whole.start)
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
