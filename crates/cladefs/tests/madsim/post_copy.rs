@@ -2149,6 +2149,7 @@ impl Moving {
     async fn restart_target(&mut self) {
         restart_host(self.nodes[1].id()).await;
         let node = madsim::runtime::Handle::current().get_node(self.nodes[1].id()).unwrap();
+        node.spawn(async { drop(serving().await) }).await.unwrap();
         self.nodes[1] = node;
     }
 

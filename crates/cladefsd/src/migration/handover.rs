@@ -1031,46 +1031,12 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
             return Err(Status::unavailable("interrupted after acceptance"));
         }
     }
-    i.stage.install(d, p.target_token()).await?;
+    i.stage.install(d, &b, &now).await?;
     d.migrations.clear_pending_install(p.cell);
-    forget_own_dead_backup(d, &b, &p, &now).await?;
     if bucket_cell::buggify!(0.20) {
         return Err(Status::unavailable("buggify: the target took the cell, its answer lost"));
     }
     Ok(counts)
-}
-
-/// Clears the cell's backup peer, if that is this host before it restarted: the cell's whole log,
-/// checked against its digest, is on this host's disk now, and no peer of that incarnation will
-/// answer. As in a move between two hosts, each the other's backup. A third host's stays until the
-/// cell's upload catches up (review #1540 #6492).
-async fn forget_own_dead_backup(
-    d: &Daemon,
-    b: &ObjectBucket,
-    p: &Plan,
-    taken: &Head,
-) -> Result<(), Status> {
-    let (Some(addr), Some(store)) = (peers::address_on(d), d.peer_wal_store()) else {
-        return Ok(());
-    };
-    let dead = |head: &Head| {
-        head.wal_peer
-            .as_ref()
-            .is_some_and(|peer| peer.addr == addr && peer.incarnation != store.incarnation())
-    };
-    if !dead(taken) {
-        return Ok(());
-    }
-    let found = held(b, p.cell).await?;
-    if found.head.transfer.is_some() || !p.at_target(&found.head) || !dead(&found.head) {
-        return Ok(());
-    }
-    let next = Head { wal_peer: None, ..found.head.clone() };
-    match head::swap(b, p.cell, &found, next).await {
-        // Another took it since, and its backup is its own to see to.
-        Ok(_) | Err(bucket_cell::Error::Fenced) => Ok(()),
-        Err(err) => Err(failed(err)),
-    }
 }
 
 pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Result<(), Status> {

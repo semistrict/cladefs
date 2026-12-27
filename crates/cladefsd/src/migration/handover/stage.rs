@@ -98,14 +98,25 @@ impl Stage {
         validate(d, &path, self.cell, token).await.map(drop)
     }
 
-    /// Makes it the cell's directory, the head of the cell saying that it is this host's: by `token`,
-    /// a persistent cell's. Asked again, finishes what is left of it, if anything is.
-    pub(super) async fn install(&self, d: &Daemon, token: Option<u64>) -> Result<(), Status> {
+    /// Makes it the cell's directory, `head`, the cell's, saying that it is this host's. Asked again,
+    /// finishes what is left of it, if anything is.
+    pub(super) async fn install(
+        &self,
+        d: &Daemon,
+        b: &ObjectBucket,
+        head: &Head,
+    ) -> Result<(), Status> {
+        let token = head.ephemeral_owner.is_none().then_some(head.token);
         let (stage, path) = (self.path(), self.installed());
-        if aio::exists(&stage).await.map_err(failed)? {
-            if aio::exists(&path).await.map_err(failed)? {
-                return Err(stale());
-            }
+        let staged = aio::exists(&stage).await.map_err(failed)?;
+        if !staged {
+            validate(d, &path, self.cell, token).await?;
+        } else if aio::exists(&path).await.map_err(failed)? {
+            return Err(stale());
+        }
+        // The copy is here, and its stage still says to a boot after a crash that this is not done.
+        self.forget_own_dead_backup(d, b, head).await?;
+        if staged {
             if let Some(token) = token {
                 // Keep the source digest reproducible up to the decision. The atomic store
                 // replacement can be replayed after any crash.
@@ -118,11 +129,49 @@ impl Stage {
             }
             aio::rename(&stage, &path).await.map_err(failed)?;
             count(&COUNTS.moved_here, 1);
+            validate(d, &path, self.cell, token).await?;
         }
-        validate(d, &path, self.cell, token).await?;
         aio::sync_dir(path.parent().ok_or_else(invalid)?).await.map_err(failed)?;
         pool(d)?.register_cell(self.cell, path);
         Ok(())
+    }
+
+    /// Clears the cell's backup peer, if that is this host before it restarted: the cell's whole log,
+    /// checked against its digest, is on this host's disk now, and no peer of that incarnation will
+    /// answer, without which the cell doesn't open. As in a move between two hosts, each the other's
+    /// backup. A third host's stays until the cell's upload catches up (review #1540 #6492).
+    async fn forget_own_dead_backup(
+        &self,
+        d: &Daemon,
+        b: &ObjectBucket,
+        taken: &Head,
+    ) -> Result<(), Status> {
+        let (Some(addr), Some(store)) = (peers::address_on(d), d.peer_wal_store()) else {
+            return Ok(());
+        };
+        let dead = |head: &Head| {
+            head.wal_peer
+                .as_ref()
+                .is_some_and(|peer| peer.addr == addr && peer.incarnation != store.incarnation())
+        };
+        if !dead(taken) {
+            return Ok(());
+        }
+        let found = held(b, self.cell).await?;
+        let whose = |head: &Head| (head.ephemeral_owner, head.holder, head.token);
+        if found.head.transfer.is_some()
+            || !live(&found.head)
+            || whose(&found.head) != whose(taken)
+            || !dead(&found.head)
+        {
+            return Ok(());
+        }
+        let next = Head { wal_peer: None, ..found.head.clone() };
+        match head::swap(b, self.cell, &found, next).await {
+            // Another took it since, and its backup is its own to see to.
+            Ok(_) | Err(bucket_cell::Error::Fenced) => Ok(()),
+            Err(err) => Err(failed(err)),
+        }
     }
 
     /// What `head`, the cell's, says of it, `here` being this host's incarnation.
@@ -194,8 +243,10 @@ impl Stage {
         if aio::exists(&stage.installed()).await? {
             return stage.drop_as(d, "installed already").await;
         }
-        let token = head.ephemeral_owner.is_none().then_some(head.token);
-        stage.install(d, token).await.map_err(|status| anyhow::anyhow!("installing: {status}"))?;
+        stage
+            .install(d, &b, &head)
+            .await
+            .map_err(|status| anyhow::anyhow!("installing: {status}"))?;
         log::info!("cladefsd: installed {cell}, which a hand-over had taken");
         Ok(Settled::Gone)
     }
