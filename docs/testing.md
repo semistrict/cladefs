@@ -19,7 +19,7 @@ Set `CLADEFS_TEST_PARTS` to run just the parts you need.
 The [madsim world](../crates/cladefs/tests/madsim.rs) runs multiple daemons under one seed.
 Add new simulation workloads there.
 For example, [the WAL workload](../crates/cladefs/tests/madsim/wal.rs) checks recovery across crashes, backup hand-offs and the loss of either host.
-[The Stateright suite](../crates/spec_models/BUILD.bazel) includes the [Peer WAL](../crates/spec_models/src/peer_wal.rs) and [ephemeral hand-over](../crates/spec_models/src/ephemeral.rs) models.
+[The Stateright suite](../crates/spec_models/BUILD.bazel) includes the [Peer WAL](../crates/spec_models/src/peer_wal.rs) and [hand-over](../crates/spec_models/src/handover.rs) models.
 See also [memory ordering](memory-ordering.md).
 
 ## Guest cases
@@ -125,6 +125,14 @@ The `manual` tag lists additional cases, including benchmarks.
 Select a benchmark by name in the prebuilt Linux invocation above.
 `pgbench-ext4-dax-disk` is on `F_DISK`; compare it with the `pgbench-ext4-dax-pmem` and virtio-blk cases, on other devices.
 Its forked, density, profile, locks and no-fsync variants are separate cases in [test_pgbench.rs](../guest/tests/test_cases/src/test_pgbench.rs).
+
+`cells-per-host-dax` counts the VMs a host holds.
+`cells-per-host-soak` fills a host with VMs that work as sandboxes do (Python, a compiler, git, files and RAM of their own, long sleeps), then holds it full for two hours or `CLADEFS_CELLS_HOLD_SECS`.
+`cells-per-host-soak-zygote` does so with VMs restored of one snapshot, which share its RAM in the daemon's cache.
+Each fails if a VM reads back anything but what it wrote, if the governor reclaims memory in use over and over, or if the last quarter of the hold is worse than the first.
+A run that fails with `starved` was denied CPU time by the machine under its host: its VMs hang then, whatever cladefs does, so run it again where there is room.
+Run them with [scripts/full-host-soak.sh](../scripts/full-host-soak.sh), the first of which hotbed's schedule `full-host-soak` does each night, on a machine whose memory it may fill.
+They run on hotbed alone, never on GitHub Actions, whose `guest` job only compiles them and runs the harness's unit tests.
 
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
 [guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json`, the run in `summary.json`, and its host's CPU in `run.json`.

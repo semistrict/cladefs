@@ -30,7 +30,7 @@ pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22, 2
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::GateError> {
     // One arm for each storage version this build writes.
     const _: () = assert!(
-        formats::gates::OLDEST_WRITABLE_STORAGE == 13 && formats::gates::CURRENT_STORAGE == 13,
+        formats::gates::OLDEST_WRITABLE_STORAGE == 14 && formats::gates::CURRENT_STORAGE == 14,
         "the writable storage versions moved: which cell directory version does each write?"
     );
     formats::gates::check_writable_storage(storage)?;

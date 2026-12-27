@@ -191,16 +191,15 @@ pub(super) async fn boot_embedded_with_vars(
     let separate_part_cache = !config.disk.part_cache_dirs.is_empty();
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
-    let pool = Arc::new(
-        crate::disks::DiskPool::open(
-            daemon.host.bucket_host(),
-            &disk_entries,
-            &disk_defaults,
-            enable_part_cache && !separate_part_cache,
-        )
-        .await
-        .map_err(anyhow::Error::msg)?,
-    );
+    let pool = crate::disks::DiskPool::open(
+        daemon.host.bucket_host(),
+        &disk_entries,
+        &disk_defaults,
+        enable_part_cache && !separate_part_cache,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let pool = Arc::new(pool);
     let cell_roots: Arc<[std::path::PathBuf]> = pool.cell_roots().into();
     // OnceLock: boot_embedded initializes roots once for this Daemon instance.
     let _ = daemon.roots.set(Ok(Some(cell_roots)));
@@ -260,14 +259,6 @@ pub(super) async fn boot_embedded_with_vars(
             );
         }
     }
-    // AFTER `ephemeral_host::open_on` loads this host's persisted incarnation, so that
-    // `remove_unmade_bucket_cell` retires crashed v11 ephemeral `<child>head` records under the
-    // matching incarnation (board 19197).
-    let cleared = crate::cells::clear_leftovers(daemon, &pool).await;
-    if cleared > 0 {
-        log::info!("cladefsd: cleared {cleared} cell directories a prior run left unmade");
-    }
-
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
     // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
     // incarnation on every startup.
@@ -327,12 +318,11 @@ pub(super) async fn boot_embedded_with_vars(
         None => None,
     };
 
-    // Before anything serves, so that no opening finds a cell missing that a hand-over took; and
-    // once this host's backup store and peer address are known, by which a cell taken is freed of a
-    // backup that this host kept before it restarted.
-    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
-        .await
-        .context("settling what hand-overs left staged")?;
+    // Before anything serves, and after `ephemeral_host::open_on` loaded this host's persisted
+    // incarnation, by which it retires the heads of ephemeral cells left unmade (board 19197), and
+    // this host's backup store and peer address are known, by which a cell that moved here is freed
+    // of a backup that this host kept before it restarted.
+    crate::copies::sweep_all(daemon).await;
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board
@@ -424,6 +414,7 @@ pub(super) async fn boot_embedded_with_vars(
         if let Some(peers) = prepared_peers {
             peers.serve().map_err(anyhow::Error::msg)?;
         }
+        crate::migration::target::start_reaping_on(daemon)?;
 
         let polled = config.daemon.events_poll_ms.map(Duration::from_millis);
         crate::events::start_on(daemon, polled)?;
@@ -582,6 +573,20 @@ async fn format_if_empty(
     }
 }
 
+/// `read`, of an object of `home`, but refused by `home`'s storage version if this build doesn't
+/// read that: the object's own refusal names its layout's number alone, the version's what an
+/// operator is to do about it. An object out of reach is no refusal, and is asked for again.
+async fn or_by_its_version<T>(
+    home: &bucket_cell::object_bucket::ObjectBucket,
+    read: impl Future<Output = Result<T, bucket_cell::Error>>,
+) -> Result<T, bucket_cell::Error> {
+    let read = read.await;
+    if read.as_ref().is_err_and(|err| !bucket_cell::identity::unreached(err)) {
+        bucket_cell::gates::load_once(home).await?;
+    }
+    read
+}
+
 /// Opens the home bucket and reads and verifies its identity and registry (board 15645), writing
 /// nothing but an empty bucket's metadata until [`settle_home_metadata`] runs, its KMS verified.
 async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeMetadata> {
@@ -596,11 +601,11 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     let read = || {
         futures::future::try_join(
             startup_meta_read(
-                || bucket_cell::identity::get_once(&*home_own),
+                || or_by_its_version(&home_own, bucket_cell::identity::get_once(&*home_own)),
                 "reading home bucket identity",
             ),
             startup_meta_read(
-                || bucket_cell::identity::registry_once(&*home_own),
+                || or_by_its_version(&home_own, bucket_cell::identity::registry_once(&*home_own)),
                 "reading home bucket registry",
             ),
         )

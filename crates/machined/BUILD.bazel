@@ -8,7 +8,10 @@ load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "c
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["Cargo.toml"])
+exports_files([
+    "Cargo.toml",
+    "build.rs",
+])
 
 filegroup(
     name = "crate_files",

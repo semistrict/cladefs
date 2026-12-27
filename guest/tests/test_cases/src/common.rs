@@ -99,9 +99,17 @@ pub fn say_daemon_stats(test_setup: &TestSetup, name: &str) {
 /// cladefs: the `daemon:` line of a daemon's stats file at `path`, its fields by name: what
 /// fxfs-guest-shared-disk and fxfs-guest-sandboxes report and check of their daemons' writes.
 pub fn daemon_stats(path: &Path) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+    stats_line(path, "daemon")
+}
+
+/// cladefs: the line of a daemon's stats file at `path` that `about:` begins, its fields by name.
+pub fn stats_line(
+    path: &Path,
+    about: &str,
+) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
     let kept = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let line = kept.lines().find_map(|line| line.strip_prefix("daemon: "));
-    Ok((line.context("no daemon line")?.split(' '))
+    let line = kept.lines().find_map(|line| line.strip_prefix(about)?.strip_prefix(": "));
+    Ok((line.with_context(|| format!("{}: no {about} line", path.display()))?.split(' '))
         .filter_map(|field| {
             let (name, value) = field.split_once('=')?;
             Some((name.to_owned(), value.parse().ok()?))
@@ -906,22 +914,6 @@ pub fn disk_root_for(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}-disk0"))
 }
 
-/// The first managed disk root configured for the run's shared extent daemon (`CLADEFSD_ROOTS`).
-pub fn shared_disk_root() -> anyhow::Result<PathBuf> {
-    let raw = std::env::var_os("CLADEFSD_ROOTS").context("CLADEFSD_ROOTS not set")?;
-    std::env::split_paths(&raw)
-        .find(|p| !p.as_os_str().is_empty())
-        .context("CLADEFSD_ROOTS is empty")
-}
-
-/// The canonical on-disk directory a managed disk rooted at `disk_root` holds for `cell`.
-pub fn cell_disk_path(disk_root: &Path, cell: cladefs::CellId) -> PathBuf {
-    disk_root
-        .join("cells")
-        .join(base32_id::Padded(cell.tenant).to_string())
-        .join(base32_id::Padded(cell.id).to_string())
-}
-
 /// cladefs: what a VM's memory backend persisted (board 14698): the memory cell, and the version
 /// made of it, `/snapshot/create`'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1147,43 +1139,6 @@ pub fn create_ephemeral_disk_cell(
     Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
 }
 
-/// Creates a new disk cell of `capacity` bytes on the shared `CLADEFSD` daemon, saves its cell ID
-/// under `dir/<name>.cell`, and returns `(cell_id, canonical_on_disk_path)`.
-pub fn create_shared_cell(
-    dir: &Path,
-    name: &str,
-    capacity: u64,
-) -> anyhow::Result<(cladefs::CellId, PathBuf)> {
-    let cladefsd = PathBuf::from(std::env::var_os("CLADEFSD").context("CLADEFSD not set")?);
-    let cell = create_cell(&cladefsd, capacity)?;
-    save_cell_id(dir, name, cell)?;
-    let path = cell_disk_path(&shared_disk_root()?, cell);
-    Ok((cell, path))
-}
-
-/// Persists `cell` under `dir/<name>.cell` so `Test::check` can locate the cell on disk.
-pub fn save_cell_id(dir: &Path, name: &str, cell: cladefs::CellId) -> anyhow::Result<()> {
-    fs::write(dir.join(format!("{name}.cell")), cell.to_string())
-        .with_context(|| format!("writing {name}.cell"))
-}
-
-/// Reads a cell ID previously persisted by [`save_cell_id`].
-pub fn load_cell_id(dir: &Path, name: &str) -> anyhow::Result<cladefs::CellId> {
-    let path = dir.join(format!("{name}.cell"));
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    text.trim().parse().map_err(|err: String| anyhow::anyhow!("{}: {err}", path.display()))
-}
-
-/// Locates the canonical on-disk path for a cell previously persisted via [`save_cell_id`] on the
-/// run's shared `CLADEFSD` daemon, once the daemon has closed it ([`wait_closed`]): for a check to
-/// read it, its VM process gone.
-pub fn shared_cell_path(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let cell = load_cell_id(dir, name)?;
-    let cladefsd = PathBuf::from(std::env::var_os("CLADEFSD").context("CLADEFSD not set")?);
-    wait_closed(&cladefsd, cell)?;
-    Ok(cell_disk_path(&shared_disk_root()?, cell))
-}
-
 /// cladefs: waits for the daemon at `cladefsd` to have closed `cell`, which a VM process had open,
 /// as StatCell says: a cell its VM process let go of closes on the daemon's time, its commits,
 /// returned to the guest once ordered, made durable as it closes, which takes seconds on a slow
@@ -1205,36 +1160,6 @@ pub fn wait_closed(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()>
         anyhow::ensure!(Instant::now() < deadline, "the daemon still has cell {cell} open");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// Copies the extent store at `from` to `to`, as [`copy_dir`] does, its directory taken in this
-/// process: once no other process has it open, which the caller waits for ([`shared_cell_path`]).
-/// Copied while the daemon held it, an upload's marker's `.new` file was renamed away between
-/// listing it and copying it (TASK-129).
-pub fn copy_cell_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
-    use local_cell::Dir;
-    let dir =
-        local_cell::HostDir::new(from).with_context(|| format!("opening {}", from.display()))?;
-    dir.take().with_context(|| format!("taking {}", from.display()))?;
-    let copied = copy_dir(from, to);
-    dir.let_go();
-    copied
-}
-
-/// Copies the directory `from` to `to`, which must not exist, with everything in it.
-pub fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
-    create_dir(to).with_context(|| format!("creating {}", to.display()))?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target)
-                .with_context(|| format!("copying {}", entry.path().display()))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

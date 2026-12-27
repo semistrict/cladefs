@@ -17,6 +17,7 @@ use cladefs::cladefsd::control::proto::*;
 use cladefs::{CellClient, CellId, Errno};
 use common::daemon::{CAPACITY, Daemon, NEW, failure, write};
 use common::pattern;
+use std::path::PathBuf;
 use tonic::Code;
 
 /// TASK-43.6: calls waiting hold no thread: shrinks waiting for guests that don't answer, more of
@@ -281,9 +282,11 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         .unwrap()
         .unwrap();
     let restart = dir.path().join("restart");
-    let moved = common::cell_dir(&restart.join("disk0"), cell);
+    let path = host_a.cell_path(cell);
+    let (name, tenant) = (path.file_name().unwrap(), path.parent().unwrap().file_name().unwrap());
+    let moved = restart.join("disk0/cells").join(tenant).join(name);
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-    std::fs::rename(host_a.cell_path(cell), &moved).unwrap();
+    std::fs::rename(&path, &moved).unwrap();
     let mut host_a = Daemon::cold(&restart);
     let epoch = |host: &Daemon| {
         host.runtime
@@ -343,7 +346,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     );
     // Listing left no local copy on host B.
     assert_eq!(failure(host_b.stat(cell)), (Code::NotFound, Errno::ENOENT));
-    assert!(!common::cell_dir(&host_b_dir.join("disk0"), cell).exists());
+    assert_eq!(common::cell_dirs(&host_b_dir.join("disk0"), cell), Vec::<PathBuf>::new());
 
     // Host A's active writer was not fenced and can still commit and sync.
     let extent3 = cladefs::ExtentId { cell: cell.id, sequence: 3 };

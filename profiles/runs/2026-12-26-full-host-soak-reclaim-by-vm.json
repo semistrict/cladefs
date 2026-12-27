@@ -1,0 +1,440 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-26-full-host-soak-reclaim-by-vm",
+  "recorded_at": "2026-12-26T21:24:11Z",
+  "kind": "benchmark",
+  "title": "Two hours of 64 working VMs on a full 12 GiB host, memory reclaimed from each VM's cgroup",
+  "tags": [
+    "density",
+    "governor",
+    "reclaim",
+    "soak",
+    "zram"
+  ],
+  "source": {
+    "commit": "2dd04d48a",
+    "branch": "main",
+    "dirty": false,
+    "board_task": 19927,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC 7443P",
+    "cpus": 48,
+    "filesystem": "hotbed workspace, a Firecracker VM of 12 GiB with nested KVM",
+    "isolated_bench": false,
+    "build_config": "bazel --config=musl-x86_64"
+  },
+  "command": "CLADEFS_CELLS_MAX=64 CLADEFS_CELLS_HOLD_SECS=7200 scripts/full-host-soak.sh",
+  "cases": [
+    {
+      "suite": "cells-per-host",
+      "name": "soak-12-gib-64-vms",
+      "parameters": {
+        "host_mib": 11962,
+        "vms": 64,
+        "hold_s": 7200,
+        "window_s": 60,
+        "minutes": 120,
+        "dax": true
+      },
+      "metrics": [
+        {
+          "name": "vms_held",
+          "value": 64.0,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "python_p50",
+          "value": 1214.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            1199.0,
+            1057.0,
+            1510.0,
+            1205.0
+          ]
+        },
+        {
+          "name": "compile_p50",
+          "value": 290.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            288.0,
+            279.0,
+            392.5,
+            269.5
+          ]
+        },
+        {
+          "name": "git_p50",
+          "value": 209.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            182.5,
+            180.5,
+            290.5,
+            224.5
+          ]
+        },
+        {
+          "name": "files_p50",
+          "value": 173.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            153.5,
+            137.0,
+            233.0,
+            162.5
+          ]
+        },
+        {
+          "name": "wake_p50",
+          "value": 2660.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            2426.0,
+            2495.0,
+            2937.0,
+            2633.0
+          ]
+        },
+        {
+          "name": "echo_p50",
+          "value": 0.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            0.0,
+            0.0,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "name": "cat_p50",
+          "value": 0.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            0.0,
+            0.0,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "name": "fsync_p50",
+          "value": 0.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            0.0,
+            0.0,
+            2.5,
+            0.0
+          ]
+        },
+        {
+          "name": "tick_p50",
+          "value": 0.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "name": "python_p95",
+          "value": 2101.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            1969.0,
+            1883.0,
+            2573.5,
+            2058.0
+          ]
+        },
+        {
+          "name": "compile_p95",
+          "value": 644.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            564.5,
+            563.5,
+            888.5,
+            611.5
+          ]
+        },
+        {
+          "name": "git_p95",
+          "value": 547.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            517.0,
+            531.5,
+            846.5,
+            558.5
+          ]
+        },
+        {
+          "name": "files_p95",
+          "value": 535.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            384.5,
+            473.0,
+            653.5,
+            497.5
+          ]
+        },
+        {
+          "name": "wake_p95",
+          "value": 3238.5,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            2934.5,
+            3077.5,
+            3713.5,
+            3161.0
+          ]
+        },
+        {
+          "name": "echo_p95",
+          "value": 19.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            17.0,
+            17.0,
+            48.5,
+            17.5
+          ]
+        },
+        {
+          "name": "cat_p95",
+          "value": 3.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            3.0,
+            3.0,
+            22.0,
+            2.0
+          ]
+        },
+        {
+          "name": "fsync_p95",
+          "value": 4.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            3.5,
+            3.0,
+            28.0,
+            3.0
+          ]
+        },
+        {
+          "name": "tick_p95",
+          "value": 1.0,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            1.0,
+            0.5,
+            7.0,
+            0.5
+          ]
+        },
+        {
+          "name": "stalled_on_memory",
+          "value": 0.68,
+          "unit": "%",
+          "direction": "lower_is_better",
+          "samples": [
+            0.66,
+            0.73,
+            0.67,
+            0.67
+          ]
+        },
+        {
+          "name": "reclaimed",
+          "value": 17.57,
+          "unit": "MiB/s",
+          "direction": "informational",
+          "samples": [
+            17.12,
+            18.35,
+            17.13,
+            18.54
+          ]
+        },
+        {
+          "name": "zram_in",
+          "value": 16.43,
+          "unit": "MiB/s",
+          "direction": "lower_is_better",
+          "samples": [
+            14.98,
+            17.01,
+            16.01,
+            17.64
+          ]
+        },
+        {
+          "name": "zram_out",
+          "value": 17.51,
+          "unit": "MiB/s",
+          "direction": "lower_is_better",
+          "samples": [
+            17.25,
+            18.45,
+            17.24,
+            18.46
+          ]
+        },
+        {
+          "name": "cache_evicted",
+          "value": 0.0,
+          "unit": "MiB/s",
+          "direction": "informational",
+          "samples": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "name": "cache_paged_in",
+          "value": 0.01,
+          "unit": "MiB/s",
+          "direction": "informational",
+          "samples": [
+            0.0,
+            0.01,
+            0.01,
+            0.03
+          ]
+        },
+        {
+          "name": "cpu_busy",
+          "value": 2.59,
+          "unit": "%",
+          "direction": "lower_is_better",
+          "samples": [
+            2.55,
+            2.4,
+            3.19,
+            2.55
+          ]
+        },
+        {
+          "name": "daemon_cpu",
+          "value": 0.9,
+          "unit": "%",
+          "direction": "lower_is_better",
+          "samples": [
+            0.84,
+            0.84,
+            1.23,
+            0.85
+          ]
+        },
+        {
+          "name": "cpu_stolen",
+          "value": 2.65,
+          "unit": "%",
+          "direction": "informational",
+          "samples": [
+            2.6,
+            1.8,
+            15.89,
+            1.69
+          ]
+        },
+        {
+          "name": "available",
+          "value": 2479.0,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            2564.5,
+            2523.0,
+            2451.5,
+            2436.0
+          ]
+        },
+        {
+          "name": "extent_cache",
+          "value": 205.0,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            165.5,
+            185.5,
+            219.0,
+            238.0
+          ]
+        },
+        {
+          "name": "daemon_anon",
+          "value": 2346.0,
+          "unit": "MiB",
+          "direction": "lower_is_better",
+          "samples": [
+            1939.0,
+            2328.5,
+            2361.5,
+            2436.0
+          ]
+        },
+        {
+          "name": "swapped",
+          "value": 9313.0,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            7915.5,
+            9036.0,
+            9523.5,
+            9966.5
+          ]
+        },
+        {
+          "name": "zram",
+          "value": 1972.0,
+          "unit": "MiB",
+          "direction": "informational",
+          "samples": [
+            1800.5,
+            1936.5,
+            1998.0,
+            2064.5
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Two hours of 64 VMs that work as sandboxes do, on a host whose memory they fill. Each value is the median of the hold's minutes, its samples the medians of the hold's quarters, in order. A minute's latency is of its turns' or probes' p50 or p95. Both sides ran at the same moment in two equal VMs of one host, under one harness, the candidate's (as of a89c5175d). stalled_on_memory is the host's memory pressure, `some`. The daemon's anonymous memory grew all along, as the other side's did: the allocator's huge pages (board 20299)."
+}

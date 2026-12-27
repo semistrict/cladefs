@@ -108,6 +108,11 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
 
     impl Test for TestDaxDirtyTracking {
         fn should_run(&self) -> ShouldRun {
+            if !cfg!(target_os = "linux") {
+                return ShouldRun::No(
+                    "VerifyDiskDax oracle requires a Linux host (PAGEMAP_SCAN + process_vm_readv)",
+                );
+            }
             cladefs_guest_should_run()
         }
 

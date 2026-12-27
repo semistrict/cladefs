@@ -92,7 +92,7 @@ impl Control {
         disks_stats::disk_pool_of(&self.daemon)
     }
 
-    /// Resolves `(tenant, cell)` to its canonical local cell directory across the managed disk
+    /// Resolves `(tenant, cell)` to the directory that is the cell across the managed disk
     /// pool, returning `ENOENT` if no disk on this host holds it.
     pub(super) async fn resolve_cell(
         &self,
@@ -100,10 +100,7 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = status::cell_id(tenant, cell)?;
-        crate::migration::handover::finish_pending_install(&self.daemon, id)
-            .await
-            .map_err(status)?;
-        let path = daemon_cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
+        let path = daemon_cells::managed_cell_dir(&self.daemon, id).await.map_err(status)?;
         Ok((id, path))
     }
 }

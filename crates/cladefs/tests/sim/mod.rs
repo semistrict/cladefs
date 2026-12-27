@@ -19,6 +19,7 @@ pub mod executor;
 pub mod heal;
 pub mod logs;
 pub mod model;
+mod moves;
 pub mod observer;
 pub mod ops;
 pub mod reopening;

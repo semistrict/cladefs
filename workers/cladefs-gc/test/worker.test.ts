@@ -185,16 +185,35 @@ describe("cladefs-gc Worker + WASM", () => {
 	});
 
 	it("lists cells, dry-runs, collects stray objects, and skips unread-format cells via WASM", async () => {
-		// Seed the metadata of a bucket at an older storage version: it is read with a warning, and
-		// written only once ratcheted.
-		await env.BUCKET.put(
-			"metadata.json",
-			JSON.stringify({ format: 1, storage: 7, storage_versions: [7] }),
-		);
+		// Seed the metadata of a bucket at the storage version before the oldest this build reads.
+		const old = { format: 1, storage: 13, storage_versions: [13] };
+		await env.BUCKET.put("metadata.json", JSON.stringify(old));
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
 		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`) under per-epoch paths.
 		const cellKey = "tenants/0000000000000/cells/0000000000001/e/0000000000001/seg/0000000000000";
 		await env.BUCKET.put(cellKey, new Uint8Array([1, 2, 3, 4]));
+
+		// It is neither read nor written until it is converted: every call says how, and leaves it as
+		// it was.
+		for (const [method, path] of [
+			["GET", "/cells"],
+			["GET", "/dry-run/0/1"],
+			["POST", "/cell/0/1"],
+			["GET", "/usage/0/1"],
+			["GET", "/live/0/1"],
+		] as const) {
+			const refused = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
+			expect(refused.status).toBe(500);
+			expect(await refused.text()).toContain("cladefsctl sweep-storage");
+		}
+		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+		expect(await (await env.BUCKET.get("metadata.json"))!.json()).toEqual(old);
+
+		// At this build's version, and holding objects of one it doesn't read, it is served.
+		await env.BUCKET.put(
+			"metadata.json",
+			JSON.stringify({ format: 1, storage: 14, storage_versions: [7, 14] }),
+		);
 
 		// /cells discovers 0/1 via delimiter listing.
 		const listRes = await SELF.fetch("http://example.com/cells", { headers: AUTH });
@@ -202,7 +221,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		const listed = (await listRes.json()) as { count: number; cells: { id: string }[] };
 		expect(listed.cells.map((c) => c.id)).toContain("0/1");
 
-		// /dry-run/0/1 reports the stray segment as doomed without deleting it or mutating metadata.
+		// /dry-run/0/1 reports the stray segment as doomed without deleting it.
 		const dryRes = await SELF.fetch("http://example.com/dry-run/0/1", { headers: AUTH });
 		expect(dryRes.status).toBe(200);
 		const dry = (await dryRes.json()) as DryRunResult;
@@ -210,21 +229,6 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(dry.doomed.map((d) => d.key)).toContain(cellKey);
 		expect(dry.fenced).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
-
-		// A pass that would write is refused, saying what to do, until the bucket is ratcheted.
-		const refused = await SELF.fetch("http://example.com/cell/0/1", {
-			method: "POST",
-			headers: AUTH,
-		});
-		expect(refused.status).toBe(500);
-		expect(await refused.text()).toContain("cladefsctl ratchet");
-		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
-		const metaAfterRefusal = await (await env.BUCKET.get("metadata.json"))!.json();
-		expect(metaAfterRefusal).toEqual({ format: 1, storage: 7, storage_versions: [7] });
-		await env.BUCKET.put(
-			"metadata.json",
-			JSON.stringify({ format: 1, storage: 13, storage_versions: [7, 13] }),
-		);
 
 		// Queue consumer collects cell 0/1 and deletes the stray segment.
 		let acked = false;
@@ -337,7 +341,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		// Unsupported `metadata.json` format version.
 		await env.BUCKET.put(
 			"metadata.json",
-			new TextEncoder().encode(JSON.stringify({ format: 99, storage_versions: [13] }) + "\n"),
+			new TextEncoder().encode(JSON.stringify({ format: 99, storage_versions: [14] }) + "\n"),
 		);
 		for (const [method, path] of [
 			["GET", "/cells"],

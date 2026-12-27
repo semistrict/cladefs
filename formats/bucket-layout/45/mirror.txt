@@ -1,4 +1,0 @@
-Mirror {
-    format: 45,
-    state: Marked,
-}
