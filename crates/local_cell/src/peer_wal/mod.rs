@@ -1539,6 +1539,20 @@ mod tests {
         store.append(&session, &second).await.unwrap();
     }
 
+    /// Backups that outrun the part cache's eviction are refused before a cell's write is.
+    #[test]
+    fn backups_never_have_a_cells_write_refused_for_the_part_cache() {
+        let disk = HostDisk::in_memory(Default::default);
+        let cell = crate::footprint::Footprint::new(None, Some(Arc::clone(&disk)));
+        let headroom = 32 * cell.admitted(DIRECT_BLOCK, DIRECT_BLOCK);
+        disk.govern(4 * headroom, headroom, false);
+        // All the cells leave, as a warm cache takes, and never evicted.
+        disk.cache.set(disk.spare());
+        while disk.admit_backup(DIRECT_BLOCK) {}
+        assert!(disk.wal.get() > 0);
+        cell.admit(DIRECT_BLOCK, DIRECT_BLOCK).expect("room for its own cell");
+    }
+
     /// Of a cell's write and a backup's record weighed at once, with room for either alone, one sees
     /// the other.
     #[test]

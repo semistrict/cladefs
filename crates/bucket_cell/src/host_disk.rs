@@ -552,36 +552,46 @@ impl HostDisk {
         self.headroom.load(Ordering::Relaxed)
     }
 
+    /// How far past the cells' room the part cache may be while the governor evicts it, with their
+    /// writes admitted beside it all the same: out of the headroom, which the disk still has free.
+    pub fn eviction_band(&self) -> u64 {
+        self.headroom() / 4
+    }
+
     /// Counts `bytes` of a backup record of another host's cell in [`HostDisk::wal`], if it has room
-    /// for them and its headroom, and returns whether it has. Such records give way to its own
-    /// cells: they alone never bring it under pressure, whose band is its own cells' to slow down
-    /// in.
+    /// for them, and returns whether it has. Such records give way to its own cells: they alone
+    /// never bring it under pressure, whose band is its own cells' to slow down in, nor have a
+    /// cell's write refused for what the part cache is still to give back.
     pub fn admit_backup(&self, bytes: u64) -> bool {
         // Weighed before it counts as well, so that one there is no room for doesn't weigh on the
         // cells' writes, not even for a moment.
-        if !self.leaves_headroom(bytes) {
-            return false;
+        let mut admitted = self.has_room_for_backup(bytes);
+        if admitted {
+            self.wal.add(bytes);
+            // Counted, then weighed, as a cell's write is pledged (`local_cell::footprint`): of the
+            // two at once, one sees the other.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            admitted = self.has_room_for_backup(0);
+            if !admitted {
+                self.wal.sub(bytes);
+            }
         }
-        self.wal.add(bytes);
-        // Counted, then weighed, as a cell's write is pledged (`local_cell::footprint`): of the two
-        // at once, one sees the other.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if !self.leaves_headroom(0) {
-            self.wal.sub(bytes);
-            return false;
-        }
-        // The part cache gives way at once, not at the governor's next look: what it has of the
-        // cells' room is weighed against their writes until then.
+        // The part cache gives way at once, not at the governor's next look.
         if self.cache.get() > self.spare() {
             self.wake_governor();
         }
-        true
+        admitted
     }
 
-    /// Whether its cells, the backups on it and `bytes` more leave its headroom.
-    fn leaves_headroom(&self, bytes: u64) -> bool {
+    /// Whether, with `bytes` more of backups on it, its cells still have its headroom, and half the
+    /// band their writes go on in while the part cache gives way: the governor evicts it to a whole
+    /// band under their room, so that only backups that outrun its eviction find less.
+    fn has_room_for_backup(&self, bytes: u64) -> bool {
         let taken = self.cells.charged().saturating_add(self.wal.get()).saturating_add(bytes);
-        taken.saturating_add(self.headroom()) <= self.effective_allowance()
+        let (cells, cache) = (taken.saturating_add(self.headroom()), self.cache.get());
+        let allowance = self.effective_allowance();
+        cells <= allowance
+            && taken.saturating_add(cache) <= allowance.saturating_add(self.eviction_band() / 2)
     }
 
     /// What it has room for of a backup that begins: up to where a pressure would end, so that a
@@ -876,7 +886,7 @@ mod tests {
     }
 
     /// The part cache takes what the cells leave: a backup's record that needs some of it has the
-    /// governor take it back at once, or the cells' writes are refused until its next look.
+    /// governor take it back at once, whether or not there is room for the record meanwhile.
     #[test]
     fn a_backup_in_the_part_caches_room_wakes_the_governor() {
         let host = crate::Host::new();
@@ -888,7 +898,11 @@ mod tests {
         woken();
         assert!(disk.admit_backup(3 << 20));
         assert!(!woken(), "with the cache in nobody's way");
-        assert!(disk.admit_backup(1 << 20));
-        assert!(woken(), "with 5 MiB cached of the 4 MiB left");
+        assert!(disk.admit_backup(256 << 10));
+        assert!(woken(), "with half a band of the cache in the cells' way");
+        assert!(!disk.admit_backup(4 << 10));
+        assert!(woken(), "refused for the cache alone");
+        disk.cache.set(4 << 20);
+        assert!(disk.admit_backup(4 << 10), "once the cache gave way");
     }
 }

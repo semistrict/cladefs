@@ -75,6 +75,7 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    `B1` refuses a record past the limit too, for a writer of an older build, which counts nothing and then falls back to S3 (section 4).
    However little `W` is ahead, `B1` also refuses a record that would leave its disk less than its `headroom`, and a new replica on a disk within a quarter more of it.
    That much is `B1`'s own cells' to slow down in as their disk fills: were it a neighbour's backlog, their guests' writes would fail with `ENOSPC`, where `W` can wait for S3.
+   And `B1` refuses a record while the part cache, evicted to make way for the records, is still more than an eighth of the `headroom` past the room left for it: a cell's own write is refused from a quarter on, and so has the rest, however slow the eviction.
    Refused, `W` falls back to S3 (section 4), which frees what `B1` held for it, and then attaches a peer that has room, if there is one.
 8. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
 
