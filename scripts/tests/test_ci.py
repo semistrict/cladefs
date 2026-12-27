@@ -1570,3 +1570,7 @@ class BazelAction(unittest.TestCase):
             self.assertTrue(action.exists())
             self.assertFalse(mid_entry.exists())
             self.assertTrue(new_entry.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
