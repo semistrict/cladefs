@@ -243,7 +243,12 @@ impl Drop for Collecting {
 fn pass(collector: &mut Collector, bucket: &Arc<ObjectBucket>) -> Report {
     // Where a test holds a pass up, to drop the images it collects for meanwhile (TASK-291.3).
     fail::fail_point!("collect::pass", |_| Report::default());
-    let collected = collector.collect(&**bucket, bucket.random_u64());
+    let collected = async {
+        // Reload bucket format gates before every periodic pass so a bucket ratcheted past this
+        // build's writable/readable range fails closed rather than sweeping blindly (board 19102).
+        bucket_cell::gates::load_for_writer(&**bucket).await?;
+        collector.collect(&**bucket, bucket.random_u64()).await
+    };
     let failed = match local_cell::upload::block_on(collected) {
         Ok(Ok(report)) => {
             let Report { deleted, retired, deleted_bytes, skipped, removed, taking } = report;
@@ -260,4 +265,44 @@ fn pass(collector: &mut Collector, bucket: &Arc<ObjectBucket>) -> Report {
     };
     log::warn!("cladefs: collecting an image's bucket: {failed}");
     Report::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass_reloads_gates_and_fails_closed_when_bucket_ratchets_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let host = crate::Host::new();
+        let bucket =
+            local_cell::upload::block_on(crate::host_cell::bucket_on(&host, &url)).unwrap().unwrap();
+        // Seed metadata at the current storage version, then simulate an external host ratcheting
+        // the bucket past this build's CURRENT_STORAGE while the collector stays open (board 19102).
+        local_cell::upload::block_on(bucket_cell::gates::ensure_formatted(&*bucket))
+            .unwrap()
+            .unwrap();
+        let future = formats::gates::CURRENT_STORAGE + 1;
+        let future_meta = serde_json::json!({
+            "format": bucket_cell::gates::METADATA_FORMAT.current,
+            "storage": future,
+            "storage_versions": [future],
+        });
+        std::fs::write(
+            dir.path().join(bucket_cell::layout::keys::METADATA),
+            serde_json::to_vec(&future_meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut collector = Collector::new();
+        // Must reload gates and fail closed without advancing or panicking.
+        let report = pass(&mut collector, &bucket);
+        assert_eq!(report, Report::default());
+        assert_eq!(
+            bucket.ratchet().storage(),
+            formats::gates::CURRENT_STORAGE,
+            "ratchet must not advance past CURRENT_STORAGE on rejected future metadata"
+        );
+    }
 }
