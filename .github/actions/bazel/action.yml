@@ -19,15 +19,14 @@
 #   read-only so faster subsets (`unit`, `scripts`) cannot lock out madsim/shuttle crates.
 #   `--repo_contents_cache=` disables Bazel 9's multi-GiB unpacked `contents/` directory so only
 #   compact compressed archives are cached.
-# - Disk cache (`bazel-disk-v3-*`) is scoped strictly to `inputs.cache-key` (no cross-job fallback
-#   that would restore 3 GiB of musl outputs into a glibc madsim job and snowball cache size), and
-#   is skipped automatically when a worker-level `--remote_cache` is already active (Hotbed CI) or
-#   for `scripts` (which runs `bazel query` only and builds no actions).
-# - `.github/actions/bazel-prune` is registered immediately after the `actions/cache` steps so its
-#   `post` hook prunes `disk` (896 -> 768 MiB uncompressed, ~250-380 MiB compressed) and `repo`
-#   (640 -> 512 MiB) in LIFO order AFTER Bazel finishes and BEFORE `actions/cache` saves. Compared
-#   to `bazel-v1`'s 3-4.6 GiB per-job entries, this cuts per-job footprint ~8-10x so the active
-#   working set and shared repo caches stay hot under GitHub's 10 GiB repository LRU cap.
+# - Shared remote cache (Cloudflare R2 via `remote-cache-url` + `remote-cache-token`, or Hotbed's
+#   worker-level REAPI cache): when configured, Bazel streams action results and CAS blobs directly
+#   with `--remote_download_toplevel`, skipping per-job `bazel-disk-v3-*` tarballs and their
+#   768 MiB pruning cap so all PRs and `main` share full builds without GitHub's 10 GiB LRU churn.
+# - Disk cache (`bazel-disk-v3-*`) is the fallback when no `--remote_cache` is active (e.g. fork
+#   PRs without secrets), scoped strictly to `inputs.cache-key` and skipped for `scripts` (which
+#   runs `bazel query` only and builds no actions). Setting `save-cache: 'false'` (used on PRs)
+#   restores GitHub caches read-only so PR-scoped archives never evict `main`'s shared caches.
 name: bazel
 description: Install pinned Bazelisk (and lld on Linux) and restore Bazel repository/disk caches
 inputs:
@@ -35,6 +34,18 @@ inputs:
     description: Key prefix for the Bazel disk cache
     required: false
     default: bazel
+  remote-cache-url:
+    description: Optional HTTPS Bazel remote cache URL (e.g. Cloudflare R2 Worker)
+    required: false
+    default: ''
+  remote-cache-token:
+    description: Optional Bearer token for the HTTPS Bazel remote cache
+    required: false
+    default: ''
+  save-cache:
+    description: Whether this job may save GitHub Actions caches (set false on PRs)
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -45,6 +56,9 @@ runs:
       env:
         CACHE_KEY: ${{ inputs.cache-key }}
         RUNNER_OS: ${{ runner.os }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+        REMOTE_CACHE_TOKEN: ${{ inputs.remote-cache-token }}
+        SAVE_CACHE: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
         save_repo=true
@@ -62,6 +76,9 @@ runs:
             fi
             ;;
         esac
+        if [[ $SAVE_CACHE != true ]]; then
+          save_repo=false
+        fi
         echo "repo-group=$repo_group" >> "$GITHUB_OUTPUT"
         echo "save-repo=$save_repo" >> "$GITHUB_OUTPUT"
         # `scripts` runs `bazel query` alone: it links nothing and builds no actions.
@@ -70,19 +87,31 @@ runs:
           query_only=true
         fi
         echo "query-only=$query_only" >> "$GITHUB_OUTPUT"
-        # When Hotbed CI (or a runner) already configured a worker-level --remote_cache, or for
-        # query-only jobs, skip per-job bazel-disk-v3 tarball restore/save.
-        use_disk_cache=true
-        if [[ $query_only == true ]]; then
-          use_disk_cache=false
-        fi
+        # When Hotbed CI (or a runner) already configured a worker-level --remote_cache, keep it.
+        has_worker_remote_cache=false
         for rc in "$HOME/.bazelrc" /etc/bazel.bazelrc /run/hotbed/reapi/bazelrc; do
           if [[ -f $rc ]] && grep -Eq '^[[:space:]]*(common|build)[[:space:]]+([^#]*[[:space:]])?--remote_cache(=|[[:space:]])' "$rc"; then
-            use_disk_cache=false
+            has_worker_remote_cache=true
             break
           fi
         done
+        use_r2_cache=false
+        if [[ $query_only != true && $has_worker_remote_cache != true && -n $REMOTE_CACHE_URL && -n $REMOTE_CACHE_TOKEN ]]; then
+          use_r2_cache=true
+        fi
+        echo "use-r2-cache=$use_r2_cache" >> "$GITHUB_OUTPUT"
+        # Skip per-job bazel-disk-v3 tarball restore/save when any --remote_cache is active or for
+        # query-only jobs.
+        use_disk_cache=true
+        if [[ $query_only == true || $has_worker_remote_cache == true || $use_r2_cache == true ]]; then
+          use_disk_cache=false
+        fi
+        save_disk=$use_disk_cache
+        if [[ $SAVE_CACHE != true ]]; then
+          save_disk=false
+        fi
         echo "use-disk-cache=$use_disk_cache" >> "$GITHUB_OUTPUT"
+        echo "save-disk=$save_disk" >> "$GITHUB_OUTPUT"
         # An exact hit suppresses the post-job save. Refresh once per UTC day
         # per configuration, keeping archive churn independent of push rate.
         echo "disk-day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
@@ -115,8 +144,17 @@ runs:
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-workspace-
     - name: Restore and save Bazel disk cache
-      if: steps.cache-meta.outputs.use-disk-cache == 'true'
+      if: steps.cache-meta.outputs.use-disk-cache == 'true' && steps.cache-meta.outputs.save-disk == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/cladefs-bazel/disk
+        key: bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}-${{ steps.cache-meta.outputs.disk-day }}
+        restore-keys: |
+          bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}-
+          bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
+    - name: Restore Bazel disk cache (read-only)
+      if: steps.cache-meta.outputs.use-disk-cache == 'true' && steps.cache-meta.outputs.save-disk != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/cladefs-bazel/disk
         key: bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}-${{ steps.cache-meta.outputs.disk-day }}
@@ -143,6 +181,9 @@ runs:
       shell: bash
       env:
         USE_DISK_CACHE: ${{ steps.cache-meta.outputs.use-disk-cache }}
+        USE_R2_CACHE: ${{ steps.cache-meta.outputs.use-r2-cache }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+        REMOTE_CACHE_TOKEN: ${{ inputs.remote-cache-token }}
       run: |
         set -euo pipefail
         # Pin BAZELISK_HOME to the actions/cache path (~/.cache/bazelisk) so Bazelisk does not
@@ -161,12 +202,26 @@ runs:
         # A stale manifest makes every clean job splice again. Cargo metadata
         # downloads its own crates even on a Bazel repository cache hit (board 18004).
         # Regenerate locally with `bazel query @crates//:all` for workspace changes.
+        touch "$HOME/.bazelrc"
+        chmod 600 "$HOME/.bazelrc"
         cat >> "$HOME/.bazelrc" <<EOF
         common --lockfile_mode=error
         common --repository_cache=$HOME/.cache/cladefs-bazel/repo
         common --repo_contents_cache=
         EOF
-        if [[ $USE_DISK_CACHE == true ]]; then
+        if [[ $USE_R2_CACHE == true ]]; then
+          {
+            printf 'build --remote_cache=%s\n' "$REMOTE_CACHE_URL"
+            printf 'build "--remote_header=Authorization=Bearer %s"\n' "$REMOTE_CACHE_TOKEN"
+            cat <<'EOF'
+        build --remote_download_toplevel
+        build --remote_timeout=60s
+        build --remote_retries=3
+        build --remote_local_fallback
+        EOF
+          } >> "$HOME/.bazelrc"
+          echo "Configured shared R2 Bazel remote cache ($REMOTE_CACHE_URL)"
+        elif [[ $USE_DISK_CACHE == true ]]; then
           mkdir -p "$HOME/.cache/cladefs-bazel/disk"
           python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" "$HOME/.cache/cladefs-bazel/disk"
           echo "build --disk_cache=$HOME/.cache/cladefs-bazel/disk" >> "$HOME/.bazelrc"
