@@ -436,9 +436,15 @@ struct Charge {
 }
 
 impl Charge {
-    fn of(disk: &Arc<HostDisk>, bytes: u64) -> Self {
-        disk.wal.add(bytes);
-        Self { disk: Arc::clone(disk), bytes: AtomicU64::new(bytes) }
+    /// Of nothing yet.
+    fn none(disk: &Arc<HostDisk>) -> Self {
+        Self { disk: Arc::clone(disk), bytes: AtomicU64::new(0) }
+    }
+
+    /// Of `bytes`, if the disk has room for them.
+    fn admitted(disk: &Arc<HostDisk>, bytes: u64) -> Option<Self> {
+        let admitted = disk.admit_backup(bytes);
+        admitted.then(|| Self { disk: Arc::clone(disk), bytes: AtomicU64::new(bytes) })
     }
 
     /// Counts what `other` does in its place.
@@ -902,11 +908,10 @@ impl PeerWalStore {
             let disk = &self.disks[active.disk_idx];
             // Its writer waits for the bucket then, where a cell of this host's would be refused its
             // guest's writes.
-            if disk.host_disk.spare_for_backups(false) < write_len {
+            let Some(charge) = Charge::admitted(&disk.host_disk, write_len) else {
                 bucket_cell::buggify::probe("peer_wal.refused_for_its_own_cells");
                 return Err(PeerWalError::ResourceExhausted);
-            }
-            let charge = Charge::of(&disk.host_disk, write_len);
+            };
             let path = active.dir.join(format!("{:020}.log", record.segment));
             match active.segments.get(&record.segment) {
                 Some(seg) => (Some(Arc::clone(&seg.file)), seg.offset, charge, path),
@@ -929,7 +934,7 @@ impl PeerWalStore {
                     .create(true)
                     .truncate(true)
                     .open(&path)?;
-                let file = ReplicaFile { file, path, charge: Charge::of(&charge.disk, 0) };
+                let file = ReplicaFile { file, path, charge: Charge::none(&charge.disk) };
                 let written = direct::bypass(&file.file, &file.path)
                     .and_then(|()| file.append(buf.bytes(), offset, charge));
                 if written.is_err() {
@@ -1150,7 +1155,7 @@ impl PeerWalStore {
 
     /// The disk with the most room for a new replica; none, if none has any.
     fn pick_disk(&self) -> Result<usize, PeerWalError> {
-        let rooms = self.disks.iter().map(|disk| disk.host_disk.spare_for_backups(true));
+        let rooms = self.disks.iter().map(|disk| disk.host_disk.spare_for_new_backup());
         let most = rooms.enumerate().filter(|&(_, room)| room > 0);
         let most = most.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
         most.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
@@ -1532,6 +1537,50 @@ mod tests {
         assert_eq!(refused, Err(PeerWalError::ResourceExhausted));
         store.trim(&session, 0).await;
         store.append(&session, &second).await.unwrap();
+    }
+
+    /// Of a cell's write and a backup's record weighed at once, with room for either alone, one sees
+    /// the other.
+    #[test]
+    fn a_write_and_a_backup_never_take_the_same_room() {
+        const ROUNDS: u64 = 100_000;
+        let disk = HostDisk::in_memory(Default::default);
+        let cell = crate::footprint::Footprint::new(None, Some(Arc::clone(&disk)));
+        let (write, record) = (cell.admitted(DIRECT_BLOCK, DIRECT_BLOCK), DIRECT_BLOCK);
+        disk.govern(write + record - 1, 0, false);
+        let (begun, ended) = (AtomicU64::new(0), AtomicU64::new(0));
+        let reaches = |count: &AtomicU64, round| {
+            let mut spins = 0_u32;
+            while count.load(Ordering::Acquire) < round {
+                spins += 1;
+                if spins.is_multiple_of(1 << 12) {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        };
+        let kept = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    reaches(&begun, round);
+                    kept.store(disk.admit_backup(record), Ordering::Relaxed);
+                    ended.store(round, Ordering::Release);
+                }
+            });
+            let mut both = 0;
+            for round in 1..=ROUNDS {
+                begun.store(round, Ordering::Release);
+                let wrote = cell.admit(DIRECT_BLOCK, DIRECT_BLOCK);
+                reaches(&ended, round);
+                let kept = kept.load(Ordering::Relaxed);
+                both += u64::from(kept && wrote.is_ok());
+                if kept {
+                    disk.wal.sub(record);
+                }
+            }
+            assert_eq!(both, 0, "of {ROUNDS} rounds, the disk's room was given twice");
+        });
     }
 
     /// A disk fails a replica's writes and removals: what is on it counts, and nothing else does.

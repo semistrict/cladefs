@@ -5,12 +5,12 @@
 # Killer: bucket::peer_wal::a_writer_waits_for_the_bucket_and_leaves_its_peers_cells_their_headroom
 --- a/crates/bucket_cell/src/host_disk.rs
 +++ b/crates/bucket_cell/src/host_disk.rs
-@@ -557,7 +557,7 @@
-     /// slow down in. What a new backup may take ends where a pressure would, so that a writer
-     /// refused for want of room isn't taken on again at once.
-     pub fn spare_for_backups(&self, new: bool) -> u64 {
--        self.spare().saturating_sub(pressure_threshold(new, self.headroom()))
-+        self.spare().saturating_sub(pressure_threshold(new, self.headroom().min(0)))
+@@ -581,7 +581,7 @@
+     /// Whether its cells, the backups on it and `bytes` more leave its headroom.
+     fn leaves_headroom(&self, bytes: u64) -> bool {
+         let taken = self.cells.charged().saturating_add(self.wal.get()).saturating_add(bytes);
+-        taken.saturating_add(self.headroom()) <= self.effective_allowance()
++        taken.saturating_add(self.headroom().min(0)) <= self.effective_allowance()
      }
  
-     /// Whether it is under pressure, as the governor last said.
+     /// What it has room for of a backup that begins: up to where a pressure would end, so that a

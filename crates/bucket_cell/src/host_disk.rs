@@ -552,12 +552,42 @@ impl HostDisk {
         self.headroom.load(Ordering::Relaxed)
     }
 
-    /// What it has room for of the backup records of other hosts' cells (Peer WAL), which give way
-    /// to its own cells: they alone never bring it under pressure, whose band is its own cells' to
-    /// slow down in. What a new backup may take ends where a pressure would, so that a writer
-    /// refused for want of room isn't taken on again at once.
-    pub fn spare_for_backups(&self, new: bool) -> u64 {
-        self.spare().saturating_sub(pressure_threshold(new, self.headroom()))
+    /// Counts `bytes` of a backup record of another host's cell in [`HostDisk::wal`], if it has room
+    /// for them and its headroom, and returns whether it has. Such records give way to its own
+    /// cells: they alone never bring it under pressure, whose band is its own cells' to slow down
+    /// in.
+    pub fn admit_backup(&self, bytes: u64) -> bool {
+        // Weighed before it counts as well, so that one there is no room for doesn't weigh on the
+        // cells' writes, not even for a moment.
+        if !self.leaves_headroom(bytes) {
+            return false;
+        }
+        self.wal.add(bytes);
+        // Counted, then weighed, as a cell's write is pledged (`local_cell::footprint`): of the two
+        // at once, one sees the other.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.leaves_headroom(0) {
+            self.wal.sub(bytes);
+            return false;
+        }
+        // The part cache gives way at once, not at the governor's next look: what it has of the
+        // cells' room is weighed against their writes until then.
+        if self.cache.get() > self.spare() {
+            self.wake_governor();
+        }
+        true
+    }
+
+    /// Whether its cells, the backups on it and `bytes` more leave its headroom.
+    fn leaves_headroom(&self, bytes: u64) -> bool {
+        let taken = self.cells.charged().saturating_add(self.wal.get()).saturating_add(bytes);
+        taken.saturating_add(self.headroom()) <= self.effective_allowance()
+    }
+
+    /// What it has room for of a backup that begins: up to where a pressure would end, so that a
+    /// writer refused for want of room isn't taken on again at once.
+    pub fn spare_for_new_backup(&self) -> u64 {
+        self.spare().saturating_sub(pressure_threshold(true, self.headroom()))
     }
 
     /// Whether it is under pressure, as the governor last said.
@@ -843,5 +873,22 @@ mod tests {
         assert_eq!(disk1.held(), 32 << 20);
         assert_eq!(disk0.spare(), (512 - 128) << 20);
         assert_eq!(disk1.spare(), 512 << 20);
+    }
+
+    /// The part cache takes what the cells leave: a backup's record that needs some of it has the
+    /// governor take it back at once, or the cells' writes are refused until its next look.
+    #[test]
+    fn a_backup_in_the_part_caches_room_wakes_the_governor() {
+        let host = crate::Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = HostDisk::of_on(&host, dir.path()).unwrap();
+        let woken = || std::mem::take(&mut *host.disks.woken.0.lock().unwrap());
+        disk.govern(8 << 20, 2 << 20, false);
+        disk.cache.set(5 << 20);
+        woken();
+        assert!(disk.admit_backup(3 << 20));
+        assert!(!woken(), "with the cache in nobody's way");
+        assert!(disk.admit_backup(1 << 20));
+        assert!(woken(), "with 5 MiB cached of the 4 MiB left");
     }
 }
