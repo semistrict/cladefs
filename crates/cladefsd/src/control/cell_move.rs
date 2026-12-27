@@ -13,8 +13,8 @@ use prost::Message;
 use tonic::transport::Channel;
 use tonic::{Response, Status};
 
-/// The plan of a move, the peer address of the host the cell is on, and the digest of what that host
-/// holds of it once [`CellMove::start`] had it reserve the cell.
+/// The plan of a move, the peer address of the host the cell is on, and what that host offered of it
+/// once [`CellMove::start`] had it close the cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellMove(ReceiveCellHandoverRequest);
 
@@ -38,6 +38,7 @@ impl CellMove {
             plan: Some(plan),
             peer: peer.to_owned(),
             digests: Vec::new(),
+            offers: Vec::new(),
         })
     }
 
@@ -65,19 +66,18 @@ impl CellMove {
         target.pre_copy_cell_handover(request).await
     }
 
-    /// Has the source reserve the cell for the target, closed: `EBUSY` while it is open. It opens on
-    /// neither host from here until [`CellMove::receive`] or [`CellMove::abort`].
+    /// Has the source close the cell and offer it: `EBUSY` while it is open.
     pub async fn start(
         &mut self,
         source: &mut CladefsdClient<Channel>,
     ) -> Result<Response<()>, Status> {
         let request = StartCellHandoverRequest { plan: self.0.plan.clone() };
         let started = source.start_cell_handover(request).await?.into_inner();
-        self.0.digests = started.digests;
+        (self.0.digests, self.0.offers) = (started.digests, started.offers);
         Ok(Response::new(()))
     }
 
-    /// Has the target take the cell that [`CellMove::start`] had reserved for it.
+    /// Has the target take the cell that [`CellMove::start`] had offered.
     pub async fn receive(
         &self,
         target: &mut CladefsdClient<Channel>,
@@ -85,8 +85,8 @@ impl CellMove {
         target.receive_cell_handover(self.0.clone()).await
     }
 
-    /// Has the source take the cell back: `EEXIST` if the target has it, the source's copy of it then
-    /// removed.
+    /// Has the source take the cell back, whose offer no target can take from then on: `EEXIST` if
+    /// one took it already.
     pub async fn abort(
         &self,
         source: &mut CladefsdClient<Channel>,

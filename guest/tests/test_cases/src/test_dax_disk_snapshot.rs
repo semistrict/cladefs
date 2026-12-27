@@ -839,6 +839,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                         plan: Some(plan.clone()),
                         peer: peers[0].clone(),
                         digests: started.digests,
+                        offers: started.offers,
                     })
                     .await
                 })?;

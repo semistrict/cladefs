@@ -6,7 +6,9 @@
 //!
 //! Every ephemeral cell has a `<child>head` record carrying `ephemeral_owner: Some(inc)` and one
 //! permanent `<parent>refs/<at>/<c>` reference written at fork and retired only after `<child>head`
-//! is deleted. Live handover uses `layout::Transfer` CAS on `<child>head`.
+//! is deleted. A hand-over is one conditional write of `<child>head` by the target, bound to the version
+//! of the head that its plan was made from; `handover` models it in full, with the directories, and this
+//! model has how it meets the fork, the reference and the collector.
 
 use stateright::{Model, Property, Representative};
 
@@ -21,7 +23,6 @@ pub struct Rules {
     pub source_gives_up_first: bool,
     pub open_at_named: bool,
     pub cas_commit: bool,
-    pub abandon_checks_both_pending: bool,
     pub abandon_conditional_cas: bool,
 }
 
@@ -31,7 +32,6 @@ impl Rules {
         source_gives_up_first: true,
         open_at_named: true,
         cas_commit: true,
-        abandon_checks_both_pending: true,
         abandon_conditional_cas: true,
     };
 }
@@ -114,12 +114,6 @@ pub enum HeadState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub enum XferState {
-    None,
-    Pending,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum GPhase {
     Idle,
     Read,
@@ -140,9 +134,11 @@ pub struct State {
     pub cref: bool,
     pub head: HeadState,
     pub owner: Inc,
-    pub xfer: XferState,
-    pub xfer_target: Inc,
-    pub xfer_log: u8,
+    /// The hand-over the source offers, which the bucket knows nothing of: the head's version it is
+    /// bound to (0: none), its target, and the log of the closed cell.
+    pub offer_ver: u8,
+    pub offer_target: Inc,
+    pub offer_log: u8,
     pub head_ver: u8,
     /// Bitmask per host of decommissioned incarnation generations `k` (`(decomm[h] & (1 << k)) != 0`).
     pub decomm: [u8; MAX_HOSTS],
@@ -159,8 +155,6 @@ pub struct State {
     pub aphase: APhase,
     pub aver: u8,
     pub aowner: Inc,
-    pub atarget: Inc,
-    pub axfer: XferState,
     pub passes: u8,
     pub crashes: u8,
     pub losses: u8,
@@ -169,12 +163,17 @@ pub struct State {
     pub aborts: u8,
     pub boot_recovered: u8,
     pub abandoned: u8,
-    pub both_dead_abandoned: u8,
 }
 
 impl State {
     fn cur_inc(&self, h: usize) -> Inc {
         Inc { host: h as u8, num: self.inc[h] }
+    }
+
+    fn end_offer(&mut self) {
+        self.offer_ver = 0;
+        self.offer_target = Inc::NONE;
+        self.offer_log = 0;
     }
 
     fn is_decomm(&self, i: Inc) -> bool {
@@ -225,10 +224,7 @@ impl State {
                 continue;
             }
             let live = matches!(self.st[h], HostState::Writer | HostState::Committed)
-                || (self.st[h] == HostState::Handing && self.owner == me)
-                || (self.st[h] == HostState::Staged
-                    && self.log[h] >= self.told
-                    && self.xfer_target == me);
+                || (self.st[h] == HostState::Handing && self.owner == me);
             if live && self.head == HeadState::Deleted {
                 return false;
             }
@@ -239,9 +235,8 @@ impl State {
     fn permute(&self, p: &[u8; MAX_HOSTS]) -> Self {
         let mut out = *self;
         out.owner = self.owner.remap(p);
-        out.xfer_target = self.xfer_target.remap(p);
+        out.offer_target = self.offer_target.remap(p);
         out.aowner = self.aowner.remap(p);
-        out.atarget = self.atarget.remap(p);
         for h in 0..self.num_hosts as usize {
             let nh = p[h] as usize;
             out.decomm[nh] = self.decomm[h];
@@ -287,7 +282,8 @@ pub enum Action {
     ForkLate(u8),
     ForkFail(u8),
     Commit(u8),
-    TransferPrepare(u8, u8),
+    /// The source closes the cell and offers it to a host. Nothing is written to the bucket.
+    Offer(u8, u8),
     TargetStage(u8, u8),
     TargetAccept(u8),
     TargetInstall(u8),
@@ -312,9 +308,9 @@ impl Model for EphemeralModel {
             cref: false,
             head: HeadState::None,
             owner: Inc::NONE,
-            xfer: XferState::None,
-            xfer_target: Inc::NONE,
-            xfer_log: 0,
+            offer_ver: 0,
+            offer_target: Inc::NONE,
+            offer_log: 0,
             head_ver: 0,
             decomm: [0; MAX_HOSTS],
             inc: [0; MAX_HOSTS],
@@ -330,8 +326,6 @@ impl Model for EphemeralModel {
             aphase: APhase::Idle,
             aver: 0,
             aowner: Inc::NONE,
-            atarget: Inc::NONE,
-            axfer: XferState::None,
             passes: 0,
             crashes: 0,
             losses: 0,
@@ -340,7 +334,6 @@ impl Model for EphemeralModel {
             aborts: 0,
             boot_recovered: 0,
             abandoned: 0,
-            both_dead_abandoned: 0,
         }]
     }
 
@@ -361,10 +354,7 @@ impl Model for EphemeralModel {
             actions.push(Action::AbandonRead);
         }
         if s.aphase == APhase::Read {
-            if s.is_decomm(s.aowner)
-                && (!(s.axfer == XferState::Pending && self.rules.abandon_checks_both_pending)
-                    || s.is_decomm(s.atarget))
-            {
+            if s.is_decomm(s.aowner) {
                 actions.push(Action::AbandonCommit);
             }
             actions.push(Action::AbandonDismiss);
@@ -393,60 +383,39 @@ impl Model for EphemeralModel {
                 if s.st[h] == HostState::Writer
                     && s.head == HeadState::Live
                     && s.owner == me
-                    && s.xfer == XferState::None
                     && s.migrations < self.max_migrations
                 {
                     for t in 0..self.num_hosts {
                         if t != h {
-                            actions.push(Action::TransferPrepare(h as u8, t as u8));
+                            actions.push(Action::Offer(h as u8, t as u8));
                         }
                     }
                 }
-                if s.st[h] == HostState::None
-                    && s.head == HeadState::Live
-                    && s.xfer == XferState::Pending
-                    && s.xfer_target == me
-                {
+                if s.st[h] == HostState::None && s.offer_ver != 0 && s.offer_target == me {
                     if self.rules.open_at_named {
-                        actions.push(Action::TargetStage(h as u8, s.xfer_log));
+                        actions.push(Action::TargetStage(h as u8, s.offer_log));
                     } else {
-                        for l in 0..=s.xfer_log {
+                        for l in 0..=s.offer_log {
                             actions.push(Action::TargetStage(h as u8, l));
                         }
                     }
                 }
                 if s.st[h] == HostState::Staged {
-                    let can_accept = !self.rules.cas_commit
-                        || (s.head == HeadState::Live
-                            && s.xfer == XferState::Pending
-                            && s.xfer_target == me
-                            && s.staged_ver[h] == s.head_ver);
-                    if can_accept {
+                    let agrees = s.head == HeadState::Live && s.staged_ver[h] == s.head_ver;
+                    if agrees || !self.rules.cas_commit {
                         actions.push(Action::TargetAccept(h as u8));
                     }
-                    if !(s.head == HeadState::Live
-                        && s.xfer == XferState::Pending
-                        && s.xfer_target == me
-                        && s.staged_ver[h] == s.head_ver)
-                    {
+                    if !agrees {
                         actions.push(Action::TargetDropStaged(h as u8));
                     }
                 }
                 if s.st[h] == HostState::Committed {
                     actions.push(Action::TargetInstall(h as u8));
                 }
-                if s.st[h] == HostState::Handing
-                    && s.head == HeadState::Live
-                    && s.owner != me
-                    && s.xfer == XferState::None
-                {
+                if s.st[h] == HostState::Handing && s.head == HeadState::Live && s.owner != me {
                     actions.push(Action::SourceClean(h as u8));
                 }
-                if s.st[h] == HostState::Handing
-                    && s.head == HeadState::Live
-                    && s.owner == me
-                    && s.xfer == XferState::Pending
-                {
+                if s.st[h] == HostState::Handing && s.head == HeadState::Live && s.owner == me {
                     actions.push(Action::SourceAbort(h as u8));
                 }
                 if s.crashes < self.max_crashes {
@@ -487,8 +456,6 @@ impl Model for EphemeralModel {
                 s.aphase = APhase::Read;
                 s.aver = last.head_ver;
                 s.aowner = last.owner;
-                s.atarget = last.xfer_target;
-                s.axfer = last.xfer;
                 s.passes += 1;
             }
             Action::AbandonCommit => {
@@ -496,13 +463,8 @@ impl Model for EphemeralModel {
                 if !(self.rules.abandon_conditional_cas && last.head_ver != last.aver) {
                     s.head = HeadState::Deleted;
                     s.owner = Inc::NONE;
-                    s.xfer = XferState::None;
-                    s.xfer_log = 0;
                     s.head_ver += 1;
                     s.abandoned += 1;
-                    if last.axfer == XferState::Pending {
-                        s.both_dead_abandoned += 1;
-                    }
                 }
             }
             Action::AbandonDismiss => s.aphase = APhase::Idle,
@@ -551,31 +513,28 @@ impl Model for EphemeralModel {
                 s.log[h] += 1;
                 s.told = s.told.max(s.log[h]);
             }
-            Action::TransferPrepare(src, dst) => {
+            Action::Offer(src, dst) => {
                 let src = src as usize;
                 let dst = dst as usize;
                 s.migrations += 1;
-                s.xfer = XferState::Pending;
-                s.xfer_target = last.cur_inc(dst);
-                s.xfer_log = last.log[src];
-                s.head_ver += 1;
+                s.offer_ver = last.head_ver;
+                s.offer_target = last.cur_inc(dst);
+                s.offer_log = last.log[src];
                 s.st[src] = HostState::Handing;
             }
             Action::TargetStage(t, l) => {
                 let t = t as usize;
                 s.log[t] = l;
                 s.st[t] = HostState::Staged;
-                s.staged_ver[t] = last.head_ver;
+                s.staged_ver[t] = last.offer_ver;
             }
             Action::TargetAccept(t) => {
                 let t = t as usize;
                 if self.rules.cas_commit {
                     s.owner = last.cur_inc(t);
-                    s.xfer = XferState::None;
-                    s.xfer_target = Inc::NONE;
-                    s.xfer_log = 0;
                     s.head_ver += 1;
                 }
+                s.end_offer();
                 s.st[t] = HostState::Committed;
                 s.staged_ver[t] = 0;
                 s.handovers += 1;
@@ -594,9 +553,7 @@ impl Model for EphemeralModel {
             }
             Action::SourceAbort(src) => {
                 let src = src as usize;
-                s.xfer = XferState::None;
-                s.xfer_target = Inc::NONE;
-                s.xfer_log = 0;
+                s.end_offer();
                 s.head_ver += 1;
                 s.st[src] = HostState::Writer;
                 s.aborts += 1;
@@ -681,12 +638,6 @@ pub fn run_all(threads: usize) {
             |m, s| s.one_writer(&m.rules),
         ),
         (
-            "ephemeral/NoAbandonChecksBothPending",
-            Rules { abandon_checks_both_pending: false, ..Rules::ALL },
-            "LiveCellNotAbandoned",
-            |_, s| s.live_cell_not_abandoned(),
-        ),
-        (
             "ephemeral/NoAbandonConditionalCas",
             Rules { abandon_conditional_cas: false, ..Rules::ALL },
             "LiveCellNotAbandoned",
@@ -746,10 +697,10 @@ pub fn run_all(threads: usize) {
         threads,
     );
     check_reaches(
-        "ephemeral/ReachesBothDeadPendingAbandon",
-        EphemeralModel { max_losses: 2, ..EphemeralModel::DEFAULT },
-        "BothDeadPendingAbandon",
-        |_, s| s.both_dead_abandoned > 0,
+        "ephemeral/ReachesOfferedAbandon",
+        EphemeralModel::DEFAULT,
+        "OfferedAbandon",
+        |_, s| s.abandoned > 0 && s.st.contains(&HostState::Staged),
         threads,
     );
 }

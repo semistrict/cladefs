@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `cladefsd` trust boundaries:
-//! - Peer live-migration protobuf wire messages and staging path/range/format validators
+//! - Peer live-migration protobuf wire messages and path/range/format validators
 //! - Memory-backend procfs pidfd identity parsers, GPA translation, virtqueue commit chains/reqs,
 //!   and guest dirty-run normalization.
 
@@ -17,7 +17,7 @@ use cladefsd::migration::fuzz_hooks as mig;
 use fuzz_engine::{FuzzConfig, InputCursor};
 use prost::Message as _;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 #[test]
@@ -33,7 +33,7 @@ fn fuzz_migration_wire_and_validators() {
     .encode_to_vec();
 
     let formats_seed =
-        Formats { cell_directory: 22, cell_records: 1, extent_frame: 1, bucket_layout: 45 }
+        Formats { cell_directory: 22, cell_records: 1, extent_frame: 1, bucket_layout: 46 }
             .encode_to_vec();
 
     let cfg = FuzzConfig::new("cladefsd::migration_wire")
@@ -43,11 +43,10 @@ fn fuzz_migration_wire_and_validators() {
             file_seed,
             formats_seed,
             b"/cells/my-cell\0segments/framing-0001".to_vec(),
-            b"../escape/migrating".to_vec(),
+            b"../escape/staged".to_vec(),
         ]);
 
-    let staged = Path::new("/cells/.cell.migrating-1");
-    let roots = vec![PathBuf::from("/cells"), PathBuf::from("/mnt/jbod1/cells")];
+    let staged = Path::new("/cells/cell.copy");
 
     let stats = fuzz_engine::run(cfg, |data| {
         // 1. Decode peer migration protobuf wire messages and run trust-boundary validators.
@@ -65,9 +64,6 @@ fn fuzz_migration_wire_and_validators() {
         if let Ok(s) = std::str::from_utf8(data) {
             if let Some(p) = mig::within(staged, s) {
                 assert!(p.starts_with(staged));
-            }
-            if let Some(p) = mig::cell_path_in_roots(&roots, s) {
-                assert!(roots.iter().any(|r| p.starts_with(r)));
             }
             let _ = mig::max_file_len(s);
             let _ = mig::is_segment(s);

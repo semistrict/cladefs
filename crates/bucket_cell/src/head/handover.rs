@@ -2,265 +2,155 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A cell's hand-over in the bucket, by two writes of its head: its source [`reserve`]s it for the
-//! target, and [`resolve`] decides whose it is, for either to ask. Both kinds of cell move so, and
-//! differ in what names whose they are alone: a placement's holder and token, or a host's
-//! incarnation. While a cell is reserved no other write takes, ends or places it. Silence is never
-//! evidence of an abort: only the head says how a hand-over ended.
+//! A cell's hand-over from one host to another: one conditional write of its record
+//! (`spec_models::handover`).
+//!
+//! The source closes the cell and makes an [`Offer`]: which local directory the cell is
+//! ([`Head::copy`]), and how many times its record was written ([`Head::swaps`]). The target copies
+//! the directory into one of its own, of a copy drawn at random, then writes the record from the
+//! offer's to itself and that copy ([`move_cell`]). Nothing is reserved before, and nothing is left
+//! to finish after.
+//!
+//! - **An offer is good for one move, of the record it was made of.** Any write of the record since
+//!   ends it: the move itself, a deletion, a take, or the source's own
+//!   ([`withdraw`]), which it makes before it opens the cell again.
+//! - **The record alone tells how it went.** A move changes the copy for good, whoever has the cell
+//!   next, so a host finds that the cell left it by the record not naming its directory.
+//! - **Several cells are several moves**, each its own, at the same time. Whoever moves them takes
+//!   those moved back, or the others forward, if one fails (`spec_models::vm_move`).
 
 use super::*;
-use layout::{Decision, Transfer};
+use crate::lifecycle::incarnation_decommissioned;
 
-/// A cell as its source holds it, and what will name it its target's: the holder and the token of
-/// the target's placement, or, of an ephemeral cell, the target's incarnation and no token.
+/// A cell as its source offers it to a target. See the module docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
-    pub cell: CellId,
-    pub source: Held,
-    pub holder: u64,
-    pub token: u64,
+    /// The source's local directory of it: a copy is one directory's, so it says whose it is too.
+    pub copy: u64,
+    /// The writes of its record before this offer: one more ends it.
+    pub swaps: u64,
 }
 
-/// Reserves a cell for the target of hand-over `id`, the source's writer closed. On an ambiguous
-/// error, end `id` by [`resolve`], and never reserve again against a new version of the head.
-pub async fn reserve(bucket: &impl Bucket, id: [u8; 16], offer: &Offer) -> Result<Held, Error> {
-    let head = &offer.source.head;
-    if head.transfer.is_some() {
-        return Err(Error::Stale);
+impl Offer {
+    /// An offer of the cell of `head`: [`Error::Stale`] if no host has it in a directory of its own.
+    pub fn of(head: &Head) -> Result<Self, Error> {
+        match head.copy {
+            Some(copy) if !head.deleted() => Ok(Self { copy, swaps: head.swaps }),
+            _ => Err(Error::Stale),
+        }
     }
-    let cell = (offer.cell.id, head.swaps);
-    let transfer = Transfer::new(id, vec![cell], offer.holder, offer.token);
-    let next = Head { transfer: Some(transfer), ..head.clone() };
-    swap(bucket, offer.cell, &offer.source, next).await
+
+    /// Whether `head` still has the cell where this offer found it.
+    pub fn holds(&self, head: &Head) -> bool {
+        !head.deleted() && head.copy == Some(self.copy)
+    }
+
+    /// Whether a move by this offer may still land on `head`: nothing wrote it since.
+    pub fn is_live(&self, head: &Head) -> bool {
+        self.holds(head) && head.swaps == self.swaps
+    }
 }
 
-async fn held(bucket: &impl Bucket, cell: CellId) -> Result<Held, Error> {
-    read(bucket, cell).await?.into_held()?.ok_or(Error::NoCell)
+/// Whom a hand-over gives a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The incarnation of the target's host, for an ephemeral cell; the holder of its writer's taking, for a persistent one.
+    pub holder: u64,
+    /// The fencing token of the writer's placement: 0 for a cell of an incarnation's.
+    pub token: u64,
+    /// The local directory it staged the cell in, whole and synced: a copy drawn for this attempt.
+    pub copy: u64,
 }
 
-/// Decides hand-over `id` of `cell`, unless it is decided already, and gives the cell to whom it is
-/// decided for, all in one write. Returns the decision that stands, with the head as it leaves it;
-/// none if the cell is not reserved: whoever asks reads from the head how `id` ended, if it ever
-/// began. Fails with [`Error::Stale`] if another hand-over reserves the cell.
+/// `head`, given to `target`.
+fn moved(head: &Head, target: Target) -> Result<Head, Error> {
+    let next = Head { copy: Some(target.copy), ..head.clone() };
+    Ok(match head.ephemeral_owner {
+        Some(_) => Head { ephemeral_owner: Some(target.holder), ..next },
+        // Its backup peer kept (`preserve_peer_on_take`), until the target uploads what it holds.
+        None => Head {
+            epoch: head
+                .epoch
+                .checked_add(1)
+                .filter(|&epoch| epoch < Head::FINAL)
+                .ok_or_else(|| Error::Corrupt("head epoch exhausted".into()))?,
+            holder: target.holder,
+            token: target.token,
+            ..next
+        },
+    })
+}
+
+/// Moves `cell` to `target`, as `offer` offers it: one conditional write of its record, which
+/// lands only on the record the offer was made of. Returns the head as the move left it, whether
+/// this call landed it or one before did, its answer lost.
 ///
-/// To accept, the target has the whole cell on its disk, synced. To abort takes nothing: the target
-/// can't accept from then on.
-///
-/// A build before 2026-12-28 wrote the decision first, and gave the cell away by another write. If
-/// it accepted, only the target, who asks to accept, makes that write: until the target has seen the
-/// reservation, nothing else tells it that what it staged is the cell. Whoever asks to abort finds
-/// the cell reserved still, and accepted.
-///
-/// Such a build may have reserved several cells by one hand-over, too, whose decision the first has
-/// for all. None does any more, and this fails with [`Error::Stale`] for those: that build ends
-/// them.
-pub async fn resolve(
+/// [`Error::Stale`] if the offer ended first: the cell was moved, taken, withdrawn or
+/// deleted. [`Error::Decommissioned`] if the target's host was: its disk is taken for lost, so a
+/// cell given to it would be too. The target's directory must be synced before; it is no cell's
+/// until this lands.
+pub async fn move_cell(
     bucket: &impl Bucket,
     cell: CellId,
-    id: [u8; 16],
-    decision: Decision,
-) -> Result<(Option<Decision>, Head), Error> {
-    let mut fenced = false;
+    offer: &Offer,
+    target: Target,
+) -> Result<Held, Error> {
+    let mut checked = false;
     loop {
-        let old = held(bucket, cell).await?;
-        let Some(transfer) = &old.head.transfer else { return Ok((None, old.head)) };
-        if transfer.group() != id || !transfer.alone() {
+        let found = read(bucket, cell).await?;
+        let head = found.head()?.ok_or(Error::NoCell)?;
+        if head.copy == Some(target.copy) && !head.deleted() {
+            return found.into_held()?.ok_or(Error::NoCell);
+        }
+        if !offer.is_live(&head) {
             return Err(Error::Stale);
         }
-        let decision = match (transfer.decision(), decision) {
-            (Some(Decision::Accept), Decision::Abort) => {
-                return Ok((Some(Decision::Accept), old.head));
+        if head.ephemeral_owner.is_some() && !checked {
+            if incarnation_decommissioned(bucket, target.holder, cell, head.origin()).await? {
+                return Err(Error::Decommissioned(target.holder));
             }
-            (Some(decided), _) => decided,
-            (None, asked) => asked,
+            checked = true;
+        }
+        failpoint!("handover::move");
+        match write(bucket, cell, &found, moved(&head, target)?).await {
+            Ok(held) => return Ok(held),
+            // Read again: this move's own, landed by a retry of it, or another's, which ends it.
+            Err(Unwritten::Changed) => {}
+            Err(unwritten) => return Err(swap_error(unwritten)),
+        }
+    }
+}
+
+/// What [`withdraw`] found.
+#[derive(Clone, Debug)]
+pub enum Withdrawn {
+    /// The cell is the source's still, and no move by the offer lands from here on.
+    Kept(Held),
+    /// It has the cell no more: moved, taken by another, or deleted, as the head says; `None` once
+    /// the collector removed that.
+    Left(Option<Head>),
+}
+
+/// Ends `offer`, for its source to open `cell` again: writes the record as it is, so that a move
+/// still under way finds it written since. Writes nothing if something else ended the offer.
+pub async fn withdraw(
+    bucket: &impl Bucket,
+    cell: CellId,
+    offer: &Offer,
+) -> Result<Withdrawn, Error> {
+    loop {
+        let found = read(bucket, cell).await?;
+        let Some(head) = found.head()?.filter(|head| offer.holds(head)) else {
+            return Ok(Withdrawn::Left(found.head()?));
         };
-        match settle(bucket, cell, &old, transfer, decision).await {
-            Ok(head) => return Ok((Some(decision), head)),
-            // Another write came first: the other host's decision, or the source's last progress.
-            Err(Error::Fenced) if !fenced => fenced = true,
-            Err(err) => return Err(err),
+        if !offer.is_live(&head) {
+            return Ok(Withdrawn::Kept(found.into_held()?.ok_or(Error::NoCell)?));
         }
-    }
-}
-
-async fn settle(
-    bucket: &impl Bucket,
-    cell: CellId,
-    old: &Held,
-    transfer: &Transfer,
-    decision: Decision,
-) -> Result<Head, Error> {
-    let mut next = Head { transfer: None, ..old.head.clone() };
-    if decision == Decision::Accept {
-        if next.ephemeral_owner.is_some() {
-            next.ephemeral_owner = Some(transfer.target_incarnation());
-            next.token = 0;
-        } else {
-            let (holder, token) = transfer.target();
-            next.epoch = next.epoch.checked_add(1).ok_or(Error::Stale)?;
-            next.holder = holder;
-            next.token = token;
-            // Preserve `next.wal_peer` across handover Accept (review #1540 #6492) so the backup
-            // peer continues protecting un-uploaded commits until the destination uploads and
-            // clears `wal_peer` (`upload_before_clear`).
+        failpoint!("handover::withdraw");
+        match write(bucket, cell, &found, head).await {
+            Ok(held) => return Ok(Withdrawn::Kept(held)),
+            Err(Unwritten::Changed) => {}
+            Err(unwritten) => return Err(swap_error(unwritten)),
         }
-    }
-    let settled = write_record(bucket, cell, &old.read(), next, true).await.map_err(swap_error)?;
-    Ok(settled.head)
-}
-
-/// Leaves the reservation of `cell` as a build before 2026-12-28 that stopped half-way did: decided,
-/// the cell given to nobody yet.
-#[cfg(any(test, feature = "testing"))]
-pub async fn leave_decided(
-    bucket: &impl Bucket,
-    cell: CellId,
-    decision: Decision,
-) -> Result<(), Error> {
-    let old = held(bucket, cell).await?;
-    let transfer = old.head.transfer.as_ref().ok_or(Error::Stale)?.decided(decision);
-    let next = Head { transfer: Some(transfer), ..old.head.clone() };
-    write_record(bucket, cell, &old.read(), next, true).await.map_err(swap_error)?;
-    Ok(())
-}
-
-#[cfg(all(test, feature = "full"))]
-mod tests {
-    use super::*;
-    use crate::object_bucket::ObjectBucket;
-    use std::sync::Arc;
-
-    const DECISIONS: [Decision; 2] = [Decision::Abort, Decision::Accept];
-
-    fn bucket() -> ObjectBucket {
-        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
-    }
-
-    #[tokio::test]
-    async fn a_persistent_cells_hand_over_moves_its_placement_or_nothing() {
-        for (decision, kind) in
-            DECISIONS.into_iter().flat_map(|d| [(d, Kind::Disk), (d, Kind::Sqlite)])
-        {
-            // As this build leaves the head, and as one before did that crashed once it had decided.
-            for decided_before in [false, true] {
-                let bucket = bucket();
-                let cell = layout::test_cell(1);
-                crate::lifecycle::create(&bucket, cell, 1).await.unwrap();
-                let taking = Taking {
-                    holder: 1,
-                    token: 20,
-                    kind: Some(kind),
-                    level: Some(layout::Fsync::Wal),
-                    peer_wal_enabled: true,
-                    ..Taking::default()
-                };
-                let found = read(&bucket, cell).await.unwrap();
-                let source = take(&bucket, cell, found, &taking).await.unwrap();
-                let peer = layout::WalPeer {
-                    epoch: source.head.epoch,
-                    incarnation: layout::new_wal_uuid_v7(),
-                    addr: "127.0.0.1:7070".into(),
-                };
-                let attached = Head { wal_peer: Some(peer), ..source.head.clone() };
-                let source = swap(&bucket, cell, &source, attached).await.unwrap();
-                let old = source.head.clone();
-
-                let id = [7; 16];
-                let offer = Offer { cell, source, holder: 101, token: 21 };
-                reserve(&bucket, id, &offer).await.unwrap();
-                let source_counts = || crate::states::count(&bucket, cell, (old.epoch, old.holder));
-                source_counts().await.unwrap();
-                let another = resolve(&bucket, cell, [8; 16], decision).await;
-                assert!(matches!(another, Err(Error::Stale)), "another hand-over ended it");
-                let contrary = match decision {
-                    Decision::Accept => Decision::Abort,
-                    Decision::Abort => Decision::Accept,
-                };
-                let asked = if decided_before {
-                    leave_decided(&bucket, cell, decision).await.unwrap();
-                    contrary
-                } else {
-                    decision
-                };
-
-                let (made, mut now) = resolve(&bucket, cell, id, asked).await.unwrap();
-                assert_eq!(made, Some(decision));
-                if (decision, asked) == (Decision::Accept, Decision::Abort) {
-                    // Its target's to give effect to, which finds what it staged by it.
-                    let reserved = now.transfer.as_ref().map(Transfer::group);
-                    assert_eq!((reserved, now.epoch), (Some(id), old.epoch));
-                    (_, now) = resolve(&bucket, cell, id, decision).await.unwrap();
-                }
-                let expected = match decision {
-                    Decision::Accept => (old.epoch + 1, 101, 21),
-                    Decision::Abort => (old.epoch, old.holder, old.token),
-                };
-                assert_eq!((now.epoch, now.holder, now.token), expected);
-                assert!(now.transfer.is_none());
-                // Its backup peer kept, till the destination uploads what it holds.
-                assert_eq!(now.wal_peer, old.wal_peer);
-                match decision {
-                    Decision::Accept => {
-                        assert!(matches!(source_counts().await, Err(Error::Fenced)));
-                        let taken = check_takeable(cell, &now, old.token, None);
-                        assert!(matches!(taken, Err(Error::Stale)));
-                    }
-                    Decision::Abort => source_counts().await.unwrap(),
-                }
-                // Asked again, either way, it changes nothing.
-                let (made, again) = resolve(&bucket, cell, id, contrary).await.unwrap();
-                assert_eq!((made, again.swaps), (None, now.swaps));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn an_ephemeral_cells_handover_moves_incarnation_or_aborts() {
-        for decision in DECISIONS {
-            for half_promoted in [false, true] {
-                let bucket = bucket();
-                let cell = layout::test_cell(9);
-                crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None)
-                    .await
-                    .unwrap();
-                if half_promoted {
-                    crate::testing::leave_half_promoted(&bucket, cell).await;
-                }
-                let source = held(&bucket, cell).await.unwrap();
-                let id = [0xab; 16];
-                let offer = Offer { cell, source, holder: 202, token: 0 };
-                reserve(&bucket, id, &offer).await.unwrap();
-                // Not deleted while handover is pending.
-                assert!(matches!(
-                    crate::lifecycle::delete_ephemeral(&bucket, cell, 101, 7).await,
-                    Err(Error::Stale)
-                ));
-                let (made, now) = resolve(&bucket, cell, id, decision).await.unwrap();
-                assert_eq!(made, Some(decision));
-                assert!(now.transfer.is_none());
-                let expected = match decision {
-                    Decision::Accept => 202,
-                    Decision::Abort => 101,
-                };
-                assert_eq!(now.ephemeral_owner, Some(expected));
-            }
-        }
-    }
-
-    /// A reservation of several cells, of a build before: read, and ended by no build after.
-    #[tokio::test]
-    async fn a_hand_over_of_several_cells_is_left_to_the_build_that_began_it() {
-        let bucket = bucket();
-        let cell = layout::test_cell(9);
-        crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None).await.unwrap();
-        let source = held(&bucket, cell).await.unwrap();
-        let (id, cells) = ([3; 16], vec![(cell.id, source.head.swaps), (cell.id + 1, 0)]);
-        let transfer = Some(Transfer::new(id, cells, 202, 0));
-        let reserved = Head { transfer, ..source.head.clone() };
-        let reserved = swap(&bucket, cell, &source, reserved).await.unwrap();
-        for decision in DECISIONS {
-            let ended = resolve(&bucket, cell, id, decision).await;
-            assert!(matches!(ended, Err(Error::Stale)));
-        }
-        assert_eq!(held(&bucket, cell).await.unwrap().head.swaps, reserved.head.swaps);
     }
 }

@@ -362,8 +362,9 @@ fn cli_never_probes_or_publishes_partial_savings() {
     });
 }
 
-/// A bucket older builds wrote to (hotbed question 742): every command goes over it, past the cells
-/// of formats this build doesn't read, of which a sweep deletes nothing, and collects those of its
+/// A bucket at a storage version this build doesn't read is refused by every command, naming the
+/// one that converts it (hotbed question 744). One it reads, which may hold cells older builds left
+/// (question 742), is gone over past those, of which a sweep deletes nothing, collecting those of its
 /// own. A bucket of no cladefs's is refused, whatever the command.
 #[test]
 fn the_cli_goes_past_an_older_builds_cells_and_refuses_a_foreign_bucket() {
@@ -409,16 +410,18 @@ fn the_cli_goes_past_an_older_builds_cells_and_refuses_a_foreign_bucket() {
         lifecycle::create(&*bucket, ours, 10).await.unwrap();
         lifecycle::delete(&*bucket, ours, 11, 1).await.unwrap();
 
-        // What deletes nothing goes over it as it is; a sweep refuses it until it is ratcheted.
-        let refused = run("old", &[]);
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(!refused.status.success(), "swept a bucket at a version this build doesn't write");
-        assert!(stderr.contains("cladefsctl ratchet"), "{stderr}");
-        for args in [&["--cells"][..], &["--usage"], &["--dry-run"], &[]] {
-            if args.is_empty() {
-                let latest = formats::gates::CURRENT_STORAGE;
-                bucket_cell::gates::ratchet(&*bucket, latest).await.unwrap();
-            }
+        let commands = [&["--cells"][..], &["--usage"], &["--dry-run"], &[]];
+        for args in commands {
+            let refused = run("old", args);
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "args {args:?} went over a bucket it can't read");
+            assert!(stderr.contains("cladefsctl sweep-storage"), "args {args:?}: {stderr}");
+        }
+        let latest = formats::gates::CURRENT_STORAGE;
+        let raised = br#"{"format":1,"storage":LATEST,"storage_versions":[6,9,LATEST]}"#;
+        let raised = std::str::from_utf8(raised).unwrap().replace("LATEST", &latest.to_string());
+        bucket.put(layout::METADATA, raised.into(), PutMode::Overwrite).await.unwrap();
+        for args in commands {
             let out = run("old", args);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "args {args:?}: {stderr}");
@@ -468,32 +471,18 @@ async fn retire_fork(bucket: &impl Bucket, origin: Origin, child: CellId) {
 // themselves, a page at a time, shows neither (boards 18881, 18883, 18894).
 mod handoff {
     use super::*;
-    use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
 
-    /// The incarnation of the host an ephemeral cell is on, and of one it is handed over to.
-    const HOST: u64 = 10;
-    const TARGET: u64 = 42;
+    /// Where the tests' ephemeral cells are, until handed over.
+    const HOST: lifecycle::OnHost = lifecycle::OnHost { incarnation: 10, copy: 0xa };
 
-    /// The hand-over of [`prepare_hand_over`].
-    const HAND_OVER: [u8; 16] = [0x55; 16];
-
-    /// Leaves `cell` with a pending hand-over from [`HOST`] to [`TARGET`].
-    async fn prepare_hand_over(bucket: &impl Bucket, cell: CellId) {
-        use bucket_cell::head::handover::{Offer, reserve};
-        let source = bucket_cell::head::read(bucket, cell).await.unwrap().into_held();
-        let source = source.unwrap().unwrap();
-        let offer = Offer { cell, source, holder: TARGET, token: 0 };
-        reserve(bucket, HAND_OVER, &offer).await.unwrap();
-    }
-
-    /// Hands `cell` over from [`HOST`] to [`TARGET`].
+    /// Hands `cell` over from the host its head names to incarnation 42.
     async fn hand_over(bucket: &impl Bucket, cell: CellId) {
-        use bucket_cell::head::handover::resolve;
-        prepare_hand_over(bucket, cell).await;
-        let decision = layout::Decision::Accept;
-        let (made, _) = resolve(bucket, cell, HAND_OVER, decision).await.unwrap();
-        assert_eq!(made, Some(decision));
+        use bucket_cell::head::handover::{Offer, Target, move_cell};
+        let head = bucket_cell::head::get(bucket, cell).await.unwrap().unwrap();
+        let target = Target { holder: 42, token: 0, copy: 0xb };
+        move_cell(bucket, cell, &Offer::of(&head).unwrap(), target).await.unwrap();
     }
+    use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
 
     /// The child of the fork that keeps the origin at first.
     const OLDER: CellId = test_cell(6);
@@ -683,11 +672,10 @@ mod handoff {
         });
     }
 
-    // The collector trusts `<child>head` alone, a half promoted cell's too. When a pending
-    // `Transfer` names a live target incarnation (42), decommissioning the source (10) must
-    // preserve `<child>head`; only once BOTH 10 and 42 are decommissioned may GC abandon it.
+    // The collector goes by the incarnation `<child>head` names, a half promoted cell's too: one handed over to 42 outlives its
+    // source's decommissioning, and is abandoned once 42 is decommissioned.
     #[test]
-    fn abandon_promotion_preserves_migrating_ephemeral_child() {
+    fn a_cell_handed_over_goes_with_its_target_not_its_source() {
         block_on(async {
             let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim));
@@ -701,27 +689,22 @@ mod handoff {
                 origin,
                 99,
                 bucket_cell::cell::Kind::Disk,
-                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+                (HOST, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
             )
             .await
             .unwrap();
             testing::leave_half_promoted(&*inner, child).await;
-            // Prepare a pending handover from 10 -> 42 in `<child>head`.
-            prepare_hand_over(&*inner, child).await;
+            hand_over(&*inner, child).await;
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
             bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
-            assert!(
-                !head.deleted(),
-                "live migrating child {child}'s head was abandoned while target 42 is live"
-            );
-            // Once target 42 is ALSO decommissioned, collector abandons the stranded head.
+            assert!(!head.deleted(), "{child}'s head was abandoned while its host 42 is live");
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42).await.unwrap();
             bucket_cell::collector::collect_cell(&*inner, child, 82).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap();
             assert!(
                 head.as_ref().is_none_or(|h| h.deleted()),
-                "head with both source 10 and target 42 decommissioned was not abandoned: {head:?}"
+                "head of a decommissioned host was not abandoned: {head:?}"
             );
         });
     }
@@ -1064,8 +1047,8 @@ mod handoff {
                 bucket_cell::collector::collect_cell(&*inner, cell, 82).await.unwrap();
             }
 
-            // 2. Abandon ephemeral head under 1-key pages: pending transfer to live target 42
-            // protects `<child>head` when source 10 is decommissioned.
+            // 2. An ephemeral cell handed over to 42 stays as its source 10 is decommissioned, under
+            // 1-key pages too.
             {
                 let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim));
@@ -1079,16 +1062,16 @@ mod handoff {
                     origin,
                     99,
                     bucket_cell::cell::Kind::Disk,
-                    (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+                    (HOST, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
                 )
                 .await
                 .unwrap();
-                prepare_hand_over(&*inner, child).await;
+                hand_over(&*inner, child).await;
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
                 let paged = PagedBucket::new(Arc::clone(&inner), 1, []);
                 bucket_cell::collector::collect_cell(&paged, child, 81).await.unwrap();
                 let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
-                assert!(!head.deleted(), "abandon deleted live migrating child under 1-key pages");
+                assert!(!head.deleted(), "a cell handed over was abandoned under 1-key pages");
             }
 
             // 3. Lost origin (`needing`) under 1-key pages: two queued handoffs (44 -> 42 during
@@ -1144,7 +1127,7 @@ mod handoff {
                 origin,
                 99,
                 bucket_cell::cell::Kind::Disk,
-                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+                (HOST, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
             )
             .await
             .unwrap();
@@ -1272,7 +1255,7 @@ mod handoff {
             self.inner.get(key).await
         }
         async fn head(&self, key: &str) -> Result<Meta, Error> {
-            if key == layout::decommissioned(0, HOST) {
+            if key == layout::decommissioned(0, HOST.incarnation) {
                 let happens = self.happens.lock().unwrap().take();
                 if let Some(happens) = happens {
                     happens.await;
@@ -1319,7 +1302,7 @@ mod handoff {
         .await
         .unwrap();
         testing::leave_half_promoted(&*inner, child).await;
-        lifecycle::decommission(&*inner, &BTreeSet::from([0]), HOST).await.unwrap();
+        lifecycle::decommission(&*inner, &BTreeSet::from([0]), HOST.incarnation).await.unwrap();
         (inner, child)
     }
 
