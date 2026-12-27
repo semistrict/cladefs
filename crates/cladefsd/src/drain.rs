@@ -220,10 +220,10 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // zero guest `fsync` pause and send `Drop` to clear our NVMe replicas.
     if let Some(store) = daemon.peer_wal_store() {
         store.start_drain();
-        if tokio::time::timeout(within.saturating_sub(began.elapsed()), store.wait_empty())
-            .await
-            .is_err()
-        {
+        // cladefs: a replica may be of a cell that moved here unheard, which is uploaded, and its
+        // replica let go of, once it is known to be this host's (`crate::unattended`).
+        let emptied = crate::unattended::settling_until(daemon, store.wait_empty());
+        if tokio::time::timeout(within.saturating_sub(began.elapsed()), emptied).await.is_err() {
             log::warn!(
                 "cladefsd: draining: peer WAL store still had {} active replica(s) after timeout",
                 store.active_count()

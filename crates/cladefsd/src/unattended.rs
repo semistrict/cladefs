@@ -119,6 +119,24 @@ pub(crate) async fn finish(d: &Arc<Daemon>) {
     d.unattended.running.done().await;
 }
 
+/// `work`'s answer, what hand-overs left unsettled looked at again and again meanwhile: for a drain
+/// that waits for what a cell of its host's may hold up until it is known to be here, and uploaded,
+/// as the replica of one that moved to its own backup peer does. The daemon's own sweeps may be
+/// further apart than a drain takes.
+pub(crate) async fn settling_until<T>(d: &Arc<Daemon>, work: impl Future<Output = T>) -> T {
+    let settling = async {
+        loop {
+            settled(d).await;
+            tokio::time::sleep(SETTLED_AGAIN).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        answer = work => answer,
+        never = settling => never,
+    }
+}
+
 /// Whether every cell of `d`'s that a hand-over closed or brought is known to be here or not, as its
 /// head says by now, and every disk that can be is listed. A cell offered is its target's to upload
 /// once it moved, and one staged is this host's.

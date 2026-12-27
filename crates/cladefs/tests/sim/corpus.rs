@@ -140,7 +140,8 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     makings.insert(0, disk(true));
     makings.extend([disk(false), making]);
     kinds.push((alone, makings));
-    // Forks that do, each deleted once its disk works again, as no caller knows of it.
+    // Forks that do, each deleted once its disk works again, as no caller knows of it. Of the first
+    // of two cells, as a crash may cut a making short.
     let write = Op::GuestWriteCommit {
         cell_idx: 0,
         commit: SimCommit::Uploaded,
@@ -157,7 +158,8 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
         fsync: SimFsync::Ordered,
         warm: false,
     };
-    let mut forks = vec![making, write, Op::MakeVersion { cell_idx: 0, keep_last: 0 }, disk(true)];
+    let mut forks = vec![making, making, write];
+    forks.extend([Op::MakeVersion { cell_idx: 0, keep_last: 0 }, disk(true)]);
     forks.extend([fork; 8]);
     forks.push(disk(false));
     kinds.push((alone, forks));
