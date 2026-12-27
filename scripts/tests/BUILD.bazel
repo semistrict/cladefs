@@ -96,10 +96,33 @@ _PY_TESTS = glob(
     exclude = list(_RUST_TOOL_TESTS.keys()),
 )
 
+_TEST_CI_DATA = [
+    "//:.bazelrc",
+    "//:.config/nextest.toml",
+    "//:BUILD.bazel",
+    "//:MODULE.bazel",
+    "//:ci_files",
+    "//.hotbed:freshen_scripts",
+    "//crates/cladefs_proto:build.rs",
+    "//crates/gcs_proto:build.rs",
+    "//crates/machined:build.rs",
+    "//gpl:BUILD.bazel",
+    "//guest/tests:Cargo.lock",
+    "//tools/bazel:run_isolated_rust_test.py",
+    "//tools/bazel:unkernel_kernel.bzl",
+    "//vendor:firecracker.lock",
+    "//workers/cladefs-gc:package.json",
+    "//workers/cladefs-gc:scripts/wasm.sh",
+]
+
 [
     py_test(
         name = f[:-3],
-        srcs = [f],
+        srcs = [
+            "run_unittest.py",
+            f,
+        ],
+        args = [f[:-3]],
         data = _COMMON_DATA + {
             "test_cocci_guest.py": ["//guest/linux:all_sources", "//guest/mutants:patches"],
             "test_build_guest_kernel.py": [
@@ -112,11 +135,23 @@ _PY_TESTS = glob(
                 "//tools/bazel:cargo_manifests.bzl",
             ] + _MEMBER_CARGO_MANIFESTS,
             "test_build_musl.py": ["//:ci_files"],
-            "test_ci.py": ["//:ci_files"],
-            "test_ci_memory.py": ["//:ci_files", "test_ci.py"],
+            "test_ci.py": _TEST_CI_DATA,
+            "test_ci_memory.py": _TEST_CI_DATA + ["test_ci.py"],
             "test_fuzz_digest.py": ["//:ci_files"],
-            "test_guest_tags.py": ["//:ci_files"],
+            "test_guest_tags.py": [
+                "//:ci_files",
+                "//guest/tests/test_cases:src/lib.rs",
+            ],
             "test_hunt_scale.py": ["//:ci_files"],
+            "test_madsim_seeds.py": ["//crates/cladefs:crate_files"],
+            "test_ops_examples.py": [
+                "//:docs/architecture.md",
+                "//:docs/cladefs.example.toml",
+                "//:docs/examples/cladefsd.service",
+                "//:docs/operating.md",
+                "//crates/cladefsd:crate_files",
+                "//crates/local_cell:crate_files",
+            ],
             "test_workflows.py": ["//:ci_files"],
             "test_rust_rules.py": [":madsim_libraries"],
             "test_sim_exhaustiveness.py": [
@@ -127,7 +162,7 @@ _PY_TESTS = glob(
             "test_hotbed_freshen.py": ["//.hotbed:freshen_scripts"],
         }.get(f, []),
         imports = ["."],
-        main = f,
+        main = "run_unittest.py",
         tags = ["scripts"],
         deps = [":test_helpers"],
     )

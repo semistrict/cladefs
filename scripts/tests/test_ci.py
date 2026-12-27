@@ -1733,3 +1733,7 @@ class BazelAction(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast", "--foo", "--bar"])
+
+
+if __name__ == "__main__":
+    unittest.main()
