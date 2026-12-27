@@ -3935,7 +3935,6 @@ name = "test_cases"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base32_id",
  "bucket_cell",
  "cladefs",
  "extent_frame",

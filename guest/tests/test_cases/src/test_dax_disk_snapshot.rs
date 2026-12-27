@@ -829,6 +829,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         plan: Some(plan.clone()),
                         peer: peers[0].clone(),
                         digests: started.digests,
+                        offers: started.offers,
                     })
                     .await
                 })?;
