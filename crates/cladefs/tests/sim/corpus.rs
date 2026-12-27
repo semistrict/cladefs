@@ -753,7 +753,8 @@ fn left_log_seeds() -> Vec<Aimed> {
                 Op::RestartHost { host: 1 },
             ];
             ops.extend_from_slice(then);
-            let tape = tape::encode_schedule(&base_schedule(0, quiet, ops));
+            // One whose hand-over is left to land, where others have its caller abort it at once.
+            let tape = tape::encode_schedule(&base_schedule(3, quiet, ops));
             out.push(Aimed { tape, reaches });
         }
     }
@@ -787,7 +788,7 @@ fn unanswered_forced_take_seeds() -> Vec<Aimed> {
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
     ];
     // Each cuts the take short past its change of the head.
-    let seeds = [9, 18, 44, 73, 176, 270].into_iter();
+    let seeds = [44, 47, 73, 141, 176, 226].into_iter();
     seeds
         .map(|seed| Aimed {
             tape: tape::encode_schedule(&base_schedule(seed, cfg, ops.clone())),
@@ -805,10 +806,10 @@ fn refused_forced_take_seeds() -> Vec<Aimed> {
     use BucketBackend::{GcsRegional, GcsZonal, InMemory};
     use BucketFaultLevel::{BlackHole, Healthy};
     let outcomes = [
-        (InMemory, Healthy, 0, dropped),
-        (InMemory, Healthy, 1, kept),
-        (GcsRegional, BlackHole, 3, kept),
-        (GcsZonal, BlackHole, 9, kept),
+        (InMemory, Healthy, 0, kept),
+        (InMemory, Healthy, 1, dropped),
+        (GcsRegional, BlackHole, 0, kept),
+        (GcsZonal, BlackHole, 10, kept),
     ];
     let aimed = |(bucket, level, seed, reaches)| Aimed {
         tape: refused_forced_take(bucket, level, seed),
@@ -859,7 +860,7 @@ fn refused_forced_take(bucket: BucketBackend, level: BucketFaultLevel, seed: u64
 fn peer_wal_gone_seeds() -> Vec<Aimed> {
     vec![
         Aimed {
-            tape: peer_wal_dropped_by_a_refused_take(3),
+            tape: peer_wal_dropped_by_a_refused_take(2),
             reaches: &["wal_dropped_by_a_refused_take", "settled_by_a_sync"],
         },
         Aimed {
@@ -1003,7 +1004,7 @@ fn rebooted_daemon_seeds() -> Vec<Aimed> {
     let (synced, made): (&[_], &[_]) =
         (&["synced_since_a_reboot"], &["version_made_since_a_reboot"]);
     // Each kills the host as it is asked, and has it up again within the step.
-    let seeds = [95, 237, 466].into_iter();
+    let seeds = [5, 95, 447].into_iter();
     seeds.flat_map(|seed| [schedule(sync, seed, synced), schedule(version, seed, made)]).collect()
 }
 
@@ -1173,7 +1174,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
 
     // A live copy that nobody ended, and the cell moved since. Steps in this order are too rare in
     // random runs (1 in 600).
-    for seed in 254..=257 {
+    for seed in 255..=258 {
         out.push(tape::encode_schedule(&moved_with_a_copy_left_behind(seed)));
     }
 
@@ -1455,7 +1456,9 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
     }
 
     // 2. Kind::Memory cell + LargeExtent + MakePublic + dying collector + ShredCell + ForgetTenantKeys.
-    {
+    // By several seeds: the last check finds the public base where it was made one, unless it drains
+    // that host first, whose disk goes then.
+    for seed in [302, 310, 313, 314] {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.compress_segments = false;
         cfg.defer_warm = true;
@@ -1495,7 +1498,7 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
             Op::ForgetTenantKeys { host: 0, tenant: 1 },
             Op::GuestReadVerify { cell_idx: 0 },
         ];
-        out.push(tape::encode_schedule(&base_schedule(302, cfg, ops)));
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
     out.extend(left_public_copy_seeds());
