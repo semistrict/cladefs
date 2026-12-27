@@ -46,6 +46,8 @@ mod test_dax_disk_rocksdb_crash;
 use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot, TestDaxDiskVersion};
+mod test_dax_disk_trim;
+use test_dax_disk_trim::TestDaxDiskTrim;
 mod test_dax_disk_zeroes;
 use test_dax_disk_zeroes::TestDaxDiskZeroes;
 mod test_fio_powerloss;
@@ -325,6 +327,17 @@ pub fn test_cases() -> Vec<TestCase> {
             "dax-disk-zeroes-profile",
             &[Tag::Manual],
             Box::new(TestDaxDiskZeroes::Profile),
+        ),
+        TestCase::new(
+            "dax-disk-trim-profile-64g",
+            &[Tag::Manual],
+            Box::new(TestDaxDiskTrim { window: 64 << 30 }),
+        ),
+        // As dax-disk-ext4-10t, of a host with 44 guest physical address bits.
+        TestCase::new(
+            "dax-disk-trim-profile-10t",
+            &[Tag::Manual],
+            Box::new(TestDaxDiskTrim { window: 10 << 40 }),
         ),
         TestCase::new(
             "dax-disk-resize",
