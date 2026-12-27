@@ -16,7 +16,6 @@ enum Broken {
     LongSecret,
     ZeroSecret,
     ZeroCell,
-    CellIsMemory,
     NoSourceToken,
     TokenNotAfterSource,
     TokenBeforeSource,
@@ -28,7 +27,7 @@ enum Broken {
     TargetTokenOfEphemeral,
 }
 
-const BROKEN: [Broken; 17] = [
+const BROKEN: [Broken; 16] = [
     Broken::Missing,
     Broken::NoCells,
     Broken::TwoCells,
@@ -36,7 +35,6 @@ const BROKEN: [Broken; 17] = [
     Broken::LongSecret,
     Broken::ZeroSecret,
     Broken::ZeroCell,
-    Broken::CellIsMemory,
     Broken::NoSourceToken,
     Broken::TokenNotAfterSource,
     Broken::TokenBeforeSource,
@@ -100,16 +98,11 @@ fn plans() -> impl Strategy<Value = CellHandover> {
         }),
     ];
     let cell = prop_oneof![persistent(), ephemeral()];
-    // The cell and the memory cell differ, in either order.
-    (secret, number(), cell, rising(), any::<bool>(), any::<bool>()).prop_map(
-        |(secret, tenant, cell, (low, high), above, memory)| {
-            let (id, other) = if above { (high, low) } else { (low, high) };
-            CellHandover {
-                secret: secret.to_vec(),
-                tenant,
-                cells: vec![HandoverCell { cell: id, ..cell }],
-                source_memory_cell: if memory { other } else { 0 },
-            }
+    (secret, number(), cell, rising(), any::<bool>()).prop_map(
+        |(secret, tenant, cell, (low, high), above)| CellHandover {
+            secret: secret.to_vec(),
+            tenant,
+            cells: vec![HandoverCell { cell: if above { high } else { low }, ..cell }],
         },
     )
 }
@@ -140,7 +133,6 @@ fn broken(mut plan: CellHandover, broken: Broken) -> Option<CellHandover> {
         Broken::TwoCells => {
             // Each well-formed.
             plan.cells = [1, 2].map(|id| HandoverCell { cell: id, ..cell }).to_vec();
-            plan.source_memory_cell = 0;
             return Some(plan);
         }
         Broken::ShortSecret => {
@@ -156,10 +148,6 @@ fn broken(mut plan: CellHandover, broken: Broken) -> Option<CellHandover> {
             cell
         }
         Broken::ZeroCell => HandoverCell { cell: 0, ..cell },
-        Broken::CellIsMemory => {
-            plan.source_memory_cell = cell.cell;
-            cell
-        }
         Broken::NoSourceToken => HandoverCell { source_token: 0, ..persistent },
         Broken::TokenNotAfterSource => HandoverCell { target_token: 7, ..persistent },
         Broken::TokenBeforeSource => HandoverCell { target_token: 6, ..persistent },
@@ -186,9 +174,6 @@ proptest! {
         let decoded = Plan::decode(Some(&plan));
         prop_assert!(decoded.is_ok(), "refused {plan:?}");
         let decoded = decoded.unwrap();
-        let memory = (plan.source_memory_cell != 0)
-            .then_some(CellId { tenant: plan.tenant, id: plan.source_memory_cell });
-        prop_assert_eq!(decoded.memory, memory);
         let said = plan.cells[0];
         prop_assert_eq!(decoded.cell, CellId { tenant: plan.tenant, id: said.cell });
         prop_assert_eq!(decoded.committed, said.committed);

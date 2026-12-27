@@ -76,7 +76,7 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
             };
             let copy = connect(2).await.pre_copy_cell_handover(pre_copy(&plan)).await;
             refused("a live copy", copy.unwrap_err());
-            let start = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: vec![] };
+            let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
             refused("a start", connect(1).await.start_cell_handover(start).await.unwrap_err());
             let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             let granted = connect(1).await.allow_cell_pre_copy(grant).await;
@@ -136,7 +136,7 @@ async fn a_piece_damaged_on_its_way_is_never_installed() {
         .unwrap();
     mismatched(copied.unwrap_err());
 
-    let receiving = reserved(&mgr, &plan, 1, &[]).await;
+    let receiving = reserved(&mgr, &plan, 1).await;
     stopping_at(&nodes[1], TargetFault::PieceDamaged).await;
     mismatched(received(&mgr, &receiving, 2).await.unwrap_err());
     assert!(!is_installed(&nodes[1], &roots[1], cell).await, "a damaged cell was installed");

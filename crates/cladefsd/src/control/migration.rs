@@ -169,8 +169,7 @@ impl Control {
         request: Request<StartCellHandoverRequest>,
     ) -> Result<Response<StartCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let digest =
-            crate::migration::handover::start(&self.daemon, req.plan, req.transfer).await?;
+        let digest = crate::migration::handover::start(&self.daemon, req.plan).await?;
         Ok(Response::new(StartCellHandoverResponse { digests: vec![digest] }))
     }
 
@@ -179,10 +178,10 @@ impl Control {
         request: Request<ReceiveCellHandoverRequest>,
     ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let (receipt, transferred_bytes, reused_bytes) =
+        let (transferred_bytes, reused_bytes) =
             crate::migration::handover::receive(&self.daemon, req.plan, req.peer, req.digests)
                 .await?;
-        Ok(Response::new(ReceiveCellHandoverResponse { receipt, transferred_bytes, reused_bytes }))
+        Ok(Response::new(ReceiveCellHandoverResponse { transferred_bytes, reused_bytes }))
     }
 
     pub(super) async fn abort_cell_handover_rpc(
@@ -193,38 +192,6 @@ impl Control {
         Ok(Response::new(AbortCellHandoverResponse {}))
     }
 
-    pub(super) async fn finish_vm_migration_rpc(
-        &self,
-        request: Request<FinishVmMigrationRequest>,
-    ) -> Result<Response<FinishVmMigrationResponse>, Status> {
-        #[cfg(any(target_os = "linux", madsim))]
-        {
-            self.daemon.finish_vm_migration(request.into_inner()).await?;
-            Ok(Response::new(FinishVmMigrationResponse {}))
-        }
-        #[cfg(not(any(target_os = "linux", madsim)))]
-        {
-            drop(request);
-            Err(status(Errno::ENOTSUP))
-        }
-    }
-
-    pub(super) async fn finish_host_migration_rpc(
-        &self,
-        request: Request<FinishHostMigrationRequest>,
-    ) -> Result<Response<FinishHostMigrationResponse>, Status> {
-        #[cfg(any(target_os = "linux", madsim))]
-        {
-            self.daemon.finish_host_migration(request.into_inner())?;
-            Ok(Response::new(FinishHostMigrationResponse {}))
-        }
-        #[cfg(not(any(target_os = "linux", madsim)))]
-        {
-            drop(request);
-            Err(status(Errno::ENOTSUP))
-        }
-    }
-
     pub(super) async fn wait_memory_post_copy_rpc(
         &self,
         request: Request<WaitMemoryPostCopyRequest>,
@@ -233,13 +200,8 @@ impl Control {
         {
             let req = request.into_inner();
             let path = self.memory_key(req.tenant, req.cell).await?;
-            let receiver = self
-                .daemon
-                .memory_backends
-                .wait_copy(&path, &req.transfer)
-                .await
-                .map_err(status)?;
-            Ok(Response::new(WaitMemoryPostCopyResponse { receiver }))
+            self.daemon.memory_backends.wait_copy(&path, &req.transfer).await.map_err(status)?;
+            Ok(Response::new(WaitMemoryPostCopyResponse {}))
         }
         #[cfg(not(all(target_os = "linux", not(madsim))))]
         {

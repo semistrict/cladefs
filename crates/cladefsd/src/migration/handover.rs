@@ -18,7 +18,7 @@ use crate::{
     disks::DiskPool,
     peers::{
         self,
-        proto::{CellTailChunk, CheckCellHandoverRequest, MigrateFileRequest, ReadCellTailRequest},
+        proto::{CellTailChunk, MigrateFileRequest, ReadCellTailRequest},
     },
     storage::daemon_bucket_on,
 };
@@ -73,12 +73,11 @@ pub(super) enum Mode {
     Ephemeral { source_inc: u64, target_inc: u64 },
 }
 
-pub(crate) struct Plan {
+struct Plan {
     live: [u8; 32],
-    pub(crate) key: [u8; 32],
+    key: [u8; 32],
     id: Id,
-    pub(crate) cell: CellId,
-    pub(crate) memory: Option<CellId>,
+    cell: CellId,
     mode: Mode,
     committed: u64,
     writer_epoch: u64,
@@ -90,7 +89,7 @@ fn id(key: &[u8]) -> Id {
 
 impl Plan {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub(crate) fn decode(req: Option<&CellHandover>) -> Result<Self, Status> {
+    fn decode(req: Option<&CellHandover>) -> Result<Self, Status> {
         let req = req.ok_or_else(invalid)?;
         let c = match req.cells.as_slice() {
             [cell] => cell,
@@ -101,11 +100,7 @@ impl Plan {
                 return Err(saying(Errno::EINVAL, said.to_owned()));
             }
         };
-        if req.secret.len() != 32
-            || req.secret.iter().all(|&v| v == 0)
-            || c.cell == 0
-            || c.cell == req.source_memory_cell
-        {
+        if req.secret.len() != 32 || req.secret.iter().all(|&v| v == 0) || c.cell == 0 {
             return Err(invalid());
         }
         let mode = if c.source_incarnation != 0 || c.target_incarnation != 0 {
@@ -128,13 +123,11 @@ impl Plan {
             Mode::Persistent { source_token: c.source_token, target_token: c.target_token }
         };
         let key: [u8; 32] = Sha256::digest(req.encode_to_vec()).into();
-        let of = |cell| CellId { tenant: req.tenant, id: cell };
         Ok(Self {
             live: pre_copy::key(req),
             key,
             id: id(&key),
-            cell: of(c.cell),
-            memory: (req.source_memory_cell != 0).then(|| of(req.source_memory_cell)),
+            cell: CellId { tenant: req.tenant, id: c.cell },
             mode,
             committed: c.committed,
             writer_epoch: c.writer_epoch,
@@ -327,23 +320,9 @@ async fn refuse_given_up(path: &Path) -> Result<(), Status> {
     }
 }
 
-pub(crate) async fn start(
-    d: &Arc<Daemon>,
-    req: Option<CellHandover>,
-    transfer: Vec<u8>,
-) -> Result<Vec<u8>, Status> {
+pub(crate) async fn start(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<Vec<u8>, Status> {
     let asked = tokio::time::Instant::now();
     let p = Plan::decode(req.as_ref())?;
-    match (p.memory, transfer.as_slice()) {
-        (None, []) => {}
-        (None, _) | (Some(_), []) => return Err(invalid()),
-        #[cfg(any(target_os = "linux", madsim))]
-        (Some(memory), ticket) => {
-            d.ram_exports().bind_plan(ticket, memory, p.cell, p.key).map_err(errno)?
-        }
-        #[cfg(not(any(target_os = "linux", madsim)))]
-        (Some(_), _) => return Err(errno(Errno::ENOTSUP)),
-    }
     pre_copy::revoke(d, &p).await;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
@@ -380,20 +359,7 @@ pub(crate) async fn start(
         Some(t) if t.group() == p.id && t.decision().is_none() && t.target() == target => {}
         Some(_) => return Err(stale()),
     }
-    #[cfg(any(target_os = "linux", madsim))]
-    if !transfer.is_empty() {
-        d.ram_exports().prepared(&transfer, p.cell, receipt(&p, &digest)).map_err(errno)?;
-    }
     Ok(digest)
-}
-
-fn receipt(p: &Plan, digest: &[u8]) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(b"installed")
-        .chain_update(p.key)
-        .chain_update(digest)
-        .finalize()
-        .into()
 }
 
 /// Ends the plan's hand-over, unless its target took the cell, and says where the cell is.
@@ -940,7 +906,7 @@ pub(crate) async fn receive(
     req: Option<CellHandover>,
     peer: String,
     digests: Vec<Vec<u8>>,
-) -> Result<(Vec<u8>, u64, u64), Status> {
+) -> Result<(u64, u64), Status> {
     #[cfg(madsim)]
     if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::FileUnanswered) {
         std::future::pending::<()>().await;
@@ -953,9 +919,8 @@ pub(crate) async fn receive(
     }
     peers::check_on(d, std::slice::from_ref(&peer)).map_err(errno)?;
     let daemon = d.clone();
-    let installed = receipt(&p, &digest);
     let n = target::to_the_end(d, async move { accept(&daemon, p, &peer, &digest).await }).await?;
-    Ok((installed.to_vec(), n.sent, n.reused))
+    Ok((n.sent, n.reused))
 }
 
 /// Takes the plan's cell, asked for the first time or again: copies it from `peer`, but for what is
@@ -1039,68 +1004,6 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
         return Err(Status::unavailable("buggify: the target took the cell, its answer lost"));
     }
     Ok(counts)
-}
-
-pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Result<(), Status> {
-    let cell = CellId { tenant: req.tenant, id: req.cell };
-    let path = cells::managed_cell_dir(pool(d)?, cell).await.map_err(errno)?;
-    #[cfg(any(target_os = "linux", madsim))]
-    if !d.ram_exports().received(&req.receiver, cell.tenant) {
-        return Err(Status::failed_precondition("receiver is no longer live"));
-    }
-    #[cfg(not(any(target_os = "linux", madsim)))]
-    if !req.receiver.is_empty() {
-        return Err(stale());
-    }
-    // The bucket reservation settled before the first open. StatCell
-    // needs that opening's first state, even for an idle SQLite cell.
-    // Check the installed placement directly, also when a VM has it open.
-    host_fs::blocking_async(|| {
-        let ephemeral = local_cell::host_ephemeral(&path).map_err(failed)?;
-        let token = local_cell::host_token(&path).map_err(failed)?;
-        // `Plan::decode` enforces `target_token > 0` for persistent placements and `0` for
-        // ephemeral placements (`confirmed()` passes `token = 0` for `Mode::Ephemeral`; board
-        // 19194).
-        let placement_ok = if req.token == 0 {
-            ephemeral && token.is_none()
-        } else {
-            !ephemeral && token == Some(req.token)
-        };
-        if local_cell::host_cell(&path).map_err(failed)? != cell
-            || !placement_ok
-            || local_cell::deleting_host(&path).map_err(failed)?
-        {
-            return Err(stale());
-        }
-        Ok(())
-    })
-    .await
-}
-
-/// Checks that the plan's cell is settled at its target, serving its peers at `peer`, and installed
-/// there, beside the RAM that `receiver` got.
-#[cfg(any(target_os = "linux", madsim))]
-pub(crate) async fn confirmed(
-    d: &Arc<Daemon>,
-    p: &Plan,
-    peer: &str,
-    receiver: &[u8],
-) -> Result<(), Status> {
-    let b = daemon_bucket_on(d).map_err(errno)?;
-    let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
-    let head = held(&b, p.cell).await?.head;
-    if head.transfer.is_some() || !p.at_target(&head) {
-        return Err(stale());
-    }
-    let asked = CheckCellHandoverRequest {
-        site: peers::site_on(d).to_owned(),
-        tenant: p.cell.tenant,
-        cell: p.cell.id,
-        token: p.target_token().unwrap_or(0),
-        receiver: receiver.to_vec(),
-    };
-    super::within(LIMIT, client.check_cell_handover(asked)).await?;
-    Ok(())
 }
 
 /// Keep a real peer stream open without consuming its first message.
