@@ -33,7 +33,7 @@ package(default_visibility = ["//visibility:public"])
 # Controls how fused unkernel targets build (see .bazelrc --config=unkernel-{fast,debug,asan,tsan}):
 # - release (default): shipped PGO + ThinLTO -O3 build, standard kernel.
 # - fast: non-PGO -O1 -g1 -fno-omit-frame-pointer build with named Wasm functions & --export-dynamic.
-# - debug: fast build fused into the debug kernel (XFS_DEBUG, DEBUG_LIST, DEBUG_VM, UBSAN, ...).
+# - debug: fast build fused into the debug kernel (EXT4_DEBUG, DEBUG_LIST, DEBUG_VM, UBSAN, ...).
 # - asan: fast standalone builds with ASan + UBSan on gpl/host and wasm2c runtime.
 # - tsan: fast standalone builds with TSan on gpl/host, wasm2c runtime, and fused module.
 string_flag(
@@ -230,7 +230,7 @@ unkernel_wasm2c(
 )
 
 # The kernel fused guests link into: unkernel's SMP unikernel (CONFIG_KW_UNIKERNEL, kwdax, kwvsock,
-# XFS; unkernel's unikernel mode builds only with SMP) with cladefs's kwdax patches, and no kwemu
+# ext4; unkernel's unikernel mode builds only with SMP) with cladefs's kwdax patches, and no kwemu
 # (AGENTS.md: unkernel guests are fused Wasm64).
 unkernel_dax_kernel(
     name = "unkernel-unikernel-smp",
@@ -256,7 +256,7 @@ filegroup(
     tags = ["manual"],
 )
 
-# Debug variant of the SMP unikernel (--config=unkernel-debug): enables XFS_DEBUG, DEBUG_LIST,
+# Debug variant of the SMP unikernel (--config=unkernel-debug): enables EXT4_DEBUG, DEBUG_LIST,
 # DEBUG_SPINLOCK, DEBUG_MUTEXES, DEBUG_ATOMIC_SLEEP, DEBUG_VM, DETECT_HUNG_TASK, PANIC_ON_OOPS,
 # and kernel UBSAN so kernel/FS corruption fails loudly at the bug site with a host stack trace.
 unkernel_dax_kernel(
@@ -354,7 +354,7 @@ sh_test(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
-# Differential Linux ABI + XFS/reflink/mmap/fsx oracle: same C guest compiled natively on Linux
+# Differential Linux ABI + ext4/mmap/fsx oracle: same C guest compiled natively on Linux
 # and fused into the SMP unikernel, compared byte-for-byte across 1, 2, and 4 CPUs.
 cc_binary(
     name = "diff-guest-native",
@@ -405,6 +405,7 @@ sh_test(
         "$(rootpath :diff-guest-fused)",
     ] + _TEST_SANDBOX_ARGS,
     data = [
+        "tests/ext4_image.sh",
         ":diff-guest-fused",
         ":diff-guest-native",
     ],
@@ -413,13 +414,17 @@ sh_test(
 )
 
 sh_test(
-    name = "fused_xfs_fuzz_test",
+    name = "fused_ext4_fuzz_test",
     size = "medium",
-    srcs = ["tests/fused_xfs_fuzz_test.sh"],
+    srcs = ["tests/fused_ext4_fuzz_test.sh"],
     args = [
         "$(rootpath :diff-guest-fused)",
     ] + _TEST_SANDBOX_ARGS,
-    data = [":diff-guest-fused"],
+    data = [
+        "tests/ext4_corrupt.py",
+        "tests/ext4_image.sh",
+        ":diff-guest-fused",
+    ],
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -483,6 +488,7 @@ rust_wasm64_program(
         "//crates/cladefs_9p_guest:cladefs_9p_guest_wasm64",
         "//crates/cladefs_lisafs_guest:cladefs_lisafs_guest_wasm64",
         "//crates/cladefs_nfs_guest:cladefs_nfs_guest_wasm64",
+        "//crates/guest_disk:guest_disk_wasm64",
         "//tools/rust_wasm64:libc",
     ],
 )
@@ -513,7 +519,7 @@ unkernel_fused_w2c(
 )
 
 # Profile-guided optimization: the fused guest, counting what runs, trains on `cladefs-guest
-# train` (XFS on four CPUs), and both builds below are optimized with what it counted. All three
+# train` (ext4 on four CPUs), and both builds below are optimized with what it counted. All three
 # are built with kwdax's windows, so that their functions are the same code.
 unkernel_fused_w2c(
     name = "cladefs-guest-instrumented",

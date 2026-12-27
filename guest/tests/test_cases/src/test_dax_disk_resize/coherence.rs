@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Two writers race flushes on the same XFS reflink. Their ranges are disjoint
+//! Two writers race flushes on the same file, on XFS a reflink. Their ranges are disjoint
 //! so replaying their operations after reboot gives one exact byte oracle.
 
 use super::{FIRST_LEN, MIB, SOURCE_SEED, chunk_pattern};

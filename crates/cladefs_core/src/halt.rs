@@ -99,7 +99,7 @@ impl Halt {
             let noted_gen = inner.ephemeral_gen;
             inner.ephemeral.insert(cell, noted_gen);
         } else {
-            // Opening a bucket-backed (e.g. promoted) cell clears any prior ephemeral missing-head
+            // Opening a persistent cell clears any prior ephemeral missing-head
             // exemption so post-gap reconciliation still fences it if shredded and GC'd (review
             // 290 finding 1664).
             inner.ephemeral.remove(&cell);
@@ -244,12 +244,6 @@ pub fn begin_ephemeral_on(host: &crate::Host, cell: CellId) -> EphemeralOpening<
     inner.ephemeral.insert(cell, noted_gen);
     *inner.in_flight_ephemeral.entry(cell).or_insert(0) += 1;
     EphemeralOpening { host, cell }
-}
-
-/// cladefs: clears `cell`'s ephemeral provenance marker (called when an ephemeral cell is promoted
-/// to bucket-backed; review 290 finding 1664).
-pub fn clear_ephemeral_on(host: &crate::Host, cell: CellId) {
-    host.halts.0.lock().unwrap().ephemeral.remove(&cell);
 }
 
 /// cladefs: whether `cell` is currently tracked as a host-local ephemeral cell on `host`
