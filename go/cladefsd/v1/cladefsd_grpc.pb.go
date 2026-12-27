@@ -218,15 +218,17 @@ type CladefsdClient interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Reserve closed persistent cells on the source. No SyncCell is required.
+	// Reserve a closed cell on the source. No SyncCell is required.
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
 	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply.
+	// Retry the same request after a restart or a lost reply. Start the VM only once
+	// this succeeded for each of its cells.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+	// succeeded, stop this source VM. Retry the same request on reply loss.
 	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
 	// close admission. No destination contact or cell data is needed here.
@@ -1131,15 +1133,17 @@ type CladefsdServer interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Reserve closed persistent cells on the source. No SyncCell is required.
+	// Reserve a closed cell on the source. No SyncCell is required.
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
 	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply.
+	// Retry the same request after a restart or a lost reply. Start the VM only once
+	// this succeeded for each of its cells.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and one of its cells. Call it for each cell that StartCellHandover
+	// bound to the VM's RAM ticket: the last revokes just that VM's export. Once every one
+	// succeeded, stop this source VM. Retry the same request on reply loss.
 	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
 	// close admission. No destination contact or cell data is needed here.
