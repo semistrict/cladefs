@@ -331,10 +331,10 @@ An emulator costs every operation a tenant makes an Arm interpreter's work, and 
   Don't build a guest program with `--config=musl-aarch64`, give a helper an initramfs, or enable kwemu in a kernel config.
   A guest that needs a program gets it compiled for wasm64 and fused in, as a subcommand of `cladefs-guest` or a program of its own.
 - **No tool binaries in a guest.**
-  Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS went, board 18850).
-  An XFS is made by stamping a template on the host and growing it in the guest (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+  Guests serve ext4 alone (the user, 2026-12-26: everything is ext4), as a VM's disks are.
+  An ext4 is made by stamping a template on the host (`crates/cladefs_fskit/src/ext4_seed.bin`, which `scripts/ext4-seed.py` makes) and growing it in the guest (`EXT4_IOC_RESIZE_FS`), as rekernel does with XFS, never by `mke2fs`.
 - **A bump is checked under the sanitizers.**
-  Each `--config=unkernel-*` compiles the fused module differently, so a change to `gpl/`, its submodules or their toolchain runs `//gpl:fused_diff_test` and `//gpl:fused_xfs_fuzz_test` under `unkernel-tsan` and `unkernel-asan` (CI's `unkernel-sanitizers`), never `unkernel-fast` alone.
+  Each `--config=unkernel-*` compiles the fused module differently, so a change to `gpl/`, its submodules or their toolchain runs `//gpl:fused_diff_test` and `//gpl:fused_ext4_fuzz_test` under `unkernel-tsan` and `unkernel-asan` (CI's `unkernel-sanitizers`), never `unkernel-fast` alone.
 - **A guest's threads run on every CPU.**
   unkernel's unikernel pins a program's threads to their creator's CPU only when `__uk_cow_start` is defined (for rekernel's process-per-CPU COW fork); cladefs's host runs a thread per CPU over shared memory and leaves `__uk_cow_start` undefined, so `gpl/unkernel` spreads new threads over all online CPUs with a per-CPU `kw_uk_tls` global.
 

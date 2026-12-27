@@ -1053,6 +1053,7 @@ name = "cladefs_9p_guest"
 version = "0.1.0"
 dependencies = [
  "fuzz_engine",
+ "guest_disk",
  "libc",
  "tempfile",
 ]
@@ -1142,6 +1143,7 @@ dependencies = [
  "cladefs_fs",
  "confine",
  "event-listener",
+ "ext4_layout",
  "extent_device",
  "extent_frame",
  "extent_keys",
@@ -1198,6 +1200,7 @@ dependencies = [
  "cladefs_lisafs_guest",
  "cladefs_wire",
  "confine",
+ "ext4_layout",
  "extent_device",
  "futures",
  "fuzz_engine",
@@ -1216,6 +1219,7 @@ dependencies = [
  "cladefs_9p_guest",
  "cladefs_lisafs_guest",
  "cladefs_nfs_guest",
+ "guest_disk",
  "libc",
 ]
 
@@ -1224,6 +1228,7 @@ name = "cladefs_lisafs_guest"
 version = "0.1.0"
 dependencies = [
  "fuzz_engine",
+ "guest_disk",
  "libc",
  "tempfile",
 ]
@@ -1233,6 +1238,7 @@ name = "cladefs_nfs_guest"
 version = "0.1.0"
 dependencies = [
  "fuzz_engine",
+ "guest_disk",
  "libc",
  "tempfile",
 ]
@@ -1776,6 +1782,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4_layout"
+version = "0.1.0"
+
+[[package]]
 name = "extent_device"
 version = "0.1.0"
 dependencies = [
@@ -2174,6 +2184,13 @@ name = "gimli"
 version = "0.34.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
+
+[[package]]
+name = "guest_disk"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "h2"

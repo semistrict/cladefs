@@ -82,9 +82,9 @@ pub struct Vm {
     /// Boot directly from an uncompressed `newc` initramfs (`initrd_path`) with zero virtio-blk
     /// drives.
     initrd_root: bool,
-    /// Boot directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
+    /// Boot directly from `/dev/vext0` (`F_DISK` ext4 with `-o dax=always`) with zero virtio-blk
     /// drives.
-    xfs_dax_root: bool,
+    disk_root: bool,
     /// Optional cgroup v2 memory limits for the Firecracker process on Linux.
     cgroup_memory: CgroupMemory,
 }
@@ -157,7 +157,7 @@ impl Vm {
             loops: Vec::new(),
             memory_backend: None,
             initrd_root: false,
-            xfs_dax_root: false,
+            disk_root: false,
             cgroup_memory: CgroupMemory::default(),
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
@@ -456,10 +456,10 @@ impl Vm {
         self.initrd_root = true;
     }
 
-    /// Boots directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
-    /// drives (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait`).
-    pub fn xfs_dax_root(&mut self) {
-        self.xfs_dax_root = true;
+    /// Boots directly from `/dev/vext0` (`F_DISK` ext4 with `-o dax=always`) with zero virtio-blk
+    /// drives (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rootwait`).
+    pub fn disk_root(&mut self) {
+        self.disk_root = true;
     }
 
     /// Sets Firecracker's `machine-config.cpu_template` (e.g. `"T2A"`).
@@ -621,8 +621,8 @@ impl Vm {
             "Firecracker boots a VM whose memory is served by a memory backend: set CLADEFSD or \
              Vm::memory_backend"
         );
-        let mut boot_args = if self.xfs_dax_root {
-            format!("{CMDLINE} root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait")
+        let mut boot_args = if self.disk_root {
+            format!("{CMDLINE} root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rootwait")
         } else if self.initrd_root {
             self.add_root_initrd(root)?;
             CMDLINE.replace("init=/guest-agent", "rdinit=/guest-agent")

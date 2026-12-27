@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] ext4: zero post-EOF partial block before a DAX range shift
+
+guest/linux/patches/0029 for this kernel, which zeroes that block before an
+appending write already (3f60efd65412, in Linux 7.1); not yet sent upstream.
+
+A store through a mapping past the end of a file, within its last block, is
+no part of the file, and must read as zeros once the page is mapped anew.
+For the page cache, writeback zeroes it, and FALLOC_FL_COLLAPSE_RANGE and
+FALLOC_FL_INSERT_RANGE write the file back before they drop its pages and
+move its blocks.  A DAX file has no such writeback: the store is in the
+block, which moves along with the end of the file, and every mapping made
+since shows it (xfstests' generic/363).
+
+Zero the rest of the block before the extents move, once its page is
+unmapped, with the invalidate_lock held.
+
+---
+ fs/ext4/extents.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/fs/ext4/extents.c b/fs/ext4/extents.c
+--- a/fs/ext4/extents.c
++++ b/fs/ext4/extents.c
+@@ -5629,6 +5629,21 @@ out:
+ 	return ret;
+ }
+ 
++/*
++ * A DAX mapping stores past the end of the file, within its last block, right
++ * into that block, and no writeback comes to zero it, as one does before the
++ * block leaves the page cache.  Zero it before the block moves with the end of
++ * the file.  The caller has unmapped the block, and holds the invalidate_lock,
++ * so that nothing stores there again meanwhile.
++ */
++static int ext4_dax_zero_post_eof(struct inode *inode)
++{
++	if (!IS_DAX(inode))
++		return 0;
++
++	return ext4_block_zero_eof(inode, i_size_read(inode), LLONG_MAX);
++}
++
+ /*
+  * ext4_collapse_range:
+  * This implements the fallocate's collapse range functionality for ext4
+@@ -5679,6 +5694,10 @@ static int ext4_collapse_range(struct file *file, loff_t offset, loff_t len)
+ 
+ 	truncate_pagecache(inode, start);
+ 
++	ret = ext4_dax_zero_post_eof(inode);
++	if (ret)
++		return ret;
++
+ 	credits = ext4_chunk_trans_extent(inode, 0);
+ 	handle = ext4_journal_start(inode, EXT4_HT_TRUNCATE, credits);
+ 	if (IS_ERR(handle))
+@@ -5775,6 +5794,10 @@ static int ext4_insert_range(struct file *file, loff_t offset, loff_t len)
+ 
+ 	truncate_pagecache(inode, start);
+ 
++	ret = ext4_dax_zero_post_eof(inode);
++	if (ret)
++		return ret;
++
+ 	credits = ext4_chunk_trans_extent(inode, 0);
+ 	handle = ext4_journal_start(inode, EXT4_HT_TRUNCATE, credits);
+ 	if (IS_ERR(handle))

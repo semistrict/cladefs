@@ -6,10 +6,10 @@
 //! `SCRATCH_DEV`), XFS with `dax=always` or ext4 with `dax`, in a cached Fedora 43 rootfs holding
 //! the pinned `xfstests-dev` (`refs/tags/v2026.10.15`). Two suites ([`Suite`]):
 //!
-//! - `Dax`: the `dax` group, then `ltp/fsx` with `>2 MiB` PMD-crossing files and operations
+//! - `Dax`: the `dax` group and two tests more ([`DAX`]), then `ltp/fsx` with `>2 MiB` PMD-crossing files and operations
 //!   (`-l 8388608 -o 3145728`) and every `fallocate` mode, 4 KiB-aligned and unaligned.
-//! - `Broad`, on XFS: the groups [`BROAD_GROUPS`], some 1,100 tests, in parts, a case each
-//!   (board 19691).
+//! - `Broad`: the groups [`XfstestsFs::broad_groups`], some 1,100 tests of XFS and 800 of ext4, in
+//!   parts, a case each (board 19691).
 //!
 //! `CLADEFS_XFSTESTS` runs other tests or groups instead: `generic/013,clone`.
 //!
@@ -22,7 +22,7 @@
 //!
 //! What the tests came to is the host's to judge ([`outcome::Outcome::verdict`]): a failure that
 //! isn't of [`KNOWN_FAILURES`], one there that passes, a test never reached and a skip for a reason
-//! not of [`KNOWN_SKIPS`] each fail the case.
+//! not of [`KNOWN_SKIPS`] or its filesystem's own each fail the case.
 
 use crate::Shard;
 use macros::{guest, host};
@@ -45,23 +45,37 @@ impl XfstestsFs {
             Self::Ext4 => "ext4",
         }
     }
+
+    /// The groups of [`Suite::Broad`]: what upstream runs of every change, all of it (`auto`) of
+    /// ext4 and the quick ones of XFS, whose own tests are ten times as many; all that share
+    /// extents (the guest kernel's patches 0018 to 0024 change copying on write under DAX); all
+    /// that recover a log; and all that grow an ext4, as its disks are.
+    #[cfg_attr(feature = "host", allow(dead_code))]
+    fn broad_groups(self) -> &'static [&'static str] {
+        match self {
+            Self::Xfs => &["quick", "clone", "log", "shutdown"],
+            Self::Ext4 => &["auto", "quick", "clone", "log", "shutdown", "resize"],
+        }
+    }
 }
 
 /// Which of xfstests' tests a case runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suite {
-    /// The `dax` group, and fsx.
+    /// [`DAX`], and fsx.
     Dax,
-    /// A part of [`BROAD_GROUPS`].
+    /// A part of [`XfstestsFs::broad_groups`].
     #[cfg_attr(feature = "host", allow(dead_code))]
     Broad(Shard),
 }
 
-/// The groups of [`Suite::Broad`]: what upstream runs of every change, and all that share extents
-/// (the guest kernel's patches 0018 to 0024 change copying on write under DAX), or recover XFS's
-/// log.
+/// What [`Suite::Dax`] picks: the group, and the tests of what a mapping stores past a file's end, in
+/// its last block, which must read as zeros once the file grows over it: each filesystem has code
+/// of its own for that under DAX, which ext4's lacked for `write(2)` and for
+/// `fallocate(2)`'s shifts (guest/linux/patches' 0028 and 0029).
 #[cfg_attr(feature = "host", allow(dead_code))]
-const BROAD_GROUPS: [&str; 4] = ["quick", "clone", "log", "shutdown"];
+const DAX: [&str; 3] = ["dax", "generic/363", "generic/794"];
+
 /// How many parts [`Suite::Broad`] runs in, a case each.
 pub const BROAD_PARTS: usize = 4;
 
@@ -94,6 +108,15 @@ const EXCLUDED_WITHOUT_SCRUB: [&str; 1] = [
     "xfs/681",
 ];
 
+/// [`EXCLUDED`]'s, of ext4.
+#[cfg_attr(feature = "host", allow(dead_code))]
+const EXCLUDED_OF_EXT4: [&str; 1] = [
+    // It wants each file aligned to a RAID's stripe, which ext4 doesn't promise: its allocator mostly
+    // starts at a power of two, and now and then takes the first free block instead. ext4's
+    // maintainer leaves it out of his own runs as flaky for that (xfstests-bld).
+    "generic/223",
+];
+
 /// Tests that fail for what the guest or its disk doesn't do, or for a bug of upstream's that has no
 /// fix yet or that no guest of ours is likely to hit: any other failure fails its case, as does one
 /// of these passing, so that none stays that needn't. scripts/check-exclusions.py holds each to a
@@ -116,59 +139,38 @@ const KNOWN_FAILURES_WITH_XFS_DEBUG: [&str; 2] = [
 
 /// Of the reasons tests give as they skip themselves, how those looked at begin, after the test's
 /// name and a colon where they'd say as much of what we care for in another test: a test skipped
-/// for another fails its case, as it may be coverage lost.
+/// for another fails its case, as it may be coverage lost. These are of either filesystem.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS: [&str; 53] = [
+const KNOWN_SKIPS: [&str; 32] = [
     // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with.
-    // The xfs-debug kernel has none either, as those targets fail with DAX.
+    // The debug kernels have none either, as those targets fail with DAX.
     "Cannot run tests with fsdax on ",
     "This test requires dm linear support",
     "This test requires a valid $LOGWRITES_DEV",
-    // XFS on a log or realtime device of its own, or a zoned one, which no guest of ours has.
+    // A log or realtime device of the filesystem's own, which no guest of ours has.
     "External volumes not in use",
     "This test requires a valid $SCRATCH_LOGDEV",
     "realtime not supported by scratch filesystem type",
-    "Requires zoned file system",
-    "this test requires a zoned block device",
-    "cannot mkfs zoned filesystem",
-    "Zoned allocator not supported",
-    "xfs/642: mount option not supported",
-    // What a write does through the page cache, which files under dax=always bypass.
+    // What a write does through the page cache, which files under DAX bypass.
     "test requires delayed allocation",
     "test requires pagecache access",
-    // They mount without DAX, or with it by file, and the disks are mounted with dax=always.
+    // They mount without DAX, or with it by file, and the disks are mounted with it for all.
     "mount option \"dax\" not allowed in this test",
-    // ext4 mounts no filesystem that may hold inline data under dax=always, which the test takes for
-    // a kernel without the feature.
-    "Kernel doesn't support the ext4 feature(s): inline_data",
     // A file under DAX can't be swapped to.
     "swapfiles are not supported",
     "generic/711: failed to swapon",
-    // Features mkfs.xfs leaves off, or XFS lacks at all.
+    // Features mkfs leaves off, or neither filesystem has.
     "xfs_io exchangerange",
     "xfs_io parent ",
     "xfs_io startupdate  kernel support is missing",
-    "No encryption support for xfs",
-    "xfs does not support casefold feature",
-    "xfs does not support duplicate fsid",
-    "xfs does not support cross-device copy_file_range",
     "filesystem doesn't support -o inlinecrypt",
-    "generic/679: not suitable for this filesystem type: xfs",
     "FIBMAP not supported by this filesystem",
-    // Of XFS's old format, or gone from it since.
-    "attr v1 not supported",
-    "16 bit project IDs not supported",
-    "noattr2 mount option no longer functional",
-    "xfs_io allocsp ",
-    "struct size checks moved to libxfs/xfs_ondisk.h",
     "This test is only valid on 32 bit machines",
     // The guest's kernel is built without fs-verity, scsi_debug and SELinux's policy, and 6.18 has no
-    // health monitor, media verification or delegations by fcntl yet.
+    // delegations by fcntl yet.
     "fsverity utility required",
     "scsi_debug module not found",
     "Require selinux to be enabled",
-    "xfs_io healthmon -p support is missing",
-    "xfs_io verifymedia  support is missing",
     "Require fcntl setdeleg support",
     // The disk writes no more than a page at once untorn, nor zeroes without writing.
     "write atomic not supported by this block device",
@@ -178,20 +180,74 @@ const KNOWN_SKIPS: [&str; 53] = [
     // They want 16 GiB of scratch, or 10 free: disks that large cost every other test their time.
     "scratch device too small",
     "This test requires at least 10GB free",
-    // Of the tests' own surroundings, no file system's: manual pages, the repairer that health
-    // monitoring calls, which no xfsprogs package has yet, a shell linter, process accounting,
-    // hibernation, the source tree, and options of mkfs.xfs.
+    // Of the tests' own surroundings, no filesystem's: manual pages, a shell linter, process
+    // accounting, hibernation and the source tree.
     "man utility required",
-    "xfs_healer utility required",
     "checkbashisms utility required",
     "accton utility required",
     "userspace hibernation to swap is enabled",
     "Can't run find-api-violations.sh without WORKAREA set",
+];
+
+/// [`KNOWN_SKIPS`]' of ext4 alone.
+#[cfg(feature = "host")]
+const KNOWN_SKIPS_OF_EXT4: [&str; 15] = [
+    // ext4 mounts no filesystem that may hold inline data under DAX, which the test takes for a
+    // kernel without the feature.
+    "Kernel doesn't support the ext4 feature(s): inline_data",
+    // Files of ext4 share no extents, nor swap them for each other's under DAX.
+    "Reflink not supported by ",
+    "Dedupe not supported by ",
+    "ext4 online defrag not supported with DAX",
+    "xfs_io swapext  not supported on ext4",
+    "xfs_io startupdate  not supported on ext4",
+    // Features ext4 lacks.
+    "ext4 does not support cross-device copy_file_range",
+    "ext4 does not define maximum ACL count",
+    "file_getattr not supported for special files on ext4",
+    "this test requires extsize support on the filesystem",
+    "generic/740: not suitable for this filesystem type: ext4",
+    // Its files end at 16 TiB, and the test wants one of nearly 8 EiB.
+    "generic/525: filesystem does not support huge file size",
+    // The guest's kernel is built without the tables that names' case takes, the ciphers but
+    // AES-256's, and encryption by the disk.
+    "ext4 does not support casefold feature",
+    "encryption policy '",
+    "/dev/vext1 doesn't support hardware-wrapped inline encryption keys",
+];
+
+/// [`KNOWN_SKIPS`]' of XFS alone.
+#[cfg(feature = "host")]
+const KNOWN_SKIPS_OF_XFS: [&str; 20] = [
+    // A zoned XFS, which no guest of ours has.
+    "Requires zoned file system",
+    "this test requires a zoned block device",
+    "cannot mkfs zoned filesystem",
+    "Zoned allocator not supported",
+    "xfs/642: mount option not supported",
+    // Features XFS lacks.
+    "No encryption support for xfs",
+    "xfs does not support casefold feature",
+    "xfs does not support duplicate fsid",
+    "xfs does not support cross-device copy_file_range",
+    "generic/679: not suitable for this filesystem type: xfs",
+    // Of XFS's old format, or gone from it since.
+    "attr v1 not supported",
+    "16 bit project IDs not supported",
+    "noattr2 mount option no longer functional",
+    "xfs_io allocsp ",
+    "struct size checks moved to libxfs/xfs_ondisk.h",
+    // 6.18 has no health monitor or media verification yet, nor has any xfsprogs package the
+    // repairer that health monitoring calls.
+    "xfs_io healthmon -p support is missing",
+    "xfs_io verifymedia  support is missing",
+    "xfs_healer utility required",
+    // Options of mkfs.xfs.
     "mkfs.xfs does not support -p option",
     "Cannot run this test using log MKFS_OPTIONS specified",
 ];
 
-/// [`KNOWN_SKIPS`]' of XFS on the xfs-debug kernel: on any other, one of these is coverage lost.
+/// [`KNOWN_SKIPS_OF_XFS`]' on the xfs-debug kernel: on any other, one of these is coverage lost.
 #[cfg(feature = "host")]
 const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 6] = [
     // They corrupt what XFS_DEBUG would stop at, or would halt the kernel if their bug came back;
@@ -209,7 +265,7 @@ const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 6] = [
     "online xattr repair not supported",
 ];
 
-/// [`KNOWN_SKIPS`]' of every kernel but the xfs-debug one, which runs these tests.
+/// [`KNOWN_SKIPS_OF_XFS`]' on every kernel but the xfs-debug one, which runs these tests.
 #[cfg(feature = "host")]
 const KNOWN_SKIPS_WITHOUT_XFS_DEBUG: [&str; 6] = [
     // They run on XFS_DEBUG, which the release kernel is built without.
@@ -255,11 +311,11 @@ mod host {
 
     const CONTAINERFILE: &str = concat!(
         "FROM fedora:43\n",
-        "RUN dnf install -y acl attr autoconf automake bc coreutils diffutils e2fsprogs findutils ",
-        "fio gawk gcc git gzip hostname indent kmod libacl-devel libaio-devel libattr-devel ",
-        "libtool iproute libuuid-devel liburing-devel make openssl-devel perl procps-ng psmisc ",
-        "python3 sed shadow-utils tar util-linux which xfsdump xfsprogs xfsprogs-devel quota ",
-        "xfsprogs-xfs_scrub fio-engine-libaio && dnf clean all\n",
+        "RUN dnf install -y acl attr autoconf automake bc coreutils dbench diffutils dump duperemove ",
+        "e2fsprogs findutils fio fio-engine-libaio gawk gcc gdbm-devel git gzip hostname indent ",
+        "iproute keyutils kmod libacl-devel libaio-devel libattr-devel libtool liburing-devel ",
+        "libuuid-devel make openssl-devel perl procps-ng psmisc python3 quota sed shadow-utils tar ",
+        "util-linux which xfsdump xfsprogs xfsprogs-devel xfsprogs-xfs_scrub && dnf clean all\n",
         "RUN git init /xfstests \\\n",
         " && git -C /xfstests fetch --depth 1 ",
         "https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git refs/tags/v2026.10.15 \\\n",
@@ -342,9 +398,6 @@ mod host {
             if xfs_debug_kernel() {
                 vm.env(&CString::new(format!("{XFS_CHECKS}=1"))?);
             }
-            // The guest's kernel refuses to open a mounted disk for writing, and xfs_db opens one so,
-            // even to convert a number (xfs/176).
-            vm.kernel_param(c"bdev_allow_write_mounted=1");
             if let Ok(tests) = std::env::var("CLADEFS_XFSTESTS")
                 && !tests.is_empty()
             {
@@ -408,11 +461,17 @@ mod host {
             let outcome = Outcome::read(&stdout);
             let mut skips = KNOWN_SKIPS.to_vec();
             let mut failures = KNOWN_FAILURES.to_vec();
-            if xfs_debug_kernel() && self.fs == XfstestsFs::Xfs {
-                failures.extend(KNOWN_FAILURES_WITH_XFS_DEBUG);
-                skips.extend(KNOWN_SKIPS_WITH_XFS_DEBUG);
-            } else {
-                skips.extend(KNOWN_SKIPS_WITHOUT_XFS_DEBUG);
+            match self.fs {
+                XfstestsFs::Ext4 => skips.extend(KNOWN_SKIPS_OF_EXT4),
+                XfstestsFs::Xfs => {
+                    skips.extend(KNOWN_SKIPS_OF_XFS);
+                    if xfs_debug_kernel() {
+                        failures.extend(KNOWN_FAILURES_WITH_XFS_DEBUG);
+                        skips.extend(KNOWN_SKIPS_WITH_XFS_DEBUG);
+                    } else {
+                        skips.extend(KNOWN_SKIPS_WITHOUT_XFS_DEBUG);
+                    }
+                }
             }
             let tests = outcome.verdict(&failures, &skips);
             let read_back = verify_read_back(&stdout, self.fs.tag(), self.suite);
@@ -482,7 +541,7 @@ OK xfs
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{DaxOracleClient, is_dax, is_mount_point};
+    use crate::guest_dax::{DaxOracleClient, is_dax, is_mount_point, make_ext4, run};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -496,15 +555,6 @@ mod guest {
     const TEST_MNT: &str = "/mnt/test";
     const SCRATCH_MNT: &str = "/mnt/scratch";
     const WATCH_EVERY: Duration = Duration::from_secs(300);
-
-    fn run(program: &str, args: &[&str]) {
-        let status = Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap_or_else(|e| panic!("spawning {program}: {e}"));
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
 
     fn wait_block_devices() -> (String, String) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -532,7 +582,7 @@ mod guest {
     fn mkfs(fs_kind: XfstestsFs, dev: &str) {
         match fs_kind {
             XfstestsFs::Xfs => run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", dev]),
-            XfstestsFs::Ext4 => run("mkfs.ext4", &["-q", "-F", "-b", "4096", dev]),
+            XfstestsFs::Ext4 => make_ext4(dev, None),
         }
     }
 
@@ -587,14 +637,17 @@ mod guest {
             (dir, fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")))
         });
         let mut excluded = EXCLUDED.to_vec();
+        if fs_kind == XfstestsFs::Ext4 {
+            excluded.extend(EXCLUDED_OF_EXT4);
+        }
         if std::env::var_os(XFS_CHECKS).is_none() {
             excluded.extend(EXCLUDED_WITHOUT_SCRUB);
         }
         let select = |picks: &[&str]| selection::select(&lists, picks, &excluded).unwrap();
         match (std::env::var("XFSTESTS"), suite) {
             (Ok(picks), _) => select(&picks.split(',').collect::<Vec<_>>()),
-            (Err(_), Suite::Dax) => select(&["dax"]),
-            (Err(_), Suite::Broad(part)) => part.of(select(&BROAD_GROUPS)),
+            (Err(_), Suite::Dax) => select(&DAX),
+            (Err(_), Suite::Broad(part)) => part.of(select(fs_kind.broad_groups())),
         }
     }
 
@@ -609,12 +662,17 @@ mod guest {
         scratch_dev: &str,
     ) {
         let (mount_opts, mkfs_opts) = match fs_kind {
-            XfstestsFs::Xfs => ("-o dax=always", "-K -b size=4096"),
-            XfstestsFs::Ext4 => ("-o dax", "-b 4096"),
+            XfstestsFs::Xfs => ("-o dax=always", "-K -b size=4096".to_owned()),
+            // Of no size, as tests make filesystems of any with these.
+            XfstestsFs::Ext4 => ("-o dax", ext4_layout::mke2fs_args_of_any_size().join(" ")),
         };
         println!("{ASKED}{place} {}", tests.join(" "));
-        let mut check = Command::new("./check")
+        // With a session keyring, which a login gives: without one each `keyctl` gets one of its own,
+        // and the keys a test adds die with it. No test may wait on the console for input.
+        let mut check = Command::new("keyctl")
+            .args(["session", "-", "./check"])
             .args(tests)
+            .stdin(Stdio::null())
             .current_dir(XFSTESTS)
             .envs([
                 ("FSTYP", fs_kind.tag()),
@@ -624,7 +682,7 @@ mod guest {
                 ("SCRATCH_MNT", SCRATCH_MNT),
                 ("MOUNT_OPTIONS", mount_opts),
                 ("TEST_FS_MOUNT_OPTS", mount_opts),
-                ("MKFS_OPTIONS", mkfs_opts),
+                ("MKFS_OPTIONS", &mkfs_opts),
                 ("USE_KMEMLEAK", "no"),
             ])
             .stdout(Stdio::piped())
