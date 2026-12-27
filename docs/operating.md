@@ -291,6 +291,7 @@ A bucket-backed cell has **one writer at a time**, enforced by conditional write
   - Because `>=` is allowed, the same placement can reopen its cell after a VM or daemon restart using the same token; moving a cell to another host requires a strictly greater token.
 - `PlaceCell` never takes a copy back to an earlier placement: with a token lower than the one this host has the cell by, it fails with `ESTALE` and changes nothing.
   A copy that no call gave a token is at the daemon's own `[daemon].token`.
+  Only a new fork may start lower: `ForkCell.token` is its first placement.
 - `StatCell` reports `placement_token` (this host's placement token for the cell, whether open or closed) and `taken_token` (the token currently held by an active uploader).
 
 ### Formatting a bucket
