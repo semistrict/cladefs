@@ -25,7 +25,8 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
   `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
-  `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
+  `clippy` job (`.rmeta`-only rustfmt + core + the VM tests (`guest/tests`) + shuttle/loom +
+  strict libmachine + madsim; PRs that change only the VM tests run it too), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
   `fuzz-madsim`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
   firecracker-lock, Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
@@ -100,6 +101,7 @@ PATTERNS = {
         r"libmachine_firecracker|machined)/|tools/bazel/(guest_kernel|kernel)\.bzl$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
+    "vm_tests": re.compile(r"^guest/tests/"),
     "go": re.compile(
         rf"^(go/|crates/cladefs_proto/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
@@ -234,12 +236,6 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             skip_fuse=not full,
             cache_key="latency",
         ))
-        linux.append(linux_entry(
-            "clippy",
-            "clippy",
-            cache_key="clippy",
-            clippy_part="all",
-        ))
         # A job each: their configs share no build of cladefs's crates. Nor a cache: a key that
         # began "fuzz-" would be one the fuzz job falls back to.
         for part, cache_key in (("fuzz", "fuzz"), ("fuzz-madsim", "madsim_fuzz")):
@@ -249,6 +245,15 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 cache_key=cache_key,
                 fuzz_secs="5" if full else "2",
             ))
+
+    # Lints the VM tests too, which build against the daemon's crates: a change to either.
+    if want("rust") or want("vm_tests"):
+        linux.append(linux_entry(
+            "clippy",
+            "clippy",
+            cache_key="clippy",
+            clippy_part="all",
+        ))
 
     if want("madsim"):
         if full:

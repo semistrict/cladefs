@@ -4,7 +4,6 @@ edition = "2024"
 
 [features]
 host = [
-    "base32_id",
     "cladefs",
     "extent_frame",
     "extent_keys",
@@ -33,8 +32,6 @@ cladefs = { path = "../../../crates/cladefs", optional = true, features = ["test
 futures = { version = "0.3.34", optional = true }
 # cladefs's extent store, whose directory the crash test takes before it copies it (TASK-129).
 local_cell = { path = "../../../crates/local_cell", optional = true }
-# How cladefs writes IDs, as the cell directories' files are named (TASK-504).
-base32_id = { path = "../../../crates/base32_id", optional = true }
 # cladefs's frames, whose trailers say whether a run's objects are encrypted (TASK-411.15).
 extent_frame = { path = "../../../crates/extent_frame", optional = true }
 # cladefs's KMS, the local one a run's cells are encrypted under (TASK-411.15).

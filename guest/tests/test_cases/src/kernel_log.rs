@@ -10,13 +10,6 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
-/// Prints the kernel's messages, from /dev/kmsg, to standard error, each as "kernel: RECORD".
-pub fn print() {
-    for record in records() {
-        eprint!("kernel: {record}");
-    }
-}
-
 /// The kernel's messages, from /dev/kmsg: each record, as its reader gets it.
 pub fn records() -> Vec<String> {
     kmsg().map_or_else(Vec::new, read)

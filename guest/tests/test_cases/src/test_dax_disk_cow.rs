@@ -40,6 +40,7 @@ use crate::crash_harness::FsKind;
 use macros::{guest, host};
 
 pub struct TestDaxDiskCow {
+    #[cfg_attr(feature = "host", allow(dead_code))]
     pub fs: FsKind,
 }
 

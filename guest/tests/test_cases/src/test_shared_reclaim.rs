@@ -57,9 +57,7 @@ mod host {
         }
 
         fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
-            Some(crate::rootfs::Image::new(
-                "FROM alpine:3.22\nRUN apk add --no-cache e2fsprogs\n",
-            ))
+            Some(crate::rootfs::Image::new("FROM alpine:3.22\nRUN apk add --no-cache e2fsprogs\n"))
         }
 
         fn timeout_secs(&self) -> u64 {

@@ -311,7 +311,13 @@ mod guest {
 
     /// Writes `MAPPED` through a shared mapping, and syncs it.
     fn write_mapped(data: &[u8]) {
-        let file = fs::OpenOptions::new().read(true).write(true).create(true).open(MAPPED).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(MAPPED)
+            .unwrap();
         file.set_len(data.len() as u64).unwrap();
         let mut mapping = crate::guest_dax::SharedMapping::new(&file, 0, data.len());
         mapping.write(0, data);
@@ -324,7 +330,13 @@ mod guest {
     /// before: their pages are found unwritten since, so each flush writes a page or so, not
     /// them again. Said, not checked: a measurement.
     fn small_fsyncs() -> String {
-        let file = fs::OpenOptions::new().read(true).write(true).create(true).open(SMALL).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(SMALL)
+            .unwrap();
         let page = vec![0x77u8; 4096];
         let (count, ns) = sparse::flushes();
         for i in 0..SMALL_PAGES as u64 {

@@ -917,7 +917,7 @@ pub struct Firecracker {
     api_guard: Option<ApiSocketGuard>,
     console: PathBuf,
     /// cladefs: its jail's nodes of the block devices it writes, removed before `loops` go.
-    jail_devices: JailDevices,
+    _jail_devices: JailDevices,
     /// cladefs: the loop devices its disks are on, held as long as it is ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
     /// cladefs: the memory cell its memory backend serves, if it boots on one
@@ -994,7 +994,7 @@ impl Firecracker {
             api_inode: None,
             api_guard: Some(api_guard),
             console,
-            jail_devices,
+            _jail_devices: jail_devices,
             loops: Vec::new(),
             memory: None,
         };
@@ -1916,11 +1916,7 @@ pub fn verify_clean_console(
             saw_ok = true;
         }
     }
-    ensure!(
-        !saw_failed,
-        "phase {phase} guest agent failed or panicked: see {}",
-        console.display()
-    );
+    ensure!(!saw_failed, "phase {phase} guest agent failed or panicked: see {}", console.display());
     ensure!(
         saw_ok,
         "phase {phase} guest exited without completing ({}): see {}",
@@ -1943,9 +1939,8 @@ pub fn verify_crash_console(phase: &str, console: &Path) -> anyhow::Result<()> {
         console.display()
     );
     let stderr = without_kernel_lines(&guest_stderr(&raw));
-    if let Some(line) = stderr
-        .lines()
-        .find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
+    if let Some(line) =
+        stderr.lines().find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
     {
         anyhow::bail!(
             "phase {phase} guest panicked before SIGKILL (see {}): {}",
@@ -2132,7 +2127,7 @@ mod tests {
             api_inode: None,
             api_guard: None,
             console,
-            jail_devices: JailDevices::default(),
+            _jail_devices: JailDevices::default(),
             loops: Vec::new(),
             memory: None,
         }
@@ -2310,7 +2305,9 @@ mod tests {
     /// Rust panics, silent early reboots, and kernel warnings even when Firecracker exits 0.
     #[test]
     fn wait_clean_rejects_panics_and_early_reboots_on_exit_zero() {
-        use crate::{AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+        use crate::{
+            AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START,
+        };
 
         let dir = tempfile::Builder::new().prefix("wait-clean").tempdir().unwrap();
 
@@ -2331,7 +2328,8 @@ mod tests {
         assert_eq!(guest_stdout(&std::fs::read(&console).unwrap()), "FSX_PHASE_OK tight\n");
 
         // 2. Kernel soft-lockup panic with reboot=k (exit status 0) fails naming the complaint.
-        let softlockup = b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
+        let softlockup =
+            b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
                            [   53.507191] Kernel panic - not syncing: softlockup: hung tasks\r\n";
         let err = spawn_with_console("softlockup", &["true"], softlockup)
             .wait_clean("tight")
@@ -2350,7 +2348,10 @@ mod tests {
             .wait_clean("verify")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("phase verify guest agent failed or panicked"), "unexpected err: {err}");
+        assert!(
+            err.contains("phase verify guest agent failed or panicked"),
+            "unexpected err: {err}"
+        );
 
         // 4. Kernel panic without BUG:/Oops: line (e.g. init death) still fails naming Kernel panic.
         let init_panic = b"[    1.234567] Kernel panic - not syncing: Attempted to kill init!\r\n";
@@ -2368,9 +2369,8 @@ mod tests {
         assert!(err.contains("exited without completing"), "unexpected err: {err}");
 
         // 6. Kernel warning even when guest reached AGENT_EXIT_OK fails immediately.
-        let warn_ok = format!(
-            "[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n"
-        );
+        let warn_ok =
+            format!("[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n");
         let err = spawn_with_console("warn", &["true"], warn_ok.as_bytes())
             .wait_clean("tight")
             .unwrap_err()

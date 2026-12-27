@@ -143,7 +143,9 @@ fn keep_host_error(path: &Path, error: &str) {
         // The first error is kept already.
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         // Its log has it still, as the host side wrote it on standard error.
-        Err(err) => eprintln!("WARNING: keeping the host side's error in {}: {err}", path.display()),
+        Err(err) => {
+            eprintln!("WARNING: keeping the host side's error in {}: {err}", path.display())
+        }
     }
 }
 

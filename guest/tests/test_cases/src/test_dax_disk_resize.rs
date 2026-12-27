@@ -23,6 +23,7 @@ use macros::{guest, host};
 mod coherence;
 
 pub struct TestDaxDiskResize {
+    #[cfg_attr(feature = "host", allow(dead_code))]
     pub fs: FsKind,
 }
 

@@ -136,7 +136,7 @@ class Ci(unittest.TestCase):
             "tools/bazel/guest_kernel.bzl",
             "guest/tests/test_cases/src/dax.rs",
         ])
-        self.assertEqual(sorted(e["name"] for e in pr109["linux"]), ["guest", "scripts"])
+        self.assertEqual(sorted(e["name"] for e in pr109["linux"]), ["clippy", "guest", "scripts"])
         self.assertFalse(pr109["run_firecracker_lock"])
         self.assertFalse(pr109["run_deny"])
         self.assertFalse(pr109["run_proto_compat"])
@@ -265,6 +265,11 @@ class Ci(unittest.TestCase):
         self.assertEqual(guest_by_name["scripts"]["packages"], "coccinelle")
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
+        self.assertNotIn("clippy", guest_by_name)
+
+        # The VM tests are linted when they change alone, as when the daemon's crates do.
+        vm_tests_pr = CI_MATRIX.compute("pull_request", ["guest/tests/test_cases/src/vm.rs"])
+        self.assertEqual({e["name"] for e in vm_tests_pr["linux"]}, {"clippy", "guest", "scripts"})
 
         # Full push to main runs full Bazel workspace (with FUSE unit tests), unified clippy,
         # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, auxiliary checks,
@@ -684,7 +689,8 @@ class Ci(unittest.TestCase):
         """Board 8607: every crate under crates/ has a BUILD.bazel and is covered by Bazel clippy
         (`--config=clippy-strict` for libmachine* and machined, `--config=clippy-cladefs` for
         cladefs's own crates + shuttle/loom, and `--config=madsim-clippy` for madsim) plus
-        `--config=rustfmt`."""
+        `--config=rustfmt`. The VM tests go with cladefs's crates: they build against the daemon's,
+        whose changes left them not compiling on main three times (board 17507)."""
         script = TEST_SH.read_text()
         body = re.search(r"^if part clippy; then\n(.*?)^fi$", script,
                          re.MULTILINE | re.DOTALL).group(1)
@@ -711,8 +717,9 @@ class Ci(unittest.TestCase):
         self.assertIn("-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,warnings", bazelrc)
         self.assertIn("build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,warnings", bazelrc)
         for required in [
-            "bazel build --keep_going --config=rustfmt //crates/...",
-            "bazel build --keep_going --config=clippy-cladefs --",
+            "bazel build --keep_going --config=rustfmt //crates/... //guest/tests/...",
+            "bazel build --keep_going --config=clippy-cladefs -- \\\n"
+            "                //crates/... //guest/tests/...",
             "//crates/local_cell:shuttle_test",
             "//crates/cladefs_core:cladefs_core_loom_test",
             "//crates/virtio_extent:virtio_extent_loom_test",
