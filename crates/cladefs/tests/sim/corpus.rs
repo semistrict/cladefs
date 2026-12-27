@@ -43,8 +43,8 @@ pub fn all_seeds() -> Vec<Vec<u8>> {
 /// start from [`all_seeds`].
 pub fn rare_seeds() -> Vec<Vec<u8>> {
     const TRIES: u64 = 40;
-    // Hand-overs that the target took and never said so, a host lost to its restart, or with its
-    // disk, before anyone asks again: its source; or its target.
+    // Hand-overs that the target took and never said so (`handover::accept`'s site), a host lost to
+    // its restart, or with its disk, before anyone asks again: its source; or its target.
     let kinds = [
         hand_overs(None, crashed(1, false)),
         hand_overs(None, crashed(1, true)),
@@ -362,14 +362,15 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     out.extend(model_bookkeeping_seeds());
     out.extend(uploaded_extent_freed_seeds());
     out.extend(aimed_seeds().into_iter().map(|aimed| aimed.tape));
-    out.push(busy_owner_of_dead_backup_seed());
+    // One of each: what the others reach is the same.
+    out.extend(sought().map(|sought| (sought.schedule)(1)));
     out
 }
 
 /// A cell whose backup died with commits the bucket lacks, its owner still at a take that its caller
 /// gave up on: healed, the owner refuses the next for that take's sake, not for the Peer WAL's, and
 /// its head names the dead backup all the same (board 20041).
-fn busy_owner_of_dead_backup_seed() -> Vec<u8> {
+fn busy_owner_of_dead_backup(seed: u64) -> Vec<u8> {
     let write = |commit, burst_len, salt| Op::GuestWriteCommit {
         cell_idx: 0,
         commit,
@@ -404,7 +405,7 @@ fn busy_owner_of_dead_backup_seed() -> Vec<u8> {
     ];
     // Out of reach for so long that they are at it still some seconds after it heals.
     ops.extend([Op::AdvanceTime { millis: 4000 }; 5]);
-    tape::encode_schedule(&base_schedule(130, cfg, ops))
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// A writer whose bucket takes nothing goes as far ahead of it as its peer has room for, many small
@@ -562,9 +563,29 @@ pub fn aimed_seeds() -> Vec<Aimed> {
     out.extend(unanswered_forced_take_seeds());
     out.extend(refused_forced_take_seeds());
     out.extend(peer_wal_gone_seeds());
-    out.extend(hand_over_received_again_seeds());
     out.extend(rebooted_daemon_seeds());
     out
+}
+
+/// A schedule for one thing that only some seeds reach, a crash or a wait having to fall just so.
+/// Which do, any change of the code changes: [`super::replay_corpus_and_report`] looks for one.
+pub struct Sought {
+    pub schedule: fn(u64) -> Vec<u8>,
+    /// The milestones that one seed must reach, all of them.
+    pub reaches: &'static [&'static str],
+}
+
+pub fn sought() -> [Sought; 2] {
+    [
+        Sought {
+            schedule: hand_over_received_again,
+            reaches: &["handover_received_again", "synced_beside_a_left_log"],
+        },
+        Sought {
+            schedule: busy_owner_of_dead_backup,
+            reaches: &["final_take_refused_beside_dead_backup"],
+        },
+    ]
 }
 
 /// What a host tells of a cell that another host has a log of (board 20040). Host 1 commits what the
@@ -830,11 +851,6 @@ fn peer_wal_gone(seed: u64, gone: &[Op]) -> Vec<u8> {
 /// A hand-over whose target received it unanswering, and is asked again once its source's disk is
 /// lost: it has the log it was handed all the same, so what another host reads and syncs is not for
 /// good.
-fn hand_over_received_again_seeds() -> Vec<Aimed> {
-    let reaches = &["handover_received_again", "synced_beside_a_left_log"];
-    [2, 17].map(|seed| Aimed { tape: hand_over_received_again(seed), reaches }).into()
-}
-
 fn hand_over_received_again(seed: u64) -> Vec<u8> {
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
