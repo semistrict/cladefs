@@ -46,7 +46,7 @@ The design follows from that:
   What must survive that goes to a backup peer (Wal) or the bucket.
 - **A host ends by moving its VMs, not by stopping them.**
   Host migration is the ordinary path, and `cladefsd`'s drain only cleans up after it.
-- **What must be remembered across hosts is the control plane's:** fencing tokens, hand-over plans and receipts, and which hosts are gone.
+- **What must be remembered across hosts is the control plane's:** fencing tokens, hand-over plans, and which hosts are gone.
 
 A **fixed host**, which keeps its disk between daemons, adds recovery from that disk.
 Nothing in production relies on it but the restart of a crashed `cladefsd` in the same pod.

@@ -99,3 +99,4 @@
 20261226000805 board 20040: the simulator took an extent read absent on a host that took the cell, then synced with nothing to upload, for gone for good; the host before it took the cell back and went on from its own log (wal_follows): FREED EXTENT RESURRECTED (forks_of_deleted_bases_keep_what_they_inherit, frees_and_collection_through_attrition_keep_what_is_live)
 20261226000239 board 20041: healed, the owner's busy answer to a take, its cell ID reserved still by one that its caller gave up on, was taken for a hold of its dead backup's Peer WAL, before and after the loss was declared (peer_wal_survives_faults_drains_and_crashes)
 20261226000388 board 20041: the same
+20261226204063 board 20058: the simulator held a version told made to be there, which a making asked for before it, unanswered and landing after it, had dropped as its keep_last told it to (writer_inline_cleanup_keeps_live_cells_and_versions)

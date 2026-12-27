@@ -171,16 +171,18 @@ impl<D: Dir> LocalCell<D> {
                     deferred_retry: false,
                 });
             }
-            if state.framing.running || state.framing.syncing {
+            let overdue = self.framings_overdue(state);
+            if (state.framing.running || state.framing.syncing) && overdue.is_none() {
                 return Ok(ClosedForUpload {
                     closed,
                     waiting_for_background_framer: true,
                     deferred_retry: false,
                 });
             }
-            // No background framer is running: caller-thread framing deferred a transient error.
+            // Caller-thread framing deferred a transient error, no background framer running; or the
+            // disk refuses the one that does for so long that what waits for an upload is to know.
             if closed.is_empty()
-                && let Some(err) = deferred_err
+                && let Some(err) = overdue.or(deferred_err)
             {
                 return Err(err);
             }
@@ -357,10 +359,12 @@ impl<D: Dir> LocalCell<D> {
                     }
                 }
                 let worker_running = state.framing.running || state.framing.syncing;
-                if ready_specs == 0 && !worker_running {
+                let overdue = self.framings_overdue(&state);
+                if ready_specs == 0 && (!worker_running || overdue.is_some()) {
                     let last =
                         specs.iter().rev().find_map(|s| s.numbers().last().copied()).unwrap_or(0);
-                    let err = deferred_err
+                    let err = overdue
+                        .or(deferred_err)
                         .unwrap_or_else(|| anyhow!("deferred framing for segment {}", Short(last)));
                     return Err(err.context(format!("framing segment {}", Short(last))));
                 }

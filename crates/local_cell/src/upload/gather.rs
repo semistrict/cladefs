@@ -350,7 +350,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let pre_flush_res: Option<Result<(), anyhow::Error>> =
             if cell.flush_pending() { Some(cell.flush().await) } else { None };
         if let Some(Err(err)) = pre_flush_res {
-            if transient_resource(&err) || is_eio(&err) {
+            if is_transient_io(&err) {
                 flush_err = Some(err.into());
             } else {
                 return Err(err.into());
@@ -383,7 +383,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let waited = {
                 let progress = self.progress();
                 // A clock gone back: nothing waited yet.
-                let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
+                let oldest = progress.ages.oldest().and_then(|seen| seen.elapsed().ok());
                 oldest.is_some_and(|waited| waited >= self.options.filling_wait)
             };
             // cladefs: kick closing the open segment without blocking on its background framer
@@ -412,7 +412,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     waiting_for_background_framer = more_ready.waiting_for_background_framer;
                     deferred_retry |= more_ready.deferred_retry;
                 }
-                Err(err) if !closed.is_empty() && (transient_resource(&err) || is_eio(&err)) => {
+                Err(err) if !closed.is_empty() && is_transient_io(&err) => {
                     log::warn!(
                         "cladefs: deferring segment rotation for cell {} while uploading {} \
                          ready WAL segment(s): {err:#}",

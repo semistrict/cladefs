@@ -151,10 +151,6 @@ boxed_service! {
             -> ReceiveCellHandoverResponse = receive_cell_handover_rpc;
         rpc abort_cell_handover(AbortCellHandoverRequest)
             -> AbortCellHandoverResponse = abort_cell_handover_rpc;
-        rpc finish_vm_migration(FinishVmMigrationRequest)
-            -> FinishVmMigrationResponse = finish_vm_migration_rpc;
-        rpc finish_host_migration(FinishHostMigrationRequest)
-            -> FinishHostMigrationResponse = finish_host_migration_rpc;
         rpc wait_memory_post_copy(WaitMemoryPostCopyRequest)
             -> WaitMemoryPostCopyResponse = wait_memory_post_copy_rpc;
         rpc end_memory_post_copy(EndMemoryPostCopyRequest)

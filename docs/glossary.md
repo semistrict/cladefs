@@ -327,10 +327,8 @@ The receiving memory backend reads faulting pages from the paused source and act
 The control plane waits for completion before letting the source end.
 
 **Host migration**: Moving the running VMs off a host before it ends, as every host in production does.
-The control plane fences scheduling and inventories each source memory cell with that VM’s writable disk and SQLite cells, each of which moves by a hand-over of its own.
-It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and one of its cells on the destination; once each cell is confirmed, the source VM can be stopped.
-Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
+It is the control plane's alone: cladefs moves each cell by a hand-over of its own, and each VM's RAM by post-copy, and knows neither which are one VM's nor which VMs are to leave.
+The control plane fences scheduling, limits how many VMs move at once, and lets the source daemon stop once the last has left.
 The daemon's drain comes after, and decommissioning the host is a separate step.
 _Avoid_: evacuation; drain (the daemon's alone, which moves nothing)
 
