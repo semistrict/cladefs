@@ -169,9 +169,9 @@ impl Control {
         request: Request<StartCellHandoverRequest>,
     ) -> Result<Response<StartCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let digests =
+        let digest =
             crate::migration::handover::start(&self.daemon, req.plan, req.transfer).await?;
-        Ok(Response::new(StartCellHandoverResponse { digests }))
+        Ok(Response::new(StartCellHandoverResponse { digests: vec![digest] }))
     }
 
     pub(super) async fn receive_cell_handover_rpc(

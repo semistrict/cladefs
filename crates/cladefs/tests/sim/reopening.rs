@@ -51,9 +51,11 @@ pub struct Disks {
     pub still_staging: bool,
 }
 
-/// Whether `path` is the directory of a cell being made or received, not yet where it belongs.
+/// Whether `path` is the directory of a cell being made or received, not yet where it belongs: or,
+/// of a hand-over that was not accepted, never to be.
 pub fn is_staging(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".staging-"))
+    let named = |name: &str| name.starts_with(".staging-") || name.starts_with(".handover-");
+    path.file_name().is_some_and(|name| named(&name.to_string_lossy()))
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.

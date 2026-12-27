@@ -323,33 +323,11 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
     let record = Record::decode(cell, &object.bytes)?;
     match still_taken(&record, taking) {
         true => {
-            let Some(transfer) = &record.transfer else { return Ok(()) };
-            // A decision fences the whole group at once. The coordinator is
-            // cleared last, after every member has changed its own record.
-            let &(id, _) = transfer.members().first().ok_or(Error::Fenced)?;
-            if id == cell.id {
-                return Ok(());
-            }
-            let anchor = CellId { id, ..cell };
-            let current = crate::head::live_record(bucket, anchor).await?;
-            if let Some(other) = current.as_ref().and_then(|head| head.transfer.as_ref())
-                && other.group() == transfer.group()
-                && other.members() == transfer.members()
-            {
-                return if other.decision() == Some(layout::Decision::Accept) {
-                    Err(Error::Fenced)
-                } else {
-                    Ok(())
-                };
-            }
-            // An abort might have been fully published between the two
-            // reads. Only a fresh, unreserved taking can prove that.
-            let now = bucket::get(bucket, &layout::head(cell)).await?.ok_or(Error::Fenced)?;
-            let now = Record::decode(cell, &now.bytes)?;
-            if now.transfer.is_none() && still_taken(&now, taking) {
-                Ok(())
-            } else {
-                Err(Error::Fenced)
+            // One of several cells' reservations, of a build before: another cell's head has the
+            // decision, which nothing here reads.
+            match record.transfer.as_ref().is_none_or(layout::Transfer::alone) {
+                true => Ok(()),
+                false => Err(Error::Fenced),
             }
         }
         false => {

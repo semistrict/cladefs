@@ -245,8 +245,9 @@ A take keeps the backup peer the record names until that peer's commits are uplo
 
 **Hand-over.**
 A live migration reserves the cell for a peer, in the record, at a higher token; until it is decided, no one else takes the cell.
-For a group of cells there is one decision, written on the first, so that all of them move or none does.
-They are reserved in the order of their IDs.
+The write that decides it also gives the cell to its target, or leaves it to its source.
+Cells of both kinds move so, each by a hand-over of its own; a VM's all at the same time.
+Builds before 2026-12-28 moved up to 64 cells by one decision, written on the first (`dead-ends/several-cells-by-one-hand-over.md`).
 
 **Minting.**
 A writer mints extent IDs from its epoch's own range (the epoch in the bits from 40 up).
