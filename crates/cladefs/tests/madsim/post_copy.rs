@@ -961,7 +961,8 @@ pub(super) async fn receive_ram(
 }
 
 /// Has host `from`, which is `source`, forget a VM whose cells, moved by `plans`, and whose RAM are
-/// all on another host.
+/// all on another host. What a disk closed a moment ago left may be in use yet, for its upload: the
+/// manager asks again until it isn't.
 pub(super) async fn left(
     (source, from): (&madsim::runtime::NodeHandle, u8),
     mgr: &madsim::runtime::NodeHandle,
@@ -971,7 +972,18 @@ pub(super) async fn left(
     let ending = async move { serving().await.ram_exports().end(&vm, &ticket).unwrap() };
     source.spawn(ending).await.unwrap();
     for plan in plans {
-        finish_of(mgr, plan, from).await.unwrap();
+        let finishing = async {
+            loop {
+                match finish_of(mgr, plan, from).await {
+                    Err(Some(cladefs::Errno::EAGAIN)) => {
+                        madsim::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    finished => return finished,
+                }
+            }
+        };
+        let finished = madsim::time::timeout(Duration::from_secs(30), finishing).await;
+        finished.expect("what the cell left stays in use").unwrap();
     }
 }
 

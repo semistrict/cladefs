@@ -104,23 +104,27 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
     Guest { pause, writing }
 }
 
-/// Has host `to` receive the disk that `plan` moves from host `from`, by `offered`. Its source, having
-/// closed it a moment ago, may write its record yet, to take its backup peer out of it, which ends the
-/// offer though nobody took the disk (board 19987): the manager then asks for another.
+/// Has host `to` receive the disk that `plan` moves from host `from`, by `offered`, and returns the
+/// plan that moved it. The disk's source, having closed it a moment ago, may write its record yet, to
+/// take its backup peer out of it, which ends the offer though nobody took the disk (board 19987):
+/// the manager then aborts the plan, which finds the disk at its source, and moves it by a fresh one.
 async fn arrived(
     manager: &NodeHandle,
     (from, to): (u8, u8),
     plan: &CellHandover,
     mut offered: ReceiveCellHandoverRequest,
-) {
-    for _ in 0..10 {
-        match received(manager, &offered, to).await {
-            Ok(_) => return,
-            Err(err) => assert!(err.message().contains("ended before its move"), "{err}"),
-        }
-        offered = offering(manager, plan, from).await;
+) -> CellHandover {
+    use cladefs::cladefsd::control::errno;
+    let mut plan = plan.clone();
+    for again in 1.. {
+        let Err(err) = received(manager, &offered, to).await else { return plan };
+        assert_eq!(errno(&err), Some(cladefs::Errno::ESTALE), "{err}");
+        assert!(again < 10, "no offer of the disk lasted until its move");
+        abort_of(manager, &plan, from).await.unwrap();
+        plan.secret = vec![from + 100 + 10 * again; 32];
+        offered = offering(manager, &plan, from).await;
     }
-    panic!("no offer of the disk lasted until its move");
+    unreachable!("the loop has no end")
 }
 
 /// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on:
@@ -169,7 +173,8 @@ async fn moved(
         *target = madsim::runtime::Handle::current().get_node(target.id()).unwrap();
     }
     let arriving = plans.iter().zip(offered);
-    join_all(arriving.map(|(plan, offered)| arrived(manager, (from, to), plan, offered))).await;
+    let arriving = arriving.map(|(plan, offered)| arrived(manager, (from, to), plan, offered));
+    let plans = join_all(arriving).await;
     receive_ram(target, from, memory, &exported.1).await;
     // Every disk's guest goes on: one that stayed away would leave the disk's last backup peer its
     // replica, which may be the source (board 19969).
