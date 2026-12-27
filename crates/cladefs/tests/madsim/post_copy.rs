@@ -1966,8 +1966,8 @@ async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
 /// A cell of a plan, as it was last written on its source, for [`check_moved`].
 #[derive(Clone, Copy)]
 enum Written {
-    /// By [`paused_writer`]: its block's sequence.
-    Persistent { cell: u64, sequence: u64 },
+    /// By [`paused_writer`]: its block's sequence, and whether another host may keep its backup.
+    Persistent { cell: u64, sequence: u64, backed_up: bool },
     /// By [`write_ephemeral_cell`], with the tag.
     Ephemeral { parent: u64, cell: u64, tag: u64 },
 }
@@ -1981,10 +1981,14 @@ impl Written {
     /// Opens it at `host`, and reads what it is to have.
     async fn check(self, host: &madsim::runtime::NodeHandle) {
         match self {
-            Self::Persistent { cell, sequence } => host
+            Self::Persistent { cell, sequence, backed_up } => host
                 .spawn(async move {
                     let g = guest().await;
-                    g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                    let opening = || g.open_cell(CellId { tenant: 0, id: cell });
+                    match backed_up {
+                        true => opened(opening).await,
+                        false => opening().await.unwrap(),
+                    };
                     let extent = cladefs::ExtentId { cell, sequence };
                     assert!(g.read(extent, 0, 4096).await.unwrap() == block_of(77, sequence));
                     g.close();
@@ -2015,7 +2019,9 @@ async fn written_plan(
     } else {
         let cell = made_cell(mgr, CellKind::Disk, level).await;
         let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
-        (placing(0x61, cell, (10, 12), &barrier), Written::Persistent { cell, sequence })
+        let backed_up = level == FsyncLevel::Wal;
+        let written = Written::Persistent { cell, sequence, backed_up };
+        (placing(0x61, cell, (10, 12), &barrier), written)
     };
     plan.secret[..8].copy_from_slice(&written.id().id.to_le_bytes());
     (plan, written)
@@ -2473,7 +2479,7 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
     assert_eq!(abort_of(&mgr, &plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
 
     let (plan, written) = written_plan(&nodes, &mgr, false, level).await;
-    let Written::Persistent { cell, sequence } = written else { unreachable!("asked for one") };
+    let Written::Persistent { cell, sequence, .. } = written else { unreachable!("asked for one") };
     let offered = offering(&mgr, &plan, 1).await;
     received(&mgr, &offered, 2).await.unwrap();
     let last = read_on_target(cell, sequence).await.unwrap();
@@ -2642,7 +2648,7 @@ async fn a_version_opens_where_its_cell_was_dropped() {
     .await
     .unwrap();
     // Until the cell is opened where it is now, no host reads a version of it (board 20000).
-    Written::Persistent { cell, sequence }.check(&nodes[1]).await;
+    Written::Persistent { cell, sequence, backed_up: false }.check(&nodes[1]).await;
     for node in &nodes {
         node.spawn(
             async move { drop(serving().await.open_version_reader(id, version).await.unwrap()) },
