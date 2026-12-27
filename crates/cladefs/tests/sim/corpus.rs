@@ -1806,8 +1806,8 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
         // shifts: as many as a tape holds. A cut is not as sure: a cell a failure stopped commits
         // nothing more for one to land in, until taken again (the next schedule's are).
         for salt in 0..9 {
-            ops.push(write(SimCommit::Ordered, 6, 140 + salt));
-            ops.push(write(SimCommit::Uploaded, 6, 160 + salt));
+            ops.push(write(SimCommit::Ordered, 2, 140 + salt));
+            ops.push(write(SimCommit::Uploaded, 2, 160 + salt));
             ops.push(Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false });
         }
         ops.extend([
@@ -1853,8 +1853,8 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
             Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: true },
         ];
         for salt in 0..12 {
-            ops.push(write(SimCommit::Ordered, 6, 191 + salt));
-            ops.push(write(SimCommit::Uploaded, 6, 191 + salt));
+            ops.push(write(SimCommit::Ordered, 2, 191 + salt));
+            ops.push(write(SimCommit::Uploaded, 2, 191 + salt));
             ops.push(Op::TakeCell { cell_idx: 0, target_host: 0, force_drop_wal: false });
         }
         out.push(tape::encode_schedule(&base_schedule(406, cfg, ops)));
