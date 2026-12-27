@@ -19,11 +19,11 @@ const MAX_DATA_FILE_BYTES: u64 = 1 << 30;
 const MAX_MIGRATION_BYTES: u64 = 64 << 30;
 
 /// How many cells currently hold a target-side `Taking` serialization guard.
-pub(super) fn being_taken(daemon: &Daemon) -> usize {
+pub(crate) fn being_taken(daemon: &Daemon) -> usize {
     daemon.migrations.taking.lock().unwrap().len()
 }
 
-/// Per-cell serialization guard for handover receive/abort, promotion, and deletion.
+/// Per-cell serialization guard for handover receive/abort and deletion.
 pub(crate) struct Taking {
     daemon: Arc<Daemon>,
     child: CellId,
@@ -222,13 +222,12 @@ fn made_dirs(staging: &local_cell::HostDir, dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Periodically reaps expired handover pre-copy grants and scratch directories, and sweeps the
-/// others that hand-overs left ([`crate::copies::sweep_all`]).
-///
-/// With no peers to serve too: a disk that could not be listed as the daemon booted is listed so,
-/// and what it has of cells whose commits the bucket lacks uploaded. Its panic aborts the daemon,
-/// which would keep what a migration's source abandoned for ever (board 9414).
-pub(crate) fn start_reaping(daemon: &Arc<Daemon>) -> std::io::Result<()> {
+/// Has `daemon`, whether it serves peers or not, reap expired pre-copies from time to time, and
+/// sweep what makings and hand-overs left on its disks ([`crate::copies::sweep_all`]): a making that
+/// fails needs no peer to leave something, and a disk that could not be listed as the daemon booted
+/// is listed so, and what it has of cells whose commits the bucket lacks uploaded. Supervised: its
+/// panic aborts the daemon, which would keep them for ever (board 9414).
+pub(crate) fn start_reaping_on(daemon: &Arc<Daemon>) -> std::io::Result<()> {
     let idle = super::idle_on(daemon);
     let reaped = Arc::downgrade(daemon);
     crate::run::service(daemon, "cladefsd reap", move || async move {

@@ -10,6 +10,7 @@
 //! the runtime's blocking threads, so that many calls waiting, syncs while object storage is slow,
 //! keep no other call waiting.
 
+pub mod cell_move;
 mod cells;
 mod disks_stats;
 mod exports;
@@ -21,11 +22,12 @@ mod transport;
 use crate::Daemon;
 use crate::cells as daemon_cells;
 use crate::grants::Grants;
+use crate::grpc::boxed_service;
 use proto::cladefsd_server::Cladefsd;
 use proto::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use tonic::Status;
 
 pub use cells::ServedMemory;
 pub use status::{ERRNO, errno, failed};
@@ -107,476 +109,92 @@ impl Control {
 pub(super) type ServeVmCellsStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServeVmCellsResponse, Status>> + Send>>;
 
-#[tonic::async_trait]
-impl Cladefsd for Control {
-    type ServeVmCellsStream = ServeVmCellsStream;
-
-    async fn create_cell(
-        &self,
-        request: Request<CreateCellRequest>,
-    ) -> Result<Response<CreateCellResponse>, Status> {
-        self.create_cell_rpc(request).await
-    }
-
-    async fn import_image(
-        &self,
-        request: Request<ImportImageRequest>,
-    ) -> Result<Response<ImportImageResponse>, Status> {
-        self.import_image_rpc(request).await
-    }
-
-    async fn import_memory(
-        &self,
-        request: Request<ImportMemoryRequest>,
-    ) -> Result<Response<ImportMemoryResponse>, Status> {
-        self.import_memory_rpc(request).await
-    }
-
-    async fn fork_cell(
-        &self,
-        request: Request<ForkCellRequest>,
-    ) -> Result<Response<ForkCellResponse>, Status> {
-        self.fork_cell_rpc(request).await
-    }
-
-    async fn warm_version(
-        &self,
-        request: Request<WarmVersionRequest>,
-    ) -> Result<Response<WarmVersionResponse>, Status> {
-        self.warm_version_rpc(request).await
-    }
-
-    async fn migrate_ephemeral_cell(
-        &self,
-        request: Request<MigrateEphemeralCellRequest>,
-    ) -> Result<Response<MigrateEphemeralCellResponse>, Status> {
-        self.migrate_ephemeral_cell_rpc(request).await
-    }
-
-    async fn hand_over_ephemeral_cell(
-        &self,
-        request: Request<HandOverEphemeralCellRequest>,
-    ) -> Result<Response<HandOverEphemeralCellResponse>, Status> {
-        self.hand_over_ephemeral_cell_rpc(request).await
-    }
-
-    async fn abort_ephemeral_migration(
-        &self,
-        request: Request<AbortEphemeralMigrationRequest>,
-    ) -> Result<Response<AbortEphemeralMigrationResponse>, Status> {
-        self.abort_ephemeral_migration_rpc(request).await
-    }
-
-    async fn wait_ephemeral_hand_over(
-        &self,
-        request: Request<WaitEphemeralHandOverRequest>,
-    ) -> Result<Response<WaitEphemeralHandOverResponse>, Status> {
-        self.wait_ephemeral_hand_over_rpc(request).await
-    }
-
-    async fn prepare_ephemeral_promotion(
-        &self,
-        request: Request<PrepareEphemeralPromotionRequest>,
-    ) -> Result<Response<PrepareEphemeralPromotionResponse>, Status> {
-        self.prepare_ephemeral_promotion_rpc(request).await
-    }
-
-    async fn promote_ephemeral_cell(
-        &self,
-        request: Request<PromoteEphemeralCellRequest>,
-    ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
-        self.promote_ephemeral_cell_rpc(request).await
-    }
-
-    async fn abort_ephemeral_promotion(
-        &self,
-        request: Request<AbortEphemeralPromotionRequest>,
-    ) -> Result<Response<AbortEphemeralPromotionResponse>, Status> {
-        self.abort_ephemeral_promotion_rpc(request).await
-    }
-
-    async fn serve9p(
-        &self,
-        request: Request<Serve9pRequest>,
-    ) -> Result<Response<Serve9pResponse>, Status> {
-        self.serve9p_rpc(request).await
-    }
-
-    async fn stop9p(
-        &self,
-        request: Request<Stop9pRequest>,
-    ) -> Result<Response<Stop9pResponse>, Status> {
-        self.stop9p_rpc(request).await
-    }
-
-    async fn list9p_exports(
-        &self,
-        request: Request<List9pExportsRequest>,
-    ) -> Result<Response<List9pExportsResponse>, Status> {
-        self.list9p_exports_rpc(request).await
-    }
-
-    async fn serve_nfs(
-        &self,
-        request: Request<ServeNfsRequest>,
-    ) -> Result<Response<ServeNfsResponse>, Status> {
-        self.serve_nfs_rpc(request).await
-    }
-
-    async fn stop_nfs(
-        &self,
-        request: Request<StopNfsRequest>,
-    ) -> Result<Response<StopNfsResponse>, Status> {
-        self.stop_nfs_rpc(request).await
-    }
-
-    async fn list_nfs_exports(
-        &self,
-        request: Request<ListNfsExportsRequest>,
-    ) -> Result<Response<ListNfsExportsResponse>, Status> {
-        self.list_nfs_exports_rpc(request).await
-    }
-
-    async fn decommission_host(
-        &self,
-        request: Request<DecommissionHostRequest>,
-    ) -> Result<Response<DecommissionHostResponse>, Status> {
-        self.decommission_host_rpc(request).await
-    }
-
-    async fn list_ephemeral_hosts(
-        &self,
-        request: Request<ListEphemeralHostsRequest>,
-    ) -> Result<Response<ListEphemeralHostsResponse>, Status> {
-        self.list_ephemeral_hosts_rpc(request).await
-    }
-
-    async fn serve_memory(
-        &self,
-        request: Request<ServeMemoryRequest>,
-    ) -> Result<Response<ServeMemoryResponse>, Status> {
-        self.serve_memory_rpc(request).await
-    }
-
-    async fn start_memory_post_copy(
-        &self,
-        request: Request<StartMemoryPostCopyRequest>,
-    ) -> Result<Response<StartMemoryPostCopyResponse>, Status> {
-        self.start_memory_post_copy_rpc(request).await
-    }
-
-    async fn serve_post_copy_memory(
-        &self,
-        request: Request<ServePostCopyMemoryRequest>,
-    ) -> Result<Response<ServeMemoryResponse>, Status> {
-        self.serve_post_copy_memory_rpc(request).await
-    }
-
-    async fn allow_cell_pre_copy(
-        &self,
-        request: Request<AllowCellPreCopyRequest>,
-    ) -> Result<Response<AllowCellPreCopyResponse>, Status> {
-        self.allow_cell_pre_copy_rpc(request).await
-    }
-
-    async fn cancel_cell_pre_copy(
-        &self,
-        request: Request<CancelCellPreCopyRequest>,
-    ) -> Result<Response<CancelCellPreCopyResponse>, Status> {
-        self.cancel_cell_pre_copy_rpc(request).await
-    }
-
-    async fn pre_copy_cell_handover(
-        &self,
-        request: Request<PreCopyCellHandoverRequest>,
-    ) -> Result<Response<PreCopyCellHandoverResponse>, Status> {
-        self.pre_copy_cell_handover_rpc(request).await
-    }
-
-    async fn quiesce_cell_handover(
-        &self,
-        request: Request<QuiesceCellHandoverRequest>,
-    ) -> Result<Response<QuiesceCellHandoverResponse>, Status> {
-        self.quiesce_cell_handover_rpc(request).await
-    }
-
-    async fn start_cell_handover(
-        &self,
-        request: Request<StartCellHandoverRequest>,
-    ) -> Result<Response<StartCellHandoverResponse>, Status> {
-        self.start_cell_handover_rpc(request).await
-    }
-
-    async fn receive_cell_handover(
-        &self,
-        request: Request<ReceiveCellHandoverRequest>,
-    ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
-        self.receive_cell_handover_rpc(request).await
-    }
-
-    async fn abort_cell_handover(
-        &self,
-        request: Request<AbortCellHandoverRequest>,
-    ) -> Result<Response<AbortCellHandoverResponse>, Status> {
-        self.abort_cell_handover_rpc(request).await
-    }
-
-    async fn finish_vm_migration(
-        &self,
-        request: Request<FinishVmMigrationRequest>,
-    ) -> Result<Response<FinishVmMigrationResponse>, Status> {
-        self.finish_vm_migration_rpc(request).await
-    }
-
-    async fn finish_host_migration(
-        &self,
-        request: Request<FinishHostMigrationRequest>,
-    ) -> Result<Response<FinishHostMigrationResponse>, Status> {
-        self.finish_host_migration_rpc(request).await
-    }
-
-    async fn wait_memory_post_copy(
-        &self,
-        request: Request<WaitMemoryPostCopyRequest>,
-    ) -> Result<Response<WaitMemoryPostCopyResponse>, Status> {
-        self.wait_memory_post_copy_rpc(request).await
-    }
-
-    async fn end_memory_post_copy(
-        &self,
-        request: Request<EndMemoryPostCopyRequest>,
-    ) -> Result<Response<EndMemoryPostCopyResponse>, Status> {
-        self.end_memory_post_copy_rpc(request).await
-    }
-
-    async fn delete_cell(
-        &self,
-        request: Request<DeleteCellRequest>,
-    ) -> Result<Response<DeleteCellResponse>, Status> {
-        self.delete_cell_rpc(request).await
-    }
-
-    async fn drop_cell(
-        &self,
-        request: Request<DropCellRequest>,
-    ) -> Result<Response<DropCellResponse>, Status> {
-        self.drop_cell_rpc(request).await
-    }
-
-    async fn resize_cell(
-        &self,
-        request: Request<ResizeCellRequest>,
-    ) -> Result<Response<ResizeCellResponse>, Status> {
-        self.resize_cell_rpc(request).await
-    }
-
-    async fn place_cell(
-        &self,
-        request: Request<PlaceCellRequest>,
-    ) -> Result<Response<PlaceCellResponse>, Status> {
-        self.place_cell_rpc(request).await
-    }
-
-    async fn make_public(
-        &self,
-        request: Request<MakePublicRequest>,
-    ) -> Result<Response<MakePublicResponse>, Status> {
-        self.make_public_rpc(request).await
-    }
-
-    async fn make_version(
-        &self,
-        request: Request<MakeVersionRequest>,
-    ) -> Result<Response<MakeVersionResponse>, Status> {
-        self.make_version_rpc(request).await
-    }
-
-    async fn list_versions(
-        &self,
-        request: Request<ListVersionsRequest>,
-    ) -> Result<Response<ListVersionsResponse>, Status> {
-        self.list_versions_rpc(request).await
-    }
-
-    async fn drop_versions(
-        &self,
-        request: Request<DropVersionsRequest>,
-    ) -> Result<Response<DropVersionsResponse>, Status> {
-        self.drop_versions_rpc(request).await
-    }
-
-    async fn share_version(
-        &self,
-        request: Request<ShareVersionRequest>,
-    ) -> Result<Response<ShareVersionResponse>, Status> {
-        self.share_version_rpc(request).await
-    }
-
-    async fn sync_cell(
-        &self,
-        request: Request<SyncCellRequest>,
-    ) -> Result<Response<SyncCellResponse>, Status> {
-        self.sync_cell_rpc(request).await
-    }
-
-    async fn stat_cell(
-        &self,
-        request: Request<StatCellRequest>,
-    ) -> Result<Response<StatCellResponse>, Status> {
-        self.stat_cell_rpc(request).await
-    }
-
-    async fn get_cell_disk_usage(
-        &self,
-        request: Request<GetCellDiskUsageRequest>,
-    ) -> Result<Response<GetCellDiskUsageResponse>, Status> {
-        self.get_cell_disk_usage_rpc(request).await
-    }
-
-    async fn list_cells(
-        &self,
-        request: Request<ListCellsRequest>,
-    ) -> Result<Response<ListCellsResponse>, Status> {
-        self.list_cells_rpc(request).await
-    }
-
-    async fn get_counters(
-        &self,
-        request: Request<GetCountersRequest>,
-    ) -> Result<Response<GetCountersResponse>, Status> {
-        self.get_counters_rpc(request).await
-    }
-
-    async fn get_stats(
-        &self,
-        request: Request<GetStatsRequest>,
-    ) -> Result<Response<GetStatsResponse>, Status> {
-        self.get_stats_rpc(request).await
-    }
-
-    async fn grant(
-        &self,
-        request: Request<GrantRequest>,
-    ) -> Result<Response<GrantResponse>, Status> {
-        self.grant_rpc(request).await
-    }
-
-    async fn revoke(
-        &self,
-        request: Request<RevokeRequest>,
-    ) -> Result<Response<RevokeResponse>, Status> {
-        self.revoke_rpc(request).await
-    }
-
-    async fn set_memory_limit(
-        &self,
-        request: Request<SetMemoryLimitRequest>,
-    ) -> Result<Response<SetMemoryLimitResponse>, Status> {
-        self.set_memory_limit_rpc(request).await
-    }
-
-    async fn set_memory_weight(
-        &self,
-        request: Request<SetMemoryWeightRequest>,
-    ) -> Result<Response<SetMemoryWeightResponse>, Status> {
-        self.set_memory_weight_rpc(request).await
-    }
-
-    async fn set_tenant_in_flight(
-        &self,
-        request: Request<SetTenantInFlightRequest>,
-    ) -> Result<Response<SetTenantInFlightResponse>, Status> {
-        self.set_tenant_in_flight_rpc(request).await
-    }
-
-    async fn shrink_memory(
-        &self,
-        request: Request<ShrinkMemoryRequest>,
-    ) -> Result<Response<ShrinkMemoryResponse>, Status> {
-        self.shrink_memory_rpc(request).await
-    }
-
-    async fn set_disk_limit(
-        &self,
-        request: Request<SetDiskLimitRequest>,
-    ) -> Result<Response<SetDiskLimitResponse>, Status> {
-        self.set_disk_limit_rpc(request).await
-    }
-
-    async fn get_tenant_disk(
-        &self,
-        request: Request<GetTenantDiskRequest>,
-    ) -> Result<Response<GetTenantDiskResponse>, Status> {
-        self.get_tenant_disk_rpc(request).await
-    }
-
-    async fn set_disk_weight(
-        &self,
-        request: Request<SetDiskWeightRequest>,
-    ) -> Result<Response<SetDiskWeightResponse>, Status> {
-        self.set_disk_weight_rpc(request).await
-    }
-
-    async fn set_scoped_peers(
-        &self,
-        request: Request<SetScopedPeersRequest>,
-    ) -> Result<Response<SetPeersResponse>, Status> {
-        self.set_scoped_peers_rpc(request).await
-    }
-
-    async fn shred_cell(
-        &self,
-        request: Request<ShredCellRequest>,
-    ) -> Result<Response<ShredCellResponse>, Status> {
-        self.shred_cell_rpc(request).await
-    }
-
-    async fn forget_tenant_keys(
-        &self,
-        request: Request<ForgetTenantKeysRequest>,
-    ) -> Result<Response<ForgetTenantKeysResponse>, Status> {
-        self.forget_tenant_keys_rpc(request).await
-    }
-
-    async fn shred_tenant(
-        &self,
-        request: Request<ShredTenantRequest>,
-    ) -> Result<Response<ShredTenantResponse>, Status> {
-        self.shred_tenant_rpc(request).await
-    }
-
-    async fn reload_kms(
-        &self,
-        request: Request<ReloadKmsRequest>,
-    ) -> Result<Response<ReloadKmsResponse>, Status> {
-        self.reload_kms_rpc(request).await
-    }
-
-    async fn list_disks(
-        &self,
-        request: Request<ListDisksRequest>,
-    ) -> Result<Response<ListDisksResponse>, Status> {
-        self.list_disks_rpc(request).await
-    }
-
-    async fn set_disk_governance(
-        &self,
-        request: Request<SetDiskGovernanceRequest>,
-    ) -> Result<Response<SetDiskGovernanceResponse>, Status> {
-        self.set_disk_governance_rpc(request).await
-    }
-
-    async fn serve_vm_cells(
-        &self,
-        request: Request<tonic::Streaming<ServeVmCellsRequest>>,
-    ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
-        self.serve_vm_cells_rpc(request).await
-    }
-
-    async fn verify_disk_dax(
-        &self,
-        request: Request<VerifyDiskDaxRequest>,
-    ) -> Result<Response<VerifyDiskDaxResponse>, Status> {
-        self.verify_disk_dax_rpc(request).await
+boxed_service! {
+    impl Cladefsd for Control {
+        type ServeVmCellsStream = ServeVmCellsStream;
+
+        rpc create_cell(CreateCellRequest) -> CreateCellResponse = create_cell_rpc;
+        rpc import_image(ImportImageRequest) -> ImportImageResponse = import_image_rpc;
+        rpc import_memory(ImportMemoryRequest) -> ImportMemoryResponse = import_memory_rpc;
+        rpc fork_cell(ForkCellRequest) -> ForkCellResponse = fork_cell_rpc;
+        rpc warm_version(WarmVersionRequest) -> WarmVersionResponse = warm_version_rpc;
+        rpc serve9p(Serve9pRequest) -> Serve9pResponse = serve9p_rpc;
+        rpc stop9p(Stop9pRequest) -> Stop9pResponse = stop9p_rpc;
+        rpc list9p_exports(List9pExportsRequest) -> List9pExportsResponse = list9p_exports_rpc;
+        rpc serve_nfs(ServeNfsRequest) -> ServeNfsResponse = serve_nfs_rpc;
+        rpc stop_nfs(StopNfsRequest) -> StopNfsResponse = stop_nfs_rpc;
+        rpc list_nfs_exports(ListNfsExportsRequest)
+            -> ListNfsExportsResponse = list_nfs_exports_rpc;
+        rpc decommission_host(DecommissionHostRequest)
+            -> DecommissionHostResponse = decommission_host_rpc;
+        rpc list_ephemeral_hosts(ListEphemeralHostsRequest)
+            -> ListEphemeralHostsResponse = list_ephemeral_hosts_rpc;
+        rpc serve_memory(ServeMemoryRequest) -> ServeMemoryResponse = serve_memory_rpc;
+        rpc start_memory_post_copy(StartMemoryPostCopyRequest)
+            -> StartMemoryPostCopyResponse = start_memory_post_copy_rpc;
+        rpc serve_post_copy_memory(ServePostCopyMemoryRequest)
+            -> ServeMemoryResponse = serve_post_copy_memory_rpc;
+        rpc allow_cell_pre_copy(AllowCellPreCopyRequest)
+            -> AllowCellPreCopyResponse = allow_cell_pre_copy_rpc;
+        rpc cancel_cell_pre_copy(CancelCellPreCopyRequest)
+            -> CancelCellPreCopyResponse = cancel_cell_pre_copy_rpc;
+        rpc pre_copy_cell_handover(PreCopyCellHandoverRequest)
+            -> PreCopyCellHandoverResponse = pre_copy_cell_handover_rpc;
+        rpc quiesce_cell_handover(QuiesceCellHandoverRequest)
+            -> QuiesceCellHandoverResponse = quiesce_cell_handover_rpc;
+        rpc start_cell_handover(StartCellHandoverRequest)
+            -> StartCellHandoverResponse = start_cell_handover_rpc;
+        rpc receive_cell_handover(ReceiveCellHandoverRequest)
+            -> ReceiveCellHandoverResponse = receive_cell_handover_rpc;
+        rpc abort_cell_handover(AbortCellHandoverRequest)
+            -> AbortCellHandoverResponse = abort_cell_handover_rpc;
+        rpc finish_vm_migration(FinishVmMigrationRequest)
+            -> FinishVmMigrationResponse = finish_vm_migration_rpc;
+        rpc finish_host_migration(FinishHostMigrationRequest)
+            -> FinishHostMigrationResponse = finish_host_migration_rpc;
+        rpc wait_memory_post_copy(WaitMemoryPostCopyRequest)
+            -> WaitMemoryPostCopyResponse = wait_memory_post_copy_rpc;
+        rpc end_memory_post_copy(EndMemoryPostCopyRequest)
+            -> EndMemoryPostCopyResponse = end_memory_post_copy_rpc;
+        rpc delete_cell(DeleteCellRequest) -> DeleteCellResponse = delete_cell_rpc;
+        rpc drop_cell(DropCellRequest) -> DropCellResponse = drop_cell_rpc;
+        rpc resize_cell(ResizeCellRequest) -> ResizeCellResponse = resize_cell_rpc;
+        rpc place_cell(PlaceCellRequest) -> PlaceCellResponse = place_cell_rpc;
+        rpc make_public(MakePublicRequest) -> MakePublicResponse = make_public_rpc;
+        rpc make_version(MakeVersionRequest) -> MakeVersionResponse = make_version_rpc;
+        rpc list_versions(ListVersionsRequest) -> ListVersionsResponse = list_versions_rpc;
+        rpc drop_versions(DropVersionsRequest) -> DropVersionsResponse = drop_versions_rpc;
+        rpc share_version(ShareVersionRequest) -> ShareVersionResponse = share_version_rpc;
+        rpc sync_cell(SyncCellRequest) -> SyncCellResponse = sync_cell_rpc;
+        rpc stat_cell(StatCellRequest) -> StatCellResponse = stat_cell_rpc;
+        rpc get_cell_disk_usage(GetCellDiskUsageRequest)
+            -> GetCellDiskUsageResponse = get_cell_disk_usage_rpc;
+        rpc list_cells(ListCellsRequest) -> ListCellsResponse = list_cells_rpc;
+        rpc get_counters(GetCountersRequest) -> GetCountersResponse = get_counters_rpc;
+        rpc get_stats(GetStatsRequest) -> GetStatsResponse = get_stats_rpc;
+        rpc grant(GrantRequest) -> GrantResponse = grant_rpc;
+        rpc revoke(RevokeRequest) -> RevokeResponse = revoke_rpc;
+        rpc set_memory_limit(SetMemoryLimitRequest)
+            -> SetMemoryLimitResponse = set_memory_limit_rpc;
+        rpc set_memory_weight(SetMemoryWeightRequest)
+            -> SetMemoryWeightResponse = set_memory_weight_rpc;
+        rpc set_tenant_in_flight(SetTenantInFlightRequest)
+            -> SetTenantInFlightResponse = set_tenant_in_flight_rpc;
+        rpc shrink_memory(ShrinkMemoryRequest) -> ShrinkMemoryResponse = shrink_memory_rpc;
+        rpc set_disk_limit(SetDiskLimitRequest) -> SetDiskLimitResponse = set_disk_limit_rpc;
+        rpc get_tenant_disk(GetTenantDiskRequest) -> GetTenantDiskResponse = get_tenant_disk_rpc;
+        rpc set_disk_weight(SetDiskWeightRequest) -> SetDiskWeightResponse = set_disk_weight_rpc;
+        rpc set_scoped_peers(SetScopedPeersRequest) -> SetPeersResponse = set_scoped_peers_rpc;
+        rpc shred_cell(ShredCellRequest) -> ShredCellResponse = shred_cell_rpc;
+        rpc forget_tenant_keys(ForgetTenantKeysRequest)
+            -> ForgetTenantKeysResponse = forget_tenant_keys_rpc;
+        rpc shred_tenant(ShredTenantRequest) -> ShredTenantResponse = shred_tenant_rpc;
+        rpc reload_kms(ReloadKmsRequest) -> ReloadKmsResponse = reload_kms_rpc;
+        rpc list_disks(ListDisksRequest) -> ListDisksResponse = list_disks_rpc;
+        rpc set_disk_governance(SetDiskGovernanceRequest)
+            -> SetDiskGovernanceResponse = set_disk_governance_rpc;
+        rpc serve_vm_cells(tonic::Streaming<ServeVmCellsRequest>)
+            -> ServeVmCellsStream = serve_vm_cells_rpc;
+        rpc verify_disk_dax(VerifyDiskDaxRequest) -> VerifyDiskDaxResponse = verify_disk_dax_rpc;
     }
 }

@@ -336,10 +336,7 @@ async fn check_placement(bucket: &ObjectBucket, m: &Member, moved: bool) {
     let expected = if moved {
         assert!(matches!(source, Err(Error::Fenced)), "source can count {}", m.cell);
         target.unwrap();
-        assert!(matches!(
-            head::check_takeable(m.cell, &h, before.token, None, false),
-            Err(Error::Stale)
-        ));
+        assert!(matches!(head::check_takeable(m.cell, &h, before.token, None), Err(Error::Stale)));
         (before.epoch + 1, m.target.holder, m.target.token, Some(m.target.copy))
     } else {
         source.unwrap();
@@ -533,8 +530,6 @@ async fn a_restarted_destination_needs_a_fresh_ticket() {
 /// the destination until the source has disappeared.
 #[madsim::test]
 async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
-    use cladefs::cladefsd::control::proto::HandOverEphemeralCellRequest;
-
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
@@ -552,7 +547,7 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
         })
     };
     write(1).await.unwrap();
-    manager.spawn(async move { migrating(1, 2, child).await.unwrap() }).await.unwrap();
+    let moving = manager.spawn(migrating(1, 2, child)).await.unwrap().unwrap();
     write(2).await.unwrap();
     let (source, key) = nodes[0]
         .spawn(async {
@@ -562,22 +557,7 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
         })
         .await
         .unwrap();
-    manager
-        .spawn(async move {
-            calling(1, || async move {
-                connect(1)
-                    .await
-                    .hand_over_ephemeral_cell(HandOverEphemeralCellRequest {
-                        tenant: 0,
-                        cell: child,
-                    })
-                    .await
-            })
-            .await
-            .unwrap();
-        })
-        .await
-        .unwrap();
+    manager.spawn(handed_over((1, 2), moving)).await.unwrap().unwrap();
     let bytes = nodes[1].spawn(drain(key.clone(), false)).await.unwrap();
     nodes[0]
         .spawn(async move {
@@ -2469,19 +2449,16 @@ async fn an_abort_misses_no_offer_of_a_disk_that_comes_back_beside_it() {
 
 /// A cell that came back to the host it left, which has the directory of its first offer still. That
 /// spent offer hides nothing from an abort: the late one of its own plan says that the cell is here,
-/// and one of whatever is under way finds the offer that stands, and ends it.
+/// and one of the plan that offered it anew finds the offer that stands, and ends it.
 #[madsim::test]
 async fn a_spent_offer_hides_neither_the_cell_nor_its_next_offer() {
-    use cladefs::cladefsd::control::proto::{
-        AbortCellHandoverRequest, AbortEphemeralMigrationRequest,
-    };
+    use cladefs::cladefsd::control::proto::AbortCellHandoverRequest;
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
     for offered_again in [false, true] {
         let (there, written) = written_plan(&nodes, &mgr, &[true], FsyncLevel::Ordered).await;
-        let cell = written[0].id().id;
         let mut back = there.clone();
         back.secret[0] ^= 1;
         let HandoverCell { source_incarnation, target_incarnation, .. } = &mut back.cells[0];
@@ -2494,10 +2471,9 @@ async fn a_spent_offer_hides_neither_the_cell_nor_its_next_offer() {
             let offered = start_at(2, back, vec![]).await;
             receive_cells_at(1, offered).await.unwrap();
             if offered_again {
-                let offered = start(again, vec![]).await;
-                let request = AbortEphemeralMigrationRequest { tenant: 0, cell };
-                let ended = connect(1).await.abort_ephemeral_migration(request).await.unwrap_err();
-                assert!(ended.message().contains("EAGAIN"), "not taken back: {ended}");
+                let offered = start(again.clone(), vec![]).await;
+                let request = AbortCellHandoverRequest { plan: Some(again) };
+                connect(1).await.abort_cell_handover(request).await.expect("not taken back");
                 let late = receive_cells(offered).await.unwrap_err();
                 assert!(late.message().contains("ended before its move"), "{late}");
             } else {
@@ -2512,72 +2488,6 @@ async fn a_spent_offer_hides_neither_the_cell_nor_its_next_offer() {
             cell.check(&nodes[0]).await;
         }
     }
-}
-
-/// A call to migrate a cell is held up with the directory it found, while the cell leaves and comes
-/// back in another, and migrates from there. The late call begins nothing, and that migration is
-/// known still: its hand-over, refused once as a guest had the cell, moves it when asked again.
-#[madsim::test]
-async fn a_late_migration_of_a_cell_that_came_back_ends_no_other() {
-    use cladefs::cladefsd::migration::TargetFault;
-    let (bucket, gate) = world();
-    gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
-    let mgr = manager();
-    let (there, written) = written_plan(&nodes, &mgr, &[true], FsyncLevel::Ordered).await;
-    let id = written[0].id();
-    arm(&nodes[0], Some(TargetFault::MigrationAsked)).await;
-    let late = mgr.spawn(migrating(1, 2, id.id));
-    held(&nodes[0], 1).await;
-    let mut back = there.clone();
-    back.secret[0] ^= 1;
-    let HandoverCell { source_incarnation, target_incarnation, .. } = &mut back.cells[0];
-    std::mem::swap(source_incarnation, target_incarnation);
-    mgr.spawn(async move {
-        receive_cells(start(there, vec![]).await).await.unwrap();
-        receive_cells_at(1, start_at(2, back, vec![]).await).await.unwrap();
-        migrating(1, 2, id.id).await.unwrap();
-    })
-    .await
-    .unwrap();
-    let opened = nodes[0].spawn(async move {
-        let g = guest().await;
-        g.open_cell(id).await.unwrap();
-        g
-    });
-    let g = opened.await.unwrap();
-    assert_eq!(mgr.spawn(handed_over(id.id)).await.unwrap(), Err(Some(cladefs::Errno::EBUSY)));
-    arm(&nodes[0], None).await;
-    late.await.unwrap().expect_err("a second migration of the cell began");
-    nodes[0].spawn(async move { g.close() }).await.unwrap();
-    mgr.spawn(handed_over(id.id)).await.unwrap().expect("its migration was forgotten");
-    written[0].check(&nodes[1]).await;
-}
-
-/// Two calls hand one migration over, and the first is held up before it offers the cell. The target
-/// refuses the second, which answers `EAGAIN`: the cell is the source's, and migrates elsewhere. The
-/// first moves it no more.
-#[madsim::test]
-async fn a_hand_over_beside_a_refused_one_moves_nothing_after_it() {
-    use cladefs::{Errno, cladefsd::migration::TargetFault};
-    let (bucket, gate) = world();
-    gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3));
-    let mgr = manager();
-    let (_, written) = written_plan(&nodes, &mgr, &[true], FsyncLevel::Ordered).await;
-    let cell = written[0].id().id;
-    mgr.spawn(migrating(1, 2, cell)).await.unwrap().unwrap();
-    arm(&nodes[0], Some(TargetFault::HandOverAsked)).await;
-    let first = mgr.spawn(handed_over(cell));
-    held(&nodes[0], 1).await;
-    arm(&nodes[1], Some(TargetFault::Refuses(Errno::ESTALE))).await;
-    assert_eq!(mgr.spawn(handed_over(cell)).await.unwrap(), Err(Some(Errno::EAGAIN)));
-    arm(&nodes[1], None).await;
-    mgr.spawn(migrating(1, 3, cell)).await.unwrap().unwrap();
-    arm(&nodes[0], None).await;
-    first.await.unwrap().expect_err("it moved the cell after it was said to stay");
-    mgr.spawn(handed_over(cell)).await.unwrap().expect("its other migration goes on");
-    written[0].check(&nodes[2]).await;
 }
 
 /// The cells of a plan move each on its own: something else writes one's head with all of them

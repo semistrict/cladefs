@@ -1153,29 +1153,6 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         }
     }
 
-    /// Transfers this writer hold in-place to an exclusive daemon hold without releasing the path
-    /// in the cell table (review 541 #3502). Any open cell under the writer transitions into
-    /// `Open::Closing` until its `SaysClosed` callback fires, while competing openers continue to
-    /// see the path as held throughout.
-    pub fn to_daemon(&self) -> Result<(), Errno> {
-        let mut inner = self.table.inner.lock().unwrap();
-        let entry = inner.entries.get_mut(&self.key).ok_or(Errno::EIO)?;
-        match std::mem::replace(entry, Entry::Daemon(Open::Nothing)) {
-            writer @ Entry::Writer { .. } => {
-                *entry = Entry::Daemon(writer.into_open());
-                Ok(())
-            }
-            Entry::Daemon(open) => {
-                *entry = Entry::Daemon(open);
-                Ok(())
-            }
-            other => {
-                *entry = other;
-                Err(Errno::EBUSY)
-            }
-        }
-    }
-
     /// Claim exclusive use without acquiring another reference to a closing
     /// cell (board 17165). A live shared cell has no closing notification.
     pub async fn alone(self, wait: Duration) -> Result<AloneHold<C, S, P>, Errno> {
@@ -1271,23 +1248,7 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         }
     }
 
-    /// Transfers this exclusive daemon hold in-place back to a writer hold for `connection`
-    /// without releasing the path in the cell table (review 541 #3502). Refused with `EBUSY` if
-    /// something is still open under the hold.
-    pub fn to_writer(&self, connection: Weak<C>) -> Result<(), Errno> {
-        let mut inner = self.table.inner.lock().unwrap();
-        let entry = inner.entries.get_mut(&self.key).ok_or(Errno::EIO)?;
-        match entry {
-            Entry::Daemon(open) if open.is_closed() => {
-                *entry = Entry::Writer { connection, cell: Weak::new(), wanted: None };
-                Ok(())
-            }
-            _ => Err(Errno::EBUSY),
-        }
-    }
-
-    /// Wakes tasks waiting on this key (e.g. a concurrent `ForkCell` waiting on an
-    /// `Entry::Daemon` hold after it transitioned in-place to an `Entry::Writer` and installed its
+    /// Wakes tasks waiting on this key (e.g. a concurrent `ForkCell`, once this hold installed its
     /// `OpenCell`; review 550 #3559).
     pub fn wake_waiters(&self) {
         self.table.inner.lock().unwrap().wake(&self.key);
@@ -2964,98 +2925,6 @@ mod tests {
                 .expect("hold_async did not cancel after caller dropped")
                 .unwrap();
             assert_eq!(outcome, Err(Errno::ECONNABORTED));
-        });
-    }
-
-    /// review 541 #3502: transferring a writer hold in-place via `to_daemon` ->
-    /// `wait_closed_async` -> `to_writer` keeps the path continuously held with zero gap for
-    /// competing openers.
-    #[test]
-    fn hold_transfer_to_daemon_and_back_to_writer_leaves_zero_gap() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let table = Table::new();
-        let key = Path::new("cell");
-        let w1 = connection(false);
-        let (hold, _) = write(&table, key, &w1).unwrap();
-        let cell = Arc::new("open-cell");
-        hold.open(&cell).unwrap();
-
-        // Transfer writer hold -> daemon hold in-place while `cell` is still closing.
-        hold.to_daemon().unwrap();
-        let w2 = connection(false);
-        assert_eq!(
-            runtime.block_on(table.hold_to_write(key, Arc::downgrade(&w2), Duration::ZERO)).err(),
-            Some(Errno::EBUSY),
-            "competing writer must observe EBUSY while daemon hold is active"
-        );
-        assert!(table.try_hold(key).is_none(), "competing daemon hold must fail");
-        assert_eq!(
-            hold.to_writer(Arc::downgrade(&w2)),
-            Err(Errno::EBUSY),
-            "to_writer must wait until the closing cell reports closed"
-        );
-
-        // Once the closing cell reports closed, `wait_closed_async` and `to_writer` succeed while
-        // competing openers still cannot steal the path.
-        table.closed(key);
-        runtime.block_on(hold.wait_closed_async(Duration::from_secs(1))).unwrap();
-        assert_eq!(
-            runtime.block_on(table.hold_to_write(key, Arc::downgrade(&w2), Duration::ZERO)).err(),
-            Some(Errno::EBUSY)
-        );
-        let w3 = connection(false);
-        hold.to_writer(Arc::downgrade(&w3)).unwrap();
-        assert_eq!(
-            runtime.block_on(table.hold_to_write(key, Arc::downgrade(&w2), Duration::ZERO)).err(),
-            Some(Errno::EBUSY)
-        );
-        drop(cell);
-        drop(hold);
-        assert!(write(&table, key, &w2).is_ok());
-    }
-
-    /// review 550 #3559: a concurrent `writer_or_hold_async` (e.g. `ForkCell`) waiting on an
-    /// `Entry::Daemon` hold wakes immediately once the hold transitions in-place to `Entry::Writer`,
-    /// installs its `OpenCell`, and calls `wake_waiters`.
-    #[test]
-    fn hold_to_writer_wake_waiters_unblocks_fork_immediately() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        runtime.block_on(async {
-            let table = Arc::new(Table::new());
-            let key = PathBuf::from("cell");
-            let w1 = connection(false);
-            let (hold, _) = write(&table, &key, &w1).unwrap();
-            let cell1 = Arc::new("open-cell-1");
-            hold.open(&cell1).unwrap();
-            hold.to_daemon().unwrap();
-            table.closed(&key);
-            hold.wait_closed_async(Duration::from_secs(1)).await.unwrap();
-
-            let waiter_table = Arc::clone(&table);
-            let waiter_key = key.clone();
-            let waiter = tokio::spawn(async move {
-                waiter_table.writer_or_hold_async(&waiter_key, Duration::from_secs(30)).await
-            });
-            tokio::task::yield_now().await;
-
-            let w2 = connection(false);
-            let cell2 = Arc::new("open-cell-2");
-            hold.to_writer(Arc::downgrade(&w2)).unwrap();
-            hold.open(&cell2).unwrap();
-            hold.wake_waiters();
-
-            let got = tokio::time::timeout(Duration::from_secs(2), waiter)
-                .await
-                .expect("writer_or_hold_async must wake immediately after wake_waiters")
-                .unwrap()
-                .unwrap();
-            match got {
-                Holding::Writer(writer) => assert!(Arc::ptr_eq(&writer, &w2)),
-                Holding::Held(_) => panic!("expected Holding::Writer after to_writer"),
-            }
-            drop(cell1);
-            drop(cell2);
-            drop(hold);
         });
     }
 }

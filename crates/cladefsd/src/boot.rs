@@ -130,8 +130,7 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
-/// The longest a booting daemon waits for its BUGGIFY's late start: past the 1.5 s a migration's
-/// prepares to it take to give up (`migration::PREPARE_TRIES`). Every boot may wait it, a boot
+/// The longest a booting daemon waits for its BUGGIFY's late start. Every boot may wait it, a boot
 /// started again after a failed one too, so that a try of a host whose boot fails costs up to 15 s
 /// (madsim's 1 to 10 s restart, then this): four tries fit in the minute a madsim test gives a
 /// host's control API to answer (`STARTED_WITHIN`), against six without it.
@@ -148,7 +147,7 @@ pub(super) async fn boot_embedded_with_vars(
     let under_way = UnderWay(&daemon.boot);
     // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
     // disk mount starts one host's process after its peers', so that a peer names it, and a
-    // manager asks of it, before it serves: a migration to it answered `ENOTCONN` meanwhile.
+    // manager asks of it, before it serves: a hand-over to it is refused meanwhile.
     if bucket_cell::buggify!(0.5) {
         bucket_cell::buggify::hold(LATE_BOOT_HOLD).await;
     }
@@ -505,6 +504,7 @@ pub(super) async fn boot_embedded_with_vars(
         if let Some(peers) = prepared_peers {
             peers.serve().map_err(anyhow::Error::msg)?;
         }
+        crate::migration::target::start_reaping_on(daemon)?;
 
         let polled = config.daemon.events_poll_ms.map(Duration::from_millis);
         crate::events::start_on(daemon, polled)?;
@@ -514,7 +514,6 @@ pub(super) async fn boot_embedded_with_vars(
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);
         }
         crate::unattended::start(daemon)?;
-        crate::migration::target::start_reaping(daemon)?;
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {

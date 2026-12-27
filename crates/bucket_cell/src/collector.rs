@@ -598,7 +598,7 @@ impl Collector {
             listed.stale.into_iter().filter(|key| key.starts_with(&origin_prefix)).collect();
         let objects_at: BTreeMap<String, Meta> =
             listed.objects.into_iter().filter(|(key, _)| key.starts_with(&origin_prefix)).collect();
-        // Under `clones_record_first`, every live fork or promotion writes the child's head before
+        // Under `clones_record_first`, every live fork writes the child's head before
         // `<parent>/refs/<at>/<child>`. An unmarked fork reference whose child has no head at all
         // (or names a different origin) has no child pass to retire it (review 1468).
         if rules().clones_record_first {
@@ -992,12 +992,11 @@ async fn survey(
     let deferred = deferred.or_else(|| live.deferred.take());
     // What a pass listing the cell as it did decides as it did, unless it went by more than the
     // cell: a version of another cell's record, a version's cell's head read for a clone being
-    // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
+    // made, or a host's decommissioning tombstone for an ephemeral cell's head
     // (board 15005, review 236 findings 1218-1219).
     let forking_elsewhere = record.as_ref().is_some_and(|record| {
         !record.deleted()
             && (forked_from(record).is_some_and(|from| from != cell)
-                || record.promoting.is_some()
                 || record.ephemeral_owner.is_some())
     });
     // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
@@ -1053,7 +1052,7 @@ async fn read_pass(
     }
     // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
     // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
-    // before: a staged promotion given up on is a terminal cell's. Without the rule, the pass
+    // before: an ephemeral cell given up on is a terminal one. Without the rule, the pass
     // goes on by the newest state, keeping the cell's extents of their own alone, by rule
     // `trusted_cleanup`.
     if record.as_ref().is_some_and(Head::mid_take) {
@@ -1292,10 +1291,9 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
 }
 
 /// Gives up on `cell`, its head `record`, if it is:
-/// - an ephemeral or unpromoted-promotion cell (`head.ephemeral_owner` or `head.promoting` with
-///   `end == 0`) once the incarnation `<child>head` names is decommissioned, using a conditional
-///   CAS against the pre-check head version so no concurrent hand-over or promotion can be
-///   clobbered; or
+/// - an ephemeral cell, once the incarnation `<child>head` names is decommissioned, using a
+///   conditional CAS against the pre-check head version so no concurrent hand-over can be
+///   clobbered, and only if no state of it landed meanwhile; or
 /// - a fork being made of a version that is gone, which it says is deleted then, or made, if that
 ///   came first ([`lifecycle::abandon`]); without `writes`, takes it as deleted, writing nothing
 ///   (TASK-476).
@@ -1307,8 +1305,8 @@ async fn abandon(
     writes: Writes,
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
-    if let Some(owner_inc) = head.ephemeral_owner.or(head.promoting) {
-        if head.end == 0 && owner_inc != 0 {
+    if let Some(owner_inc) = head.ephemeral_owner {
+        if owner_inc != 0 {
             let is_dead = async |inc: u64| -> Result<bool, Error> {
                 if lifecycle::decommissioned(bucket, inc, cell).await? {
                     return Ok(true);
@@ -1322,6 +1320,13 @@ async fn abandon(
                 Ok(false)
             };
             if is_dead(owner_inc).await? {
+                // Read again now that its host writes nothing more: a build before, which promoted
+                // cells, may have made its first state since, all its data in the bucket, and a
+                // state's writing leaves the record's version as it was.
+                let now = read_pass_record(bucket, cell, None).await?;
+                if now.is_none_or(|(now, _)| now != *head) {
+                    return Err(Error::Left(Left::Reread));
+                }
                 let abandoned = match writes {
                     Writes::Some => {
                         let version = record_version.ok_or(Error::Left(Left::Reread))?;
@@ -1521,7 +1526,7 @@ async fn confirm_stale_reader_pins(
 /// Only for origins where `objects` (from `first_listing`) saw an expired `ReaderPin`, freshly
 /// lists `<C>refs/<at>/reader-pins/` after `self.read()` so a pin that was refreshed is never
 /// reaped. Never flat-lists `<C>refs/<at>/`: while a stale pin still sits under `<C>refs/<at>/`,
-/// no flat listing can prove no migrating ephemeral cell or promoting fork shares `<at>/`. Instead,
+/// no flat listing can prove no migrating ephemeral cell shares `<at>/`. Instead,
 /// this pass reaps the confirmed-stale pin(s) while retaining `(cell, at)` in `active`, and the
 /// next pass's delimiter listing of `<C>refs/` reclaims the origin once `<at>/` is empty. Returns:
 /// - the origins kept active for this pass (`raw_referenced` unchanged);
@@ -1559,7 +1564,7 @@ async fn active_referenced(
                 }
             }
             // Only list the narrow `reader-pins/` subprefix (never `<C>refs/<at>/`) so we confirm
-            // pin expiry without relying on a flat listing across migrating/promoting keepers.
+            // pin expiry without relying on a flat listing across migrating keepers.
             let fresh = bucket::list(bucket, &layout::reader_pins(cell, at)).await?;
             let mut fresh_keys = BTreeSet::new();
             for meta in fresh {
@@ -1759,7 +1764,7 @@ async fn keep_referred(
 /// cladefs: whether `<parent>/refs/<at>/` still has any keeper prefix (or `<parent>/refs/` has an
 /// unrecognized entry) when `(parent, at)`'s state is lost (board 17158, board 18894). Consults
 /// the delimiter listing via [`crate::refs::list`] rather than flat-listing `<parent>/refs/<at>/`,
-/// failing closed while `<at>/` is non-empty so a migrating or promoting keeper across pages can
+/// failing closed while `<at>/` is non-empty so a migrating keeper across pages can
 /// never be missed.
 async fn needing(
     bucket: &impl Bucket,

@@ -31,7 +31,6 @@ cladefs_rust_library(
         "//guest/tests/macros",
     ],
     deps = _BASE_DEPS + [
-        "//crates/base32_id",
         "//crates/bucket_cell:bucket_cell_testing",
         "//crates/cladefs:cladefs_testing",
         "//crates/extent_frame:extent_frame_testing",

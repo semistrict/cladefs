@@ -61,12 +61,14 @@ pub enum StaleAsk {
     TakeBackOldToken,
 }
 
-/// Persistent cell handover actions (`AllowCellPreCopy`, `PreCopyCellHandover`,
+/// Actions of a cell's handover, of either kind (`AllowCellPreCopy`, `PreCopyCellHandover`,
 /// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `AbortCellHandover`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandoverAction {
     PreCopyAndCommit,
     PreCopyAndCancel,
+    /// Its caller goes away with the live copy made, and never ends it.
+    PreCopyAndLeave,
     CommitWithoutPreCopy,
     StartAndAbort,
 }
@@ -265,37 +267,12 @@ pub enum Op {
         cell_idx: u8,
     },
 
-    // --- Ephemeral live migration, promotion, & host decommission ---
-    MigrateEphemeral {
-        cell_idx: u8,
-        target_host: u8,
-    },
-    /// Of a cell that isn't being migrated, its migration to `target_host` first.
-    HandOverEphemeral {
-        cell_idx: u8,
-        target_host: u8,
-        beside: Beside,
-    },
-    /// Of a cell that isn't being migrated, asked of `on_host`.
-    AbortEphemeralMigration {
-        cell_idx: u8,
-        on_host: u8,
-        try_handover_first: bool,
-    },
-    PrepareEphemeralPromotion {
-        cell_idx: u8,
-    },
-    PromoteEphemeral {
-        cell_idx: u8,
-    },
-    AbortEphemeralPromotion {
-        cell_idx: u8,
-    },
+    // --- Host decommission ---
     DecommissionHost {
         inc_idx: u8,
     },
 
-    // --- Persistent cell handover (pre-copy / quiesce / receive / abort) ---
+    // --- Handover of a cell of either kind (pre-copy / quiesce / receive / abort) ---
     HandoverCell {
         cell_idx: u8,
         target_host: u8,
@@ -399,7 +376,7 @@ pub enum Op {
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 53;
+    pub const VARIANT_COUNT: usize = 47;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -427,36 +404,30 @@ impl Op {
             Self::GuestWriteCommit { .. } => 20,
             Self::GuestFreeCommit { .. } => 21,
             Self::GuestReadVerify { .. } => 22,
-            Self::MigrateEphemeral { .. } => 23,
-            Self::HandOverEphemeral { .. } => 24,
-            Self::AbortEphemeralMigration { .. } => 25,
-            Self::PrepareEphemeralPromotion { .. } => 26,
-            Self::PromoteEphemeral { .. } => 27,
-            Self::AbortEphemeralPromotion { .. } => 28,
-            Self::DecommissionHost { .. } => 29,
-            Self::HandoverCell { .. } => 30,
-            Self::DrainHost { .. } => 31,
-            Self::DeclareWalLost { .. } => 32,
-            Self::SetPeers { .. } => 33,
-            Self::DiskGovernance { .. } => 34,
-            Self::GovernorPressure { .. } => 35,
-            Self::TenantControl { .. } => 36,
-            Self::InspectHost { .. } => 37,
-            Self::ShredCell { .. } => 38,
-            Self::ForgetTenantKeys { .. } => 39,
-            Self::CollectPass { .. } => 40,
-            Self::CheckReopenEquivalence { .. } => 41,
-            Self::CrashHost { .. } => 42,
-            Self::RestartHost { .. } => 43,
-            Self::PauseHost { .. } => 44,
-            Self::StaleManagerAsk { .. } => 45,
-            Self::RivalTake { .. } => 46,
-            Self::NetworkFault { .. } => 47,
-            Self::BucketFault { .. } => 48,
-            Self::DiskFault { .. } => 49,
-            Self::AdvanceTime { .. } => 50,
-            Self::RatchetBucket => 51,
-            Self::TakeDiskOut { .. } => 52,
+            Self::DecommissionHost { .. } => 23,
+            Self::HandoverCell { .. } => 24,
+            Self::DrainHost { .. } => 25,
+            Self::DeclareWalLost { .. } => 26,
+            Self::SetPeers { .. } => 27,
+            Self::DiskGovernance { .. } => 28,
+            Self::GovernorPressure { .. } => 29,
+            Self::TenantControl { .. } => 30,
+            Self::InspectHost { .. } => 31,
+            Self::ShredCell { .. } => 32,
+            Self::ForgetTenantKeys { .. } => 33,
+            Self::CollectPass { .. } => 34,
+            Self::CheckReopenEquivalence { .. } => 35,
+            Self::CrashHost { .. } => 36,
+            Self::RestartHost { .. } => 37,
+            Self::PauseHost { .. } => 38,
+            Self::StaleManagerAsk { .. } => 39,
+            Self::RivalTake { .. } => 40,
+            Self::NetworkFault { .. } => 41,
+            Self::BucketFault { .. } => 42,
+            Self::DiskFault { .. } => 43,
+            Self::AdvanceTime { .. } => 44,
+            Self::RatchetBucket => 45,
+            Self::TakeDiskOut { .. } => 46,
         }
     }
 
@@ -486,12 +457,6 @@ impl Op {
             Self::GuestWriteCommit { .. } => "GuestWriteCommit",
             Self::GuestFreeCommit { .. } => "GuestFreeCommit",
             Self::GuestReadVerify { .. } => "GuestReadVerify",
-            Self::MigrateEphemeral { .. } => "MigrateEphemeral",
-            Self::HandOverEphemeral { .. } => "HandOverEphemeral",
-            Self::AbortEphemeralMigration { .. } => "AbortEphemeralMigration",
-            Self::PrepareEphemeralPromotion { .. } => "PrepareEphemeralPromotion",
-            Self::PromoteEphemeral { .. } => "PromoteEphemeral",
-            Self::AbortEphemeralPromotion { .. } => "AbortEphemeralPromotion",
             Self::DecommissionHost { .. } => "DecommissionHost",
             Self::HandoverCell { .. } => "HandoverCell",
             Self::DrainHost { .. } => "DrainHost",

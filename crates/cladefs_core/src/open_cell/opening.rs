@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// The markers of a cell directory that nothing opens for its writes: closed for a hand-over, its
 /// cell offered to a target (whoever opens it withdraws the offer first), brought by one that isn't
-/// done, or being promoted (boards 11369, 14722, 14975).
+/// done, or left half promoted by a build before (boards 11369, 14722, 14975).
 const OPENED: &[&str] = &[cell_dir::OFFERED, cell_dir::STAGED, local_cell::PROMOTING_MARKER];
 
 /// Those of [`OPENED`] of one that nothing reads either.
@@ -31,6 +31,14 @@ const READ: &[&str] = &[cell_dir::STAGED, local_cell::PROMOTING_MARKER];
 async fn marked(path: &Path, markers: &[&str]) -> Result<bool, Error> {
     for marker in markers {
         if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
+            if *marker == local_cell::PROMOTING_MARKER {
+                log::warn!(
+                    "cladefs: not opening {}: a build before left it half promoted; its cell is in \
+                     the bucket once its head says it is persistent, and this copy is to be \
+                     dropped; else only deleting the cell is left",
+                    path.display()
+                );
+            }
             return Ok(true);
         }
     }

@@ -217,12 +217,11 @@ pub use cached::{CachedDir, CachedFile};
 #[cfg(any(test, feature = "unkept"))]
 pub use cell::UNKEPT_DEK;
 pub use cell::{
-    BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralDelta, EphemeralOpening, Info,
+    BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
-    NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
-    PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent,
-    TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
-    WriteCommitResult,
+    NoSpace, NotQuiescent, Opening, Options, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering,
+    Relocated, Relocating, SpentExtent, TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write,
+    WriteBehind, WriteCommitPhase, WriteCommitResult,
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,
@@ -250,10 +249,9 @@ pub use host::{
     host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
     host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
     left_unmade_with_ownership_on, live_meta_host, local_removed_despite_error, made_host_on,
-    mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, place,
-    place_host_local_on, place_host_local_with_hint_on, place_host_on, place_open_cell,
-    preserve_created_unmade_with_store_on, promote_host_dir_on, read_promote_prepared_token_on,
-    remove_cell_dir_on, remove_dir_all_on, remove_empty_cell_dir_on, remove_left_dir_on,
+    mark_unmade_owned_head_on, place, place_host_local_on, place_host_local_with_hint_on,
+    place_host_on, place_open_cell, preserve_created_unmade_with_store_on, remove_cell_dir_on,
+    remove_dir_all_on, remove_empty_cell_dir_on, remove_left_dir_on,
     remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
     unmade_description_host, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
 };

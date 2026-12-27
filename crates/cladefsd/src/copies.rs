@@ -58,11 +58,6 @@ pub(crate) async fn naming(
     Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|head| live(head) && here(head)))
 }
 
-/// The incarnation `head` has its cell on the host of: none for a persistent cell's.
-pub(crate) fn owner(head: &Head) -> Option<u64> {
-    head.ephemeral_owner.or(head.promoting)
-}
-
 /// The directory of `cell` that its head names, if it is one of this daemon's: what a lookup asks
 /// for once a hand-over closed or brought one of them ([`crate::disks::Found::AskHead`]).
 pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathBuf>, Errno> {
@@ -80,7 +75,7 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
         None => {
             let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
             // It may be on a disk of this host's that is offline.
-            match pool.partial() && owner(&head).is_none_or(|owner| owner == here) {
+            match pool.partial() && head.ephemeral_owner.is_none_or(|owner| owner == here) {
                 true => Err(Errno::EIO),
                 false => Ok(None),
             }
@@ -112,9 +107,11 @@ pub(crate) async fn unmark(
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
     blocking(move || unmark_on(&local, &dir, marker)).await?;
     pool.set(cell, path, CopyState::Cell);
-    if marker == STAGED {
-        d.migrations.note_arrived();
-    }
+    let counts = &crate::migration::COUNTS;
+    crate::migration::count(
+        if marker == STAGED { &counts.moved_here } else { &counts.taken_back },
+        1,
+    );
     Ok(())
 }
 
@@ -190,7 +187,7 @@ enum Fate {
 fn winner(said: &Said, head: Option<&Head>) -> Option<u64> {
     let offered = said.offered.as_ref()?;
     match head.filter(|head| !head.deleted()) {
-        Some(head) => owner(head),
+        Some(head) => head.ephemeral_owner,
         None => Some(offered.target).filter(|&target| target != 0),
     }
 }
@@ -210,7 +207,7 @@ fn fate(copy: u64, said: &Said, head: Option<&Head>, winner_dead: bool) -> Fate 
     }
     // A persistent cell's old directory is for `DropCell`, but for one that never was the cell.
     let was_the_cell = said.offered.is_some() || said.staged.is_none();
-    if live.is_some_and(|head| owner(head).is_none()) && was_the_cell {
+    if live.is_some_and(|head| head.ephemeral_owner.is_none()) && was_the_cell {
         return Fate::Left;
     }
     // The winner's disk is taken for lost: this may be all there is of the cell.

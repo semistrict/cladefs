@@ -263,7 +263,6 @@ mod imp {
         ephemeral_files: usize,
         unmade: usize,
         promoting: usize,
-        promote_prepared: usize,
         offered: usize,
         staged: usize,
         store_deleted: usize,
@@ -274,8 +273,6 @@ mod imp {
         let has_store_deleted = dir.join("store.deleted").is_file();
         let has_unmade = dir.join("unmade").exists();
         let has_promoting = dir.join(local_cell::PROMOTING_MARKER).exists();
-        let has_promoted = dir.join(local_cell::PROMOTED_MARKER).exists();
-        let has_prepared = dir.join(local_cell::PROMOTE_PREPARED_MARKER).exists();
         let has_offered = dir.join(cell_dir::OFFERED).exists();
         let has_staged = dir.join(cell_dir::STAGED).exists();
 
@@ -283,8 +280,6 @@ mod imp {
             || has_store_deleted
             || has_unmade
             || has_promoting
-            || has_promoted
-            || has_prepared
             || has_offered
             || has_staged)
         {
@@ -297,9 +292,6 @@ mod imp {
         }
         if has_promoting {
             stats.promoting += 1;
-        }
-        if has_prepared {
-            stats.promote_prepared += 1;
         }
         if has_offered {
             stats.offered += 1;
@@ -318,31 +310,6 @@ mod imp {
                 "metadata_hygiene",
                 "METADATA_HYGIENE_CORRUPT",
                 &format!("cell directory {} contains both store and store.deleted", dir.display()),
-            );
-        }
-
-        // Invariant 2: `promoted` is only written after an already-made ephemeral cell completes
-        // `promote_dir`; it can never coexist with `unmade`.
-        if has_promoted && has_unmade {
-            audit_fail(
-                "metadata_hygiene",
-                "METADATA_HYGIENE_CORRUPT",
-                &format!("cell directory {} contains both promoted and unmade", dir.display()),
-            );
-        }
-
-        // Invariant 3: `promote_dir` atomically replaces `store` with `ephemeral: false` and syncs
-        // the directory BEFORE writing `PROMOTED_MARKER`. If `store` parses cleanly as ephemeral
-        // alongside `promoted`, promotion durability ordering was violated. (An unparseable `store`
-        // is ignored so intentional `tamper-file` tests cannot cause false positives.)
-        if has_promoted && has_store && matches!(local_cell::host_ephemeral(dir), Ok(true)) {
-            audit_fail(
-                "metadata_hygiene",
-                "METADATA_HYGIENE_CORRUPT",
-                &format!(
-                    "cell directory {} has promoted marker while store is still ephemeral",
-                    dir.display()
-                ),
             );
         }
     }
@@ -584,7 +551,7 @@ mod imp {
 
         println!(
             "HOST_AUDIT_OK pid={} fds={} drained_ms={} cells={} eph_files={} \
-             transient=(unmade={},promoting={},prepared={},offered={},staged={},deleted={})",
+             transient=(unmade={},promoting={},offered={},staged={},deleted={})",
             pid.map_or_else(|| "none".to_owned(), |p| p.to_string()),
             observed_fds.map_or_else(|| "none".to_owned(), |n| n.to_string()),
             drained_ms.map_or_else(|| "skip".to_owned(), |ms| ms.to_string()),
@@ -592,7 +559,6 @@ mod imp {
             stats.ephemeral_files,
             stats.unmade,
             stats.promoting,
-            stats.promote_prepared,
             stats.offered,
             stats.staged,
             stats.store_deleted,

@@ -340,69 +340,6 @@ impl Command {
                 );
             }
             Self::SetPeers { bucket: Some(_), .. } => unreachable!("served above"),
-            Self::Migrate { cell, peer } => {
-                let what = format!("migrating cell {cell} to {peer}");
-                let request =
-                    MigrateEphemeralCellRequest { peer, tenant: cell.tenant, cell: cell.id };
-                println!("migration {}", call!(what, migrate_ephemeral_cell, request).migration);
-            }
-            Self::HandOver { cell } => {
-                let request = HandOverEphemeralCellRequest { tenant: cell.tenant, cell: cell.id };
-                call!(format!("handing cell {cell} over"), hand_over_ephemeral_cell, request);
-            }
-            Self::WaitHandOver { cell, migration } => {
-                let request =
-                    WaitEphemeralHandOverRequest { tenant: cell.tenant, cell: cell.id, migration };
-                let ready = call!(
-                    format!("waiting for a hand-over of cell {cell}"),
-                    wait_ephemeral_hand_over,
-                    request
-                );
-                println!("migration {}", ready.migration);
-                println!("{}", cladefs::CellId { tenant: ready.tenant, id: ready.cell });
-            }
-            Self::AbortMigration { cell } => {
-                let request = AbortEphemeralMigrationRequest { tenant: cell.tenant, cell: cell.id };
-                call!(
-                    format!("aborting the migration of cell {cell}"),
-                    abort_ephemeral_migration,
-                    request
-                );
-            }
-            Self::PreparePromote { cell, token } => {
-                let request =
-                    PrepareEphemeralPromotionRequest { tenant: cell.tenant, cell: cell.id, token };
-                let prepared = call!(
-                    format!("preparing promotion of ephemeral cell {cell}"),
-                    prepare_ephemeral_promotion,
-                    request
-                );
-                println!("{}", cladefs::CellId { tenant: prepared.tenant, id: prepared.cell });
-            }
-            Self::Promote { cell, token } => {
-                let request =
-                    PromoteEphemeralCellRequest { tenant: cell.tenant, cell: cell.id, token };
-                let promoted = call!(
-                    format!("promoting ephemeral cell {cell} into bucket"),
-                    promote_ephemeral_cell,
-                    request
-                );
-                println!(
-                    "{} segments={} extents={} bytes={}",
-                    cladefs::CellId { tenant: promoted.tenant, id: promoted.cell },
-                    promoted.segments_uploaded,
-                    promoted.extents_uploaded,
-                    promoted.bytes_uploaded
-                );
-            }
-            Self::AbortPromote { cell } => {
-                let request = AbortEphemeralPromotionRequest { tenant: cell.tenant, cell: cell.id };
-                call!(
-                    format!("aborting promotion of ephemeral cell {cell}"),
-                    abort_ephemeral_promotion,
-                    request
-                );
-            }
             Self::MemoryLimit { tenant, bytes } => {
                 call!(
                     format!("limiting the memory of {}", whom(tenant, "every tenant")),
@@ -744,13 +681,6 @@ impl Command {
             Self::Cells { .. } => "the cells VM processes have open are",
             Self::Counters { .. } => "its counters are",
             Self::SetPeers { .. } => "its peers are",
-            Self::Migrate { .. }
-            | Self::HandOver { .. }
-            | Self::WaitHandOver { .. }
-            | Self::AbortMigration { .. } => "migrations are",
-            Self::PreparePromote { .. } | Self::Promote { .. } | Self::AbortPromote { .. } => {
-                "ephemeral promotions are"
-            }
             Self::MemoryLimit { .. }
             | Self::MemoryWeight { .. }
             | Self::InFlight { .. }

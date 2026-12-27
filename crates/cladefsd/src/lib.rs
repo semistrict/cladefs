@@ -174,7 +174,6 @@ pub mod post_copy;
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(crate) mod post_copy;
 pub mod process;
-pub mod promote;
 mod quota;
 mod reads;
 pub mod rewind_faults;

@@ -19,9 +19,7 @@
 
 #[cfg(not(madsim))]
 use crate::control;
-use crate::{
-    cells, disk, drain, governor, memory, migration, peers, pool, process, promote, server, stats,
-};
+use crate::{cells, disk, drain, governor, memory, migration, peers, pool, process, server, stats};
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::ObjectBucket;
 use std::future::Future;
@@ -252,8 +250,6 @@ pub struct Daemon {
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
-    /// Active ephemeral-to-bucket promotion state (board 14975).
-    pub(super) promotions: promote::State,
     /// cladefs: how far its boot is, which a drain waits for if its disks have cells.
     pub(crate) boot: crate::boot::Boot,
     /// cladefs: its task uploading the cells nobody has open.
@@ -263,9 +259,7 @@ pub struct Daemon {
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
     #[cfg(not(madsim))]
     pub(super) fuse: crate::fuse::State,
-    /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
-    /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
-    /// without killing its VM process.
+    /// Live `ServeMemory` backends keyed by canonical cell directory path.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(super) memory_backends: crate::memory_backend::LiveBackends,
     /// Simulated VMMs use the same exports without a userfaultfd listener.
@@ -360,7 +354,6 @@ const _: () = {
             peer_address,
             migration_idle,
             migrations,
-            promotions,
             boot,
             unattended,
             exports,
@@ -437,7 +430,6 @@ const _: () = {
         assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
-        assert_send_sync(promotions);
         assert_send_sync(boot);
         assert_send_sync(unattended);
         assert_send_sync(exports);
@@ -526,7 +518,6 @@ impl Daemon {
             peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
-            promotions: promote::State::new(),
             boot: crate::boot::Boot::new(),
             unattended: crate::unattended::State::new(),
             exports: crate::export::State::default(),

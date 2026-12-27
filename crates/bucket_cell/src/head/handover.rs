@@ -12,7 +12,7 @@
 //! to finish after.
 //!
 //! - **An offer is good for one move, of the record it was made of.** Any write of the record since
-//!   ends it: the move itself, a deletion, a promotion, a take, or the source's own
+//!   ends it: the move itself, a deletion, a take, or the source's own
 //!   ([`withdraw`]), which it makes before it opens the cell again.
 //! - **The record alone tells how it went.** A move changes the copy for good, whoever has the cell
 //!   next, so a host finds that the cell left it by the record not naming its directory.
@@ -73,8 +73,7 @@ impl Offer {
 /// Whom a hand-over gives a cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// The incarnation of the target's host, for an ephemeral cell or one being promoted; the
-    /// holder of its writer's taking, for a persistent one.
+    /// The incarnation of the target's host, for an ephemeral cell; the holder of its writer's taking, for a persistent one.
     pub holder: u64,
     /// The fencing token of the writer's placement: 0 for a cell of an incarnation's.
     pub token: u64,
@@ -85,11 +84,10 @@ pub struct Target {
 /// `head`, given to `target`.
 fn moved(head: &Head, target: Target) -> Result<Head, Error> {
     let next = Head { copy: Some(target.copy), ..head.clone() };
-    Ok(match (head.ephemeral_owner, head.promoting) {
-        (Some(_), _) => Head { ephemeral_owner: Some(target.holder), ..next },
-        (None, Some(_)) => Head { promoting: Some(target.holder), token: 0, ..next },
+    Ok(match head.ephemeral_owner {
+        Some(_) => Head { ephemeral_owner: Some(target.holder), ..next },
         // Its backup peer kept (`preserve_peer_on_take`), until the target uploads what it holds.
-        (None, None) => Head {
+        None => Head {
             epoch: head
                 .epoch
                 .checked_add(1)
@@ -106,7 +104,7 @@ fn moved(head: &Head, target: Target) -> Result<Head, Error> {
 /// lands only on the record the offer was made of. Returns the head as the move left it, whether
 /// this call landed it or one before did, its answer lost.
 ///
-/// [`Error::Stale`] if the offer ended first: the cell was moved, taken, withdrawn, promoted or
+/// [`Error::Stale`] if the offer ended first: the cell was moved, taken, withdrawn or
 /// deleted. [`Error::Decommissioned`] if the target's host was: its disk is taken for lost, so a
 /// cell given to it would be too. The target's directory must be synced before; it is no cell's
 /// until this lands.
@@ -126,7 +124,7 @@ pub async fn move_cell(
         if !offer.is_live(&head) {
             return Err(Error::Stale);
         }
-        if head.ephemeral_owner.or(head.promoting).is_some() && !checked {
+        if head.ephemeral_owner.is_some() && !checked {
             if incarnation_decommissioned(bucket, target.holder, cell, head.origin()).await? {
                 return Err(Error::Decommissioned(target.holder));
             }

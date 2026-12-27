@@ -12,7 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Ending, Migrating, Publicness, is_loss_error, says_wal_held};
+use super::model::{Ending, Publicness, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::left_over;
@@ -93,7 +93,7 @@ pub async fn cut_short_settled(cluster: &Cluster, told: &BTreeSet<CellId>) -> Cu
                 break;
             }
             // Board 19834: a marker emptied says not whether a persistent cell was made here.
-            let persistent = |head: &Head| head.ephemeral_owner.or(head.promoting).is_none();
+            let persistent = |head: &Head| head.ephemeral_owner.is_none();
             if emptied && head.as_ref().is_some_and(persistent) {
                 break;
             }
@@ -138,7 +138,6 @@ impl ExecCtx {
             Box::pin(self.verify_versions(idx)).await;
         }
 
-        self.end_migrations().await;
         self.verify_nothing_left_over().await;
         self.verify_cut_short_settled().await;
 
@@ -200,19 +199,6 @@ impl ExecCtx {
         self.observer().milestone("daemon_restarted_for_its_disk");
     }
 
-    /// Ends each ephemeral migration still under way, as its caller would who gives it up: its rounds
-    /// go on for as long as nobody does. A source started since knows of none. One whose start gave
-    /// no answer may be starting still, and is ended once it has.
-    async fn end_migrations(&mut self) {
-        for idx in 0..self.model.cells.len() {
-            let cell = &self.model.cells[idx];
-            if cell.deleted || cell.migrating() == Migrating::No {
-                continue;
-            }
-            assert!(self.abort_migration(idx, true).await, "a healed migration ends");
-        }
-    }
-
     /// Ends some of the hosts as a rolling update ends pods, one after another: drained, and their
     /// disks gone with them if they drained cleanly, new ones in their places. Before anything syncs
     /// the cells, or opens those that nobody opened since they moved: what the bucket lacks of them
@@ -226,17 +212,11 @@ impl ExecCtx {
         for idx in 0..self.model.cells.len() {
             assert!(self.settle(idx, true).await, "a healed hand-over is settled");
         }
-        self.settle_crashes().await;
-        let live = |ctx: &Self, of: &dyn Fn(&super::model::CellModel) -> bool| {
-            ctx.model.cells.iter().any(|cell| !cell.deleted && cell.is_ephemeral() && of(cell))
-        };
-        // Its other host would go on with a copy, or with none, of a cell this one loses.
-        if live(self, &|cell| cell.migrating() != Migrating::No) {
-            return;
-        }
         for h in 1..=self.host_count() {
             // An ephemeral cell goes with its host's disk, and would be read back no more.
-            if live(self, &|cell| cell.owner == h) || madsim::rand::random::<bool>() {
+            let mut cells = self.model.cells.iter().filter(|cell| !cell.deleted);
+            let has_ephemeral = cells.any(|cell| cell.is_ephemeral() && cell.owner == h);
+            if has_ephemeral || madsim::rand::random::<bool>() {
                 continue;
             }
             // One that can't upload all it has says so, healed or not: a cell's commits lost as it
@@ -315,15 +295,20 @@ impl ExecCtx {
 
     /// No host keeps what a making or a hand-over that failed left on its disks: healed, each clears
     /// it with no restart (board 19734).
-    async fn verify_nothing_left_over(&self) {
+    async fn verify_nothing_left_over(&mut self) {
         let healing = madsim::time::Instant::now();
         for h in 1..=self.host_count() {
             let node = Cluster::node_handle(self.cluster.host_node(h));
+            let mut kept = false;
             loop {
                 let left = left_over(&node).await.unwrap_or_else(|err| panic!("host {h}: {err}"));
                 if left.is_empty() {
+                    if kept && !self.cluster.config.peers {
+                        self.observer().milestone("final_leftover_swept_without_peers");
+                    }
                     break;
                 }
+                kept = true;
                 let waited = healing.elapsed();
                 assert!(waited < LEFT_WITHIN, "host {h}, healed, keeps {left:#?}");
                 madsim::time::sleep(AGAIN_AFTER).await;
@@ -380,17 +365,8 @@ impl ExecCtx {
             return;
         }
         self.close_open_guest_for_cell(self.model.cells[idx].cell).await;
-        // An ephemeral cell on its way to another host, or whose promotion is prepared or under way,
-        // is not deleted from under it: that is ended first.
+        // A cell on its way to another host is not deleted from under it: that is ended first.
         assert!(self.settle(idx, true).await, "a healed hand-over is settled");
-        self.settle_crashes().await;
-        if !self.model.cells[idx].deleted && self.model.cells[idx].is_ephemeral() {
-            assert!(self.abort_migration(idx, true).await, "a healed migration ends");
-            self.end_promotion(idx).await;
-            if let Some(Place::Persistent { token }) = self.place_of(idx).await {
-                self.note_promoted(idx, token);
-            }
-        }
         let cell = self.model.cells[idx].clone();
         if cell.deleted {
             if ending == Ending::Shred {
@@ -430,9 +406,6 @@ impl ExecCtx {
             if ending == Ending::Delete && fenced {
                 return self.observer().milestone("final_ending_fenced");
             }
-            if self.model.cells[idx].promotion_unfinished {
-                self.finish_promotion(idx).await;
-            }
             assert!(
                 healing.elapsed() < HEALED_WITHIN,
                 "{ending:?} answers not, healed ({refused}): {cell:?}"
@@ -455,12 +428,10 @@ impl ExecCtx {
     /// freed stays so, and it syncs, which leaves nothing in a Peer WAL.
     async fn verify_surviving_cell(&mut self, idx: usize) {
         assert!(self.settle(idx, true).await, "a healed hand-over is settled");
-        self.settle_crashes().await;
         if self.model.cells[idx].lost && !self.moved_after_all(idx).await {
             return;
         }
         if !self.model.cells[idx].deleted && self.model.cells[idx].is_ephemeral() {
-            // A promotion whose outcome was unknown may have made it a persistent one.
             self.verify_ephemeral_cell(idx).await;
         }
         let cell = self.model.cells[idx].clone();
@@ -509,15 +480,12 @@ impl ExecCtx {
     }
 
     /// Opens cell `idx` on its owner, trying a while: a kept instance closing, a lease a dead
-    /// writer's. One whose promotion landed unanswered opens once it is asked for again.
+    /// writer's.
     pub(super) async fn open_healed(&mut self, idx: usize) -> Result<Guest, Errno> {
         let healing = madsim::time::Instant::now();
         loop {
             match self.open_guest_on_cell(idx).await {
                 Ok(guest) => return Ok(guest),
-                Err(Errno::EBUSY) if self.model.cells[idx].promotion_unfinished => {
-                    self.finish_promotion(idx).await;
-                }
                 Err(errno) if healing.elapsed() > HEALED_WITHIN => return Err(errno),
                 Err(_) => madsim::time::sleep(AGAIN_AFTER).await,
             }
@@ -601,9 +569,10 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         loop {
             let token = self.model.alloc_token();
-            let refused = match self.take_or_place(idx, host, token, false).await {
+            let taken = self.take_or_place(idx, host, token, false).await;
+            let refused = match taken.map_err(|why| why.refused) {
                 Ok(()) => {
-                    self.model.cells[idx].taken(host, token);
+                    self.model.cells[idx].taken(host, token, false);
                     match self.open_guest_on_cell(idx).await {
                         Ok(guest) => return Ok(guest),
                         Err(Errno::EBUSY)
@@ -624,7 +593,7 @@ impl ExecCtx {
                             let cell = &mut self.model.cells[idx];
                             cell.maybe_dropped();
                             if made.is_ok() {
-                                cell.taken(host, token);
+                                cell.taken(host, token, false);
                             }
                             self.observer().milestone("final_public_copy_dropped");
                             format!("a public base, made again: {made:?}")

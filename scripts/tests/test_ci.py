@@ -205,7 +205,9 @@ class Ci(unittest.TestCase):
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
         self.assertTrue(linux_by_name["unit"]["skip_fuse"])
         latency = "//crates/cladefs:latency_budget_test"
-        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
+        # The guest cases compile on a PR that runs no guest job: they call the control API (#447).
+        guest_cases = "//guest/tests/test_cases:test_cases_host"
+        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... {guest_cases} -{latency}")
         self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
         self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
         self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
@@ -274,7 +276,8 @@ class Ci(unittest.TestCase):
         self.assertEqual(
             [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
              if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
-            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+            [("workspace", f"//crates/... {guest_cases} -{latency}", "workspace"),
+             ("RPC latency", latency, "latency")],
         )
         self.assertTrue(main_by_name["workspace"]["use_bazel"])
         self.assertFalse(main_by_name["workspace"]["skip_fuse"])

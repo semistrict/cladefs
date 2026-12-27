@@ -53,8 +53,11 @@ TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 # Board 17858: Bazel's exclusive tag serializes test actions but leaves the
 # measurement in the same VM after the whole suite and its disk traffic.
 LATENCY_TARGET = "//crates/cladefs:latency_budget_test"
+# The guest tests' host half, which the suite builds but doesn't run. It calls cladefsd's control
+# API: a pull request that changes only that API runs no job `guest`, and broke it unseen (#447).
+GUEST_CASES_TARGET = "//guest/tests/test_cases:test_cases_host"
 # One Bazel invocation shares dependency builds and saves one workspace archive.
-SUITE_TARGETS = f"//crates/... -{LATENCY_TARGET}"
+SUITE_TARGETS = f"//crates/... {GUEST_CASES_TARGET} -{LATENCY_TARGET}"
 
 # Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
