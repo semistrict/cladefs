@@ -112,7 +112,8 @@ PATTERNS = {
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
-        r"^(workers/|crates/gc_wasm/|tools/bazel/(wasm\.bzl|run_worker_check\.sh)$|"
+        # A storage version raised in crates/formats changes which buckets the collector takes.
+        r"^(workers/|crates/(gc_wasm|formats)/|tools/bazel/(wasm\.bzl|run_worker_check\.sh)$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "cocci": re.compile(
