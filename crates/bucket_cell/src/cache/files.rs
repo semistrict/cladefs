@@ -5,6 +5,7 @@
 //! Part cache directories, sparse files and superseding markers.
 
 use super::*;
+use crate::layout;
 
 /// Where the cache keeps its files under the directory it is given.
 pub(super) const FILES: &str = "cladefs-parts";
@@ -358,7 +359,8 @@ impl Files {
     }
 
     /// The object at `key` the file at `path` holds, if its tail, at its end, passes its checks:
-    /// its tail read, and where the file holds data, none of its parts.
+    /// its tail read, and where the file holds data, none of its parts. Of a bucket layout this
+    /// build doesn't read, it is none: the bucket has it converted since ([`crate::upgrade`]).
     pub(super) async fn found(&self, path: &Path, key: &str) -> io::Result<Option<Found>> {
         let file = opened(path, false).await?;
         let metadata = file.metadata().await?;
@@ -374,6 +376,9 @@ impl Files {
         let mut bytes = vec![0; (tail.end - tail.start) as usize];
         self.read_exact(&file, &mut bytes, tail.start).await?;
         let Ok(tail) = object::Tail::of(key, bytes) else { return Ok(None) };
+        if layout::check_version(tail.footer()).is_err() {
+            return Ok(None);
+        }
         let data = data(&file, size).await?;
         let stored = (0..).zip(&tail.parts.stored);
         let kept = stored.filter(|(_, stored)| holds(&data, stored.range())).map(|(part, _)| part);

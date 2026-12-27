@@ -3,7 +3,7 @@ id: doc-28
 title: 'Frozen formats: every later build reads every frozen version'
 type: specification
 created_date: '2026-11-23 12:00'
-updated_date: '2026-12-22 14:00'
+updated_date: '2026-12-24 12:00'
 ---
 # Frozen formats: every later build reads every frozen version
 
@@ -11,10 +11,18 @@ In production a bucket holds tenants' only copy of their disks, and an ephemeral
 None of it can be made again, so the formats that hold it are frozen (the user, 2026-11-23: "as this goes into production, we really need to finalize these formats ...
 so that we can no longer make backwards incompatible changes").
 
-## The baseline: 2026-12-22
+## The baseline: 2026-12-24
 
 cladefs was not in production yet on 2026-12-22, so the user had every version before that day's dropped, once (hotbed question 742).
-Each family's `oldest` is its version of that day, and the oldest storage version is 13.
+
+Two days later the user moved the baseline once more (hotbed question 744).
+Storage version 14 (bucket layout 46) has a cell's record name the one local directory that is the cell, and hands a cell over by one write of it.
+Reading 13 beside it would have kept the pending hand-overs it replaces.
+So 13 is dropped too, and a bucket of it is converted, once and in place, by `cladefsctl sweep-storage` (`bucket_cell::upgrade`, the one place that reads bucket layout 45), with every host and collector of it stopped.
+Its cases of layout 45 are in `crates/bucket_cell/testdata/layout-45`.
+The converter goes with the next storage version.
+
+Each family's `oldest` is its version of that day, and the oldest storage version is 14.
 An object of a dropped version is refused by name, as one of a newer build is.
 That a format is young, or that nothing uses it yet, is no reason to drop another.
 
@@ -24,14 +32,15 @@ Once a format is **frozen**:
 
 1. **Every later build reads every version of it from its frozen one on**, `oldest..=current`, and refuses any other by name (newer ones too: a rollback past a change is still refused).
 2. **A change is a new version, never an edit of an old one.**
-   The old version's decoder, and the types it decodes into, stay as they are for good; the new reader converts what it reads into the current types (e.g., `From<V45> for V46`).
+   The old version's decoder, and the types it decodes into, stay as they are for good; the new reader converts what it reads into the current types (e.g., `From<V46> for V47`).
    Or the change goes through an extension point the format already has (an unknown key kind, which the collector keeps; a field of the JSON whose readers keep what they don't know), which needs no version.
 3. **Nothing frozen is rewritten to convert it, new versions wait for the ratchet, and writing has a floor (the user, 2026-12-17).**
    Old versions are read as they are, for as long as they exist.
    A build writes `CURRENT_STORAGE` and `CURRENT_STORAGE - 1` (`formats::gates::OLDEST_WRITABLE_STORAGE`), keeping rolling upgrades and one-step rollbacks safe while old and new hosts run side by side, and refuses hard to write to any bucket ratcheted below `OLDEST_WRITABLE_STORAGE` (naming the bucket's level, the floor, and `cladefsctl ratchet`).
    When adding version `N+1`, the `N` writer stays and the `N-1` writer is deleted in the same change.
    A new bucket starts at the build's `CURRENT_STORAGE`.
-   A bucket whose `metadata.json` names, in `storage_versions`, a version this build doesn't read is opened with a warning (the user, 2026-12-22): new cells work, and each old object is refused as it is read.
+   A bucket at a version this build doesn't read is refused (`GateError::Unread`).
+   One past it whose `metadata.json` still names, in `storage_versions`, a version this build doesn't read is opened with a warning (the user, 2026-12-22): new cells work, and each old object is refused as it is read.
 4. **What proves it: a golden corpus.**
    Each frozen format keeps, in the repo, objects of every version it reads, written by the build that froze or changed it, and what each decodes to.
    Those files are append-only (`scripts/format-freeze.py`, in CI and the commit-msg hook): a change that stops reading one fails its test, and deleting or editing one fails the push.
@@ -45,7 +54,7 @@ What isn't frozen is refused unless it is this build's.
 | Class | Formats | Frozen? |
 |---|---|---|
 | Only copy, in the bucket | cell heads, collector leases, the bucket's identity and registry, references, retired marks, mirrors, pins, holds, the ephemeral index and tombstones (keys), checkpoints, segment and moves footers, marks, objectid blocks, read evidence; `metadata.json`; bucket events; WAL loss declarations; extent frames; KMS objects and wrapped keys of every backend; the key grammar | Yes |
-| Only copy, on a host's disk | cell directories (`store`, segments and their open logs, local checkpoints, ephemeral keys) and cladefs's records in them (ancestry, public marks, migration markers); ephemeral host directories; block devices' roots and nodes | Yes |
+| Only copy, on a host's disk | cell directories (`store`, segments and their open logs, local checkpoints, ephemeral keys) and cladefs's records in them (ancestry, public marks, hand-over records); ephemeral host directories; block devices' roots and nodes | Yes |
 | Only copy, inside a cell | block devices | Yes |
 | Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds); machine snapshots' metadata (`machined`) | Yes |
 | Wire across builds | the peer service (a rolling upgrade's hosts), the control and mount APIs (a VM manager upgraded apart) | Grows only, checked (`buf breaking` in CI, `go/compat.sh`) |
@@ -57,13 +66,13 @@ What isn't frozen is refused unless it is this build's.
 
 A family is the formats one writer writes together: the bucket's objects (`bucket_cell::layout`), a cell directory's files (`local_cell::layout`), an ephemeral host directory, a block device, extent frames, each KMS backend's.
 `formats/` has a directory for each.
-Each family has one version number: every object it writes says the version it was written in, and a type that didn't change between two versions decodes the same in both (`45.. => HeadV45`).
-A bump for a checkpoint's change doesn't darken a bucket's identity: the identity of 45 is still read.
+Each family has one version number: every object it writes says the version it was written in, and a type that didn't change between two versions decodes the same in both (`46.. => HeadV46`).
+A bump for a checkpoint's change doesn't darken a bucket's identity: the identity of 46 is still read.
 
 Each family declares itself once, in the `formats` crate's type:
 
 ```rust
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 45, 45);
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 46, 46);
 ```
 
 `oldest` is fixed when the family freezes and never rises; `current` only rises.
@@ -75,12 +84,12 @@ pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 45, 45
 `formats/<family>/<version>/` at the repo's root, for each version of `oldest..=current`:
 
 - `<case>.bin`: an object as that version's writer wrote it, made once by the build that froze or changed the family (`CLADEFS_FORMATS_WRITE=1` on its corpus test writes cases missing, never rewrites one);
-- `<case>.txt`: what it decodes into, as that version's type (`{:#?}` of `HeadV45`), which never changes, as `HeadV45` never does;
+- `<case>.txt`: what it decodes into, as that version's type (`{:#?}` of `HeadV46`), which never changes, as `HeadV46` never does;
 - `fingerprint`, for families bincode serializes: `formats::TypeFingerprint` of the version's types, so that editing a frozen type, or the current one without a new version, fails, where no case exercises what changed (an enum's variant).
   A JSON family's cases cover each variant instead, as JSON names what it holds.
 
 Each family's corpus test (`formats::golden::check`) asserts that every version of `oldest..=current` has a case, that each case decodes, by its version's decoder, into its `.txt`, and that the family's current reader reads it; and that the current version's cases are exactly what this build's writers write, byte for byte, so that a writer changing what it writes is a new version.
-A conversion (`From<V45> for V46`) has a test of its own over the old version's cases (`formats::golden::cases`): the corpus proves an old version is read, not what it is read as.
+A conversion (`From<V46> for V47`) has a test of its own over the old version's cases (`formats::golden::cases`): the corpus proves an old version is read, not what it is read as.
 The script refuses a push that changes or deletes any file under `formats/`, or raises a frozen family's `oldest`; the only way past it is a `Breaks-format:` line in the commit's message naming the hotbed question in which the user agreed to that break.
 
 ## What lets a format grow
@@ -89,7 +98,7 @@ A frozen format can grow only through what it can say, so every family, a new on
 
 - **Every object says its version**, before anything that depends on it is decoded: a head, a checkpoint, a segment's footer, a journal's record, a snapshot's device state.
 - **Versions are numbers**, never one digit of a magic, and are covered by the object's MAC where it has one.
-- **A field added is a new version**, but where a format's readers keep the fields they don't know and write them back: bucket metadata, WAL loss declarations and a record's hand-over, all JSON (AGENTS.md).
+- **A field added is a new version**, but where a format's readers keep the fields they don't know and write them back: bucket metadata and WAL loss declarations, both JSON (AGENTS.md).
   Reading past a field isn't enough: bucket events are protobuf, but an older build that publishes drops what it doesn't know.
 - **The peer service says each family's versions**, the range read and the one written, so that a member reads a writer's logs whenever it reads their versions.
 - **Numbers in keys and file names are base 32.**

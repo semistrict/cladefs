@@ -14,7 +14,7 @@ given its node's CPUs, and hotbed starts no more work on a node past 60% CPU pre
 more shards queue rather than crowd. The `hotbed` scale fills some 250 CPU-hours of them a night:
 
 - madsim: 20,000 seeds, 20 shards of one range (`scripts/madsim-seeds.py --shard`, so that the
-  regression seeds, `cold_base` and the rule searches run once). A seed's 107 tests took 23 vCPU-s
+  regression seeds, `cold_base`, the corpus and the rule searches run once). A seed's 107 tests took 23 vCPU-s
   on GitHub's runners (1,040 seeds in 101 minutes on 4 vCPUs, 2026-12-14): some 130 CPU-hours.
 - fuzz: an hour each harness, its corpus carried from night to night (CLADEFS_FUZZ_CORPUS_DIR,
   kept in the workflow's cache); a target's harnesses run one after another (`--test-threads=1`),

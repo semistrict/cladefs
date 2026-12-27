@@ -67,6 +67,18 @@ pub(super) fn formats_lines(metadata: &bucket_cell::metadata::Metadata) -> Strin
     )
 }
 
+/// cladefs: what `sweep-storage` prints of `report`: whether the bucket is at this build's storage
+/// version now, how many objects of each kind it converted, and each it did not, and why.
+pub(super) fn sweep_storage_lines(report: &bucket_cell::upgrade::Report) -> String {
+    let mut lines = format!("done {}\nalready {}\n", u8::from(report.done), report.already);
+    lines.extend(report.converted.iter().map(|(kind, n)| format!("converted {kind} {n}\n")));
+    for (what, left) in [("blocked", &report.blocked), ("failed", &report.failed)] {
+        lines.extend(left.iter().map(|left| format!("{what} {} {}\n", left.key, left.why)));
+    }
+    lines.extend(report.unknown.iter().map(|key| format!("unknown {key}\n")));
+    lines
+}
+
 /// cladefs: what `buckets` prints of `registry`: `version VERSION`, then each bucket, a line each,
 /// its number and the details recorded, `name=value` (TASK-633.9).
 pub(super) fn buckets_lines(registry: &bucket_cell::identity::Registry) -> String {

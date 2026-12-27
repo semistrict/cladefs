@@ -31,6 +31,7 @@ mod imp {
     use anyhow::{Context, Result, anyhow, bail};
     use bucket_cell::buggify;
     use bucket_cell::layout::{self, CellId};
+    use cladefs_core::cell_dir;
     use serde_json::Value;
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -262,7 +263,8 @@ mod imp {
         ephemeral_files: usize,
         unmade: usize,
         promoting: usize,
-        migrating: usize,
+        offered: usize,
+        staged: usize,
         store_deleted: usize,
     }
 
@@ -271,9 +273,16 @@ mod imp {
         let has_store_deleted = dir.join("store.deleted").is_file();
         let has_unmade = dir.join("unmade").exists();
         let has_promoting = dir.join(local_cell::PROMOTING_MARKER).exists();
-        let has_migrating = dir.join("migrating").exists();
+        let has_offered = dir.join(cell_dir::OFFERED).exists();
+        let has_staged = dir.join(cell_dir::STAGED).exists();
 
-        if !(has_store || has_store_deleted || has_unmade || has_promoting || has_migrating) {
+        if !(has_store
+            || has_store_deleted
+            || has_unmade
+            || has_promoting
+            || has_offered
+            || has_staged)
+        {
             return;
         }
 
@@ -284,8 +293,11 @@ mod imp {
         if has_promoting {
             stats.promoting += 1;
         }
-        if has_migrating {
-            stats.migrating += 1;
+        if has_offered {
+            stats.offered += 1;
+        }
+        if has_staged {
+            stats.staged += 1;
         }
         if has_store_deleted {
             stats.store_deleted += 1;
@@ -539,7 +551,7 @@ mod imp {
 
         println!(
             "HOST_AUDIT_OK pid={} fds={} drained_ms={} cells={} eph_files={} \
-             transient=(unmade={},promoting={},migrating={},deleted={})",
+             transient=(unmade={},promoting={},offered={},staged={},deleted={})",
             pid.map_or_else(|| "none".to_owned(), |p| p.to_string()),
             observed_fds.map_or_else(|| "none".to_owned(), |n| n.to_string()),
             drained_ms.map_or_else(|| "skip".to_owned(), |ms| ms.to_string()),
@@ -547,7 +559,8 @@ mod imp {
             stats.ephemeral_files,
             stats.unmade,
             stats.promoting,
-            stats.migrating,
+            stats.offered,
+            stats.staged,
             stats.store_deleted,
         );
         Ok(())
