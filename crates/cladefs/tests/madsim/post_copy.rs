@@ -2350,7 +2350,9 @@ async fn opens_the_copy_that_moved(disk_out: bool, restarts: bool) {
     held(&nodes[1], 1).await;
     let staged = copies(&nodes[1]).await;
     assert_eq!(staged.iter().sum::<usize>(), 1, "{staged:?}");
-    let holding = &tenants[staged.iter().position(|&copies| copies == 1).unwrap()];
+    // The whole disk goes, which the target's boot then leaves out: one whose cells alone can't be
+    // read is picked for the next copy too, and refuses it (board 20528).
+    let holding = &disks[staged.iter().position(|&copies| copies == 1).unwrap()];
     kill_down(target).await;
     receiving.abort();
     if disk_out {
