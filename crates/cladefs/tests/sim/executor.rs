@@ -2865,7 +2865,6 @@ impl ExecCtx {
                 source_incarnation: incarnations.0,
                 target_incarnation: incarnations.1,
             }],
-            source_memory_cell: 0,
         };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
@@ -2957,7 +2956,7 @@ impl ExecCtx {
             target_lost: false,
             public: self.model.cells[idx].public(),
         }));
-        let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+        let starting = StartCellHandoverRequest { plan: Some(plan.clone()) };
         let digests = match self.answer(src_cli.start_cell_handover(starting)).await {
             Ok(started) => started.digests,
             Err(outcome) => return outcome,

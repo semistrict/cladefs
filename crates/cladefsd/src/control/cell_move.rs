@@ -33,8 +33,7 @@ impl CellMove {
             target_incarnation: target,
             ..Default::default()
         };
-        let plan =
-            CellHandover { secret, tenant: cell.tenant, cells: vec![moved], source_memory_cell: 0 };
+        let plan = CellHandover { secret, tenant: cell.tenant, cells: vec![moved] };
         Self(ReceiveCellHandoverRequest {
             plan: Some(plan),
             peer: peer.to_owned(),
@@ -72,7 +71,7 @@ impl CellMove {
         &mut self,
         source: &mut CladefsdClient<Channel>,
     ) -> Result<Response<()>, Status> {
-        let request = StartCellHandoverRequest { plan: self.0.plan.clone(), transfer: Vec::new() };
+        let request = StartCellHandoverRequest { plan: self.0.plan.clone() };
         let started = source.start_cell_handover(request).await?.into_inner();
         self.0.digests = started.digests;
         Ok(Response::new(()))

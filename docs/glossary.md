@@ -311,10 +311,8 @@ The receiving memory backend reads faulting pages from the paused source and act
 The VM manager waits for completion before retiring the source.
 
 **Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and inventories each source memory cell with that VM’s writable disk and SQLite cells, each of which moves by a hand-over of its own.
-It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and one of its cells on the destination; once each cell is confirmed, the manager can stop that source VM.
-Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
+It is the VM manager's alone: cladefs moves each cell by a hand-over of its own, and each VM's RAM by post-copy, and knows neither which are one VM's nor which VMs are to leave.
+The manager fences scheduling, limits how many VMs move at once, and stops the source daemon once the last has left.
 Decommissioning the host is a separate step.
 
 **Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.

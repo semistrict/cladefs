@@ -38,7 +38,7 @@ impl LiveBackends {
         daemon: &Arc<crate::Daemon>,
         path: PathBuf,
         #[cfg(target_os = "linux")] endpoint: post_copy::Endpoint,
-    ) -> Result<LiveGuard, Error> {
+    ) -> LiveGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = LiveBackendHandle {
             id,
@@ -46,15 +46,11 @@ impl LiveBackends {
             endpoint,
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(target_os = "linux")]
-        if self.exports.retired() {
-            return Err(Error::internal("host retired"));
-        }
         if let Some(_previous) = entries.insert(path.clone(), handle) {
             #[cfg(target_os = "linux")]
             self.revoke(&_previous.endpoint);
         }
-        Ok(LiveGuard { daemon: Arc::clone(daemon), path, id })
+        LiveGuard { daemon: Arc::clone(daemon), path, id }
     }
 
     pub(super) fn unregister(&self, path: &std::path::Path, id: u64) {
