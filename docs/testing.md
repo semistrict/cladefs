@@ -132,6 +132,7 @@ Its forked, density, profile, locks and no-fsync variants are separate cases in 
 Each fails if a VM reads back anything but what it wrote, if the governor reclaims memory in use over and over, or if the last quarter of the hold is worse than the first.
 A run that fails with `starved` was denied CPU time by the machine under its host: its VMs hang then, whatever cladefs does, so run it again where there is room.
 Run them with [scripts/full-host-soak.sh](../scripts/full-host-soak.sh), the first of which hotbed's schedule `full-host-soak` does each night, on a machine whose memory it may fill.
+They run on hotbed alone, never on GitHub Actions, whose `guest` job only compiles them and runs the harness's unit tests.
 
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
 [guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json`, the run in `summary.json`, and its host's CPU in `run.json`.
