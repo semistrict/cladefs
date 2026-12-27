@@ -739,6 +739,9 @@ What to do with each outcome:
 | `AbortCellHandover` fails with `EEXIST` | On the target | Open them there: the source's copies of the ephemeral ones are removed. |
 | `AbortCellHandover` fails with `ESTALE` | Taken by the target, which crashed before it had installed them all, or moved again since, one of them at least, by another plan | Call `ReceiveCellHandover` again with the same arguments. If that fails with `ESTALE` too, go by the plan that moved each last: this one's abort leaves alone every cell the source has. |
 
+Go by the abort's answer on the source.
+On the target, a success says only that nothing is staged there any more: if the plan's first cell is persistent, a reservation that the source sent as it crashed may still land, until the source's abort succeeds.
+
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
 It doesn't say whether the target took the cells.
 Ask again: a hand-over the target did take answers as it did.
