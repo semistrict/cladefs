@@ -246,8 +246,7 @@ pub struct CellModel {
     /// (`lost`): no op picks it again.
     pub deleted: bool,
     /// True if the cell, ephemeral, went with its host's disk: nothing was told to delete it, so
-    /// its head stays until its host is decommissioned. Or if its hand-over was stranded
-    /// ([`Self::handing_stranded`]).
+    /// its head stays until its host is decommissioned.
     pub lost: bool,
     /// True while the capacity the model holds is what its owner told: not once it moved, its owner
     /// died, or its setting gave no answer.
@@ -802,13 +801,6 @@ impl CellModel {
     /// its files be gone.
     pub fn surely_its_owners(&self) -> bool {
         !self.contested && self.handing.is_none()
-    }
-
-    /// Its hand-over was accepted by a target whose disk was lost since: board 19887, its head
-    /// under the transfer for good.
-    pub fn handing_stranded(&mut self) {
-        self.handing = None;
-        (self.deleted, self.lost) = (true, true);
     }
 
     /// Version `id` was made of all it holds, uploaded, and the last `keep` were kept, if not 0.

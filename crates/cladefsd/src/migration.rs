@@ -68,11 +68,11 @@ pub const IDLE: Duration = Duration::from_secs(300);
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
-    /// Interrupts the target immediately after publishing `Decision::Accept` (before local
+    /// Interrupts the target as soon as the cell is its own by the bucket (before local
     /// install) and holds off `handover::reap` staging recovery while armed so restart-recovery
     /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
     AfterAccept,
-    /// Interrupts the target once it staged the cell, before it publishes `Decision::Accept`.
+    /// Interrupts the target once it staged the cell, before it takes it.
     BeforeAccept,
     FileUnanswered,
 }
@@ -88,7 +88,9 @@ pub(super) struct State {
     #[cfg(madsim)]
     pub(super) fault: Mutex<Option<TargetFault>>,
     pub(super) taking: Mutex<HashMap<CellId, Arc<tokio::sync::Mutex<()>>>>,
-    pending_installs: Mutex<BTreeMap<CellId, (Arc<crate::disks::ManagedDisk>, PathBuf)>>,
+    /// What hand-overs staged of cells that are this host's, or may be yet: a cell's opening
+    /// installs it first.
+    pending_installs: Mutex<BTreeMap<CellId, handover::Stage>>,
 }
 
 impl State {
@@ -102,23 +104,15 @@ impl State {
         }
     }
 
-    pub(super) fn note_pending_install(
-        &self,
-        cell: CellId,
-        disk: Arc<crate::disks::ManagedDisk>,
-        stage: PathBuf,
-    ) {
-        self.pending_installs.lock().unwrap().insert(cell, (disk, stage));
+    pub(super) fn note_pending_install(&self, stage: handover::Stage) {
+        self.pending_installs.lock().unwrap().insert(stage.cell, stage);
     }
 
     pub(super) fn clear_pending_install(&self, cell: CellId) {
         self.pending_installs.lock().unwrap().remove(&cell);
     }
 
-    pub(super) fn pending_install(
-        &self,
-        cell: CellId,
-    ) -> Option<(Arc<crate::disks::ManagedDisk>, PathBuf)> {
+    pub(super) fn pending_install(&self, cell: CellId) -> Option<handover::Stage> {
         self.pending_installs.lock().unwrap().get(&cell).cloned()
     }
 }

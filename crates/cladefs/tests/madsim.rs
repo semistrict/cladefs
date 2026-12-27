@@ -1702,7 +1702,7 @@ async fn cells_left_half_promoted_drop() {
             assert_eq!(opening.await.unwrap(), expected, "cell {id}, marked: {marked}");
             if marked && !persistent {
                 // Nor does it move, to where no host could open it.
-                let moving = &CellMove::new(&[id], (source, &peer(1).to_string()), source ^ 1);
+                let moving = &CellMove::new(id, (source, &peer(1).to_string()), source ^ 1);
                 let allowing = || async move { moving.allow(&mut connect(1).await).await };
                 let starting = || {
                     let mut moving = moving.clone();
@@ -1893,7 +1893,7 @@ async fn allowed_to_move(source: u8, target: u8, cell: u64) -> Result<CellMove, 
     let from = answering(source, || naming(source)).await?.into_inner();
     let to = answering(target, || naming(target)).await?.into_inner();
     let cell = cladefs::CellId { tenant: 0, id: cell };
-    let made = CellMove::new(&[cell], (from, &peer(source).to_string()), to);
+    let made = CellMove::new(cell, (from, &peer(source).to_string()), to);
     let moving = &made;
     let allowing = || async move { moving.allow(&mut connect(source).await).await };
     answering(source, allowing).await?;
@@ -1909,7 +1909,7 @@ async fn migrating(source: u8, target: u8, cell: u64) -> Result<CellMove, tonic:
     Ok(made)
 }
 
-/// Has host `source` reserve the closed cells of `moving` for its target, asked again as in
+/// Has host `source` reserve the closed cell of `moving` for its target, asked again as in
 /// [`answering`]: the move, begun.
 async fn started(source: u8, moving: CellMove) -> Result<CellMove, tonic::Status> {
     let starting = || {
@@ -2226,7 +2226,7 @@ async fn reserves_nothing_late(asked: u8, open: bool) {
     let id = cladefs::CellId { tenant: 0, id: child };
     committing(&source, id, 1).await.unwrap();
     let found = head::read(&*bucket, id).await.unwrap().into_held().unwrap().unwrap();
-    let late = handover::Member { cell: id, source: found, holder: 1 << 40, token: 0 };
+    let late = handover::Offer { cell: id, source: found, holder: 1 << 40, token: 0 };
 
     let moving = manager.spawn(allowed_to_move(1, 2, child)).await.unwrap().unwrap();
     let opening = async move {
@@ -2236,7 +2236,7 @@ async fn reserves_nothing_late(asked: u8, open: bool) {
     };
     let reopened = if open { Some(source.spawn(opening).await.unwrap()) } else { None };
     assert_eq!(aborted(&manager, asked, &moving).await, Ok(()));
-    let landed = handover::prepare(&*bucket, [7; 16], &[late]).await;
+    let landed = handover::reserve(&*bucket, [7; 16], &late).await;
     assert!(matches!(landed, Err(bucket_cell::Error::Fenced)), "it landed: {:?}", landed.is_ok());
     if let Some(guest) = reopened {
         source.spawn(async move { guest.close() }).await.unwrap();

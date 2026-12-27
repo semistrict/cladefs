@@ -621,8 +621,7 @@ pub(crate) async fn abandon_record(
     }
 }
 
-// Only handover::publish, handover::recover, handover::resolve_single, and abandon_record may
-// advance a decision or clear a transfer.
+// Only handover::resolve and abandon_record may clear a transfer.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn write_record(
     bucket: &impl Bucket,
