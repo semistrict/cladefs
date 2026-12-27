@@ -1611,7 +1611,6 @@ fn over_embedded(
 ) -> Result<Arc<Database>, Error> {
     let device = cell.device()?;
     let database = Database::open(DeviceHolder::new(device), options)?;
-    #[cfg(not(madsim))]
     database.relocate_for(cell.open_cell())?;
     Ok(database)
 }

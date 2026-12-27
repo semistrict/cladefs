@@ -92,7 +92,7 @@ pub type Durable = Arc<dyn Fn() -> BoxFuture<'static, Result<(), Error>> + Send 
 /// A SQLite cell's database. See the module docs.
 pub struct Database {
     /// Has its image empty the extents its cell wants gone ([`Database::relocate_for`]).
-    #[cfg(not(madsim))]
+    #[cfg(all(target_os = "linux", not(madsim)))]
     relocator: std::sync::OnceLock<cladefs::Relocator>,
     backend: Backend,
     locks: Locks,
@@ -118,7 +118,7 @@ impl Drop for Database {
 impl Database {
     pub(crate) fn new(blocks: Arc<BlockDevice>, durable: Option<Durable>) -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(not(madsim))]
+            #[cfg(all(target_os = "linux", not(madsim)))]
             relocator: Default::default(),
             backend: Backend::Local(blocks),
             locks: Locks::default(),
@@ -128,7 +128,7 @@ impl Database {
     }
 
     /// Relocates for `cell`, which its image is on, until it closes.
-    #[cfg(not(madsim))]
+    #[cfg(all(target_os = "linux", not(madsim)))]
     pub(crate) fn relocate_for(&self, cell: &cladefs::OpenCell) -> Result<(), Error> {
         let Backend::Local(blocks) = &self.backend else {
             anyhow::bail!("the daemon relocates for the cells whose images it has");
@@ -143,7 +143,6 @@ impl Database {
     #[cfg(all(target_os = "linux", not(madsim)))]
     pub(crate) fn from_daemon(daemon: Arc<crate::daemon::DaemonBlock>) -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(not(madsim))]
             relocator: Default::default(),
             backend: Backend::Daemon(daemon),
             locks: Locks::default(),
@@ -228,7 +227,7 @@ impl Database {
 
     /// Closes the device: every commit is durable already.
     pub fn close(&self) -> Result<(), Error> {
-        #[cfg(not(madsim))]
+        #[cfg(all(target_os = "linux", not(madsim)))]
         if let Some(relocator) = self.relocator.get() {
             relocator.stop_blocking();
         }

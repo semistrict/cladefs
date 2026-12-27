@@ -40,6 +40,7 @@ pub(super) enum PersistError {
 /// A read-only view of the committed root of a VM's memory image, as a persist reads it beside the
 /// block device writing it, which frees nothing it names meanwhile: a relocation would, whose
 /// commit another root's extents outlive only while pinned (`cladefs_fs::Relocator`).
+#[cfg(target_os = "linux")]
 pub(super) struct CommittedRam {
     pub(super) blocks: Arc<BlockDevice>,
     /// Of the block device writing it.
