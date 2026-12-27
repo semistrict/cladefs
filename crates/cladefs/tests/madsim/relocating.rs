@@ -322,6 +322,12 @@ async fn held(bucket: &ObjectBucket, cell: u64) -> u64 {
     objects.iter().map(|object| object.size).sum()
 }
 
+/// How many relocations BUGGIFY held up, before their writes or before their frees.
+fn held_up_relocations() -> u64 {
+    let probes = ["relocation_held_up", "relocated_not_freed_yet"];
+    probes.map(bucket_cell::buggify::probed).iter().sum()
+}
+
 /// The module's docs.
 #[madsim::test]
 async fn relocating_keeps_the_image_and_bounds_its_cell() {
@@ -373,7 +379,11 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
     let mut holder = 0;
     for round in 0..5 {
         let logs = directory_of(&roots[holder], cell).join("logs");
+        // A few times, after which writes have to go on: each may cost the guest its cell, which
+        // takes the longer to open again as the bucket fails too.
+        let mut troubles = thread_rng().gen_range(0..4);
         let mut in_trouble: Option<madsim::time::Instant> = None;
+        let mut seen = held_up_relocations();
         let writing = {
             let asked = asked.clone();
             on(holder).spawn(async move {
@@ -392,13 +402,16 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
             assert!(!bound.passed(), "round {round}: writes go nowhere ({bound})");
             madsim::time::sleep(Duration::from_millis(20)).await;
             // The disk refuses what the cell commits, from a blip to longer than its guest is kept
-            // waiting for, at any moment of a relocation.
+            // waiting for: now and then, and as a relocation is held up, too short else to be hit.
+            let before = std::mem::replace(&mut seen, held_up_relocations());
+            let odds = if seen > before { 2 } else { 200 };
             match in_trouble {
                 Some(until) if until <= madsim::time::Instant::now() => {
                     host_fs::faults::revive_disk(nodes[holder].id(), &logs);
                     in_trouble = None;
                 }
-                None if thread_rng().gen_ratio(1, 100) => {
+                None if troubles > 0 && thread_rng().gen_ratio(1, odds) => {
+                    troubles -= 1;
                     let errno = if thread_rng().gen_bool(0.5) { libc::EIO } else { libc::ENOSPC };
                     host_fs::faults::fail_disk(nodes[holder].id(), &logs, errno);
                     let lasts = Duration::from_millis(thread_rng().gen_range(1..3000));

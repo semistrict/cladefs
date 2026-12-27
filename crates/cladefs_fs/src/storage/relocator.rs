@@ -30,6 +30,10 @@ use tokio::sync::{oneshot, watch};
 /// often it does before it leaves the rest for the cell's next round.
 const BUSY: (Duration, u32) = (Duration::from_millis(20), 50);
 
+/// The longest a relocation's writes, or its frees, are held up for as BUGGIFY says: as long as a disk
+/// may take to begin refusing them, or to stop.
+const HOLD: Duration = Duration::from_secs(2);
+
 /// The longest it leaves the frees an earlier relocation owes before it tries them again, doubling
 /// from [`BUSY`]'s.
 const OWED_AGAIN: Duration = Duration::from_secs(1);
@@ -256,6 +260,11 @@ pub async fn relocate(
     unflushed: Unflushed,
     free: impl Future<Output = Result<(), Error>>,
 ) -> Result<Option<Relocated>, Error> {
+    if bucket_cell::buggify!() {
+        // Its block device's user waits, whose changes come after.
+        bucket_cell::buggify::probe("relocation_held_up");
+        bucket_cell::buggify::hold(HOLD).await;
+    }
     let Job::Relocate(relocating) = job else {
         free.await?;
         return Ok(None);
@@ -266,7 +275,7 @@ pub async fn relocate(
         if bucket_cell::buggify!() {
             // A crash finds them dying, named by the root alone.
             bucket_cell::buggify::probe("relocated_not_freed_yet");
-            tokio::time::sleep(BUSY.0).await;
+            bucket_cell::buggify::hold(HOLD).await;
         }
         // As a reader's may be just then: nothing is freed.
         let _pinned = bucket_cell::buggify!().then(|| {

@@ -114,6 +114,13 @@ pub fn probe(name: &str) {
     });
 }
 
+/// How often this thread's runs came by the probe `name` since their probes were last taken: for a
+/// scenario that aims a fault at it.
+#[cfg(any(test, feature = "testing"))]
+pub fn probed(name: &str) -> u64 {
+    PROBES.with(|p| p.borrow().counts.get(name).copied().unwrap_or(0))
+}
+
 /// Records the maximum `u64` value seen at a continuous progress probe (Antithesis
 /// `guidance::maximize` / Falsim `MaxFrontier`); zero-cost no-op in production builds.
 #[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
