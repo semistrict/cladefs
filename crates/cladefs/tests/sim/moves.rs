@@ -941,14 +941,17 @@ impl ExecCtx {
             } else {
                 (copying.await, Outcome::Skipped)
             };
-            if self.said(copied).is_ok() {
+            let copied = self.said(copied).is_ok();
+            if copied {
                 if matches!(wrote, Outcome::Committed { .. }) {
                     self.observer().milestone("written_while_precopied");
                 }
                 self.observer().milestone("handover_precopied");
             }
             if action == HandoverAction::PreCopyAndLeave {
-                self.observer().milestone("handover_precopy_left");
+                if copied {
+                    self.observer().milestone("handover_precopy_left");
+                }
                 return Outcome::Done;
             }
             if action == HandoverAction::PreCopyAndCancel {
@@ -962,7 +965,7 @@ impl ExecCtx {
             // Its guest writes on once it is copied, which the closed cell's copy is to have.
             let (commit, size) = (SimCommit::Ordered, WriteSize::Block4K);
             let writing = self.op_guest_write_commit(Some(cells[0]), commit, size, 1, salt as u8);
-            if matches!(writing.await, Outcome::Committed { .. }) {
+            if matches!(writing.await, Outcome::Committed { .. }) && copied {
                 self.observer().milestone("handover_written_since_precopy");
             }
         }
