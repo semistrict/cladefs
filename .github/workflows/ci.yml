@@ -214,8 +214,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Test wasm2c file barriers, park runtime, and source bundle
         if: matrix.parts == 'scripts'
@@ -309,8 +311,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: scripts/test.sh
         env:
@@ -347,8 +351,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Test wasm2c file barriers and park runtime on macOS
         if: matrix.parts == 'workspace'
@@ -376,8 +382,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: object-stores
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The S3 tests, against RustFS
         run: scripts/test-rustfs.sh
@@ -412,8 +420,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: soak
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The daemon against a degraded bucket, five minutes
         run: |
@@ -584,8 +594,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: unkernel-sanitizers
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The fused guest's tests under TSan
         run: bazel test --config=unkernel-tsan --test_output=errors //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
@@ -636,8 +648,10 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
-          remote-cache-url: https://bazel-cache.semistrict.com
-          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Build and verify static musl binaries
         run: >-
