@@ -44,34 +44,65 @@ impl Boot {
         // A daemon boots once, from one configuration, whoever says so first.
         let _ = self.disks.set(config.disks.iter().map(|disk| disk.path.clone()).collect());
     }
+}
 
-    /// Returns once the daemon's boot ended, well or not, if its disks have cells: at once if they
-    /// have none, or it was never told to boot.
-    pub(crate) async fn end(&self) {
-        let mut ended = self.ended.subscribe();
-        if !*ended.borrow() && self.disks_with_cells().await > 0 {
-            // The sender lives as long as `self`.
-            let _ = ended.wait_for(|ended| *ended).await;
+/// Waits for `daemon`'s boot to end, well or not, `within` at most, if its disks have cells: how
+/// many of them it never came to know, whose commits a drain can't say are in the bucket. None at
+/// once if no disk has cells, or it was never told to boot; none of a boot that ended well, whose
+/// pool says what it could not list.
+pub(crate) async fn ended(daemon: &Arc<Daemon>, within: Duration) -> usize {
+    let by = tokio::time::Instant::now() + within;
+    let mut over = daemon.boot.ended.subscribe();
+    let looked = tokio::select! {
+        biased;
+        // The sender lives as long as the daemon.
+        _ = over.wait_for(|ended| *ended) => None,
+        with_cells = disks_with_cells(daemon, by) => Some(with_cells),
+    };
+    match looked {
+        Some(0) => return 0,
+        Some(with_cells) => {
+            if tokio::time::timeout(until(by), over.wait_for(|ended| *ended)).await.is_err() {
+                log::error!("cladefsd: draining: the daemon's boot did not end within {within:?}");
+                return with_cells;
+            }
         }
+        None => {}
     }
-
-    /// How many of its disks have cells, or can't be told to have none.
-    async fn disks_with_cells(&self) -> usize {
-        let mut with_cells = 0;
-        for disk in self.disks.get().into_iter().flatten() {
-            with_cells += usize::from(crate::disks::may_have_cells(disk).await);
-        }
-        with_cells
+    match (daemon.disk_pool(), looked) {
+        (Some(_), _) => 0,
+        (None, Some(with_cells)) => with_cells,
+        (None, None) => disks_with_cells(daemon, by).await,
     }
 }
 
-/// How many disks of `daemon`'s may have cells that it doesn't know: those it could not list, or,
-/// if it never came to open its disks, those with cells.
-pub(crate) async fn unknown_disks(daemon: &Daemon) -> usize {
-    match daemon.disk_pool() {
-        Some(pool) => pool.unknown(),
-        None => daemon.boot.disks_with_cells().await,
-    }
+/// The time left until `by`: none once it is past.
+fn until(by: tokio::time::Instant) -> Duration {
+    by.saturating_duration_since(tokio::time::Instant::now())
+}
+
+/// How many of the disks `daemon` boots with have cells, or don't say by `by` that they have none.
+/// Each is looked at on a task of its own: a disk that hangs keeps the thread that looks at it, and
+/// a drain waits for that no longer than its bound.
+async fn disks_with_cells(daemon: &Arc<Daemon>, by: tokio::time::Instant) -> usize {
+    let looks = daemon.boot.disks.get().into_iter().flatten().map(|disk| {
+        let root = disk.clone();
+        let look = daemon.spawn(async move { crate::disks::may_have_cells(&root).await });
+        async move {
+            let looked = tokio::time::timeout(until(by), look).await;
+            looked
+                .map_err(|late| late.to_string())
+                .and_then(|look| look.map_err(|e| e.to_string()))
+                .unwrap_or_else(|err| {
+                    log::error!(
+                        "cladefsd: looking for cells on the disk at {}: {err}",
+                        disk.display()
+                    );
+                    true
+                })
+        }
+    });
+    futures::future::join_all(looks).await.into_iter().filter(|may| *may).count()
 }
 
 /// Boots `daemon` from a validated TOML [`cladefs_config::Config`] (hotbed question 547, board

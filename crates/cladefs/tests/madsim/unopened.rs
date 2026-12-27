@@ -258,9 +258,13 @@ impl Scene {
         self.node(host).spawn(async move { serving().await.drain(most).await }).await.unwrap()
     }
 
-    /// [`Self::drained`], as soon as there is a daemon, served yet or not. One whose boot fails ends
-    /// there, which is no exit 0 either.
-    async fn drained_whatever_its_boot(&self, host: u8, most: Duration) -> Result<(), String> {
+    /// [`Self::drained`], as soon as there is a daemon, served yet or not: `Err` if its boot failed
+    /// first, which ends it there, and is no exit 0 either.
+    async fn drained_whatever_its_boot(
+        &self,
+        host: u8,
+        most: Duration,
+    ) -> Result<Result<(), Left>, madsim::task::JoinError> {
         let node = self.node(host);
         let daemon = loop {
             if let Some(daemon) = daemon_on(node.id()) {
@@ -268,8 +272,7 @@ impl Scene {
             }
             madsim::time::sleep(Duration::from_millis(1)).await;
         };
-        let drained = node.spawn(async move { daemon.drain(most).await }).await;
-        drained.map_err(|ended| ended.to_string())?.map_err(|left| left.to_string())
+        node.spawn(async move { daemon.drain(most).await }).await
     }
 
     /// `host`'s daemon alone is killed, its kernel and so what it wrote staying, and another starts:
@@ -441,7 +444,7 @@ async fn a_drain_waits_for_the_boot_under_way(level: FsyncLevel) {
     scene.gate.set(Odds::NONE);
     node_local::start(scene.node(SOURCE).id());
     a_while(Duration::from_millis(300)).await;
-    scene.drained_whatever_its_boot(SOURCE, DRAIN).await.unwrap();
+    scene.drained_whatever_its_boot(SOURCE, DRAIN).await.unwrap().unwrap();
     scene.gone(SOURCE).await;
     scene.found_by(3, &cell).await;
 }
@@ -455,7 +458,7 @@ async fn a_drain_vouches_for_no_disk_its_boot_never_opened(level: FsyncLevel) {
     node_local::start(scene.node(SOURCE).id());
     a_while(Duration::from_millis(300)).await;
     let drained = scene.drained_whatever_its_boot(SOURCE, Duration::from_secs(20)).await;
-    drained.expect_err("a drain that vouched for a disk not open");
+    assert!(!matches!(drained, Ok(Ok(()))), "a drain that vouched for a disk not open");
     scene.gate.set(Odds::NONE);
     restart_host(scene.node(SOURCE).id()).await;
     scene.serves(SOURCE).await;
@@ -463,6 +466,25 @@ async fn a_drain_vouches_for_no_disk_its_boot_never_opened(level: FsyncLevel) {
     scene.found_by(3, &cell).await;
 }
 of_each_level!(a_drain_vouches_for_no_disk_its_boot_never_opened);
+
+/// SIGTERM as the daemon boots, its bucket out of reach and its disk hung: the drain ends within its
+/// bound all the same, and says that it doesn't know what is there.
+#[madsim::test]
+async fn a_hung_disk_holds_no_drain_past_its_bound() {
+    let scene = Scene::new(3).await;
+    let _cell = lost_its_power(&scene, FsyncLevel::Ordered).await;
+    let node = scene.node(SOURCE).id();
+    node_local::start(node);
+    a_while(Duration::from_millis(300)).await;
+    host_fs::faults::stall_disk(node, &scene.roots[0]);
+    // Less than the boot tries for, whose failure would end the daemon, and its drain with it.
+    let most = Duration::from_secs(3);
+    let drained = within(most * 2, scene.drained_whatever_its_boot(SOURCE, most)).await;
+    host_fs::faults::unstall_disk(node, &scene.roots[0]);
+    let drained = drained.unwrap_or_else(|bound| panic!("the drain hung with the disk: {bound}"));
+    let left = drained.expect("the boot failed first").unwrap_err();
+    assert_eq!(left.disks, 1, "{left}");
+}
 
 /// A cell that another host took while its own was down is that host's: what the first finds on its
 /// disk of it isn't uploaded over it, nor holds up its drain.
