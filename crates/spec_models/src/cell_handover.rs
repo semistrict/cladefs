@@ -230,7 +230,7 @@ impl Model for CellHandoverModel {
 
 pub fn run_all(threads: usize) {
     let (unique, _) = check_intact(CellHandoverModel::INTACT, threads);
-    assert_eq!(unique, 49);
+    assert_eq!(unique, 55);
 
     let mutations: &[(&str, Rule, &'static str, fn(&CellHandoverModel, &State) -> bool)] = &[
         ("cell-handover/NoAccepted", Rule::Accepted, "Exclusive", |_, s| s.exclusive()),
