@@ -613,7 +613,7 @@ Its comment names the mutation of the model that removes it, if the model has it
 
 - **The model**, `crates/spec_models/src/bucket.rs` (Stateright), checks the protocol exhaustively in small worlds: takes, commits, versions, forks, deletions, passes and crashes.
   Losing data shows as `NoAckedLost` (an acknowledged commit missing) or `NothingNeededGone` (an object deleted that a live cell, a version or a fork reads).
-  `reader_pins.rs`, `peer_wal.rs`, `ephemeral.rs` and `host_migration.rs` beside it check their own protocols.
+  `reader_pins.rs`, `peer_wal.rs`, `ephemeral.rs` and `cell_handover.rs` beside it check their own protocols.
   Run `bazel test //crates/spec_models:bucket_spec_test`, or `//crates/spec_models:all_specs`.
 - **The simulation** runs real daemons and collectors against a simulated bucket, under one seed, with faults in the bucket, the disks and the network, and hosts killed ([doc-24](<doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)).
   What the model takes for one step and the code does in many (a listing's pages, a recovery's reads) is the simulation's to check.

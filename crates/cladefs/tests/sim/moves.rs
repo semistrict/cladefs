@@ -324,7 +324,7 @@ impl ExecCtx {
         let plan = self.moves[at].plan.clone();
         let Ok(mut src_cli) = self.connect_on_manager(src).await else { return false };
         let Ok(mut dst_cli) = self.connect_on_manager(dst).await else { return false };
-        let req = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+        let req = StartCellHandoverRequest { plan: Some(plan.clone()) };
         // Refused once the cell has moved, or their source is gone: the first call says.
         if let Ok(started) = self.ask(src_cli.start_cell_handover(req)).await {
             let received = dst_cli.receive_cell_handover(receiving(plan, src, started));
@@ -961,7 +961,7 @@ impl ExecCtx {
             source_incarnation: incarnations.0,
             target_incarnation: incarnations.1,
         };
-        let mut plan = CellHandover { secret, tenant, cells: vec![part], source_memory_cell: 0 };
+        let mut plan = CellHandover { secret, tenant, cells: vec![part] };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
         let c = &self.model.cells[idx];
@@ -1041,7 +1041,7 @@ impl ExecCtx {
         }
 
         let asked = self.asked(idx, (src, dst), plan.clone());
-        let req = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+        let req = StartCellHandoverRequest { plan: Some(plan.clone()) };
         // It closes it first: a crash of its host's since takes nothing from the copy.
         self.begins_to_move(idx);
         let started = match self.ask(src_cli.start_cell_handover(req)).await {

@@ -480,7 +480,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     out.extend(uploaded_extent_freed_seeds());
     out.extend(aimed_seeds().into_iter().map(|aimed| aimed.tape));
     // One of each: what the others reach is the same.
-    out.extend(sought().map(|sought| (sought.schedule)(1)));
+    out.extend(sought().iter().map(|sought| (sought.schedule)(1)));
     out
 }
 
@@ -690,8 +690,8 @@ pub struct Sought {
     pub reaches: &'static [&'static str],
 }
 
-pub fn sought() -> [Sought; 5] {
-    [
+pub fn sought() -> Vec<Sought> {
+    vec![
         Sought { schedule: unanswered_forced_take, reaches: &["wal_dropped_by_a_dying_daemon"] },
         Sought {
             schedule: handed_over_from_a_lost_disk,
