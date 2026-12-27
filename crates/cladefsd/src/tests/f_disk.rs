@@ -674,3 +674,63 @@ fn a_disk_written_over_is_compacted_under_its_guest() {
     assert!(disk.read_at(0, PAGES * ps) == image(&seeds), "attached cold");
     disk.finish();
 }
+
+/// MEASURE ONLY: never committed.
+#[test]
+fn measure_compaction() {
+    let small = std::env::var("WORK").unwrap() == "small";
+    const PAGES: usize = 4096;
+    const HOT_EVERY: usize = 16;
+    const COMMITS: usize = 3000;
+    super::host();
+    let ps = super::page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::new(dir.path(), 256 << 20);
+    let daemon = crate::Daemon::process();
+    let open = daemon.table.instance(&crate::cells::cell_dir_key(&disk.path)).unwrap();
+    let cell = cladefs_core::CellId { tenant: 0, id: disk.cell() };
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let held = || daemon.block_on(async {
+        let objects = bucket_cell::bucket::list(&*bucket, &cell.prefix()).await.unwrap();
+        objects.iter().map(|object| object.size).sum::<u64>()
+    });
+    let dirty = |pages: &[usize]| -> Vec<u8> {
+        let run = |page: &usize| doc4::DirtyRun { offset: ((page * ps) as u64).to_le(), len: (ps as u64).to_le() };
+        pages.iter().flat_map(|page| run(page).as_bytes().to_vec()).collect()
+    };
+    let (mut reply, mut landed, mut helds) = (Vec::new(), Vec::new(), Vec::new());
+    let mut tag = 1u64;
+    let mut commit = |disk: &mut Disk, pages: &[usize], note: bool, sync: bool| {
+        for &page in pages { tag += 1; disk.write_at(page * ps, &noise(tag, ps)); }
+        let before = open.root().unwrap();
+        let t = std::time::Instant::now();
+        disk.attached.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, &dirty(pages)).unwrap();
+        if note { reply.push(t.elapsed().as_micros() as u64); }
+        while open.root().unwrap() == before { std::thread::sleep(Duration::from_micros(20)); }
+        if note { landed.push(t.elapsed().as_micros() as u64); }
+        if sync { daemon.block_on(crate::cells::sync(daemon, disk.path.clone())).unwrap(); }
+    };
+    for pages in (0..PAGES).collect::<Vec<_>>().chunks(256) { commit(&mut disk, pages, false, true); }
+    let first = local_cell::written();
+    let mut cold = (0..PAGES).filter(|page| page % HOT_EVERY != 0).cycle();
+    let mut hot = (0..PAGES).step_by(HOT_EVERY).cycle();
+    for n in 0..COMMITS {
+        // Small: a segment a commit, of 13 hot pages and 3 cold. Apart: a segment of four commits of
+        // 32 pages, three hot, one cold.
+        let (hots, colds) = match (small, n % 4) { (true, _) => (13, 3), (_, 3) => (0, 32), _ => (32, 0) };
+        let mut pages: Vec<usize> = hot.by_ref().take(hots).chain(cold.by_ref().take(colds)).collect();
+        pages.sort(); pages.dedup();
+        commit(&mut disk, &pages, true, small || n % 4 == 3);
+        if n % 100 == 99 { helds.push(held()); }
+    }
+    let last = local_cell::written();
+    reply.sort(); landed.sort();
+    let at = |v: &[u64], q: f64| v[((v.len() - 1) as f64 * q) as usize];
+    let tail = &helds[helds.len() / 2..];
+    eprintln!("MEASURE reply_us p50={} p99={} max={} landed_us p50={} p90={} p99={} max={} held_mib mean={:.1} max={:.1} last={:.1} relocated_mib={:.1} raw_mib={:.1} copied_mib={:.1} framed_mib={:.1}",
+        at(&reply, 0.5), at(&reply, 0.99), at(&reply, 1.0), at(&landed, 0.5), at(&landed, 0.9), at(&landed, 0.99), at(&landed, 1.0),
+        tail.iter().sum::<u64>() as f64 / tail.len() as f64 / 1048576.0, *tail.iter().max().unwrap() as f64 / 1048576.0, *tail.last().unwrap() as f64 / 1048576.0,
+        (last.relocated - first.relocated) as f64 / 1048576.0, (last.raw - first.raw) as f64 / 1048576.0, (last.copied - first.copied) as f64 / 1048576.0, (last.framed - first.framed) as f64 / 1048576.0);
+    drop(open);
+    disk.finish();
+}

@@ -2393,7 +2393,7 @@ impl BlockDevice {
                 let dying = self.to_free(inner);
                 let but =
                     |extent: &ExtentId| dying.contains(extent) || inner.pages.journals(extent);
-                let unwanted = device.take_unwanted(EMPTIED, &but);
+                let unwanted = device.take_unwanted(std::env::var("EMPTIED").map_or(EMPTIED, |kib| kib.parse::<u64>().unwrap() << 10), &but);
                 inner.pages.empty(device, unwanted).await;
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
