@@ -277,14 +277,19 @@ impl ExecCtx {
             self.observer().milestone("disk_crash_cut");
         }
         self.crash_cuts_met = met;
-        // Another may die while one is started.
+        // Another may die while one is started. Each is started once: two whose disks are out would
+        // die again for ever, each as the other is started. One that dies again is its supervisor's
+        // to start, or the next step's.
+        let mut started = BTreeSet::new();
         loop {
             self.note_reboots();
             let exited = (1..=self.host_count()).find(|&h| {
                 let node = self.cluster.host_node(h);
-                !self.is_host_down(h) && madsim::runtime::Handle::current().is_exit(node)
+                let exited = madsim::runtime::Handle::current().is_exit(node);
+                exited && !self.is_host_down(h) && !started.contains(&h)
             });
             let Some(h) = exited else { return };
+            started.insert(h);
             self.note_unasked_crash(h, u64::MAX);
             self.start_host(h).await;
         }
