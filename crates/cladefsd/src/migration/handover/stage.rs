@@ -333,6 +333,7 @@ pub(crate) async fn recover_all_boot_staging(
 /// Reaps expired pre-copy grants and scratch, and settles what hand-overs left staged.
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     pre_copy::reap(d, idle).await;
+    d.migrations.forget_aborted(idle);
     // While a target is interrupted about its acceptance, hold off background staging recovery so
     // tests staging a crash there cannot race a periodic reaper tick before restarting the target
     // (board 19223).

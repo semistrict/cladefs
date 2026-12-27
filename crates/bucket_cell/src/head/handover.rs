@@ -45,9 +45,14 @@ async fn held(bucket: &impl Bucket, cell: CellId) -> Result<Held, Error> {
 /// To accept, the target has the whole cell on its disk, synced. To abort takes nothing: the target
 /// can't accept from then on.
 ///
-/// A build before 2026-12-28 may have reserved several cells by one hand-over, whose decision the
-/// first has for all. None does any more, and this fails with [`Error::Stale`] for those: that
-/// build ends them.
+/// A build before 2026-12-28 wrote the decision first, and gave the cell away by another write. If
+/// it accepted, only the target, who asks to accept, makes that write: until the target has seen the
+/// reservation, nothing else tells it that what it staged is the cell. Whoever asks to abort finds
+/// the cell reserved still, and accepted.
+///
+/// Such a build may have reserved several cells by one hand-over, too, whose decision the first has
+/// for all. None does any more, and this fails with [`Error::Stale`] for those: that build ends
+/// them.
 pub async fn resolve(
     bucket: &impl Bucket,
     cell: CellId,
@@ -61,8 +66,13 @@ pub async fn resolve(
         if transfer.group() != id || !transfer.alone() {
             return Err(Error::Stale);
         }
-        // Those builds wrote a decision before they gave the cell away.
-        let decision = transfer.decision().unwrap_or(decision);
+        let decision = match (transfer.decision(), decision) {
+            (Some(Decision::Accept), Decision::Abort) => {
+                return Ok((Some(Decision::Accept), old.head));
+            }
+            (Some(decided), _) => decided,
+            (None, asked) => asked,
+        };
         match settle(bucket, cell, &old, transfer, decision).await {
             Ok(head) => return Ok((Some(decision), head)),
             // Another write came first: the other host's decision, or the source's last progress.
@@ -172,8 +182,14 @@ mod tests {
                     decision
                 };
 
-                let (made, now) = resolve(&bucket, cell, id, asked).await.unwrap();
+                let (made, mut now) = resolve(&bucket, cell, id, asked).await.unwrap();
                 assert_eq!(made, Some(decision));
+                if (decision, asked) == (Decision::Accept, Decision::Abort) {
+                    // Its target's to give effect to, which finds what it staged by it.
+                    let reserved = now.transfer.as_ref().map(Transfer::group);
+                    assert_eq!((reserved, now.epoch), (Some(id), old.epoch));
+                    (_, now) = resolve(&bucket, cell, id, decision).await.unwrap();
+                }
                 let expected = match decision {
                     Decision::Accept => (old.epoch + 1, 101, 21),
                     Decision::Abort => (old.epoch, old.holder, old.token),

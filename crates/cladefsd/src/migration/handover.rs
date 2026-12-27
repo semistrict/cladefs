@@ -48,7 +48,7 @@ pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy};
 pub(crate) use stage::{Stage, finish_pending_install, reap, recover_all_boot_staging};
 
 /// What names a hand-over in the cell's head and on the target's disk: a hash of its plan.
-type Id = [u8; 16];
+pub(super) type Id = [u8; 16];
 type Sender = tokio::sync::mpsc::Sender<Result<CellTailChunk, Status>>;
 pub(crate) type Tail = tokio_stream::wrappers::ReceiverStream<Result<CellTailChunk, Status>>;
 // Bound even an endless stream of empty entries. At 1 MiB per full
@@ -252,6 +252,18 @@ fn incarnation(d: &Daemon) -> u64 {
 fn pool(d: &Daemon) -> Result<&Arc<DiskPool>, Status> {
     d.disk_pool().ok_or_else(|| errno(Errno::ENOTSUP))
 }
+
+/// The disks, every one of them online: on one that isn't may be what an earlier hand-over staged of
+/// a cell, which nothing tells from what this one would once the cell is this host's, or a copy of
+/// the cell. As for a cell that is found on none ([`DiskPool::find_cell`]).
+fn every_disk(d: &Daemon) -> Result<&Arc<DiskPool>, Status> {
+    let pool = pool(d)?;
+    match pool.degraded().is_empty() {
+        true => Ok(pool),
+        false => Err(saying(Errno::EIO, "a disk is offline: this host takes no cell".to_owned())),
+    }
+}
+
 async fn held(b: &ObjectBucket, c: CellId) -> Result<head::Held, Status> {
     let read =
         head::read(b, c).await.map_err(|refused| failed(bucket_cell::Error::from(refused)))?;
@@ -336,6 +348,10 @@ pub(crate) async fn start(
     let b = daemon_bucket_on(d).map_err(errno)?;
     finish_pending_install(d, p.cell).await.map_err(errno)?;
     let _preparing = target::taking(d, p.cell).await;
+    if d.migrations.aborted(&p.id) {
+        // Its abort came first, and answered that nothing moves the cell by this plan any more.
+        return Err(stale());
+    }
     let path = cells::managed_cell_dir(pool(d)?, p.cell).await.map_err(errno)?;
     let _hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
     refuse_given_up(&path).await?;
@@ -391,7 +407,7 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         handover::resolve(&*b, p.cell, p.id, Decision::Abort).await.map_err(failed)?;
     if ended == Some(Decision::Abort) {
         count(&COUNTS.taken_back, 1);
-    } else if p.at_target(&head) {
+    } else if ended == Some(Decision::Accept) || p.at_target(&head) {
         left_for_target(d, &p, &head).await?;
         return Err(errno(Errno::EEXIST));
     } else if p.at_source(&head) {
@@ -402,7 +418,9 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         return Err(stale());
     }
     pre_copy::forget(d, p.cell, p.live).await?;
-    stage::discard(d, p.cell, p.id).await.map_err(failed)
+    stage::discard(d, p.cell, p.id).await.map_err(failed)?;
+    d.migrations.note_aborted(p.id);
+    Ok(())
 }
 
 /// Clears up after a hand-over that was accepted, `head` the cell's. On its source, removes the copy
@@ -442,8 +460,9 @@ async fn fence(d: &Arc<Daemon>, b: &ObjectBucket, p: &Plan) -> Result<(), Status
     let current = held(b, p.cell).await?;
     if current.head.transfer.is_some() {
         // It landed since.
-        handover::resolve(b, p.cell, p.id, Decision::Abort).await.map_err(failed)?;
-        return Ok(());
+        let (ended, _) =
+            handover::resolve(b, p.cell, p.id, Decision::Abort).await.map_err(failed)?;
+        return if ended == Some(Decision::Abort) { Ok(()) } else { Err(stale()) };
     }
     if !p.at_source(&current.head) {
         return Err(stale());
@@ -955,6 +974,7 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
         _ => return Err(stale()),
     };
     if undecided {
+        every_disk(d)?;
         if let Mode::Ephemeral { source_inc, .. } = p.mode
             && found.ephemeral_owner == Some(source_inc)
         {

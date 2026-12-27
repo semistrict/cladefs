@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 use tonic::Status;
 
 #[doc(hidden)]
@@ -91,6 +92,9 @@ pub(super) struct State {
     /// What hand-overs staged of cells that are this host's, or may be yet: a cell's opening
     /// installs it first.
     pending_installs: Mutex<BTreeMap<CellId, handover::Stage>>,
+    /// The hand-overs aborted here, and when: a start of one that its abort overtook reserves
+    /// nothing. In memory, as such a start ends with this daemon.
+    aborted: Mutex<HashMap<handover::Id, Instant>>,
 }
 
 impl State {
@@ -101,6 +105,7 @@ impl State {
             fault: Mutex::new(None),
             taking: Mutex::new(HashMap::new()),
             pending_installs: Mutex::new(BTreeMap::new()),
+            aborted: Mutex::new(HashMap::new()),
         }
     }
 
@@ -114,6 +119,19 @@ impl State {
 
     pub(super) fn pending_install(&self, cell: CellId) -> Option<handover::Stage> {
         self.pending_installs.lock().unwrap().get(&cell).cloned()
+    }
+
+    fn note_aborted(&self, id: handover::Id) {
+        self.aborted.lock().unwrap().insert(id, Instant::now());
+    }
+
+    fn aborted(&self, id: &handover::Id) -> bool {
+        self.aborted.lock().unwrap().contains_key(id)
+    }
+
+    /// Forgets those aborted `idle` ago: no start waits for that long.
+    fn forget_aborted(&self, idle: Duration) {
+        self.aborted.lock().unwrap().retain(|_, at| at.elapsed() < idle);
     }
 }
 

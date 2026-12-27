@@ -727,6 +727,9 @@ A VM's memory cell, if it is ephemeral, moves as any other of its cells.
 If one of a VM's cells can't move, abort its plan, and move those that did back by plans of their own.
 The source still has its old copy of a persistent cell that moved: remove it with `DropCell` before that cell comes back.
 
+A host with a disk offline takes no cell: `PreCopyCellHandover` and `ReceiveCellHandover` fail with `EIO` there, as the disk may hold an older copy of it.
+Start `cladefsd` again once the disk is back, or taken out of its configuration.
+
 From `StartCellHandover` until the target took the cell or `AbortCellHandover` took it back, it opens on no host (`EBUSY` on the source, `ENOENT` on the target).
 The reservation is in the bucket: it outlives a restart of either daemon.
 
@@ -735,7 +738,7 @@ What to do with each outcome:
 | Answer | Where the cell is | Do |
 |---|---|---|
 | `StartCellHandover` fails with `EBUSY` | On the source: open there still, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, then ask again; a cell left half promoted can't move. |
-| `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's | Abort the other plan, then ask again. |
+| `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's, or this plan was aborted | Abort the other plan, then ask again, by a fresh plan if this one was aborted. |
 | `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | Undecided: the plan was aborted, or names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
 | `ReceiveCellHandover` succeeds | On the target | Open it there, and call `AbortCellHandover` on the source, which removes its copy of an ephemeral cell. |
 | Any of these fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
@@ -775,6 +778,21 @@ Builds before 2026-12-28 moved up to 64 cells by one plan.
 This build takes a plan of one cell, and refuses more with `EINVAL`.
 It reads a reservation of several cells and doesn't end it: `ReceiveCellHandover` and `AbortCellHandover` fail, and the cells open nowhere.
 Before upgrading a host, finish or abort every such hand-over it takes part in, with the build that began it.
+
+One of a single persistent cell may have been left accepted, but not finished.
+`AbortCellHandover` on its source fails with `EEXIST`, and the cell is reserved until its target finishes it: as the target starts with this build, or when `ReceiveCellHandover` is asked again.
+
+### Going back to a build before 2026-12-28
+
+A target that crashed as a persistent cell became its own finishes that as it starts, but only with this build: an earlier one leaves what was staged of the cell on the disk, and the cell doesn't open there.
+Before you start an earlier build on a host, stop `cladefsd` and look for such directories on each of its disks:
+
+```sh
+ls -d DISK/cells/*/.handover-*-*-*
+```
+
+If there is one, start this build once more, end the hand-over that it is of, if that is undecided still, and look again.
+If an earlier build runs there already, go back to this one before any host takes the cell: taken from the bucket, it lacks what its source had not uploaded.
 
 ### Cells an earlier build left half promoted
 

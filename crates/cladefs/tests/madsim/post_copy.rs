@@ -2066,7 +2066,11 @@ async fn staged(node: &madsim::runtime::NodeHandle, root: &std::path::Path) -> V
     let listing = node.spawn(async move {
         serving().await;
         host_fs::may_block(|| {
-            let paths = host_fs::read_dir(&tenant).unwrap().map(|entry| entry.unwrap().path());
+            let entries = match host_fs::read_dir(&tenant) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+                entries => entries.unwrap(),
+            };
+            let paths = entries.map(|entry| entry.unwrap().path());
             let named = |path: &PathBuf| {
                 path.file_name().unwrap().to_string_lossy().starts_with(".handover-")
             };
@@ -2201,11 +2205,44 @@ async fn a_cell_taken_opens_with_what_was_staged() {
     assert!(staged(&moving.nodes[1], &moving.roots[1]).await.is_empty());
 }
 
+// Nor does the same target, asked to take the cell by its ID, by the token it has it by, take it from
+// the bucket over what it staged.
+#[madsim::test]
+async fn a_cell_taken_is_not_made_anew_from_the_bucket() {
+    let moving = both_kinds_moving().await;
+    moving.stopped_at(TargetFault::AfterAccept, "interrupted after acceptance").await;
+    kill_down(moving.nodes[0].id()).await;
+    let making = CreateCellRequest {
+        tenant: 0,
+        cell: moving.persistent.0,
+        token: Some(12),
+        capacity: 64 << 20,
+        kind: CellKind::Disk as i32,
+        fsync: FsyncLevel::Wal as i32,
+        force_drop_wal: true,
+        ..Default::default()
+    };
+    let made = moving.mgr.spawn(async move { connect(2).await.create_cell(making).await });
+    let refused = made.await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(cladefs::Errno::EEXIST));
+    moving.check_moved().await;
+}
+
+/// What becomes of a hand-over that a build before left accepted, before its target, upgraded, boots.
+#[derive(Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// The target is asked again, and crashes once it gave itself the cell.
+    AskedAgain,
+    /// The source is asked to abort it.
+    Aborted,
+}
+
 // A build before staged a persistent cell under a name that says no holder, and wrote that the
 // hand-over was accepted before it gave the cell away. Its target, upgraded, finishes that: at boot,
 // or asked again, and then crashed between the two, when only the stage's name says that it is the
-// cell's.
-async fn installs_what_the_build_before_took(asked_again: bool) {
+// cell's. An abort leaves the reservation, without which nothing would.
+async fn installs_what_the_build_before_took(meanwhile: Meanwhile) {
     let mut moving = both_kinds_moving().await;
     moving.stopped_at(TargetFault::BeforeAccept, "interrupted before acceptance").await;
     for stage in staged(&moving.nodes[1], &moving.roots[1]).await {
@@ -2223,8 +2260,17 @@ async fn installs_what_the_build_before_took(asked_again: bool) {
     for id in moving.cells() {
         handover::leave_decided(&*moving.bucket, id, Decision::Accept).await.unwrap();
     }
-    if asked_again {
-        moving.stopped_at(TargetFault::AfterAccept, "interrupted after acceptance").await;
+    match meanwhile {
+        Meanwhile::Nothing => {}
+        Meanwhile::AskedAgain => {
+            moving.stopped_at(TargetFault::AfterAccept, "interrupted after acceptance").await;
+        }
+        Meanwhile::Aborted => {
+            for receiving in &moving.moves {
+                let answer = abort_of(&moving.mgr, receiving.plan.as_ref().unwrap(), 1).await;
+                assert_eq!(answer, Err(Some(cladefs::Errno::EEXIST)));
+            }
+        }
     }
     kill_down(moving.nodes[0].id()).await;
     moving.restart_target().await;
@@ -2234,12 +2280,77 @@ async fn installs_what_the_build_before_took(asked_again: bool) {
 
 #[madsim::test]
 async fn an_upgraded_target_installs_what_the_build_before_took() {
-    installs_what_the_build_before_took(false).await;
+    installs_what_the_build_before_took(Meanwhile::Nothing).await;
 }
 
 #[madsim::test]
 async fn an_upgraded_target_asked_again_and_crashed_installs_it_too() {
-    installs_what_the_build_before_took(true).await;
+    installs_what_the_build_before_took(Meanwhile::AskedAgain).await;
+}
+
+#[madsim::test]
+async fn an_upgraded_target_installs_what_its_source_could_not_abort() {
+    installs_what_the_build_before_took(Meanwhile::Aborted).await;
+}
+
+// A start that its abort overtook reserves nothing: the abort answered that the cell stays.
+#[madsim::test]
+async fn a_start_after_its_abort_reserves_nothing() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (_nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let plan = placing(0x76, cell, (10, 12));
+    assert_eq!(abort_of(&mgr, &plan, 1).await, Ok(()));
+    let starting = StartCellHandoverRequest { plan: Some(plan), transfer: vec![] };
+    let started = mgr.spawn(async move { connect(1).await.start_cell_handover(starting).await });
+    let refused = started.await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(cladefs::Errno::ESTALE));
+    let id = CellId { tenant: 0, id: cell };
+    assert!(head::get(&*bucket, id).await.unwrap().unwrap().transfer.is_none());
+    moved_by(&mgr, &placing(0x77, cell, (10, 12)), (1, 2)).await;
+}
+
+// One of a target's disks holds what an aborted hand-over staged of an ephemeral cell, and is offline
+// as the next one comes: that is refused until the disk is back, or a boot would install the older
+// copy as the cell.
+#[madsim::test]
+async fn a_target_with_a_disk_offline_takes_no_cell() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let kept = Kept { extra_rw_disks: 1, ..Kept::ephemeral(2) };
+    let (nodes, roots) = hosts_keeping(2, &bucket, kept);
+    let mgr = manager();
+    let hosts = (host_incarnation(&nodes[0]).await, host_incarnation(&nodes[1]).await);
+    let target = nodes[1].id();
+    let running = || madsim::runtime::Handle::current().get_node(target).unwrap();
+    let (parent, cell) = write_ephemeral_cell(&nodes[0], &mgr, 42).await;
+
+    let aborted = rehoming(0x78, cell, hosts);
+    let receiving = reserved(&mgr, &aborted, 1, &[]).await;
+    stopping_at(&nodes[1], TargetFault::BeforeAccept).await;
+    received(&mgr, &receiving, 2).await.unwrap_err();
+    let disks = [0, 1].map(|disk| roots[1].join(format!("disk{disk}")));
+    let first = staged(&nodes[1], &disks[0]).await;
+    let holding = &disks[usize::from(first.is_empty())];
+    assert_eq!(staged(&nodes[1], holding).await.len(), 1);
+    kill_down(target).await;
+    assert_eq!(abort_of(&mgr, &aborted, 1).await, Ok(()));
+
+    host_fs::faults::kill_disk(target, holding);
+    node_local::start(target);
+    let receiving = reserved(&mgr, &rehoming(0x79, cell, hosts), 1, &[]).await;
+    let refused = received(&mgr, &receiving, 2).await.unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(cladefs::Errno::EIO));
+
+    host_fs::faults::revive_disk(target, holding);
+    restart_host(target).await;
+    received(&mgr, &receiving, 2).await.unwrap();
+    for disk in &disks {
+        assert!(staged(&running(), disk).await.is_empty());
+    }
+    verify_ephemeral_cell(&running(), parent, cell, 42).await;
 }
 
 // Board 19193: a target started again keeps what it staged for a hand-over that is undecided, as

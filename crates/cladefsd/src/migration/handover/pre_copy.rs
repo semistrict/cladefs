@@ -253,7 +253,7 @@ async fn one_round(
     if stop.has_changed().map_err(|_| stale())? {
         return Err(stale());
     }
-    let _reservation = pool(d)?.reserve_cell(p.cell).map_err(errno)?;
+    let _reservation = every_disk(d)?.reserve_cell(p.cell).map_err(errno)?;
     if p.ephemeral() && cells::find_managed_cell(pool(d)?, p.cell).await.map_err(errno)?.is_some() {
         let b = daemon_bucket_on(d).map_err(errno)?;
         let h = held(&b, p.cell).await?.head;
