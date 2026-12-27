@@ -154,8 +154,8 @@ service Cladefsd {
   // of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
   // host, so that success says only that the host asked has no copy that this plan left, not where
   // the cell is: it may have come back since. If a CreateCell took the cell, not the plan's move
-  // (ReceiveCellHandover, asked again, fails with ESTALE), commits that were never uploaded are in
-  // that copy alone, and go with it.
+  // (ReceiveCellHandover, asked again, fails with ESTALE), commits that neither the bucket nor a
+  // Peer WAL backup had are in that copy alone, and go with it.
   // FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
   // use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
   // cell itself, as the destination does; or if the host that got an ephemeral cell was

@@ -805,15 +805,15 @@ What to do with each outcome:
 | `FinishCellHandover` fails with `EBUSY` | On the source: it has yet to move | Call `ReceiveCellHandover` until it succeeds, then ask again. |
 | `FinishCellHandover` fails with `EAGAIN` | No longer on the source, whose copy is in use for a moment | Ask again. |
 | `FinishCellHandover` fails with `ESTALE` | As its head says. The host asked has no copy that this plan left, and the cell didn't move by this plan, or is back on that host, or the call went to the target; or the host that got it was decommissioned, and the source keeps its copy | Nothing: no copy that this plan left is in the way. |
-| `FinishCellHandover` fails otherwise, or never answers | No longer on the source, if `ReceiveCellHandover` had succeeded | Ask again. |
+| `FinishCellHandover` fails otherwise, or never answers | As its head says; the source may still have the copy that this plan left | Ask again. |
 | `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | As its head says | Ask again with the same arguments, or call `AbortCellHandover` on the source, as often as it takes to get one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late move can land | Open it on the source, or move it by a fresh plan. |
 | `AbortCellHandover` fails with `EEXIST` | No longer on the source: on the target, or where another plan moved it, or a `CreateCell` took it | Open it there, and call `FinishCellHandover` on the source; if a `CreateCell` took it, read what that leaves behind first, below. `ReceiveCellHandover`, asked again, succeeds only while the cell is where this plan moved it. |
 | `AbortCellHandover` fails with `ENOENT` | Nowhere: it was deleted | Nothing. |
 | `AbortCellHandover` fails with `EIO` | On the source, on a disk that can't be read, and may move yet | Bring the disk back, then ask again. |
 
-- **A cell that a `CreateCell` took has what the bucket had of it**, unlike one that a plan moved.
-  Commits that the source never uploaded are in the source's copy alone, and the cell can't have them back.
+- **A cell that a `CreateCell` took has what the bucket had of it, and what its Peer WAL backup did**, unlike one that a plan moved, which has all.
+  Other commits, which the source never uploaded, are in the source's copy alone, and the cell can't have them back.
   `FinishCellHandover` removes them with that copy, as `DropCell` does: until then a persistent cell's fail the source's drain.
 - **An offer outlives its daemon.**
   After the source restarts, `AbortCellHandover` still takes back what the daemon before it offered.

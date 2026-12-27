@@ -450,8 +450,9 @@ fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
 /// here only fail a drain (board 19949). Done once it is gone for good, or if there is none.
 ///
 /// Its marker names the plan, so that however late this is asked, it takes no other directory: not
-/// that of a cell which came back since. Commits that never left it go with it, if it was no move of
-/// the plan's that took the cell, but a `CreateCell` elsewhere: which it was, only the target knows.
+/// that of a cell which came back since. Commits that never left it, for the bucket or a Peer WAL
+/// backup, go with it, if it was no move of the plan's that took the cell, but a `CreateCell`
+/// elsewhere: which it was, only the target knows.
 /// Refused, nothing removed: `EBUSY` while the cell may move yet, `EAGAIN` while the directory is in
 /// use, `ESTALE` if it is kept as the host that got the cell was decommissioned, or if there is none
 /// of the plan's, and the cell didn't move, or is on this host, as on its target.
