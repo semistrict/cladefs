@@ -32,8 +32,9 @@ pub(super) struct InstallOptions {
     pub(super) wake: WakePolicy,
     pub(super) write_protect: bool,
     pub(super) stale_fallback: bool,
-    /// No fault waits for these pages: one whose mapping the VM process has replaced since is left
-    /// to it, not an error.
+    /// No fault waits for these pages, so that none of them ends the VM: one whose mapping the VM
+    /// process has replaced since is left to it, and the rest are given up at one the host has no
+    /// memory to bring back from swap.
     pub(super) ahead: bool,
 }
 
@@ -1033,6 +1034,7 @@ pub(super) fn install_inner_on(
         Exists(u64),
         RetryAfterEvents,
         RetrySinglePage,
+        GiveUp,
     }
 
     let allow_sync_refetch = matches!(opts.refetch, RefetchPolicy::SyncRefetch);
@@ -1111,6 +1113,16 @@ pub(super) fn install_inner_on(
                             Err(err) if err.raw_os_error() == Some(libc::ENOENT) && opts.ahead => {
                                 Ok(Step::Advance(ps))
                             }
+                            // No memory to bring the page back from swap: `ENOMEM`, which Linux 7
+                            // reports as `EFAULT`. The page is there, as the slab is held here.
+                            Err(err)
+                                if matches!(
+                                    err.raw_os_error(),
+                                    Some(libc::ENOMEM | libc::EFAULT)
+                                ) && opts.ahead =>
+                            {
+                                Ok(Step::GiveUp)
+                            }
                             Err(err) => Err(err),
                         }
                     } else {
@@ -1161,6 +1173,7 @@ pub(super) fn install_inner_on(
                 Some(Ok(Step::RetrySinglePage)) => {
                     single_page = true;
                 }
+                Some(Ok(Step::GiveUp)) => return Ok(None),
                 Some(Err(err)) => {
                     return Err(Error::io(format!("installing {:#x}", base + at), err));
                 }
