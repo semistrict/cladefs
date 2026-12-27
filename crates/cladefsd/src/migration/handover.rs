@@ -973,8 +973,10 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
         }
         _ => return Err(stale()),
     };
-    if undecided {
+    if found.transfer.is_some() {
         every_disk(d)?;
+    }
+    if undecided {
         if let Mode::Ephemeral { source_inc, .. } = p.mode
             && found.ephemeral_owner == Some(source_inc)
         {
@@ -1010,6 +1012,11 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digest: &[u8]) -> Result<C
     }
     let mut now = found;
     if now.transfer.is_some() {
+        if !i.stage.present().await.map_err(failed)? {
+            // Accepted by an earlier build, and its copy gone. Nothing but the reservation says which
+            // copy is the cell, if that turns up.
+            return Err(Status::data_loss("this host lacks the copy it accepted"));
+        }
         // Noted before the cell is this host's: from then on its stage is all there is of it, and an
         // opening that found none would go on from the bucket, without what the stage has.
         i.stage = i.stage.named_for(p.stage_holder(target)).await.map_err(failed)?;

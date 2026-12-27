@@ -70,17 +70,23 @@ impl Stage {
 
     /// It, named for `holder`: one that an earlier build staged says none, and once the head says
     /// no more of the hand-over than whose the cell is, only the name says that the stage is it.
-    /// Before the head is settled, then.
+    /// Before the head is settled, then, and durably, even if an earlier try renamed it: that one's
+    /// sync may have failed.
     pub(super) async fn named_for(self, holder: Option<u64>) -> io::Result<Self> {
         let named = Self { holder, ..self.clone() };
         let (from, to) = (self.path(), named.path());
         if from != to && aio::exists(&from).await? {
             aio::rename(&from, &to).await?;
-            if let Some(dir) = to.parent() {
-                aio::sync_dir(dir).await?;
-            }
+        }
+        if let Some(dir) = to.parent() {
+            aio::sync_dir(dir).await?;
         }
         Ok(named)
+    }
+
+    /// Whether this host has the copy, staged or installed.
+    pub(super) async fn present(&self) -> io::Result<bool> {
+        Ok(aio::exists(&self.path()).await? || aio::exists(&self.installed()).await?)
     }
 
     /// Makes it the cell's directory, the head of the cell saying that it is this host's: by `token`,
@@ -333,7 +339,7 @@ pub(crate) async fn recover_all_boot_staging(
 /// Reaps expired pre-copy grants and scratch, and settles what hand-overs left staged.
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     pre_copy::reap(d, idle).await;
-    d.migrations.forget_aborted(idle);
+    d.migrations.forget_aborted();
     // While a target is interrupted about its acceptance, hold off background staging recovery so
     // tests staging a crash there cannot race a periodic reaper tick before restarting the target
     // (board 19223).

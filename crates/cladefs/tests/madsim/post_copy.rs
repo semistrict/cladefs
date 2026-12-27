@@ -2228,6 +2228,17 @@ async fn a_cell_taken_is_not_made_anew_from_the_bucket() {
     moving.check_moved().await;
 }
 
+/// Renames each of `paths`, on a disk of `node`'s, from its first to its second.
+async fn renamed(node: &madsim::runtime::NodeHandle, paths: Vec<(PathBuf, PathBuf)>) {
+    let renaming = async move {
+        for (from, to) in paths {
+            host_fs::aio::rename(&from, &to).await.unwrap();
+            host_fs::aio::sync_dir(to.parent().unwrap()).await.unwrap();
+        }
+    };
+    node.spawn(renaming).await.unwrap();
+}
+
 /// What becomes of a hand-over that a build before left accepted, before its target, upgraded, boots.
 #[derive(Clone, Copy, PartialEq)]
 enum Meanwhile {
@@ -2236,6 +2247,8 @@ enum Meanwhile {
     AskedAgain,
     /// The source is asked to abort it.
     Aborted,
+    /// The target is asked again while what it staged is not to be found.
+    AskedWithoutTheStage,
 }
 
 // A build before staged a persistent cell under a name that says no holder, and wrote that the
@@ -2249,13 +2262,7 @@ async fn installs_what_the_build_before_took(meanwhile: Meanwhile) {
         let name = stage.file_name().unwrap().to_str().unwrap();
         let fields: Vec<&str> = name.split('-').take(3).collect();
         let old = stage.with_file_name(fields.join("-"));
-        moving.nodes[1]
-            .spawn(async move {
-                host_fs::aio::rename(&stage, &old).await.unwrap();
-                host_fs::aio::sync_dir(old.parent().unwrap()).await.unwrap();
-            })
-            .await
-            .unwrap();
+        renamed(&moving.nodes[1], vec![(stage, old)]).await;
     }
     for id in moving.cells() {
         handover::leave_decided(&*moving.bucket, id, Decision::Accept).await.unwrap();
@@ -2270,6 +2277,22 @@ async fn installs_what_the_build_before_took(meanwhile: Meanwhile) {
                 let answer = abort_of(&moving.mgr, receiving.plan.as_ref().unwrap(), 1).await;
                 assert_eq!(answer, Err(Some(cladefs::Errno::EEXIST)));
             }
+        }
+        Meanwhile::AskedWithoutTheStage => {
+            let stages = staged(&moving.nodes[1], &moving.roots[1]).await;
+            let aside = |stage: &PathBuf| {
+                let name = stage.file_name().unwrap().to_str().unwrap();
+                (stage.clone(), stage.with_file_name(format!("aside{name}")))
+            };
+            let away: Vec<_> = stages.iter().map(aside).collect();
+            let back = away.iter().cloned().map(|(stage, aside)| (aside, stage)).collect();
+            renamed(&moving.nodes[1], away).await;
+            for (id, receiving) in moving.cells().into_iter().zip(&moving.moves) {
+                received(&moving.mgr, receiving, 2).await.unwrap_err();
+                let head = head::get(&*moving.bucket, id).await.unwrap().unwrap();
+                assert!(head.transfer.is_some(), "{id} was given to a host without its copy");
+            }
+            renamed(&moving.nodes[1], back).await;
         }
     }
     kill_down(moving.nodes[0].id()).await;
@@ -2291,6 +2314,11 @@ async fn an_upgraded_target_asked_again_and_crashed_installs_it_too() {
 #[madsim::test]
 async fn an_upgraded_target_installs_what_its_source_could_not_abort() {
     installs_what_the_build_before_took(Meanwhile::Aborted).await;
+}
+
+#[madsim::test]
+async fn an_upgraded_target_without_its_copy_leaves_the_cell_reserved() {
+    installs_what_the_build_before_took(Meanwhile::AskedWithoutTheStage).await;
 }
 
 // A start that its abort overtook reserves nothing: the abort answered that the cell stays.
