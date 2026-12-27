@@ -51,9 +51,14 @@ pub struct Disks {
     pub still_staging: bool,
 }
 
-/// Whether `path` is the directory of a cell being made or received, not yet where it belongs.
+/// Whether `path` is the directory of a cell being made or received, not yet where it belongs: a
+/// hand-over's target renames the one it received in whole, until the hand-over is decided, and
+/// itself sweeps those of one aborted since, which nobody may have told it (board 20314).
 pub fn is_staging(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".staging-"))
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        [".staging-", ".handover-"].iter().any(|staging| name.starts_with(staging))
+    })
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
