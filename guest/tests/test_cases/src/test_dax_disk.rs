@@ -166,6 +166,9 @@ RUN apk add --no-cache e2fsprogs util-linux
                 // 66,536 requests one by one: under nested KVM, two minutes of them, and six with
                 // two more such guests beside it.
                 Self::Discards => 900,
+                // Two trims of 10 TiB, of 81,920 requests each: 15 s each on a machine of its own, and
+                // over two minutes under nested KVM.
+                Self::LargeExt4 => 900,
                 _ => 180,
             }
         }
@@ -367,9 +370,6 @@ mod guest {
                 TestDaxDisk::Profile(window) => return sparse::profile(DEVICE, window, &role),
                 TestDaxDisk::Ext4 | TestDaxDisk::LargeExt4 => {}
             }
-            // Trimming an ext4 of 10 TiB takes minutes (board 20178): that one frees no block, and
-            // isn't trimmed.
-            let trims = matches!(*self, TestDaxDisk::Ext4);
             fs::create_dir_all(MNT).unwrap();
             let mount_dax = || {
                 mount(c"ext4", "dax");
@@ -401,9 +401,7 @@ mod guest {
                         disk_window(self.window()).made > 0,
                         "no DAX fault on a shared mapping"
                     );
-                    if trims {
-                        write_and_trim_ext4();
-                    }
+                    write_and_trim_ext4();
                     fs::File::open(MNT).unwrap().sync_all().unwrap();
                     crate::guest_init::say_out("WRITTEN");
                     crate::guest_init::crash();
@@ -418,12 +416,8 @@ mod guest {
                     assert!(is_dax(WRITTEN) && is_dax(MAPPED), "the files, mounted again, DAX");
                     assert_eq!(disk_window(self.window()).made, 0, "reads built struct pages");
                     let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
-                    if trims {
-                        verify_ext4();
-                        oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
-                    } else {
-                        oracle.verify_nothing_freed("dax-disk-read-umounted", MNT);
-                    }
+                    verify_ext4();
+                    oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
                     oracle.finish();
                     println!("OK");
                 }

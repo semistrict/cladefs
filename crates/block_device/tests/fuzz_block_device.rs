@@ -226,6 +226,23 @@ fn assert_full_image_eq(blocks: &BlockDevice, expected: &[u8], context: &str) {
     assert_eq!(got.as_slice(), expected, "{context}: image contents diverged");
 }
 
+/// `known_empty` of the ranges of `blocks` that `cur` picks, against what the last commit left: true
+/// only of zeros, and always of a device that holds nothing at all.
+fn assert_known_empty(blocks: &BlockDevice, committed: &[u8], cur: &mut InputCursor<'_>) {
+    let block = blocks.block_size() as usize;
+    let span = committed.len().div_ceil(block) + 2;
+    let start = cur.usize_below(span);
+    let end = start + 1 + cur.usize_below(span - start);
+    for (start, end) in [(start, end), (start, start + 1), (0, span)] {
+        let range = (start * block) as u64..(end * block) as u64;
+        let kept = &committed[(start * block).min(committed.len())..];
+        let kept = &kept[..kept.len().min((end - start) * block)];
+        let empty = blocks.known_empty(range.clone());
+        assert!(!empty || kept.iter().all(|&byte| byte == 0), "{range:?} holds data, said empty");
+        assert!(empty || !committed.is_empty(), "{range:?} of an empty device, not said empty");
+    }
+}
+
 fn open_device(
     device: DeviceHolder,
     options: Options,
@@ -384,6 +401,7 @@ fn fuzz_block_device_stateful_reference_model() {
                     if cur.bool() {
                         blocks.check().expect("check after flush");
                     }
+                    assert_known_empty(&blocks, &committed_model, &mut cur);
                 }
                 // 6: Stage pending writes without committing root (unmapped only).
                 6 if !mapped => {
@@ -433,7 +451,9 @@ fn fuzz_block_device_stateful_reference_model() {
                         blocks.extents().expect("extents after reopen"),
                         "step {step}: leaked orphan extents after reopen"
                     );
+                    assert_known_empty(&blocks, &committed_model, &mut cur);
                     blocks.check().expect("check after reopen");
+                    assert_known_empty(&blocks, &committed_model, &mut cur);
                 }
                 // 9: Mapped window fetch/unfetch or extent runs query.
                 _ => {
