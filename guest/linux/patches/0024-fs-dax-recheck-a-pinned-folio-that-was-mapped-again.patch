@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright 2026 The cladefs Authors.
 # Upstream: not yet sent (board 17980); drop once upstream and in the base kernel.
-fs/dax, xfs: don't sleep on a pinned folio that was mapped again
+fs/dax, xfs, ext4: don't sleep on a pinned folio that was mapped again
 
 What takes a DAX folio down unmaps it, and if it is still referenced sleeps
 until the count reaches zero: dax_break_layout() for truncate and fallocate,
@@ -26,7 +26,7 @@ No wake-up tells of a pin that goes under a mapping, and unpinning can't afford
 one.  So sleep for DAX_BUSY_RECHECK at most, then unmap the folio again and look
 again.  The last put of a folio that isn't mapped still wakes the waiter at
 once.  For dax_break_layout() the filesystem's callback does the sleeping: XFS's
-is bounded here, and ext4's and fuse's, which still call schedule(), need the
+and ext4's are bounded here, and fuse's, which still calls schedule(), needs the
 same.  dax_break_layout_final() needs none of it: an inode being evicted has no
 mappings.
 
@@ -136,6 +136,18 @@ index 4e5f6f4..77c9f8d 100644
 +	return dax_wait_busy(busy, TASK_INTERRUPTIBLE);
  }
  EXPORT_SYMBOL_GPL(dax_wait_busy_folio_idle);
+ 
+diff --git a/fs/ext4/inode.c b/fs/ext4/inode.c
+--- a/fs/ext4/inode.c
++++ b/fs/ext4/inode.c
+@@ -4380,7 +4380,7 @@ int ext4_update_disksize_before_punch(struct inode *inode, loff_t offset,
+ static void ext4_wait_dax_page(struct inode *inode)
+ {
+ 	filemap_invalidate_unlock(inode->i_mapping);
+-	schedule();
++	schedule_timeout(DAX_BUSY_RECHECK);
+ 	filemap_invalidate_lock(inode->i_mapping);
+ }
  
 diff --git a/fs/xfs/xfs_inode.c b/fs/xfs/xfs_inode.c
 index 36b3953..0f80761 100644

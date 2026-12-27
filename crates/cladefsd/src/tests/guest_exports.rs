@@ -129,7 +129,7 @@ fn read_after_drop() {
     }
     drop(file);
     let path = root.join("disk");
-    let mut options = DiskImportOptions::new(DiskFs::Xfs);
+    let mut options = DiskImportOptions::new(DiskFs::Ext4);
     options.make_version = true;
     let (cell, version) = control(crate::cells::import_disk(
         daemon,
