@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Hand-overs that must not go through: of a cell another host has taken since the plan was made,
-//! and of bytes that aren't the source's as they arrive.
+//! Hand-overs that must not go through: of a cell taken since the plan was made, and of bytes that
+//! aren't the source's as they arrive.
 
 use super::post_copy::{arm, made_cell, offering, paused_writer, placing, received};
 use super::*;
@@ -40,17 +40,22 @@ async fn assert_not_there(host: &madsim::runtime::NodeHandle, id: CellId, when: 
     assert_eq!(host.spawn(opening).await.unwrap(), Err(cladefs::Errno::ENOENT), "{when}");
 }
 
-/// A host taken for lost has its cells taken over while a manager still moves them: nothing the
-/// manager asks for then, of either host, copies the cell, starts its hand-over or touches the
-/// taker's head, whichever order it is asked in.
+/// A cell is taken while a manager still moves it: by another host, its source taken for lost, or
+/// by the source itself, opened again. Nothing the manager asks for then, of either host, grants or
+/// makes a copy of the cell, starts its hand-over or touches the taker's head, and an abort says
+/// whether the cell left the plan's placement.
 #[madsim::test]
-async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
+async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    // The taker's placement token is the source's or another: the first is told by its epoch.
-    for (round, token) in [(1u8, 10), (2, 11)] {
+    // The taker's placement token is the plan's source's or a later one: the first is told by its
+    // epoch alone. The source's own directory stays the head's when it takes the cell again: only
+    // what the head says of its writer then tells a start that the plan is stale.
+    for (round, by_source, token) in
+        [(1u8, false, 10), (2, false, 11), (3, true, 10), (4, true, 11)]
+    {
         let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
         let id = CellId { tenant: 0, id: cell };
         let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
@@ -65,7 +70,10 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
         .unwrap();
 
         let found = head::read(&*bucket, id).await.unwrap();
-        let taking = Taking { holder: 41, token, ..Taking::default() };
+        let source_copy = found.head().unwrap().unwrap().copy;
+        assert!(source_copy.is_some());
+        let copy = if by_source { source_copy } else { Some(4141) };
+        let taking = Taking { holder: 41, token, copy, ..Taking::default() };
         let taken = head::take(&*bucket, id, found, &taking).await.unwrap().head;
         assert_ne!(taken.epoch, barrier.writer_epoch);
 
@@ -78,24 +86,15 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
             let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
             refused("a start", connect(1).await.start_cell_handover(start).await.unwrap_err());
             let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
-            let granted = connect(1).await.allow_cell_pre_copy(grant).await;
-            // A grant is by placement alone, and gives a copy that nothing installs.
-            match token {
-                10 => drop(granted.unwrap()),
-                _ => refused("a grant", granted.unwrap_err()),
-            }
+            refused("a grant", connect(1).await.allow_cell_pre_copy(grant).await.unwrap_err());
             for host in [1, 2] {
                 let abort = AbortCellHandoverRequest { plan: Some(plan.clone()) };
-                // Done, with nothing to undo, or told that the cell left: what it left of the head is
-                // told below.
-                if let Err(err) = connect(host).await.abort_cell_handover(abort).await {
-                    let errno = cladefs::cladefsd::control::errno(&err);
-                    assert_eq!(
-                        errno,
-                        Some(cladefs::Errno::EEXIST),
-                        "round {round}, an abort: {err}"
-                    );
-                }
+                let aborted = connect(host).await.abort_cell_handover(abort).await;
+                let said = aborted.map(drop).map_err(|err| cladefs::cladefsd::control::errno(&err));
+                // At a later token it left the plan's source, unless it is on the host asked.
+                let left = token != 10 && !(by_source && host == 1);
+                let expected = if left { Err(Some(cladefs::Errno::EEXIST)) } else { Ok(()) };
+                assert_eq!(said, expected, "round {round}, an abort at host {host}");
             }
         })
         .await
