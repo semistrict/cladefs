@@ -806,6 +806,11 @@ mod platform {
                  macOS HVF",
             ));
         }
+        if spec.disable_pause_exits {
+            return Err(Status::unimplemented(
+                "disable_pause_exits is only supported on Linux x86_64: arm64 has no exit at PAUSE",
+            ));
+        }
         let mut cmdline =
             String::from("root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait");
         if let Some(ro_param) = ro_kernel_param(&spec.extra_disks) {
@@ -1005,6 +1010,12 @@ mod platform {
                 .map(|window| window.unwrap_or(DAX_ALIGN))
                 .fold(0_u64, u64::saturating_add);
             crate::vmm::kvm_mmu::Exposure::boot(minimum, true)?;
+        } else if spec.disable_pause_exits {
+            // Such a guest is never snapshotted, so no restore has to be told of the setting,
+            // which Firecracker's snapshots do not hold.
+            return Err(Status::failed_precondition(
+                "disable_pause_exits requires nested_virtualization, whose guests alone need it",
+            ));
         }
         // Validate architecture compatibility up front on CreateMachine so wrong-arch templates
         // fail immediately rather than waiting until StartMachine.
@@ -1122,6 +1133,11 @@ mod platform {
         let mut nested = spec(0, 256 << 30, 256 << 30);
         nested.nested_virtualization = true;
         assert_eq!(code(&nested), None);
+        nested.disable_pause_exits = true;
+        assert_eq!(code(&nested), None);
+        nested.nested_virtualization = false;
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
+        nested.nested_virtualization = true;
         nested.cpu_template = "auto".into();
         assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
         nested.cpu_template.clear();

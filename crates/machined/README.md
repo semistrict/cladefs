@@ -51,6 +51,9 @@ CladeFS high-density stack out of the box:
   and host KVM support. Root and extra DAX windows together may total at most 512 GiB,
   including windows inferred from cell capacities. Firecracker cannot save nested vCPU
   state, so machined refuses snapshots of these guests. Restores retain the recorded exposure.
+  `disable_pause_exits: true` stops the host's KVM from exiting at such a guest's `PAUSE`s, for
+  nested guests that need an exit at each of their own: on AMD, KVM before Linux 7.1 lifts some of
+  those when it schedules the vCPU back in.
 - **Portable CPU templates (`MachineSpec.cpu_template`):** optional portable baselines (`"auto"`,
   `"x86-64-v3"`, `"x86-64-v2"`, `"armv8.0"`, plus Firecracker static templates `T2A`/`T2CL`/
   `T2S`/`T2`/`C3`/`V1N1`) applied via Firecracker `PUT /cpu-config` (or `PUT /machine-config`

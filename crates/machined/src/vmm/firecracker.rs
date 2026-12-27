@@ -418,6 +418,9 @@ impl Vm {
                 "smt": false,
                 "track_dirty_pages": false,
             });
+            if spec.disable_pause_exits {
+                machine_cfg["disable_pause_exits"] = json!(true);
+            }
             if let FirecrackerCpuConfig::Static(static_name) = fc_cpu_config {
                 machine_cfg["cpu_template"] = json!(static_name);
             }

@@ -327,9 +327,16 @@ type MachineSpec struct {
 	// `/sys/block/vextN/tag` and `/sys/block/vextN/device/tag`). At most 8 extra disks per machine.
 	// Each cell must belong to the same tenant as `root` and must not duplicate `root` or another
 	// extra disk.
-	ExtraDisks    []*ExtraDisk `protobuf:"bytes,13,rep,name=extra_disks,json=extraDisks,proto3" json:"extra_disks,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ExtraDisks []*ExtraDisk `protobuf:"bytes,13,rep,name=extra_disks,json=extraDisks,proto3" json:"extra_disks,omitempty"`
+	// Stops the host's KVM from exiting at the machine's PAUSEs (Linux x86_64 only, and only with
+	// `nested_virtualization`). On AMD, KVM before Linux 7.1 otherwise tunes how many PAUSEs pass
+	// without an exit in a guest of the machine's too, whose own hypervisor may have asked for an
+	// exit at each: a nested guest that counts them, as a deterministic simulator does, needs this.
+	// The cost falls on a machine of several vCPUs on a busy host: KVM no longer runs another vCPU
+	// where one spins on a lock whose holder is not running.
+	DisablePauseExits bool `protobuf:"varint,14,opt,name=disable_pause_exits,json=disablePauseExits,proto3" json:"disable_pause_exits,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *MachineSpec) Reset() {
@@ -451,6 +458,13 @@ func (x *MachineSpec) GetExtraDisks() []*ExtraDisk {
 		return x.ExtraDisks
 	}
 	return nil
+}
+
+func (x *MachineSpec) GetDisablePauseExits() bool {
+	if x != nil {
+		return x.DisablePauseExits
+	}
+	return false
 }
 
 // A secondary `Kind::Disk` cell attached to a machine alongside `MachineSpec.root` (`/dev/vext0`).
@@ -2348,7 +2362,7 @@ var File_machined_v1_machined_proto protoreflect.FileDescriptor
 
 const file_machined_v1_machined_proto_rawDesc = "" +
 	"\n" +
-	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xfd\x04\n" +
+	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xad\x05\n" +
 	"\vMachineSpec\x12\x14\n" +
 	"\x05vcpus\x18\x01 \x01(\rR\x05vcpus\x12!\n" +
 	"\fmemory_bytes\x18\x02 \x01(\x04R\vmemoryBytes\x12%\n" +
@@ -2364,7 +2378,8 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\x15memory_backend_socket\x18\v \x01(\tR\x13memoryBackendSocket\x12!\n" +
 	"\fcpu_template\x18\f \x01(\tR\vcpuTemplate\x127\n" +
 	"\vextra_disks\x18\r \x03(\v2\x16.machined.v1.ExtraDiskR\n" +
-	"extraDisks\x1a9\n" +
+	"extraDisks\x12.\n" +
+	"\x13disable_pause_exits\x18\x0e \x01(\bR\x11disablePauseExits\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8b\x01\n" +
