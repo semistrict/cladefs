@@ -127,6 +127,8 @@ async fn wait_for_attached_peer(
 
 /// Opens a cell with `open`, asking again while the backup peer of the host that had it can't be
 /// reached (`EBUSY`), as a VMM does. Any other refusal fails the test.
+/// For an opening that may have to read a replica another host keeps: elsewhere `EBUSY` is a bug,
+/// which asking again would hide.
 pub(super) async fn opened<T, F>(open: impl Fn() -> F) -> T
 where
     F: Future<Output = Result<T, cladefs::Errno>>,
