@@ -50,6 +50,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/bazel
+        with:
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
       - run: scripts/check-hand-mutants.sh
 
   # Host Linux kselftests/mm smoke suite gating the MM primitives cladefsd and Firecracker depend
@@ -110,6 +113,9 @@ jobs:
           submodules: true
       - uses: ./.github/actions/guest-host
       - uses: ./.github/actions/bazel
+        with:
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
       - uses: ./.github/actions/guest-kernel
         id: kernel
       # In a tarball, which keeps their modes, as an artifact's files alone don't.
@@ -468,6 +474,8 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: madsim
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
       - name: Build the madsim binaries
         run: |
           CLADEFS_MADSIM_BUILD_ONLY="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh
@@ -530,6 +538,8 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.parts }}
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
       - name: The open files a process may keep, as a host's
         run: sudo sysctl -w kern.maxfiles=1048576 kern.maxfilesperproc=524288
       - name: scripts/test.sh

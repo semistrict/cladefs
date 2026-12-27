@@ -9,14 +9,15 @@
 #
 # Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) designed for low queue
 # pressure and <5m wall-clock:
-# - `changes` computes the matrix and checks the source inventory and commit history in a single checkout.
+# - `changes` computes the matrix and checks the source inventory, Markdown wrapping, and commit
+#   history in a single checkout.
 # - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
 #   `firecracker-series`, `unkernel-sanitizers`) are path-gated via `changes` outputs and never block `test` on the
 #   critical path.
 # - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
-#   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `fuzz-madsim`,
-#   `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
+#   job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base`, no rule searches),
+#   `fuzz`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
 #   Coccinelle only when guest/cocci changed), plus path-filtered
 #   `guest`/`go`/`firecracker`/`worker`. macOS is skipped on PRs.
 # - Heavy/post-merge checks (full workspace, soak, musl-release, object-stores,
@@ -86,6 +87,7 @@ jobs:
       run_ops_examples: ${{ steps.matrix.outputs.run_ops_examples }}
       run_firecracker_series: ${{ steps.matrix.outputs.run_firecracker_series }}
       run_unkernel_sanitizers: ${{ steps.matrix.outputs.run_unkernel_sanitizers }}
+      save_cache: ${{ steps.matrix.outputs.save_cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +95,10 @@ jobs:
       # Fail before fan-out. The scripts job also checks the full Bazel graph.
       - name: Check subsystem source inventory
         run: scripts/check-subsystem-verification.py --inventory-only
+      # Markdown keeps a line per sentence (.rumdl.toml): runs here in ~6s rather than occupying a
+      # separate runner slot on every PR.
+      - name: A line per sentence, by rumdl
+        run: scripts/markdown.sh
       - name: Compute CI matrix
         id: matrix
         env:
@@ -208,6 +214,9 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Test wasm2c file barriers, park runtime, and source bundle
         if: matrix.parts == 'scripts'
         run: bazel test //gpl:fd_disk_test //gpl:park_test //gpl:bundle_source_test
@@ -261,6 +270,8 @@ jobs:
       CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
       CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
       CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
+      CLADEFS_MADSIM_TARGETED_REGRESSIONS: ${{ matrix.madsim_targeted_regressions && '1' || '0' }}
+      CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The root disk's room, which older runner images took as much as 102 of 145 GB of: the
@@ -298,9 +309,20 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: scripts/test.sh
         env:
           EXTRA_ARGS: ${{ matrix.extra_args }}
+        run: scripts/ci-linux-test.sh
+      # Shares the warm `--config=madsim` Bazel server built above (~15s instead of a separate
+      # 9.5m job); `if: !cancelled()` runs it even if a madsim seed failed (board 14999).
+      - name: Simulator fuzz tests
+        if: ${{ !cancelled() && matrix.fuzz_secs != '' }}
+        env:
+          CLADEFS_TEST_PARTS: fuzz-madsim
+          CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}
         run: scripts/ci-linux-test.sh
 
   # Pending cost approval (board 17473), leave --macos-compile off the PR
@@ -325,6 +347,9 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Test wasm2c file barriers and park runtime on macOS
         if: matrix.parts == 'workspace'
         run: bazel test //gpl:fd_disk_test //gpl:park_test
@@ -351,6 +376,9 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: object-stores
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The S3 tests, against RustFS
         run: scripts/test-rustfs.sh
       - name: The Azure tests, against Azurite
@@ -384,6 +412,9 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: soak
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The daemon against a degraded bucket, five minutes
         run: |
           # Hotbed's /mnt is the workspace F_DISK. Its syncs can stall every
@@ -453,15 +484,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The alerting rules, by promtool
         run: scripts/check-alerts.sh
-
-  # Markdown keeps a line per sentence (.rumdl.toml): a check of seconds, so it needs no path filter.
-  markdown:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: A line per sentence, by rumdl
-        run: scripts/markdown.sh
 
   # Frozen proto APIs (doc-28, board 10056): the control, mount, peer, and machined APIs only grow.
   # `scripts/format-freeze.py` runs unconditionally inside `changes`; this job runs `go/compat.sh`
@@ -562,6 +584,9 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: unkernel-sanitizers
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: The fused guest's tests under TSan
         run: bazel test --config=unkernel-tsan --test_output=errors //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
       - name: The fused guest's tests under ASan and UBSan
@@ -611,6 +636,9 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
+          remote-cache-url: https://bazel-cache.semistrict.com
+          remote-cache-token: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Build and verify static musl binaries
         run: >-
           bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
