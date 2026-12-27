@@ -22,12 +22,12 @@ sh_binary(
     srcs = ["workerd.sh"],
     args = ["test"],
     data = [
-        "//crates/cladefs:cladefsd",
-        "//crates/sqlite_cladefs_ext",
+        "//crates/cladefs:cladefsd_for_test",
+        "//crates/sqlite_cladefs_ext:sqlite_cladefs_ext_for_test",
     ],
     env = {
-        "CLADEFSD": "$(rootpath //crates/cladefs:cladefsd)",
-        "SQLITE_CLADEFS_EXT": "$(rootpath //crates/sqlite_cladefs_ext)",
+        "CLADEFSD": "$(rootpath //crates/cladefs:cladefsd_for_test)",
+        "SQLITE_CLADEFS_EXT": "$(rootpath //crates/sqlite_cladefs_ext:sqlite_cladefs_ext_for_test)",
     },
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
@@ -37,7 +37,8 @@ sh_binary(
 # live at once, and what each costs, in workerd's default storage and on cells of a cladefsd built
 # here, all optimized: `bazel run -c opt //tools/workerd:density [-- BAZEL_ARGS... [--
 # OPTIONS...]]` (a debug build is refused). cladefsd is built by workerd.sh, as it ships (static,
-# musl), as its optimized glibc build is refused. Linux only; manual.
+# musl), as its optimized glibc build is refused, on a host set up for its memory governor (`cladefsd
+# --setup-host`). Linux only; manual.
 sh_binary(
     name = "density",
     srcs = ["workerd.sh"],
