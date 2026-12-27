@@ -159,9 +159,8 @@ pub struct Handing {
     pub target: u8,
     /// What its source gave as it started; `None` until it told so.
     pub started: Option<Started>,
-    /// True once its target lost its disk. Board 19633: the host that comes back accepts what the
-    /// lost one was offered, where a refusal would keep the cell on its source. An ephemeral cell
-    /// moved so is lost. To go with that bug, and what it excuses.
+    /// True once its target lost its disk. The host that comes back is another: it takes no ephemeral
+    /// cell that the lost one was offered (board 19633), and has none of what that one accepted.
     pub target_lost: bool,
     /// Whether its target's copy, once installed, is a public base: as its source's was as it
     /// began, though its source lose its own meanwhile, but for what its files were asked since.
@@ -263,8 +262,7 @@ pub struct CellModel {
     /// (`lost`): no op picks it again.
     pub deleted: bool,
     /// True if the cell, ephemeral, went with its host's disk: nothing was told to delete it, so
-    /// its head stays until its host is decommissioned. Or if its hand-over was stranded
-    /// ([`Self::handing_stranded`]).
+    /// its head stays until its host is decommissioned.
     pub lost: bool,
     /// True while the capacity the model holds is what its owner told: not once it moved, its owner
     /// died, or its setting gave no answer.
@@ -833,13 +831,6 @@ impl CellModel {
     /// its files be gone.
     pub fn surely_its_owners(&self) -> bool {
         !self.contested && self.handing.is_none()
-    }
-
-    /// Its hand-over was accepted by a target whose disk was lost since: board 19887, its head
-    /// under the transfer for good.
-    pub fn handing_stranded(&mut self) {
-        self.handing = None;
-        (self.deleted, self.lost) = (true, true);
     }
 
     /// Version `id` was made of all it holds, uploaded, and the last `keep` were kept, if not 0.

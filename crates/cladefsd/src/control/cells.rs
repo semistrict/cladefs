@@ -650,6 +650,14 @@ impl Control {
         if cell != 0 {
             let target_id = cladefs_core::CellId { tenant, id: cell };
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
+            // A hand-over may have taken it, or be about to, with what is staged here: taken from the
+            // bucket, it would lose what its source had not uploaded.
+            crate::migration::handover::finish_pending_install(&self.daemon, target_id)
+                .await
+                .map_err(status)?;
+            if self.daemon.migrations.pending_install(target_id).is_some() {
+                return Err(status(Errno::EBUSY));
+            }
             let existing = cells::find_managed_cell(&pool, target_id).await.map_err(status)?;
             if let Some(existing) = existing {
                 // Serialize unmade classification and cleanup with concurrent `DropCell` /
