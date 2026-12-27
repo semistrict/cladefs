@@ -415,9 +415,19 @@ pub(super) struct Connection {
     reads: OnceLock<crate::reads::Trace>,
     /// What says, as it drops, that the connection has: dropped after its cell, window, open
     /// extents, tenant (`pinned_version`), and hold of its cell's path (TASK-79.34, board 17360).
+    /// Also carries the `connections_work` guard so `drain_daemon` waits for the cell's async
+    /// close even if the connection's own task panics (board 20292).
     /// Must remain the last field of [`Connection`] so its struct-held clone drops strictly after
     /// `self.tenant`, while [`Connection::drop`] moves a second clone into the async teardown task.
-    alive: Arc<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+    alive: Arc<ConnectionAlive>,
+}
+
+/// Held by [`Connection::alive`] and moved into [`Connection::drop`]'s teardown task so both
+/// `gone_for_good` and `daemon.connections_work` wait for cell close even on task panic
+/// (board 20292).
+pub(super) struct ConnectionAlive {
+    _gone: tokio::sync::oneshot::Sender<std::convert::Infallible>,
+    _connected: Option<crate::drain::Doing>,
 }
 
 /// cladefs: the failpoint of requests of `kind`, if they have one (TASK-44.10).
@@ -1552,7 +1562,7 @@ mod malformed_ack_tests {
             report: stats::Report::new(&daemon, &peer.sender),
             page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
             named: OnceLock::new(),
-            alive: Arc::new(alive),
+            alive: Arc::new(ConnectionAlive { _gone: alive, _connected: None }),
         });
 
         let (priv_tx, priv_rx) = tokio::sync::oneshot::channel();
@@ -1608,5 +1618,44 @@ mod malformed_ack_tests {
         assert_eq!(ended, Ended::Closed);
         assert!(peer.let_go.load(Ordering::Acquire), "malformed DISK_DIRTY_ACK must let VM go");
         recv_task.await.unwrap();
+    }
+
+    /// Board 20292: if a connection's task panics during `finish_connection` (for example in
+    /// `flush_commits`), `daemon.connections_work` stays held by `Connection::alive` until the
+    /// teardown task finishes closing the cell, so `drain_daemon` waits for the close and reports
+    /// the cell's lost commits instead of returning `Ok(())` early.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_waits_for_cell_close_when_finish_connection_panics() {
+        let _scenario = fail::FailScenario::setup();
+        let daemon = Daemon::new();
+        let tenant = default_tenant_on(&daemon).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
+        let path = root.join("ephemeral-panic-drain");
+
+        let stream = connect_in_memory(Arc::clone(&tenant)).unwrap();
+        let client_path = path.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            let opening =
+                crate::client::Opening::CreateEphemeral(16 << 20, bucket_cell::cell::Kind::Disk);
+            let client = crate::client::Client::over(stream, &client_path, opening).unwrap();
+            let extent = ExtentId { cell: client.cell(), sequence: 1 };
+            let data = [9u8; 4096];
+            client.write(extent, 0, &[cladefs_core::VolatileSlice::from(&data[..])]).unwrap();
+            client.commit_ordered(None).unwrap();
+            client
+        })
+        .await
+        .unwrap();
+
+        fail::cfg("cell::flushing", "panic").unwrap();
+        let result = crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(30)).await;
+        fail::remove("cell::flushing");
+        drop(client);
+        let left = result.expect_err("drain must wait for cell close and report lost commits");
+        assert!(
+            left.lost > 0,
+            "drain verdict must include the ephemeral cell's lost commits, got {left:?}"
+        );
     }
 }

@@ -906,6 +906,11 @@ impl PeerWalStore {
                 return Err(refused);
             }
             let disk = &self.disks[active.disk_idx];
+            // Honour disk health and placement (`!Offline` and `!ReadOnly`): a disk made
+            // `read_only` or taken offline refuses further backup records (board 20443).
+            if !disk.host_disk.accepts_writes() {
+                return Err(PeerWalError::ResourceExhausted);
+            }
             // Its writer waits for the bucket then, where a cell of this host's would be refused its
             // guest's writes.
             let Some(charge) = Charge::admitted(&disk.host_disk, write_len) else {
@@ -1153,11 +1158,17 @@ impl PeerWalStore {
         }
     }
 
-    /// The disk with the most room for a new replica; none, if none has any.
+    /// The disk with the most room for a new replica among disks accepting new cells (`Online` and
+    /// `ReadWrite`); none, if none qualifies (board 20443).
     fn pick_disk(&self) -> Result<usize, PeerWalError> {
-        let rooms = self.disks.iter().map(|disk| disk.host_disk.spare_for_new_backup());
-        let most = rooms.enumerate().filter(|&(_, room)| room > 0);
-        let most = most.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
+        let rooms = self.disks.iter().enumerate().filter_map(|(idx, disk)| {
+            if !disk.host_disk.accepts_new_cells() {
+                return None;
+            }
+            let room = disk.host_disk.spare_for_new_backup();
+            (room > 0).then_some((idx, room))
+        });
+        let most = rooms.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
         most.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
     }
 }
@@ -1743,5 +1754,71 @@ mod tests {
             let expected: Vec<_> = kept.into_iter().chain([sample_record(2, 1)]).collect();
             assert_eq!(held, expected, "dropped: {dropped}");
         }
+    }
+
+    #[tokio::test]
+    async fn pick_disk_and_append_honor_disk_health_and_placement() {
+        use bucket_cell::host_disk::{DiskPlacement, OFFLINE_SAMPLE_ERRORS};
+
+        let tmp0 = tempfile::tempdir().unwrap();
+        let tmp1 = tempfile::tempdir().unwrap();
+        let p0 = tmp0.path().to_path_buf();
+        let p1 = tmp1.path().to_path_buf();
+        let hd0 = host_fs::blocking_async(move || HostDisk::of(&p0)).await.unwrap();
+        let hd1 = host_fs::blocking_async(move || HostDisk::of(&p1)).await.unwrap();
+        // Give disk0 more room so healthy placement would prefer disk0 over disk1.
+        hd0.set_cap(Some(2 << 30));
+        hd1.set_cap(Some(1 << 30));
+        let store = PeerWalStore::open(
+            vec![
+                PeerWalDisk { root: tmp0.path().to_path_buf(), host_disk: Arc::clone(&hd0) },
+                PeerWalDisk { root: tmp1.path().to_path_buf(), host_disk: Arc::clone(&hd1) },
+            ],
+            MAX_RECOVERY_BYTES,
+        )
+        .await
+        .unwrap();
+
+        // 1. Offline disk0: new replica must land on healthy disk1.
+        for _ in 0..OFFLINE_SAMPLE_ERRORS {
+            hd0.record_sample_error();
+        }
+        let c1 = CellId { tenant: 9, id: 1 };
+        let s1 = store.open_replica(c1, 1, 0).await.unwrap();
+        store.append(&s1, &sample_record(1, 0)).await.unwrap();
+        assert!(!tmp0.path().join(PEER_WAL_SUBDIR).exists());
+        assert!(tmp1.path().join(PEER_WAL_SUBDIR).exists());
+
+        // 2. Draining disk0: still skipped for new replicas.
+        hd0.record_sample_ok();
+        hd0.set_placement(DiskPlacement::Drain);
+        let c2 = CellId { tenant: 9, id: 2 };
+        let s2 = store.open_replica(c2, 1, 0).await.unwrap();
+        store.append(&s2, &sample_record(1, 0)).await.unwrap();
+        assert!(!tmp0.path().join(PEER_WAL_SUBDIR).exists());
+
+        // 3. ReadOnly disk0: skipped for new replicas; both ReadOnly refuses open_replica.
+        hd0.set_placement(DiskPlacement::ReadOnly);
+        hd1.set_placement(DiskPlacement::ReadOnly);
+        let c3 = CellId { tenant: 9, id: 3 };
+        assert_eq!(store.open_replica(c3, 1, 0).await, Err(PeerWalError::ResourceExhausted));
+
+        // 4. Existing replica on a disk turned ReadOnly refuses further appends.
+        assert_eq!(
+            store.append(&s1, &sample_record(2, 0)).await,
+            Err(PeerWalError::ResourceExhausted)
+        );
+
+        // 5. Existing replica on a draining disk continues accepting appends while healthy,
+        //    and refuses appends once the disk goes Offline.
+        hd1.set_placement(DiskPlacement::Drain);
+        store.append(&s1, &sample_record(2, 0)).await.unwrap();
+        for _ in 0..OFFLINE_SAMPLE_ERRORS {
+            hd1.record_sample_error();
+        }
+        assert_eq!(
+            store.append(&s1, &sample_record(3, 0)).await,
+            Err(PeerWalError::ResourceExhausted)
+        );
     }
 }
