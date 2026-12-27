@@ -231,16 +231,20 @@ runs:
           nohup node "$GITHUB_ACTION_PATH/r2-proxy.mjs" \
             --ready-file "$proxy_ready" --pid-file "$proxy_pid" \
             >"$proxy_log" 2>&1 </dev/null &
+          bg_pid=$!
           proxy_url=""
-          for _ in $(seq 1 50); do
+          for _ in $(seq 1 300); do
             if [[ -s $proxy_ready ]]; then
               proxy_url=$(cat "$proxy_ready")
+              break
+            fi
+            if ! kill -0 "$bg_pid" 2>/dev/null; then
               break
             fi
             sleep 0.1
           done
           if [[ -z $proxy_url ]]; then
-            echo "bazel: r2-proxy failed to start:" >&2
+            echo "bazel: r2-proxy failed to start (pid $bg_pid alive=$(kill -0 "$bg_pid" 2>/dev/null && echo yes || echo no)):" >&2
             cat "$proxy_log" >&2 || true
             exit 1
           fi
