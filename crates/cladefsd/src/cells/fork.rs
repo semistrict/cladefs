@@ -625,6 +625,10 @@ pub(super) async fn held_at_version(
 /// 14314). Waits for a going connection's close upload/checkpoint via [`CLOSE_WAIT`] (aborting
 /// promptly on caller disconnect via `until_gone`, board 16427) and uses any live non-going writer
 /// directly.
+///
+/// `work` is not begun for a caller that gave up meanwhile (`ECONNABORTED`, board 20058): it would
+/// come after what that caller asked next and was told done, dropping the version it was told made
+/// (`keep_last`), or sharing again one it was told is shared no more.
 pub(super) async fn with_cell_detailed<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -633,6 +637,9 @@ pub(super) async fn with_cell_detailed<T>(
     // Opened by its VM, or here for one yet to come, which hasn't gone on without what it lost.
     let work = async |open_cell: &OpenCell| {
         open_cell.check_gone_on()?;
+        if cladefs_core::caller::is_gone() {
+            return Err(Errno::ECONNABORTED.into());
+        }
         work(open_cell).await
     };
     if let Some((writer, open_cell)) = writer_by_connection(daemon, path) {

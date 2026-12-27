@@ -71,6 +71,8 @@ mod diff;
 mod disk;
 mod faults;
 mod flush;
+#[cfg(target_os = "linux")]
+mod held;
 mod live;
 mod lookahead;
 mod persist;
@@ -1688,7 +1690,7 @@ impl Vm {
             cell_key,
             #[cfg(target_os = "linux")]
             post_copy::Endpoint::for_vm(&vm),
-        )?);
+        ));
         {
             let writer = vm.writer.lock().unwrap();
             send_within(
