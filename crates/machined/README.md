@@ -23,6 +23,7 @@ On Linux, `machined` spawns each Firecracker process (`--api-sock`, `--enable-pc
   Root and extra DAX windows together may total at most 512 GiB, including windows inferred from cell capacities.
   Firecracker cannot save nested vCPU state, so machined refuses snapshots of these guests.
   Restores retain the recorded exposure.
+  `disable_pause_exits: true` stops the host's KVM from exiting at such a guest's `PAUSE`s, for nested guests that need an exit at each of their own: on AMD, KVM before Linux 7.1 lifts some of those when it schedules the vCPU back in.
 - **Portable CPU templates (`MachineSpec.cpu_template`):**
   - Unset (`""`): host passthrough, whose snapshots restore only on a host of the same `vendor_id:cpu_family:model:stepping`.
     On x86_64 a `PUT /cpu-config` clears VMX and SVM alone, as a guest that sees them would make KVM allocate ~10 bytes of host memory a page of every DAX window, outside every budget (board 17371).
