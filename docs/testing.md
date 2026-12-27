@@ -127,6 +127,14 @@ Select a benchmark by name in the prebuilt Linux invocation above.
 `pgbench-ext4-dax-disk` is on `F_DISK`; compare it with the `pgbench-ext4-dax-pmem` and virtio-blk cases, on other devices.
 Its forked, density, profile, locks and no-fsync variants are separate cases in [test_pgbench.rs](../guest/tests/test_cases/src/test_pgbench.rs).
 
+`cells-per-host-dax` counts the VMs a host holds.
+`cells-per-host-soak` fills a host with VMs that work as sandboxes do (Python, a compiler, git, files and RAM of their own, long sleeps), then holds it full for two hours or `CLADEFS_CELLS_HOLD_SECS`.
+`cells-per-host-soak-zygote` does so with VMs restored of one snapshot, which share its RAM in the daemon's cache.
+Each fails if a VM reads back anything but what it wrote, if the governor reclaims memory in use over and over, or if the last quarter of the hold is worse than the first.
+A run that fails with `starved` was denied CPU time by the machine under its host: its VMs hang then, whatever cladefs does, so run it again where there is room.
+Run them with [scripts/full-host-soak.sh](../scripts/full-host-soak.sh), the first of which hotbed's schedule `full-host-soak` does each night, on a machine whose memory it may fill.
+They run on hotbed alone, never on GitHub Actions, whose `guest` job only compiles them and runs the harness's unit tests.
+
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
 [guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json`, the run in `summary.json`, and its host's CPU in `run.json`.
 [budgets.py](../scripts/budgets.py) checks daemon memory and write budgets.
