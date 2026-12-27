@@ -508,16 +508,16 @@ impl EmbeddedDaemon {
     }
 
     /// Creates a new persistent `Kind::Disk` cell of `capacity_bytes` on the running in-process
-    /// daemon, holding a new XFS ([`crate::xfs_seed::make_xfs`]: the embedded seed, grown in the
+    /// daemon, holding a new ext4 ([`crate::ext4_seed::make_ext4`]: the embedded seed, grown in the
     /// fused guest `kernel_path` to fill the cell).
-    pub fn create_xfs_cell(
+    pub fn create_ext4_cell(
         &self,
         tenant: u64,
         capacity_bytes: u64,
         kernel_path: &Path,
     ) -> Result<cladefs_core::CellId> {
         // Refused before a cell is created, not after.
-        crate::xfs_seed::check_xfs_size(capacity_bytes)?;
+        crate::ext4_seed::check_ext4_size(capacity_bytes)?;
 
         let target_tenant = if tenant != 0 { tenant } else { crate::backing::FSKIT_TENANT_ID };
         let cell_cap = cladefs_core::memory::disk_cell_capacity(capacity_bytes);
@@ -552,8 +552,8 @@ impl EmbeddedDaemon {
             let backing = Arc::new(crate::backing::CladefsCellBacking::from_block_device(
                 blocks, false, None,
             )?);
-            crate::xfs_seed::make_xfs(backing, kernel_path)
-                .with_context(|| format!("making the XFS of new cell {cell_id}"))
+            crate::ext4_seed::make_ext4(backing, kernel_path)
+                .with_context(|| format!("making the ext4 of new cell {cell_id}"))
         })();
 
         drop(embedded);
@@ -568,7 +568,7 @@ impl EmbeddedDaemon {
                     Ok(c) => c,
                     Err(cerr) => {
                         log::warn!(
-                            "cladefs_fskit: failed to connect to {} to clean up failed XFS cell {cell_id}: {cerr:#}",
+                            "cladefs_fskit: failed to connect to {} to clean up failed ext4 cell {cell_id}: {cerr:#}",
                             grpc_path.display()
                         );
                         return;
@@ -634,7 +634,7 @@ impl EmbeddedDaemon {
         }
     }
 
-    pub fn create_xfs_cell(
+    pub fn create_ext4_cell(
         &self,
         _tenant: u64,
         _capacity_bytes: u64,

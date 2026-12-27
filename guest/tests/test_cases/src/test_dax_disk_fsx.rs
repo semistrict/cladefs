@@ -2,15 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Hostile-host KVM E2E `fsx`-style verifier on XFS `dax=always` (`/dev/vext0`, board #17386).
+//! Hostile-host KVM E2E `fsx`-style verifier on ext4 with DAX (`/dev/vext0`, board #17386).
 //!
-//! Catches guest-kernel XFS-DAX + Firecracker + host-kernel UFFD-WP/THP/reclaim/staging/discard
+//! Catches guest-kernel ext4-DAX + Firecracker + host-kernel UFFD-WP/THP/reclaim/staging/discard
 //! data-corruption bugs before users hit them by running a deterministic-seed Rust `fsx` engine
 //! inside a real 4-vCPU Firecracker VM across four hostile phases:
 //!
-//! 0. **`seed`**: formats a 768 MiB `F_DISK` cell with XFS (`-b size=4096`), mounts `-o dax=always`,
+//! 0. **`seed`**: formats a 768 MiB `F_DISK` cell with ext4, mounts `-o dax`,
 //!    seeds a 48 MiB deterministic cold corpus plus initial `fsx` ops on `/mnt/disk/fsx.dat`,
-//!    verifies `xfs_repair -n`, and syncs the cell to a shared bucket.
+//!    verifies `e2fsck -f -n`, and syncs the cell to a shared bucket.
 //! 1. **`tight`**: cold-restores the cell onto a brand-new `cladefsd` daemon (fresh empty disk root
 //!    and part cache) over a throttled bucket (`CLADEFS_BUCKET_LATENCY_MS=30`) with tight
 //!    background reclaim (`CLADEFS_DISK_PRIVATE_BYTES=16M`) AND real cgroup v2 `memory.high` +
@@ -27,10 +27,10 @@
 //!    background writers remain active, asserts eager reclaim ran, and immediately `SIGKILL`s
 //!    Firecracker mid-flight.
 //! 3. **`verify`**: cold-restores onto a fourth fresh daemon (`CLADEFS_BUCKET_LATENCY_MS=25`),
-//!    mounts XFS `-o dax=always` (replaying the XFS journal), drops guest caches, verifies every
+//!    mounts it `-o dax` (replaying its journal), drops guest caches, verifies every
 //!    byte of `/mnt/disk/fsx.dat` (via both `pread` and `MAP_SHARED`) against the replayed
 //!    in-memory ground-truth image, verifies the entire 48 MiB cold corpus, unmounts, and runs
-//!    `xfs_repair -n`.
+//!    `e2fsck -f -n`.
 
 use macros::{guest, host};
 
@@ -81,7 +81,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
+RUN apk add --no-cache e2fsprogs util-linux
 ";
 
     /// Cgroup v2 `memory.high` throttle ceiling for Firecracker in Phase 1 (`tight`).
@@ -166,12 +166,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     ) -> anyhow::Result<()> {
         let vm_name = format!("{phase}-vm");
         let vm = build_vm(phase, seed, ops, cell, cladefsd, cgroup_pressure)?;
-        let fc =
-            vm.spawn_api(root, &test_setup.test_case, &vm_name, &Vm::api_socket(&vm_name))?;
+        let fc = vm.spawn_api(root, &test_setup.test_case, &vm_name, &Vm::api_socket(&vm_name))?;
         let console = fc.wait_clean(phase)?;
-        let stdout = crate::vm::without_kernel_lines(&crate::vm::guest_stdout(&std::fs::read(
-            &console,
-        )?));
+        let stdout =
+            crate::vm::without_kernel_lines(&crate::vm::guest_stdout(&std::fs::read(&console)?));
         let expected = format!("FSX_PHASE_OK {phase}");
         ensure!(
             stdout.lines().any(|line| line.trim() == expected),
@@ -199,7 +197,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 .map(|s| s.parse::<usize>().context("parsing CLADEFS_FSX_OPS"))
                 .transpose()?
                 .unwrap_or(DEFAULT_OPS);
-            eprintln!("dax-disk-xfs-fsx-hostile: seed={seed:#x} ops={ops}");
+            eprintln!("dax-disk-fsx-hostile: seed={seed:#x} ops={ops}");
 
             let bucket_dir = dir.join("shared-bucket");
             std::fs::create_dir_all(&bucket_dir)?;
@@ -260,7 +258,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             place_cold_cell(&tight_sock, cell, 2)?;
             run_clean_phase(test_setup, &root, "tight", seed, ops, cell, &tight_sock, true)?;
             let tight_reclaimed = reclaimed_nodes(tight_metrics_addr)?;
-            eprintln!("dax-disk-xfs-fsx-hostile: tight reclaimed_nodes={tight_reclaimed}");
+            eprintln!("dax-disk-fsx-hostile: tight reclaimed_nodes={tight_reclaimed}");
             #[cfg(target_os = "linux")]
             ensure!(
                 tight_reclaimed > 0,
@@ -323,7 +321,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             );
 
             let eager_reclaimed = reclaimed_nodes(eager_metrics_addr)?;
-            eprintln!("dax-disk-xfs-fsx-hostile: eager reclaimed_nodes={eager_reclaimed}");
+            eprintln!("dax-disk-fsx-hostile: eager reclaimed_nodes={eager_reclaimed}");
             #[cfg(target_os = "linux")]
             ensure!(
                 eager_reclaimed > 0,
@@ -376,7 +374,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             run_clean_phase(test_setup, &root, "verify", seed, ops, cell, &verify_sock, false)?;
             verify_daemon.stop();
 
-            println!("OK dax-disk-xfs-fsx-hostile");
+            println!("OK dax-disk-fsx-hostile");
             Ok(())
         }
     }
@@ -404,7 +402,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 "FSX_PHASE_OK seed",
                 "FSX_PHASE_OK tight",
                 "FSX_PHASE_OK verify",
-                "OK dax-disk-xfs-fsx-hostile",
+                "OK dax-disk-fsx-hostile",
             ] {
                 if !output.contains(marker) {
                     return TestOutcome::Fail(format!("missing {marker}\n{output}"));
@@ -419,10 +417,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::crash_harness::FsKind;
+    use crate::crash_harness::guest::{MNT, fsck, mkfs, mount_dax, umount, wait_for_disk};
     use crate::guest_dax::{is_dax, try_vsock_connect};
     use nix::libc;
     use std::collections::VecDeque;
-    use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -431,8 +430,6 @@ mod guest {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt/disk";
     const FSX_PATH: &str = "/mnt/disk/fsx.dat";
     const COLD_DIR: &str = "/mnt/disk/cold";
     const BG_DIR: &str = "/mnt/disk/bg";
@@ -596,45 +593,6 @@ mod guest {
 
     fn cold_byte(file_idx: usize, offset: usize) -> u8 {
         data_byte(0xc01d_0000_0000_0000u64 | (file_idx as u64), offset)
-    }
-
-    fn wait_for_disk() {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !std::path::Path::new("/sys/block/vext0").exists() {
-            assert!(Instant::now() < deadline, "no /dev/vext0 30 s after boot");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let sectors: u64 =
-            fs::read_to_string("/sys/block/vext0/size").unwrap().trim().parse().unwrap();
-        assert_eq!(sectors * 512, DISK_CAP, "unexpected /dev/vext0 size");
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
-    }
-
-    fn mount_xfs() {
-        fs::create_dir_all(MNT).unwrap();
-        let source = CString::new(DEVICE).unwrap();
-        let target = CString::new(MNT).unwrap();
-        let data = CString::new("dax=always").unwrap();
-        // SAFETY: plain NUL-terminated C strings alive for the call.
-        let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), c"xfs".as_ptr(), 0, data.as_ptr().cast())
-        };
-        assert_eq!(ret, 0, "mount xfs -o dax=always: {}", std::io::Error::last_os_error());
-    }
-
-    fn umount_xfs() {
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: plain NUL-terminated C string alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
     }
 
     fn drop_caches() {
@@ -805,7 +763,7 @@ mod guest {
         }
     }
 
-    /// Probes whether `FALLOC_FL_COLLAPSE_RANGE` succeeds on this XFS `dax=always` mount.
+    /// Probes whether `FALLOC_FL_COLLAPSE_RANGE` succeeds on this ext4 DAX mount.
     fn probe_collapse_range() -> bool {
         let path = format!("{MNT}/.collapse-probe");
         let file = OpenOptions::new()
@@ -976,7 +934,7 @@ mod guest {
                     FsxOp::FallocZeroRange { off, len, keep_size }
                 }
                 93..=96 if self.collapse_supported && cur_len >= 3 * PAGE => {
-                    // XFS COLLAPSE_RANGE requires block-aligned off & len with off + len < cur_len.
+                    // COLLAPSE_RANGE requires block-aligned off & len with off + len < cur_len.
                     let max_end_pages = (cur_len - 1) / PAGE;
                     if max_end_pages >= 2 {
                         let off_page = rng.usize_lt(max_end_pages - 1);
@@ -1404,7 +1362,7 @@ mod guest {
     /// Background stressors running across the remaining vCPUs alongside `fsx`:
     /// - 2 writers repeatedly creating, writing (`> 4 MiB` via `pwrite` or `MAP_SHARED`),
     ///   `fsync`ing, verifying, and unlinking scratch files (driving `BlockDevice::stage()`,
-    ///   reclaim, and XFS extent churn).
+    ///   reclaim, and extent churn).
     /// - 1 thread reading random cold-corpus slices (driving throttled bucket hydration) and
     ///   issuing `FITRIM` (driving concurrent host-side discard).
     struct BackgroundStressors {
@@ -1558,7 +1516,7 @@ mod guest {
 
     impl Test for TestDaxDiskFsx {
         fn in_guest(self: Box<Self>) {
-            wait_for_disk();
+            wait_for_disk(DISK_CAP);
             let phase = std::env::var(PHASE_ENV).expect("CLADEFS_FSX_PHASE");
             let seed: u64 =
                 std::env::var(SEED_ENV).ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SEED);
@@ -1568,12 +1526,12 @@ mod guest {
 
             match phase.as_str() {
                 "seed" => {
-                    run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
-                    mount_xfs();
+                    mkfs(FsKind::Ext4);
+                    mount_dax(FsKind::Ext4);
                     let collapse = probe_collapse_range();
                     assert!(
                         collapse,
-                        "expected XFS dax=always (4 KiB blocks) to support FALLOC_FL_COLLAPSE_RANGE"
+                        "expected ext4 with DAX (4 KiB blocks) to support FALLOC_FL_COLLAPSE_RANGE"
                     );
                     seed_cold_corpus();
 
@@ -1591,13 +1549,13 @@ mod guest {
                     engine.verify_full(&file, true);
                     drop(file);
                     File::open(MNT).unwrap().sync_all().unwrap();
-                    umount_xfs();
-                    run("xfs_repair", &["-n", DEVICE]);
+                    umount();
+                    fsck(FsKind::Ext4);
                     eprintln!("fsx guest: seed phase complete (len={:#x})", engine.ref_buf.len());
                     println!("FSX_PHASE_OK seed");
                 }
                 "tight" => {
-                    mount_xfs();
+                    mount_dax(FsKind::Ext4);
                     let file = OpenOptions::new().read(true).write(true).open(FSX_PATH).unwrap();
                     assert!(is_dax(FSX_PATH), "{FSX_PATH} must be DAX");
                     let mut engine = FsxEngine::new(seed, "tight", true);
@@ -1616,13 +1574,13 @@ mod guest {
                     verify_cold_corpus("tight-end");
                     drop(file);
                     File::open(MNT).unwrap().sync_all().unwrap();
-                    umount_xfs();
-                    run("xfs_repair", &["-n", DEVICE]);
+                    umount();
+                    fsck(FsKind::Ext4);
                     eprintln!("fsx guest: tight phase complete (len={:#x})", engine.ref_buf.len());
                     println!("FSX_PHASE_OK tight");
                 }
                 "eager" => {
-                    mount_xfs();
+                    mount_dax(FsKind::Ext4);
                     let file = OpenOptions::new().read(true).write(true).open(FSX_PATH).unwrap();
                     assert!(is_dax(FSX_PATH), "{FSX_PATH} must be DAX");
                     let mut engine = FsxEngine::new(seed, "eager", true);
@@ -1673,7 +1631,7 @@ mod guest {
                     panic!("host did not SIGKILL eager VM");
                 }
                 "verify" => {
-                    mount_xfs();
+                    mount_dax(FsKind::Ext4);
                     drop_caches();
                     let file = File::open(FSX_PATH).unwrap();
                     assert!(is_dax(FSX_PATH), "{FSX_PATH} must be DAX");
@@ -1684,8 +1642,8 @@ mod guest {
                     engine.verify_full(&file, true);
                     drop(file);
                     verify_cold_corpus("verify");
-                    umount_xfs();
-                    run("xfs_repair", &["-n", DEVICE]);
+                    umount();
+                    fsck(FsKind::Ext4);
                     eprintln!(
                         "fsx guest: post-crash cold-restore verification passed (len={:#x})",
                         engine.ref_buf.len()
