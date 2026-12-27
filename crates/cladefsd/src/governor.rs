@@ -72,8 +72,8 @@ pub struct MemoryGovernorConfig {
     /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at
     /// `limit / 2`).
     pub headroom: Option<u64>,
-    /// Minimum working-set floor kept before declaring the host full (`None` = an eighth of the
-    /// memory the daemon may have).
+    /// Minimum working-set floor kept before declaring the host full (`None` = an eighth of what
+    /// the host and the daemon's cgroups let it have, or the ceiling if less).
     pub floor: Option<u64>,
     /// Whether the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s
     /// user, who may then write their `memory.reclaim` without `CAP_DAC_OVERRIDE` ([`reclaim`]).
@@ -111,7 +111,9 @@ pub struct MemoryBounds {
     /// looks and for the host's own ([`headroom_for`], board 8357): of the host's memory, whatever
     /// the ceiling, as it is the host's.
     pub headroom: u64,
-    /// The least it leaves the daemon ([`floor_for`]), of [`Self::memory`].
+    /// The least it leaves the daemon ([`floor_for`]), within [`Self::memory`]; and so how early it
+    /// finds the host full and reclaims cold memory ([`allowance`], [`reclaim::watermark`]): by
+    /// default as early with a ceiling as without, unless the ceiling is under it.
     pub floor: u64,
 }
 
@@ -143,7 +145,13 @@ impl MemoryBounds {
             None => whole,
         };
         let memory = ceiling.min(limit) / SLAB * SLAB;
-        let floor = floor_for(memory, cfg.floor);
+        let floor = match cfg.floor {
+            Some(_) => floor_for(memory, cfg.floor),
+            // The host's: what its VMs share of the cache goes by the host, not by the ceiling. By
+            // the ceiling, a host of 6 GiB with one of 1.5 found itself full, and began to reclaim,
+            // 0.7 GiB later than without: the next VMs' start ran it out of memory (2026-12-27).
+            None => floor_for(limit, None).min(memory).max(SLAB),
+        };
         if floor > memory {
             return Err(format!(
                 "[memory].floor, {floor} bytes, is over the memory the daemon may have, {memory} \

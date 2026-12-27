@@ -60,23 +60,29 @@ fn decision(bounds: &MemoryBounds, held: u64, available: u64, refaults: u64) -> 
 
 #[test]
 fn a_ceiling_only_caps_what_the_host_leaves() {
-    // The floor given, as by default it goes by the ceiling: so that the ceiling alone differs.
-    let open = bounds(None, Some(SLAB), 64 * GIB).unwrap();
-    assert_eq!(open.ceiling, 64 * GIB);
     let edges = |at: u64| [at.saturating_sub(1), at, at + 1];
-    for ceiling in [SLAB, 64 * MIB, 8 * GIB, 64 * GIB] {
-        let capped = bounds(Some(ceiling), Some(SLAB), 64 * GIB).unwrap();
-        assert_eq!(capped, MemoryBounds { ceiling, memory: ceiling, ..open });
-        for held in [0, SLAB, ceiling / 2, ceiling] {
-            for room in [0, SLAB, ceiling, 48 * GIB].into_iter().flat_map(edges) {
-                let available = (room + open.headroom).saturating_sub(held);
-                let host = HostMemory { total: 64 * GIB, available };
-                for was in [false, true] {
-                    let free = allowance(held, host, &open, was);
-                    let given = allowance(held, host, &capped, was);
-                    let case = format!("{ceiling} {held} {room} {was}");
-                    assert_eq!(given.bytes, free.bytes.min(ceiling), "{case}");
-                    assert_eq!(given.full, free.full, "a ceiling hides no full host: {case}");
+    // The floor given, and the default one, an eighth of the host's.
+    for (set, floor) in [(Some(SLAB), SLAB), (None, 8 * GIB)] {
+        let open = bounds(None, set, 64 * GIB).unwrap();
+        assert_eq!((open.ceiling, open.floor), (64 * GIB, floor));
+        for ceiling in [SLAB, 64 * MIB, 8 * GIB - SLAB, 8 * GIB, 12 * GIB, 64 * GIB] {
+            let capped = bounds(Some(ceiling), set, 64 * GIB).unwrap();
+            let floor = floor.min(ceiling);
+            assert_eq!(capped, MemoryBounds { ceiling, memory: ceiling, floor, ..open });
+            for held in [0, SLAB, ceiling / 2, ceiling] {
+                for room in [0, SLAB, floor, ceiling, 48 * GIB].into_iter().flat_map(edges) {
+                    let available = (room + open.headroom).saturating_sub(held);
+                    let host = HostMemory { total: 64 * GIB, available };
+                    for was in [false, true] {
+                        let free = allowance(held, host, &open, was);
+                        let given = allowance(held, host, &capped, was);
+                        let case = format!("{ceiling} {floor} {held} {room} {was}");
+                        assert_eq!(given.bytes, free.bytes.min(ceiling), "{case}");
+                        // VMs are refused, and cold memory reclaimed, as early as without it.
+                        if floor == open.floor {
+                            assert_eq!(given.full, free.full, "it hides no full host: {case}");
+                        }
+                    }
                 }
             }
         }
@@ -85,8 +91,7 @@ fn a_ceiling_only_caps_what_the_host_leaves() {
 
 #[test]
 fn a_daemon_past_its_ceiling_shrinks_at_once_whatever_the_host_has() {
-    let capped = bounds(Some(64 * MIB), None, 64 * GIB).unwrap();
-    assert_eq!(capped.floor, 8 * MIB, "the floor goes by the ceiling");
+    let capped = bounds(Some(64 * MIB), Some(8 * MIB), 64 * GIB).unwrap();
     let free = 60 * GIB;
     let past = decision(&capped, 64 * MIB + 1, free, REFAULT_THRASH_ENTER);
     assert_eq!(past.allowance, 64 * MIB);

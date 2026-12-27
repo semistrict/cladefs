@@ -331,7 +331,7 @@ pub struct MemoryConfig {
     #[serde(default)]
     pub headroom: Option<ByteSize>,
     /// Minimum memory floor kept by the governor before declaring the host full (default:
-    /// an eighth of the memory the daemon may have).
+    /// an eighth of what the host and the daemon's cgroups let it have, or `bytes` if less).
     #[serde(default)]
     pub floor: Option<ByteSize>,
     /// Whether the lowest cgroup over the daemon and its VMs, and each VM's, is delegated to

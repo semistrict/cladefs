@@ -226,10 +226,11 @@ DAX moves guests' file pages out of guest RAM into `cladefsd`'s shared physical 
 
 One governor sizes every cache of the daemon's, on every host; nothing turns it off:
 
-- **Headroom and floor:** the governor uses available host/cgroup memory minus `[memory].headroom` (default `max(limit / 16, 1 GiB)`, capped at `limit / 2`), and never shrinks below the shared working-set floor `[memory].floor`, by default an eighth of the memory the daemon may have (8 GiB on a 64 GiB host).
+- **Headroom and floor:** the governor uses available host/cgroup memory minus `[memory].headroom` (default `max(limit / 16, 1 GiB)`, capped at `limit / 2`), and never shrinks below the shared working-set floor `[memory].floor`, by default an eighth of `limit` (8 GiB on a 64 GiB host), or the ceiling if less.
   `limit` is the host's memory, or the least `memory.max` over the daemon if less; the memory the daemon may have is that, or its ceiling if less.
-  A floor over it is refused.
-- **Ceiling:** `[memory].bytes`, in whole MiB, is the most the caches may hold, however much memory is free (default: all of the host's); under it the governor works as without it.
+  A `[memory].floor` over it is refused.
+- **Ceiling:** `[memory].bytes`, in whole MiB, is the most the caches may hold, however much memory is free (default: all of the host's); under it the governor works as without it, and finds the host full and reclaims cold memory as early, unless the ceiling is under the floor.
+  A daemon with a ceiling under an eighth of `limit` keeps all of it however short the host runs, unless `[memory].floor` is set lower.
   At the ceiling, a page-in that can evict nothing fails (`ENOMEM`), as past a control API limit, since no memory would come to wait for; under it, a page-in waits for the host's.
 - **The daemon's work is scaled to the memory it may have** : uploads to `[bucket].upload_memory`, by default a 32nd of it (512 MiB to 4 GiB, but no more than all of it, and 64 MiB at least), its cells' dirty pages to a fifth (8 MiB at least), and its tenants' bytes in flight to a quarter of what the governor allows (a 64 MiB payload at least).
 - **Pressure response:** on a soft `MemAvailable` dip without kernel PSI pressure, the governor sheds derived caches, spare slabs, and idle (unmapped) extents and stops growing without evicting actively mapped DAX extents.
