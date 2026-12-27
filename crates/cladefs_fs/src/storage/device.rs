@@ -132,6 +132,17 @@ impl OpenCellDevice {
         Self { unwaited: true, ..self }
     }
 
+    /// `error`, a commit's that was to set `root`, marked [`BeforeCommit`] if the cell doesn't hold
+    /// that root: it is open, and knows. A cell refuses every commit while its host's disk refuses
+    /// one before it, for a moment maybe, and what commits to it may try again then (board 19753).
+    fn refused(&self, root: Option<&[u8]>, error: Error) -> Error {
+        let unmade = |root| self.cell.root().is_ok_and(|held| held != root);
+        match root {
+            Some(root) if unmade(root) => error.context(BeforeCommit),
+            _ => error,
+        }
+    }
+
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
     /// starts a pass of the image's own bucket's collector, if one is due.
     async fn commit(
@@ -319,7 +330,7 @@ impl Device for OpenCellDevice {
                             .with_context(|| format!("writing {extent:?} at {offset}"));
                     }
                     Err((local_cell::WriteCommitPhase::Commit, errno)) => {
-                        return Err(Error::new(errno));
+                        return Err(self.refused(write_opts.root, Error::new(errno)));
                     }
                 }
             }
@@ -350,7 +361,9 @@ impl Device for OpenCellDevice {
             };
             written.with_context(|| format!("writing {extent:?} at {offset}"))?;
             if flags.contains(WriteFlags::POST_BARRIER) {
-                self.commit(write_opts.root, write_opts.capacity, Commit::Ordered).await?;
+                self.commit(write_opts.root, write_opts.capacity, Commit::Ordered)
+                    .await
+                    .map_err(|err| self.refused(write_opts.root, err))?;
             }
             if let Some(cb) = on_durable {
                 cb();
@@ -394,6 +407,7 @@ impl Device for OpenCellDevice {
         Box::pin(async move {
             self.commit(Some(root), None, Commit::Ordered)
                 .await
+                .map_err(|err| self.refused(Some(root), err))
                 .context("committing the image's root")
         })
     }
@@ -406,6 +420,7 @@ impl Device for OpenCellDevice {
         Box::pin(async move {
             self.commit(Some(root), Some(capacity), Commit::Ordered)
                 .await
+                .map_err(|err| self.refused(Some(root), err))
                 .context("committing the image's root and capacity")
         })
     }
