@@ -37,11 +37,7 @@ impl LiveBackends {
         self.exports.end(&self.get(path).ok_or(Errno::ENOENT)?.endpoint, key)
     }
 
-    pub(crate) async fn wait_copy(
-        &self,
-        path: &std::path::Path,
-        key: &[u8],
-    ) -> Result<(), Errno> {
+    pub(crate) async fn wait_copy(&self, path: &std::path::Path, key: &[u8]) -> Result<(), Errno> {
         self.get(path).ok_or(Errno::ENOENT)?.endpoint.wait(key).await
     }
 }
