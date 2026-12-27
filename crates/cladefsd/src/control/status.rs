@@ -164,14 +164,18 @@ pub(super) fn parse_cell_kind(kind: i32) -> Result<Kind, Status> {
 }
 
 /// Parses a proto `ImportFilesystem`, refusing `IMPORT_FILESYSTEM_UNSPECIFIED` (0) and unknown
-/// values with `INVALID_ARGUMENT` (`EINVAL`), and XFS, no longer made, with `ENOTSUP`.
+/// values with `INVALID_ARGUMENT` (`EINVAL`), and XFS, no longer made, by name with `ENOTSUP`.
 pub(super) fn parse_import_filesystem(
     filesystem: i32,
 ) -> Result<cladefs_fs::import::DiskFs, Status> {
     match ImportFilesystem::try_from(filesystem) {
         Ok(ImportFilesystem::Ext4) => Ok(cladefs_fs::import::DiskFs::Ext4),
         Ok(ImportFilesystem::Raw) => Ok(cladefs_fs::import::DiskFs::Raw),
-        Ok(ImportFilesystem::Xfs) => Err(status(Errno::ENOTSUP)),
+        Ok(ImportFilesystem::Xfs) => Err(saying(
+            Errno::ENOTSUP,
+            "IMPORT_FILESYSTEM_XFS: disks are no longer made XFS, ask for IMPORT_FILESYSTEM_EXT4"
+                .to_owned(),
+        )),
         Ok(ImportFilesystem::Unspecified) | Err(_) => Err(status(Errno::EINVAL)),
     }
 }

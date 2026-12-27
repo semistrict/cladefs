@@ -199,9 +199,9 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .unwrap_err();
     assert_eq!(unspecified_create.code(), tonic::Code::InvalidArgument);
 
-    for (filesystem, refusal) in [
-        (ImportFilesystem::Unspecified, tonic::Code::InvalidArgument),
-        (ImportFilesystem::Xfs, tonic::Code::FailedPrecondition),
+    for (filesystem, refusal, says) in [
+        (ImportFilesystem::Unspecified, tonic::Code::InvalidArgument, "EINVAL"),
+        (ImportFilesystem::Xfs, tonic::Code::FailedPrecondition, "IMPORT_FILESYSTEM_XFS"),
     ] {
         let refused = daemon
             .runtime
@@ -216,6 +216,7 @@ fn cladefsctl_and_daemon_import_disk_cells() {
             }))
             .unwrap_err();
         assert_eq!(refused.code(), refusal, "{filesystem:?}: {refused}");
+        assert!(refused.message().contains(says), "{filesystem:?}: {refused}");
     }
 
     // 3. Host directory import into an ephemeral ext4 disk cell via control RPC.
