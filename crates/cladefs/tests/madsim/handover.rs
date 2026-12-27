@@ -5,7 +5,9 @@
 //! Hand-overs that must not go through: of a cell another host has taken since the plan was made,
 //! and of bytes that aren't the source's as they arrive.
 
-use super::post_copy::{final_cell_path, made_cell, paused_writer, serving};
+use super::post_copy::{
+    final_cell_path, made_cell, paused_writer, placing_quiesced, received, reserved, stopping_at,
+};
 use super::*;
 use bucket_cell::{
     faults::Odds,
@@ -15,15 +17,10 @@ use bucket_cell::{
 use cladefs::cladefsd::{
     control::proto::{
         AbortCellHandoverRequest, AllowCellPreCopyRequest, CellHandover, CellKind, FsyncLevel,
-        HandoverCell, PreCopyCellHandoverRequest, ReceiveCellHandoverRequest,
-        StartCellHandoverRequest,
+        PreCopyCellHandoverRequest, StartCellHandoverRequest,
     },
-    migration::{TargetFault, target_fault},
+    migration::TargetFault,
 };
-
-fn one_cell(secret: u8, cell: HandoverCell) -> CellHandover {
-    CellHandover { source_memory_cell: 0, tenant: 0, secret: vec![secret; 32], cells: vec![cell] }
-}
 
 fn pre_copy(plan: &CellHandover) -> PreCopyCellHandoverRequest {
     PreCopyCellHandoverRequest {
@@ -58,17 +55,7 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
         let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
         let id = CellId { tenant: 0, id: cell };
         let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
-        let plan = one_cell(
-            90 + round,
-            HandoverCell {
-                cell,
-                source_token: 10,
-                target_token: 12,
-                committed: barrier.committed,
-                writer_epoch: barrier.writer_epoch,
-                ..Default::default()
-            },
-        );
+        let plan = placing_quiesced(90 + round, cell, (10, 12), &barrier);
         let moving = plan.clone();
         mgr.spawn(async move {
             let grant = AllowCellPreCopyRequest { plan: Some(moving.clone()) };
@@ -131,29 +118,13 @@ async fn a_piece_damaged_on_its_way_is_never_installed() {
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
     let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
-    let plan = one_cell(
-        93,
-        HandoverCell {
-            cell,
-            source_token: 10,
-            target_token: 12,
-            committed: barrier.committed,
-            writer_epoch: barrier.writer_epoch,
-            ..Default::default()
-        },
-    );
-    let damage = || async {
-        let armed = nodes[1].spawn(async {
-            target_fault(serving().await.as_ref(), Some(TargetFault::PieceDamaged));
-        });
-        armed.await.unwrap();
-    };
+    let plan = placing_quiesced(93, cell, (10, 12), &barrier);
     let mismatched = |err: tonic::Status| {
         assert_eq!(err.code(), tonic::Code::DataLoss, "{err}");
         assert!(err.message().contains("digest mismatch"), "{err}");
     };
 
-    damage().await;
+    stopping_at(&nodes[1], TargetFault::PieceDamaged).await;
     let live = plan.clone();
     let copied = mgr
         .spawn(async move {
@@ -165,31 +136,14 @@ async fn a_piece_damaged_on_its_way_is_never_installed() {
         .unwrap();
     mismatched(copied.unwrap_err());
 
-    let closing = plan.clone();
-    let digests = mgr
-        .spawn(async move {
-            let start = StartCellHandoverRequest { plan: Some(closing), transfer: vec![] };
-            connect(1).await.start_cell_handover(start).await.unwrap().into_inner().digests
-        })
-        .await
-        .unwrap();
-    let receive =
-        ReceiveCellHandoverRequest { plan: Some(plan), digests, peer: peer(1).to_string() };
-
-    damage().await;
-    let again = receive.clone();
-    let received = mgr
-        .spawn(async move { connect(2).await.receive_cell_handover(receive).await.map(drop) })
-        .await
-        .unwrap();
-    mismatched(received.unwrap_err());
+    let receiving = reserved(&mgr, &plan, 1, &[]).await;
+    stopping_at(&nodes[1], TargetFault::PieceDamaged).await;
+    mismatched(received(&mgr, &receiving, 2).await.unwrap_err());
     assert!(!is_installed(&nodes[1], &roots[1], cell).await, "a damaged cell was installed");
     let undecided = head::get(&*bucket, id).await.unwrap().unwrap().transfer;
     assert_eq!(undecided.unwrap().decision(), None);
 
-    mgr.spawn(async move { connect(2).await.receive_cell_handover(again).await.unwrap() })
-        .await
-        .unwrap();
+    received(&mgr, &receiving, 2).await.unwrap();
     assert!(is_installed(&nodes[1], &roots[1], cell).await);
     nodes[1]
         .spawn(async move {

@@ -40,7 +40,7 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
   bin/cladefs-gc-fill.rs
 e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings
   bin/cladefs-gc.rs
-e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_decision_survives_each_prefix_of_publication
+e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs a_persistent_cells_hand_over_moves_its_placement_or_nothing
   head/handover.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/samples.rs a_hand_over_names_its_cells_and_another_writer
   layout/transfer.rs samples.rs
@@ -170,7 +170,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs retire_only_after_every_peer_has_ram_and_installed_cells
-  migration/handover.rs migration/handover/pre_copy.rs
+  migration/handover.rs migration/handover/pre_copy.rs migration/handover/stage.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/tests.rs a_plan_decodes_to_what_it_says_or_is_refused

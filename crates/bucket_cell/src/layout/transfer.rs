@@ -2,9 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! An outstanding reservation for a group of cells. The group identifies one
-//! decision shared by the cells. A reservation never authorizes the receiver to
-//! write, nor does its presence authorize dropping the source's WAL.
+//! A cell's reservation for the target of a hand-over, which `group` names. It never authorizes the
+//! receiver to write, nor does its presence authorize dropping the source's WAL.
+//!
+//! Builds before 2026-12-28 reserved up to 64 cells by one hand-over, its decision for all on the
+//! first. This one reserves a cell alone ([`Transfer::alone`]), and reads those all the same.
 
 use super::{CellId, Record};
 use crate::{Error, cell::Kind};
@@ -12,8 +14,8 @@ use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Outcome recorded once, on the first member. Never infer abort from
-/// a missing reply or an unreachable receiver.
+/// How a hand-over ended. Never infer abort from a missing reply or an unreachable receiver. Only
+/// builds before 2026-12-28 wrote it: a cell's reservation goes as it is decided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Decision {
     Abort,
@@ -41,7 +43,7 @@ struct Fields {
 /// The most bytes of JSON it is encoded in, untrusted: none is decoded past it.
 const MAX_BYTES: usize = 4096;
 
-/// The most cells one hand-over's group has.
+/// The most cells one hand-over of an earlier build has.
 const MAX_MEMBERS: usize = 64;
 
 impl Transfer {
@@ -50,8 +52,14 @@ impl Transfer {
         Self(Fields { group, members, decision: None, holder, token, unknown })
     }
 
-    pub fn members(&self) -> &[(u64, u64)] {
+    fn members(&self) -> &[(u64, u64)] {
         &self.0.members
+    }
+
+    /// Whether the hand-over is of this cell alone, not of several by one decision, as a build before
+    /// made them.
+    pub fn alone(&self) -> bool {
+        self.members().len() == 1
     }
 
     pub fn decision(&self) -> Option<Decision> {

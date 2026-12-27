@@ -11,12 +11,10 @@ use proptest::prelude::*;
 enum Broken {
     Missing,
     NoCells,
-    TooManyCells,
+    TwoCells,
     ShortSecret,
     LongSecret,
     ZeroSecret,
-    Repeated,
-    Unsorted,
     ZeroCell,
     CellIsMemory,
     NoSourceToken,
@@ -30,15 +28,13 @@ enum Broken {
     TargetTokenOfEphemeral,
 }
 
-const BROKEN: [Broken; 19] = [
+const BROKEN: [Broken; 17] = [
     Broken::Missing,
     Broken::NoCells,
-    Broken::TooManyCells,
+    Broken::TwoCells,
     Broken::ShortSecret,
     Broken::LongSecret,
     Broken::ZeroSecret,
-    Broken::Repeated,
-    Broken::Unsorted,
     Broken::ZeroCell,
     Broken::CellIsMemory,
     Broken::NoSourceToken,
@@ -93,7 +89,7 @@ fn ephemeral() -> impl Strategy<Value = HandoverCell> {
     )
 }
 
-/// A plan as a manager makes them, of as many cells as it may have, up to the most.
+/// A plan as a manager makes them.
 fn plans() -> impl Strategy<Value = CellHandover> {
     let secret = prop_oneof![
         Just([1; 32]),
@@ -103,33 +99,26 @@ fn plans() -> impl Strategy<Value = CellHandover> {
             secret
         }),
     ];
-    let count = prop_oneof![Just(1usize), Just(2), Just(63), Just(64), 1usize..=64];
-    let last = prop_oneof![Just(64u64), Just(u64::MAX - 1), 64..u64::MAX];
-    (secret, number(), count, last, any::<bool>()).prop_flat_map(
-        |(secret, tenant, count, last, memory)| {
-            prop::collection::vec(prop_oneof![persistent(), ephemeral()], count).prop_map(
-                move |mut cells| {
-                    for (after, cell) in cells.iter_mut().rev().enumerate() {
-                        cell.cell = last - after as u64;
-                    }
-                    CellHandover {
-                        secret: secret.to_vec(),
-                        tenant,
-                        cells,
-                        source_memory_cell: if memory { u64::MAX } else { 0 },
-                    }
-                },
-            )
+    let cell = prop_oneof![persistent(), ephemeral()];
+    // The cell and the memory cell differ, in either order.
+    (secret, number(), cell, rising(), any::<bool>(), any::<bool>()).prop_map(
+        |(secret, tenant, cell, (low, high), above, memory)| {
+            let (id, other) = if above { (high, low) } else { (low, high) };
+            CellHandover {
+                secret: secret.to_vec(),
+                tenant,
+                cells: vec![HandoverCell { cell: id, ..cell }],
+                source_memory_cell: if memory { other } else { 0 },
+            }
         },
     )
 }
 
-/// `plan` as `broken` leaves it, `at` choosing the cell it is about.
-fn broken(mut plan: CellHandover, broken: Broken, at: usize) -> Option<CellHandover> {
-    let at = at % plan.cells.len();
-    let id = plan.cells[at].cell;
+/// `plan` as `broken` leaves it.
+fn broken(mut plan: CellHandover, broken: Broken) -> Option<CellHandover> {
+    let cell = plan.cells[0];
     let persistent = HandoverCell {
-        cell: id,
+        cell: cell.cell,
         source_token: 7,
         target_token: 8,
         committed: 1,
@@ -137,59 +126,51 @@ fn broken(mut plan: CellHandover, broken: Broken, at: usize) -> Option<CellHando
         ..Default::default()
     };
     let ephemeral = HandoverCell {
-        cell: id,
+        cell: cell.cell,
         source_incarnation: 7,
         target_incarnation: 8,
         ..Default::default()
     };
-    match broken {
+    let cell = match broken {
         Broken::Missing => return None,
-        Broken::NoCells => plan.cells.clear(),
-        Broken::TooManyCells => {
-            // Every one well-formed, and in order.
-            plan.cells = (1..=65).map(|cell| HandoverCell { cell, ..persistent }).collect();
+        Broken::NoCells => {
+            plan.cells.clear();
+            return Some(plan);
         }
-        Broken::ShortSecret => plan.secret.truncate(31),
-        Broken::LongSecret => plan.secret.push(1),
-        Broken::ZeroSecret => plan.secret = vec![0; 32],
-        Broken::Repeated => {
-            let again = plan.cells[at];
-            plan.cells = vec![again, again];
+        Broken::TwoCells => {
+            // Each well-formed.
+            plan.cells = [1, 2].map(|id| HandoverCell { cell: id, ..cell }).to_vec();
+            plan.source_memory_cell = 0;
+            return Some(plan);
         }
-        Broken::Unsorted => {
-            plan.cells = [3, 2].map(|cell| HandoverCell { cell, ..persistent }).to_vec();
+        Broken::ShortSecret => {
+            plan.secret.truncate(31);
+            cell
         }
-        // First, so that the order holds.
-        Broken::ZeroCell => plan.cells[0].cell = 0,
-        Broken::CellIsMemory => plan.source_memory_cell = id,
-        Broken::NoSourceToken => {
-            plan.cells[at] = HandoverCell { source_token: 0, ..persistent };
+        Broken::LongSecret => {
+            plan.secret.push(1);
+            cell
         }
-        Broken::TokenNotAfterSource => {
-            plan.cells[at] = HandoverCell { target_token: 7, ..persistent };
+        Broken::ZeroSecret => {
+            plan.secret.fill(0);
+            cell
         }
-        Broken::TokenBeforeSource => {
-            plan.cells[at] = HandoverCell { target_token: 6, ..persistent };
+        Broken::ZeroCell => HandoverCell { cell: 0, ..cell },
+        Broken::CellIsMemory => {
+            plan.source_memory_cell = cell.cell;
+            cell
         }
-        Broken::CommitsOfNoWriter => {
-            plan.cells[at] = HandoverCell { writer_epoch: 0, ..persistent };
-        }
-        Broken::NoSourceIncarnation => {
-            plan.cells[at] = HandoverCell { source_incarnation: 0, ..ephemeral };
-        }
-        Broken::NoTargetIncarnation => {
-            plan.cells[at] = HandoverCell { target_incarnation: 0, ..ephemeral };
-        }
-        Broken::SameIncarnation => {
-            plan.cells[at] = HandoverCell { target_incarnation: 7, ..ephemeral };
-        }
-        Broken::SourceTokenOfEphemeral => {
-            plan.cells[at] = HandoverCell { source_token: 1, ..ephemeral };
-        }
-        Broken::TargetTokenOfEphemeral => {
-            plan.cells[at] = HandoverCell { target_token: 1, ..ephemeral };
-        }
-    }
+        Broken::NoSourceToken => HandoverCell { source_token: 0, ..persistent },
+        Broken::TokenNotAfterSource => HandoverCell { target_token: 7, ..persistent },
+        Broken::TokenBeforeSource => HandoverCell { target_token: 6, ..persistent },
+        Broken::CommitsOfNoWriter => HandoverCell { writer_epoch: 0, ..persistent },
+        Broken::NoSourceIncarnation => HandoverCell { source_incarnation: 0, ..ephemeral },
+        Broken::NoTargetIncarnation => HandoverCell { target_incarnation: 0, ..ephemeral },
+        Broken::SameIncarnation => HandoverCell { target_incarnation: 7, ..ephemeral },
+        Broken::SourceTokenOfEphemeral => HandoverCell { source_token: 1, ..ephemeral },
+        Broken::TargetTokenOfEphemeral => HandoverCell { target_token: 1, ..ephemeral },
+    };
+    plan.cells = vec![cell];
     Some(plan)
 }
 
@@ -201,7 +182,6 @@ proptest! {
     fn a_plan_decodes_to_what_it_says_or_is_refused(
         plan in plans(),
         breaking in prop::sample::select(BROKEN.to_vec()),
-        at in any::<usize>(),
     ) {
         let decoded = Plan::decode(Some(&plan));
         prop_assert!(decoded.is_ok(), "refused {plan:?}");
@@ -209,22 +189,20 @@ proptest! {
         let memory = (plan.source_memory_cell != 0)
             .then_some(CellId { tenant: plan.tenant, id: plan.source_memory_cell });
         prop_assert_eq!(decoded.memory, memory);
-        prop_assert_eq!(decoded.cells.len(), plan.cells.len());
-        for (said, got) in plan.cells.iter().zip(&decoded.cells) {
-            prop_assert_eq!(got.cell, CellId { tenant: plan.tenant, id: said.cell });
-            prop_assert_eq!(got.committed, said.committed);
-            prop_assert_eq!(got.writer_epoch, said.writer_epoch);
-            let (tokens, incarnations) = match got.mode {
-                Mode::Persistent { source_token, target_token } => {
-                    ((source_token, target_token), (0, 0))
-                }
-                Mode::Ephemeral { source_inc, target_inc } => ((0, 0), (source_inc, target_inc)),
-            };
-            prop_assert_eq!(tokens, (said.source_token, said.target_token));
-            prop_assert_eq!(incarnations, (said.source_incarnation, said.target_incarnation));
-        }
+        let said = plan.cells[0];
+        prop_assert_eq!(decoded.cell, CellId { tenant: plan.tenant, id: said.cell });
+        prop_assert_eq!(decoded.committed, said.committed);
+        prop_assert_eq!(decoded.writer_epoch, said.writer_epoch);
+        let (tokens, incarnations) = match decoded.mode {
+            Mode::Persistent { source_token, target_token } => {
+                ((source_token, target_token), (0, 0))
+            }
+            Mode::Ephemeral { source_inc, target_inc } => ((0, 0), (source_inc, target_inc)),
+        };
+        prop_assert_eq!(tokens, (said.source_token, said.target_token));
+        prop_assert_eq!(incarnations, (said.source_incarnation, said.target_incarnation));
 
-        let plan = broken(plan, breaking, at);
+        let plan = broken(plan, breaking);
         let refused = Plan::decode(plan.as_ref()).err();
         prop_assert!(refused.is_some(), "accepted {breaking:?}: {plan:?}");
         prop_assert_eq!(crate::control::errno(&refused.unwrap()), Some(Errno::EINVAL));

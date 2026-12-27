@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 use tonic::Status;
 
 #[doc(hidden)]
@@ -64,14 +65,20 @@ const HOLES_MOST: usize = 4096;
 /// Default idle timeout for pre-copy scratch and grants.
 pub const IDLE: Duration = Duration::from_secs(300);
 
+/// How long a daemon remembers that it aborted a hand-over, and the longest that a start may have
+/// waited for its cell's lock, so that it finds any abort that overtook it.
+const ABORTED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Per-target fault injection for deterministic madsim handover crash/timeout tests.
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
-    /// Interrupts the target immediately after publishing `Decision::Accept` (before local
+    /// Interrupts the target as soon as the cell is its own by the bucket (before local
     /// install) and holds off `handover::reap` staging recovery while armed so restart-recovery
     /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
     AfterAccept,
+    /// Interrupts the target once it staged the cell, before it takes it.
+    BeforeAccept,
     FileUnanswered,
     /// Flips a bit of the next piece with data that a persistent hand-over's target reads from its
     /// source, live or closed, once: as what carried it, or either host's memory, may.
@@ -105,7 +112,12 @@ pub(super) struct State {
     #[cfg(madsim)]
     pub(super) fault: Mutex<Option<TargetFault>>,
     pub(super) taking: Mutex<HashMap<CellId, Arc<tokio::sync::Mutex<()>>>>,
-    pending_installs: Mutex<BTreeMap<CellId, (Arc<crate::disks::ManagedDisk>, PathBuf)>>,
+    /// What hand-overs staged of cells that are this host's, or may be yet: a cell's opening
+    /// installs it first.
+    pending_installs: Mutex<BTreeMap<CellId, handover::Stage>>,
+    /// The hand-overs aborted here, and when: a start of one that its abort overtook reserves
+    /// nothing. In memory, as such a start ends with this daemon.
+    aborted: Mutex<HashMap<handover::Id, Instant>>,
 }
 
 impl State {
@@ -116,27 +128,36 @@ impl State {
             fault: Mutex::new(None),
             taking: Mutex::new(HashMap::new()),
             pending_installs: Mutex::new(BTreeMap::new()),
+            aborted: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(super) fn note_pending_install(
-        &self,
-        cell: CellId,
-        disk: Arc<crate::disks::ManagedDisk>,
-        stage: PathBuf,
-    ) {
-        self.pending_installs.lock().unwrap().insert(cell, (disk, stage));
+    pub(super) fn note_pending_install(&self, stage: handover::Stage) {
+        self.pending_installs.lock().unwrap().insert(stage.cell, stage);
     }
 
     pub(super) fn clear_pending_install(&self, cell: CellId) {
         self.pending_installs.lock().unwrap().remove(&cell);
     }
 
-    pub(super) fn pending_install(
-        &self,
-        cell: CellId,
-    ) -> Option<(Arc<crate::disks::ManagedDisk>, PathBuf)> {
+    pub(super) fn pending_install(&self, cell: CellId) -> Option<handover::Stage> {
         self.pending_installs.lock().unwrap().get(&cell).cloned()
+    }
+
+    fn note_aborted(&self, id: handover::Id) {
+        self.aborted.lock().unwrap().insert(id, Instant::now());
+    }
+
+    /// Whether an abort of `id` overtook its start, asked at `asked`, or may have. Under the cell's
+    /// `taking`, which an abort holds as it is noted.
+    fn overtaken(&self, id: &handover::Id, asked: Instant) -> bool {
+        // Held over both, or an abort could be forgotten between them.
+        let aborted = self.aborted.lock().unwrap();
+        asked.elapsed() >= ABORTED_KEPT || aborted.contains_key(id)
+    }
+
+    fn forget_aborted(&self) {
+        self.aborted.lock().unwrap().retain(|_, at| at.elapsed() < ABORTED_KEPT);
     }
 }
 

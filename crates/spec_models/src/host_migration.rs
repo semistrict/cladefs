@@ -2,27 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Stateright translation of `specs/host-migration/HostMigration.tla`.
+//! Moving the VMs of a host that is to retire: each of a VM's cells by a hand-over of its own, all
+//! at the same time, its RAM by post-copy, and the host retired once every VM has moved. The first
+//! of the two VMs has two cells, modeled step by step, and the second's are one step.
 
-use stateright::{Model, Property};
+use stateright::{Model, Property, Representative};
 
-use crate::check::{check_intact, check_mutation, check_reaches};
+use crate::check::{check_intact_sym, check_mutation, check_reaches};
 
 const NUM_CELLS: usize = 2;
 const NUM_VMS: u8 = 2;
-
-const CELL1: u8 = 1 << 0;
-const CELL2: u8 = 1 << 1;
-const ALL_CELLS: u8 = CELL1 | CELL2;
 
 const VM1: u8 = 1 << 0;
 const VM2: u8 = 1 << 1;
 const VM3: u8 = 1 << 2;
 const ALL_VMS: u8 = VM1 | VM2;
-
-const fn cell_bit(c: u8) -> u8 {
-    1u8 << c
-}
 
 const fn vm_bit(v: u8) -> u8 {
     1u8 << v
@@ -30,15 +24,29 @@ const fn vm_bit(v: u8) -> u8 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Rule {
+    /// A VM is finished by its own receipt.
     Own,
+    /// A cell is reserved from the writer that was quiesced.
     Writer,
+    /// Its closed log reaches the quiesced commit.
     Commit,
+    /// The target takes it with all its files.
     Complete,
+    /// What pre-copy left is checked against the closed cell.
     Recheck,
+    /// No file of an earlier round lands once the copy was checked.
     Serial,
+    /// The copy is synced before the target takes the cell.
     Synced,
+    /// The target installs only a cell that is its own.
     Accepted,
+    /// A cell that is the target's opens there once its stage is installed.
+    Staged,
+    /// A cell's move is finished once it is installed.
     Installed,
+    /// A VM has moved once each of its cells' moves is finished.
+    EachCell,
+    /// A receipt is given for the RAM received.
     Bound,
     AllRam,
     Sealed,
@@ -57,35 +65,68 @@ impl HostMigrationModel {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Decision {
+/// How far a cell's hand-over is. [`Phase::Accepted`] and [`Phase::Aborted`] are one write of its
+/// head each, which decides the hand-over and says whose the cell is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub enum Phase {
     Running,
     Quiesced,
     Reserved,
-    Accept,
-    Abort,
+    Accepted,
+    Aborted,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum CopyState {
     Missing,
     Stale,
     Current,
 }
 
-const EMPTY: [CopyState; NUM_CELLS] = [CopyState::Missing; NUM_CELLS];
-const TAIL: [CopyState; NUM_CELLS] = [CopyState::Current; NUM_CELLS];
+/// One of the first VM's cells.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub struct Cell {
+    pub phase: Phase,
+    /// Another writer took it since it was quiesced.
+    pub taken: bool,
+    pub copied: CopyState,
+    pub synced: bool,
+    pub installed: bool,
+    /// Opened on the target.
+    pub opened: bool,
+    /// `FinishVmMigration` was answered for it.
+    pub finished: bool,
+}
+
+impl Cell {
+    const RUNNING: Self = Self {
+        phase: Phase::Running,
+        taken: false,
+        copied: CopyState::Missing,
+        synced: false,
+        installed: false,
+        opened: false,
+        finished: false,
+    };
+
+    /// Whether the target has all of it.
+    fn whole(&self) -> bool {
+        self.synced && self.copied == CopyState::Current
+    }
+
+    fn moved(&self) -> bool {
+        self.phase == Phase::Accepted && self.installed && self.whole()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct State {
-    pub writer: u8,
+    pub cells: [Cell; NUM_CELLS],
+    /// The last commit the closed cells' logs reach: 1 is the quiesced one.
     pub recovered: u8,
-    pub decision: Decision,
-    pub copied: [CopyState; NUM_CELLS],
-    pub synced: u8,
-    pub installed: u8,
     pub ram: u8,
     pub receipts: u8,
+    /// The second VM's cells are installed.
     pub ready: bool,
     pub done: u8,
     pub sealed: bool,
@@ -93,22 +134,34 @@ pub struct State {
     pub live: u8,
 }
 
+/// The cells differ in nothing.
+impl Representative for State {
+    fn representative(&self) -> Self {
+        let mut cells = self.cells;
+        cells.sort_unstable();
+        Self { cells, ..*self }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Action {
-    PreCopy { cell: u8, state: CopyState },
-    Late(u8),
-    Quiesce,
-    Take,
-    Reserve,
-    Copy(u8),
-    Sync(u8),
-    Decide(Decision),
+    PreCopy(usize, CopyState),
+    Late(usize),
+    Quiesce(usize),
+    Take(usize),
+    Reserve(usize),
+    Copy(usize),
+    Sync(usize),
+    Accept(usize),
+    Abort(usize),
     Restart,
-    Install(u8),
+    Install(usize),
+    Open(usize),
     Drain(u8),
     Receipt(u8),
     SecondInstall,
-    FinishVm(u8),
+    FinishCell(usize),
+    FinishSecond,
     Stop(u8),
     Finish,
     Admit,
@@ -116,25 +169,29 @@ pub enum Action {
 
 impl State {
     pub fn continuity(&self) -> bool {
-        matches!(self.decision, Decision::Running | Decision::Quiesced)
-            || (self.writer == 1 && self.recovered >= 1)
+        self.cells.iter().all(|cell| {
+            matches!(cell.phase, Phase::Running | Phase::Quiesced)
+                || (!cell.taken && self.recovered >= 1)
+        })
     }
 
     pub fn durable(&self) -> bool {
-        self.decision != Decision::Accept || (self.synced == ALL_CELLS && self.copied == TAIL)
+        self.cells.iter().all(|cell| cell.phase != Phase::Accepted || cell.whole())
     }
 
     pub fn exclusive(&self) -> bool {
-        self.installed == 0 || self.decision == Decision::Accept
+        self.cells.iter().all(|cell| !cell.installed || cell.phase == Phase::Accepted)
+    }
+
+    /// The target opens no cell without what it staged of it: the bucket lacks what the source had
+    /// not uploaded.
+    pub fn opens_whole(&self) -> bool {
+        self.cells.iter().all(|cell| !cell.opened || cell.installed)
     }
 
     pub fn independent(&self) -> bool {
         (self.done & !self.ram) == 0
-            && ((self.done & VM1) == 0
-                || (self.decision == Decision::Accept
-                    && self.installed == ALL_CELLS
-                    && self.synced == ALL_CELLS
-                    && self.copied == TAIL))
+            && ((self.done & VM1) == 0 || self.cells.iter().all(Cell::moved))
             && ((self.done & VM2) == 0 || self.ready)
             && (!self.retired || (self.done == ALL_VMS && self.live == 0))
     }
@@ -147,12 +204,8 @@ impl Model for HostMigrationModel {
     fn init_states(&self) -> Vec<Self::State> {
         (0u8..=2)
             .map(|recovered| State {
-                writer: 1,
+                cells: [Cell::RUNNING; NUM_CELLS],
                 recovered,
-                decision: Decision::Running,
-                copied: EMPTY,
-                synced: 0,
-                installed: 0,
                 ram: 0,
                 receipts: 0,
                 ready: false,
@@ -165,105 +218,78 @@ impl Model for HostMigrationModel {
     }
 
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        // Quiesce
-        if s.decision == Decision::Running {
-            actions.push(Action::Quiesce);
-        }
-
-        // Take
-        if s.decision == Decision::Quiesced && s.writer == 1 {
-            actions.push(Action::Take);
-        }
-
-        // Reserve
-        if s.decision == Decision::Quiesced
-            && (!self.on(Rule::Writer) || s.writer == 1)
-            && (!self.on(Rule::Commit) || s.recovered >= 1)
-        {
-            actions.push(Action::Reserve);
-        }
-
-        // Decide
-        if s.decision == Decision::Reserved {
-            let all_copied = s.copied.iter().all(|&cs| cs != CopyState::Missing);
-            let all_present_synced =
-                s.copied.iter().enumerate().all(|(c, &cs)| {
-                    cs == CopyState::Missing || (s.synced & cell_bit(c as u8)) != 0
-                });
-            if (!self.on(Rule::Complete) || all_copied)
-                && (!self.on(Rule::Synced) || all_present_synced)
-            {
-                actions.push(Action::Decide(Decision::Accept));
+        let has_receipt = |v: u8| match self.on(Rule::Own) {
+            true => (s.receipts & vm_bit(v)) != 0,
+            false => s.receipts != 0,
+        };
+        for (c, cell) in s.cells.iter().enumerate() {
+            match cell.phase {
+                Phase::Running => {
+                    for state in [CopyState::Current, CopyState::Stale, CopyState::Missing] {
+                        actions.push(Action::PreCopy(c, state));
+                    }
+                    actions.push(Action::Quiesce(c));
+                }
+                Phase::Quiesced => {
+                    actions.push(Action::Take(c));
+                    if (!self.on(Rule::Writer) || !cell.taken)
+                        && (!self.on(Rule::Commit) || s.recovered >= 1)
+                    {
+                        actions.push(Action::Reserve(c));
+                    }
+                }
+                Phase::Reserved => {
+                    match cell.synced {
+                        false => actions.push(Action::Copy(c)),
+                        true if !self.on(Rule::Serial) => actions.push(Action::Late(c)),
+                        true => {}
+                    }
+                    if cell.copied != CopyState::Missing
+                        && (!self.on(Rule::Recheck) || cell.copied == CopyState::Current)
+                    {
+                        actions.push(Action::Sync(c));
+                    }
+                    let complete = cell.copied != CopyState::Missing;
+                    if (!self.on(Rule::Complete) || complete)
+                        && (!self.on(Rule::Synced) || !complete || cell.synced)
+                    {
+                        actions.push(Action::Accept(c));
+                    }
+                    actions.push(Action::Abort(c));
+                }
+                Phase::Accepted => {
+                    if !self.on(Rule::Staged) || cell.installed {
+                        actions.push(Action::Open(c));
+                    }
+                }
+                Phase::Aborted => {}
             }
-            actions.push(Action::Decide(Decision::Abort));
+            if !self.on(Rule::Accepted) || cell.phase == Phase::Accepted {
+                actions.push(Action::Install(c));
+            }
+            let installed = cell.phase == Phase::Accepted && cell.installed;
+            if (s.live & VM1) != 0 && has_receipt(0) && (!self.on(Rule::Installed) || installed) {
+                actions.push(Action::FinishCell(c));
+            }
         }
 
-        // Restart
         actions.push(Action::Restart);
-
-        // SecondInstall
         actions.push(Action::SecondInstall);
-
-        // Finish
         if s.done != 0 && (!self.on(Rule::AllRam) || (s.live == 0 && s.done == ALL_VMS)) {
             actions.push(Action::Finish);
         }
-
-        // Admit
         if !s.sealed {
             actions.push(Action::Admit);
         }
-
-        // Cell actions: PreCopy(c), Copy(c), Sync(c), Late(c), Install(c)
-        for (c, &copied) in s.copied.iter().enumerate() {
-            let c_u8 = c as u8;
-            let bit = cell_bit(c_u8);
-
-            if s.decision == Decision::Running {
-                for state in [CopyState::Current, CopyState::Stale, CopyState::Missing] {
-                    actions.push(Action::PreCopy { cell: c_u8, state });
-                }
-            }
-            if s.decision == Decision::Reserved && (s.synced & bit) == 0 {
-                actions.push(Action::Copy(c_u8));
-            }
-            if s.decision == Decision::Reserved
-                && copied != CopyState::Missing
-                && (!self.on(Rule::Recheck) || copied == CopyState::Current)
-            {
-                actions.push(Action::Sync(c_u8));
-            }
-            if s.decision == Decision::Reserved && (s.synced & bit) != 0 && !self.on(Rule::Serial) {
-                actions.push(Action::Late(c_u8));
-            }
-            if !self.on(Rule::Accepted) || s.decision == Decision::Accept {
-                actions.push(Action::Install(c_u8));
-            }
+        if (s.live & VM2) != 0 && has_receipt(1) && (!self.on(Rule::Installed) || s.ready) {
+            actions.push(Action::FinishSecond);
         }
-
-        // VM actions: Drain(v), Receipt(v), FinishVM(v), Stop(v)
         for v in 0..NUM_VMS {
-            let bit = vm_bit(v);
-
             actions.push(Action::Drain(v));
-
-            if !self.on(Rule::Bound) || (s.ram & bit) != 0 {
+            if !self.on(Rule::Bound) || (s.ram & vm_bit(v)) != 0 {
                 actions.push(Action::Receipt(v));
             }
-
-            let has_receipt =
-                if self.on(Rule::Own) { (s.receipts & bit) != 0 } else { s.receipts != 0 };
-            let installed_ok = !self.on(Rule::Installed)
-                || if v == 0 {
-                    s.decision == Decision::Accept && s.installed == ALL_CELLS
-                } else {
-                    s.ready
-                };
-            if (s.live & bit) != 0 && has_receipt && installed_ok {
-                actions.push(Action::FinishVm(v));
-            }
-
-            if (s.done & bit) != 0 {
+            if (s.done & vm_bit(v)) != 0 {
                 actions.push(Action::Stop(v));
             }
         }
@@ -272,62 +298,38 @@ impl Model for HostMigrationModel {
     fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut s = *last;
         match action {
-            Action::PreCopy { cell, state } => {
-                s.copied[cell as usize] = state;
-            }
-            Action::Late(c) => {
-                s.copied[c as usize] = CopyState::Stale;
-            }
-            Action::Quiesce => {
-                s.decision = Decision::Quiesced;
-            }
-            Action::Take => {
-                s.writer = 2;
-            }
-            Action::Reserve => {
-                s.decision = Decision::Reserved;
-            }
-            Action::Copy(c) => {
-                s.copied[c as usize] = CopyState::Current;
-            }
-            Action::Sync(c) => {
-                s.synced |= cell_bit(c);
-            }
-            Action::Decide(decision) => {
-                s.decision = decision;
-            }
+            Action::PreCopy(c, state) => s.cells[c].copied = state,
+            Action::Late(c) => s.cells[c].copied = CopyState::Stale,
+            Action::Quiesce(c) => s.cells[c].phase = Phase::Quiesced,
+            Action::Take(c) => s.cells[c].taken = true,
+            Action::Reserve(c) => s.cells[c].phase = Phase::Reserved,
+            Action::Copy(c) => s.cells[c].copied = CopyState::Current,
+            Action::Sync(c) => s.cells[c].synced = true,
+            Action::Accept(c) => s.cells[c].phase = Phase::Accepted,
+            Action::Abort(c) => s.cells[c].phase = Phase::Aborted,
             Action::Restart => {
-                for (c, slot) in s.copied.iter_mut().enumerate() {
-                    if (last.synced & cell_bit(c as u8)) == 0 {
-                        *slot = CopyState::Missing;
-                    }
+                for cell in s.cells.iter_mut().filter(|cell| !cell.synced) {
+                    cell.copied = CopyState::Missing;
                 }
             }
-            Action::Install(c) => {
-                s.installed |= cell_bit(c);
+            Action::Install(c) => s.cells[c].installed = true,
+            Action::Open(c) => s.cells[c].opened = true,
+            Action::Drain(v) => s.ram |= vm_bit(v),
+            Action::Receipt(v) => s.receipts |= vm_bit(v),
+            Action::SecondInstall => s.ready = true,
+            Action::FinishCell(c) => {
+                s.cells[c].finished = true;
+                if !self.on(Rule::EachCell) || s.cells.iter().all(|cell| cell.finished) {
+                    s.done |= VM1;
+                }
             }
-            Action::Drain(v) => {
-                s.ram |= vm_bit(v);
-            }
-            Action::Receipt(v) => {
-                s.receipts |= vm_bit(v);
-            }
-            Action::SecondInstall => {
-                s.ready = true;
-            }
-            Action::FinishVm(v) => {
-                s.done |= vm_bit(v);
-            }
-            Action::Stop(v) => {
-                s.live &= !vm_bit(v);
-            }
+            Action::FinishSecond => s.done |= VM2,
+            Action::Stop(v) => s.live &= !vm_bit(v),
             Action::Finish => {
                 s.sealed = self.on(Rule::Sealed);
                 s.retired = true;
             }
-            Action::Admit => {
-                s.live |= VM3;
-            }
+            Action::Admit => s.live |= VM3,
         }
         Some(s)
     }
@@ -337,28 +339,29 @@ impl Model for HostMigrationModel {
             Property::always("Continuity", |_, s: &State| s.continuity()),
             Property::always("Durable", |_, s: &State| s.durable()),
             Property::always("Exclusive", |_, s: &State| s.exclusive()),
+            Property::always("OpensWhole", |_, s: &State| s.opens_whole()),
             Property::always("Independent", |_, s: &State| s.independent()),
         ]
     }
 }
 
 pub fn run_all(threads: usize) {
-    // Intact HostMigration.cfg
-    let (unique, _) = check_intact(HostMigrationModel::INTACT, threads);
-    assert_eq!(unique, 7_410);
+    let (unique, _) = check_intact_sym(HostMigrationModel::INTACT, threads);
+    assert_eq!(unique, 23_798);
 
-    // Mutations (mutations/No*.cfg)
     let mutations: &[(&str, Rule, &'static str, fn(&HostMigrationModel, &State) -> bool)] = &[
         ("host-migration/NoAccepted", Rule::Accepted, "Exclusive", |_, s| s.exclusive()),
         ("host-migration/NoAllRAM", Rule::AllRam, "Independent", |_, s| s.independent()),
         ("host-migration/NoBound", Rule::Bound, "Independent", |_, s| s.independent()),
         ("host-migration/NoCommit", Rule::Commit, "Continuity", |_, s| s.continuity()),
         ("host-migration/NoComplete", Rule::Complete, "Durable", |_, s| s.durable()),
+        ("host-migration/NoEachCell", Rule::EachCell, "Independent", |_, s| s.independent()),
         ("host-migration/NoInstalled", Rule::Installed, "Independent", |_, s| s.independent()),
         ("host-migration/NoOwn", Rule::Own, "Independent", |_, s| s.independent()),
         ("host-migration/NoRecheck", Rule::Recheck, "Durable", |_, s| s.durable()),
         ("host-migration/NoSealed", Rule::Sealed, "Independent", |_, s| s.independent()),
         ("host-migration/NoSerial", Rule::Serial, "Durable", |_, s| s.durable()),
+        ("host-migration/NoStaged", Rule::Staged, "OpensWhole", |_, s| s.opens_whole()),
         ("host-migration/NoSynced", Rule::Synced, "Durable", |_, s| s.durable()),
         ("host-migration/NoWriter", Rule::Writer, "Continuity", |_, s| s.continuity()),
     ];
@@ -366,27 +369,35 @@ pub fn run_all(threads: usize) {
         check_mutation(label, HostMigrationModel { omit: Some(rule) }, prop, pred, threads);
     }
 
-    // Reachability witnesses (mutations/Reaches*.cfg)
     let witnesses: &[(&str, &'static str, fn(&HostMigrationModel, &State) -> bool)] = &[
-        ("host-migration/ReachesAbort", "ReachesAbort", |_, s| s.decision == Decision::Abort),
+        ("host-migration/ReachesAbort", "ReachesAbort", |_, s| {
+            s.cells.iter().all(|cell| cell.phase == Phase::Aborted)
+        }),
         ("host-migration/ReachesAdvance", "ReachesAdvance", |_, s| s.retired && s.recovered == 2),
         ("host-migration/ReachesEarlyRelease", "ReachesEarlyRelease", |_, s| {
             s.done == VM1 && s.live == VM2 && s.ram == VM1 && !s.ready
         }),
+        ("host-migration/ReachesOpening", "ReachesOpening", |_, s| s.cells[0].opened),
         ("host-migration/ReachesOtherRelease", "ReachesOtherRelease", |_, s| {
-            s.done == VM2 && s.live == VM1 && s.ram == VM2 && s.decision == Decision::Running
+            s.done == VM2
+                && s.live == VM1
+                && s.ram == VM2
+                && s.cells.iter().all(|cell| cell.phase == Phase::Running)
+        }),
+        // A VM left with a cell on each host, which its manager moves back.
+        ("host-migration/ReachesParted", "ReachesParted", |_, s| {
+            s.cells[0].finished && s.cells[1].phase == Phase::Aborted && (s.done & VM1) == 0
         }),
         ("host-migration/ReachesRetirement", "ReachesRetirement", |_, s| s.retired),
         ("host-migration/ReachesStaleStage", "ReachesStaleStage", |_, s| {
-            s.decision == Decision::Reserved
-                && s.copied[0] == CopyState::Current
-                && s.copied[1] == CopyState::Stale
+            s.cells[1].phase == Phase::Reserved && s.cells[1].copied == CopyState::Stale
         }),
-        ("host-migration/ReachesTake", "ReachesTake", |_, s| s.writer != 1),
+        ("host-migration/ReachesTake", "ReachesTake", |_, s| s.cells[0].taken),
+        // One cell whole on the target, or its own already, the other's copy not begun.
         ("host-migration/ReachesVerifiedPrefix", "ReachesVerifiedPrefix", |_, s| {
-            s.decision == Decision::Reserved
-                && s.synced == CELL1
-                && s.copied[1] == CopyState::Missing
+            s.cells.iter().all(|cell| cell.phase == Phase::Reserved)
+                && s.cells[0].synced
+                && s.cells[1].copied == CopyState::Missing
         }),
     ];
     for &(label, name, pred) in witnesses {
