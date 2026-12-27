@@ -74,7 +74,7 @@ class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
         self.assertEqual(sorted(installed), sorted(["workspace", "madsim", "shuttle",
-                                                    "clippy", "fuzz", "fuzz-madsim", "scripts",
+                                                    "clippy", "fuzz", "scripts",
                                                     "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
@@ -119,7 +119,7 @@ class Ci(unittest.TestCase):
             bazel_pr = CI_MATRIX.compute("pull_request", [core_file])
             bazel_names = {e["name"] for e in bazel_pr["linux"]}
             self.assertLessEqual(
-                {"unit", "clippy", "fuzz", "fuzz-madsim", "madsim", "shuttle", "guest", "go",
+                {"unit", "clippy", "fuzz", "madsim", "shuttle", "guest", "go",
                  "firecracker", "worker"},
                 bazel_names,
                 core_file,
@@ -199,7 +199,7 @@ class Ci(unittest.TestCase):
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertEqual(
             sorted(linux_by_name),
-            ["RPC latency", "clippy", "fuzz", "fuzz-madsim", "madsim", "scripts", "shuttle", "unit"],
+            ["RPC latency", "clippy", "fuzz", "madsim", "scripts", "shuttle", "unit"],
         )
         self.assertEqual(linux_by_name["unit"]["parts"], "unit")
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
@@ -212,14 +212,17 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
-        for fuzz in ("fuzz", "fuzz-madsim"):
-            self.assertEqual(linux_by_name[fuzz]["parts"], fuzz)
-            self.assertEqual(linux_by_name[fuzz]["fuzz_secs"], "2")
-            self.assertTrue(linux_by_name[fuzz]["use_bazel"])
+        self.assertEqual(linux_by_name["fuzz"]["parts"], "fuzz")
+        self.assertEqual(linux_by_name["fuzz"]["fuzz_secs"], "2")
+        self.assertTrue(linux_by_name["fuzz"]["use_bazel"])
+        self.assertEqual(linux_by_name["madsim"]["parts"], "madsim")
+        self.assertEqual(linux_by_name["madsim"]["fuzz_secs"], "2")
         self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
         self.assertEqual(linux_by_name["madsim"]["madsim_searches"], 0)
         self.assertEqual(linux_by_name["madsim"]["madsim_shard"], "")
+        self.assertTrue(linux_by_name["madsim"]["madsim_targeted_regressions"])
         self.assertFalse(linux_by_name["madsim"]["free_disk"])
+        self.assertFalse(rust_pr["save_cache"])
         self.assertTrue(linux_by_name["shuttle"]["use_bazel"])
         self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
         self.assertTrue(linux_by_name["scripts"]["skip_firecracker_lock"])
@@ -288,13 +291,16 @@ class Ci(unittest.TestCase):
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
         self.assertIn("clippy", main_by_name)
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
-        for fuzz in ("fuzz", "fuzz-madsim"):
-            self.assertEqual(main_by_name[fuzz]["fuzz_secs"], "5")
+        self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
+        self.assertEqual(main_by_name["madsim"]["parts"], "madsim")
+        self.assertEqual(main_by_name["madsim"]["fuzz_secs"], "5")
         # A PR's own caches are its alone: `unit` starts from the one main's `workspace` saves.
         self.assertEqual(linux_by_name["unit"]["cache_key"], main_by_name["workspace"]["cache_key"])
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
         self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")
+        self.assertFalse(main_by_name["madsim"]["madsim_targeted_regressions"])
+        self.assertTrue(main_push["save_cache"])
         self.assertTrue(main_by_name["firecracker"]["submodules"])
         self.assertFalse(main_by_name["scripts"]["submodules"])
         self.assertTrue(main_by_name["firecracker"]["use_bazel"])
@@ -463,17 +469,25 @@ class Ci(unittest.TestCase):
                     self.assertIn("--config=hotbed-unit", commands[1])
                 self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", commands[-1])
 
-    def test_each_fuzz_suite_has_a_job_that_runs_it_alone(self):
-        """The matrix as the workflow gets it, through scripts/test.sh: one job a suite of
-        BUILD.bazel's, with the config it is built under and the seconds its entry says."""
+    def test_each_fuzz_suite_runs_under_its_config(self):
+        """The matrix as the workflow gets it, through scripts/test.sh: `fuzz` runs in `test`
+        under `--config=fuzz`, and `fuzz-madsim` runs inside `test-heavy`'s `madsim` job under
+        `--config=madsim` so it shares the compiled madsim graph instead of rebuilding it twice."""
         suites = re.findall(r'^test_suite\(\n    name = "(\w*fuzz_tests)"',
                             (ROOT / "BUILD.bazel").read_text(), re.MULTILINE)
         self.assertEqual(sorted(suites), ["fuzz_tests", "madsim_fuzz_tests"])
-        # The job of the matrix's `linux` entries, not `linux_heavy`'s, hands on the seconds.
-        test_job = workflow_job(CI.read_text(), "test")
-        self.assertIn("fromJson(needs.changes.outputs.linux)", test_job)
-        self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}\n", test_job)
-        self.assertIn("CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}\n", test_job)
+        for job_name, matrix_output in (("test", "linux"), ("test-heavy", "linux_heavy")):
+            body = workflow_job(CI.read_text(), job_name)
+            self.assertIn(f"fromJson(needs.changes.outputs.{matrix_output})", body)
+            self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}\n", body)
+            self.assertIn("CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}\n", body)
+        heavy_body = workflow_job(CI.read_text(), "test-heavy")
+        self.assertIn("CLADEFS_MADSIM_TARGETED_REGRESSIONS:", heavy_body)
+        self.assertIn("if: ${{ !cancelled() && matrix.fuzz_secs != '' }}\n", heavy_body)
+        self.assertIn("CLADEFS_TEST_PARTS: fuzz-madsim\n", heavy_body)
+        # Markdown runs inside `changes` rather than occupying its own runner slot.
+        self.assertIn("run: scripts/markdown.sh\n", workflow_job(CI.read_text(), "changes"))
+        self.assertNotRegex(CI.read_text(), r"(?m)^  markdown:\n")
         for event, files, secs in [("push", "", 5),
                                    ("pull_request", "crates/cladefsd/src/daemon.rs\n", 2)]:
             with tempfile.TemporaryDirectory() as tmp:
@@ -485,19 +499,21 @@ class Ci(unittest.TestCase):
                 bazel.write_text('#!/bin/bash\necho "$@" >> "$CALLS"\n')
                 bazel.chmod(0o755)
                 ran = {}
-                for entry in json.loads(outputs["linux"]):
-                    if "fuzz" not in entry["parts"]:
-                        continue
-                    calls = Path(tmp) / entry["name"]
-                    env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", CALLS=str(calls),
-                               CLADEFS_TEST_PARTS=entry["parts"],
-                               CLADEFS_FUZZ_SECS=entry["fuzz_secs"])
-                    subprocess.run(["bash", str(TEST_SH)], env=env, check=True)
-                    ran[entry["name"]] = calls.read_text().splitlines()
+                for bucket in ("linux", "linux_heavy"):
+                    for entry in json.loads(outputs[bucket]):
+                        if not entry["fuzz_secs"]:
+                            continue
+                        fuzz_part = "fuzz-madsim" if entry["parts"] == "madsim" else entry["parts"]
+                        calls = Path(tmp) / entry["name"]
+                        env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", CALLS=str(calls),
+                                   CLADEFS_TEST_PARTS=fuzz_part,
+                                   CLADEFS_FUZZ_SECS=entry["fuzz_secs"])
+                        subprocess.run(["bash", str(TEST_SH)], env=env, check=True)
+                        ran[entry["name"]] = calls.read_text().splitlines()
                 fuzz_secs = f"--test_env=CLADEFS_FUZZ_SECS={secs}"
                 self.assertEqual(ran, {
                     "fuzz": [f"test --keep_going --config=fuzz {fuzz_secs} //:fuzz_tests"],
-                    "fuzz-madsim": [
+                    "madsim": [
                         f"test --keep_going --config=madsim {fuzz_secs} //:madsim_fuzz_tests"],
                 }, event)
 
@@ -1243,10 +1259,13 @@ class BazelAction(unittest.TestCase):
         # Pin BAZELISK_HOME to ~/.cache/bazelisk so Bazelisk matches actions/cache even when
         # XDG_CACHE_HOME points elsewhere (Hotbed CI) or on macOS (~/Library/Caches).
         self.assertIn('echo "BAZELISK_HOME=$HOME/.cache/bazelisk" >> "$GITHUB_ENV"', action)
-        # Skip redundant per-job bazel-disk-v3 tarball restore/save when a worker-level
-        # --remote_cache is already configured (Hotbed CI).
-        self.assertIn("if: steps.cache-meta.outputs.use-disk-cache == 'true'", action)
-        self.assertIn("if [[ $USE_DISK_CACHE == true ]]; then", action)
+        # Skip redundant per-job bazel-disk-v3 tarball restore/save when a worker-level or shared
+        # R2 --remote_cache is active, and restore read-only when save-cache is false (PRs).
+        self.assertIn("if: steps.cache-meta.outputs.use-disk-cache == 'true' && steps.cache-meta.outputs.save-disk == 'true'", action)
+        self.assertIn("if: steps.cache-meta.outputs.use-disk-cache == 'true' && steps.cache-meta.outputs.save-disk != 'true'", action)
+        self.assertIn("if [[ $USE_R2_CACHE == true ]]; then", action)
+        self.assertIn("elif [[ $USE_DISK_CACHE == true ]]; then", action)
+        self.assertIn("build --remote_download_toplevel", action)
 
         # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest,
         # and on Linux only clippy writes the shared workspace repo cache (other workspace
