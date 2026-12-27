@@ -677,34 +677,35 @@ impl VmProcess {
         match *self {}
     }
 
-    /// Race-free PID of this VM process read from `/proc/self/fdinfo/<pidfd>`. Returns `None` once
-    /// the process has exited (`Pid: 0` or `-1`) or outside Linux.
+    /// Race-free PID of this VM process read from `/proc/self/fdinfo/<pidfd>`: none once it has
+    /// exited and been reaped (`Pid: -1`). An error if it can't be read, or the process is in a PID
+    /// namespace this one doesn't see (`Pid: 0`).
     #[cfg(all(target_os = "linux", not(madsim)))]
-    pub(super) fn pid(&self) -> Option<libc::pid_t> {
+    pub(super) fn pid(&self) -> std::io::Result<Option<libc::pid_t>> {
         use std::os::fd::AsRawFd;
         let pidfd = match self {
             Self::Pidfd(pidfd) => pidfd,
             #[cfg(test)]
-            Self::Unkillable => return None,
+            Self::Unkillable => return Ok(None),
         };
-        // Real Linux procfs fdinfo for a connected VM's pidfd, outside the simulation; unreadable
-        // if the process exited or procfs is restricted, so skip it.
-        let fdinfo =
-            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).ok()?;
-        let pid_str = fdinfo.lines().find_map(|line| line.strip_prefix("Pid:"))?.trim();
-        // Malformed or negative Pid line (exited pidfd): treat as no live PID.
-        let pid = pid_str.parse::<libc::pid_t>().ok()?;
-        (pid > 0).then_some(pid)
+        // Real Linux procfs fdinfo for a connected VM's pidfd, outside the simulation.
+        let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
+        let said = fdinfo.lines().find_map(|line| line.strip_prefix("Pid:")).map(str::trim);
+        match said.map(str::parse::<libc::pid_t>) {
+            Some(Ok(-1)) => Ok(None),
+            Some(Ok(pid @ 1..)) => Ok(Some(pid)),
+            _ => Err(std::io::Error::other(format!("a VM process's pidfd says Pid: {said:?}"))),
+        }
     }
 
     /// cladefs: its pid, as it connected: a VM process an embedder started, its own child, whose
     /// pid no other process takes while it isn't reaped (board 13460).
     #[cfg(all(target_os = "macos", not(madsim)))]
-    pub(super) fn pid(&self) -> Option<libc::pid_t> {
+    pub(super) fn pid(&self) -> std::io::Result<Option<libc::pid_t>> {
         match self {
-            Self::Pid { pid, .. } => Some(*pid),
+            Self::Pid { pid, .. } => Ok(Some(*pid)),
             #[cfg(test)]
-            Self::Unkillable => None,
+            Self::Unkillable => Ok(None),
         }
     }
 }
@@ -712,29 +713,32 @@ impl VmProcess {
 /// Live unified cgroup v2 relative paths of external VM processes currently connected to `daemon`,
 /// resolved race-free by holding each peer's `SO_PEERPIDFD` open across `/proc/<pid>/cgroup` and
 /// re-checking `fdinfo` `Pid:` afterwards so a recycled PID can never target an unrelated cgroup.
+/// An error if one that lives is in a cgroup this process can't name: the lowest cgroup over them
+/// all is then unknown.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) fn connected_vm_cgroups(daemon: &Daemon) -> Vec<String> {
+pub(crate) fn connected_vm_cgroups(daemon: &Daemon) -> Result<Vec<String>, String> {
+    use crate::governor::cgroup;
     let peers: Vec<Arc<Peer>> = daemon.vm_peers.lock().unwrap().clone();
     let mut paths = Vec::new();
     for peer in peers {
         let Some(process) = peer.process.as_ref() else { continue };
-        let Some(pid_before) = process.pid() else { continue };
-        // Real Linux procfs cgroup lookup for a connected VM process, outside the simulation;
-        // unreadable if the process exited concurrently, so skip it.
-        let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid_before}/cgroup")) else {
-            continue;
-        };
-        // Re-verify the pidfd still points to the same live PID after reading `/proc/<pid>/cgroup`.
-        if process.pid() != Some(pid_before) {
+        let pid = || process.pid().map_err(|err| format!("finding a VM process: {err}"));
+        let Some(pid_before) = pid()? else { continue };
+        let file = format!("/proc/{pid_before}/cgroup");
+        // Real Linux procfs cgroup lookup for a connected VM process, outside the simulation.
+        let read = std::fs::read_to_string(&file);
+        // Re-verify the pidfd still points to the same live PID after reading `/proc/<pid>/cgroup`:
+        // if it doesn't, the process exited, and what was read, or couldn't be, isn't its.
+        if pid()? != Some(pid_before) {
             continue;
         }
-        if let Some(rel) = crate::governor::cgroup_v2_path_of(&raw) {
-            paths.push(rel.to_owned());
-        }
+        let raw = read.map_err(|err| format!("reading {file}: {err}"))?;
+        let path = cgroup::path_of(&raw).ok_or_else(|| cgroup::out_of_view(&file, &raw))?;
+        paths.push(path.to_owned());
     }
     paths.sort();
     paths.dedup();
-    paths
+    Ok(paths)
 }
 
 /// cladefs: the process at the other end of `stream`, as a pidfd, unless it is this one: the

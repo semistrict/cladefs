@@ -108,6 +108,10 @@ spec:
           envFrom:
             - secretRef: {name: cladefsd}
           securityContext: {privileged: true}
+          # A request and no limit, here and for sandbox-host: the kubelet (LimitedSwap) gives each a
+          # share of the node's zram by its request, and a limit would keep cladefsd from weighing
+          # its memory against the VMs'. Sized for a node of 512 GiB.
+          resources: {requests: {memory: 64Gi}}
           startupProbe:
             exec:
               command: ["/usr/local/bin/cladefsctl", "--config", "/etc/cladefs/cladefs.toml", "--timeout", "5", "disks"]
@@ -125,6 +129,7 @@ spec:
           image: registry.example.com/sandbox-host:COMMIT
           command: ["/usr/local/bin/sandbox-host"]
           securityContext: {privileged: true}
+          resources: {requests: {memory: 400Gi}}
           # Ready once VMs can move here: registered with the control plane, and this host's cladefsd
           # told its peers. Without a probe the pod counts as ready as soon as this container runs,
           # and the rollout ends an old host whose VMs have nowhere to go.
