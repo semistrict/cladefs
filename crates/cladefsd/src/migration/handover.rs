@@ -449,10 +449,12 @@ fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
 /// the cell: what the bucket lacks of a persistent one's commits is the target's to upload, and would
 /// here only fail a drain (board 19949). Done once it is gone for good, or if there is none.
 ///
-/// Its marker names the plan, so that however late this is asked, it takes no other directory.
+/// Its marker names the plan, so that however late this is asked, it takes no other directory: not
+/// that of a cell which came back since. Commits that never left it go with it, if it was no move of
+/// the plan's that took the cell, but a `CreateCell` elsewhere: which it was, only the target knows.
 /// Refused, nothing removed: `EBUSY` while the cell may move yet, `EAGAIN` while the directory is in
-/// use, `ESTALE` if the cell didn't move, if it is on this host otherwise, as on its target, or if the
-/// directory is kept as the host that got the cell was decommissioned.
+/// use, `ESTALE` if it is kept as the host that got the cell was decommissioned, or if there is none
+/// of the plan's, and the cell didn't move, or is on this host, as on its target.
 pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
@@ -469,7 +471,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
     copies::sweep(d, p.cell).await.map_err(errno)?;
     // After the sweep: a directory that the head names no more, it never names again.
     let head = head::get(&*b, p.cell).await.map_err(failed)?.filter(|head| !head.deleted());
-    let copies = pool.copies(p.cell);
+    let (copies, whole) = pool.look(p.cell);
     let named =
         |copy: &CellCopy| head.as_ref().is_some_and(|head| head.copy == Some(copy_at(&copy.path)));
     let mut gave = false;
@@ -497,7 +499,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         copies::remove(d, pool, p.cell, &copy.path).await.map_err(errno)?;
         gave = true;
     }
-    if pool.partial() {
+    if !whole {
         let said = format!("cell {} may have left a copy on a disk that can't be read", p.cell);
         return Err(saying(Errno::EIO, said));
     }
@@ -604,9 +606,7 @@ impl Looked {
 async fn take_back(d: &Arc<Daemon>, cell: CellId, plan: &[u8; 32]) -> Result<TakenBack, Status> {
     let pool = pool(d)?;
     pool.list_rest().await;
-    // In this order: what a disk has is known before the disk counts as listed.
-    let whole = !pool.partial();
-    let copies = pool.copies(cell);
+    let (copies, whole) = pool.look(cell);
     let mut spent = false;
     for CellCopy { path, state } in &copies {
         if *state != CopyState::Offered {

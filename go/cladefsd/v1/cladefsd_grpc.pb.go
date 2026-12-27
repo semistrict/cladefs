@@ -230,11 +230,15 @@ type CladefsdClient interface {
 	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
 	// once that copy is gone for good, and again when retried. However late, it removes no other copy
 	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
-	// host, so that success says only that the host asked has no copy that this plan left.
+	// host, so that success says only that the host asked has no copy that this plan left, not where
+	// the cell is: it may have come back since. If a CreateCell took the cell, not the plan's move
+	// (ReceiveCellHandover, asked again, fails with ESTALE), commits that were never uploaded are in
+	// that copy alone, and go with it.
 	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
-	// use; ESTALE if this plan didn't move the cell, or the host asked has the cell itself, as the
-	// destination does, or the host that got an ephemeral cell was decommissioned, and the copy may be
-	// the last there is: DropCell removes it. Any other failure, as of a disk (EIO): ask again.
+	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
+	// cell itself, as the destination does; or if the host that got an ephemeral cell was
+	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
+	// as of a disk (EIO): ask again.
 	FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error)
 	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
 	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
@@ -1147,11 +1151,15 @@ type CladefsdServer interface {
 	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
 	// once that copy is gone for good, and again when retried. However late, it removes no other copy
 	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
-	// host, so that success says only that the host asked has no copy that this plan left.
+	// host, so that success says only that the host asked has no copy that this plan left, not where
+	// the cell is: it may have come back since. If a CreateCell took the cell, not the plan's move
+	// (ReceiveCellHandover, asked again, fails with ESTALE), commits that were never uploaded are in
+	// that copy alone, and go with it.
 	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
-	// use; ESTALE if this plan didn't move the cell, or the host asked has the cell itself, as the
-	// destination does, or the host that got an ephemeral cell was decommissioned, and the copy may be
-	// the last there is: DropCell removes it. Any other failure, as of a disk (EIO): ask again.
+	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
+	// cell itself, as the destination does; or if the host that got an ephemeral cell was
+	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
+	// as of a disk (EIO): ask again.
 	FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error)
 	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
 	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)

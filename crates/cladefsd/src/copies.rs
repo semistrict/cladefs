@@ -55,7 +55,8 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
     let Some(found) = found.filter(|found| !found.head.deleted()) else { return Ok(None) };
     let head = &found.head;
     let named = |copy: &CellCopy| Some(copies::at(&copy.path)) == head.copy;
-    match pool.copies(cell).into_iter().find(named) {
+    let (copies, whole) = pool.look(cell);
+    match copies.into_iter().find(named) {
         Some(CellCopy { path, state }) => {
             if state == CopyState::Staged {
                 match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
@@ -72,9 +73,9 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
         None => {
             let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
             // It may be on a disk of this host's that is offline.
-            match pool.partial() && head.ephemeral_owner.is_none_or(|owner| owner == here) {
-                true => Err(Errno::EIO),
-                false => Ok(None),
+            match whole || head.ephemeral_owner.is_some_and(|owner| owner != here) {
+                true => Ok(None),
+                false => Err(Errno::EIO),
             }
         }
     }

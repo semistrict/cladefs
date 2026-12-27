@@ -669,7 +669,8 @@ impl DiskPool {
         F: AsyncFnMut(&Path) -> Result<bool, Errno>,
     {
         let mut ask = false;
-        for CellCopy { path, state } in self.copies(cell) {
+        let (copies, whole) = self.look(cell);
+        for CellCopy { path, state } in copies {
             if state == CopyState::Left || !there(&path).await? {
                 continue;
             }
@@ -680,18 +681,27 @@ impl DiskPool {
         }
         match ask {
             true => Ok(Found::AskHead),
-            false if self.partial() => Err(Errno::EIO),
-            false => Ok(Found::Nowhere),
+            false if whole => Ok(Found::Nowhere),
+            false => Err(Errno::EIO),
         }
     }
 
     /// Whether a cell not among those known may be on a disk of the pool's all the same: one that
     /// booted offline, or that a fault kept from being listed.
-    pub(crate) fn partial(&self) -> bool {
+    fn partial(&self) -> bool {
         !self.degraded.is_empty() || !self.unlisted.lock().unwrap().is_empty()
     }
 
-    /// Every directory of `cell`'s.
+    /// Every directory of `cell`'s that is known, and whether there can be no other: for whoever
+    /// takes one that isn't there for gone.
+    pub(crate) fn look(&self, cell: CellId) -> (Vec<CellCopy>, bool) {
+        // In this order: what a disk has is known before the disk counts as listed, as another
+        // task may list it meanwhile ([`Self::list_rest`]).
+        let whole = !self.partial();
+        (self.copies(cell), whole)
+    }
+
+    /// Every directory of `cell`'s that is known.
     pub(crate) fn copies(&self, cell: CellId) -> Vec<CellCopy> {
         self.copies.lock().unwrap().get(&cell).cloned().unwrap_or_default()
     }
