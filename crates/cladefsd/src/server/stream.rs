@@ -2236,6 +2236,8 @@ pub(super) struct DaxDisk {
     /// onto `blocks.runs()` so newly faulted chunks never see stale committed extents.
     pending_discards: block_device::ranges::BoundedRanges,
     failed: bool,
+    /// Whether its first block has been looked at for an XFS ([`crate::old_xfs::warn`]).
+    looked_for_xfs: bool,
 }
 
 #[cfg(target_os = "macos")]

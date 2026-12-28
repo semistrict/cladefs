@@ -268,10 +268,10 @@ type MachineSpec struct {
 	Boot *Boot `protobuf:"bytes,3,opt,name=boot,proto3" json:"boot,omitempty"`
 	// Its network: none (no network card at all) if absent.
 	Network *Network `protobuf:"bytes,4,opt,name=network,proto3" json:"network,omitempty"`
-	// The `Kind::Disk` cell holding its XFS root filesystem, a cell of machined's embedded cladefs
+	// The `Kind::Disk` cell holding its ext4 root filesystem, a cell of machined's embedded cladefs
 	// daemon (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and
 	// ForkCell make one), attached as the machine's `F_DISK` extent store device tagged "root": its
-	// kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always
+	// kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always
 	// rw rootwait`, put before `boot.command_line`). Required: every machine boots from a cell. One
 	// machine at a time has a cell open: a second start of one on it fails.
 	Root *Cell `protobuf:"bytes,5,opt,name=root,proto3" json:"root,omitempty"`
@@ -283,7 +283,7 @@ type MachineSpec struct {
 	// and value at most 256 bytes.
 	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// The size of its root's DAX window, a multiple of 2 MiB subject to the combined Linux limit
-	// in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` XFS root
+	// in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` ext4 root
 	// block device (`/dev/vext0`) from the daemon's extent cache, shared by every machine on the
 	// host: 0 infers the window from the root cell's capacity on Linux and selects the default
 	// 64 GiB sparse window reservation on macOS; any non-zero value must be at least the root disk's

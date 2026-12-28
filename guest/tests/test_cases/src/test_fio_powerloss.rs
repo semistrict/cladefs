@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! `fio` power-loss verification (`--verify=xxhash --verify_state_save=1`) + `SIGKILL`
-//! cold-restore KVM E2E test for `F_DISK` (`/dev/vext0`) on XFS (`dax=always`) and ext4 (`dax`).
+//! cold-restore KVM E2E test for `F_DISK` (`/dev/vext0`) on ext4 (`dax`).
 //!
 //! 1. **Write phase (`role=write`)**: formats `/dev/vext0` (768 MiB), mounts with DAX, verifies
 //!    `STATX_ATTR_DAX`, and launches a 5-job `fio` suite mixing `ioengine=mmap`, `psync`, and
@@ -21,17 +21,14 @@
 //! 3. **Cold restore + verify phase (`role=verify`)**: the host syncs committed WAL state to the
 //!    shared bucket, stops the daemon, starts a fresh `cladefsd` on an empty disk root and empty
 //!    part cache (tight `disk_private_bytes`, 25 ms bucket latency), and places the cell cold from
-//!    the bucket. A fresh Firecracker VM boots, replays the journal, runs `xfs_repair -n` /
-//!    `e2fsck -f -n`, remounts with DAX, loads the saved `verify.state` files from the host over
-//!    `AF_VSOCK`, and runs `fio --verify_only --verify_state_load=1`, asserting zero corruption
-//!    and zero lost acknowledged writes.
+//!    the bucket. A fresh Firecracker VM boots, replays the journal, runs `e2fsck -f -n`,
+//!    remounts with DAX, loads the saved `verify.state` files from the host over `AF_VSOCK`, and
+//!    runs `fio --verify_only --verify_state_load=1`, asserting zero corruption and zero lost
+//!    acknowledged writes.
 
-use crate::crash_harness::FsKind;
 use macros::{guest, host};
 
-pub struct TestFioPowerloss {
-    pub fs: FsKind,
-}
+pub struct TestFioPowerloss;
 
 const MIB: u64 = 1 << 20;
 const DISK_BYTES: u64 = 768 * MIB;
@@ -53,7 +50,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache fio xfsprogs e2fsprogs util-linux
+RUN apk add --no-cache fio e2fsprogs util-linux
 ";
 
     fn recv_state_files(stream: &mut impl Read) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
@@ -113,8 +110,8 @@ RUN apk add --no-cache fio xfsprogs e2fsprogs util-linux
     impl TestFioPowerloss {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
-            let tag = format!("fio-pl-{}", self.fs.name());
-            let mut daemon = ColdDaemon::start(test_setup, &tag, None, None)?;
+            let tag = "fio-pl";
+            let mut daemon = ColdDaemon::start(test_setup, tag, None, None)?;
             let cell = daemon.create_disk_cell(DISK_BYTES)?;
 
             let kill_secs = std::env::var(KILL_SECS_ENV)
@@ -123,7 +120,7 @@ RUN apk add --no-cache fio xfsprogs e2fsprogs util-linux
                 .unwrap_or_else(|| "5".into());
 
             // 1. Write phase: run fio mid-run, collect verify.state over vsock, then SIGKILL VM.
-            let uds_write = vsock_uds(&tag, "write");
+            let uds_write = vsock_uds(tag, "write");
             let listen_write = vsock_listen(&uds_write, VSOCK_PORT)?;
             let mut write_vm = boot_disk_vm(
                 test_setup,
@@ -142,8 +139,7 @@ RUN apk add --no-cache fio xfsprogs e2fsprogs util-linux
                 write_vm.accept_within(&listen_write, Some(Duration::from_secs(240)))?;
             let state_files = recv_state_files(&mut write_stream)?;
             eprintln!(
-                "fio-powerloss ({}): received {} verify.state files ({} bytes total); sending SIGKILL",
-                self.fs.name(),
+                "fio-powerloss: received {} verify.state files ({} bytes total); sending SIGKILL",
                 state_files.len(),
                 state_files.iter().map(|(_, d)| d.len()).sum::<usize>(),
             );
@@ -154,7 +150,7 @@ RUN apk add --no-cache fio xfsprogs e2fsprogs util-linux
             daemon.cold_restore(cell, DISK_BYTES)?;
 
             // 3. Verify phase: boot fresh VM on cold-restored disk, replay+fsck, fio --verify_only.
-            let uds_verify = vsock_uds(&tag, "verify");
+            let uds_verify = vsock_uds(tag, "verify");
             let listen_verify = vsock_listen(&uds_verify, VSOCK_PORT)?;
             let mut verify_vm = boot_disk_vm(
                 test_setup,
@@ -375,9 +371,9 @@ iodepth=4
         fs::File::open(dir).expect("open dir to fsync").sync_all().expect("fsync dir");
     }
 
-    fn run_write(fs_kind: FsKind) {
-        mkfs(fs_kind);
-        mount_dax(fs_kind);
+    fn run_write() {
+        mkfs();
+        mount_dax();
         fs::create_dir_all(FIO_DIR).expect("create fio dir");
         fs::create_dir_all(STATE_DIR).expect("create state dir");
 
@@ -514,9 +510,9 @@ iodepth=4
         }
     }
 
-    fn run_verify(fs_kind: FsKind) {
-        replay_and_fsck(fs_kind);
-        mount_dax(fs_kind);
+    fn run_verify() {
+        replay_and_fsck();
+        mount_dax();
 
         let sample_file = format!("{FIO_DIR}/mmap_dax.0.0");
         assert!(is_dax(&sample_file), "{sample_file} is not DAX after cold restore");
@@ -563,8 +559,8 @@ iodepth=4
             wait_for_disk(DISK_BYTES);
             let role = std::env::var(ROLE_ENV).expect("CLADEFS_FIO_PL_ROLE");
             match role.as_str() {
-                "write" => run_write(self.fs),
-                "verify" => run_verify(self.fs),
+                "write" => run_write(),
+                "verify" => run_verify(),
                 other => panic!("unknown fio powerloss role {other:?}"),
             }
         }

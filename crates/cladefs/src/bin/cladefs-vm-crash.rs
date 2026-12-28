@@ -4,7 +4,7 @@
 
 //! Kills real VMs in the midst of their writes, inside Falsim (tools/rewind, suite `vm_crash`):
 //! cladefs's Firecracker on a node with nested KVM, booting cladefs's guest kernel, whose
-//! `virtio_extent` driver serves XFS with `dax=always` from a disk cell's DAX window.
+//! `virtio_extent` driver serves ext4 with `dax=always` from a disk cell's DAX window.
 //!
 //! - `cladefs-vm-crash host CONTROL_SOCK VM_SOCK VM_DIR WORK_DIR [--rounds N] [--steps N]`, on the
 //!   node: has a first VM format a disk cell, tells Falsim to fork its branches there, then boots a
@@ -164,7 +164,7 @@ mod guest {
     use anyhow::{Context, Result, bail, ensure};
     use std::ffi::CString;
     use std::fs::{File, OpenOptions};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
@@ -252,14 +252,14 @@ mod guest {
 
     /// Makes the disk's file system and its files, of zeros, all durable.
     fn format() -> Result<()> {
-        let made = std::process::Command::new("/bin/mkfs.xfs")
-            // XFS is not supported under 300 MB, which matters to no check here, and a small disk
-            // makes a branch short.
-            .args(["--unsupported", "-q", "-K", "-f", "-b", "size=4096", DEVICE])
+        let bytes = File::open(DEVICE)?.seek(SeekFrom::End(0))?;
+        let made = std::process::Command::new("/bin/mke2fs")
+            .args(ext4_layout::mke2fs_args(bytes, FILES))
+            .args(["-q", "-F", DEVICE])
             .status()
-            .context("running mkfs.xfs")?;
-        ensure!(made.success(), "mkfs.xfs: {made}");
-        mount(DEVICE, MOUNT, "xfs", "dax=always")?;
+            .context("running mke2fs")?;
+        ensure!(made.success(), "mke2fs: {made}");
+        mount(DEVICE, MOUNT, "ext4", "dax=always")?;
         for file in 0..FILES {
             let made = File::create(path(file))?;
             made.write_all_at(&vec![0; PAGES as usize * PAGE], 0)?;
@@ -368,7 +368,7 @@ mod guest {
             format()?;
         } else {
             say(says::MOUNTING)?;
-            mount(DEVICE, MOUNT, "xfs", "dax=always")?;
+            mount(DEVICE, MOUNT, "ext4", "dax=always")?;
         }
         check(&given)?;
         say(says::CHECKED)?;

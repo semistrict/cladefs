@@ -51,6 +51,7 @@ cladefs_rust_library(
     name = "test_cases_guest",
     srcs = _SRCS,
     compile_data = [
+        "//crates/cladefs_lisafs_guest:src/file_stress.rs",
         "//crates/cladefs_lisafs_guest:src/sys.rs",
     ],
     crate_features = ["guest"],

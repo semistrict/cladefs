@@ -210,7 +210,7 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
   daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs gates.rs governor.rs grants.rs grpc.rs guest.rs held.rs
-  http.rs lib.rs logging.rs memory.rs metrics.rs otel.rs otel/batch.rs peers.rs pool.rs
+  http.rs lib.rs logging.rs memory.rs metrics.rs old_xfs.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
   testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/peer_wal.rs tests/persist.rs tests/soak.rs
   tests/stream.rs tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs

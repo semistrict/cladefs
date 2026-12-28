@@ -175,10 +175,15 @@ Without `--daemon` it takes the doctor's own cgroup, your shell's, for the daemo
   Requires **e2fsprogs 1.47.1 or later** and **libarchive** (`libarchive.so.13`, Debian/Ubuntu `libarchive13t64`, which `e2fsprogs` only suggests).
   Ubuntu 24.04 ships 1.47.0 (too old); Debian 13 ships 1.47.2.
   Before an ext4 import, `cladefsd` checks `mke2fs` on `PATH` (then `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin`) and refuses with `ENOTSUP` naming what is missing.
-- **XFS (`IMPORT_FILESYSTEM_XFS` / `--fs xfs`):** requires `xfsprogs` (`mkfs.xfs`, `xfs_db`); minimum capacity 300 MiB.
-  A daemon running as root with `CAP_SYS_ADMIN` and `/dev/loop-control` fills the image through a private loopback mount.
-  Any other fills it with `mkfs.xfs -p`, and refuses with `ENOTSUP` an image holding what that can't express.
 - **Raw sparse disk image (`IMPORT_FILESYSTEM_RAW` / `--fs raw`):** requires no host `mkfs` tools; streams allocated extents directly via `SEEK_DATA`/`SEEK_HOLE` (regular file, non-zero page multiple `<= capacity`, `reference` empty).
+
+### Old XFS disks
+
+Disks were XFS until 2026-12-26.
+One made before still opens, in a VM, an export, the gofer and the Mac app, and `cladefsd` logs a warning naming its cell (`... disk is an XFS ...`).
+Nothing tests XFS any more, and the guest kernel no longer has the patches for files that share extents: under DAX, a file copied with `cp --reflink`, or its copy, may lose or corrupt data.
+Copy what matters to an ext4 disk.
+Exports and the gofer don't grow an XFS after `resize`: run `xfs_growfs` in a VM.
 
 ## Access to `/dev/userfaultfd`
 
@@ -627,7 +632,7 @@ On snapshot restore (`PUT /snapshot/load`), set `vsock_override.uds_path` to the
 
 ### 3. DAX windows via backend-served `pmem` (`F_DISK` and `F_PMEM_WINDOW`)
 
-To expose a `CELL_KIND_DISK` cell (XFS, ext4, or raw image) as `/dev/vextN` with DAX in the guest, pair `PUT /cladefs/{id}` (`"disk": true`, **no `dax_window_size`** — legacy PCI-BAR `dax_window_size` is refused by Firecracker) with a backend-served `virtio-pmem` device of the **same `id`**.
+To expose a `CELL_KIND_DISK` cell (ext4 or raw image) as `/dev/vextN` with DAX in the guest, pair `PUT /cladefs/{id}` (`"disk": true`, **no `dax_window_size`** — legacy PCI-BAR `dax_window_size` is refused by Firecracker) with a backend-served `virtio-pmem` device of the **same `id`**.
 Send `PUT /pmem/disk` with this body.
 
 ```json
@@ -1273,7 +1278,7 @@ Commands that accept `--json` emit JSON; otherwise `name value` lines.
 | Category | Commands |
 |---|---|
 | Cell lifecycle | `create [--tenant T] [--kind disk\|sqlite\|memory] [--fsync ordered\|wal] CAP`, `take [--kind ...] [--fsync ordered\|wal] [--force-drop-wal] CAP T/C [TOKEN]`, `place T/C TOKEN`, `sync T/C`, `resize T/C CAP`, `delete T/C`, `drop T/C`, `public T/C`, `stat [--json] T/C` |
-| Images & versions | `import [--fs xfs\|ext4\|raw] [--version] [--ephemeral] [--tenant T] CAP IMAGE [REF]`, `import-memory [--version] [--tenant T] FILE`, `fork [--ephemeral] [--tenant T] T/C VER`, `version T/C`, `versions T/C`, `drop-versions T/C VER...`, `share T/C VER`, `unshare T/C VER` |
+| Images & versions | `import [--fs ext4\|raw] [--version] [--ephemeral] [--tenant T] CAP IMAGE [REF]`, `import-memory [--version] [--tenant T] FILE`, `fork [--ephemeral] [--tenant T] T/C VER`, `version T/C`, `versions T/C`, `drop-versions T/C VER...`, `share T/C VER`, `unshare T/C VER` |
 | Host & tenant inspection/limits | `stats [--json] [--wait S] [--leave-out histograms\|guests\|vms]...`, `cells [--json]`, `counters [--json]`, `disks [--json]`, `set-disk ID [--cap ...] [--cache-cap ...] [--headroom ...] [--dirty-budget ...] [--placement read_write\|drain\|read_only]`, `memory-limit [--tenant T] BYTES\|none`, `memory-weight T WEIGHT`, `in-flight [--tenant T] BYTES\|default`, `shrink-memory [--tenant T] TARGET`, `disk-limit [--tenant T] BYTES\|none`, `disk-weight T WEIGHT`, `tenant-disk [--tenant T] [--json]` |
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |

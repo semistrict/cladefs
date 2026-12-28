@@ -10,7 +10,7 @@
 //! `CLONE_NEWIPC`, `CLONE_NEWUTS`, and `CLONE_NEWNET`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG`,
 //! and a cell-scoped `cladefsd` Unix socket. Places each VM into its own cgroup v2 leaf
 //! ([`super::cgroup`]) for `cladefsd`'s memory governor, enforces `vsock_listen_ports` via
-//! per-port peer-checked Unix relays into the jail, configures `F_DISK` XFS-DAX (`cladefs` +
+//! per-port peer-checked Unix relays into the jail, configures `F_DISK` ext4-DAX (`cladefs` +
 //! backend-served `pmem` + `Mappings` memory backend), optional `virtio-balloon`
 //! (`free_page_reporting: true`), optional userspace TAP networking ([`super::net_linux`]), and
 //! full `PauseMachine` / `ResumeMachine` / `SnapshotMachine` / `ReleaseCells` / `ReopenCells` /

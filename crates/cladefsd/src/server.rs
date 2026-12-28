@@ -1250,7 +1250,8 @@ impl Connection {
                     return Err(Errno::EEXIST);
                 }
                 let (image, attached) =
-                    block_image::BlockImage::attach_read_only(ro.clone()).await?;
+                    block_image::BlockImage::attach_read_only(&self.tenant.daemon, ro.clone())
+                        .await?;
                 let duplicate = {
                     let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
                     match &*slot {

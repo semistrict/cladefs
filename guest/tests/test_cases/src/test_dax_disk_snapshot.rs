@@ -1034,7 +1034,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{DEVICE, fsck, mkfs, mount_dax, umount};
     use crate::guest_dax::{is_dax, role_from_host, run, try_vsock_connect};
     use std::fs;
@@ -1152,8 +1151,8 @@ mod guest {
     impl Test for TestDaxDiskSnapshot {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let before = pattern(8 * MIB as usize, 0x11);
             let after = pattern(8 * MIB as usize, 0x22);
@@ -1201,7 +1200,7 @@ mod guest {
             verify_file(&format!("/mnt/disk/only-{who}"), &own);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-{who}").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -1210,8 +1209,8 @@ mod guest {
     impl Test for TestDaxDiskLiveMigration {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let base_data = pattern(4 * MIB as usize, 0x41);
             write_file("/mnt/disk/base", &base_data, true);
@@ -1266,7 +1265,7 @@ mod guest {
             verify_file("/mnt/disk/after-migration", &after);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-dst").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

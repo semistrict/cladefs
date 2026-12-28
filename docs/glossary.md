@@ -1,6 +1,6 @@
 # cladefs
 
-Linux XFS or ext4 on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable extents its host keeps for it and maps straight from the host's memory (DAX), one copy shared by every VM of a clade.
+Linux ext4 on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable extents its host keeps for it and maps straight from the host's memory (DAX), one copy shared by every VM of a clade.
 This is the project's glossary: the words to use, and the ones to avoid.
 
 ## Language
@@ -9,7 +9,7 @@ This is the project's glossary: the words to use, and the ones to avoid.
 
 **Clade**: A base and every fork grown from it, at any depth.
 
-**Guest**: The VM's Linux kernel and what runs on it, including its `virtio_extent` driver and XFS/ext4 mounts.
+**Guest**: The VM's Linux kernel and what runs on it, including its `virtio_extent` driver and ext4 mounts.
 _Avoid_: VM (when the kernel is meant), client
 
 **Host**: The machine that runs the VMs, their VM processes and one extent daemon.
@@ -251,7 +251,7 @@ _Avoid_: store, store directory
 _Avoid_: store
 
 **Block device**: A cell's contents as an array of logical blocks backed by extents (`block_device::BlockDevice`).
-A disk cell can hold XFS, ext4 or a raw image.
+A disk cell can hold an ext4 or a raw image; one made before 2026-12-26 may hold an XFS, which still opens, with a warning.
 SQLite and VM memory cells use the block device directly.
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
@@ -616,7 +616,7 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
   **Generation** is keys' alone.
 - **Fxfs** / **cladefs** in the guest: Fxfs is Fuchsia's filesystem, from which cladefs's first guest was ported, since retired.
   The guest driver is `virtio_extent`.
-  Name the filesystem mounted on `/dev/vextN` (XFS or ext4).
+  Name the filesystem mounted on `/dev/vextN` (ext4).
 - **mutation**: in testing, say **mutant** or **spec mutation**.
 - **stage**: the second stage alone.
   A segment's life is its **phase**; a commit's durability, its **level**.

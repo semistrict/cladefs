@@ -4,13 +4,13 @@
 
 //! FUSE disk files (board 16153): a daemon's disk cells as `MOUNTPOINT/TENANT/CELL/volume.img`,
 //! mounted for real through `/dev/fuse`: a pattern written and synced, read back on another host,
-//! which takes the cell from the bucket once the one that wrote it drained; XFS made on a file,
+//! which takes the cell from the bucket once the one that wrote it drained; ext4 made on a file,
 //! loop-mounted, its files written, read back the same way, a trim of it discarding through the
 //! file; and a second writer refused, whichever way it comes, the first never fenced.
 //!
 //! Root's, as a FUSE mount every tenant's user reaches is (`allow_other`), and loop devices:
-//! ignored, run as root by `scripts/test-fuse-disks.sh` on a host with `/dev/fuse`, loop devices,
-//! and `mkfs.xfs` (xfsprogs).
+//! ignored, run as root by `scripts/test-fuse-disks.sh` on a host with `/dev/fuse`, loop devices
+//! and e2fsprogs.
 
 #![cfg(all(target_os = "linux", not(madsim)))]
 
@@ -104,6 +104,14 @@ fn run(command: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&ran.stdout).into_owned()
 }
 
+/// Makes the ext4 cladefs gives its disks on the file at `volume`.
+fn make_ext4(volume: &str) {
+    let layout = ext4_layout::mke2fs_args(EXT4_CAPACITY, 0);
+    let mut args: Vec<&str> = layout.iter().map(String::as_str).collect();
+    args.extend(["-q", "-F", volume]);
+    run("mke2fs", &args);
+}
+
 /// A new disk cell of the default tenant's on `daemon`, of `capacity` bytes.
 fn disk_cell(daemon: &mut Daemon, capacity: u64) -> CellId {
     use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
@@ -116,8 +124,8 @@ fn disk_cell(daemon: &mut Daemon, capacity: u64) -> CellId {
 /// The bytes of the cells of the tests that need no filesystem on them.
 const CAPACITY: u64 = 64 << 20;
 
-/// The bytes of a cell XFS is made on: more than `mkfs.xfs`'s least, 300 MB.
-const XFS_CAPACITY: u64 = 512 << 20;
+/// The bytes of a cell ext4 is made on.
+const EXT4_CAPACITY: u64 = 512 << 20;
 
 /// Opens `cell` as a VM process does, once the mount's files of it are let go of: a `close(2)`
 /// returns before the kernel lets go of the file (`FUSE_RELEASE` comes after), and the cell
@@ -192,49 +200,49 @@ fn a_pattern_written_and_synced_survives_reopening() {
     drain(&daemon, &mountpoint);
 }
 
-/// XFS made on a cell's `volume.img` through the mount, loop-mounted, its files written and
+/// ext4 made on a cell's `volume.img` through the mount, loop-mounted, its files written and
 /// unmounted, reads back whole on another host, which takes the cell from the bucket; a trim of it, its
 /// discards punched holes in the file, leaves what it keeps. Its fsyncs wait for the bucket here
 /// (`[fuse].fsync = "uploaded"`), as a host whose disk doesn't outlive it has them.
 #[test]
-#[ignore = "root's: mounts FUSE for every user, and XFS on a loop device (scripts/test-fuse-disks.sh)"]
-fn xfs_on_a_loop_device_survives_reopening() {
+#[ignore = "root's: mounts FUSE for every user, and ext4 on a loop device (scripts/test-fuse-disks.sh)"]
+fn ext4_on_a_loop_device_survives_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let mut hosts = Hosts::new(dir.path());
     let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Uploaded);
-    let cell = disk_cell(&mut daemon, XFS_CAPACITY);
+    let cell = disk_cell(&mut daemon, EXT4_CAPACITY);
     let volume = file(&mountpoint, cell, "volume.img");
-    let xfs = dir.path().join("xfs");
-    std::fs::create_dir(&xfs).unwrap();
-    let (volume_path, xfs_path) = (volume.to_str().unwrap(), xfs.to_str().unwrap());
-    run("mkfs.xfs", &["-q", volume_path]);
-    run("mount", &["-o", "loop", volume_path, xfs_path]);
+    let mounted = dir.path().join("ext4");
+    std::fs::create_dir(&mounted).unwrap();
+    let (volume_path, mounted_path) = (volume.to_str().unwrap(), mounted.to_str().unwrap());
+    make_ext4(volume_path);
+    run("mount", &["-o", "loop", volume_path, mounted_path]);
     let files: Vec<(String, Vec<u8>)> = (0..16u64)
         .map(|n| (format!("dir{}/file{n}", n % 3), (0..n + 1).flat_map(common::pattern).collect()))
         .collect();
     for (name, contents) in &files {
-        let path = xfs.join(name);
+        let path = mounted.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::File::create(&path).unwrap().write_all(contents).unwrap();
     }
-    std::fs::write(xfs.join("doomed"), vec![7u8; 8 << 20]).unwrap();
+    std::fs::write(mounted.join("doomed"), vec![7u8; 8 << 20]).unwrap();
     run("sync", &[]);
-    std::fs::remove_file(xfs.join("doomed")).unwrap();
-    let trimmed = run("fstrim", &["-v", xfs_path]);
+    std::fs::remove_file(mounted.join("doomed")).unwrap();
+    let trimmed = run("fstrim", &["-v", mounted_path]);
     assert!(trimmed.contains("trimmed"), "fstrim: {trimmed}");
-    run("umount", &[xfs_path]);
+    run("umount", &[mounted_path]);
     drain(&daemon, &mountpoint);
 
     let (daemon, mountpoint) = hosts.taking(FuseSync::Uploaded, cell);
     let volume = file(&mountpoint, cell, "volume.img");
     let volume_path = volume.to_str().unwrap();
-    run("xfs_repair", &["-n", "-f", volume_path]);
-    run("mount", &["-o", "loop,ro", volume_path, xfs_path]);
+    run("e2fsck", &["-f", "-n", volume_path]);
+    run("mount", &["-o", "loop,ro", volume_path, mounted_path]);
     for (name, contents) in &files {
-        assert!(std::fs::read(xfs.join(name)).unwrap() == *contents, "{name} read back");
+        assert!(std::fs::read(mounted.join(name)).unwrap() == *contents, "{name} read back");
     }
-    assert!(!xfs.join("doomed").exists());
-    run("umount", &[xfs_path]);
+    assert!(!mounted.join("doomed").exists());
+    run("umount", &[mounted_path]);
     drain(&daemon, &mountpoint);
 }
 
@@ -392,25 +400,25 @@ impl Drop for TightMemoryCgroup {
     }
 }
 
-/// Heavy dirty writeback on a loop-mounted XFS over FUSE under a tight cgroup v2 `memory.high`
+/// Heavy dirty writeback on a loop-mounted ext4 over FUSE under a tight cgroup v2 `memory.high`
 /// reclaim threshold (when the memory controller is enabled in `cgroup.subtree_control`) must
 /// complete without deadlocking FUSE worker or `local_cell::pages` flusher threads, and verifies
 /// both thread pools on this daemon activated `PR_SET_IO_FLUSHER` (`PR_GET_IO_FLUSHER == 1`).
 #[test]
-#[ignore = "root's: mounts FUSE and XFS on a loop device (scripts/test-fuse-disks.sh)"]
-fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
+#[ignore = "root's: mounts FUSE and ext4 on a loop device (scripts/test-fuse-disks.sh)"]
+fn ext4_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
     let dir = tempfile::tempdir().unwrap();
     let mut hosts = Hosts::new(dir.path());
     let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
-    let cell = disk_cell(&mut daemon, XFS_CAPACITY);
+    let cell = disk_cell(&mut daemon, EXT4_CAPACITY);
     let volume = file(&mountpoint, cell, "volume.img");
-    let xfs = dir.path().join("xfs");
-    std::fs::create_dir(&xfs).unwrap();
-    let (volume_path, xfs_path) = (volume.to_str().unwrap(), xfs.to_str().unwrap());
-    run("mkfs.xfs", &["-q", volume_path]);
-    run("mount", &["-o", "loop", volume_path, xfs_path]);
+    let mounted = dir.path().join("ext4");
+    std::fs::create_dir(&mounted).unwrap();
+    let (volume_path, mounted_path) = (volume.to_str().unwrap(), mounted.to_str().unwrap());
+    make_ext4(volume_path);
+    run("mount", &["-o", "loop", volume_path, mounted_path]);
 
-    // Set a 64 MiB cgroup v2 `memory.high` threshold while writing 128 MiB of dirty XFS page-cache
+    // Set a 64 MiB cgroup v2 `memory.high` threshold while writing 128 MiB of dirty ext4 page-cache
     // data so kernel direct reclaim and throttling fire without OOM-killing the in-process daemon.
     // Fail hard on broken cgroup setup rather than silently skipping the reclaim assertion.
     let cgroup = match TightMemoryCgroup::enter(64 << 20)
@@ -425,11 +433,11 @@ fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
     let payload = vec![0x5au8; 1 << 20];
     std::thread::scope(|scope| {
         for worker in 0..4usize {
-            let xfs = xfs.clone();
+            let mounted = mounted.clone();
             let payload = &payload;
             scope.spawn(move || {
                 for i in 0..32usize {
-                    let path = xfs.join(format!("w{worker}-{i}.bin"));
+                    let path = mounted.join(format!("w{worker}-{i}.bin"));
                     let mut f = std::fs::File::create(&path).unwrap();
                     f.write_all(payload).unwrap();
                     if i % 8 == 7 {
@@ -461,8 +469,8 @@ fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
         "expected daemon page-cache flusher threads to activate PR_SET_IO_FLUSHER under root"
     );
 
-    run("umount", &[xfs_path]);
-    run("xfs_repair", &["-n", "-f", volume_path]);
+    run("umount", &[mounted_path]);
+    run("e2fsck", &["-f", "-n", volume_path]);
     drain(&daemon, &mountpoint);
 }
 

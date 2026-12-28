@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs's own: a block device kept straight on an extent device: a [`BlockDevice`] on an
-//! `extent_device::Device`. It backs disk cells (`Kind::Disk`, holding guest Linux XFS or ext4
-//! filesystems on `/dev/vextN`), SQLite cells (`Kind::Sqlite`, `sqlite_cladefs`, TASK-296), and VM
+//! `extent_device::Device`. It backs disk cells (`Kind::Disk`, holding a Linux guest's ext4 on
+//! `/dev/vextN`), SQLite cells (`Kind::Sqlite`, `sqlite_cladefs`, TASK-296), and VM
 //! memory cells (`Kind::Memory`, TASK-456). Not a filesystem itself: one array of logical blocks,
 //! with no names or files.
 //!

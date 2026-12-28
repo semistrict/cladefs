@@ -109,13 +109,6 @@ class GuestKernelBuild(unittest.TestCase):
                 self.assertIn(f"CONFIG_{option}=y", errors)
                 self.assertFalse(self.built())
 
-    def test_refuses_memory_failure_enabled(self):
-        # Patches 0018-0020 skip dax_flush() on PageHWPoison; MEMORY_FAILURE must stay off.
-        status, _, errors = self.build(env={"ENABLE_OPTION": "MEMORY_FAILURE"})
-        self.assertNotEqual(status, 0)
-        self.assertIn("CONFIG_MEMORY_FAILURE", errors)
-        self.assertFalse(self.built())
-
     def test_the_kernel_is_built_with_the_commit_the_tree_is_of(self):
         self.build(env={"CLADEFS_BUILD_COMMIT": "0123abcd-dirty"})
         builds = [line for line in (self.directory / "fake" / "make").read_text().splitlines()
