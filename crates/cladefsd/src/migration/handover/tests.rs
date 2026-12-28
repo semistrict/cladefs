@@ -290,3 +290,33 @@ fn a_late_abort_on_a_persistent_target_says_the_cell_left_when_shredded_or_reope
     let elsewhere = Looked { copies: Vec::new(), whole: true, spent: false };
     assert_eq!(elsewhere.left(&eph, &eph_shredded_at_source, TARGET), Some(false));
 }
+
+/// Even if an independently drawn source directory ID happens to collide with `Plan::copy_of`
+/// (1-in-2^32), definitive source ownership (`token < target_token` or `ephemeral_owner ==
+/// source_inc`) must never be overridden into `Some(true)` (`EEXIST`).
+#[test]
+fn a_colliding_source_copy_tag_never_overrides_source_ownership() {
+    const SOURCE: u64 = 5;
+    let cell = CellId { tenant: 0, id: 9 };
+    let persistent = plan(cell, Mode::Persistent { source_token: 10, target_token: 12 });
+    let ephemeral = plan(cell, Mode::Ephemeral { source_inc: SOURCE, target_inc: 6 });
+
+    for (p, owner) in [(&persistent, None), (&ephemeral, Some(SOURCE))] {
+        let colliding = p.copy_of(70 << 32);
+        assert!(p.is_copy(colliding));
+        let head = Head { copy: Some(colliding), ephemeral_owner: owner, token: 10, ..Head::default() };
+
+        // Unlisted disk on source: must stay `None` (`EIO`), never `Some(true)`.
+        let blind = Looked { copies: Vec::new(), whole: false, spent: false };
+        assert_eq!(blind.left(p, &head, SOURCE), None);
+
+        // Source directory visible with no standing offer: must be `Some(false)`.
+        let path = cladefs_core::copies::path(Path::new("/cells"), cell, colliding);
+        let seen = Looked {
+            copies: vec![CellCopy { path, state: CopyState::Cell }],
+            whole: false,
+            spent: false,
+        };
+        assert_eq!(seen.left(p, &head, SOURCE), Some(false));
+    }
+}

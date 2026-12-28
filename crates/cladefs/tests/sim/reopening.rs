@@ -91,6 +91,7 @@ impl Shadow {
         held: &Held,
         decided: &BTreeMap<CellId, Decided>,
         disks: &Disks,
+        unpolled_shred_ok: &BTreeSet<CellId>,
     ) -> Result<Vec<String>, String> {
         let Shadow { node: shadow, daemon, before, token } = self;
         // Its files on disk as its boot left them, before opening cells reads into the small cache and
@@ -200,7 +201,7 @@ impl Shadow {
         }
         found.extend(compare_cells(held, &reopened, decided));
         found.extend(compare_caches(held, &reopened));
-        found.extend(compare_keks(shadow, daemon, held).await);
+        found.extend(compare_keks(shadow, daemon, held, unpolled_shred_ok).await);
         found.extend(thrown_away(held, &reopened, before, &after_boot, &after, disks));
         found.extend(kept_for_nobody(shadow).await?);
         drop(opened);
@@ -318,10 +319,11 @@ impl ExecCtx {
         held.cells.retain(|cell, _| !left_out.contains(cell));
         held.failed.retain(|cell, _| !left_out.contains(cell));
         let decided = self.decided_on(h);
+        let unpolled_shred_ok = self.unpolled_shred_ok_on(h);
         let compared = match served(|| state.daemon(h), SHADOW_WITHIN).await {
             Ok(daemon) => {
                 let shadow = Shadow { node: shadow.clone(), daemon, before, token: u64::from(h) };
-                shadow.compared(&held, &decided, &Disks::of(&root, &config)).await
+                shadow.compared(&held, &decided, &Disks::of(&root, &config), &unpolled_shred_ok).await
             }
             Err(err) => Err(format!("the shadow: {err}")),
         };
@@ -382,6 +384,29 @@ impl ExecCtx {
             (id, Decided { state: cell.at_rest, cell: cell.told_durable() })
         });
         decided.collect()
+    }
+
+    /// Cells whose `CellShredded` event host `h` may legitimately not have observed yet:
+    /// - During the faulted workload: any cell shredded (or possibly shredded) on another host
+    ///   (never one acknowledged on `h` itself, where `forget_on` runs synchronously).
+    /// - After healing (`self.healed`): never any published shred (`c.shredded`), only cells whose
+    ///   `ShredCell` failed before `events::publish` was confirmed (`c.shred_unsure`).
+    fn unpolled_shred_ok_on(&self, h: u8) -> BTreeSet<CellId> {
+        self.model
+            .cells
+            .iter()
+            .filter(|c| {
+                if self.healed {
+                    c.shred_unsure && !c.shredded
+                } else {
+                    (c.shredded
+                        || c.shred_unsure
+                        || c.ending == Some(super::model::Ending::Shred))
+                        && c.shredded_by != Some(h)
+                }
+            })
+            .map(|c| CellId { tenant: c.tenant, id: c.cell })
+            .collect()
     }
 }
 
@@ -598,6 +623,7 @@ async fn compare_keks(
     node: &madsim::runtime::NodeHandle,
     shadow: &Arc<cladefs::cladefsd::Daemon>,
     live: &Held,
+    unpolled_shred_ok: &BTreeSet<CellId>,
 ) -> Vec<String> {
     let mut found = Vec::new();
     for (cell, generation, kek) in &live.keks {
@@ -611,13 +637,15 @@ async fn compare_keks(
             // A cell whose head never landed: nothing to hold its KEK against.
             Ok(Ok(HeadKek::Absent)) => {}
             // Shredded on another host: `CellShredded` propagates asynchronously via `events`
-            // polling, so a host that has not yet observed it legitimately holds the KEK until its
-            // next poll. Keeping a KEK after this host already forgot the shredded cell is a bug.
+            // polling during the workload, so a host that has not yet observed it (and did not
+            // itself acknowledge the shred) legitimately holds the KEK until its next poll.
+            // After healing, published shreds are never in `unpolled_shred_ok`.
             Ok(Ok(HeadKek::Shredded)) => {
-                if live.shredded_cells.contains(&cell) {
+                if live.shredded_cells.contains(&cell) || !unpolled_shred_ok.contains(&cell) {
                     found.push(format!(
-                        "cell {cell}'s KEK of generation {generation} still kept here after this \
-                         host forgot it as shredded"
+                        "cell {cell}'s KEK of generation {generation}, kept here, unwraps not \
+                         from its head on a fresh daemon: cell {cell} is shredded (known_here={})",
+                        live.shredded_cells.contains(&cell),
                     ));
                 }
             }

@@ -118,6 +118,9 @@ impl ExecCtx {
         for idx in 0..self.model.cells.len() {
             Box::pin(self.settle_ending(idx)).await;
         }
+        // Wait for every live host's `events` poller to observe every published `CellShredded`
+        // event before the healed reopen check runs with no unpolled-shred allowance.
+        self.wait_shred_propagated().await;
         // Before anything is closed: what a daemon's memory got wrong goes with the cell's closing.
         for h in 1..=self.host_count() {
             self.check_reopened(h).await;
@@ -364,6 +367,9 @@ impl ExecCtx {
                 // Over, and its host has the cell no more; or it never began, and the cell is
                 // elsewhere. Its head says which.
                 Err(status) if status.code() == tonic::Code::NotFound => {
+                    if ending == Ending::Shred {
+                        self.model.cells[idx].shred_unsure = true;
+                    }
                     return self.observer().milestone("final_ending_over");
                 }
                 Err(status) => status,
@@ -385,10 +391,50 @@ impl ExecCtx {
             Ending::Delete => self.observer().milestone("final_deletion_settled"),
             Ending::Shred => {
                 self.model.cells[idx].shredded = true;
+                self.model.cells[idx].shredded_by = Some(cell.owner);
                 // What was written, or forked from it, since it was first asked.
                 self.forget_shredded(cell.cell).await;
                 self.observer().milestone("final_shredding_settled");
             }
+        }
+    }
+
+    /// Waits for every live host to drop KEKs of every cell whose shredding was published
+    /// (`cell.shredded`), bounding `events` propagation after faults heal.
+    async fn wait_shred_propagated(&self) {
+        let published: BTreeSet<CellId> = self
+            .model
+            .cells
+            .iter()
+            .filter(|c| c.shredded)
+            .map(|c| CellId { tenant: c.tenant, id: c.cell })
+            .collect();
+        if published.is_empty() {
+            return;
+        }
+        const EVENTS_PROPAGATE_WITHIN: Duration = Duration::from_secs(15);
+        let waiting = madsim::time::Instant::now();
+        loop {
+            let mut still_kept = Vec::new();
+            for h in 1..=self.host_count() {
+                let Some(daemon) = self.cluster.state.daemon(h).filter(|d| d.serving()) else {
+                    continue;
+                };
+                for (cell, generation, _) in daemon.held().keks {
+                    if published.contains(&cell) {
+                        still_kept.push((h, cell, generation));
+                    }
+                }
+            }
+            if still_kept.is_empty() {
+                return;
+            }
+            assert!(
+                waiting.elapsed() < EVENTS_PROPAGATE_WITHIN,
+                "healed hosts kept KEKs of published shredded cells past \
+                 {EVENTS_PROPAGATE_WITHIN:?}: {still_kept:?}"
+            );
+            madsim::time::sleep(AGAIN_AFTER).await;
         }
     }
 

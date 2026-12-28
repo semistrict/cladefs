@@ -580,15 +580,15 @@ impl Looked {
     /// `here`, may have it.
     fn left(&self, p: &Plan, head: &Head, here: u64) -> Option<bool> {
         let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
-        let at_target_token = matches!(
+        let moved_persistent = matches!(
             p.mode,
             Mode::Persistent { target_token, .. }
-                if head.ephemeral_owner.is_none() && head.token == target_token
+                if head.ephemeral_owner.is_none()
+                    && (head.token == target_token
+                        || (head.token > target_token
+                            && head.copy.is_some_and(|copy| p.is_copy(copy))))
         );
-        if p.at_target(head)
-            || at_target_token
-            || head.copy.is_some_and(|copy| p.is_copy(copy))
-        {
+        if p.at_target(head) || moved_persistent {
             return Some(true);
         }
         if self.copies.iter().any(named) {

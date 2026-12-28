@@ -1293,14 +1293,32 @@ impl Cache {
                 }
                 let kept = {
                     let index = shard.kept.lock().unwrap();
-                    busy |= !index.removing.is_empty();
-                    busy_objects.extend(index.removing.iter().map(|key| (at, key.clone())));
+                    let pending = shard.pending_forgets.lock().unwrap();
+                    busy |= !index.removing.is_empty() || !pending.is_empty();
+                    // A copy superseded by a completed adoption on another shard has a durable
+                    // superseding marker on that peer, so a fresh daemon must discard it before
+                    // `opened_holdings` even while our unlink is pending (board 14755). Keep
+                    // peer-superseded keys out of `busy_objects` so resurrected copies are caught.
+                    for key in &index.removing {
+                        if !pending.is_superseded_by_peer(key) && !index.superseded.contains(key) {
+                            busy_objects.insert((at, key.clone()));
+                        }
+                    }
+                    for key in pending.queued.iter().chain(pending.in_flight.keys()) {
+                        if !pending.is_superseded_by_peer(key) {
+                            busy_objects.insert((at, key.clone()));
+                        }
+                    }
                     let mut out = BTreeMap::new();
                     for (key, object) in &index.objects {
                         busy |= object.forgotten || !object.busy.is_empty();
                         left.extend(object.left.iter().map(|&part| (at, key.clone(), part)));
                         if object.forgotten || index.removing.contains(key) || !object.readable() {
-                            busy_objects.insert((at, key.clone()));
+                            if !pending.is_superseded_by_peer(key)
+                                && !index.superseded.contains(key)
+                            {
+                                busy_objects.insert((at, key.clone()));
+                            }
                             continue;
                         }
                         busy_parts.extend(object.busy.keys().map(|&part| (at, key.clone(), part)));
@@ -1315,15 +1333,6 @@ impl Cache {
                     }
                     out
                 };
-                {
-                    let pending = shard.pending_forgets.lock().unwrap();
-                    if !pending.is_empty() {
-                        busy = true;
-                        busy_objects.extend(pending.queued.iter().map(|key| (at, key.clone())));
-                        busy_objects
-                            .extend(pending.in_flight.keys().map(|key| (at, key.clone())));
-                    }
-                }
                 Some(kept)
             })
             .collect();

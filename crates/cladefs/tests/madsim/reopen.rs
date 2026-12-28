@@ -1240,7 +1240,7 @@ async fn shadowed(
     let compared = match served(shadow.id(), reopening::SHADOW_WITHIN).await {
         Ok(fresh) => {
             let shadow = Shadow { node: shadow.clone(), daemon: fresh, before, token: HOST.into() };
-            shadow.compared(&held, decided, &disks).await
+            shadow.compared(&held, decided, &disks, &BTreeSet::new()).await
         }
         Err(err) => Err(format!("the shadow: {err}")),
     };

@@ -2302,6 +2302,7 @@ impl ExecCtx {
                 Ok(_) => {
                     self.model.cells[idx].deleted = true;
                     self.model.cells[idx].shredded = true;
+                    self.model.cells[idx].shredded_by = Some(h);
                     self.forget_shredded(cell_id).await;
                     self.observer().milestone("cell_shredded");
                     Outcome::Done
@@ -2311,7 +2312,10 @@ impl ExecCtx {
                 Err(refused) => {
                     let cell = &mut self.model.cells[idx];
                     match &refused {
-                        Some(_) => cell.deletion_unsure(),
+                        Some(_) => {
+                            cell.deletion_unsure();
+                            cell.shred_unsure = true;
+                        }
                         None => cell.ending_unanswered(Ending::Shred),
                     }
                     self.forget_shredded(cell_id).await;
