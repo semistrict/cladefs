@@ -104,11 +104,10 @@ struct w2c_wasi__snapshot__preview1 {
 	struct uk_cpu *cpu;
 };
 
-/* A CPU's life: started by wasm_cpu_start(), ended by the VM's end or its own offlining. */
+/* A CPU's life: started by wasm_cpu_start(), ended by the VM's end. */
 enum uk_cpu_state {
 	UK_CPU_OFF = 0,
 	UK_CPU_RUNNING,
-	UK_CPU_DEAD, /* offlined (wasm_uk_cpu_dead); its thread has ended or is ending */
 };
 
 /* The guest address a CPU sleeps on in its parking slot, when it sleeps on none. */

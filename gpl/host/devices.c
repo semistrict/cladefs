@@ -309,97 +309,16 @@ void uk_dax_idle(struct kw_w2c_vm *vm) {
 }
 
 /*
- * ---- hnet: refused ----
- *
- * hnet is the unikernel's path from a guest program's AF_INET/AF_INET6 sockets to the host's.
- * A cladefs guest talks to its host over vsock alone: every call is refused, so that a tenant's
- * guest has no way onto the host's network.
- */
-
-u32 w2c_unkernel_wasm_hnet_claim_port(struct w2c_unkernel *uk, u32 port) {
-	(void)uk;
-	(void)port;
-	return (u32)-KW_EACCES;
-}
-
-u32 w2c_unkernel_wasm_hnet_accept(struct w2c_unkernel *uk, u32 hfd, u64 peer, u32 nonblock) {
-	(void)uk;
-	(void)hfd;
-	(void)peer;
-	(void)nonblock;
-	return (u32)-KW_EACCES;
-}
-
-u32 w2c_unkernel_wasm_hnet_connect(struct w2c_unkernel *uk, u32 af, u32 type, u64 addr,
-                                   u32 port_be, u32 nonblock) {
-	(void)uk;
-	(void)af;
-	(void)type;
-	(void)addr;
-	(void)port_be;
-	(void)nonblock;
-	return (u32)-KW_EACCES;
-}
-
-u64 w2c_unkernel_wasm_hnet_recv(struct w2c_unkernel *uk, u32 hfd, u64 buf, u64 len, u32 flags) {
-	(void)uk;
-	(void)hfd;
-	(void)buf;
-	(void)len;
-	(void)flags;
-	return (u64)-KW_EACCES;
-}
-
-u64 w2c_unkernel_wasm_hnet_send(struct w2c_unkernel *uk, u32 hfd, u64 buf, u64 len, u32 flags) {
-	(void)uk;
-	(void)hfd;
-	(void)buf;
-	(void)len;
-	(void)flags;
-	return (u64)-KW_EACCES;
-}
-
-u32 w2c_unkernel_wasm_hnet_poll(struct w2c_unkernel *uk, u64 hfds, u64 events, u64 revents,
-                                u32 nfds, u32 timeout_ms) {
-	(void)uk;
-	(void)hfds;
-	(void)events;
-	(void)revents;
-	(void)nfds;
-	(void)timeout_ms;
-	return (u32)-KW_EACCES;
-}
-
-u32 w2c_unkernel_wasm_hnet_shutdown(struct w2c_unkernel *uk, u32 hfd, u32 how) {
-	(void)uk;
-	(void)hfd;
-	(void)how;
-	return (u32)-KW_EACCES;
-}
-
-u32 w2c_unkernel_wasm_hnet_close(struct w2c_unkernel *uk, u32 hfd) {
-	(void)uk;
-	(void)hfd;
-	return (u32)-KW_EACCES;
-}
-
-u32 w2c_unkernel_wasm_hnet_so_error(struct w2c_unkernel *uk, u32 hfd) {
-	(void)uk;
-	(void)hfd;
-	return (u32)-KW_EACCES;
-}
-
-void w2c_unkernel_wasm_hnet_wake(struct w2c_unkernel *uk, u32 cpu) {
-	(void)uk;
-	(void)cpu;
-}
-
-/*
  * ---- Dynamic wasm programs and software MMU: refused ----
  *
  * A cladefs guest runs a single statically fused binary; it never execs external wasm64 modules
- * from files or uses software-MMU fork.
+ * from files or uses software-MMU / window isolation.
  */
+
+void w2c_unkernel_wasm_cpu_kick(struct w2c_unkernel *uk, u32 cpu) {
+	(void)uk;
+	(void)cpu;
+}
 
 u32 w2c_unkernel_wasm_program_open(struct w2c_unkernel *uk, u64 key, u64 key_len, u64 size,
                                    u64 info) {
@@ -428,11 +347,13 @@ u32 w2c_unkernel_wasm_program_compile(struct w2c_unkernel *uk, u32 handle, u64 i
 	return (u32)-KW_ENOSYS;
 }
 
-u64 w2c_unkernel_wasm_program_start(struct w2c_unkernel *uk, u32 handle, u64 mem_base) {
+u32 w2c_unkernel_wasm_program_start(struct w2c_unkernel *uk, u32 handle, u32 pt_handle,
+                                    u64 exports_out) {
 	(void)uk;
 	(void)handle;
-	(void)mem_base;
-	return (u64)-KW_ENOSYS;
+	(void)pt_handle;
+	(void)exports_out;
+	return (u32)-KW_ENOSYS;
 }
 
 void w2c_unkernel_wasm_program_close(struct w2c_unkernel *uk, u32 handle) {
@@ -440,9 +361,9 @@ void w2c_unkernel_wasm_program_close(struct w2c_unkernel *uk, u32 handle) {
 	(void)handle;
 }
 
-u32 w2c_unkernel_wasm_program_clone(struct w2c_unkernel *uk, u32 parent_handle) {
+u32 w2c_unkernel_wasm_program_clone(struct w2c_unkernel *uk, u32 handle) {
 	(void)uk;
-	(void)parent_handle;
+	(void)handle;
 	return (u32)-KW_ENOSYS;
 }
 
@@ -464,14 +385,13 @@ void w2c_unkernel_wasm_program_unpublish(struct w2c_unkernel *uk, u64 share_id) 
 	(void)share_id;
 }
 
-u32 w2c_unkernel_wasm_program_start_mmu(struct w2c_unkernel *uk, u32 handle, u32 pt_handle,
-                                        u64 mem_base, u64 exports_out) {
+void w2c_unkernel_wasm_program_yield(struct w2c_unkernel *uk) {
 	(void)uk;
-	(void)handle;
-	(void)pt_handle;
-	(void)mem_base;
-	(void)exports_out;
-	return (u32)-KW_ENOSYS;
+}
+
+void w2c_unkernel_wasm_program_resume(struct w2c_unkernel *uk) {
+	(void)uk;
+	wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
 }
 
 u32 w2c_unkernel_wasm_mmu_create(struct w2c_unkernel *uk) {
@@ -484,13 +404,14 @@ void w2c_unkernel_wasm_mmu_destroy(struct w2c_unkernel *uk, u32 pt_handle) {
 	(void)pt_handle;
 }
 
-void w2c_unkernel_wasm_mmu_set_pte(struct w2c_unkernel *uk, u32 pt_handle, u32 vpn, u32 r_entry,
-                                   u32 w_entry) {
+void w2c_unkernel_wasm_mmu_map_range(struct w2c_unkernel *uk, u32 pt_handle, u32 vpn, u32 count,
+                                     u32 pfn, u32 write) {
 	(void)uk;
 	(void)pt_handle;
 	(void)vpn;
-	(void)r_entry;
-	(void)w_entry;
+	(void)count;
+	(void)pfn;
+	(void)write;
 }
 
 void w2c_unkernel_wasm_mmu_clear_range(struct w2c_unkernel *uk, u32 pt_handle, u32 vpn, u32 count,

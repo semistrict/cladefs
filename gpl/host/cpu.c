@@ -371,10 +371,9 @@ static void *secondary_main(void *arg) {
 	}
 	cpu->leave_armed = false;
 	cpu->host_thread_valid = false;
-	/* Left: the VM ends, or this CPU went offline. */
+	/* Left: the VM ends. */
 	uk_cpu_free_fibers(cpu);
-	if (atomic_load_explicit(&cpu->state, memory_order_acquire) != UK_CPU_DEAD)
-		atomic_store_explicit(&cpu->state, UK_CPU_OFF, memory_order_release);
+	atomic_store_explicit(&cpu->state, UK_CPU_OFF, memory_order_release);
 	wasm_rt_free_thread();
 	uk_this_cpu = NULL;
 	return NULL;
@@ -428,22 +427,6 @@ u64 w2c_unkernel_wasm_init_flag(struct w2c_unkernel *uk) {
 	return uk->cpu->vm->init_flag_addr;
 }
 
-/* The CPU going offline (arch_cpu_idle_dead(), on itself): its thread ends. */
-void w2c_unkernel_wasm_uk_cpu_dead(struct w2c_unkernel *uk, u32 id) {
-	struct uk_cpu *cpu = uk->cpu;
-	if (id != cpu->id || id == 0)
-		wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
-	atomic_store_explicit(&cpu->state, UK_CPU_DEAD, memory_order_release);
-	siglongjmp(cpu->leave, 1);
-}
-
-u32 w2c_unkernel_wasm_uk_cpu_is_dead(struct w2c_unkernel *uk, u32 id) {
-	struct kw_w2c_vm *vm = uk->cpu->vm;
-	if (id >= vm->num_cpus)
-		return 1;
-	return atomic_load_explicit(&vm->cpus[id]->state, memory_order_acquire) != UK_CPU_RUNNING;
-}
-
 void uk_cpus_join(struct kw_w2c_vm *vm) {
 	/*
 	 * The VM is ending, so no CPU starts from here (wasm_cpu_start() looks under cpus_mu): take
@@ -464,25 +447,4 @@ void uk_cpus_join(struct kw_w2c_vm *vm) {
 	uk_unpark_all(vm);
 	for (uint32_t i = 0; i < n; i++)
 		pthread_join(threads[i], NULL);
-}
-
-/*
- * A guest program's fork(), which rekernel serves by forking the host process. A cladefs guest
- * is one program with threads, which never forks: refused, with no copy-on-write region set up.
- */
-u64 w2c_unkernel_wasm_uk_fork(struct w2c_unkernel *uk, u32 child_cpu, u64 idle_task,
-                              u64 child_task, u64 is_child_out) {
-	(void)uk;
-	(void)child_cpu;
-	(void)idle_task;
-	(void)child_task;
-	(void)is_child_out;
-	return (u64)-KW_ENOSYS;
-}
-
-u32 w2c_unkernel_wasm_uk_cow_init(struct w2c_unkernel *uk, u64 start, u64 size) {
-	(void)uk;
-	(void)start;
-	(void)size;
-	return 0;
 }
