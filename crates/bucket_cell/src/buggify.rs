@@ -53,17 +53,17 @@ pub fn force(name: &'static str) {
 }
 
 /// Whether the site at `file:line` fires, as [`buggify!`] says: never, built normally.
-#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn fires(_file: &'static str, _line: u32, _p: f64) -> bool {
     false
 }
 
 /// Whether the site at `file:line` fires, backed by Falsim's `/dev/falsim-cov` BUGGIFY region
-/// when built with `--config=rewind-sancov`.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+/// when built with `--config=falsim-sancov`.
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn fires(file: &'static str, line: u32, p: f64) -> bool {
-    rewind_cov_impl::buggify_at(file, line, p)
+    falsim_cov_impl::buggify_at(file, line, p)
 }
 
 /// Whether the site at `file:line` fires, as [`buggify!`] says.
@@ -92,16 +92,16 @@ pub fn fires(file: &'static str, line: u32, p: f64) -> bool {
 /// cladefs: a number below `bound` (at least 1), drawn from the run's own draws, as the seed says,
 /// for a site that fired to say how much (how long to wait, board 14565): 0 outside a run that
 /// switched buggify on. Built normally, 0, a constant.
-#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn below(_bound: u64) -> u64 {
     0
 }
 
-/// Deterministic draw below `bound` backed by `/dev/falsim-cov`'s branch seed under `rewind-sancov`.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+/// Deterministic draw below `bound` backed by `/dev/falsim-cov`'s branch seed under `falsim-sancov`.
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn below(bound: u64) -> u64 {
-    rewind_cov_impl::below(bound)
+    falsim_cov_impl::below(bound)
 }
 
 /// cladefs: a number below `bound` (at least 1), drawn from the run's own draws, as the seed says,
@@ -114,14 +114,14 @@ pub fn below(bound: u64) -> u64 {
 
 /// Counts a named coverage probe in `/dev/falsim-cov` (Falsim) or in-process `fuzz_engine`
 /// state feedback (MadSim/tests); zero-cost no-op in production builds.
-#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn probe(_name: &str) {}
 
 /// Counts a named coverage probe in `/dev/falsim-cov` (zero VM exits).
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn probe(name: &str) {
-    rewind_cov_impl::probe(name);
+    falsim_cov_impl::probe(name);
 }
 
 /// Counts a named coverage probe for MadSim/test exploration feedback.
@@ -139,14 +139,14 @@ pub fn probe(name: &str) {
 
 /// Records the maximum `u64` value seen at a continuous progress probe (Antithesis
 /// `guidance::maximize` / Falsim `MaxFrontier`); zero-cost no-op in production builds.
-#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn probe_max(_name: &str, _value: u64) {}
 
 /// Records the maximum `u64` value seen at a continuous progress probe in `/dev/falsim-cov`.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn probe_max(name: &str, value: u64) {
-    rewind_cov_impl::probe_max(name, value);
+    falsim_cov_impl::probe_max(name, value);
 }
 
 /// Records the maximum `u64` value seen at a continuous progress probe for MadSim/test exploration.
@@ -169,16 +169,17 @@ pub fn probe_max(name: &str, value: u64) {
 
 /// Records an Antithesis-style `sometimes!(cond, id)` reachability goal; zero-cost no-op in
 /// production builds.
-#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn sometimes(_id: &'static str, _cond: bool) {}
 
 /// Records an Antithesis-style `sometimes!(cond, id)` reachability goal under Falsim.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn sometimes(id: &'static str, cond: bool) {
     if cond {
-        rewind_cov_impl::probe(id);
+        falsim_cov_impl::probe(id);
     }
+    falsim_cov_impl::sometimes_mark(id, cond);
 }
 
 /// Records an Antithesis-style `sometimes!(cond, id)` reachability goal for MadSim/test fuzzing.
@@ -195,36 +196,36 @@ pub fn sometimes(id: &'static str, cond: bool) {
 }
 
 /// Reports a hard property violation to Falsim's `/dev/falsim` device (and logs it).
-#[cfg(not(all(rewind_cov, target_os = "linux")))]
+#[cfg(not(all(falsim_cov, target_os = "linux")))]
 #[inline(always)]
 pub fn always_fail(_id: &str, _msg: &str) {}
 
 /// Reports a hard property violation to Falsim's `/dev/falsim` device so `falsim cluster explore`
 /// immediately stops and minimizes the failing lineage.
-#[cfg(all(rewind_cov, target_os = "linux"))]
+#[cfg(all(falsim_cov, target_os = "linux"))]
 pub fn always_fail(id: &str, msg: &str) {
-    rewind_cov_impl::sdk_line("always fail", id, msg);
+    falsim_cov_impl::sdk_line("always fail", id, msg);
 }
 
 /// Tells Falsim that the run is set up, and returns once its explorer, if it waits for this signal
 /// (`setup_complete`), has forked its branches. BUGGIFY is off before they fork, and [`below`] is 0:
 /// what is drawn earlier, all branches share.
-#[cfg(not(all(rewind_cov, target_os = "linux")))]
+#[cfg(not(all(falsim_cov, target_os = "linux")))]
 #[inline(always)]
 pub fn setup_complete() {}
 
 /// Tells Falsim that the run is set up, and returns once its explorer, if it waits for this signal
 /// (`setup_complete`), has forked its branches. BUGGIFY is off before they fork, and [`below`] is 0:
 /// what is drawn earlier, all branches share.
-#[cfg(all(rewind_cov, target_os = "linux"))]
+#[cfg(all(falsim_cov, target_os = "linux"))]
 pub fn setup_complete() {
     // Falsim reads Antithesis's lifecycle line as this signal; its own SDK's lines have none.
-    rewind_cov_impl::tell(r#"{"antithesis_setup":{"status":"complete"}}"#);
+    falsim_cov_impl::tell(r#"{"antithesis_setup":{"status":"complete"}}"#);
     // Falsim stops at the end of the window of virtual time (5 ms) in which it saw the signal.
     std::thread::sleep(std::time::Duration::from_millis(20));
 }
 
-/// Falsim-only named fault injection point (`--config=rewind-sancov` on Linux, outside tests).
+/// Falsim-only named fault injection point (`--config=falsim-sancov` on Linux, outside tests).
 /// Returns `false` as a compile-time constant in production and in unit/madsim tests so zero
 /// existing tests are disturbed.
 #[macro_export]
@@ -237,74 +238,74 @@ macro_rules! buggify_fault {
     };
 }
 
-/// Whether the named Falsim fault site `name` fires: never outside `--config=rewind-sancov` on
+/// Whether the named Falsim fault site `name` fires: never outside `--config=falsim-sancov` on
 /// Linux, and never in unit/madsim tests.
-#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
+#[cfg(not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
 pub fn fires_named(_name: &str, _p: f64) -> bool {
     false
 }
 
 /// Whether the named Falsim fault site `name` fires, backed by `/dev/falsim-cov`'s site table
-/// when built with `--config=rewind-sancov` on Linux outside tests.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+/// when built with `--config=falsim-sancov` on Linux outside tests.
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn fires_named(name: &str, p: f64) -> bool {
-    rewind_cov_impl::buggify_named(name, p)
+    falsim_cov_impl::buggify_named(name, p)
 }
 
 /// Whether the named Falsim site `name`, whose firing fails what it is in, fires: as
-/// [`fires_named`], but never in a process given `CLADEFS_REWIND_NO_FAILURES=1`, whose sites then
+/// [`fires_named`], but never in a process given `CLADEFS_FALSIM_NO_FAILURES=1`, whose sites then
 /// change its timing alone. For a harness whose check holds only while nothing fails: a disk whose
 /// commit failed may lose commits it had acknowledged (`FSYNC_LEVEL_ORDERED`).
-#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
+#[cfg(not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
 pub fn fails_named(_name: &str, _p: f64) -> bool {
     false
 }
 
 /// Whether the named Falsim site `name`, whose firing fails what it is in, fires.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn fails_named(name: &str, p: f64) -> bool {
     // The process's environment, read once: Falsim runs each host as processes of its own.
     static FAILURES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("CLADEFS_REWIND_NO_FAILURES").is_none_or(|v| v != "1")
+        std::env::var_os("CLADEFS_FALSIM_NO_FAILURES").is_none_or(|v| v != "1")
     });
     *FAILURES && fires_named(name, p)
 }
 
-/// Async scheduling perturbation seam active only under `--config=rewind-sancov` on Linux outside
+/// Async scheduling perturbation seam active only under `--config=falsim-sancov` on Linux outside
 /// tests; compiles to a zero-cost no-op in production and in unit/madsim tests.
-#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
+#[cfg(not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
 pub async fn maybe_yield(_name: &'static str) {}
 
 /// Async scheduling perturbation seam: yields the current Tokio task when Falsim BUGGIFY
 /// activates and fires `name`.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub async fn maybe_yield(name: &'static str) {
     if fires_named(name, 0.25) {
         tokio::task::yield_now().await;
     }
 }
 
-/// Synchronous scheduling perturbation seam active only under `--config=rewind-sancov` on Linux
+/// Synchronous scheduling perturbation seam active only under `--config=falsim-sancov` on Linux
 /// outside tests; compiles to a zero-cost no-op in production and in unit/madsim tests.
-#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
+#[cfg(not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
 pub fn maybe_yield_sync(_name: &'static str) {}
 
 /// Synchronous scheduling perturbation seam: yields the current OS thread when Falsim BUGGIFY
 /// activates and fires `name`.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn maybe_yield_sync(name: &'static str) {
     if fires_named(name, 0.25) {
         std::thread::yield_now();
     }
 }
 
-/// Maximum `buggify::hold` duration under Falsim (`--config=rewind-sancov` outside tests): long
+/// Maximum `buggify::hold` duration under Falsim (`--config=falsim-sancov` outside tests): long
 /// enough to reorder concurrent requests and trigger races without causing 45-second wall timeouts.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 const FALSIM_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// cladefs: waits a while, up to `most` of the clock's time, as the run's draws say ([`below`]), for
@@ -316,7 +317,7 @@ pub async fn hold(most: std::time::Duration) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
-    #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+    #[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
     let most = most.min(FALSIM_MAX_HOLD);
     let millis = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
     #[cfg(any(test, feature = "testing"))]
@@ -375,16 +376,16 @@ impl Drop for Holding {
 /// or corrupt, which no fault the simulations make may cause, only a rule of the protocol broken.
 /// The simulation's checker reads them ([`violations`]). Built normally, nothing: production logs
 /// what it found, as it always did.
-#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn violated(_what: impl FnOnce() -> String) {}
 
-/// Reports protocol violations straight to Falsim's `/dev/falsim` under `--config=rewind-sancov`.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+/// Reports protocol violations straight to Falsim's `/dev/falsim` under `--config=falsim-sancov`.
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn violated(what: impl FnOnce() -> String) {
     let msg = what();
     log::error!("BUGGIFY VIOLATION: {msg}");
-    rewind_cov_impl::sdk_line("unreachable", "cladefs_violated", &msg);
+    falsim_cov_impl::sdk_line("unreachable", "cladefs_violated", &msg);
 }
 
 /// cladefs: notes that the code did what none may, `what`, as FoundationDB's simulation fails a run
@@ -533,16 +534,26 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
-#[cfg(all(rewind_cov, target_os = "linux"))]
-mod rewind_cov_impl {
+#[cfg(all(falsim_cov, target_os = "linux"))]
+mod falsim_cov_impl {
+    use std::collections::BTreeSet;
     use std::ffi::{c_int, c_long, c_void};
+    // Falsim guest devices (`/dev/falsim*` and `/falsim/*`) sit outside the simulation.
+    use std::fs::{File, OpenOptions};
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
     use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    const DEVICE: &str = "/dev/falsim-cov";
-    const SDK_DEVICE: &str = "/dev/falsim";
+    /// A node's coverage region, or in a nested VM the virtio-pmem DAX file mounted at `/falsim`.
+    const DEVICES: [&str; 2] = ["/dev/falsim-cov", "/falsim/cov"];
+    /// A node's mark device, or in a nested VM the virtio-pmem DAX mark log mounted at `/falsim`.
+    const SDK_DEVICES: [&str; 2] = ["/dev/falsim", "/falsim/mark"];
+
+    fn open_first(options: &OpenOptions, paths: [&str; 2]) -> Option<File> {
+        // Falsim guest devices may be absent outside Falsim or on a node vs inner VM; skip missing.
+        paths.iter().find_map(|path| options.open(path).ok())
+    }
     const SIZE: usize = 4 << 20;
     const CONTROL_LEN: usize = 0x28000;
     const MAGIC: u32 = u32::from_le_bytes(*b"FCOV");
@@ -678,9 +689,9 @@ mod rewind_cov_impl {
     }
 
     fn map_region() -> Option<Region> {
-        // Falsim coverage device sits outside the simulation (real guest Linux `/dev/falsim-cov`);
-        // when absent outside Falsim, return None and disable coverage instrumentation cleanly.
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(DEVICE).ok()?;
+        // Falsim coverage device sits outside the simulation (real guest Linux `/dev/falsim-cov`,
+        // or `/falsim/cov` inside a nested VM); when absent, return None cleanly.
+        let file = open_first(OpenOptions::new().read(true).write(true), DEVICES)?;
         // SAFETY: Fresh shared mapping of `/dev/falsim-cov` with kernel-chosen address.
         let p = unsafe {
             mmap(
@@ -917,11 +928,27 @@ mod rewind_cov_impl {
         tell(&format!("falsim-sdk 1 {kind} {id} {clean}"));
     }
 
+    /// Emits `falsim-sdk 1 sometimes hit|miss <id>` at most once per `(id, hit)` per process so
+    /// Falsim records the `sometimes` property catalog without paying a VM exit on repeat hits.
+    #[cfg(not(any(test, feature = "testing")))]
+    pub fn sometimes_mark(id: &str, cond: bool) {
+        // Per-process deduplication of `/dev/falsim` `sometimes` marks (outside the simulation).
+        static SENT: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+        let kind = if cond { "hit" } else { "miss" };
+        let key = format!("{kind}:{id}");
+        let sent = SENT.get_or_init(|| Mutex::new(BTreeSet::new()));
+        let first = sent.lock().map(|mut s| s.insert(key)).unwrap_or(false);
+        if first {
+            tell(&format!("falsim-sdk 1 sometimes {kind} {id}"));
+        }
+    }
+
     pub fn tell(line: &str) {
         let line = format!("{line}\n");
-        // Falsim host channel `/dev/falsim` sits outside the simulation; ignore if absent.
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(SDK_DEVICE) {
-            // Best-effort diagnostic write to `/dev/falsim` when running inside Falsim.
+        // Falsim host channel (`/dev/falsim`, or `/falsim/mark` inside a nested VM) sits outside
+        // the simulation; append mode is required for `/falsim/mark` and accepted by `/dev/falsim`.
+        if let Some(mut f) = open_first(OpenOptions::new().append(true), SDK_DEVICES) {
+            // Best-effort diagnostic write to Falsim's mark channel when running inside Falsim.
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -1094,7 +1121,7 @@ mod rewind_cov_impl {
         // own SanCov edge counters into `/dev/falsim-cov` while keeping probes and BUGGIFY
         // active via `region()`, so coverage guidance focuses purely on the SUT (`cladefsd`,
         // `cladefs-gc`) and avoids exhausting the `/dev/falsim-cov` counter arena.
-        if std::env::var_os("CLADEFS_REWIND_NO_SANCOV").is_some_and(|v| v == "1") {
+        if std::env::var_os("CLADEFS_FALSIM_NO_SANCOV").is_some_and(|v| v == "1") {
             return;
         }
         let Some(r) = region() else {
@@ -1120,40 +1147,38 @@ mod rewind_cov_impl {
             let len = (last - first) as u32;
             // Falsim coverage device sits outside the simulation; if opening fails, counters stay
             // process-local and `SANCOV_LOST` records the unmapped bytes.
-            let mapped =
-                std::fs::OpenOptions::new().read(true).write(true).open(DEVICE).ok().is_some_and(
-                    |file| {
-                        let fd = file.as_raw_fd();
-                        claim_module(r, fd, module_key(start, u64::from(len), n), len).is_some_and(
-                            |e| {
-                                if r.u32(e + MOD_STATE).load(Ordering::Acquire) != MODULE_READY
-                                    || r.u32(e + MOD_LEN).load(Ordering::Relaxed) != len
-                                {
-                                    return false;
-                                }
-                                let off = r.u32(e + MOD_OFFSET).load(Ordering::Relaxed) as usize;
-                                // SAFETY: `[first, last)` spans whole pages isolated by `rewind-cov.ld`
-                                // holding only sanitizer counters, which we replace with `/dev/falsim-cov`.
-                                let p = unsafe {
-                                    mmap(
-                                        first as *mut c_void,
-                                        len as usize,
-                                        PROT_READ | PROT_WRITE,
-                                        MAP_SHARED | MAP_FIXED,
-                                        fd,
-                                        (COUNTERS_OFFSET + off) as i64,
-                                    )
-                                };
-                                let ok = p as isize != -1;
-                                if ok {
-                                    // SAFETY: `[p, p + len)` is the valid RW mapping just created.
-                                    unsafe { prefault_writable(p.cast(), len as usize) };
-                                }
-                                ok
-                            },
-                        )
-                    },
-                );
+            let mapped = open_first(OpenOptions::new().read(true).write(true), DEVICES)
+                .is_some_and(|file| {
+                    let fd = file.as_raw_fd();
+                    claim_module(r, fd, module_key(start, u64::from(len), n), len).is_some_and(
+                        |e| {
+                            if r.u32(e + MOD_STATE).load(Ordering::Acquire) != MODULE_READY
+                                || r.u32(e + MOD_LEN).load(Ordering::Relaxed) != len
+                            {
+                                return false;
+                            }
+                            let off = r.u32(e + MOD_OFFSET).load(Ordering::Relaxed) as usize;
+                            // SAFETY: `[first, last)` spans whole pages isolated by `falsim-cov.ld`
+                            // holding only sanitizer counters, which we replace with `/dev/falsim-cov`.
+                            let p = unsafe {
+                                mmap(
+                                    first as *mut c_void,
+                                    len as usize,
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_FIXED,
+                                    fd,
+                                    (COUNTERS_OFFSET + off) as i64,
+                                )
+                            };
+                            let ok = p as isize != -1;
+                            if ok {
+                                // SAFETY: `[p, p + len)` is the valid RW mapping just created.
+                                unsafe { prefault_writable(p.cast(), len as usize) };
+                            }
+                            ok
+                        },
+                    )
+                });
             if !mapped {
                 lost = (stop - start) as u64;
             }

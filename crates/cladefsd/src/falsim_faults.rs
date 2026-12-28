@@ -8,7 +8,7 @@
 //! Because `fail 0.5.1`'s `cfg_callback` runs a `Fn()` side-effect and returns `None` (continuing
 //! normal execution without early return, panic, or pause), registering BUGGIFY-gated
 //! `std::thread::yield_now()` callbacks turns dozens of existing protocol checkpoints into
-//! deterministic scheduling perturbation seams under `rewind cluster explore --config=rewind-sancov`.
+//! deterministic scheduling perturbation seams under `falsim cluster explore --config=falsim-sancov`.
 //!
 //! Excluded intentionally:
 //! - custom-argument / dynamic-name failpoints (`wal::start`, `cladefsd::most_answer`,
@@ -20,7 +20,7 @@
 
 /// Safe existing `fail::fail_point!` sites bridged to Falsim BUGGIFY `std::thread::yield_now()`
 /// callbacks.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     // local_cell (18)
     "pages::closed",
@@ -64,9 +64,9 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
 ];
 
 /// Installs Falsim BUGGIFY scheduling-perturbation callbacks on safe existing `fail_point!`
-/// sites. Zero-cost no-op outside `--config=rewind-sancov` Linux daemon builds (including all
+/// sites. Zero-cost no-op outside `--config=falsim-sancov` Linux daemon builds (including all
 /// production builds and unit/madsim tests).
-#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
+#[cfg(not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
 pub fn install() {}
 
@@ -76,7 +76,7 @@ pub fn install() {}
 ///
 /// Any failpoint already explicitly configured via `FAILPOINTS` or `CLADEFS_FAULT_SEED` is left
 /// untouched.
-#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn install() {
     if !fail::has_failpoints() {
         return;
@@ -94,13 +94,13 @@ pub fn install() {
             if let Err(err) = fail::cfg_callback(name, move || {
                 bucket_cell::buggify::maybe_yield_sync(name);
             }) {
-                log::warn!("cladefsd: rewind_faults failed to bridge failpoint {name}: {err}");
+                log::warn!("cladefsd: falsim_faults failed to bridge failpoint {name}: {err}");
             } else {
                 registered += 1;
             }
         }
         log::info!(
-            "cladefsd: rewind_faults bridged {registered}/{} failpoints to Falsim BUGGIFY",
+            "cladefsd: falsim_faults bridged {registered}/{} failpoints to Falsim BUGGIFY",
             SAFE_YIELD_FAILPOINTS.len()
         );
     });

@@ -56,10 +56,10 @@ pub struct Report {
 
 /// Whether the host is to have what the memory governor needs of it: always, but for a daemon built
 /// for tests, which run unprivileged, on hosts with no swap (`tests-kms`, refused in a release build
-/// by `cladefs`'s `lib.rs`), or as a Falsim guest (`rewind_cov`), whose kernel has no zram or MGLRU.
+/// by `cladefs`'s `lib.rs`), or as a Falsim guest (`falsim_cov`), whose kernel has no zram or MGLRU.
 /// Its governor runs all the same, going by the host's memory alone.
 #[cfg(all(target_os = "linux", not(madsim)))]
-const HOST_GOVERNS: bool = cfg!(not(any(feature = "tests-kms", rewind_cov)));
+const HOST_GOVERNS: bool = cfg!(not(any(feature = "tests-kms", falsim_cov)));
 
 /// Checks the host for a daemon that needs `needs`.
 pub fn examine(needs: Needs) -> Report {

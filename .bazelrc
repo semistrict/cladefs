@@ -52,7 +52,7 @@ build --@rules_rust//rust/settings:per_crate_rustc_flag=crates/extent_device/@-C
 build --@rules_rust//rust/settings:per_crate_rustc_flag=tools/bazel/@-Copt-level=2
 
 # Linker policy (Linux: lld everywhere; macOS: Apple ld):
-# - Every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, rewind, rewind-sancov)
+# - Every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, falsim, falsim-sancov)
 #   links with the hermetic lld bundled inside @rules_rust (//tools/bazel:rust_lld via
 #   LINUX_LLD_LINK_DEPS in tools/bazel/rust.bzl).
 # - Linux exec-platform links (proc-macros, Cargo build scripts, host tools) link with system lld
@@ -60,9 +60,9 @@ build --@rules_rust//rust/settings:per_crate_rustc_flag=tools/bazel/@-Copt-level
 # - Why lld everywhere on Linux instead of GNU ld.bfd or mold:
 #   * GNU ld.bfd is single-threaded and takes >60s and 2-3 GiB private RSS on large Rust links
 #     (board 16820), OOM-killing constrained hosts.
-#   * mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
-#     (tools/bazel/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
-#   * lld is fast, uniform across glibc/musl/rewind, supports rewind-cov.ld and SHF_COMPRESSED
+#   * mold does not support SECTIONS linker scripts, which --config=falsim-sancov requires
+#     (tools/bazel/falsim-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
+#   * lld is fast, uniform across glibc/musl/falsim, supports falsim-cov.ld and SHF_COMPRESSED
 #     zlib debug sections, and ships hermetically with rustc.
 # - macOS builds stay on Apple ld (and macOS -> Linux musl cross-builds use rustc's bundled lld).
 build:linux --host_linkopt=-fuse-ld=lld
@@ -167,28 +167,28 @@ build:musl-sim-aarch64 --//tools/bazel:failpoints=true
 build:musl-sim-aarch64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
 # Falsim probe-guided exploration build: musl + debug assertions + failpoints + /dev/falsim-cov BUGGIFY & probes (no LLVM SanCov).
-# Output trees of their own: tools/rewind/build_rootfs.sh builds the harness here and Firecracker
+# Output trees of their own: tools/falsim/build_rootfs.sh builds the harness here and Firecracker
 # with plain `musl-x86_64`, one after the other.
-build:rewind --config=musl-aarch64
-build:rewind --platform_suffix=rewind
-build:rewind --//tools/bazel:rewind_cov=true
-build:rewind --//tools/bazel:failpoints=true
-build:rewind --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:falsim --config=musl-aarch64
+build:falsim --platform_suffix=falsim
+build:falsim --//tools/bazel:falsim_cov=true
+build:falsim --//tools/bazel:failpoints=true
+build:falsim --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
-build:rewind-x86_64 --config=musl-x86_64
-build:rewind-x86_64 --platform_suffix=rewind-x86_64
-build:rewind-x86_64 --//tools/bazel:rewind_cov=true
-build:rewind-x86_64 --//tools/bazel:failpoints=true
-build:rewind-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:falsim-x86_64 --config=musl-x86_64
+build:falsim-x86_64 --platform_suffix=falsim-x86_64
+build:falsim-x86_64 --//tools/bazel:falsim_cov=true
+build:falsim-x86_64 --//tools/bazel:failpoints=true
+build:falsim-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
-# Opt-in LLVM SanCov basic-block edge counters on top of --config=rewind.
-build:rewind-sancov --config=rewind
-build:rewind-sancov --platform_suffix=rewind-sancov
-build:rewind-sancov --//tools/bazel:rewind_sancov=true
+# Opt-in LLVM SanCov basic-block edge counters on top of --config=falsim.
+build:falsim-sancov --config=falsim
+build:falsim-sancov --platform_suffix=falsim-sancov
+build:falsim-sancov --//tools/bazel:falsim_sancov=true
 
-build:rewind-sancov-x86_64 --config=rewind-x86_64
-build:rewind-sancov-x86_64 --platform_suffix=rewind-sancov-x86_64
-build:rewind-sancov-x86_64 --//tools/bazel:rewind_sancov=true
+build:falsim-sancov-x86_64 --config=falsim-x86_64
+build:falsim-sancov-x86_64 --platform_suffix=falsim-sancov-x86_64
+build:falsim-sancov-x86_64 --//tools/bazel:falsim_sancov=true
 
 # Rustfmt settings live on unconditional `build` (matching clippy.toml below) so toggling
 # `--config=rustfmt` preserves the Skyframe analysis cache.

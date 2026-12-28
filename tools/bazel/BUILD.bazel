@@ -22,7 +22,7 @@ exports_files([
     "firecracker_seccomp_build.rs",
     "guest_kernel.bzl",
     "patches/tokio-madsim-determinism.patch",
-    "rewind-cov.ld",
+    "falsim-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
     "run_spec_model.sh",
@@ -44,15 +44,15 @@ bool_flag(
     build_setting_default = False,
 )
 
-# Enables /dev/falsim-cov BUGGIFY, named probes, and rewind fault hooks (--config=rewind).
+# Enables /dev/falsim-cov BUGGIFY, named probes, and Falsim fault hooks (--config=falsim).
 bool_flag(
-    name = "rewind_cov",
+    name = "falsim_cov",
     build_setting_default = False,
 )
 
-# Opt-in LLVM SanCov basic-block 8-bit edge counters on top of rewind_cov (--config=rewind-sancov).
+# Opt-in LLVM SanCov basic-block 8-bit edge counters on top of falsim_cov (--config=falsim-sancov).
 bool_flag(
-    name = "rewind_sancov",
+    name = "falsim_sancov",
     build_setting_default = False,
 )
 
@@ -67,13 +67,13 @@ config_setting(
 )
 
 config_setting(
-    name = "rewind_cov_enabled",
-    flag_values = {":rewind_cov": "true"},
+    name = "falsim_cov_enabled",
+    flag_values = {":falsim_cov": "true"},
 )
 
 config_setting(
-    name = "rewind_sancov_enabled",
-    flag_values = {":rewind_sancov": "true"},
+    name = "falsim_sancov_enabled",
+    flag_values = {":falsim_sancov": "true"},
 )
 
 config_setting(

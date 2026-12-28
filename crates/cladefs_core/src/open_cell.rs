@@ -489,10 +489,10 @@ impl Drop for OpenCell {
         if cfg!(madsim) && self.incarnation.is_gone() {
             return;
         }
-        // cladefs: under madsim or Falsim coverage builds (`rewind_cov`, board 15732), dropping
+        // cladefs: under madsim or Falsim coverage builds (`falsim_cov`, board 15732), dropping
         // an open cell unclosed is a daemon lifecycle bug (never reachable on a clean shutdown or
         // error path once every holder closes via `open_cell::release`).
-        if (cfg!(madsim) || cfg!(rewind_cov)) && !std::thread::panicking() {
+        if (cfg!(madsim) || cfg!(falsim_cov)) && !std::thread::panicking() {
             bucket_cell::buggify::always_fail(
                 "open_cell_dropped_open",
                 &format!("an open cell dropped open: {}", self.path.display()),

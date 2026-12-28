@@ -5,7 +5,7 @@
  * them. Add to the link of a program built with
  * -sanitizer-coverage-inline-8bit-counters (or inline-bool-flag):
  *
- *	-Wl,-T,rewind-cov.ld
+ *	-Wl,-T,falsim-cov.ld
  *
  * It only adds to the linker's default layout (INSERT), and works with GNU
  * ld and lld. The linker still defines the sections' __start_ and __stop_
