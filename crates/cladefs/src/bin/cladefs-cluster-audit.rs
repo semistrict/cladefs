@@ -521,11 +521,20 @@ mod imp {
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 if !exited {
+                    let tail = match std::fs::read_to_string(&cfg.log_file) {
+                        Ok(text) => {
+                            let lines: Vec<&str> = text.lines().collect();
+                            let start = lines.len().saturating_sub(15);
+                            lines[start..].join(" | ")
+                        }
+                        Err(err) => format!("<unreadable log: {err}>"),
+                    };
                     audit_fail(
                         "drain_wedge",
                         "DRAIN_WEDGE_CORRUPT",
                         &format!(
-                            "cladefsd pid={p} failed to exit within {}ms after SIGTERM",
+                            "cladefsd pid={p} failed to exit within {}ms after SIGTERM; \
+                             log_tail=[{tail}]",
                             cfg.check_drain_ms
                         ),
                     );

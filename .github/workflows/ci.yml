@@ -636,8 +636,9 @@ jobs:
           r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
-      - name: Cache Falsim binary and guest kernel
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Falsim binary and guest kernel cache
+        id: falsim-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim
           key: falsim-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/run_kvm_explore.sh') }}
@@ -653,12 +654,31 @@ jobs:
           EXPLORE_EDGE_PAUSE_PPM: 1000
         run: |
           FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
+      - name: Prune Falsim build intermediates before caching
+        if: ${{ always() && steps.falsim-cache.outputs.cache-hit != 'true' }}
+        run: |
           rm -rf "$HOME/.cache/falsim/target/release/deps" \
                  "$HOME/.cache/falsim/target/release/build" \
                  "$HOME/.cache/falsim/target/release/incremental" \
                  "$HOME/.cache/falsim/target/release/.fingerprint" \
                  "$HOME/.cache/falsim/guest-x86_64/kernel-out" \
                  "$HOME/.cache/falsim/guest-x86_64/initrd-out"
+      - name: Save Falsim binary and guest kernel cache
+        if: ${{ always() && steps.falsim-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/falsim
+          key: ${{ steps.falsim-cache.outputs.cache-primary-key }}
+      - name: Upload Falsim artifacts on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: falsim-smoke-artifacts
+          path: |
+            target/falsim-artifacts/kvm-*-report.json
+            target/falsim-artifacts/kvm-*-report.html
+            target/falsim-artifacts/kvm-*-repro.json
+          if-no-files-found: ignore
 
   # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
