@@ -151,6 +151,30 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     kinds.push((alone, makings));
     // Forks that do, each deleted once its disk works again, as no caller knows of it. Of the first
     // of two cells, as a crash may cut a making short.
+    kinds.push(leftover_forks_without_peers_spec());
+    let tries = (1000..).zip(kinds.iter().cycle().take(kinds.len() * TRIES as usize));
+    let schedule = |(seed, &(cfg, ref ops)): (u64, &(ClusterConfig, Vec<Op>))| {
+        tape::encode_schedule(&base_schedule(seed, cfg, ops.clone()))
+    };
+    tries.map(schedule).collect()
+}
+
+/// Forks that fail on a failing disk on hosts that serve no peers: a leftover whose retry backs off
+/// past `check_reopened` is observed by `verify_nothing_left_over` and swept with no restart
+/// (`final_leftover_swept_without_peers`).
+fn leftover_forks_without_peers_spec() -> (ClusterConfig, Vec<Op>) {
+    let mut alone = ClusterConfig::standard_3host();
+    (alone.peers, alone.alternating_zones, alone.ephemeral) = (false, false, false);
+    let disk = |io_faults| Op::DiskFault { io_faults, nvme_latency: false, crash_cut: false };
+    let making = Op::CreateCell {
+        host: 1,
+        tenant: 0,
+        kind: SimCellKind::Disk,
+        fsync: SimFsync::Ordered,
+        ephemeral: false,
+        large_cap: false,
+        short_upload_interval: false,
+    };
     let write = Op::GuestWriteCommit {
         cell_idx: 0,
         commit: SimCommit::Uploaded,
@@ -171,12 +195,12 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     forks.extend([Op::MakeVersion { cell_idx: 0, keep_last: 0 }, disk(true)]);
     forks.extend([fork; 8]);
     forks.push(disk(false));
-    kinds.push((alone, forks));
-    let tries = (1000..).zip(kinds.iter().cycle().take(kinds.len() * TRIES as usize));
-    let schedule = |(seed, &(cfg, ref ops)): (u64, &(ClusterConfig, Vec<Op>))| {
-        tape::encode_schedule(&base_schedule(seed, cfg, ops.clone()))
-    };
-    tries.map(schedule).collect()
+    (alone, forks)
+}
+
+fn leftover_forks_without_peers(seed: u64) -> Vec<u8> {
+    let (cfg, ops) = leftover_forks_without_peers_spec();
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// The cells of [`ephemeral_cells`], by index.
@@ -747,6 +771,10 @@ pub fn sought() -> Vec<Sought> {
         Sought {
             schedule: |seed| rebooted_daemon(seed, Op::MakeVersion { cell_idx: 0, keep_last: 0 }),
             reaches: &["version_made_since_a_reboot"],
+        },
+        Sought {
+            schedule: leftover_forks_without_peers,
+            reaches: &["final_leftover_swept_without_peers"],
         },
     ]
 }

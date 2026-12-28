@@ -1430,8 +1430,23 @@ mod imp {
             &dirty_data,
         );
         fdisk_send(&mut gs, 2, &c_async, 8)?;
+        fn is_transient_fdisk_status(st: u32) -> bool {
+            matches!(
+                st as i32,
+                libc::EIO
+                    | libc::ETIMEDOUT
+                    | libc::EAGAIN
+                    | libc::EBUSY
+                    | libc::ENOSPC
+                    | libc::ESTALE
+                    | libc::ECONNABORTED
+            )
+        }
         let (_, _, st) = fdisk_recv(&mut gs)?;
         if st != 0 {
+            if is_transient_fdisk_status(st) {
+                bail!("FDISK_TRANSIENT async COMMIT_DIRTY status={st}");
+            }
             bail!("FDISK_CORRUPT async COMMIT_DIRTY status={st}");
         }
 
@@ -1452,6 +1467,9 @@ mod imp {
         fdisk_send(&mut gs, 3, &c_dirty2, 8)?;
         let (_, _, st) = fdisk_recv(&mut gs)?;
         if st != 0 {
+            if is_transient_fdisk_status(st) {
+                bail!("FDISK_TRANSIENT second COMMIT_DIRTY status={st}");
+            }
             bail!("FDISK_CORRUPT second COMMIT_DIRTY status={st}");
         }
         let c_bad = fdisk_doc4_req(
@@ -1475,6 +1493,9 @@ mod imp {
         fdisk_send(&mut gs, 4, &ureq, 8)?;
         let (_, _, st) = fdisk_recv(&mut gs)?;
         if st != 0 {
+            if is_transient_fdisk_status(st) {
+                bail!("FDISK_TRANSIENT UNMAP status={st}");
+            }
             bail!("FDISK_CORRUPT UNMAP status={st}");
         }
         shadow[ps as usize..(2 * ps) as usize].fill(0);
@@ -1531,6 +1552,9 @@ mod imp {
             fdisk_send(&mut gs, 7, &ureq2, 8)?;
             let (_, _, st) = fdisk_recv(&mut gs)?;
             if st != 0 {
+                if is_transient_fdisk_status(st) {
+                    bail!("FDISK_TRANSIENT uncommitted UNMAP status={st}");
+                }
                 bail!("FDISK_CORRUPT uncommitted UNMAP status={st}");
             }
             // Read-fault discarded page 2 -> MUST observe zeros in the live window without
@@ -1577,6 +1601,9 @@ mod imp {
                 fdisk_send(&mut gs, 6, &c_tail, 8)?;
                 let (_, _, st) = fdisk_recv(&mut gs)?;
                 if st != 0 {
+                    if is_transient_fdisk_status(st) {
+                        bail!("FDISK_TRANSIENT tail COMMIT_DIRTY after resize status={st}");
+                    }
                     bail!("FDISK_CORRUPT tail COMMIT_DIRTY after resize status={st}");
                 }
             }

@@ -3,9 +3,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Builds the EROFS rootfs Falsim exploration's guests boot (tools/rewind/explore.py): what
-# //:rewind_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
-# (--config=rewind-x86_64; --config=rewind-sancov-x86_64 with SANCOV=1), a static busybox, and
+# Builds the EROFS rootfs Falsim exploration's guests boot (tools/falsim/explore.py): what
+# //:falsim_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
+# (--config=falsim-x86_64; --config=falsim-sancov-x86_64 with SANCOV=1), a static busybox, and
 # e2fsprogs with its shared libraries. With VM=1, also a second image, which adds
 # cladefs's Firecracker, its guest kernel and an initramfs, for the suites whose nodes run real VMs.
 # Linux x86_64 only; run_kvm_explore.sh runs it.
@@ -15,9 +15,9 @@
 #   SANCOV         1 for LLVM SanCov edge counters on top of the probes (default 0)
 #   FALSIM_INITRD  Falsim's guest initrd, whose static busybox the rootfs takes when it has one
 #                  (default: busybox-static from apt)
-#   OUT_DIR        where the image goes (default <repo>/target/rewind-artifacts)
+#   OUT_DIR        where the image goes (default <repo>/target/falsim-artifacts)
 #   CACHE_DIR      where the collected fs tools are kept between runs (default /work/.hotbed when
-#                  writable, else <repo>/target/rewind-cache)
+#                  writable, else <repo>/target/falsim-cache)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -32,21 +32,21 @@ fi
 SANCOV="${SANCOV:-0}"
 VM="${VM:-0}"
 FALSIM_INITRD="${FALSIM_INITRD:-}"
-OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/rewind-artifacts}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/falsim-artifacts}"
 if [ -z "${CACHE_DIR:-}" ]; then
     if mkdir -p /work/.hotbed 2>/dev/null && [ -w /work/.hotbed ]; then
         CACHE_DIR=/work/.hotbed
     else
-        CACHE_DIR="$REPO_ROOT/target/rewind-cache"
+        CACHE_DIR="$REPO_ROOT/target/falsim-cache"
     fi
 fi
 if [ "$SANCOV" = "1" ]; then
-    BAZEL_CFG=rewind-sancov-x86_64
+    BAZEL_CFG=falsim-sancov-x86_64
     EROFS="$OUT_DIR/cladefs-rootfs-sancov-x86_64.erofs"
     VM_EROFS="$OUT_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
 else
-    BAZEL_CFG=rewind-x86_64
-    EROFS="$OUT_DIR/cladefs-rootfs-rewind-x86_64.erofs"
+    BAZEL_CFG=falsim-x86_64
+    EROFS="$OUT_DIR/cladefs-rootfs-falsim-x86_64.erofs"
     VM_EROFS="$OUT_DIR/cladefs-rootfs-vm-x86_64.erofs"
 fi
 STAGE="$OUT_DIR/.stage-rootfs"
@@ -61,18 +61,18 @@ apt_install() {
     $SUDO apt-get install -y -qq --no-install-recommends "$@" >/dev/null
 }
 
-echo "=== Building //:rewind_bins (--config=$BAZEL_CFG) ==="
-bazel build --config="$BAZEL_CFG" //:rewind_bins
-mapfile -t BINS < <(bazel cquery --config="$BAZEL_CFG" --output=files //:rewind_bins 2>/dev/null)
+echo "=== Building //:falsim_bins (--config=$BAZEL_CFG) ==="
+bazel build --config="$BAZEL_CFG" //:falsim_bins
+mapfile -t BINS < <(bazel cquery --config="$BAZEL_CFG" --output=files //:falsim_bins 2>/dev/null)
 if [ "${#BINS[@]}" -eq 0 ]; then
-    echo "error: bazel cquery listed no files for //:rewind_bins" >&2
+    echo "error: bazel cquery listed no files for //:falsim_bins" >&2
     exit 1
 fi
 if [ "$SANCOV" = "1" ]; then
     for bin in "${BINS[@]}"; do
         if [ "$(basename "$bin")" = cladefsd ]; then
             echo "=== SanCov sections in cladefsd ==="
-            readelf -S "$bin" | grep -E 'sancov|rewind' || { echo "error: cladefsd has no SanCov sections" >&2; exit 1; }
+            readelf -S "$bin" | grep -E 'sancov|falsim' || { echo "error: cladefsd has no SanCov sections" >&2; exit 1; }
         fi
     done
 fi

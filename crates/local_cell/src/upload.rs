@@ -77,7 +77,7 @@ macro_rules! failing {
     };
     ($name:literal) => {{
         fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
-        #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+        #[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
         if bucket_cell::buggify::fails_named($name, 0.10) {
             return Err(Failure::msg(concat!("buggify failpoint ", $name)));
         }
@@ -3811,6 +3811,7 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
     cell: CellId,
     bucket_url: Option<&str>,
     hint: Option<(bucket_cell::head::Held, bool)>,
+    copy: Option<u64>,
     token: u64,
 ) -> Result<bucket_cell::layout::Head, Failure> {
     let (hint_held, reopenable) = match hint {
@@ -3818,7 +3819,7 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
         None => (None, false),
     };
     let (held, same_holder) =
-        bucket_cell::lifecycle::place_token(bucket, cell, hint_held, token).await?;
+        bucket_cell::lifecycle::place_token(bucket, cell, hint_held, copy, token).await?;
     let head = held.head.clone();
     if same_holder {
         host.takings.keep(

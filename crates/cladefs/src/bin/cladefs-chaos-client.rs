@@ -129,8 +129,16 @@ mod linux_main {
                 bucket_cell::bucket::Created::Created(_) => {
                     println!("seeded storage {} at {url}", formats::gates::OLDEST_WRITABLE_STORAGE);
                 }
-                bucket_cell::bucket::Created::Exists(_) => {
-                    println!("metadata.json already present at {url}");
+                bucket_cell::bucket::Created::Exists(obj) => {
+                    let meta = bucket_cell::metadata::Metadata::decode(&obj.bytes)
+                        .context("decoding existing metadata.json during storage-14 bootstrap")?;
+                    ensure!(
+                        meta.storage == formats::gates::OLDEST_WRITABLE_STORAGE,
+                        "existing metadata.json at {url} is already at storage {} (expected {})",
+                        meta.storage,
+                        formats::gates::OLDEST_WRITABLE_STORAGE
+                    );
+                    println!("metadata.json already seeded at storage {} in {url}", meta.storage);
                 }
             }
             Ok(())
@@ -5935,6 +5943,19 @@ mod linux_main {
         // Short pause so Falsim warm_ms snapshot lands cleanly before per-branch urandom seeding.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
+        // 2. Seed initial shared working set (cell-0, cell-1, cell-2) so all workers collide
+        // immediately, BEFORE starting the concurrent chaos budget timer so seeding cannot eat
+        // into the worker window (review #2036 #7958).
+        seed_initial_cells(&tmp_ctx, &mut boot_clients, ready).await;
+        if tmp_ctx.cfg.suite == Suite::OnlineSweep {
+            seed_online_sweep_v14_state(&tmp_ctx, &mut boot_clients, ready).await;
+        }
+        if tmp_ctx.fatal_flag.load(Ordering::Acquire) {
+            let msg =
+                tmp_ctx.fatal_msg.lock().await.clone().unwrap_or_else(|| "fatal seed error".into());
+            bail!("{msg}");
+        }
+
         let budget_ms = tmp_ctx.cfg.budget_ms;
         let ctx = Arc::new(OrchestrateCtx {
             cfg: OrchestrateConfig {
@@ -5956,17 +5977,6 @@ mod linux_main {
             ],
             deadline: Instant::now() + Duration::from_millis(budget_ms),
         });
-
-        // 2. Seed initial shared working set (cell-0, cell-1, cell-2) so all workers collide immediately.
-        seed_initial_cells(&ctx, &mut boot_clients, ready).await;
-        if ctx.cfg.suite == Suite::OnlineSweep {
-            seed_online_sweep_v14_state(&ctx, &mut boot_clients, ready).await;
-        }
-        if ctx.fatal_flag.load(Ordering::Acquire) {
-            let msg =
-                ctx.fatal_msg.lock().await.clone().unwrap_or_else(|| "fatal seed error".into());
-            bail!("{msg}");
-        }
 
         // 3. Spawn `--workers` concurrent async worker tasks hammering the shared working set!
         let mut handles = Vec::with_capacity(ctx.cfg.workers + 1);
@@ -8094,18 +8104,44 @@ mod linux_main {
                         cladefs::bucket::bucket_formats(ONLINE_SWEEP_BUCKET_URL)
                     })
                     .await;
-                    if let Ok(Ok(Some(meta))) = meta {
-                        let expected: std::collections::BTreeSet<u32> =
-                            [formats::gates::CURRENT_STORAGE].into();
-                        if meta.storage != formats::gates::CURRENT_STORAGE
-                            || meta.storage_versions != expected
-                        {
+                    match meta {
+                        Ok(Ok(Some(meta))) => {
+                            let expected: std::collections::BTreeSet<u32> =
+                                [formats::gates::CURRENT_STORAGE].into();
+                            if meta.storage != formats::gates::CURRENT_STORAGE
+                                || meta.storage_versions != expected
+                            {
+                                ctx.record_fatal(
+                                    "online_sweep_bad_metadata",
+                                    format!(
+                                        "{label}: report.done=true but metadata is storage={} storage_versions={:?}",
+                                        meta.storage, meta.storage_versions
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(Ok(None)) => {
                             ctx.record_fatal(
                                 "online_sweep_bad_metadata",
-                                format!(
-                                    "{label}: report.done=true but metadata is storage={} storage_versions={:?}",
-                                    meta.storage, meta.storage_versions
-                                ),
+                                format!("{label}: report.done=true but metadata.json is missing"),
+                            )
+                            .await;
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format!("{err:#}");
+                            if is_fatal_message(&msg) {
+                                ctx.record_fatal(
+                                    "online_sweep_bad_metadata",
+                                    format!("{label}: metadata read failed after done: {msg}"),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err) => {
+                            ctx.record_fatal(
+                                "online_sweep_panic",
+                                format!("{label}: metadata check task panicked: {err}"),
                             )
                             .await;
                         }
@@ -8375,7 +8411,75 @@ mod linux_main {
         }
 
         if !ctx.fatal_flag.load(Ordering::Acquire) {
+            // Re-attach every dropped persistent cell from the converted bucket with a fresh
+            // placement token before verifying so `final_verification_pass` actually opens and
+            // reads back the converted layout-47 heads, segments, and checkpoints instead of
+            // silently skipping ENOENT on dropped local directories (review #2036 #7957).
+            let mut up = [false; 2];
+            for h in 0..2 {
+                if let Some(resp) = clients
+                    .call(ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
+                    .await
+                {
+                    up[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                }
+            }
+            let reattach_slots: Vec<(usize, TrackedCell)> = {
+                let m = ctx.model.lock().await;
+                m.cells.iter().cloned().enumerate().collect()
+            };
+            for (idx, slot) in reattach_slots {
+                if ctx.fatal_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if slot.deleted {
+                    continue;
+                }
+                let Some((tenant, cell)) = slot.cladefs_id else {
+                    continue;
+                };
+                let dst = if up[slot.owner_host_idx] {
+                    slot.owner_host_idx
+                } else if up[1 - slot.owner_host_idx] {
+                    1 - slot.owner_host_idx
+                } else {
+                    continue;
+                };
+                let tok = ctx.model.lock().await.alloc_token() + 100;
+                let cap = slot.expected_min_size.max(match slot.mode {
+                    CellMode::Extent => DEFAULT_CELL_CAPACITY,
+                    CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
+                });
+                let attach = clients
+                    .call(
+                        ctx,
+                        dst,
+                        &json!({
+                            "op": "AttachCell",
+                            "tenant": tenant,
+                            "cell": cell,
+                            "capacity": cap,
+                            "token": tok,
+                            "kind": "disk",
+                            "drop_first": true,
+                            "place_after": true,
+                        }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true)
+                {
+                    let mut m = ctx.model.lock().await;
+                    m.cells[idx].owner_host_idx = dst;
+                    m.cells[idx].token = tok;
+                }
+            }
+            let verifies_before = ctx.probes.verifies.load(Ordering::Relaxed);
             final_verification_pass(ctx, clients).await;
+            let verifies_after = ctx.probes.verifies.load(Ordering::Relaxed);
+            if verifies_after > verifies_before && !ctx.fatal_flag.load(Ordering::Acquire) {
+                bucket_cell::buggify::probe("online_sweep_post_verified");
+            }
         }
     }
 

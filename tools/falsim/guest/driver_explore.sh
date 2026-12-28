@@ -16,7 +16,7 @@ export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
 # `/dev/falsim-cov` probes active on driver-side harness tools.
-export CLADEFS_REWIND_NO_SANCOV=1
+export CLADEFS_FALSIM_NO_SANCOV=1
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-cladefstest}"
 export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-cladefstestsecret}"
 export AWS_REGION="${AWS_REGION:-us-east-1}"
@@ -90,6 +90,16 @@ check_panics() {
     done
     return 0
 }
+
+# Wait until both daemons are up and serving, then signal Falsim to fork its exploration branches
+# here instead of guessing a fixed warm_ms. Falsim disables nemesis and BUGGIFY until this signal.
+if [ "${SIGNAL_SETUP_COMPLETE:-1}" = "1" ]; then
+    wait_host_ready 10.0.0.2 || { report_fail "setup_host_a_unready" "host-a did not become healthy"; exit 1; }
+    wait_host_ready 10.0.0.3 || { report_fail "setup_host_b_unready" "host-b did not become healthy"; exit 1; }
+    printf '%s\n' '{"antithesis_setup":{"status":"complete"}}' >> /dev/falsim 2>/dev/null || true
+    # Falsim stops at the end of the 5 ms virtual-time window in which it saw the signal.
+    sleep 0.02
+fi
 
 run_uffd_commit_vq() {
     wait_host_ready 10.0.0.2 || return 1
@@ -233,7 +243,7 @@ if [ "$FAST_DRIVER" = "1" ] || [ "$CHAOS_SUITE" = "multi_vm_density" ]; then
     fi
 else
     if [ "$RUN_AUDIT" != "1" ]; then
-        exec /bin/cladefs-rewind-driver chaos-oracle \
+        exec /bin/cladefs-falsim-driver chaos-oracle \
             10.0.0.2:9100 \
             10.0.0.3:9100 \
             --ops "$CHAOS_OPS" \
@@ -241,7 +251,7 @@ else
             --budget-ms "$CHAOS_BUDGET_MS"
     fi
     set +e
-    /bin/cladefs-rewind-driver chaos-oracle \
+    /bin/cladefs-falsim-driver chaos-oracle \
         10.0.0.2:9100 \
         10.0.0.3:9100 \
         --ops "$CHAOS_OPS" \

@@ -860,6 +860,44 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// is on a disk ([`swap`]), which it leaves for the operator to turn off, enables MGLRU and sets
 /// `min_ttl_ms` if zero, and provisions a zstd zram swap device sized to `MemTotal` (zero physical
 /// RAM used until pages compress into it at ~4–5×) if host swap is below the governed floor.
+/// Additional zram `disksize` (in bytes, aligned up to [`SLAB`]) needed to bring a host's logical
+/// zram swap up to `MemTotal` (and at least `required + SLAB`), or `None` when existing swap
+/// already satisfies the target within one slab of `mkswap` header overhead.
+#[cfg(any(test, all(target_os = "linux", not(madsim))))]
+fn zram_deficit(total: u64, swap_total: u64, required: u64) -> Option<u64> {
+    let target = (total / SLAB * SLAB).max(required.saturating_add(SLAB));
+    if swap_total >= required && swap_total.saturating_add(SLAB) >= target {
+        return None;
+    }
+    let missing = target.saturating_sub(swap_total);
+    let aligned = missing.div_ceil(SLAB).saturating_mul(SLAB).max(SLAB);
+    // Reserve an extra slab when `swap_total` is below `required` so `mkswap`'s header never
+    // leaves `SwapTotal` one page short of `floor`.
+    let min_for_floor = required
+        .saturating_sub(swap_total)
+        .saturating_add(SLAB)
+        .div_ceil(SLAB)
+        .saturating_mul(SLAB);
+    Some(aligned.max(min_for_floor))
+}
+
+#[cfg(test)]
+#[test]
+fn zram_deficit_tops_up_partial_swap_and_is_idempotent() {
+    const GIB: u64 = 1 << 30;
+    let total = 12 * GIB;
+    let floor = 1536 << 20;
+    // No swap yet: full MemTotal.
+    assert_eq!(zram_deficit(total, 0, floor), Some(total));
+    // Hotbed VM booted with 50% zram: top up the remaining 6 GiB instead of stopping at floor.
+    assert_eq!(zram_deficit(total, 6 * GIB, floor), Some(6 * GIB));
+    // After mkswap trims a 4 KiB header from a 12 GiB zram device: idempotent.
+    assert_eq!(zram_deficit(total, total - 4096, floor), None);
+    assert_eq!(zram_deficit(total, total, floor), None);
+    // Swap just under floor on a tiny host still leaves an extra slab for mkswap's header.
+    assert_eq!(zram_deficit(64 << 20, (64 << 20) - 4096, 64 << 20), Some(2 * SLAB));
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn setup_host(cfg: MemoryGovernorConfig) -> Result<(), String> {
     use confine::spawn::Spawn;
@@ -911,12 +949,12 @@ pub fn setup_host(cfg: MemoryGovernorConfig) -> Result<(), String> {
         .map_err(|err| format!("setup-host: {err}"))?
         .floor;
     let swap_total = swap_total_of(&meminfo);
-    if swap_total >= required {
+    let Some(disksize) = zram_deficit(total, swap_total, required) else {
         log::info!(
-            "cladefsd --setup-host: host ready (SwapTotal={swap_total} >= floor={required})"
+            "cladefsd --setup-host: host ready (SwapTotal={swap_total}, MemTotal={total}, floor={required})"
         );
         return Ok(());
-    }
+    };
 
     // Host sysfs zram provisioning runs outside the simulation.
     let hot_add = std::path::Path::new("/sys/class/zram-control/hot_add");
@@ -953,11 +991,10 @@ pub fn setup_host(cfg: MemoryGovernorConfig) -> Result<(), String> {
         }
     }
 
-    // Size logical zstd zram to `MemTotal` (zero physical RAM until swapped into; at ~4.5x
+    // Size logical zstd zram to reach `MemTotal` (zero physical RAM until swapped into; at ~4.5x
     // compression this holds hundreds to 1,000+ cold VM working sets in ~20% physical RAM),
-    // reserving at least one extra slab above `required` so `mkswap`'s header never leaves
-    // `SwapTotal` one page short of `floor` (host sysfs runs outside the simulation).
-    let disksize = (total / SLAB * SLAB).max(required.saturating_add(SLAB));
+    // topping up hosts that booted with a smaller zram device (e.g. 50% of RAM) so shared reclaim
+    // is not starved of swap headroom (host sysfs runs outside the simulation).
     let size_path = sys_dev.join("disksize");
     std::fs::write(&size_path, format!("{disksize}\n")).map_err(|err| {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())

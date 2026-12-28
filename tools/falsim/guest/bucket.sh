@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Falsim guest script for the S3 bucket node: cladefs-rewind-s3, crash-persisted, with BUGGIFY faults.
+# Falsim guest script for the S3 bucket node: cladefs-falsim-s3, crash-persisted, with BUGGIFY faults.
 set -eu
 
 export PATH="/bin:/falsim/tools/bin:$PATH"
@@ -20,36 +20,33 @@ export SSL_CERT_FILE="/tmp/ca.pem"
 export CLADEFS_MASTER_KEY="${CLADEFS_MASTER_KEY:-0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20}"
 
 mkdir -p /tmp/s3-logs /data/s3
-LOG_FILE="/tmp/s3-logs/cladefs-rewind-s3.log"
+LOG_FILE="/tmp/s3-logs/cladefs-falsim-s3.log"
 
 # When BUCKET_STORAGE=14 is requested on a fresh primary bucket, bootstrap storage-14 metadata and
 # layout-46 identity/registry over loopback BEFORE exposing 0.0.0.0:9000 so racing hosts cannot
-# auto-format the empty bucket at storage 15 first.
-if [ "${BUCKET_ROLE:-primary}" = "primary" ] && [ "${BUCKET_STORAGE:-}" = "14" ] && [ ! -f /data/s3/.v14-seeded ] && [ -x /bin/cladefs-chaos-client ]; then
-    /bin/cladefs-rewind-s3 --listen "127.0.0.1:${BUCKET_PORT}" --data-dir /data/s3 --bucket "$BUCKET_NAME" > /tmp/s3-logs/init-s3.log 2>&1 < /dev/null &
+# auto-format the empty bucket at storage 15 first. Fail hard if seeding or formatting fails so
+# `.v14-seeded` is never written unless the bucket is confirmed at storage 14.
+if [ "${BUCKET_ROLE:-primary}" = "primary" ] && [ "${BUCKET_STORAGE:-}" = "14" ] && [ ! -f /data/s3/.v14-seeded ]; then
+    [ -x /bin/cladefs-chaos-client ] || { echo "BUCKET_V14_FATAL: /bin/cladefs-chaos-client missing" >&2; exit 1; }
+    /bin/cladefs-falsim-s3 --listen "127.0.0.1:${BUCKET_PORT}" --data-dir /data/s3 --bucket "$BUCKET_NAME" > /tmp/s3-logs/init-s3.log 2>&1 < /dev/null &
     INIT_S3_PID=$!
-    /bin/cladefs-rewind-driver s3-init \
+    trap 'kill "$INIT_S3_PID" 2>/dev/null || true' EXIT
+    /bin/cladefs-falsim-driver s3-init \
         "127.0.0.1:${BUCKET_PORT}" \
         "$BUCKET_NAME" \
         "$AWS_ACCESS_KEY_ID" \
         "$AWS_SECRET_ACCESS_KEY" \
         "$AWS_REGION"
-    if SEED_OUT=$(AWS_ENDPOINT="http://127.0.0.1:${BUCKET_PORT}" /bin/cladefs-chaos-client seed-storage14 "s3://${BUCKET_NAME}" 2>&1); then
-        echo "BUCKET_SEEDED_V14=$SEED_OUT"
-    else
-        echo "BUCKET_SEED_V14_NOTE=$SEED_OUT"
-    fi
-    if FMT_OUT=$(AWS_ENDPOINT="http://127.0.0.1:${BUCKET_PORT}" /bin/cladefsctl format-bucket "s3://${BUCKET_NAME}" --endpoint "http://${BUCKET_IP}:${BUCKET_PORT}" 2>&1); then
-        echo "BUCKET_FORMATTED_V14=$FMT_OUT"
-    else
-        echo "BUCKET_FORMAT_V14_NOTE=$FMT_OUT"
-    fi
+    SEED_OUT=$(AWS_ENDPOINT="http://127.0.0.1:${BUCKET_PORT}" /bin/cladefs-chaos-client seed-storage14 "s3://${BUCKET_NAME}" 2>&1)
+    echo "BUCKET_SEEDED_V14=$SEED_OUT"
+    FMT_OUT=$(AWS_ENDPOINT="http://127.0.0.1:${BUCKET_PORT}" /bin/cladefsctl format-bucket "s3://${BUCKET_NAME}" --endpoint "http://${BUCKET_IP}:${BUCKET_PORT}" 2>&1)
+    echo "BUCKET_FORMATTED_V14=$FMT_OUT"
     kill "$INIT_S3_PID" 2>/dev/null || true
     wait "$INIT_S3_PID" 2>/dev/null || true
+    trap - EXIT
     touch /data/s3/.v14-seeded
     sync
 fi
-
 set -- --listen "0.0.0.0:${BUCKET_PORT}" --data-dir /data/s3 --bucket "$BUCKET_NAME"
 for EXTRA in ${EXTRA_BUCKETS:-}; do
     set -- "$@" --bucket "$EXTRA"
@@ -57,11 +54,11 @@ done
 if [ "${S3_FAULTS:-1}" = "1" ]; then
     set -- "$@" --faults
 fi
-/bin/cladefs-rewind-s3 "$@" > "$LOG_FILE" 2>&1 < /dev/null &
+/bin/cladefs-falsim-s3 "$@" > "$LOG_FILE" 2>&1 < /dev/null &
 S3_PID=$!
 
 # Wait for S3 server readiness and ensure the S3 bucket exists.
-/bin/cladefs-rewind-driver s3-init \
+/bin/cladefs-falsim-driver s3-init \
     "${BUCKET_IP}:${BUCKET_PORT}" \
     "$BUCKET_NAME" \
     "$AWS_ACCESS_KEY_ID" \
@@ -70,7 +67,7 @@ S3_PID=$!
 
 # Optional chaos-agent on bucket node (for pre-MAC S3 object tamper nemesis).
 if [ "${BUCKET_AGENT:-0}" = "1" ]; then
-    /bin/cladefs-rewind-driver chaos-agent 0.0.0.0:9100 > /tmp/s3-logs/bucket-agent.log 2>&1 < /dev/null &
+    /bin/cladefs-falsim-driver chaos-agent 0.0.0.0:9100 > /tmp/s3-logs/bucket-agent.log 2>&1 < /dev/null &
 fi
 
 # Format bucket on first boot unless this is a secondary bucket node registered by primary.
@@ -83,7 +80,7 @@ if [ "${BUCKET_ROLE:-primary}" = "primary" ]; then
 
     # Optional extra buckets on the same S3 server.
     for EXTRA in ${EXTRA_BUCKETS:-}; do
-        /bin/cladefs-rewind-driver s3-init \
+        /bin/cladefs-falsim-driver s3-init \
             "${BUCKET_IP}:${BUCKET_PORT}" \
             "$EXTRA" \
             "$AWS_ACCESS_KEY_ID" \
@@ -100,7 +97,7 @@ if [ "${BUCKET_ROLE:-primary}" = "primary" ]; then
     if [ -n "${REMOTE_BUCKET_SPEC:-}" ]; then
         RNAME="${REMOTE_BUCKET_SPEC%%@*}"
         RADDR="${REMOTE_BUCKET_SPEC#*@}"
-        /bin/cladefs-rewind-driver s3-init \
+        /bin/cladefs-falsim-driver s3-init \
             "$RADDR" \
             "$RNAME" \
             "$AWS_ACCESS_KEY_ID" \

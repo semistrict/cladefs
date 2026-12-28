@@ -29,7 +29,7 @@ macro_rules! failpoint {
         fail::fail_point!($name, |_| Err($crate::Error::Read(format!("failpoint {}", $name))));
         #[cfg(all(
             feature = "full",
-            rewind_cov,
+            falsim_cov,
             target_os = "linux",
             not(any(test, feature = "testing"))
         ))]

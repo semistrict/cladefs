@@ -4,15 +4,15 @@
 # found in the LICENSE file.
 #
 # Falsim coverage-guided exploration of cladefs on a Linux x86_64 KVM host: the nightly hotbed
-# schedule `rewind-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
+# schedule `falsim-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
 # reuses) Falsim and its guest kernel and initrd, builds the cladefs rootfs
-# (tools/rewind/build_rootfs.sh), runs tools/rewind/explore.py once a suite, prints a summary, and
+# (tools/falsim/build_rootfs.sh), runs tools/falsim/explore.py once a suite, prints a summary, and
 # exits non-zero when any suite failed, found a failure, or explored nothing (no branch passed, none
 # of cladefsd's probes reached, no BUGGIFY site drawn).
 #
 # Usage:
-#   tools/rewind/run_kvm_explore.sh
-#   EXPLORE_SUITES="full_chaos same_path_crash" EXPLORE_BUDGET_S=60 tools/rewind/run_kvm_explore.sh
+#   tools/falsim/run_kvm_explore.sh
+#   EXPLORE_SUITES="full_chaos same_path_crash" EXPLORE_BUDGET_S=60 tools/falsim/run_kvm_explore.sh
 #
 # Environment:
 #   FALSIM_CACHE_DIR   Falsim checkout, with its binary and guest cached in it
@@ -23,7 +23,7 @@
 #   FALSIM_KERNEL      a guest kernel to use instead of building one (with FALSIM_INITRD)
 #   FALSIM_INITRD      a guest initrd to use instead of building one (with FALSIM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image (default 0)
-#   SANCOV             1 for the SanCov rootfs (--config=rewind-sancov-x86_64; default 0)
+#   SANCOV             1 for the SanCov rootfs (--config=falsim-sancov-x86_64; default 0)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six, and
 #                      vm_crash, which boots cladefs's own Firecracker and guest kernel)
 #   EXPLORE_BUDGET_S   each suite's --time-budget-s: when it stops starting branches (default 600)
@@ -50,9 +50,9 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-# semistrict/falsim main as of 2026-12-25, the Falsim this exploration last ran against. Falsim is
-# RewindVM's hard fork and successor (semistrict/rewindvm is archived), named Falsum until that day.
-PINNED_FALSIM_REV=26804dd63ca4b4740794f847e18e3cab804b80c4
+# semistrict/falsim main as of 2026-12-28 (Linux 7.4 guest kernel, 43-bit fixed CPU model, THP on
+# x86 nodes, SMP inner CPU bringup, virtio-pmem /dev/falsim-sdk, keyframe & disk-I/O fixes).
+PINNED_FALSIM_REV=6d43497a9f06bc5f0e935acaaacd9b02fd39ba15
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
@@ -60,8 +60,36 @@ FALSIM_REV="${FALSIM_REV:-$PINNED_FALSIM_REV}"
 FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
+EXPLORE_RUN_ALL="${EXPLORE_RUN_ALL:-1}"
+EXPLORE_MAX_GROUPS="${EXPLORE_MAX_GROUPS:-8}"
+EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
+EXPLORE_MINIMIZE_BUDGET_MS="${EXPLORE_MINIMIZE_BUDGET_MS:-90000}"
+EXPLORE_EDGE_PAUSE_PPM="${EXPLORE_EDGE_PAUSE_PPM:-1000}"
+# Default 0: Falsim's disk io_error_ppm also injects EIO into falsim-init's mount(/dev/vda) on
+# post-crash reboot (exiting 127 before cladefsd starts). Crash partial-flush/torn-write faults
+# remain enabled via disk_faults=True, and cladefsd injects EIO via falsim_faults.rs.
+EXPLORE_IO_ERROR_PPM="${EXPLORE_IO_ERROR_PPM:-0}"
 
-EXPLORE_SUITES="${EXPLORE_SUITES:-online_sweep full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash}"
+CORE_SUITES="online_sweep full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash vm_handover"
+EXTRA_SUITES="pressure_reclaim_gc mixed ephemeral memory fencing deep multibucket stream_block import_fuzz storage_chaos uffd_memory fdisk_window hostile_fuzz security_drain crash_emfile fdisk_race tamper_fuzz two_bucket_outage toml_jbod warm_hydrator kms_rotate lifecycle_acl"
+
+# Default nightly set: the core suites plus a day-of-week rotating slice (4 suites/night) of the
+# 22 extra suites so every suite in explore.py runs every week. Pass EXPLORE_SUITES=all or =extra
+# to run every suite in one invocation.
+if [ -z "${EXPLORE_SUITES:-}" ] || [ "${EXPLORE_SUITES:-}" = "nightly" ]; then
+    read -r -a _EXTRA_ARR <<< "$EXTRA_SUITES"
+    _DOW=$(( $(date -u +%j | sed 's/^0*//') % 6 ))
+    _SLICE=""
+    for _i in 0 1 2 3; do
+        _idx=$(( (_DOW * 4 + _i) % ${#_EXTRA_ARR[@]} ))
+        _SLICE="$_SLICE ${_EXTRA_ARR[$_idx]}"
+    done
+    EXPLORE_SUITES="$CORE_SUITES$_SLICE"
+elif [ "$EXPLORE_SUITES" = "all" ]; then
+    EXPLORE_SUITES="$CORE_SUITES $EXTRA_SUITES"
+elif [ "$EXPLORE_SUITES" = "extra" ]; then
+    EXPLORE_SUITES="$EXTRA_SUITES"
+fi
 read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXPLORE_BUDGET_S="${EXPLORE_BUDGET_S:-600}"
 EXPLORE_BRANCHES="${EXPLORE_BRANCHES:-2000}"
@@ -123,17 +151,18 @@ else
         fi
         sudo mkdir -p /nix/var/nix /nix/store
         sudo chown -R "$(id -u):$(id -g)" /nix
-        # No binary cache but Nix's own, whatever the host's nix.conf names: the guest kernel is
-        # compiled here, from the pinned source.
+        # Use Nix's cache and Falsim's public Cachix cache (where Falsim CI pushes main's
+        # prebuilt guest kernel and initramfs) so cold runs download instead of compiling Linux.
         export NIX_CONFIG='extra-experimental-features = nix-command flakes
 sandbox = false
-substituters = https://cache.nixos.org'
+substituters = https://cache.nixos.org https://falsim.cachix.org
+extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs='
         echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
         mkdir -p "$GUEST_DIR"
         (
             cd "$FALSIM_REPO"
-            nix build .#kernel -o "$GUEST_DIR/kernel-out"
-            nix build .#initrd -o "$GUEST_DIR/initrd-out"
+            nix build --no-write-lock-file .#kernel -o "$GUEST_DIR/kernel-out"
+            nix build --no-write-lock-file .#initrd -o "$GUEST_DIR/initrd-out"
         )
         first_file() {
             local dir="$1" pat
@@ -177,12 +206,12 @@ else
 fi
 
 # 4. The cladefs rootfs.
-ARTIFACTS_DIR="$REPO_ROOT/target/rewind-artifacts"
+ARTIFACTS_DIR="$REPO_ROOT/target/falsim-artifacts"
 if [ "$SANCOV" = 1 ]; then
     ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.erofs"
     VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
 else
-    ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-rewind-x86_64.erofs"
+    ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-falsim-x86_64.erofs"
     VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-x86_64.erofs"
 fi
 # The vm_* suites boot cladefs's own Firecracker and guest kernel, from an image that holds them.
@@ -192,15 +221,19 @@ for suite in "${SUITES[@]}"; do
 done
 if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ] || { [ "$VM" = 1 ] && [ ! -f "$VM_ROOTFS" ]; }; then
     VM="$VM" SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
-        "$REPO_ROOT/tools/rewind/build_rootfs.sh"
+        "$REPO_ROOT/tools/falsim/build_rootfs.sh"
 else
     echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
 fi
 
 # 5. Each suite, its report kept. Falsim's explore sometimes never returns (board 17626): a
-# suite gets its budget, one branch's wall timeout beyond it, and a margin, then its whole process
-# group (the SDK, its server, the workers) is killed and the suite counted HUNG.
-SUITE_LIMIT_S=$(( EXPLORE_BUDGET_S + EXPLORE_WALL_TIMEOUT_S + 180 ))
+# suite gets its budget, bounded minimization budget, one branch's wall timeout, and a margin,
+# then its whole process group (the SDK, its server, the workers) is killed and counted HUNG.
+MINIMIZE_LIMIT_S=0
+if [ "$EXPLORE_MINIMIZE" = "1" ]; then
+    MINIMIZE_LIMIT_S=$(( (EXPLORE_MINIMIZE_BUDGET_MS + 999) / 1000 ))
+fi
+SUITE_LIMIT_S=$(( EXPLORE_BUDGET_S + MINIMIZE_LIMIT_S + EXPLORE_WALL_TIMEOUT_S + 180 ))
 # setsid takes a suite out of this script's process group, so an interrupt (a terminal's Ctrl-C)
 # would not reach it: whatever ends this script ends the running suite and its watchdog too.
 BOUNDED_GROUPS=""
@@ -243,14 +276,40 @@ EXTRA_ARGS=()
 SUITE_RESULTS=()
 for suite in "${SUITES[@]}"; do
     REPORT_PATH="$ARTIFACTS_DIR/kvm-${suite}-report.json"
-    rm -f "$REPORT_PATH"
+    REPORT_HTML="$ARTIFACTS_DIR/kvm-${suite}-report.html"
+    REPRO_PATH="$ARTIFACTS_DIR/kvm-${suite}-repro.json"
+    rm -f "$REPORT_PATH" "$REPORT_HTML" "$REPRO_PATH"
     SUITE_ROOTFS="$ROOTFS"
     SUITE_JOBS="$EXPLORE_JOBS"
-    case "$suite" in vm_*) SUITE_ROOTFS="$VM_ROOTFS"; SUITE_JOBS="$EXPLORE_VM_JOBS" ;; esac
+    SUITE_FLAGS=()
+    if [ "$EXPLORE_RUN_ALL" = "1" ]; then
+        SUITE_FLAGS+=(--run-all --max-failure-groups "$EXPLORE_MAX_GROUPS")
+    else
+        SUITE_FLAGS+=(--no-run-all)
+    fi
+    if [ "$EXPLORE_MINIMIZE" = "1" ]; then
+        SUITE_FLAGS+=(--minimize --minimize-budget-ms "$EXPLORE_MINIMIZE_BUDGET_MS")
+    fi
+    if [ "$SANCOV" = "1" ]; then
+        SUITE_FLAGS+=(--sancov-nodes services --edge-buckets afl)
+    fi
+    case "$suite" in
+        vm_*)
+            SUITE_ROOTFS="$VM_ROOTFS"
+            SUITE_JOBS="$EXPLORE_VM_JOBS"
+            ;;
+        *)
+            SUITE_FLAGS+=(
+                --edge-pause-ppm "$EXPLORE_EDGE_PAUSE_PPM"
+                --edge-pause-mode adaptive
+                --io-error-ppm "$EXPLORE_IO_ERROR_PPM"
+            )
+            ;;
+    esac
     echo ""
     echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${SUITE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
     set +e
-    bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/rewind/explore.py" \
+    bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/falsim/explore.py" \
         --suite "$suite" \
         --falsim-bin "$FALSIM_BIN" \
         --kernel "$FALSIM_KERNEL" \
@@ -261,6 +320,9 @@ for suite in "${SUITES[@]}"; do
         --jobs "$SUITE_JOBS" \
         --wall-timeout-s "$EXPLORE_WALL_TIMEOUT_S" \
         --report-out "$REPORT_PATH" \
+        --report-html "$REPORT_HTML" \
+        --repro-out "$REPRO_PATH" \
+        "${SUITE_FLAGS[@]}" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     RC=$?
     set -e

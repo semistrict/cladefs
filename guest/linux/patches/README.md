@@ -9,7 +9,7 @@ The apply order is duplicated in two places and checked against this table by `s
 
 ## Origins
 
-- **`project`** — cladefs-specific kernel subsystems (`virtio_extent`).
+- **`project`** — cladefs-specific kernel subsystems (`virtio_extent`) and simulation patches (Falsim).
 - **`cladefs-generic`** — generic Linux kernel fixes written by cladefs; not yet upstream.
 - **`upstream`** — backports of commits already in mainline Linux (and/or 6.18 stable), carried only until the pinned Amazon Linux release includes them.
 
@@ -25,6 +25,7 @@ The apply order is duplicated in two places and checked against this table by `s
 | `0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch` | `cladefs-generic` | board 19678; upstream lore v3 `Reviewed-by: Jan Kara` (dropped from `mm-new` as `[to-be-updated]`, not yet in mainline or 6.18 stable) | Uses `READ_ONCE(mapping->nrpages)` in `mapping_needs_writeback()` and annotates its two lockless hint callers (`filemap_write_and_wait_range()`, `file_write_and_wait_range()`) with `data_race()` so KCSAN does not flag benign races with `xa_lock`-protected updates such as `fs/dax.c:grab_mapping_entry()`. Drop once upstream and in the base kernel. |
 | `0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch` | `upstream` | board 20298; mainline `3f60efd65412` (7.1), not in 6.18 stable | Zeroes the rest of a file's last block before a DAX `write(2)` that starts past its end: a store through a mapping past the end of the file, in that block, otherwise became the file's data (generic/363, generic/794). The DAX path alone, as 6.18's buffered writes zero it already. Drop once the base kernel has it (7.1 or later, or a 6.18 that took it). |
 | `0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch` | `cladefs-generic` | board 20298; not yet sent, mainline 7.4 lacks it | Zeroes the rest of a file's last block before `FALLOC_FL_COLLAPSE_RANGE` and `FALLOC_FL_INSERT_RANGE` move it, on a DAX file, which has no writeback to do so: a store through a mapping past the end of the file, in that block, otherwise moved along and showed in every mapping made since (generic/363). Drop once upstream and in the base kernel. |
+| `0030-x86-fpu-mark-x87-and-sse-in-use-for-falsim.patch` | `project` | board 20363; `semistrict/falsim` `guest/linux/falsim-xstate.patch` | Marks x87 and SSE as in use in `init_fpstate` and in every `os_xsave()` call, filling in their init values when omitted, so cladefs VMs inside Falsim replay identically on Intel hosts where `XINUSE` can differ across runs and core types. |
 
 ## What tests them
 

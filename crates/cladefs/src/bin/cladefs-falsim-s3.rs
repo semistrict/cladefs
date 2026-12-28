@@ -10,7 +10,7 @@
 //!   run in small memory and survive crashes & Falsim `DiskFaults` cleanly.
 //! - Reloads persisted buckets and objects from `--data-dir` on startup.
 //! - Implements the exact path-style S3 subset `cladefs` (`object_store`) and
-//!   `cladefs-rewind-driver s3-init` use: `PUT`/`HEAD` bucket, `PUT`/`GET`/`HEAD`/`DELETE`
+//!   `cladefs-falsim-driver s3-init` use: `PUT`/`HEAD` bucket, `PUT`/`GET`/`HEAD`/`DELETE`
 //!   object (including `If-None-Match`, `If-Match`, `Range`, `x-amz-write-offset-bytes`),
 //!   `POST /<bucket>[/<subpath>]?delete` (`DeleteObjects`), and `GET /<bucket>?list-type=2` (with `prefix`,
 //!   `delimiter`, `continuation-token`, `start-after`, `max-keys`, `encoding-type=url`).
@@ -56,7 +56,7 @@ mod imp {
     }
 
     fn usage() -> &'static str {
-        "usage: cladefs-rewind-s3 [--listen ADDR] [--data-dir PATH] [--bucket NAME]... [--faults]"
+        "usage: cladefs-falsim-s3 [--listen ADDR] [--data-dir PATH] [--bucket NAME]... [--faults]"
     }
 
     fn parse_args() -> Result<Config> {
@@ -216,7 +216,7 @@ mod imp {
                         }
                         Err(err) => {
                             eprintln!(
-                                "cladefs-rewind-s3: skipping corrupt object {}: {err:#}",
+                                "cladefs-falsim-s3: skipping corrupt object {}: {err:#}",
                                 obj_path.display()
                             );
                         }
@@ -297,7 +297,7 @@ mod imp {
             Ok(Err(err)) => err.to_string(),
             Err(err) => err.to_string(),
         };
-        eprintln!("cladefs-rewind-s3: removing {what}: {err}");
+        eprintln!("cladefs-falsim-s3: removing {what}: {err}");
         Some(HttpResponse::xml_error(500, "InternalError", "disk delete failed", false))
     }
 
@@ -1621,11 +1621,11 @@ mod imp {
         let data_offset = match persist_res {
             Ok(Ok(off)) => off,
             Ok(Err(err)) => {
-                eprintln!("cladefs-rewind-s3: persist error for {bucket}/{key}: {err}");
+                eprintln!("cladefs-falsim-s3: persist error for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "disk persist failed", false);
             }
             Err(err) => {
-                eprintln!("cladefs-rewind-s3: persist task for {bucket}/{key}: {err}");
+                eprintln!("cladefs-falsim-s3: persist task for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "persist task failed", false);
             }
         };
@@ -1701,7 +1701,7 @@ mod imp {
                     Ok(f) => Some(f),
                     Err(err) => {
                         eprintln!(
-                            "cladefs-rewind-s3: open error for {}: {err}",
+                            "cladefs-falsim-s3: open error for {}: {err}",
                             meta.file_path.display()
                         );
                         return HttpResponse::xml_error(
@@ -1778,11 +1778,11 @@ mod imp {
         let body = match read_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(err)) => {
-                eprintln!("cladefs-rewind-s3: read error for {bucket}/{key}: {err}");
+                eprintln!("cladefs-falsim-s3: read error for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "disk read failed", false);
             }
             Err(err) => {
-                eprintln!("cladefs-rewind-s3: read task for {bucket}/{key}: {err}");
+                eprintln!("cladefs-falsim-s3: read task for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "read task failed", false);
             }
         };
@@ -1951,7 +1951,7 @@ mod imp {
                 store.buckets.values().map(|b| b.objects.len()).sum()
             };
             eprintln!(
-                "cladefs-rewind-s3 ready listen={addr} data_dir={} buckets={bucket_names:?} \
+                "cladefs-falsim-s3 ready listen={addr} data_dir={} buckets={bucket_names:?} \
                  reloaded_objects={total_objects} faults={}",
                 cfg.data_dir.display(),
                 cfg.faults
@@ -1963,7 +1963,7 @@ mod imp {
                         tokio::spawn(serve_connection(stream, st));
                     }
                     Err(err) => {
-                        eprintln!("cladefs-rewind-s3: accept error: {err}");
+                        eprintln!("cladefs-falsim-s3: accept error: {err}");
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
@@ -1979,6 +1979,6 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(madsim)]
 fn main() {
-    eprintln!("cladefs-rewind-s3 does not run under madsim");
+    eprintln!("cladefs-falsim-s3 does not run under madsim");
     std::process::exit(1);
 }

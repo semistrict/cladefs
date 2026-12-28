@@ -37,15 +37,15 @@ def with_madsim_tokio(base_aliases = None):
         merged.update(base_aliases)
     return merged
 
-_REWIND_PROBES_FLAGS = select({
-    "//tools/bazel:rewind_cov_enabled": [
-        "--cfg=rewind_cov",
+_FALSIM_PROBES_FLAGS = select({
+    "//tools/bazel:falsim_cov_enabled": [
+        "--cfg=falsim_cov",
     ],
     "//conditions:default": [],
 })
 
-_REWIND_SANCOV_FLAGS = select({
-    "//tools/bazel:rewind_sancov_enabled": [
+_FALSIM_SANCOV_FLAGS = select({
+    "//tools/bazel:falsim_sancov_enabled": [
         "-Cpasses=sancov-module",
         "-Cllvm-args=-sanitizer-coverage-level=3",
         "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
@@ -85,15 +85,15 @@ _FUZZ_SANCOV_FLAGS = select({
     "//conditions:default": [],
 })
 
-# Link every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, rewind, rewind-sancov)
+# Link every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, falsim, falsim-sancov)
 # with the hermetic lld bundled inside Bazel's rules_rust toolchain (gcc-ld/ld.lld).
 # Why lld everywhere on Linux (instead of GNU ld.bfd or mold):
 #   - GNU ld.bfd is single-threaded and takes >60s and 2-3 GiB private RSS on large Rust links
 #     (board 16820), OOM-killing constrained hosts.
-#   - mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
-#     (tools/bazel/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
+#   - mold does not support SECTIONS linker scripts, which --config=falsim-sancov requires
+#     (tools/bazel/falsim-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
 #   - lld is fast, supports both glibc and static musl cross-links (x86_64 and aarch64), supports
-#     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build.rs),
+#     falsim-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build.rs),
 #     and ships hermetically inside @rules_rust (works on Linux x86_64/aarch64, REAPI workers,
 #     and macOS -> Linux musl cross-builds without host lld).
 # macOS targets stay on Apple ld.
@@ -102,17 +102,17 @@ LINUX_LLD_LINK_DEPS = select({
     "//conditions:default": [],
 })
 
-_REWIND_COV_LIB_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS
+_FALSIM_COV_LIB_FLAGS = _FALSIM_PROBES_FLAGS + _FALSIM_SANCOV_FLAGS
 
-_REWIND_COV_BIN_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
-    "//tools/bazel:rewind_sancov_enabled": [
-        "-Clink-arg=-Wl,-T,$(location //tools/bazel:rewind-cov.ld)",
+_FALSIM_COV_BIN_FLAGS = _FALSIM_PROBES_FLAGS + _FALSIM_SANCOV_FLAGS + select({
+    "//tools/bazel:falsim_sancov_enabled": [
+        "-Clink-arg=-Wl,-T,$(location //tools/bazel:falsim-cov.ld)",
     ],
     "//conditions:default": [],
 })
 
-_REWIND_COV_BIN_DATA = select({
-    "//tools/bazel:rewind_sancov_enabled": ["//tools/bazel:rewind-cov.ld"],
+_FALSIM_COV_BIN_DATA = select({
+    "//tools/bazel:falsim_sancov_enabled": ["//tools/bazel:falsim-cov.ld"],
     "//conditions:default": [],
 })
 
@@ -133,7 +133,7 @@ def cladefs_rust_library(
     if rustc_env:
         merged_rustc_env.update(rustc_env)
     fuzz_flags = _FUZZ_SANCOV_FLAGS if sancov else _FUZZ_CFG_FLAGS
-    cov_flags = _REWIND_COV_LIB_FLAGS + fuzz_flags
+    cov_flags = _FALSIM_COV_LIB_FLAGS + fuzz_flags
     merged_rustc_flags = (rustc_flags + cov_flags) if rustc_flags != None else cov_flags
     if sancov:
         if link_deps == None:
@@ -175,8 +175,8 @@ def cladefs_rust_binary(
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
-    merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
-    merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
+    merged_rustc_flags = (rustc_flags + _FALSIM_COV_BIN_FLAGS) if rustc_flags != None else _FALSIM_COV_BIN_FLAGS
+    merged_compile_data = (compile_data + _FALSIM_COV_BIN_DATA) if compile_data != None else _FALSIM_COV_BIN_DATA
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
     if hvf_entitlement:
         unsigned_name = name + "_unsigned"
@@ -240,8 +240,8 @@ def cladefs_rust_shared_library(
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
-    merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
-    merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
+    merged_rustc_flags = (rustc_flags + _FALSIM_COV_BIN_FLAGS) if rustc_flags != None else _FALSIM_COV_BIN_FLAGS
+    merged_compile_data = (compile_data + _FALSIM_COV_BIN_DATA) if compile_data != None else _FALSIM_COV_BIN_DATA
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
     rust_shared_library(
         name = name,

@@ -51,9 +51,9 @@ id = "disk-0"
 path = "/data/cells"
 TOML
 /bin/cladefsctl format-bucket file:///data/bucket
-# No injected failures, only timing: a disk that failed a commit may lose others it had acknowledged,
-# which cladefs-vm-crash takes for a loss.
-CLADEFS_REWIND_NO_FAILURES=1 /bin/cladefsd --config /tmp/cladefsd.toml > /tmp/logs/cladefsd.log 2>&1 < /dev/null &
+# Run cladefsd with injected failures enabled (board #19967): cladefs-vm-crash detects when a
+# round's disk failed and checks that the disk holds a valid ordered prefix of acknowledged steps.
+/bin/cladefsd --config /tmp/cladefsd.toml > /tmp/logs/cladefsd.log 2>&1 < /dev/null &
 DAEMON=$!
 tries=0
 until /bin/cladefsctl --socket /run/cladefsd/control.sock cells > /dev/null 2>&1; do
@@ -65,9 +65,10 @@ done
 
 rc=0
 # Edge coverage is the daemon's, not the harness's; its probes count all the same.
-CLADEFS_REWIND_NO_SANCOV=1 /bin/cladefs-vm-crash host \
+CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash host \
     /run/cladefsd/control.sock /run/cladefsd/vms.sock /vm /run/vm \
-    --rounds "${VM_ROUNDS:-3}" --steps "${VM_STEPS:-24}" || rc=$?
+    --rounds "${VM_ROUNDS:-3}" --steps "${VM_STEPS:-24}" \
+    --vcpus "${VM_VCPUS:-2}" --daemon-log /tmp/logs/cladefsd.log || rc=$?
 [ "$rc" = 0 ] || tail -n 40 /run/vm/firecracker.log /tmp/logs/cladefsd.log >&2
 if grep -qE "panicked at|BUGGIFY VIOLATION" /tmp/logs/cladefsd.log; then
     fail cladefsd_panic "$(grep -m1 -E 'panicked at|BUGGIFY VIOLATION' /tmp/logs/cladefsd.log)"

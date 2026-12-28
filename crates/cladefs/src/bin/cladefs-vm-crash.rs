@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Kills real VMs in the midst of their writes, inside Falsim (tools/rewind, suite `vm_crash`):
+//! Kills real VMs in the midst of their writes, inside Falsim (tools/falsim, suite `vm_crash`):
 //! cladefs's Firecracker on a node with nested KVM, booting cladefs's guest kernel, whose
 //! `virtio_extent` driver serves ext4 with `dax=always` from a disk cell's DAX window.
 //!
@@ -147,8 +147,12 @@ mod says {
     pub const MOUNTING: &str = "VM MOUNTING";
     /// The disk holds what it must.
     pub const CHECKED: &str = "VM CHECKED";
+    /// `K`: when `may_lose=1`, the highest ordered step `k <= durable` the disk matched.
+    pub const CHECKED_AT: &str = "VM CHECKED_AT ";
     /// `STEP`: a step is durable.
     pub const DURABLE: &str = "VM DURABLE ";
+    /// The disk failed with EIO/EROFS (an expected consequence of an injected daemon/upload fault).
+    pub const DISK_FAILED: &str = "VM DISK_FAILED ";
     /// It came to all the steps it was asked for, and waits to be killed.
     pub const IDLE: &str = "VM IDLE";
     /// Something Falsim's explorer is to count as reached.
@@ -181,6 +185,12 @@ mod guest {
         durable: u64,
         /// The steps to take now.
         steps: u64,
+        /// Whether the previous round's disk failed (`1`), allowing an ordered prefix `k <= durable`.
+        may_lose: bool,
+        /// Whether the host attached `/dev/falsim-sdk` as a virtio-pmem device (`1`).
+        has_sdk: bool,
+        /// Reboot cleanly once `steps` complete instead of sleeping to be killed.
+        exit_after: bool,
     }
 
     /// Says `line` on the serial console, which has left the VM once this returns.
@@ -198,14 +208,62 @@ mod guest {
 
     fn mount(source: &str, target: &str, kind: &str, options: &str) -> Result<()> {
         std::fs::create_dir_all(target)?;
-        let [source, target, kind, options] =
+        let [source_c, target_c, kind_c, options_c] =
             [source, target, kind, options].map(|text| CString::new(text).expect("no NUL"));
         // SAFETY: NUL-terminated strings, alive for the call.
         let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), kind.as_ptr(), 0, options.as_ptr().cast())
+            libc::mount(
+                source_c.as_ptr(),
+                target_c.as_ptr(),
+                kind_c.as_ptr(),
+                0,
+                options_c.as_ptr().cast(),
+            )
         };
-        ensure!(ret == 0, last_error(&format!("mount({target:?})")));
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("mount({source:?} -> {target:?})"));
+        }
         Ok(())
+    }
+
+    fn is_disk_io_error(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                .is_some_and(|code| code == libc::EIO || code == libc::EROFS)
+        })
+    }
+
+    /// Mounts Falsim's virtio-pmem SDK image (`/dev/falsim-sdk`) at `/falsim` with DAX so
+    /// `bucket_cell::buggify` writes probes and assertions directly into the outer node's region.
+    /// Skips the 128 MiB `disk` pmem device (`262144` sectors) so the guest disk is never touched.
+    fn mount_falsim_sdk(has_sdk: bool) {
+        const DISK_SECTORS: u64 = (128 << 20) / 512;
+        if !has_sdk {
+            return;
+        }
+        for idx in 0..8 {
+            let sys_size = format!("/sys/block/pmem{idx}/size");
+            let Ok(text) = std::fs::read_to_string(&sys_size) else { continue };
+            let Ok(sectors) = text.trim().parse::<u64>() else { continue };
+            if sectors == 0 || sectors == DISK_SECTORS {
+                continue;
+            }
+            let dev = format!("/dev/pmem{idx}");
+            if mount(&dev, "/falsim", "ext4", "dax").is_ok() {
+                if Path::new("/falsim/cov").exists() && Path::new("/falsim/mark").exists() {
+                    bucket_cell::buggify::probe("vm_crash_guest_sdk_mounted");
+                    return;
+                }
+                let target = CString::new("/falsim").expect("no NUL");
+                // SAFETY: valid NUL-terminated mountpoint path.
+                unsafe {
+                    libc::umount2(target.as_ptr(), 0);
+                }
+            }
+        }
     }
 
     fn given() -> Result<Given> {
@@ -214,11 +272,21 @@ mod guest {
             let found = line.split_whitespace().find_map(|word| word.strip_prefix(name));
             found.with_context(|| format!("no {name} in {line:?}"))?.parse().context(line.clone())
         };
+        let opt_value = |name: &str| -> Result<u64> {
+            let Some(found) = line.split_whitespace().find_map(|word| word.strip_prefix(name))
+            else {
+                return Ok(0);
+            };
+            found.parse().context(line.clone())
+        };
         Ok(Given {
             format: value("vm_crash.format=")?,
             seed: value("vm_crash.seed=")?,
             durable: value("vm_crash.durable=")?,
             steps: value("vm_crash.steps=")?,
+            may_lose: opt_value("vm_crash.may_lose=")? != 0,
+            has_sdk: opt_value("vm_crash.has_sdk=")? != 0,
+            exit_after: opt_value("vm_crash.exit_after=")? != 0,
         })
     }
 
@@ -268,22 +336,22 @@ mod guest {
         sync_directory()
     }
 
-    /// Checks every file against the steps the host heard of, allowing for the one that may have
-    /// been under way after them.
-    fn check(given: &Given) -> Result<()> {
-        let last = model::last_steps(given.seed, given.durable);
-        let next = given.durable + 1;
-        let Step { file: at, first, pages, how } = model::step(given.seed, next);
+    /// Checks already-read `files` against step `k`, allowing for step `k + 1` in flight.
+    fn check_at(
+        files: &[Vec<u8>],
+        seed: u64,
+        k: u64,
+    ) -> Result<Option<(How, &'static str)>, String> {
+        let last = model::last_steps(seed, k);
+        let next = k + 1;
+        let Step { file: at, first, pages, how } = model::step(seed, next);
         let mut reached = Vec::new();
-        for file in 0..FILES {
-            let held = std::fs::read(path(file)).with_context(|| format!("reading file {file}"))?;
-            ensure!(held.len() == PAGES as usize * PAGE, "file {file} is {} bytes", held.len());
+        for (file, held) in files.iter().enumerate() {
+            let file_u64 = file as u64;
             for (page, got) in (0..PAGES).zip(held.chunks_exact(PAGE)) {
-                let number = last[file as usize][page as usize];
-                let maybe = file == at && (first..first + pages).contains(&page);
-                let found =
-                    model::check(got, given.seed, number, maybe.then_some(next), file, page)
-                        .map_err(anyhow::Error::msg)?;
+                let number = last[file][page as usize];
+                let maybe = file_u64 == at && (first..first + pages).contains(&page);
+                let found = model::check(got, seed, number, maybe.then_some(next), file_u64, page)?;
                 if maybe {
                     reached.push(found);
                 }
@@ -291,16 +359,10 @@ mod guest {
         }
         let all = |found| reached.iter().all(|is| *is == found);
         let (none, whole) = (all(Found::Before), all(Found::After));
-        ensure!(
-            how != How::Replace || none || whole,
-            "step {next} replaced a part of file {at}: {reached:?}"
-        );
-        if given.durable > 0 {
-            let how = match how {
-                How::Write => "write",
-                How::Map => "map",
-                How::Replace => "replace",
-            };
+        if how == How::Replace && !none && !whole {
+            return Err(format!("step {next} replaced a part of file {at}: {reached:?}"));
+        }
+        if k > 0 {
             let was = if none {
                 "lost"
             } else if whole {
@@ -308,9 +370,60 @@ mod guest {
             } else {
                 "partial"
             };
-            say(&format!("{}vm_crash_{how}_in_flight_{was}", says::PROBE))?;
+            Ok(Some((how, was)))
+        } else {
+            Ok(None)
         }
-        Ok(())
+    }
+
+    /// Checks every file against the steps the host heard of, allowing for the one that may have
+    /// been under way after them. When `given.may_lose` is set (the previous round's disk failed
+    /// under `FSYNC_LEVEL_ORDERED`), accepts any valid ordered prefix `k <= durable` (with `k + 1`
+    /// possibly in part) and returns `k`.
+    fn check(given: &Given) -> Result<u64> {
+        let mut files = Vec::with_capacity(FILES as usize);
+        for file in 0..FILES {
+            let held = std::fs::read(path(file)).with_context(|| format!("reading file {file}"))?;
+            ensure!(held.len() == PAGES as usize * PAGE, "file {file} is {} bytes", held.len());
+            files.push(held);
+        }
+        let report_in_flight = |info: Option<(How, &'static str)>| -> Result<()> {
+            if let Some((how, was)) = info {
+                let how = match how {
+                    How::Write => "write",
+                    How::Map => "map",
+                    How::Replace => "replace",
+                };
+                let probe = format!("vm_crash_{how}_in_flight_{was}");
+                bucket_cell::buggify::probe(&probe);
+                say(&format!("{}{probe}", says::PROBE))?;
+            }
+            Ok(())
+        };
+        match check_at(&files, given.seed, given.durable) {
+            Ok(info) => {
+                report_in_flight(info)?;
+                Ok(given.durable)
+            }
+            Err(exact_err) if !given.may_lose => Err(anyhow::Error::msg(exact_err)),
+            Err(exact_err) => {
+                for k in (0..given.durable).rev() {
+                    if let Ok(info) = check_at(&files, given.seed, k) {
+                        bucket_cell::buggify::probe("vm_crash_failed_disk_prefix");
+                        bucket_cell::buggify::probe("vm_crash_failed_disk_lost_ordered");
+                        say(&format!("{}vm_crash_failed_disk_prefix", says::PROBE))?;
+                        say(&format!("{}vm_crash_failed_disk_lost_ordered", says::PROBE))?;
+                        report_in_flight(info)?;
+                        return Ok(k);
+                    }
+                }
+                bail!(
+                    "failed disk held no valid ordered prefix 0..={} (at {}: {exact_err})",
+                    given.durable,
+                    given.durable
+                );
+            }
+        }
     }
 
     fn take(seed: u64, number: u64) -> Result<()> {
@@ -343,7 +456,12 @@ mod guest {
                     );
                     ensure!(mapped != libc::MAP_FAILED, last_error("mmap"));
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast(), len);
-                    ensure!(libc::msync(mapped, len, libc::MS_SYNC) == 0, last_error("msync"));
+                    if libc::msync(mapped, len, libc::MS_SYNC) != 0 {
+                        let err = std::io::Error::last_os_error();
+                        // Best-effort unmap while returning the msync error.
+                        let _ = libc::munmap(mapped, len);
+                        return Err(err).context("msync");
+                    }
                     ensure!(libc::munmap(mapped, len) == 0, last_error("munmap"));
                 }
             }
@@ -363,6 +481,7 @@ mod guest {
         mount("proc", "/proc", "proc", "")?;
         mount("sysfs", "/sys", "sysfs", "")?;
         let given = given()?;
+        mount_falsim_sdk(given.has_sdk);
         wait_for_disk()?;
         if given.format == 1 {
             format()?;
@@ -370,15 +489,26 @@ mod guest {
             say(says::MOUNTING)?;
             mount(DEVICE, MOUNT, "ext4", "dax=always")?;
         }
-        check(&given)?;
+        let checked_at = check(&given)?;
+        say(&format!("{}{checked_at}", says::CHECKED_AT))?;
         say(says::CHECKED)?;
         // The step under way when the last VM died comes first: taken anew, it is whole.
-        for number in given.durable + 1..=given.durable + given.steps {
-            take(given.seed, number).with_context(|| format!("step {number}"))?;
+        for number in checked_at + 1..=checked_at + given.steps {
+            if let Err(error) = take(given.seed, number).with_context(|| format!("step {number}")) {
+                if is_disk_io_error(&error) {
+                    bucket_cell::buggify::probe("vm_crash_guest_eio");
+                    say(&format!("{}vm_crash_guest_eio", says::PROBE))?;
+                    say(&format!("{}{error:#}", says::DISK_FAILED))?;
+                    // SAFETY: a plain system call.
+                    unsafe { libc::reboot(libc::RB_AUTOBOOT) };
+                    bail!(last_error("reboot"));
+                }
+                return Err(error);
+            }
             say(&format!("{}{number}", says::DURABLE))?;
         }
         say(says::IDLE)?;
-        if given.steps == 0 {
+        if given.steps == 0 || given.exit_after {
             // SAFETY: a plain system call.
             unsafe { libc::reboot(libc::RB_AUTOBOOT) };
             bail!(last_error("reboot"));
@@ -395,8 +525,16 @@ mod guest {
             eprintln!("{error:#}");
         }
         let Err(error) = run() else { unreachable!("it ends the VM, or waits") };
-        // A console that can't be written to has no reader to tell.
-        let _ = say(&format!("{}{error:#}", says::FAILED));
+        if is_disk_io_error(&error) {
+            bucket_cell::buggify::probe("vm_crash_guest_eio");
+            // A console that can't be written to has no reader to tell.
+            let _ = say(&format!("{}vm_crash_guest_eio", says::PROBE));
+            // A console that can't be written to has no reader to tell.
+            let _ = say(&format!("{}{error:#}", says::DISK_FAILED));
+        } else {
+            // A console that can't be written to has no reader to tell.
+            let _ = say(&format!("{}{error:#}", says::FAILED));
+        }
         // SAFETY: a plain system call.
         unsafe { libc::reboot(libc::RB_AUTOBOOT) };
         panic!("{}", last_error("reboot"));
@@ -431,6 +569,8 @@ mod host {
         work: PathBuf,
         rounds: u64,
         steps: u64,
+        vcpus: u64,
+        daemon_log: Option<PathBuf>,
     }
 
     impl Args {
@@ -438,20 +578,130 @@ mod host {
             let [control, vms, vm_dir, work, options @ ..] = given else {
                 bail!(
                     "usage: cladefs-vm-crash host CONTROL_SOCK VM_SOCK VM_DIR WORK_DIR \
-                     [--rounds N] [--steps N]"
+                     [--rounds N] [--steps N] [--vcpus N] [--daemon-log PATH]"
                 );
             };
             let [control, vms, vm_dir, work] = [control, vms, vm_dir, work].map(PathBuf::from);
-            let mut args = Self { control, vms, vm_dir, work, rounds: 3, steps: 24 };
+            let mut args = Self {
+                control,
+                vms,
+                vm_dir,
+                work,
+                rounds: 3,
+                steps: 24,
+                vcpus: 2,
+                daemon_log: None,
+            };
             for option in options.chunks(2) {
                 match option {
                     [name, value] if name == "--rounds" => args.rounds = value.parse()?,
                     [name, value] if name == "--steps" => args.steps = value.parse()?,
+                    [name, value] if name == "--vcpus" => args.vcpus = value.parse()?,
+                    [name, value] if name == "--daemon-log" => {
+                        args.daemon_log = Some(PathBuf::from(value));
+                    }
                     other => bail!("unexpected {other:?}"),
                 }
             }
             ensure!(args.rounds > 0 && args.steps > 0, "a round and a step at least");
+            ensure!(args.vcpus >= 1, "--vcpus must be >= 1");
             Ok(args)
+        }
+    }
+
+    pub struct RoundArgs {
+        control: PathBuf,
+        vms: PathBuf,
+        vm_dir: PathBuf,
+        work: PathBuf,
+        cell: cladefs::CellId,
+        seed: u64,
+        durable: u64,
+        steps: u64,
+        vcpus: u64,
+        format: bool,
+        kill: bool,
+        may_lose: bool,
+        daemon_log: Option<PathBuf>,
+    }
+
+    impl RoundArgs {
+        pub fn parse(given: &[String]) -> Result<Self> {
+            let [control, vms, vm_dir, work, options @ ..] = given else {
+                bail!(
+                    "usage: cladefs-vm-crash host-round CONTROL_SOCK VM_SOCK VM_DIR WORK_DIR \
+                     --cell T/ID --seed N --durable N --steps N [--vcpus N] [--format] [--kill] \
+                     [--may-lose] [--daemon-log PATH]"
+                );
+            };
+            let [control, vms, vm_dir, work] = [control, vms, vm_dir, work].map(PathBuf::from);
+            let mut cell: Option<cladefs::CellId> = None;
+            let mut seed = 0u64;
+            let mut durable = 0u64;
+            let mut steps = 0u64;
+            let mut vcpus = 2u64;
+            let mut format = false;
+            let mut kill = false;
+            let mut may_lose = false;
+            let mut daemon_log = None;
+            let mut i = 0;
+            while i < options.len() {
+                match options[i].as_str() {
+                    "--format" => {
+                        format = true;
+                        i += 1;
+                    }
+                    "--kill" => {
+                        kill = true;
+                        i += 1;
+                    }
+                    "--may-lose" => {
+                        may_lose = true;
+                        i += 1;
+                    }
+                    flag @ ("--cell" | "--seed" | "--durable" | "--steps" | "--vcpus"
+                    | "--daemon-log") => {
+                        let value = options
+                            .get(i + 1)
+                            .with_context(|| format!("missing value for {flag}"))?;
+                        match flag {
+                            "--cell" => {
+                                cell = Some(
+                                    value
+                                        .parse::<cladefs::CellId>()
+                                        .map_err(anyhow::Error::msg)
+                                        .with_context(|| format!("invalid cell {value:?}"))?,
+                                );
+                            }
+                            "--seed" => seed = value.parse()?,
+                            "--durable" => durable = value.parse()?,
+                            "--steps" => steps = value.parse()?,
+                            "--vcpus" => vcpus = value.parse()?,
+                            "--daemon-log" => daemon_log = Some(PathBuf::from(value)),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => bail!("unexpected flag {other:?}"),
+                }
+            }
+            let cell = cell.context("missing --cell TENANT/ID")?;
+            ensure!(vcpus >= 1, "--vcpus must be >= 1");
+            Ok(Self {
+                control,
+                vms,
+                vm_dir,
+                work,
+                cell,
+                seed,
+                durable,
+                steps,
+                vcpus,
+                format,
+                kill,
+                may_lose,
+                daemon_log,
+            })
         }
     }
 
@@ -511,8 +761,44 @@ mod host {
 
     type Client = proto::cladefsd_client::CladefsdClient<tonic::transport::Channel>;
 
+    const FALSIM_SDK_DEV: &str = "/dev/falsim-sdk";
+
+    fn has_falsim_sdk() -> bool {
+        Path::new(FALSIM_SDK_DEV).exists()
+    }
+
+    fn is_transient_boot_open_error(work: &Path) -> bool {
+        // Missing or unreadable firecracker.log simply means no retryable open error was logged.
+        let Ok(log) = std::fs::read_to_string(work.join("firecracker.log")) else {
+            return false;
+        };
+        log.contains("Cannot create extent-store device:")
+            && (log.contains("EIO") || log.contains("EAGAIN") || log.contains("EBUSY"))
+    }
+
+    fn log_len(path: Option<&Path>) -> u64 {
+        // The daemon log may not exist yet before the first write; 0 starts scanning from byte 0.
+        path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
+    }
+
+    fn daemon_log_saw_failure(path: Option<&Path>, from_offset: u64) -> bool {
+        let Some(path) = path else { return false };
+        let Ok(bytes) = std::fs::read(path) else { return false };
+        let start = (from_offset as usize).min(bytes.len());
+        let tail = String::from_utf8_lossy(&bytes[start..]);
+        tail.contains("cladefs: uploading cell ")
+            || tail.contains("making a cell's commits durable (halted/failed)")
+    }
+
+    struct BootSpec<'a> {
+        vms: &'a Path,
+        vm_dir: &'a Path,
+        work: &'a Path,
+        vcpus: u64,
+    }
+
     async fn boot(
-        args: &Args,
+        spec: &BootSpec<'_>,
         client: &mut Client,
         disk: cladefs::CellId,
         line: &str,
@@ -528,9 +814,9 @@ mod host {
             .context("creating the VM's memory cell")?
             .into_inner();
         let memory = cladefs::CellId { tenant: made.tenant, id: made.cell };
-        let backend = args.work.join("memory.sock");
-        let vsock = args.work.join("vsock");
-        let stream = args.work.join(format!("vsock_{STREAM_PORT}"));
+        let backend = spec.work.join("memory.sock");
+        let vsock = spec.work.join("vsock");
+        let stream = spec.work.join(format!("vsock_{STREAM_PORT}"));
         for stale in [&backend, &vsock, &stream] {
             match std::fs::remove_file(stale) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -550,38 +836,43 @@ mod host {
             })
             .await
             .context("serving the VM's memory")?;
-        // `reboot=t`, a triple fault: the vCPU leaves KVM, and its thread ends the VM. The i8042's
-        // reset (`reboot=k`) leaves that to another of Firecracker's threads, while the guest falls
-        // through to real mode and spins there, so that Falsim's clock stops (see `vcpu_count`).
+        let has_sdk = has_falsim_sdk();
+        let mut pmem = vec![serde_json::json!({ "id": "disk", "size_mib": DISK_BYTES >> 20 })];
+        if has_sdk {
+            pmem.push(serde_json::json!({ "id": "falsim", "path_on_host": FALSIM_SDK_DEV }));
+        }
+        // `reboot=t`, a triple fault: the vCPU leaves KVM, and its thread ends the VM.
+        // Falsim 5d089c0c makes an inner CPU that sends a SIPI wait until its target starts, so
+        // multi-vCPU Firecracker guests boot deterministically and exercise guest SMP races.
         let config = serde_json::json!({
             "boot-source": {
-                "kernel_image_path": args.vm_dir.join("vmlinux"),
-                "initrd_path": args.vm_dir.join("initrd"),
+                "kernel_image_path": spec.vm_dir.join("vmlinux"),
+                "initrd_path": spec.vm_dir.join("initrd"),
                 "boot_args": format!(
                     "console=ttyS0 loglevel=4 reboot=t panic=-1 8250.nr_uarts=1 i8042.noaux \
-                     i8042.nomux i8042.dumbkbd softlockup_panic=1 rdinit=/init {line}"
+                     i8042.nomux i8042.dumbkbd softlockup_panic=1 rdinit=/init \
+                     vm_crash.has_sdk={} {line}",
+                    u8::from(has_sdk),
                 ),
             },
-            // One vCPU: Falsim's clock moves when its node leaves for the host, which a vCPU spinning
-            // for another (to come up, to answer an IPI) never does, and the node hangs for good.
-            "machine-config": { "vcpu_count": 1, "mem_size_mib": MEMORY_BYTES >> 20 },
+            "machine-config": { "vcpu_count": spec.vcpus, "mem_size_mib": MEMORY_BYTES >> 20 },
             "drives": [],
             "memory-backend": { "backend_type": "Mappings", "backend_path": backend },
             "vsock": { "guest_cid": 3, "uds_path": vsock },
-            "pmem": [{ "id": "disk", "size_mib": DISK_BYTES >> 20 }],
+            "pmem": pmem,
             "cladefs": [{
                 "id": "disk",
                 "tag": "disk",
                 "path_on_host": disk.to_string(),
                 "capacity": DISK_BYTES,
-                "cladefsd_socket": args.vms,
+                "cladefsd_socket": spec.vms,
                 "disk": true,
                 "stream": { "port": STREAM_PORT, "listener": stream },
             }],
         });
-        let config_path = args.work.join("vm.json");
+        let config_path = spec.work.join("vm.json");
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
-        let log = args.work.join("firecracker.log");
+        let log = spec.work.join("firecracker.log");
         std::fs::File::create(&log)?;
         let mut process = Command::new("/bin/firecracker")
             .args(["--no-api", "--enable-pci", "--level", "Info", "--config-file"])
@@ -619,11 +910,20 @@ mod host {
         Ok(path.to_str().context("a path of UTF-8")?.to_owned())
     }
 
-    /// Follows a round's VM until it is killed, or ends of itself where `kill` is none: the steps
-    /// it said are durable, `durable` before it.
-    fn follow(vm: &mut Vm, durable: u64, kill: Option<KillAt>) -> Result<u64> {
+    struct FollowOutcome {
+        checked_at: u64,
+        durable: u64,
+        disk_failed: bool,
+    }
+
+    /// Follows a round's VM until it is killed, reports a disk failure, or ends of itself where
+    /// `kill` is none: returns the checked prefix, the durable steps heard, and whether the disk
+    /// failed during the round.
+    fn follow(vm: &mut Vm, durable: u64, kill: Option<KillAt>) -> Result<FollowOutcome> {
+        let mut checked_at = durable;
         let mut heard = durable;
         let mut checked = false;
+        let mut disk_failed = false;
         // How it ended, if of itself after all: said only once its console was read to the end, as
         // what the VM says there tells more.
         let mut of_itself = None;
@@ -646,22 +946,30 @@ mod host {
             } else if !whole {
                 // Of the VM's words, only a failure begins as FAILED does.
                 ensure!(!said.starts_with("VM F"), "the VM was failing: {line:?}");
+            } else if let Some(why) = said.strip_prefix(says::DISK_FAILED) {
+                println!("guest disk failed (expected under injected faults): {why}");
+                disk_failed = true;
             } else if let Some(probe) = said.strip_prefix(says::PROBE) {
                 buggify::probe(probe);
+            } else if let Some(number) = said.strip_prefix(says::CHECKED_AT) {
+                let k: u64 = number.parse().with_context(|| line.clone())?;
+                ensure!(k <= durable, "checked_at {k} exceeded durable {durable}");
+                checked_at = k;
+                heard = k;
             } else if let Some(number) = said.strip_prefix(says::DURABLE) {
                 let number: u64 = number.parse().with_context(|| line.clone())?;
                 ensure!(number == heard + 1, "step {number} said durable after step {heard}");
                 heard = number;
             } else if said == says::CHECKED {
                 checked = true;
-                if durable > 0 {
+                if checked_at > 0 {
                     // explore.py wants it reached: a run without it checked empty disks alone.
                     buggify::probe("vm_crash_steps_checked");
                 }
             } else if !said.starts_with("VM ") {
                 println!("console: {line}");
             }
-            if killed {
+            if killed || disk_failed {
                 // What it had said by then; the console ends with it.
                 continue;
             }
@@ -671,7 +979,7 @@ mod host {
                     killed = true;
                     buggify::probe("vm_crash_killed_mounting");
                 }
-                Some(KillAt::Step(step, after)) if heard >= durable + step => {
+                Some(KillAt::Step(step, after)) if heard >= checked_at + step => {
                     kill_after(vm, after)?;
                     killed = true;
                     buggify::probe("vm_crash_killed_writing");
@@ -679,7 +987,10 @@ mod host {
                 _ => {}
             }
         }
-        if kill.is_some() {
+        if disk_failed {
+            let ended = vm.process.wait()?;
+            ensure!(ended.code().is_some(), "Firecracker died after disk failure: {ended}");
+        } else if kill.is_some() {
             if !killed {
                 of_itself = Some(vm.process.wait()?);
             }
@@ -692,7 +1003,78 @@ mod host {
             // It exits with an error after the guest's triple fault (`reboot=t`), but it exits.
             ensure!(ended.code().is_some(), "Firecracker died: {ended}");
         }
-        Ok(heard)
+        Ok(FollowOutcome { checked_at, durable: heard, disk_failed })
+    }
+
+    /// Runs one VM attempt, retrying when Firecracker failed before the guest started due to an
+    /// injected transient daemon open error (`EIO`/`EAGAIN`/`EBUSY`).
+    fn run_vm_with_open_retry(
+        calls: &tokio::runtime::Runtime,
+        spec: &BootSpec<'_>,
+        client: &mut Client,
+        disk: cladefs::CellId,
+        line: &str,
+        durable: u64,
+        kill: Option<KillAt>,
+    ) -> Result<FollowOutcome> {
+        const MAX_OPEN_RETRIES: u32 = 6;
+        for attempt in 1..=MAX_OPEN_RETRIES {
+            let mut vm = calls.block_on(boot(spec, client, disk, line))?;
+            let result = follow(&mut vm, durable, kill);
+            drop(vm);
+            match result {
+                Ok(outcome) => return Ok(outcome),
+                Err(err)
+                    if attempt < MAX_OPEN_RETRIES && is_transient_boot_open_error(spec.work) =>
+                {
+                    buggify::probe("vm_crash_boot_open_retry");
+                    println!(
+                        "retrying VM boot after transient daemon open error (attempt {attempt}/{MAX_OPEN_RETRIES}): {err:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
+    pub fn run_round(args: &RoundArgs) -> Result<()> {
+        let calls = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let mut client =
+            calls.block_on(control::connect(&args.control)).context("connecting to cladefsd")?;
+        let spec =
+            BootSpec { vms: &args.vms, vm_dir: &args.vm_dir, work: &args.work, vcpus: args.vcpus };
+        let kill = args.kill.then(|| KillAt::draw(args.steps.max(1)));
+        let line = format!(
+            "vm_crash.format={} vm_crash.seed={} vm_crash.durable={} vm_crash.steps={} \
+             vm_crash.may_lose={} vm_crash.exit_after={}",
+            u8::from(args.format),
+            args.seed,
+            args.durable,
+            args.steps,
+            u8::from(args.may_lose),
+            u8::from(!args.kill),
+        );
+        let log_before = log_len(args.daemon_log.as_deref());
+        let outcome = run_vm_with_open_retry(
+            &calls,
+            &spec,
+            &mut client,
+            args.cell,
+            &line,
+            args.durable,
+            kill,
+        )?;
+        let disk_failed =
+            outcome.disk_failed || daemon_log_saw_failure(args.daemon_log.as_deref(), log_before);
+        println!(
+            "VM_ROUND_RESULT checked_at={} durable={} disk_failed={}",
+            outcome.checked_at,
+            outcome.durable,
+            u8::from(disk_failed),
+        );
+        Ok(())
     }
 
     pub fn run(args: &Args) -> Result<()> {
@@ -710,8 +1092,10 @@ mod host {
             .context("creating the disk cell")?
             .into_inner();
         let disk = cladefs::CellId { tenant: made.tenant, id: made.cell };
-        let line = "vm_crash.format=1 vm_crash.seed=0 vm_crash.durable=0 vm_crash.steps=0";
-        let mut vm = calls.block_on(boot(args, &mut client, disk, line))?;
+        let spec =
+            BootSpec { vms: &args.vms, vm_dir: &args.vm_dir, work: &args.work, vcpus: args.vcpus };
+        let line = "vm_crash.format=1 vm_crash.seed=0 vm_crash.durable=0 vm_crash.steps=0 vm_crash.may_lose=0";
+        let mut vm = calls.block_on(boot(&spec, &mut client, disk, line))?;
         follow(&mut vm, 0, None).context("formatting the disk")?;
         drop(vm);
         println!("formatted at {:?}", began.elapsed());
@@ -722,23 +1106,42 @@ mod host {
             buggify::probe("vm_crash_seed_drawn");
         }
         let mut durable = 0;
+        let mut may_lose = false;
         for round in 1..=args.rounds + 1 {
             let last = round > args.rounds;
             let kill = (!last).then(|| KillAt::draw(args.steps));
             let steps = if last { 0 } else { args.steps };
             println!(
-                "round {round} at {:?}, seed {seed}: {durable} steps durable, {kill:?}",
+                "round {round} at {:?}, seed {seed}: {durable} steps durable, may_lose={may_lose}, {kill:?}",
                 began.elapsed()
             );
             let line = format!(
                 "vm_crash.format=0 vm_crash.seed={seed} vm_crash.durable={durable} \
-                 vm_crash.steps={steps}"
+                 vm_crash.steps={steps} vm_crash.may_lose={}",
+                u8::from(may_lose),
             );
-            let mut vm = calls.block_on(boot(args, &mut client, disk, &line))?;
-            durable = follow(&mut vm, durable, kill)
-                .with_context(|| format!("round {round}, seed {seed}, {durable} steps durable"))?;
-            drop(vm);
-            println!("round {round} done at {:?}: {durable} steps durable", began.elapsed());
+            let log_before = log_len(args.daemon_log.as_deref());
+            let outcome = run_vm_with_open_retry(
+                &calls,
+                &spec,
+                &mut client,
+                disk,
+                &line,
+                durable,
+                kill,
+            )
+            .with_context(|| {
+                format!("round {round}, seed {seed}, {durable} steps durable, may_lose={may_lose}")
+            })?;
+            let daemon_failed = daemon_log_saw_failure(args.daemon_log.as_deref(), log_before);
+            durable = outcome.durable;
+            may_lose = outcome.disk_failed || daemon_failed;
+            println!(
+                "round {round} done at {:?}: checked_at={} durable={} may_lose_next={may_lose}",
+                began.elapsed(),
+                outcome.checked_at,
+                durable,
+            );
         }
         println!("VM_CRASH_OK steps={durable} rounds={} in {:?}", args.rounds, began.elapsed());
         buggify::probe("vm_crash_done");
@@ -753,8 +1156,19 @@ fn main() {
     }
     let given: Vec<String> = std::env::args().skip(1).collect();
     let run = || -> anyhow::Result<()> {
-        anyhow::ensure!(given.first().is_some_and(|role| role == "host"), "its role is host");
-        host::run(&host::Args::parse(&given[1..])?)
+        match given.first().map(String::as_str) {
+            Some("host") => host::run(&host::Args::parse(&given[1..])?),
+            Some("host-round") => host::run_round(&host::RoundArgs::parse(&given[1..])?),
+            Some("draw-seed") => {
+                let seed = bucket_cell::buggify::below(u64::MAX);
+                if seed != 0 {
+                    bucket_cell::buggify::probe("vm_crash_seed_drawn");
+                }
+                println!("{seed}");
+                Ok(())
+            }
+            _ => anyhow::bail!("expected role 'host', 'host-round', or 'draw-seed'"),
+        }
     };
     if let Err(error) = run() {
         bucket_cell::buggify::always_fail("vm_crash", &format!("{error:#}"));

@@ -9,10 +9,10 @@ edition = "2024"
 license = "BSD-3-Clause"
 
 [workspace.lints.rust]
-# cladefs: madsim's cfg flag (`RUSTFLAGS="--cfg madsim"`, doc-24) and rewind/fuzz cfgs.
+# cladefs: madsim's cfg flag (`RUSTFLAGS="--cfg madsim"`, doc-24) and falsim/fuzz cfgs.
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(madsim)',
-    'cfg(rewind_cov)',
+    'cfg(falsim_cov)',
     'cfg(fuzz)',
     'cfg(fuzzing)',
 ] }

@@ -864,6 +864,7 @@ class Ci(unittest.TestCase):
             ("formats", "run_proto_compat"),
             ("firecracker-series", "run_firecracker_series"),
             ("unkernel-sanitizers", "run_unkernel_sanitizers"),
+            ("falsim-smoke", "run_falsim_smoke"),
         ]:
             body = workflow_job(text, gated)
             self.assertIn("needs: [changes]", body, gated)

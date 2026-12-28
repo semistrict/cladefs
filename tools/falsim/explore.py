@@ -4,20 +4,20 @@
 # found in the LICENSE file.
 """Coverage-guided Falsim exploration of unmodified cladefs, one suite a run.
 
-Boots a Falsim cluster (a bucket node running cladefs-rewind-s3, two cladefsd hosts, a driver)
+Boots a Falsim cluster (a bucket node running cladefs-falsim-s3, two cladefsd hosts, a driver)
 and explores it with `Cluster.explore(mode="guided")`:
-  - `/dev/falsim-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=rewind-x86_64`)
+  - `/dev/falsim-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=falsim-x86_64`)
   - named probes, continuous `probe_max` counters, cross-node pairs and switch features
-  - optional LLVM SanCov 8-bit edge counters (`--config=rewind-sancov-x86_64`, `--sancov-nodes`)
+  - optional LLVM SanCov 8-bit edge counters (`--config=falsim-sancov-x86_64`, `--sancov-nodes`)
   - a nemesis (partitions, heals, pauses, hard crashes and cold restarts)
   - crash-consistent `virtio-blk` disk faults (torn writes, partial flushes on crash)
   - failure recording and lineage minimization
 
-tools/rewind/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, give it
+tools/falsim/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, give it
 the Falsim binary, its guest kernel and initrd, and the rootfs (flags or FALSIM_* variables), from
 the Falsim SDK's environment (--run-once runs one branch and prints its nodes' logs instead):
 
-  uv run --directory "$FALSIM_REPO/sdk/python" python -u tools/rewind/explore.py \\
+  uv run --directory "$FALSIM_REPO/sdk/python" python -u tools/falsim/explore.py \\
       --suite full_chaos --time-budget-s 90 --branches 500
 """
 
@@ -34,7 +34,7 @@ from pathlib import Path
 from falsim import Cluster, DiskFaults
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GUEST_DIR = REPO_ROOT / "tools" / "rewind" / "guest"
+GUEST_DIR = REPO_ROOT / "tools" / "falsim" / "guest"
 PEER_TLS_DIR = REPO_ROOT / "crates" / "cladefs" / "tests" / "peer-tls"
 
 # peer-tls cert is valid Nov 23 2026 .. Oct 30 2126.
@@ -53,7 +53,7 @@ CHAOS_CLIENT_SUITES = frozenset({
     "online_sweep",
 })
 
-# The rewind driver's suites (cladefs-rewind-driver chaos-oracle), one operation at a time.
+# The falsim driver's suites (cladefs-falsim-driver chaos-oracle), one operation at a time.
 ORACLE_SUITES = (
     "mixed",
     "ephemeral",
@@ -79,9 +79,9 @@ ORACLE_SUITES = (
 )
 
 
-# The suites whose nodes run cladefs's own Firecracker and guest kernel, on nested KVM: one node
-# each, from the rootfs that holds them (build_rootfs.sh's VM=1).
-VM_SUITES = frozenset({"vm_crash"})
+# The suites whose nodes run cladefs's own Firecracker and guest kernel, on nested KVM: from the
+# rootfs that holds them (build_rootfs.sh's VM=1).
+VM_SUITES = frozenset({"vm_crash", "vm_handover"})
 
 
 def artifact(flag: str | None, env: str, what: str) -> Path:
@@ -132,9 +132,10 @@ def rootfs_from_args(args: argparse.Namespace) -> Path:
 
 
 def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> Cluster:
-    """One node with nested KVM, whose cladefsd serves real VMs that cladefs-vm-crash kills: it is
-    the driver, so no nemesis crashes it (a disk cell of the default fsync level may lose what was
-    synced when its host dies, which the check would take for a loss)."""
+    """One node with nested KVM, whose cladefsd serves real 2-vCPU Firecracker VMs that
+    cladefs-vm-crash kills (with daemon failures enabled, board #19967). Falsim 6076b651 gives the
+    fixed CPU model 43 physical address bits so Firecracker's 512 GiB DAX window fits without
+    cpu="host", making recordings portable across CPUs."""
     rounds = args.vm_rounds
     if args.warm_ms is not None:
         raise ValueError(f"--warm-ms: {args.suite}'s branches fork once its disk is formatted, at a signal")
@@ -143,7 +144,7 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
     max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else 20_000
     print(
         f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={args.vm_steps}, "
-        f"max_virtual_ms={max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
+        f"vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
     )
     c = Cluster(
         f"cladefs-explore-{args.suite}",
@@ -151,10 +152,6 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
         stop_when="driver",
         max_virtual_ms=max_virtual_ms,
         epoch=EPOCH_NOV_2026,
-        # Falsim's own CPU model has 39 physical address bits, and Firecracker puts the DAX window
-        # past them, at 512 GiB. The host's CPU has enough, but a branch then replays only on a
-        # host with the same CPU.
-        cpu="host",
         **cluster_kwargs,
     )
     c.add_node(
@@ -167,7 +164,108 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
         disk_mount="/data",
         nested_kvm=True,
         files={"/tmp/vm_host.sh": guest_script("vm_host.sh")},
-        env={"VM_ROUNDS": str(rounds), "VM_STEPS": str(args.vm_steps)},
+        env={
+            "VM_ROUNDS": str(rounds),
+            "VM_STEPS": str(args.vm_steps),
+            "VM_VCPUS": str(args.vm_vcpus),
+        },
+    )
+    return c
+
+
+def build_vm_handover_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> Cluster:
+    """Two nested-KVM cladefsd hosts + S3 bucket + driver: boots real Firecracker VMs on host-a
+    and host-b, hands the disk cell over across hosts via CellMove, and checks durability under
+    network faults and BUGGIFY."""
+    if args.warm_ms is not None:
+        raise ValueError(f"--warm-ms: {args.suite}'s branches fork once its disk is formatted, at a signal")
+    if args.no_buggify:
+        raise ValueError(f"--no-buggify: {args.suite} draws its steps and its kills through BUGGIFY")
+    rounds = min(args.vm_rounds, 2) if args.vm_rounds == 3 else args.vm_rounds
+    steps = min(args.vm_steps, 12) if args.vm_steps == 24 else args.vm_steps
+    max_virtual_ms = max(args.max_virtual_ms or 0, 30_000)
+    print(
+        f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={steps}, "
+        f"vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
+    )
+    nemesis = {
+        "tick_ms": max(args.tick_ms, 250),
+        "partition_prob_ppm": args.partition_ppm // 2,
+        "heal_prob_ppm": max(args.heal_ppm, 500_000),
+        "pause_prob_ppm": args.pause_ppm // 2,
+        "crash_prob_ppm": 0,
+        "restart_prob_ppm": args.restart_ppm,
+        "max_crashed": 0,
+        "protect_nodes": ["driver", "bucket"],
+    }
+    tls_files = peer_tls_files()
+    ca_pem = tls_files["/tmp/peer-tls/ca.crt"]
+    c = Cluster(
+        f"cladefs-explore-{args.suite}",
+        latency_us=500,
+        jitter_us=300,
+        drop_ppm=args.drop_ppm,
+        duplicate_ppm=args.duplicate_ppm,
+        mem_mib=256,
+        stop_when="driver",
+        max_virtual_ms=max_virtual_ms,
+        epoch=EPOCH_NOV_2026,
+        nemesis=nemesis,
+        **cluster_kwargs,
+    )
+    c.add_node(
+        "bucket",
+        ["/bin/sh", "/tmp/bucket.sh"],
+        ip="10.0.0.1",
+        role="service",
+        root=str(rootfs),
+        mem_mib=args.bucket_mem_mib,
+        disk_mib=args.bucket_disk_mib,
+        disk_mount="/data",
+        files={"/tmp/bucket.sh": guest_script("bucket.sh"), "/tmp/ca.pem": ca_pem},
+        env={"S3_FAULTS": "0" if args.no_s3_faults else "1"},
+    )
+    host_script = guest_script("host_explore.sh")
+    for idx, (name, ip, token) in enumerate(
+        [("host-a", "10.0.0.2", "1"), ("host-b", "10.0.0.3", "1")]
+    ):
+        files = dict(tls_files)
+        files["/tmp/host_explore.sh"] = host_script
+        files["/tmp/ca.pem"] = ca_pem
+        c.add_node(
+            name,
+            ["/bin/sh", "/tmp/host_explore.sh"],
+            ip=ip,
+            role="service",
+            root=str(rootfs),
+            mem_mib=args.vm_host_mem_mib,
+            disk_mib=args.vm_host_disk_mib,
+            disk_mount="/data",
+            nested_kvm=True,
+            clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
+            clock_drift_ppm=args.clock_drift_ppm if idx == 1 else 0,
+            files=files,
+            env={
+                "NODE_NAME": name,
+                "CLADEFSD_TOKEN": token,
+                "CLADEFSD_PEER_ADDRESS": f"{ip}:7000",
+                "CLADEFSD_PEERS": "10.0.0.2:7000,10.0.0.3:7000",
+                "CLADEFSD_PEER_TLS": "/tmp/peer-tls",
+            },
+        )
+    c.add_node(
+        "driver",
+        ["/bin/sh", "/tmp/vm_handover_driver.sh"],
+        ip="10.0.0.10",
+        role="driver",
+        root=str(rootfs),
+        mem_mib=128,
+        files={"/tmp/vm_handover_driver.sh": guest_script("vm_handover_driver.sh")},
+        env={
+            "VM_ROUNDS": str(rounds),
+            "VM_STEPS": str(steps),
+            "VM_VCPUS": str(args.vm_vcpus),
+        },
     )
     return c
 
@@ -175,9 +273,25 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
 def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> tuple[Cluster, dict]:
     """The suite's cluster, its nodes added, and where explore() forks its branches, as arguments of
     its. Both modes run this same cluster."""
-    if args.suite in VM_SUITES:
+    if args.suite == "vm_crash":
         # cladefs-vm-crash's buggify::setup_complete().
         return build_vm_cluster(args, rootfs, **cluster_kwargs), {"warm_until_signal": "setup_complete"}
+    if args.suite == "vm_handover":
+        return build_vm_handover_cluster(args, rootfs, **cluster_kwargs), {
+            "warm_until_signal": "setup_complete"
+        }
+
+    # Auto-enable topology/runtime flags required by specialized suites so every suite works with
+    # just `--suite NAME`.
+    multi_bucket = args.multi_bucket or args.suite == "multibucket"
+    two_bucket_nodes = args.two_bucket_nodes or args.suite == "two_bucket_outage"
+    toml_jbod = args.toml_jbod or args.suite in ("toml_jbod", "storage_chaos")
+    kms_file = args.kms_file or args.suite in ("kms_rotate", "multibucket")
+    bucket_agent = args.bucket_agent or args.suite == "tamper_fuzz"
+    # cladefsd's most_connections() = (nofile - nofile/4) / cell_open_files() (212), so < 284
+    # intentionally serves 0 connections; 568 allows 2 connections under tight FD pressure.
+    nofile = args.nofile if args.nofile else (568 if args.suite == "crash_emfile" else 0)
+
     if args.colocate_driver and not args.protect_bucket:
         raise ValueError("--colocate-driver cannot be combined with --no-protect-bucket")
 
@@ -185,7 +299,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     if args.protect_bucket:
         if not args.colocate_driver:
             protect.append("bucket")
-        if args.two_bucket_nodes:
+        if two_bucket_nodes:
             protect.append("bucket-b")
     nemesis = {
         "tick_ms": args.tick_ms,
@@ -210,8 +324,9 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     fast_driver = chaos_client_suite if args.fast_driver is None else args.fast_driver
     run_audit = chaos_client_suite if args.audit is None else args.audit
     budget_ms = args.budget_ms if args.budget_ms is not None else (5000 if online_sweep else 4000 if fast_driver else 3000)
-    warm_ms = args.warm_ms if args.warm_ms is not None else (600 if args.suite == "stream_block" else 2500)
     max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (28_000 if online_sweep else 20_000)
+    use_setup_signal = args.warm_ms is None
+    fork_at = {"warm_until_signal": "setup_complete"} if use_setup_signal else {"warm_ms": args.warm_ms}
     workers = args.workers if args.workers is not None else 6
 
     bucket_mem_mib = args.bucket_mem_mib
@@ -221,10 +336,12 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     )
 
     cluster_name = f"cladefs-explore-{args.suite}"
+    warm_desc = "signal:setup_complete" if use_setup_signal else f"warm_ms={args.warm_ms}"
     print(
-        f"=== {cluster_name} (rootfs={rootfs.name}, ops={args.ops}, warm_ms={warm_ms}, "
+        f"=== {cluster_name} (rootfs={rootfs.name}, ops={args.ops}, {warm_desc}, "
         f"max_virtual_ms={max_virtual_ms}, s3_faults={s3_faults}, fast_driver={fast_driver}, "
         f"colocate_driver={args.colocate_driver}, workers={workers}, budget_ms={budget_ms}, "
+        f"clock_skew_ms={args.clock_skew_ms}, drop_ppm={args.drop_ppm}, "
         f"mem_mib=host:{args.host_mem_mib}/bucket:{bucket_mem_mib}/driver:{driver_mem_mib}, "
         f"disk_mib=host:{args.host_disk_mib}/bucket:{bucket_disk_mib}, audit={run_audit}) ==="
     )
@@ -233,6 +350,8 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
         cluster_name,
         latency_us=500,
         jitter_us=300,
+        drop_ppm=args.drop_ppm,
+        duplicate_ppm=args.duplicate_ppm,
         mem_mib=256,
         stop_when="driver",
         max_virtual_ms=max_virtual_ms,
@@ -243,11 +362,11 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     bucket_env: dict[str, str] = {"S3_FAULTS": "1" if s3_faults else "0"}
     if online_sweep:
         bucket_env["BUCKET_STORAGE"] = "14"
-    if args.multi_bucket:
+    if multi_bucket:
         bucket_env["EXTRA_BUCKETS"] = "cladefs-extra"
-    if args.bucket_agent:
+    if bucket_agent:
         bucket_env["BUCKET_AGENT"] = "1"
-    if args.two_bucket_nodes:
+    if two_bucket_nodes:
         bucket_env["REMOTE_BUCKET_SPEC"] = "cladefs-b@10.0.0.4:9000"
         bucket_env["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
         bucket_env["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"
@@ -295,13 +414,13 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             "CLADEFSD_PEERS": "10.0.0.2:7000,10.0.0.3:7000",
             "CLADEFSD_PEER_TLS": "/tmp/peer-tls",
         }
-        if args.nofile:
-            env_map["CLADEFSD_NOFILE"] = str(args.nofile)
+        if nofile:
+            env_map["CLADEFSD_NOFILE"] = str(nofile)
         if args.live_gc or pressure or online_sweep:
             env_map["CLADEFS_LIVE_GC"] = "1"
         if online_sweep:
             env_map["CLADEFSD_EVENTS_POLL_MS"] = "200"
-        if args.toml_jbod or pressure:
+        if toml_jbod or pressure:
             env_map["CLADEFSD_USE_TOML"] = "1"
         if pressure:
             env_map["DAEMON_MEM_BYTES"] = "16777216"
@@ -309,7 +428,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             env_map["CLADEFS_DISK_PRIVATE_BYTES"] = "8192"
             env_map["CLADEFS_RSS_SCAN_MS"] = "25"
             env_map["CLADEFSD_JBOD_CAP_MIB"] = "24"
-        if args.two_bucket_nodes:
+        if two_bucket_nodes:
             env_map["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
             env_map["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"
             if idx == 1:
@@ -317,9 +436,9 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
                 env_map["AWS_ENDPOINT"] = "http://10.0.0.4:9000"
                 env_map["CLADEFSD_INIT_ENDPOINT"] = "10.0.0.4:9000"
                 env_map["CLADEFSD_INIT_BUCKET"] = "cladefs-b"
-        elif args.multi_bucket and idx == 1:
+        elif multi_bucket and idx == 1:
             env_map["CLADEFSD_BUCKET"] = "s3://cladefs-extra"
-        if args.kms_file:
+        if kms_file:
             env_map["CLADEFS_MASTER_KEY_FILE"] = "/data/master.keys"
             env_map["CLADEFS_MASTER_KEY_INIT"] = (
                 "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
@@ -333,12 +452,15 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             mem_mib=args.host_mem_mib,
             disk_mib=args.host_disk_mib,
             disk_mount="/data",
+            clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
+            clock_drift_ppm=args.clock_drift_ppm if idx == 1 else 0,
             files=files,
             env=env_map,
         )
     driver_env = {
         "CHAOS_OPS": str(args.ops),
         "CHAOS_SUITE": args.suite,
+        "SIGNAL_SETUP_COMPLETE": "1" if use_setup_signal else "0",
     }
     if fast_driver:
         driver_env["FAST_DRIVER"] = "1"
@@ -380,7 +502,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             files={"/tmp/driver_explore.sh": driver_script, "/tmp/ca.pem": ca_pem},
             env=driver_env,
         )
-    return c, {"warm_ms": warm_ms}
+    return c, fork_at
 
 
 def only_ran_out_of_virtual_time(outcome: dict) -> bool:
@@ -418,6 +540,20 @@ def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
             reasons.append("no branch drew a seed of its own: they all took the same steps")
         if "vm_crash_steps_checked" not in report.get("probes", []):
             reasons.append("no VM checked a step after a crash: each was killed before its first")
+    if suite == "online_sweep":
+        reached = set(report.get("probes", []))
+        required = (
+            "online_sweep_started_v14",
+            "online_sweep_ratcheted",
+            "online_sweep_pass_ok",
+            "online_sweep_final_done",
+            "online_sweep_post_verified",
+            "host_lease_pong_sent",
+            "sweep_online_done",
+        )
+        missing = [probe for probe in required if probe not in reached]
+        if missing:
+            reasons.append(f"online_sweep missed required probes: {', '.join(missing)}")
     if report.get("aborted_reason"):
         reasons.append(f"Falsim stopped it early: {report['aborted_reason']}")
     return reasons
@@ -437,9 +573,12 @@ async def run_explore(args: argparse.Namespace) -> int:
     )
     print(
         f"=== {args.mode} exploration: branches={args.branches}, budget={args.time_budget_s}s, "
-        f"jobs={args.jobs}, disk_faults={args.disk_faults}, edge_buckets={args.edge_buckets}, "
-        f"sancov_nodes={args.sancov_nodes} ==="
+        f"jobs={args.jobs}, all={args.run_all}, max_groups={args.max_failure_groups}, "
+        f"minimize={args.minimize}, disk_faults={args.disk_faults}, io_error_ppm={args.io_error_ppm}, "
+        f"edge_pause_ppm={args.edge_pause_ppm}({args.edge_pause_mode}), "
+        f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes} ==="
     )
+    sites_from = [str(Path(p).expanduser()) for p in args.sites_from] if args.sites_from else None
     async with c:
         report = await c.explore(
             mode=args.mode,
@@ -453,10 +592,19 @@ async def run_explore(args: argparse.Namespace) -> int:
             buggify=not args.no_buggify,
             disk_faults=disk_faults,
             all=args.run_all,
+            max_failure_groups=args.max_failure_groups if args.run_all else None,
+            strict_properties=args.strict_properties,
+            edge_pause_ppm=args.edge_pause_ppm,
+            edge_pause_mode=args.edge_pause_mode,
             record_failure=True,
+            record_max_groups=args.record_max_groups,
             minimize=args.minimize,
+            minimize_max_trials=args.minimize_max_trials if args.minimize else None,
+            minimize_budget_ms=args.minimize_budget_ms if args.minimize else None,
+            repro_out=args.repro_out,
+            report_html=args.report_html,
             wall_timeout_ms=args.wall_timeout_s * 1000 if args.wall_timeout_s else None,
-            sites_from=None,
+            sites_from=sites_from,
             edge_buckets=args.edge_buckets,
             sancov=sancov_filter,
             sancov_nodes=sancov_nodes,
@@ -471,7 +619,7 @@ async def run_explore(args: argparse.Namespace) -> int:
     out_path = (
         Path(args.report_out).expanduser()
         if args.report_out
-        else REPO_ROOT / "target" / "rewind-artifacts" / f"explore-{args.suite}-report.json"
+        else REPO_ROOT / "target" / "falsim-artifacts" / f"explore-{args.suite}-report.json"
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2))
@@ -507,7 +655,9 @@ async def run_explore(args: argparse.Namespace) -> int:
         "aborted_reason": report.get("aborted_reason"),
         "probes_reached": len(report.get("probes", [])),
         "probes": report.get("probes", []),
+        "unreached_probes": report.get("unreached_probes", []),
         "max_probes": report.get("max_probes", {}),
+        "failure_groups": report.get("failure_groups", []),
         "recorded_run_id": report.get("recorded_run_id"),
         "real_failures": real_failures[:10],
         "first_failure": report.get("first_failure"),
@@ -523,12 +673,13 @@ async def run_explore(args: argparse.Namespace) -> int:
 
 # Each node's log files, beside its console, for --run-once.
 NODE_LOGS = {
-    "bucket": ["/tmp/s3-logs/cladefs-rewind-s3.log"],
+    "bucket": ["/tmp/s3-logs/cladefs-falsim-s3.log"],
     "host": [
         "/tmp/logs/cladefsd.log",
         "/tmp/logs/chaos-agent.log",
         "/tmp/logs/chaos-client.log",
         "/tmp/logs/cladefs-gc.log",
+        "/run/vm/firecracker.log",
     ],
     "driver": ["/tmp/chaos-client-orch.log", "/tmp/bucket.log"],
     "vm-host": ["/tmp/logs/cladefsd.log", "/run/vm/firecracker.log"],
@@ -536,10 +687,13 @@ NODE_LOGS = {
 
 
 def node_names(args: argparse.Namespace) -> list[str]:
-    if args.suite in VM_SUITES:
+    if args.suite == "vm_crash":
         return ["vm-host"]
+    if args.suite == "vm_handover":
+        return ["bucket", "host-a", "host-b", "driver"]
+    two_bucket_nodes = args.two_bucket_nodes or args.suite == "two_bucket_outage"
     names = []
-    if args.two_bucket_nodes:
+    if two_bucket_nodes:
         names.append("bucket-b")
     if not args.colocate_driver:
         names.append("bucket")
@@ -604,7 +758,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--report-out",
         default=None,
-        help="JSON report path (default: target/rewind-artifacts/explore-<suite>-report.json)",
+        help="JSON report path (default: target/falsim-artifacts/explore-<suite>-report.json)",
     )
     p.add_argument(
         "--edge-buckets",
@@ -617,7 +771,7 @@ def parse_args() -> argparse.Namespace:
         default="none",
         help="Comma-separated node names for SanCov collection, or 'all', 'services', or 'none' (default: none)",
     )
-    p.add_argument("--no-s3-faults", action="store_true", help="Run cladefs-rewind-s3 without its injected faults")
+    p.add_argument("--no-s3-faults", action="store_true", help="Run cladefs-falsim-s3 without its injected faults")
     p.add_argument(
         "--fast-driver",
         action=argparse.BooleanOptionalAction,
@@ -651,8 +805,27 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--nofile", type=int, default=0)
     p.add_argument("--vm-rounds", type=int, default=3, help="VMs a branch of a VM suite kills (default: 3)")
     p.add_argument("--vm-steps", type=int, default=24, help="Steps each of them may take first (default: 24)")
+    p.add_argument("--vm-vcpus", type=int, default=2, help="vCPUs for inner Firecracker VMs (default: 2)")
     p.add_argument("--vm-host-mem-mib", type=int, default=768)
     p.add_argument("--vm-host-disk-mib", type=int, default=512)
+    p.add_argument("--clock-skew-ms", type=int, default=250, help="Clock skew on host-b in ms (default: 250)")
+    p.add_argument("--clock-drift-ppm", type=int, default=500, help="Clock drift on host-b in ppm (default: 500)")
+    p.add_argument("--drop-ppm", type=int, default=500, help="Virtual switch packet drop rate in ppm (default: 500)")
+    p.add_argument("--duplicate-ppm", type=int, default=500, help="Virtual switch packet dup rate in ppm (default: 500)")
+    p.add_argument("--edge-pause-ppm", type=int, default=0, help="Deterministic edge pause rate in ppm (default: 0)")
+    p.add_argument(
+        "--edge-pause-mode",
+        choices=["uniform", "adaptive"],
+        default="adaptive",
+        help="Edge pause selection mode (default: adaptive)",
+    )
+    p.add_argument("--strict-properties", action="store_true", help="Fail if any `sometimes` property is never hit")
+    p.add_argument(
+        "--sites-from",
+        action="append",
+        default=[],
+        help="Host binary built with Falsim SDK sites to report unreached_probes (repeatable)",
+    )
     p.add_argument("--bucket-agent", action="store_true")
     p.add_argument("--two-bucket-nodes", action="store_true")
     p.add_argument(
@@ -698,10 +871,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--minimize",
         action="store_true",
-        help="Minimize a failure's lineage (up to 64 more branches, which the time budget does not cover)",
+        help="Minimize recorded failure lineages within --minimize-budget-ms / --minimize-max-trials",
     )
+    p.add_argument("--minimize-budget-ms", type=int, default=90_000)
+    p.add_argument("--minimize-max-trials", type=int, default=32)
+    p.add_argument("--repro-out", default=None, help="Directory/path for standalone reproducer bundle")
+    p.add_argument("--report-html", default=None, help="Path for Falsim HTML exploration report")
     p.add_argument("--wall-timeout-s", type=int, default=35)
-    p.add_argument("--run-all", action="store_true")
+    p.add_argument(
+        "--run-all",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep exploring after the first failure up to --max-failure-groups (default: on)",
+    )
+    p.add_argument("--max-failure-groups", type=int, default=8)
+    p.add_argument("--record-max-groups", type=int, default=4)
     return p.parse_args()
 
 

@@ -865,6 +865,7 @@ impl OpenCell {
                 meta.cell,
                 meta.bucket.as_deref(),
                 hint,
+                Some(crate::copies::at(path)),
                 token,
             )
             .await

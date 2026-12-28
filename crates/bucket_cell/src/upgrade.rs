@@ -670,6 +670,10 @@ async fn reframing<'a>(
 }
 
 /// Counts `outcome`, that of `key`'s conversion, in `report`.
+///
+/// Transient bucket I/O errors (`Error::Read`) go to `report.failed`; permanent validation errors
+/// (`Corrupt`, `BucketFormat`, `Kms`, `Gates`, `Metadata`, `Refused`, etc.) go to `report.blocked`
+/// so callers can distinguish corruption from retryable S3 glitches (review #2036 #7956).
 fn count(report: &mut Report, key: &str, outcome: Result<Outcome, Error>) {
     match outcome {
         Ok(Outcome::Converted) => {
@@ -681,7 +685,10 @@ fn count(report: &mut Report, key: &str, outcome: Result<Outcome, Error>) {
             key: key.to_owned(),
             why: "changed concurrently during online sweep".to_owned(),
         }),
-        Err(err) => report.failed.push(Left { key: key.to_owned(), why: err.to_string() }),
+        Err(err @ Error::Read(_)) => {
+            report.failed.push(Left { key: key.to_owned(), why: err.to_string() });
+        }
+        Err(err) => report.blocked.push(Left { key: key.to_owned(), why: err.to_string() }),
     }
 }
 

@@ -147,6 +147,7 @@ pub mod events;
 #[cfg(not(madsim))]
 pub mod external;
 // cladefs: every disk cell as a file of a FUSE mount (board 16153), outside the simulation.
+pub mod falsim_faults;
 #[cfg(not(madsim))]
 mod fuse;
 mod gates;
@@ -179,7 +180,6 @@ pub mod process;
 mod quota;
 mod reads;
 mod refused;
-pub mod rewind_faults;
 mod run;
 mod stats;
 mod storage;
@@ -225,7 +225,7 @@ pub(crate) struct Serving(Arc<Daemon>);
 
 impl Serving {
     pub(crate) fn begin(daemon: &Arc<Daemon>) -> Self {
-        crate::rewind_faults::install();
+        crate::falsim_faults::install();
         daemon.serving.send_replace(true);
         Self(Arc::clone(daemon))
     }
