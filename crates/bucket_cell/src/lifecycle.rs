@@ -18,10 +18,10 @@ use crate::bucket::{self, Bucket, Created, Object, Updated};
 use crate::head::{self, Read};
 #[cfg(feature = "full")]
 use crate::keys::Parents;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::layout::Origin;
 use crate::layout::{self, CellId, Head};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::record::Made;
 #[cfg(feature = "full")]
 use crate::recovery;
@@ -135,7 +135,7 @@ async fn change_leaving<R>(
 /// Creates `cell`, of no parent, of `owner`, which its maker chose at random, never taken: its
 /// first taking gives it its keys and kind ([`head::take`]). Returns whether it made it: a head
 /// there already, whoever's, being made or not, is left as it is.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bool, Error> {
     let head = Head::of(Made::Root, owner);
     change(bucket, cell, Start::Create, |found| match found {
@@ -143,6 +143,126 @@ pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bo
         Some(_) => Ok(Step::Stop(false)),
     })
     .await
+}
+
+/// cladefs: creates `child` as a fork of `origin` using pre-built keys (for `wasm-client` callers).
+#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[allow(clippy::too_many_arguments)]
+pub async fn create_fork_head(
+    bucket: &impl Bucket,
+    origin: Origin,
+    version: u64,
+    child: CellId,
+    owner: u64,
+    kind: crate::cell::Kind,
+    keks: Vec<crate::keys::Kek>,
+    deks: Vec<crate::keys::Dek>,
+    inherited: Vec<crate::keys::InheritedDek>,
+) -> Result<Head, Error> {
+    let crosses = layout::crosses(origin.parent, child.tenant);
+    let check_parent = |parent: Option<&Head>| -> Result<(), Error> {
+        let Some(p) = parent else {
+            return Err(Error::Deleted);
+        };
+        if p.shredded {
+            return Err(Error::Kms(format!("cell {} was shredded", origin.parent)));
+        }
+        if p.deleted() {
+            return Err(Error::Deleted);
+        }
+        let named = p.version(version).filter(|v| v.at == origin.at && v.epoch == origin.epoch);
+        if rules().forks_check_versions && named.is_none() {
+            return Err(Error::Deleted);
+        }
+        if crosses && !named.is_some_and(|v| v.shared) {
+            return Err(Error::NotShared(origin.parent));
+        }
+        Ok(())
+    };
+
+    if crosses {
+        let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
+        check_parent(parent.as_ref())?;
+    }
+
+    let made = match rules().forks_pending {
+        true => Made::Forking { origin, version },
+        false => Made::Clone(origin),
+    };
+    let mut initial = Head::of(made, owner);
+    initial.kind = Some(kind);
+    initial.keks = keks;
+    initial.deks = deks;
+    initial.inherited = inherited;
+
+    let (making, left) = change_leaving(bucket, child, Start::Create, |found| match found {
+        None => Ok(Step::Write(initial.clone(), true)),
+        Some(found) if !found.is_child_of(owner) => Err(Error::IdTaken(child)),
+        Some(found) if found.deleted() => Err(Error::Deleted),
+        Some(found) => Ok(Step::Stop(found.forking().is_some())),
+    })
+    .await?;
+
+    if !making {
+        return left.head()?.ok_or(Error::NoCell);
+    }
+
+    let ref_key = layout::reference(origin.parent, origin.at, child);
+    let mut ref_written = false;
+    let ref_err: Option<Error> = if rules().references {
+        match layout::format_for_storage(bucket.ratchet().storage()) {
+            Ok(format) => {
+                let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+                match bucket::create(bucket, &ref_key, bytes).await {
+                    Ok(_) => {
+                        ref_written = true;
+                        None
+                    }
+                    Err(err) => Some(err.into()),
+                }
+            }
+            Err(err) => Some(Error::Gates(err)),
+        }
+    } else {
+        None
+    };
+
+    let refused = match ref_err {
+        Some(err) => Some(err),
+        None => match crate::states::trusted_waiting(bucket, origin.parent).await {
+            Ok(parent) => check_parent(parent.as_ref()).err(),
+            Err(err) => Some(err),
+        },
+    };
+    if let Some(err) = refused {
+        let abandoned = change(bucket, child, Start::Found(left), |found| match found {
+            Some(h) if !h.deleted() && h.forking().is_some() => Ok(Step::Write(
+                Head { epoch: Head::FINAL, holder: 0, token: u64::MAX, versions: Vec::new(), ..h },
+                true,
+            )),
+            Some(h) if h.deleted() => Ok(Step::Stop(true)),
+            _ => Ok(Step::Stop(false)),
+        })
+        .await;
+        if ref_written && rules().references && matches!(abandoned, Ok(true)) {
+            // Best-effort cleanup of abandoned fork reference; the collector retires any leftover.
+            let _ = retire_one(bucket, &ref_key).await;
+        }
+        return Err(err);
+    }
+
+    let (_, final_head) = change_leaving(bucket, child, Start::Found(left), |found| match found {
+        Some(h) if h.deleted() => Err(Error::Deleted),
+        Some(mut h) if h.forking().is_some() => {
+            h.made = Made::Clone(origin);
+            Ok(Step::Write(h, ()))
+        }
+        Some(_) => Ok(Step::Stop(())),
+        None => Err(Error::NoCell),
+    })
+    .await?;
+
+    final_head.head()?.ok_or(Error::NoCell)
 }
 
 /// cladefs: creates `cell`'s head `head` in its final form, already taken by its first writer
@@ -213,7 +333,7 @@ async fn mark_retired(bucket: &impl Bucket, key: &str, format: u32) -> Result<()
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a
 /// writer's future, which the uploader's runtime needs `Send`, may await it (TASK-395.10).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
     if rules().retirements_marked
         && let Some(mark) = layout::retired_of(key)

@@ -28,6 +28,16 @@ cladefs_rust_library(
 )
 
 cladefs_rust_library(
+    name = "block_device_async",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = ["async-api"],
+    crate_name = "block_device",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = _COMMON_DEPS + all_crate_deps(normal = True),
+)
+
+cladefs_rust_library(
     name = "block_device_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),

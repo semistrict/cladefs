@@ -139,6 +139,12 @@ crate cladefs_proto production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
 
+crate cladefs_wasm production
+e2e //crates/cladefs_wasm:interop_test cladefs_wasm/tests/interop.rs browser_and_native_disk_cell_interoperate_with_fencing_and_prefetch
+  cache.rs client.rs device.rs kms.rs lib.rs wasm_api.rs
+hostile //crates/cladefs_wasm:interop_test cladefs_wasm/tests/interop.rs validate_head_transition_protects_owner_deks_and_inherited_deks
+  gateway.rs
+
 crate cladefs_wire production
 hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs requests_malformed_otherwise_are_refused
   client.rs client/connection.rs client/daemon_connection.rs client/stage.rs client/transfer.rs
