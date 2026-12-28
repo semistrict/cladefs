@@ -602,6 +602,11 @@ cladefsd_stop() {
 # CAP_DAC_OVERRIDE; exported, for the cases' own daemons too.
 export CLADEFSD_VM_CGROUP_DELEGATED="${CLADEFSD_VM_CGROUP_DELEGATED:-1}"
 cladefsd_memory=${CLADEFSD_MEMORY:-}
+# Shut down the local Bazel server before full-host density/soak cases so its ~800+ MiB JVM does
+# not occupy RAM or zram swap during the hold (all Bazel builds and cqueries above are complete).
+if [[ -z $prebuilt ]] && selected cells-per-host-dax cells-per-host-dax-zygote cells-per-host-soak cells-per-host-soak-zygote; then
+    (cd "$root" && bazel shutdown)
+fi
 if [[ $os == Linux ]]; then
     as_root() { if (( EUID == 0 )); then "$@"; else sudo -n "$@"; fi; }
     if grep -qa -- --setup-host "$cladefsd_bin"; then

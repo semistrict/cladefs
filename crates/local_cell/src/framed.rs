@@ -13,8 +13,8 @@ use bucket_cell::lru::LruMap;
 use extent_frame::{ALIGN, Corrupt, Encoding, Frame, Keys, PART, Parts, Stored, TRAILER};
 use std::io;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The alignment of I/O that bypasses the host's page cache: the largest block size a cell has.
 pub(crate) const ALIGNMENT: usize = 4096;
@@ -98,7 +98,7 @@ impl Aligned {
     }
 
     /// cladefs: the bytes it holds of memory, its alignment's among them.
-    fn held(&self) -> u64 {
+    pub(crate) fn held(&self) -> u64 {
         self.bytes.capacity() as u64
     }
 
@@ -109,6 +109,148 @@ impl Aligned {
         self.len = len;
         self
     }
+}
+
+/// Default byte cap of the process-wide pool of aligned read/write scratch buffers. Keeping
+/// scratch buffers in one bounded, governor-trimmed pool rather than per-thread storage stops
+/// hundreds of worker threads from each pinning megabytes of ungoverned memory.
+const DEFAULT_SCRATCH_CAP: u64 = 8 << 20;
+const MAX_SCRATCH_COUNT: usize = 16;
+
+struct ScratchPool {
+    kept: Mutex<Vec<(Option<u64>, Aligned)>>,
+    bytes: AtomicU64,
+    cap: AtomicU64,
+}
+
+impl ScratchPool {
+    const fn new() -> Self {
+        Self {
+            kept: Mutex::new(Vec::new()),
+            bytes: AtomicU64::new(0),
+            cap: AtomicU64::new(DEFAULT_SCRATCH_CAP),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    fn take_for_write(&self, cell_id: u64, need: usize) -> Aligned {
+        let entry = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = kept
+                .iter()
+                .position(|(owner, _)| *owner == Some(cell_id))
+                .or_else(|| kept.len().checked_sub(1));
+            idx.map(|i| {
+                let (owner, buf) = kept.swap_remove(i);
+                self.bytes.fetch_sub(buf.held(), Ordering::AcqRel);
+                (owner, buf)
+            })
+        };
+        let (last_cell, mut aligned) = entry.unwrap_or((None, Aligned::empty()));
+        // Zero the entire backing buffer whenever switching cells (before any resize that might
+        // shift `align_offset`) so no `fill` callback can ever inspect bytes left behind by a
+        // different cell (reviews 299, 302).
+        if last_cell != Some(cell_id) {
+            aligned.clear();
+        }
+        aligned.ensure_capacity(need);
+        aligned
+    }
+
+    fn take_for_read(&self, need: usize) -> Aligned {
+        let popped = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept.pop().map(|(_, buf)| {
+                self.bytes.fetch_sub(buf.held(), Ordering::AcqRel);
+                buf
+            })
+        };
+        let mut aligned = popped.unwrap_or_else(Aligned::empty);
+        aligned.ensure_capacity_exact(need);
+        aligned
+    }
+
+    fn give(&self, owner: Option<u64>, mut aligned: Aligned, max_cap: usize) {
+        aligned.shrink_if_over(max_cap);
+        let held = aligned.held();
+        if held == 0 {
+            return;
+        }
+        let cap = self.cap.load(Ordering::Acquire);
+        if cap == 0 || held > cap {
+            return;
+        }
+        let excess = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let cap = self.cap.load(Ordering::Acquire);
+            let cur = self.bytes.load(Ordering::Acquire);
+            if cap > 0 && kept.len() < MAX_SCRATCH_COUNT && cur.saturating_add(held) <= cap {
+                kept.push((owner, aligned));
+                self.bytes.fetch_add(held, Ordering::AcqRel);
+                None
+            } else {
+                Some(aligned)
+            }
+        };
+        drop(excess);
+    }
+
+    fn evict_to(&self, target: u64) -> u64 {
+        let cap = target.min(DEFAULT_SCRATCH_CAP);
+        let prev = self.cap.swap(cap, Ordering::AcqRel);
+        if cap >= prev && self.bytes.load(Ordering::Acquire) <= cap {
+            return 0;
+        }
+        let mut dropped = Vec::new();
+        let freed = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total: u64 = kept.iter().map(|(_, b)| b.held()).sum();
+            let before = total;
+            while total > cap {
+                let Some((_, buf)) = kept.pop() else { break };
+                total = total.saturating_sub(buf.held());
+                dropped.push(buf);
+            }
+            self.bytes.store(total, Ordering::Release);
+            before.saturating_sub(total)
+        };
+        drop(dropped);
+        freed
+    }
+}
+
+// The process's pool of aligned I/O scratch buffers: what it holds is no host's.
+static SCRATCH: ScratchPool = ScratchPool::new();
+
+pub(crate) fn take_write_scratch(cell_id: u64, need: usize) -> Aligned {
+    SCRATCH.take_for_write(cell_id, need)
+}
+
+pub(crate) fn give_write_scratch(cell_id: u64, aligned: Aligned, max_cap: usize) {
+    SCRATCH.give(Some(cell_id), aligned, max_cap);
+}
+
+pub(crate) fn take_read_scratch(need: usize) -> Aligned {
+    SCRATCH.take_for_read(need)
+}
+
+pub(crate) fn give_read_scratch(aligned: Aligned, max_cap: usize) {
+    // Clear owner on return so a subsequent write from any cell zeroes the buffer first.
+    SCRATCH.give(None, aligned, max_cap);
+}
+
+/// Bytes currently held in the process-wide pool of aligned I/O scratch buffers.
+pub fn scratch_bytes() -> u64 {
+    SCRATCH.bytes()
+}
+
+/// Lowers (or raises up to the default cap) the byte ceiling of idle aligned I/O scratch buffers
+/// and frees any excess buffers immediately, returning bytes freed.
+pub fn evict_scratch_to(target: u64) -> u64 {
+    SCRATCH.evict_to(target)
 }
 
 impl std::ops::Deref for Aligned {
@@ -751,5 +893,45 @@ impl Unpacked {
 
     fn take_spare_buf(&self, len: usize) -> Option<Box<[u8]>> {
         self.parts.take_spare_buf(len)
+    }
+}
+
+#[cfg(test)]
+mod scratch_pool_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_pool_zeroes_on_cell_switch_and_evicts_to_cap() {
+        let pool = ScratchPool::new();
+        let mut buf = pool.take_for_write(1, 8192);
+        buf.as_mut_slice()[..8192].fill(0xA5);
+        pool.give(Some(1), buf, 2 << 20);
+        assert!(pool.bytes() >= 8192);
+
+        // Switching to a different cell must zero the entire backing buffer before returning it.
+        let other = pool.take_for_write(2, 8192);
+        assert!(
+            other.as_slice()[..8192].iter().all(|&b| b == 0),
+            "cross-cell scratch reuse must zero stale bytes"
+        );
+        pool.give(Some(2), other, 2 << 20);
+
+        // Read reuse clears owner so a subsequent write from cell 2 also zeroes stale read bytes.
+        let mut rd = pool.take_for_read(8192);
+        rd.as_mut_slice()[..8192].fill(0x5A);
+        pool.give(None, rd, 2 << 20);
+        let after_read = pool.take_for_write(2, 8192);
+        assert!(
+            after_read.as_slice()[..8192].iter().all(|&b| b == 0),
+            "write after read reuse must zero stale bytes"
+        );
+        pool.give(Some(2), after_read, 2 << 20);
+
+        // Evicting to 0 drops all retained scratch buffers and blocks refill until cap rises.
+        assert!(pool.evict_to(0) >= 8192);
+        assert_eq!(pool.bytes(), 0);
+        let tmp = pool.take_for_write(3, 8192);
+        pool.give(Some(3), tmp, 2 << 20);
+        assert_eq!(pool.bytes(), 0, "scratch pool must not refill while cap is 0");
     }
 }

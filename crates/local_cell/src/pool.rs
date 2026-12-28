@@ -66,6 +66,25 @@ pub(crate) enum Turn {
 /// How long a job waits between its turns (board 15015).
 const BETWEEN_TURNS: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long an idle pool thread waits after finishing work before running the optional allocator
+/// maintenance hook (e.g. `mi_collect(true)` so parked threads do not pin retired pages in their
+/// per-thread heaps indefinitely).
+#[cfg(not(madsim))]
+const IDLE_COLLECT_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+// Process-wide hook for idle worker threads to release per-thread allocator caches: no host's state.
+#[cfg(not(madsim))]
+static IDLE_THREAD_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a process-wide callback invoked by background pool threads once after they become
+/// idle (e.g. `mi_collect(true)` on musl so parked threads return freed pages to the OS).
+pub fn set_idle_thread_hook(hook: fn()) {
+    #[cfg(not(madsim))]
+    let _ = IDLE_THREAD_HOOK.set(hook); // Idempotent: first registration wins for the process.
+    #[cfg(madsim)]
+    let _ = hook;
+}
+
 /// Runs `turn` on the pool's threads, once one is free, until it is done; or returns `false`, if the
 /// pool has none and the host refuses it one, as a thread of its own was refused before: for work
 /// that must be done, which the caller then does itself (TASK-79.80). Never refused to a job of the
@@ -255,6 +274,7 @@ impl Pool {
     /// other cells, queued and parked, would wait for good. Under Shuttle it fails the test.
     fn take_jobs(&'static self) {
         let mut state = self.state.lock().unwrap();
+        let mut idle_since: Option<Instant> = None;
         loop {
             let next_due = state.unpark();
             if let Some(mut job) = state.queue.pop_front() {
@@ -282,6 +302,7 @@ impl Pool {
                     // What it waits for is another thread's (board 14753).
                     thread::yield_now();
                 }
+                idle_since = IDLE_THREAD_HOOK.get().map(|_| Instant::now());
                 state = self.state.lock().unwrap();
                 if let Some(job) = again {
                     state.park(job);
@@ -294,9 +315,26 @@ impl Pool {
                 state.threads -= 1;
                 return;
             }
+            let collect_left =
+                idle_since.map(|since| IDLE_COLLECT_DELAY.saturating_sub(since.elapsed()));
+            if collect_left == Some(std::time::Duration::ZERO)
+                && let Some(&hook) = IDLE_THREAD_HOOK.get()
+            {
+                idle_since = None;
+                drop(state);
+                hook();
+                state = self.state.lock().unwrap();
+                continue;
+            }
             state.idle += 1;
-            state = match next_due {
-                Some(left) => self.ready.wait_timeout(state, left).unwrap().0,
+            let wait_for = match (next_due, collect_left) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            state = match wait_for {
+                Some(dur) => self.ready.wait_timeout(state, dur).unwrap().0,
                 None => self.ready.wait(state).unwrap(),
             };
             state.idle -= 1;

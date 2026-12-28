@@ -147,11 +147,12 @@ struct Peaks {
 }
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
-const CACHES: [&str; 10] = [
+const CACHES: [&str; 11] = [
     "slabs",
     "pages",
     "held-parts",
     "framing-kept",
+    "io-spares",
     "recent",
     "tails",
     "decoded-kept",
@@ -210,7 +211,7 @@ fn holders(line: &str) -> HashMap<&str, u64> {
 fn rereading_one_spike_does_not_make_it_sustained() {
     let mut peaks = Peaks::default();
     let spike = "slabs=58720256 pages=0 pages-dirty=0 held-parts=0 framing-in-use=0 \
-                 framing-kept=0 recent=22106112 tails=0 decoded-kept=0 versions=0 \
+                 framing-kept=0 io-spares=0 recent=22106112 tails=0 decoded-kept=0 versions=0 \
                  disk-commits=0 block-buffers=0 cas=0";
     let trimmed = spike.replace("recent=22106112", "recent=0");
     let lines = format!("memory: {spike}\nsustained: {trimmed}");
