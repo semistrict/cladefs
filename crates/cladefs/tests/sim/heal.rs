@@ -277,6 +277,8 @@ impl ExecCtx {
         for idx in 0..self.model.cells.len() {
             assert!(self.settle(idx, true).await, "a healed hand-over is settled");
         }
+        // Before any host's disk is wiped: each clears what failed makings left with no restart.
+        self.verify_nothing_left_over().await;
         for h in 1..=self.host_count() {
             // An ephemeral cell goes with its host's disk, and would be read back no more.
             let mut cells = self.model.cells.iter().filter(|cell| !cell.deleted);

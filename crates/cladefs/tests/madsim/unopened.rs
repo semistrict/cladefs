@@ -690,19 +690,28 @@ async fn a_drain_in_an_outage_says_what_it_left(level: FsyncLevel) {
     a_while(Duration::from_secs(2)).await;
     scene.gate.set(OUT);
     if let Err(left) = scene.drained(2, Duration::from_secs(20)).await {
-        assert_eq!(left.unuploaded, 1, "{left}");
-        restart_host(scene.node(2).id()).await;
-        scene.gate.set(Odds::NONE);
-        scene.serves(2).await;
-        // Board 20242: a target that was the cell's backup peer too forgot both with its restart, that
-        // its log is whole and what it kept as the peer. The way out until then: its operator's word
-        // that the peer is lost, and nothing of the cell is, as the log goes on from there.
-        if let Some(backup) = scene.head(&cell).await.wal_peer
-            && backup.addr == peer(2).to_string()
-        {
-            bucket_cell::wal_loss::declare(&*scene.bucket, backup.incarnation, "").await.unwrap();
+        if left.unuploaded == 0 {
+            // The cell finished uploading before the outage, and only a backup replica whose `Drop`
+            // was lost stayed because the outage kept the orphan drainer from checking the head:
+            // dropping host 2's disk below proves the bucket already has every commit.
+            assert_eq!(left.peer_wal_replicas, 1, "{left}");
+        } else {
+            assert_eq!(left.unuploaded, 1, "{left}");
+            restart_host(scene.node(2).id()).await;
+            scene.gate.set(Odds::NONE);
+            scene.serves(2).await;
+            // Board 20242: a target that was the cell's backup peer too forgot both with its restart, that
+            // its log is whole and what it kept as the peer. The way out until then: its operator's word
+            // that the peer is lost, and nothing of the cell is, as the log goes on from there.
+            if let Some(backup) = scene.head(&cell).await.wal_peer
+                && backup.addr == peer(2).to_string()
+            {
+                bucket_cell::wal_loss::declare(&*scene.bucket, backup.incarnation, "")
+                    .await
+                    .unwrap();
+            }
+            scene.uploaded(2, &cell).await;
         }
-        scene.uploaded(2, &cell).await;
     }
     scene.gate.set(Odds::NONE);
     scene.gone(2).await;
