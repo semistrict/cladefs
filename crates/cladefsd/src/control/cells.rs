@@ -269,7 +269,7 @@ async fn importing_managed_cell(
     ) -> Result<(cladefs_core::CellId, Option<u64>), cells::CellError>,
 ) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
     room_for_a_cell(daemon)?;
-    let disk = disk_pool_of(daemon)?.pick_disk().map_err(status)?;
+    let disk = super::disks_stats::disk_pool_of(daemon)?.pick_disk().map_err(status)?;
     let making = async |path: PathBuf, minted: cladefs_core::CellId| {
         importing(path, cladefs_core::CellOf::Minted(minted)).await
     };

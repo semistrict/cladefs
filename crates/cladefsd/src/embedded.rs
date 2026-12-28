@@ -38,7 +38,6 @@ pub use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::Writer;
 use cladefs_core::pages::Arena;
 use cladefs_core::{CellId, CellOf, Errno, OpenCell};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
