@@ -258,32 +258,42 @@ fn verify_drop_correlations(
             match step.action {
                 Action::LandHandoffCas { h } => {
                     if let Some(WriterPhase::Serving {
-                        ctrl: PeerCtrl::Handoff { old, .. }, ..
+                        epoch,
+                        ctrl: PeerCtrl::Handoff { old, .. },
+                        ..
                     }) = cur_state.writer[hidx(h)]
+                        && epoch == cur_state.head_epoch
                         && cur_state.inc[hidx(old.host)] == old.inc
                         && cur_state.replica[hidx(old.host)]
                             .is_some_and(|r| r.writer_epoch == old.epoch)
+                        && step.state.replica[hidx(old.host)].is_none()
                     {
                         pending_drops.push(old);
                     }
                 }
                 Action::FinishRecovery { h, drop_lost: false } => {
-                    if let Some(WriterPhase::Recovering { prev_peer, .. }) =
+                    if let Some(WriterPhase::Recovering { epoch, prev_peer, .. }) =
                         cur_state.writer[hidx(h)]
+                        && epoch == cur_state.head_epoch
                         && cur_state.inc[hidx(prev_peer.host)] == prev_peer.inc
                         && cur_state.replica[hidx(prev_peer.host)]
                             .is_some_and(|r| r.writer_epoch == prev_peer.epoch)
+                        && step.state.replica[hidx(prev_peer.host)].is_none()
                     {
                         pending_drops.push(prev_peer);
                     }
                 }
                 Action::FinishDetach { h, drop_lost: false } => {
                     if let Some(WriterPhase::Serving {
-                        ctrl: PeerCtrl::Detaching { old, .. }, ..
+                        epoch,
+                        ctrl: PeerCtrl::Detaching { old, .. },
+                        ..
                     }) = cur_state.writer[hidx(h)]
+                        && epoch == cur_state.head_epoch
                         && cur_state.inc[hidx(old.host)] == old.inc
                         && cur_state.replica[hidx(old.host)]
                             .is_some_and(|r| r.writer_epoch == old.epoch)
+                        && step.state.replica[hidx(old.host)].is_none()
                     {
                         pending_drops.push(old);
                     }
@@ -661,6 +671,12 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 cold,
                 head_peer,
             } => {
+                if prev.head_epoch != writer_epoch {
+                    return Err(format!(
+                        "FinishRecovery writer_epoch={writer_epoch} is fenced by head_epoch={}",
+                        prev.head_epoch
+                    ));
+                }
                 if head_peer.is_some() {
                     return Err(format!(
                         "FinishRecovery impl head_peer not cleared: {head_peer:?}"
@@ -933,6 +949,12 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 }
             }
             PeerWalTraceEvent::LandHandoffCas { host, writer_epoch, old_peer, new_peer } => {
+                if prev.head_epoch != writer_epoch {
+                    return Err(format!(
+                        "LandHandoffCas writer_epoch={writer_epoch} is fenced by head_epoch={}",
+                        prev.head_epoch
+                    ));
+                }
                 match prev.writer[hidx(host)] {
                     Some(WriterPhase::Serving {
                         epoch,
@@ -979,6 +1001,12 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 )),
             },
             PeerWalTraceEvent::FinishFailover { host, writer_epoch, old_peer, cold, head_peer } => {
+                if prev.head_epoch != writer_epoch {
+                    return Err(format!(
+                        "FinishFailover writer_epoch={writer_epoch} is fenced by head_epoch={}",
+                        prev.head_epoch
+                    ));
+                }
                 if head_peer.is_some() {
                     return Err(format!(
                         "FinishFailover impl head_peer not cleared: {head_peer:?}"
@@ -1034,6 +1062,12 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 }
             }
             PeerWalTraceEvent::FinishDetach { host, writer_epoch, cold, head_peer } => {
+                if prev.head_epoch != writer_epoch {
+                    return Err(format!(
+                        "FinishDetach writer_epoch={writer_epoch} is fenced by head_epoch={}",
+                        prev.head_epoch
+                    ));
+                }
                 if head_peer.is_some() {
                     return Err(format!("FinishDetach impl head_peer not cleared: {head_peer:?}"));
                 }
@@ -1406,5 +1440,52 @@ mod tests {
             writer_epoch: 1,
         });
         assert!(validate_peer_wal_trace(Rules::ALL, &valid_detach).is_err());
+
+        // A fenced writer's FinishDetach after takeover must be rejected and cannot grant
+        // a second drop authorization after a sweep already removed the replica.
+        let fenced_detach = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::StartDetach {
+                host: 1,
+                writer_epoch: 1,
+                committed: 0,
+                max_peer_acked: 0,
+            },
+            PeerWalTraceEvent::Take {
+                host: 3,
+                head_epoch: 2,
+                head_peer: Some(p),
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::FenceAndRead {
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 2,
+                promised_epoch: 2,
+                replica_end: 0,
+            },
+            PeerWalTraceEvent::FinishRecovery {
+                host: 3,
+                writer_epoch: 2,
+                old_peer: p,
+                orphan_drain: false,
+                cold: 0,
+                head_peer: None,
+            },
+            PeerWalTraceEvent::FinishDetach { host: 1, writer_epoch: 1, cold: 0, head_peer: None },
+            PeerWalTraceEvent::SweepReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        assert!(validate_peer_wal_trace(Rules::ALL, &fenced_detach).is_err());
     }
 }
