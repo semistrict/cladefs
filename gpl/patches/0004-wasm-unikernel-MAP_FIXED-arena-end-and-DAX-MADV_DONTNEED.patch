@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: unikernel: check full private arena in uk_user_owns_range and keep DAX MADV_DONTNEED
+
+Upstream's uk_user_owns_range() checked uk_priv_cur (which uk_priv_free() shrinks back on a tail
+munmap, and which is read without uk_priv_lock) and uk_brk_cur instead of the reserved private
+arena [kw_uk_arena_start, kw_uk_arena_end) and [uk_brk_base, uk_brk_end). A MAP_FIXED remap onto
+a page just unmapped from the tail of the arena (as in diff_guest's partial-trim test) then failed
+with ENOMEM.
+
+Also keep MADV_DONTNEED on DAX mappings (addr >= memory_end) as a no-op returning 0 rather than
+ENOMEM, matching Linux file-backed DAX semantics.
+
+---
+ arch/wasm/kernel/unikernel.c | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -398,20 +398,22 @@
+ 		return true;
+ 	end = addr + len;
+ 
+-	if (kw_uk_arena_start && addr >= kw_uk_arena_start && end <= uk_priv_cur)
+-		return true;
+-	if (uk_brk_base && addr >= uk_brk_base && end <= uk_brk_cur)
+-		return true;
++	if (kw_uk_arena_start && addr >= kw_uk_arena_start && end <= kw_uk_arena_end)
++		return true;
++	if (READ_ONCE(uk_brk_base) && addr >= READ_ONCE(uk_brk_base) &&
++	    end <= READ_ONCE(uk_brk_end))
++		return true;
+ 
+ 	mutex_lock(&uk_allocs_lock);
+ 	while (cur < end) {
+ 		unsigned long best = cur;
+ 		struct uk_alloc *rec;
+ 
+-		if (kw_uk_arena_start && cur >= kw_uk_arena_start && cur < uk_priv_cur)
+-			best = max(best, min(uk_priv_cur, end));
+-		if (uk_brk_base && cur >= uk_brk_base && cur < uk_brk_cur)
+-			best = max(best, min(uk_brk_cur, end));
++		if (kw_uk_arena_start && cur >= kw_uk_arena_start && cur < kw_uk_arena_end)
++			best = max(best, min(kw_uk_arena_end, end));
++		if (READ_ONCE(uk_brk_base) && cur >= READ_ONCE(uk_brk_base) &&
++		    cur < READ_ONCE(uk_brk_end))
++			best = max(best, min(READ_ONCE(uk_brk_end), end));
+ 		list_for_each_entry(rec, &uk_allocs, list) {
+ 			unsigned long rstart = (unsigned long)rec->addr;
+ 			unsigned long rend = rstart + rec->size;
+@@ -1010,8 +1012,9 @@
+ 		 *   would wipe the file).
+ 		 * - MAP_PRIVATE / read-only file buffers: reload from the backing file.
++		 * - Memory past RAM (a DAX window) is a file's: leave it alone.
+ 		 */
+-		if (!uk_user_owns_range(addr, alen))
+-			return -ENOMEM;
+-		{
++		if (addr < memory_end && !uk_user_owns_range(addr, alen))
++			return -ENOMEM;
++		if (addr < memory_end) {
+ 			unsigned long cur = addr;
+ 			unsigned long aend = addr + alen;

@@ -343,8 +343,6 @@ static const char *cpu_state_name(uint32_t st) {
 		return "off";
 	case UK_CPU_RUNNING:
 		return "running";
-	case UK_CPU_DEAD:
-		return "dead";
 	default:
 		return "?";
 	}

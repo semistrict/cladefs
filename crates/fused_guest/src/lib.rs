@@ -239,7 +239,9 @@ fn rewrite_linking(
 }
 
 /// Gives a non-standard data segment a `.data.uk_*` name, which the kit's linker script places
-/// before `_end`; TLS segments keep theirs (their relocations name them), marked TLS.
+/// before `_end`; normalizes all TLS segments (`.tdata*`, `.tbss*`, or `SEGMENT_TLS`) to `.tdata`
+/// with `SEGMENT_TLS` so `wasm-ld --no-merge-data-segments` puts them in the single TLS output
+/// segment that `__wasm_init_tls` copies and sizes.
 fn rename_segments(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = Cursor::new(body);
     let count = c.count("segment info")?;
@@ -252,7 +254,9 @@ fn rename_segments(body: &[u8]) -> Result<Vec<u8>, Error> {
         let tls =
             flags & SEGMENT_TLS != 0 || is_section(name, ".tdata") || is_section(name, ".tbss");
         let standard = [".data", ".rodata", ".bss"].iter().any(|s| is_section(name, s));
-        if tls || standard {
+        if tls {
+            put_name(&mut out, ".tdata");
+        } else if standard {
             put_name(&mut out, name);
         } else {
             let clean: String = name
@@ -550,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn renames_custom_data_segments_and_keeps_tls_ones() {
+    fn renames_custom_data_segments_and_normalizes_tls_ones() {
         let mut body = Vec::new();
         let segments =
             [(".rodata.x", 0), ("__llvm_prf_cnts", 0), (".tbss.t", 0), ("custom", SEGMENT_TLS)];
@@ -573,8 +577,8 @@ mod tests {
             [
                 (".rodata.x".to_owned(), 0),
                 (".data.uk___llvm_prf_cnts".to_owned(), 0),
-                (".tbss.t".to_owned(), SEGMENT_TLS),
-                ("custom".to_owned(), SEGMENT_TLS),
+                (".tdata".to_owned(), SEGMENT_TLS),
+                (".tdata".to_owned(), SEGMENT_TLS),
             ]
         );
     }

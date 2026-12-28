@@ -9,9 +9,11 @@
 [submodule "gpl/unkernel"]
 	path = gpl/unkernel
 	url = https://github.com/semistrict/unkernel.git
+	branch = main
 [submodule "gpl/wabt"]
 	path = gpl/wabt
 	url = https://github.com/semistrict/wabt.git
+	branch = main
 [submodule "vendor/workerd"]
 	path = vendor/workerd
 	url = https://github.com/semistrict/workerd.git

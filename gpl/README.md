@@ -16,7 +16,7 @@ Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to thir
 
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.4** kernel base | GPL-2.0 | Upstream commit `87b69755cfd30f028f8f8822a7f1ea88036f7d88` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, ext4-DAX, `knfsd`, its wasm64 musl, + cladefs patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/` |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | cladefs's host of the fused guest and its DAX device | GPL-2.0 OR BSD-3-Clause | `gpl/host/`, `gpl/cladefs_unkernel_dax/` |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **`cladefs-guest`** (fused into the kernel) and Rust's std for wasm64 | BSD-3-Clause; MIT OR Apache-2.0 | `crates/cladefs_guest/`, `crates/cladefs_*_guest/`, `tools/rust_wasm64/`, Rust 1.101.0's rust-src |
@@ -46,7 +46,7 @@ git submodule update --init gpl/unkernel gpl/wabt
 
 Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall.
 
-From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.3.8, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
+From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
 
 ```sh
 # 1. Standalone GPL-2.0 zero-copy kwdax AOT wasm2c subprocess for cladefsd (Serve9p / ServeNfs)
