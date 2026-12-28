@@ -18,8 +18,8 @@
 
 use super::device::MadsimGuestDevice;
 use super::{
-    Bound, Cuts, Kept, RemoveFailpoint, block_of, connect, daemon_on, guest, hosts_keeping,
-    kill_down, manager, peer, within, world, world_of_objects,
+    Bound, Cuts, Kept, RemoveFailpoint, block_of, connect, daemon_on, guest, host_at,
+    hosts_keeping, kill_down, manager, peer, within, world, world_of_objects,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -283,9 +283,7 @@ async fn verify_blocks(
 }
 
 fn host_index_for_addr(addr: &str, count: u8) -> u8 {
-    (1..=count)
-        .find(|&h| peer(h).to_string() == addr)
-        .unwrap_or_else(|| panic!("unknown peer addr {addr}"))
+    host_at(addr, count).unwrap_or_else(|| panic!("unknown peer addr {addr}"))
 }
 
 #[madsim::test]
@@ -1207,10 +1205,22 @@ async fn peer_wal_writer_lost_as_its_backups_disk_is_full_loses_no_answered_comm
 
 #[madsim::test]
 async fn peer_wal_orphan_self_drain_on_backup_shutdown() {
+    orphan_self_drains(Kept::peer_wal(2)).await;
+}
+
+/// The head names the backup peer as its writer dialled it, by another address than the backup's
+/// own: the replica is no less the only copy of the commits answered, and is not dropped as
+/// another's.
+#[madsim::test]
+async fn peer_wal_orphan_self_drain_of_a_backup_known_by_another_address() {
+    orphan_self_drains(Kept::peer_wal(2).with_peers_by_name()).await;
+}
+
+async fn orphan_self_drains(kept: Kept) {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
+    let (nodes, _roots) = hosts_keeping(2, &bucket, kept);
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
     mgr.spawn(async {
@@ -1249,7 +1259,8 @@ async fn peer_wal_orphan_self_drain_on_backup_shutdown() {
     });
 
     attached_rx.await.unwrap();
-    let _ = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    assert_eq!(attached.addr == peer(2).to_string(), !kept.peers_by_name, "{attached:?}");
     faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
     tail_tx.send(()).unwrap();
     let expected = done_rx.await.unwrap();

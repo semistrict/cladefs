@@ -74,6 +74,19 @@ pub fn peer(host: u8) -> SocketAddr {
     SocketAddr::new(host_ip(host), PEERS)
 }
 
+/// The peer address of `host` by its name, as its peers may know it while it knows itself by
+/// [`peer`].
+pub fn peer_by_name(host: u8) -> String {
+    let name = format!("host{host}.sim");
+    madsim::net::NetSim::current().add_dns_record(&name, host_ip(host));
+    format!("{name}:{PEERS}")
+}
+
+/// Which of the first `count` hosts is known to a peer as `addr`.
+pub fn host_at(addr: &str, count: u8) -> Option<u8> {
+    (1..=count).find(|&host| peer(host).to_string() == addr || peer_by_name(host) == addr)
+}
+
 pub fn master_key() -> String {
     "ab".repeat(32)
 }
@@ -946,6 +959,8 @@ pub struct Kept {
     pub alternating_zones: bool,
     pub nvme_part_cache: bool,
     pub ratchet: RatchetPolicy,
+    /// Each host's peers are listed to it by their names, itself by its address.
+    pub peers_by_name: bool,
 }
 
 impl Kept {
@@ -959,6 +974,7 @@ impl Kept {
         alternating_zones: false,
         nvme_part_cache: false,
         ratchet: RatchetPolicy::Manual,
+        peers_by_name: false,
     };
 
     pub const fn peer_wal(count: u8) -> Self {
@@ -971,6 +987,11 @@ impl Kept {
 
     pub const fn with_alternating_zones(mut self) -> Self {
         self.alternating_zones = true;
+        self
+    }
+
+    pub const fn with_peers_by_name(mut self) -> Self {
+        self.peers_by_name = true;
         self
     }
 
@@ -1179,8 +1200,12 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
-        cfg.peers.peers =
-            peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
+        let hosts = 1..=kept.peers.unwrap_or(0);
+        let known_as = |to: IpAddr| match hosts.clone().find(|&host| host_ip(host) == to) {
+            Some(host) if kept.peers_by_name && to != ip => peer_by_name(host),
+            _ => SocketAddr::new(to, PEERS).to_string(),
+        };
+        cfg.peers.peers = peers.into_iter().map(known_as).collect();
         if kept.alternating_zones {
             let host_octet = match ip {
                 IpAddr::V4(v4) => v4.octets()[3],
