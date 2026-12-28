@@ -604,35 +604,45 @@ fn run_workload_inner(
                 &mut oracle,
             )?;
         } else {
-            // Drain the initial resize+flush before baseline snapshots so setup uploads never
-            // leak into the measured workload window.
             env.wait_uploaded(&disk.open_cell)?;
         }
-        cells.push(disk);
+        // Close setup cells so all setup uploads, local acks, and any periodic/clean-close
+        // prefill checkpoints settle 100% before the measured workload baseline.
+        let cell_id = disk.cell_id;
+        let cell_dir = disk.cell_dir.clone();
+        StressEnv::close_disk_cell(&env.host, disk)?;
+        cells.push((cell_id, cell_dir));
         trackers.push(tracker);
         oracles.push(oracle);
     }
 
-    // For `cold-read`, close all pre-filled cells and reopen them read-only from the bucket on
-    // fresh hosts before taking the "before" metric snapshots.
+    // Reopen cells cleanly for the measured workload phase.
     let mut cold_hosts: Vec<Arc<cladefs_core::Host>> = Vec::new();
-    if workload == WorkloadKind::ColdRead {
-        let mut reopened = Vec::with_capacity(cells_n);
-        for (i, disk) in cells.into_iter().enumerate() {
-            let cell_id = disk.cell_id;
-            StressEnv::close_disk_cell(&env.host, disk)?;
+    let mut active_cells = Vec::with_capacity(cells_n);
+    for (i, (cell_id, cell_dir)) in cells.into_iter().enumerate() {
+        if workload == WorkloadKind::ColdRead {
             let (cold_host, cold_disk) = env.reopen_cold_disk_cell(
                 cfg,
                 cell_id,
                 &format!("cold-{}", cell_id.id),
                 500_000 + cell_base + i as u64,
+                2,
                 cfg.part_cache_size > 0,
             )?;
             cold_hosts.push(cold_host);
-            reopened.push(cold_disk);
+            active_cells.push(cold_disk);
+        } else {
+            let warm_disk = env.reopen_warm_disk_cell(
+                cfg,
+                cell_id,
+                cell_dir,
+                200_000 + cell_base + i as u64,
+                2,
+            )?;
+            active_cells.push(warm_disk);
         }
-        cells = reopened;
     }
+    let cells = active_cells;
 
     let active_upload_metrics = |cold_hosts: &[Arc<cladefs_core::Host>]| {
         if workload == WorkloadKind::ColdRead {
@@ -691,34 +701,34 @@ fn run_workload_inner(
 
     let cell_ids: Vec<_> = cells.iter().map(|c| c.cell_id).collect();
     let drain_t0 = Instant::now();
-    let (s3_after, written_after, reloc_after, upload_after) = if workload == WorkloadKind::ColdRead
-    {
-        // Cold-read performs zero writes: snapshot before teardown so close activity never skews
-        // read metrics, while keeping cold hosts alive through the upload_metrics snapshot.
-        let snap = (
-            env.bucket_stats(),
-            local_cell::written(),
-            local_cell::relocations_committed(),
-            active_upload_metrics(&cold_hosts),
-        );
+    // Explicitly wait for all workload commits to upload and propagate any terminal upload error
+    // BEFORE closing (Uploader::close does not return upload errors).
+    if workload != WorkloadKind::ColdRead {
+        for disk in &cells {
+            env.wait_uploaded(&disk.open_cell)?;
+        }
+    }
+    let drain = drain_t0.elapsed();
+
+    // Snapshot end counters AFTER upload barrier and BEFORE teardown close so clean-close
+    // checkpoints and WAL detach are tracked separately in `teardown_s3` instead of skewing
+    // workload totals.
+    let s3_after = env.bucket_stats();
+    let written_after = local_cell::written();
+    let reloc_after = local_cell::relocations_committed();
+    let upload_after = active_upload_metrics(&cold_hosts);
+
+    if workload == WorkloadKind::ColdRead {
         for (cold_host, disk) in cold_hosts.into_iter().zip(cells.into_iter()) {
             StressEnv::close_disk_cell(&cold_host, disk)?;
         }
-        snap
     } else {
-        // Wait for all committed epochs to upload and cleanly close cells (without synthesizing an
-        // extra commit) so coalesced uploads, checkpoints, relocations, and inline cleanup finish.
         for disk in cells {
             StressEnv::close_disk_cell(&env.host, disk)?;
         }
-        (
-            env.bucket_stats(),
-            local_cell::written(),
-            local_cell::relocations_committed(),
-            active_upload_metrics(&cold_hosts),
-        )
-    };
-    let drain = drain_t0.elapsed();
+    }
+    let s3_after_teardown = env.bucket_stats();
+    let teardown_s3 = S3Delta::between(&s3_after, &s3_after_teardown);
 
     let mut write_ops = 0u64;
     let mut read_ops = 0u64;
@@ -772,6 +782,7 @@ fn run_workload_inner(
                     cell_id,
                     &format!("verify-{}", cell_id.id),
                     700_000 + cell_base + i as u64,
+                    3,
                     false,
                 )?;
                 oracle.verify(&v_disk.blocks, cfg.working_set)?;
@@ -793,6 +804,8 @@ fn run_workload_inner(
         cells: cells_n,
         io_size,
         ops_per_flush,
+        bucket_prefix: env.bucket_label().to_owned(),
+        bucket_retained: env.bucket_retained(),
         wall_ms: wall.as_secs_f64() * 1e3,
         drain_ms: drain.as_secs_f64() * 1e3,
         write_ops,
@@ -829,6 +842,7 @@ fn run_workload_inner(
         block_device: BlockDeviceDelta::from_flush_stats(bd_total),
         local,
         s3,
+        teardown_s3,
         bucket_inventory,
         gc,
         verified,

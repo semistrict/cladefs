@@ -520,6 +520,8 @@ pub struct WorkloadReport {
     pub cells: usize,
     pub io_size: usize,
     pub ops_per_flush: usize,
+    pub bucket_prefix: String,
+    pub bucket_retained: bool,
 
     pub wall_ms: f64,
     pub drain_ms: f64,
@@ -555,6 +557,7 @@ pub struct WorkloadReport {
     pub block_device: BlockDeviceDelta,
     pub local: LocalStats,
     pub s3: S3Delta,
+    pub teardown_s3: S3Delta,
     pub bucket_inventory: BucketInventory,
     pub gc: Option<GcReport>,
     pub verified: Option<bool>,
@@ -803,6 +806,22 @@ pub fn print_detail(r: &WorkloadReport) {
         r.bucket_inventory.other_objects,
         fmt_bytes(r.bucket_inventory.other_bytes),
     );
+    if r.teardown_s3.total_ops > 0 {
+        println!(
+            "  teardown: obj_ops={} (put={} get={} del={})  uploaded={}",
+            r.teardown_s3.total_ops,
+            r.teardown_s3.total_puts,
+            r.teardown_s3.total_gets,
+            r.teardown_s3.total_deletes,
+            fmt_bytes(r.teardown_s3.uploaded_total_bytes),
+        );
+    }
+    if r.bucket_retained {
+        println!(
+            "  retained: {} (temporary local tenant KMS key is discarded on exit)",
+            r.bucket_prefix
+        );
+    }
     if let Some(gc) = &r.gc {
         println!(
             "  gc:       wall={:.1}ms  deleted={} ({})  gc_s3_ops={} (get={} list={} list-delim={} put={} del={} del-batch={})  post_gc_bucket={} ({} objs, space_amp={:.2}x)",

@@ -9,9 +9,9 @@ use crate::storage_stress::config::{BLOCK_SIZE, Config, FsyncMode};
 use crate::storage_stress::metrics::{
     BucketInventory, CountingDevice, DeviceCounters, GcReport, S3Delta, ratio,
 };
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use block_device::BlockDevice;
-use bucket_cell::bucket::{Bucket as _, DELETE_BATCH};
+use bucket_cell::bucket::{Bucket as _, DELETE_BATCH, PutMode};
 use bucket_cell::cache::Cache;
 use bucket_cell::collector::Collector;
 use bucket_cell::object_bucket::{ObjectBucket, Stats as BucketStats};
@@ -28,19 +28,59 @@ use object_store::memory::InMemory;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+use url::Url;
 
 pub const TENANT: u64 = 1;
 
-// Process-wide unique run counter to prevent prefix collisions on persistent --bucket-url runs.
-static RUN_NONCE: AtomicU64 = AtomicU64::new(1);
+const OWNER_MARKER_KEY: &str = "stress-run-owner";
 
 fn unique_run_tag(base_tag: &str) -> String {
-    let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    // Monotonic nonce unique within this process.
-    let nonce = RUN_NONCE.fetch_add(1, Ordering::Relaxed);
-    format!("{base_tag}-{millis}-{}-{nonce}", std::process::id())
+    let mut bytes = [0u8; 16];
+    extent_keys::random::fill(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        // Writing hex into an in-memory String is infallible.
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("{base_tag}-{hex}")
+}
+
+/// Parses `raw_url`, rejects queries/fragments, appends `unique_tag` as a single child path
+/// segment, and returns `(scoped_url_string, optional_file_dir)` derived from the exact same
+/// parsed URL.
+fn scope_bucket_url(raw_url: &str, unique_tag: &str) -> Result<(String, Option<PathBuf>)> {
+    let mut parsed =
+        Url::parse(raw_url).with_context(|| format!("parsing --bucket-url {raw_url:?}"))?;
+    ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "--bucket-url ({raw_url:?}) must not contain a query string or fragment"
+    );
+    if parsed.scheme() == "memory" {
+        bail!("--bucket-url does not support memory:// (omit --bucket-url for in-memory runs)");
+    }
+    {
+        let mut segs = parsed
+            .path_segments_mut()
+            .map_err(|()| anyhow!("--bucket-url ({raw_url:?}) cannot be a base URL"))?;
+        segs.pop_if_empty();
+        segs.push(unique_tag);
+    }
+    let last_seg = parsed.path_segments().and_then(|mut s| s.next_back());
+    ensure!(
+        last_seg == Some(unique_tag),
+        "failed to scope --bucket-url {raw_url:?} under child segment {unique_tag}"
+    );
+    let file_dir = if parsed.scheme() == "file" {
+        let dir = parsed
+            .to_file_path()
+            .map_err(|()| anyhow!("invalid file:// --bucket-url {}", parsed.as_str()))?;
+        Some(dir)
+    } else {
+        None
+    };
+    Ok((parsed.to_string(), file_dir))
 }
 
 pub struct OpenedDiskCell {
@@ -56,6 +96,8 @@ pub struct StressEnv {
     pub bucket: Arc<ObjectBucket>,
     bucket_label: String,
     persistent_bucket: bool,
+    /// Armed only after this run exclusively creates its run-ownership marker (and file dir).
+    cleanup_armed: bool,
     file_bucket_dir: Option<PathBuf>,
     keep_bucket: bool,
     upload: local_cell::upload::Runtime,
@@ -87,14 +129,39 @@ impl StressEnv {
         };
 
         let unique_tag = unique_run_tag(run_tag);
-        let (bucket, bucket_label, persistent_bucket, file_bucket_dir) = match &cfg.bucket_url {
+        let (bucket, bucket_label, persistent_bucket, cleanup_armed, file_bucket_dir) = match &cfg
+            .bucket_url
+        {
             Some(url) => {
-                let trimmed = url.trim_end_matches('/');
-                let scoped = format!("{trimmed}/{unique_tag}");
-                let file_dir = scoped.strip_prefix("file://").map(PathBuf::from);
-                let b = ObjectBucket::from_url(&scoped)
-                    .map_err(|e| anyhow!("opening bucket {scoped}: {e}"))?;
-                (Arc::new(b), scoped, true, file_dir)
+                let (scoped, file_dir) = scope_bucket_url(url, &unique_tag)?;
+                if let Some(dir) = &file_dir {
+                    if let Some(parent) = dir.parent() {
+                        std::fs::create_dir_all(parent).with_context(|| {
+                            format!("creating parent bucket dir {}", parent.display())
+                        })?;
+                    }
+                    // Exclusively create the run subdirectory; fail if it already exists.
+                    std::fs::create_dir(dir).with_context(|| {
+                        format!(
+                            "creating exclusive file:// run directory {} (prefix collision)",
+                            dir.display()
+                        )
+                    })?;
+                }
+                let b = Arc::new(
+                    ObjectBucket::from_url(&scoped)
+                        .map_err(|e| anyhow!("opening bucket {scoped}: {e}"))?,
+                );
+                // Claim exclusive ownership of this scoped prefix before arming cleanup.
+                let claim_res = rt.block_on(b.put(
+                    OWNER_MARKER_KEY,
+                    unique_tag.as_bytes().to_vec().into(),
+                    PutMode::Create,
+                ));
+                if let Err(err) = claim_res {
+                    bail!("failed to claim exclusive ownership of bucket prefix {scoped}: {err}");
+                }
+                (b, scoped, true, true, file_dir)
             }
             None => {
                 let mem = Arc::new(InMemory::new());
@@ -116,6 +183,7 @@ impl StressEnv {
                 (
                     Arc::new(ObjectBucket::new(objects, "")),
                     format!("memory:///{unique_tag}"),
+                    false,
                     false,
                     None,
                 )
@@ -160,6 +228,7 @@ impl StressEnv {
             bucket,
             bucket_label,
             persistent_bucket,
+            cleanup_armed,
             file_bucket_dir,
             keep_bucket: cfg.keep_bucket,
             upload,
@@ -175,11 +244,15 @@ impl StressEnv {
         &self.bucket_label
     }
 
-    /// Removes every object created under this run's scoped persistent bucket prefix (and for
-    /// `file://` buckets, removes the run-owned subdirectory including `.lock` files).
-    /// No-op for in-memory buckets or when `--keep-bucket` was requested.
+    pub fn bucket_retained(&self) -> bool {
+        self.persistent_bucket && self.keep_bucket
+    }
+
+    /// Removes every object created under this run's exclusively owned persistent bucket prefix
+    /// (and for `file://` buckets, removes the run-owned subdirectory including `.lock` files).
+    /// No-op for in-memory buckets, unowned prefixes, or when `--keep-bucket` was requested.
     pub fn cleanup_bucket(&self) -> Result<()> {
-        if !self.persistent_bucket || self.keep_bucket {
+        if !self.cleanup_armed || !self.persistent_bucket || self.keep_bucket {
             return Ok(());
         }
         let rt = local_cell::upload::bucket_runtime_on(self.host.local())?;
@@ -354,6 +427,70 @@ impl StressEnv {
         Ok(OpenedDiskCell { cell_id, cell_dir, open_cell, blocks, counters })
     }
 
+    /// Reopens an existing local cell directory on `self.host` after setup/prefill close so the
+    /// measured workload starts with a completely quiescent uploader (zero pending setup acks or
+    /// checkpoints) while preserving the warm local cell directory and host caches.
+    pub fn reopen_warm_disk_cell(
+        &self,
+        cfg: &Config,
+        cell_id: CellId,
+        cell_dir: PathBuf,
+        holder: u64,
+        token: u64,
+    ) -> Result<OpenedDiskCell> {
+        let uploading = self.upload_options(cfg);
+        let local_opts = Self::local_options(cfg);
+        let rt = local_cell::upload::bucket_runtime_on(self.host.local())?;
+
+        let open_cell = rt.block_on(async {
+            let dir_for_open = cell_dir.clone();
+            let local_host = Arc::clone(self.host.local());
+            let recovering = host_fs::blocking_async(move || {
+                let dir = HostDir::new_on(&local_host, &dir_for_open)?;
+                LocalCell::recover(dir)
+            })
+            .await?;
+
+            let (local, uploader) = local_cell::upload::open(
+                recovering,
+                local_opts,
+                Arc::clone(&self.bucket),
+                (holder, uploading.clone()),
+                &self.upload,
+            )
+            .await?;
+
+            let opened = Opened {
+                local,
+                bucket: Arc::clone(&self.bucket),
+                uploader,
+                owned_bucket_child: false,
+                created_dir_inode: None,
+                holder,
+                token,
+            };
+            let arena = cladefs_core::pages::Arena::new_on(&self.host)?;
+            let opening = Opening::keeping_on(
+                Arc::clone(&self.host),
+                uploading,
+                cladefs_core::ArenaChoice::Tenant(arena),
+            )
+            .for_host();
+            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+        })?;
+
+        let open_cell = Arc::new(open_cell);
+        let (counting, counters) =
+            CountingDevice::new(OpenCellDevice::new_cached(Arc::clone(&open_cell), None)?);
+        let blocks = BlockDevice::open(
+            DeviceHolder::new(counting),
+            block_device::Options { max_extent_blocks: cfg.max_extent_blocks },
+        )?;
+        blocks.set_sparse_denom(cfg.sparse_denom);
+
+        Ok(OpenedDiskCell { cell_id, cell_dir, open_cell, blocks, counters })
+    }
+
     /// Opens an existing bucket-backed cell into a brand-new empty local directory (and fresh
     /// `Host`, so extent cache & local page cache are completely cold!).
     pub fn reopen_cold_disk_cell(
@@ -362,6 +499,7 @@ impl StressEnv {
         cell_id: CellId,
         subdir: &str,
         holder: u64,
+        token: u64,
         with_part_cache: bool,
     ) -> Result<(Arc<Host>, OpenedDiskCell)> {
         let cold_host = Host::new();
@@ -438,7 +576,7 @@ impl StressEnv {
                 owned_bucket_child: false,
                 created_dir_inode: None,
                 holder,
-                token: 2,
+                token,
             };
             let arena = cladefs_core::pages::Arena::new_on(&cold_host)?;
             let opening = Opening::keeping_on(

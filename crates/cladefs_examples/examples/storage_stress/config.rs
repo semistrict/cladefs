@@ -280,6 +280,7 @@ Bucket & environment:
   --bucket-url URL        Use real object store URL (s3://, file://, gs://); default: InMemory.
                           Creates a unique per-run prefix and cleans it up on exit unless --keep-bucket
   --keep-bucket           Keep objects created under --bucket-url after the run finishes
+                          (prints retained prefix; note the temporary local KMS key is discarded)
   --s3-rtt-ms MS          Simulated per-call S3 PUT/GET RTT on InMemory store (default: 0)
   --pace-ms MS            Sleep MS between flushes to span upload intervals (default: 0)
   --dir PATH              Local directory for cell files (overrides CLADEFS_BENCH_DIR/tempdir)
@@ -441,6 +442,22 @@ Checks & output:
             self.working_set
         );
         ensure!(self.total_write >= BLOCK_SIZE, "--total-write must be at least {BLOCK_SIZE}");
+        if self.ops_limit.is_none() {
+            for &w in &self.workloads {
+                if w == WorkloadKind::ColdRead {
+                    continue;
+                }
+                let eff_io = self.effective_io_size(w) as u64;
+                ensure!(
+                    self.total_write >= eff_io && self.total_write.is_multiple_of(eff_io),
+                    "--total-write ({}) must be a non-zero multiple of workload {}'s io_size ({}); \
+                     pass --io-size or --ops",
+                    fmt_bytes(self.total_write),
+                    w.name(),
+                    fmt_bytes(eff_io),
+                );
+            }
+        }
         ensure!(self.ops_per_flush >= 1, "--ops-per-flush must be >= 1");
         ensure!(self.cells >= 1, "--cells must be >= 1");
         ensure!(
