@@ -7,7 +7,8 @@
 //! sharing extents right under DAX (`dead-ends/xfs-reflink-disks.md`).
 //!
 //! Telling takes a read of the disk's first block, maybe from the bucket, which no opening waits
-//! for: whoever opens a disk has it done in the background, and cuts it short as the disk goes.
+//! for: whoever opens a disk has it done in the background, and cuts it short as the disk goes, or
+//! does it as the guest first reads that block.
 
 use block_device::BlockDevice;
 use cladefs_core::CellId;

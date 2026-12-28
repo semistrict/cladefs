@@ -245,10 +245,9 @@ impl LookaheadTracker {
     pub(super) fn try_enter(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.handles.retain(|h| !h.is_finished());
-        if state.draining
-            || state.tasks >= MAX_LOOKAHEAD_INFLIGHT
-            || state.credits >= MAX_LOOKAHEAD_INFLIGHT
-        {
+        // Each lookahead task holds a credit as long as it runs, so the credits bound the tasks too;
+        // `tasks` counts the auxiliary ones as well, which take no lookahead's place.
+        if state.draining || state.credits >= MAX_LOOKAHEAD_INFLIGHT {
             return false;
         }
         state.tasks += 1;

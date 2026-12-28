@@ -76,11 +76,6 @@ impl Connection {
                 ));
             }
         };
-        let xfs_look = crate::old_xfs::Look::start(
-            self.tenant.daemon(),
-            open_cell.cell(),
-            Arc::clone(&blocks),
-        );
         *guard = Some(DaxDisk {
             blocks,
             window_len,
@@ -88,7 +83,7 @@ impl Connection {
             mapped_chunks: std::collections::BTreeMap::new(),
             pending_discards: BoundedRanges::new(crate::memory_backend::MAX_DISK_PENDING_DISCARDS),
             failed: false,
-            _xfs_look: xfs_look,
+            looked_for_xfs: false,
         });
         Ok(size)
     }
@@ -159,6 +154,11 @@ impl Connection {
             open_cell.map_many_keeping_private(&mappings).await?;
         }
         disk.mapped_chunks.insert(chunk, chunk_end);
+        // The guest's first read of the image's start, as it mounts it, which waits for that block
+        // anyway: so nothing that outlives the request holds the disk for it.
+        if chunk == 0 && !std::mem::replace(&mut disk.looked_for_xfs, true) {
+            crate::old_xfs::warn(open_cell.cell(), &disk.blocks).await;
+        }
         Ok(())
     }
 
