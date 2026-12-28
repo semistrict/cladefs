@@ -31,3 +31,11 @@ trap '"${bazel_cmd[@]}" shutdown' EXIT
 "${bazel_cmd[@]}" test --jobs="$jobs" //crates/spec_models:placed_parts_spec_test
 "${bazel_cmd[@]}" build --jobs="$jobs" --config=madsim //:madsim_tests //:madsim_fuzz_tests
 "${bazel_cmd[@]}" build --jobs="$jobs" --config=sim //crates/local_cell:shuttle_test
+# Pre-build the static Linux musl binaries used by scripts/test-e2e.sh and
+# scripts/full-host-soak.sh so e2e runs reuse warm actions instead of rebuilding.
+if [[ $OSTYPE == linux* ]]; then
+  "${bazel_cmd[@]}" build --jobs="$jobs" --config="musl-$(uname -m)" \
+    //:release_bins \
+    //vendor:firecracker \
+    //guest/tests/guest-agent:guest-agent
+fi
