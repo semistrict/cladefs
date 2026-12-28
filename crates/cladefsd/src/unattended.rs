@@ -60,14 +60,16 @@ const AT_ONCE: usize = 16;
 /// [`RETRY_MOST`].
 const RETRY: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(30);
-/// [`RETRY_MOST`] while the daemon drains, which has not long.
-const RETRY_DRAINING: Duration = Duration::from_secs(5);
+/// Retry floor and ceiling while the daemon drains, which has not long: a transient bucket glitch
+/// retries promptly rather than carrying a multi-second pre-drain backoff past the drain window.
+const RETRY_DRAINING_FIRST: Duration = Duration::from_millis(100);
+const RETRY_DRAINING: Duration = Duration::from_secs(1);
 
 /// How long a simulated upload may be held up before it claims its cell.
 const CLAIM_HOLD: Duration = Duration::from_secs(3);
 
 /// How long after a look at what hand-overs left unsettled a drain looks again.
-const SETTLED_AGAIN: Duration = Duration::from_secs(1);
+const SETTLED_AGAIN: Duration = Duration::from_millis(200);
 
 /// What a daemon keeps of its task.
 pub(crate) struct State {
@@ -215,7 +217,8 @@ impl Turns {
             None => self.forget(&path),
             Some(left) if known.is_some_and(|turn| turn.left == left) => {}
             Some(left) => {
-                let turn = Turn { left, at: Some(self.first(left)), retry: RETRY };
+                let retry = if self.draining { RETRY_DRAINING_FIRST } else { RETRY };
+                let turn = Turn { left, at: Some(self.first(left)), retry };
                 self.set(path, turn);
             }
         }
@@ -224,11 +227,20 @@ impl Turns {
     /// The daemon drains, or is further with it: what waits for a guest, a hand-over or its next try
     /// waits as long as it does now.
     fn drains(&mut self, draining: bool, ending: Ending) {
+        let began = draining && !self.draining;
         (self.draining, self.ending) = (draining, ending);
         for (at, path) in std::mem::take(&mut self.due) {
             if let Some(turn) = self.of.remove(&path) {
                 let at = at.min(self.first(turn.left));
-                self.set(path, Turn { at: Some(at), ..turn });
+                let retry = if began { RETRY_DRAINING_FIRST } else { turn.retry };
+                self.set(path, Turn { at: Some(at), retry, ..turn });
+            }
+        }
+        if began {
+            // Reset any in-flight turn's backoff too so a failure right after SIGTERM retries at
+            // `RETRY_DRAINING_FIRST` instead of inheriting a multi-second pre-drain backoff.
+            for turn in self.of.values_mut() {
+                turn.retry = RETRY_DRAINING_FIRST;
             }
         }
     }
@@ -379,16 +391,36 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
         let to_upload = !cells::never_uploads(path).await?
             && match copies::naming(d, cell, path).await? {
                 None => false,
+                // A later placement already holds the cell: this directory can never upload to it.
+                Some(head)
+                    if bucket_cell::rules().tokens
+                        && head.token > cells::placement_token(d, path).await? =>
+                {
+                    false
+                }
                 // A take that never ended, as of a cell moved as soon as it was made: what the
                 // bucket has can't be told, however long that is waited for, until another take.
                 Some(head) if head.mid_take() => true,
-                Some(_) => cells::lacks_uploads(d, path).await?,
+                Some(_) => match cells::lacks_uploads(d, path).await {
+                    Ok(lacks) => lacks,
+                    Err(CellError { errno: Errno::ENOENT, .. }) => false,
+                    Err(err) => return Err(err),
+                },
             };
         if !to_upload {
             d.host.local().strike_closed(path);
             return Ok(None);
         }
-        cells::open_to_upload(d, path).await.map(|open| Some(Arc::new(open)))
+        match cells::open_to_upload(d, path).await {
+            Ok(open) => Ok(Some(Arc::new(open))),
+            // Fenced by a later placement or another directory (`Still::Here`), or deleted since
+            // `copies::naming`: this directory can never upload the cell again.
+            Err(CellError { errno: Errno::ESTALE | Errno::ENOENT, .. }) => {
+                d.host.local().strike_closed(path);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     };
     let opened = Box::pin(cladefs_core::caller::with_cancel(given_up, opening)).await;
     let open = match opened {
