@@ -148,9 +148,11 @@ The control plane finds out which, cell by cell, each by its own plan.
    - Anything else says neither: ask again, or retry the same `ReceiveCellHandover` on the destination, whose success also says that the cell is the destination's.
 3. **Stop the VM,** unless every one of its cells is the destination's and `WaitMemoryPostCopy` has succeeded there: then nothing is left to move, only [the source's copies to remove](#moving-a-hosts-vms).
    RAM that hasn't all arrived goes with the source.
-4. **Call `SyncCell` on the source for each persistent cell that stayed there.**
-   `QuiesceCellHandover` has a cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
-   Leave time for it before `sandbox-host` exits, and treat a cell it fails for as one whose host was lost.
+4. **Clean up on the source:**
+   - For each cell that moved (`EEXIST` from `AbortCellHandover`, or a `ReceiveCellHandover` that succeeded), call `FinishCellHandover` on the source with its plan so its old copy doesn't make the drain exit `1`.
+   - For each persistent cell that stayed on the source, call `SyncCell` there.
+     `QuiesceCellHandover` has a cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
+     Leave time for it before `sandbox-host` exits, and treat a cell it fails for as one whose host was lost.
 5. **Start the VM from its disks, as after a crash:** on the destination, if any of its cells is there, which then [takes the others as a stopped VM's](#starting-a-stopped-vm-on-another-host).
    Never start it on the source again once one of its cells has left.
 
@@ -358,7 +360,7 @@ Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need rea
 ## A fixed host, under systemd
 
 A **fixed host** is a machine that keeps its disk from one `cladefsd` to the next, such as a test host, a build worker or a developer's machine.
-Everything above about losing a host holds for it too; besides, a daemon started again finds the cells of the one before and uploads what they still hold.
+Everything above about losing a host holds for it too; besides, a daemon started again still has the cells of the one before on disk, and uploads what they hold once a VM reopens them or a caller runs `SyncCell`.
 
 `cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the daemon.
 When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their cells.
@@ -1240,11 +1242,12 @@ Move them by the same calls, as [ephemeral cells](#peer-live-migration-of-epheme
 
 ## Starting a stopped VM on another host
 
-A stopped VM's disks and SQLite cells open on any host that shares the bucket, whatever its peer site.
+A stopped VM's persistent (bucket-backed) disks and SQLite cells open on any host that shares the bucket, whatever its peer site.
+An ephemeral cell lives on its host alone and can't be taken from the bucket (`ESTALE`): move it by a hand-over while its source is still up, or treat it as lost when the host ends.
 The VM boots anew: its RAM is gone, unless it was [saved as a snapshot](#snapshotting-and-restoring-across-hosts).
 
 1. **Have the old host upload, if it is still there.**
-   Once the VM is stopped, call `SyncCell` there for each cell, or wait for the daemon's clean drain.
+   Once the VM is stopped, call `SyncCell` there for each persistent cell; waiting for a clean drain alone suffices only for cells still open when the drain begins, not for cells already closed after a crash or `QuiesceCellHandover`.
    A lost host can't: a `WAL` cell's last commits then come from its backup peer, and an `ORDERED` cell goes on from its last upload.
 2. **Take each cell on the new host.**
    Call `CreateCell` with the cell's tenant, ID, capacity and kind, and a `token` greater than its last.
@@ -1660,7 +1663,8 @@ A new build is a new pod template, and each host ends and is replaced as [any ot
    Containers of one pod are replaced together, so they never mix.
 2. **Compare `VIRTIO_EXTENT_VERSION` with the running build's.**
    If it changed, no VM can move live from an old host to a new one.
-   `sandbox-host` must then stop each VM and boot it on a new host from its disk, with the new guest driver, and its RAM is lost.
+   `sandbox-host` must then stop each VM and boot it on a new host from its persistent disks, with the new guest driver, and its RAM is lost.
+   Any ephemeral disk must still be handed over while the old host is up, or discarded explicitly, as a new host can't take it from the bucket.
 3. **Leave `[bucket] ratchet` at `"manual"`,** the default: old and new hosts run side by side for the whole rollout.
    Under `"latest"`, the first new pod cuts off every old host.
 4. **Apply the template and watch:** `cladefsd_build_info{commit="..."}` on each new host, the VMs left on old ones, and any host whose drain failed.
