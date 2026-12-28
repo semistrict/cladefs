@@ -134,7 +134,7 @@ _SUPPORTED_PLATFORM_METADATA = {
 }
 
 # Custom workspace cfgs that crate_universe always evaluates to false (never matched by target triples).
-_KNOWN_FALSE_CFGS = ("madsim", "fuzz", "fuzzing", "rewind_cov")
+_KNOWN_FALSE_CFGS = ("madsim", "fuzz", "fuzzing", "falsim_cov")
 
 # -----------------------------------------------------------------------------
 # Pure Starlark iterative TOML parser (no recursion, no while loops)

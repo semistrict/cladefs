@@ -56,7 +56,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   lib.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   bin/cladefs-chaos-client.rs bin/cladefs-cluster-audit.rs bin/cladefs-gets.rs
-  bin/cladefs-memory-driver.rs bin/cladefs-rewind-s3.rs bin/cladefs-vm-crash.rs
+  bin/cladefs-memory-driver.rs bin/cladefs-falsim-s3.rs bin/cladefs-vm-crash.rs
 e2e //crates/cladefs:cladefsctl_test cladefs/tests/cladefsctl.rs copies_are_dropped_through_the_daemon
   bin/cladefsctl/exports.rs bin/cladefsctl/main.rs bin/cladefsctl/parse.rs
   bin/cladefsctl/render.rs bin/cladefsctl/run.rs bin/cladefsd.rs
@@ -213,7 +213,7 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs gates.rs governor.rs grants.rs grpc.rs guest.rs held.rs
   http.rs lib.rs logging.rs memory.rs metrics.rs old_xfs.rs otel.rs otel/batch.rs peers.rs pool.rs
-  process.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
+  process.rs quota.rs reads.rs falsim_faults.rs run.rs stats.rs storage.rs telemetry.rs
   testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/peer_wal.rs tests/persist.rs tests/soak.rs
   tests/stream.rs tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs
 
@@ -368,7 +368,7 @@ e2e //crates/sqlite_cladefs:sqlite_test sqlite_cladefs/tests/sqlite.rs a_crash_l
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/sqlite.rs sqlite_transactions_survive_cancel_and_restart
   simulation.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
-  bin/cladefs-rewind-driver.rs
+  bin/cladefs-falsim-driver.rs
 
 crate sqlite_cladefs_ext production
 e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extension.rs a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension

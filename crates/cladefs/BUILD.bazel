@@ -143,7 +143,7 @@ cladefs_rust_binary(
     deps = _PROD_BIN_DEPS,
 )
 
-# Falsim exploration's harness (tools/rewind, //:rewind_bins): the chaos client and its agent, the
+# Falsim exploration's harness (tools/falsim, //:falsim_bins): the chaos client and its agent, the
 # memory-cell driver, the bucket audit and the fast S3 server the explorer's guests run.
 [
     cladefs_rust_binary(
@@ -158,7 +158,7 @@ cladefs_rust_binary(
         "cladefs-chaos-client",
         "cladefs-cluster-audit",
         "cladefs-memory-driver",
-        "cladefs-rewind-s3",
+        "cladefs-falsim-s3",
         "cladefs-vm-crash",
     ]
 ]
@@ -306,7 +306,7 @@ _CLI_PROGRAMS = [
     ":cladefs-cluster-audit",
     ":cladefs-gets",
     ":cladefs-memory-driver",
-    ":cladefs-rewind-s3",
+    ":cladefs-falsim-s3",
     ":cladefs-vm-crash",
     "//crates/bucket_cell:cladefs-gc-fill",
     "//crates/cladefs_fskit:cladefs-setup",
@@ -315,7 +315,7 @@ _CLI_PROGRAMS = [
     "//crates/fused_guest:fused-guest-localize",
     "//crates/libmachine_agent:libmachine-agent",
     "//crates/machined:machined",
-    "//crates/sqlite_cladefs:cladefs-rewind-driver",
+    "//crates/sqlite_cladefs:cladefs-falsim-driver",
 ]
 
 cladefs_rust_test(

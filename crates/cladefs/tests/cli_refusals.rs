@@ -34,17 +34,17 @@ fn malformed_arguments_are_rejected_before_startup() {
     let localize = env!("CARGO_BIN_EXE_fused-guest-localize");
     refuses(localize, &["in.o", "out.o", "ctors.S"], 1, "missing --runner SYMBOL");
     refuses(localize, &["--runner", "r", "in.o"], 1, "usage: fused-guest-localize");
-    // Falsim exploration's harness (tools/rewind): its guests start these by hand, so a renamed
+    // Falsim exploration's harness (tools/falsim): its guests start these by hand, so a renamed
     // subcommand or flag must fail here, not as a night of branches that never start. Each call
-    // tools/rewind/guest/*.sh makes is made here with the flags it passes, then a bad one: the
+    // tools/falsim/guest/*.sh makes is made here with the flags it passes, then a bad one: the
     // refusal must name the bad one, which it would not if an earlier flag had been renamed.
-    // chaos-oracle (the rewind driver's one-at-a-time suites, not the nightly's) reads its flags
+    // chaos-oracle (the falsim driver's one-at-a-time suites, not the nightly's) reads its flags
     // by name and ignores others, so only its subcommand is held.
-    let driver = env!("CARGO_BIN_EXE_cladefs-rewind-driver");
+    let driver = env!("CARGO_BIN_EXE_cladefs-falsim-driver");
     let chaos = env!("CARGO_BIN_EXE_cladefs-chaos-client");
     let memory = env!("CARGO_BIN_EXE_cladefs-memory-driver");
     let audit = env!("CARGO_BIN_EXE_cladefs-cluster-audit");
-    let s3 = env!("CARGO_BIN_EXE_cladefs-rewind-s3");
+    let s3 = env!("CARGO_BIN_EXE_cladefs-falsim-s3");
     for harness in [driver, chaos, memory, audit] {
         refuses(harness, &["--invalid"], 1, "unknown subcommand \"--invalid\"");
     }

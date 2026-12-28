@@ -21,7 +21,7 @@ fn main() {
 
 #[cfg(not(all(target_os = "linux", not(madsim))))]
 fn main() {
-    eprintln!("cladefs-rewind-driver requires Linux (non-madsim)");
+    eprintln!("cladefs-falsim-driver requires Linux (non-madsim)");
     std::process::exit(2);
 }
 
@@ -73,19 +73,19 @@ mod linux_main {
 
     fn usage() -> &'static str {
         "usage:\n  \
-         cladefs-rewind-driver s3-init HOST:PORT BUCKET ACCESS_KEY SECRET_KEY [REGION]\n  \
-         cladefs-rewind-driver extent-write SOCK CELL --count N --blocks B --mode uploaded|ordered|mixed --seed S --tag T [--delay-ms M]\n  \
-         cladefs-rewind-driver extent-verify SOCK CELL [--min-commits N] [--max-commits N] [--expect-tag T] [--forbid-tag T]\n  \
-         cladefs-rewind-driver extent-pressure SOCK CELL --target-commits N --blocks B --free-window W --seed S --tag T [--upload-every U] [--max-enospc R] [--retry-sleep-ms M]\n  \
-         cladefs-rewind-driver extent-session SOCK CELL FIFO_PATH\n  \
-         cladefs-rewind-driver sqlite-write SOCK CELL --start N --count C --tag T [--sync-after] [--unmapped]\n  \
-         cladefs-rewind-driver sqlite-verify SOCK CELL --min-rows N [--expect-tag T] [--unmapped]\n  \
-         cladefs-rewind-driver sqlite-session SOCK CELL FIFO_PATH [--unmapped]\n  \
-         cladefs-rewind-driver block-op SOCK CELL <write|stage-commit|stage-abort|discard|resize|read-hash> ...\n  \
-         cladefs-rewind-driver stream-fuzz SOCK CELL --seed S [--rounds N]\n  \
-         cladefs-rewind-driver import-gen OUT_PATH --kind KIND --seed S\n  \
-         cladefs-rewind-driver chaos-agent LISTEN_ADDR\n  \
-         cladefs-rewind-driver chaos-oracle HOST_A_ADDR HOST_B_ADDR --ops N [--suite mixed|ephemeral|memory|fencing|deep|multibucket|stream_block|import_fuzz|storage_chaos|uffd_memory]"
+         cladefs-falsim-driver s3-init HOST:PORT BUCKET ACCESS_KEY SECRET_KEY [REGION]\n  \
+         cladefs-falsim-driver extent-write SOCK CELL --count N --blocks B --mode uploaded|ordered|mixed --seed S --tag T [--delay-ms M]\n  \
+         cladefs-falsim-driver extent-verify SOCK CELL [--min-commits N] [--max-commits N] [--expect-tag T] [--forbid-tag T]\n  \
+         cladefs-falsim-driver extent-pressure SOCK CELL --target-commits N --blocks B --free-window W --seed S --tag T [--upload-every U] [--max-enospc R] [--retry-sleep-ms M]\n  \
+         cladefs-falsim-driver extent-session SOCK CELL FIFO_PATH\n  \
+         cladefs-falsim-driver sqlite-write SOCK CELL --start N --count C --tag T [--sync-after] [--unmapped]\n  \
+         cladefs-falsim-driver sqlite-verify SOCK CELL --min-rows N [--expect-tag T] [--unmapped]\n  \
+         cladefs-falsim-driver sqlite-session SOCK CELL FIFO_PATH [--unmapped]\n  \
+         cladefs-falsim-driver block-op SOCK CELL <write|stage-commit|stage-abort|discard|resize|read-hash> ...\n  \
+         cladefs-falsim-driver stream-fuzz SOCK CELL --seed S [--rounds N]\n  \
+         cladefs-falsim-driver import-gen OUT_PATH --kind KIND --seed S\n  \
+         cladefs-falsim-driver chaos-agent LISTEN_ADDR\n  \
+         cladefs-falsim-driver chaos-oracle HOST_A_ADDR HOST_B_ADDR --ops N [--suite mixed|ephemeral|memory|fencing|deep|multibucket|stream_block|import_fuzz|storage_chaos|uffd_memory]"
     }
 
     // -------------------------------------------------------------------------
@@ -816,7 +816,7 @@ mod linux_main {
         let unmapped = has_flag(flags, "--unmapped");
 
         let (cell, db) = open_sqlite_db(&sock, cell_id, unmapped)?;
-        let vfs_name = format!("cladefs-rewind-w-{}-{}", cell_id.tenant, cell_id.id);
+        let vfs_name = format!("cladefs-falsim-w-{}-{}", cell_id.tenant, cell_id.id);
         let _reg = register(&vfs_name, db.clone())?;
         let conn = Connection::open_with_flags_and_vfs(
             "sim.db",
@@ -872,7 +872,7 @@ mod linux_main {
         let unmapped = has_flag(flags, "--unmapped");
 
         let (_cell, db) = open_sqlite_db(&sock, cell_id, unmapped)?;
-        let vfs_name = format!("cladefs-rewind-v-{}-{}", cell_id.tenant, cell_id.id);
+        let vfs_name = format!("cladefs-falsim-v-{}-{}", cell_id.tenant, cell_id.id);
         let _reg = register(&vfs_name, db.clone())?;
         let conn = Connection::open_with_flags_and_vfs(
             "sim.db",
@@ -931,7 +931,7 @@ mod linux_main {
         let unmapped = has_flag(&args[3..], "--unmapped");
 
         let (cell, db) = open_sqlite_db(&sock, cell_id, unmapped)?;
-        let vfs_name = format!("cladefs-rewind-s-{}-{}", cell_id.tenant, cell_id.id);
+        let vfs_name = format!("cladefs-falsim-s-{}-{}", cell_id.tenant, cell_id.id);
         let _reg = register(&vfs_name, db.clone())?;
         let conn = Connection::open_with_flags_and_vfs(
             "sim.db",
@@ -3152,7 +3152,7 @@ mod linux_main {
         let seed = 1000 + st.op_seq;
         let tag = format!("w{}", st.op_seq);
         let cmd = format!(
-            "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {cid} \
+            "/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {cid} \
              --count {count} --blocks {blocks} --mode {mode} --seed {seed} --tag {tag} --upload-every 2"
         );
         match agent_exec(&st.hosts[host], 1400, &cmd) {
@@ -3210,7 +3210,7 @@ mod linux_main {
         let sync_flag = if rng.chance(60) { " --sync-after" } else { "" };
         let tag = format!("sq{}", st.op_seq);
         let cmd = format!(
-            "/bin/cladefs-rewind-driver sqlite-write {VMS_SOCK_PATH} {cid} \
+            "/bin/cladefs-falsim-driver sqlite-write {VMS_SOCK_PATH} {cid} \
              --start {start} --count {count} --tag {tag}{sync_flag} --unmapped"
         );
         match agent_exec(&st.hosts[host], 1500, &cmd) {
@@ -3245,7 +3245,7 @@ mod linux_main {
         let cid = st.disk_cells[idx].id.clone();
         let min_c = st.disk_cells[idx].min_uploaded;
         let cmd = format!(
-            "/bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits {min_c}"
+            "/bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits {min_c}"
         );
         match agent_exec(&st.hosts[host], 1500, &cmd) {
             AgentReply::Ok(0, _) => {
@@ -3285,7 +3285,7 @@ mod linux_main {
         let cid = st.sqlite_cells[idx].id.clone();
         let min_r = st.sqlite_cells[idx].min_synced_rows;
         let cmd = format!(
-            "/bin/cladefs-rewind-driver sqlite-verify {VMS_SOCK_PATH} {cid} --min-rows {min_r} --unmapped"
+            "/bin/cladefs-falsim-driver sqlite-verify {VMS_SOCK_PATH} {cid} --min-rows {min_r} --unmapped"
         );
         match agent_exec(&st.hosts[host], 1500, &cmd) {
             AgentReply::Ok(0, _) => {
@@ -3347,7 +3347,7 @@ mod linux_main {
                 // FENCING INVARIANT: an Uploaded commit on the superseded old_host MUST NOT succeed!
                 if up[old_host] {
                     let fence_cmd = format!(
-                        "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {cid} \
+                        "/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {cid} \
                          --count 1 --blocks 1 --mode uploaded --seed 99999 --tag fenced"
                     );
                     match agent_exec(&st.hosts[old_host], 1200, &fence_cmd) {
@@ -3546,7 +3546,7 @@ mod linux_main {
                         st.note(format!("handover {eid} h{host}->h{dst}"));
                         // Verify migrated ephemeral cell on dst!
                         let vcmd = format!(
-                            "/bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {eid} --min-commits {}",
+                            "/bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {eid} --min-commits {}",
                             st.eph_cells[idx].min_commits
                         );
                         if let AgentReply::Ok(rc, out) = agent_exec(&st.hosts[dst], 1500, &vcmd)
@@ -3590,7 +3590,7 @@ mod linux_main {
                 let seed = 2000 + st.op_seq;
                 let tag = format!("e{}", st.op_seq);
                 let cmd = format!(
-                    "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {eid} \
+                    "/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {eid} \
                      --count 1 --blocks 2 --mode ordered --seed {seed} --tag {tag}"
                 );
                 match agent_exec(&st.hosts[host], 1400, &cmd) {
@@ -3914,7 +3914,7 @@ mod linux_main {
                 let seed = 8000 + st.op_seq;
                 let tag = format!("race{}", st.op_seq);
                 let wcmd = format!(
-                    "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {cid} \
+                    "/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {cid} \
                      --count 2 --blocks 2 --mode uploaded --seed {seed} --tag {tag}"
                 );
                 let tcmd = format!("/bin/cladefsctl --timeout 2 take 8388608 {cid} {new_tok}");
@@ -3957,7 +3957,7 @@ mod linux_main {
                 let seed = 8500 + st.op_seq;
                 let tag = format!("rgc{}", st.op_seq);
                 let wcmd = format!(
-                    "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {cid} \
+                    "/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {cid} \
                      --count 1 --blocks 2 --mode uploaded --seed {seed} --tag {tag} && \
                      /bin/cladefsctl --timeout 1 version {cid}"
                 );
@@ -4040,7 +4040,7 @@ mod linux_main {
                 if up[old_host] {
                     let start = st.sqlite_cells[idx].next_row + 500;
                     let fcmd = format!(
-                        "/bin/cladefs-rewind-driver sqlite-write {VMS_SOCK_PATH} {cid} \
+                        "/bin/cladefs-falsim-driver sqlite-write {VMS_SOCK_PATH} {cid} \
                          --start {start} --count 1 --tag fenced --sync-after --unmapped"
                     );
                     match agent_exec(&st.hosts[old_host], 1200, &fcmd) {
@@ -4248,7 +4248,7 @@ mod linux_main {
         let seed1 = 9100 + st.op_seq;
         // Write + copy + handover in tight sequence (nemesis can crash/partition mid-handover!)
         let cmd1 = format!(
-            "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {eid} \
+            "/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {eid} \
              --count 1 --blocks 2 --mode ordered --seed {seed1} --tag mh1"
         );
         match agent_exec(&st.hosts[src], 1800, &cmd1) {
@@ -4266,8 +4266,8 @@ mod linux_main {
                 // Hop 2: write on dst, verify, then migrate BACK to src!
                 let seed2 = 9500 + st.op_seq;
                 let cmd2 = format!(
-                    "/bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {eid} --min-commits {} && \
-                     /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {eid} \
+                    "/bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {eid} --min-commits {} && \
+                     /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {eid} \
                      --count 1 --blocks 2 --mode ordered --seed {seed2} --tag mh2",
                     st.eph_cells[idx].min_commits
                 );
@@ -4398,7 +4398,7 @@ mod linux_main {
         let seed = 7000 + st.op_seq;
         let tag = format!("pr{}", st.op_seq);
         let cmd = format!(
-            "/bin/cladefs-rewind-driver extent-pressure {VMS_SOCK_PATH} {cid} \
+            "/bin/cladefs-falsim-driver extent-pressure {VMS_SOCK_PATH} {cid} \
              --target-commits 4 --blocks 4 --free-window 2 --seed {seed} --tag {tag} --upload-every 2"
         );
         match agent_exec(&st.hosts[host], 1800, &cmd) {
@@ -4488,7 +4488,7 @@ mod linux_main {
     fn op_verify_block(st: &mut OracleState, idx: usize) {
         let owner = st.block_cells[idx].owner;
         let cid = st.block_cells[idx].id.clone();
-        let cmd = format!("/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} read-hash");
+        let cmd = format!("/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} read-hash");
         match agent_exec(&st.hosts[owner], 1600, &cmd) {
             AgentReply::Ok(0, out) => {
                 if let Some((got_sz, got_hashes)) = parse_block_state_line(&out) {
@@ -4535,7 +4535,7 @@ mod linux_main {
             // CLADEBLK root from birth.
             let seed = 30_000 + st.op_seq;
             let init_cmd = format!(
-                "/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} write 0 16384 {seed}"
+                "/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} write 0 16384 {seed}"
             );
             if let AgentReply::Ok(0, _) = agent_exec(&st.hosts[host], 1500, &init_cmd) {
                 let init_bytes = apply_shadow_write(&[], 0, 16384, seed);
@@ -4584,7 +4584,7 @@ mod linux_main {
                 let len = (1 + rng.range(8)) * 4096;
                 let seed = 40_000 + st.op_seq;
                 let cmd = format!(
-                    "/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} write {off} {len} {seed}"
+                    "/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} write {off} {len} {seed}"
                 );
                 let next_states: Vec<Vec<u8>> = st.block_cells[idx]
                     .possible_states
@@ -4629,7 +4629,7 @@ mod linux_main {
                 let len2 = (1 + rng.range(4)) * 4096;
                 let seed2 = 42_000 + st.op_seq;
                 let cmd = format!(
-                    "/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} stage-commit \
+                    "/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} stage-commit \
                      {off1} {len1} {seed1} {off2} {len2} {seed2}"
                 );
                 let next_states: Vec<Vec<u8>> = st.block_cells[idx]
@@ -4674,7 +4674,7 @@ mod linux_main {
                 let len = (1 + rng.range(4)) * 4096;
                 let seed = 43_000 + st.op_seq;
                 let cmd = format!(
-                    "/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} stage-abort \
+                    "/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} stage-abort \
                      {off} {len} {seed}"
                 );
                 match agent_exec(&st.hosts[owner], 1600, &cmd) {
@@ -4697,7 +4697,7 @@ mod linux_main {
                 let off = rng.range(32) * 4096;
                 let len = (1 + rng.range(6)) * 4096;
                 let cmd = format!(
-                    "/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} discard {off} {len}"
+                    "/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} discard {off} {len}"
                 );
                 let next_states: Vec<Vec<u8>> = st.block_cells[idx]
                     .possible_states
@@ -4736,7 +4736,7 @@ mod linux_main {
                 }
                 let new_sz = (1 + rng.range(48)) * 4096;
                 let cmd = format!(
-                    "/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {cid} resize {new_sz}"
+                    "/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} resize {new_sz}"
                 );
                 let next_states: Vec<Vec<u8>> = st.block_cells[idx]
                     .possible_states
@@ -4835,7 +4835,7 @@ mod linux_main {
         let cmd = format!(
             "SC=$(/bin/cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
              if [ -n \"$SC\" ]; then \
-               /bin/cladefs-rewind-driver stream-fuzz {VMS_SOCK_PATH} \"$SC\" --seed {seed} --rounds 4; \
+               /bin/cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$SC\" --seed {seed} --rounds 4; \
                RC=$?; \
                /bin/cladefsctl --timeout 1 delete \"$SC\" >/dev/null 2>&1 || true; \
                exit $RC; \
@@ -4886,13 +4886,13 @@ mod linux_main {
             let timeout = if rng.chance(15) { "0.15" } else { "2" };
             let cmd = format!(
                 "T=/tmp/impfuzz-{seq}.src; rm -rf $T && \
-                 /bin/cladefs-rewind-driver import-gen $T --kind {kind} --seed {seq} >/dev/null && \
+                 /bin/cladefs-falsim-driver import-gen $T --kind {kind} --seed {seq} >/dev/null && \
                  OUT=$(/bin/cladefsctl --timeout {timeout} import --fs ext4 {eph}{ver}8388608 $T 2>&1); \
                  RC=$?; rm -rf $T; \
                  if [ $RC -eq 0 ]; then \
                    CID=$(printf '%s\\n' \"$OUT\" | tail -n 1 | awk '{{print $1}}'); \
                    if [ -n \"$CID\" ]; then \
-                     /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$CID\" read-hash --ro-only || exit 99; \
+                     /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$CID\" read-hash --ro-only || exit 99; \
                      /bin/cladefsctl --timeout 1 stat \"$CID\" >/dev/null || exit 98; \
                      /bin/cladefsctl --timeout 1 delete \"$CID\" >/dev/null 2>&1 || true; \
                    fi; \
@@ -4933,13 +4933,13 @@ mod linux_main {
             // Raw disk import + BlockDevice::check()!
             let cmd = format!(
                 "R=/tmp/impfuzz-raw-{seq}.img; rm -f $R && \
-                 /bin/cladefs-rewind-driver import-gen $R --kind raw-disk --seed {seq} >/dev/null && \
+                 /bin/cladefs-falsim-driver import-gen $R --kind raw-disk --seed {seq} >/dev/null && \
                  OUT=$(/bin/cladefsctl --timeout 2 import --fs raw 8388608 $R 2>&1); \
                  RC=$?; rm -f $R; \
                  if [ $RC -eq 0 ]; then \
                    CID=$(printf '%s\\n' \"$OUT\" | tail -n 1 | awk '{{print $1}}'); \
                    if [ -n \"$CID\" ]; then \
-                     /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$CID\" read-hash --ro-only || exit 99; \
+                     /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$CID\" read-hash --ro-only || exit 99; \
                      /bin/cladefsctl --timeout 1 delete \"$CID\" >/dev/null 2>&1 || true; \
                    fi; \
                  fi; \
@@ -4959,7 +4959,7 @@ mod linux_main {
             // import-memory + stat + delete!
             let cmd = format!(
                 "M=/tmp/impfuzz-mem-{seq}.img; rm -f $M && \
-                 /bin/cladefs-rewind-driver import-gen $M --kind mem-img --seed {seq} >/dev/null && \
+                 /bin/cladefs-falsim-driver import-gen $M --kind mem-img --seed {seq} >/dev/null && \
                  OUT=$(/bin/cladefsctl --timeout 2 import-memory $M 2>&1); \
                  RC=$?; rm -f $M; \
                  if [ $RC -eq 0 ]; then \
@@ -5035,12 +5035,12 @@ mod linux_main {
             let cmd = format!(
                 "/bin/cladefsctl --timeout 1 disk-limit 1048576 >/dev/null 2>&1 || true; \
                  /bin/cladefsctl --timeout 1 disk-weight 0 150 >/dev/null 2>&1 || true; \
-                 /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {cid} \
+                 /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {cid} \
                    --count 6 --blocks 16 --mode ordered --seed {seed} --tag {tag} >/dev/null 2>&1 || true; \
                  /bin/cladefsctl --timeout 1 tenant-disk --json >/dev/null 2>&1 || true; \
                  /bin/cladefsctl --timeout 1 disk-limit none && \
                  /bin/cladefsctl --timeout 1 shrink-memory 0 && \
-                 /bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits {}",
+                 /bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits {}",
                 st.disk_cells[idx].min_uploaded
             );
             match agent_exec(&st.hosts[owner], 1800, &cmd) {
@@ -5171,7 +5171,7 @@ mod linux_main {
                printf '%s\\n' \"$FOUT\"; exit $FRC; \
              fi; \
              EXP=$(printf '%s\\n' \"$FOUT\" | sed -n 's/.*p0_3=\\([^ ]*\\).*/\\1/p' | tail -n 1); \
-             BOUT=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
+             BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
              BRC=$?; \
              /bin/cladefsctl --timeout 1 delete \"$DC\" >/dev/null 2>&1 || true; \
              if [ $BRC -ne 0 ]; then printf 'FDISK_CORRUPT block-op rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 99; fi; \
@@ -5339,7 +5339,7 @@ mod linux_main {
                 let cmd = format!(
                     "C=$(/bin/cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {seed}"
+                     /bin/cladefs-falsim-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {seed}"
                 );
                 match agent_exec(&st.hosts[host], 2400, &cmd) {
                     AgentReply::Ok(0, _) => bucket_cell::buggify::probe("op_shred_cell_oracle_ok"),
@@ -5360,7 +5360,7 @@ mod linux_main {
                     "/bin/cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
                      C=$(/bin/cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {seed} --tenant {tenant}"
+                     /bin/cladefs-falsim-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {seed} --tenant {tenant}"
                 );
                 match agent_exec(&st.hosts[host], 2400, &cmd) {
                     AgentReply::Ok(0, _) => {
@@ -5407,7 +5407,7 @@ mod linux_main {
                  for k in 1 2 3 4; do \
                    C=$(/bin/cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
                    if [ -n \"$C\" ]; then \
-                     /bin/cladefs-rewind-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed $(( {seq} * 10 + k )) --rounds 1 >/dev/null 2>&1 || true; \
+                     /bin/cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed $(( {seq} * 10 + k )) --rounds 1 >/dev/null 2>&1 || true; \
                      /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
                    fi; \
                  done; \
@@ -5438,7 +5438,7 @@ mod linux_main {
             let cmd = format!(
                 "DPID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); \
                  if [ -z \"$DPID\" ]; then exit 2; fi; \
-                 /bin/cladefs-rewind-driver stalled-client {VMS_SOCK_PATH} 4000 >/dev/null 2>&1 & \
+                 /bin/cladefs-falsim-driver stalled-client {VMS_SOCK_PATH} 4000 >/dev/null 2>&1 & \
                  SPID=$!; sleep 0.04; \
                  kill -TERM \"$DPID\" 2>/dev/null || true; \
                  EXITED=0; \
@@ -5448,7 +5448,7 @@ mod linux_main {
                  done; \
                  kill -KILL \"$SPID\" 2>/dev/null || true; wait \"$SPID\" 2>/dev/null || true; \
                  if [ \"$EXITED\" -eq 0 ]; then \
-                   if /bin/cladefs-rewind-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
+                   if /bin/cladefs-falsim-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
                      printf 'DRAIN_WEDGE_CORRUPT cladefsd pid=%s did not drain within 4s after SIGTERM with stalled client\\n' \"$DPID\"; exit 99; \
                    fi; \
                    exit 2; \
@@ -5480,7 +5480,7 @@ mod linux_main {
                 let cmd = format!(
                     "C=$(/bin/cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode uploaded --seed {seed} --tag drp >/dev/null 2>&1 || exit 2; \
+                     /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode uploaded --seed {seed} --tag drp >/dev/null 2>&1 || exit 2; \
                      DPID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); \
                      if [ -z \"$DPID\" ]; then exit 2; fi; \
                      /bin/cladefsctl --timeout 2 drop \"$C\" >/dev/null 2>&1 & \
@@ -5504,7 +5504,7 @@ mod linux_main {
                             // Peer take of a successfully deleted cell MUST NOT succeed with old data!
                             let peer_cmd = format!(
                                 "if /bin/cladefsctl --timeout 1 take 8388608 {cid} 99 >/dev/null 2>&1; then \
-                                   if /bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 1 >/dev/null 2>&1; then \
+                                   if /bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 1 >/dev/null 2>&1; then \
                                      printf 'CRASH_RESUME_CORRUPT deleted cell %s resurrected on peer after DropCell->SIGKILL->DeleteCell\\n' {cid}; exit 99; \
                                    fi; \
                                  fi"
@@ -5534,7 +5534,7 @@ mod linux_main {
                 let cmd = format!(
                     "C=$(/bin/cladefsctl --timeout 1 create --ephemeral 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode ordered --seed {seed} --tag ecd >/dev/null 2>&1 || exit 2; \
+                     /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode ordered --seed {seed} --tag ecd >/dev/null 2>&1 || exit 2; \
                      DPID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); \
                      if [ -z \"$DPID\" ]; then exit 2; fi; \
                      touch /tmp/intentional-kill; kill -9 \"$DPID\" 2>/dev/null || true; \
@@ -5543,7 +5543,7 @@ mod linux_main {
                        sleep 0.05; \
                      done; \
                      if ! /bin/cladefsctl --timeout 2 delete \"$C\" >/dev/null 2>&1; then \
-                       if /bin/cladefs-rewind-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
+                       if /bin/cladefs-falsim-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
                          /bin/cladefsctl --timeout 2 delete \"$C\" 2>&1 || true; \
                        fi; \
                        exit 2; \
@@ -5568,16 +5568,16 @@ mod linux_main {
                 let cmd = format!(
                     "C=$(/bin/cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver emfile-flood {VMS_SOCK_PATH} 72 450 >/dev/null 2>&1 & \
+                     /bin/cladefs-falsim-driver emfile-flood {VMS_SOCK_PATH} 72 450 >/dev/null 2>&1 & \
                      FPID=$!; \
-                     /bin/cladefs-rewind-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed {seed} --rounds 1 >/dev/null 2>&1 || true; \
+                     /bin/cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed {seed} --rounds 1 >/dev/null 2>&1 || true; \
                      wait \"$FPID\" 2>/dev/null || true; \
                      sleep 0.05; \
-                     SOUT=$(/bin/cladefs-rewind-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed {} --rounds 1 2>&1); \
+                     SOUT=$(/bin/cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed {} --rounds 1 2>&1); \
                      SRC=$?; \
                      C2=$(/bin/cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -n \"$C2\" ]; then \
-                       WOUT=$(/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C2\" --count 1 --blocks 1 --mode ordered --seed {} --tag emf 2>&1); \
+                       WOUT=$(/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C2\" --count 1 --blocks 1 --mode ordered --seed {} --tag emf 2>&1); \
                        WRC=$?; \
                        /bin/cladefsctl --timeout 1 delete \"$C2\" >/dev/null 2>&1 || true; \
                      else \
@@ -5588,7 +5588,7 @@ mod linux_main {
                      /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
                      if [ $SRC -ne 0 ] || [ $WRC -ne 0 ]; then \
                        if /bin/cladefsctl --timeout 1 cells >/dev/null 2>&1 && \
-                          /bin/cladefs-rewind-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
+                          /bin/cladefs-falsim-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
                          printf 'EMFILE_WEDGED_CORRUPT src=%s wrc=%s sout=%s wout=%s\\n' \"$SRC\" \"$WRC\" \"$SOUT\" \"$WOUT\"; exit 99; \
                        fi; \
                        exit 2; \
@@ -5640,7 +5640,7 @@ mod linux_main {
                printf '%s\\n' \"$FOUT\"; exit $FRC; \
              fi; \
              EXP=$(printf '%s\\n' \"$FOUT\" | sed -n 's/.*p0_3=\\([^ ]*\\).*/\\1/p' | tail -n 1); \
-             BOUT=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
+             BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
              BRC=$?; \
              /bin/cladefsctl --timeout 1 delete \"$DC\" >/dev/null 2>&1 || true; \
              if [ $BRC -ne 0 ]; then printf 'FDISK_CORRUPT block-op rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 99; fi; \
@@ -5704,7 +5704,7 @@ mod linux_main {
         let setup_cmd = format!(
             "C=$(/bin/cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
              if [ -z \"$C\" ]; then exit 2; fi; \
-             /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode uploaded --seed {seed} --tag tmp >/dev/null 2>&1 || exit 2; \
+             /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode uploaded --seed {seed} --tag tmp >/dev/null 2>&1 || exit 2; \
              /bin/cladefsctl --timeout 1 version \"$C\" >/dev/null 2>&1 || true; \
              /bin/cladefsctl --timeout 1 sync \"$C\" >/dev/null 2>&1 || true; \
              printf 'SCRATCH_CELL %s\\n' \"$C\""
@@ -5721,9 +5721,9 @@ mod linux_main {
             // Local WAL/segment tamper under /data/cells on host, then drop/reopen/read!
             let tcmd = format!(
                 "/bin/cladefsctl --timeout 1 drop {cid} >/dev/null 2>&1 || true; \
-                 /bin/cladefs-rewind-driver tamper-file /data/cells {cell_part} {mode} {seed}; \
+                 /bin/cladefs-falsim-driver tamper-file /data/cells {cell_part} {mode} {seed}; \
                  /bin/cladefsctl --timeout 1 take 8388608 {cid} 55 >/dev/null 2>&1 || true; \
-                 VOUT=$(/bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 0 2>&1); \
+                 VOUT=$(/bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 0 2>&1); \
                  VRC=$?; \
                  /bin/cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true; \
                  if [ $VRC -ne 0 ]; then printf '%s\\n' \"$VOUT\"; fi"
@@ -5748,10 +5748,10 @@ mod linux_main {
             // with tampered bytes straight into cladefsd & cladefs-gc's pre-MAC decoders!).
             let target_host = if up[peer] { peer } else { host };
             let vcmd = format!(
-                "TOUT=$(/bin/cladefs-rewind-driver s3-tamper 10.0.0.1:9000 cladefs {cid} {mode} {seed} 2>&1); \
+                "TOUT=$(/bin/cladefs-falsim-driver s3-tamper 10.0.0.1:9000 cladefs {cid} {mode} {seed} 2>&1); \
                  /bin/cladefsctl --timeout 1 drop {cid} >/dev/null 2>&1 || true; \
                  /bin/cladefsctl --timeout 1 take 8388608 {cid} 66 >/dev/null 2>&1 || true; \
-                 VOUT=$(/bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 0 2>&1); \
+                 VOUT=$(/bin/cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 0 2>&1); \
                  VRC=$?; \
                  /bin/cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true; \
                  printf '%s\\n' \"$TOUT\"; \
@@ -5809,7 +5809,7 @@ mod linux_main {
                         let fcmd = format!(
                             "FC=$(/bin/cladefsctl --timeout 2 fork-version {parent_id} {ver} 2>/dev/null | awk '{{print $1}}'); \
                              if [ -z \"$FC\" ]; then exit 2; fi; \
-                             /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$FC\" --count 1 --blocks 2 --mode ordered --seed {} --tag xb >/dev/null 2>&1 || true; \
+                             /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$FC\" --count 1 --blocks 2 --mode ordered --seed {} --tag xb >/dev/null 2>&1 || true; \
                              /bin/cladefsctl --timeout 2 drop \"$FC\" >/dev/null 2>&1 || true; \
                              echo XB_FORK_CLOSE_OK",
                             150_000 + seq
@@ -5867,10 +5867,10 @@ mod linux_main {
             let prep_cmd = format!(
                 "C=$(/bin/cladefsctl --timeout 2 create 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
-                 /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" write 0 32768 {s1} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 3; }}; \
-                 /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" write 65536 32768 {s2} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 4; }}; \
-                 /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" write 131072 16384 {s3} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 5; }}; \
-                 PH=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" read-hash --ro-only 2>/dev/null | awk '/^BLOCK_STATE /{{print $4}}'); \
+                 /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 0 32768 {s1} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 3; }}; \
+                 /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 65536 32768 {s2} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 4; }}; \
+                 /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 131072 16384 {s3} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 5; }}; \
+                 PH=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" read-hash --ro-only 2>/dev/null | awk '/^BLOCK_STATE /{{print $4}}'); \
                  V=$(/bin/cladefsctl --timeout 2 version \"$C\" 2>/dev/null | awk '{{print $NF}}'); \
                  if [ -z \"$V\" ] || [ -z \"$PH\" ]; then /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 6; fi; \
                  printf '%s %s %s\\n' \"$C\" \"$V\" \"$PH\"",
@@ -5896,7 +5896,7 @@ mod linux_main {
                 "WOUT=$(/bin/cladefs-memory-driver warm-version {GRPC_SOCK_PATH} {cid} {ver} 2>&1); \
                  FC=$(/bin/cladefs-memory-driver fork-warm {GRPC_SOCK_PATH} {cid} {ver}{eph} 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$FC\" ]; then printf '%s\\n' \"$WOUT\"; exit 2; fi; \
-                 FHOUT=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
+                 FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
                  FHRC=$?; \
                  FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
                  if [ $FHRC -ne 0 ] || [ \"$FH\" != \"{parent_hash}\" ]; then \
@@ -5912,7 +5912,7 @@ mod linux_main {
                    FOUT=$(/bin/cladefs-memory-driver fdisk-fuzz {sock} {VMS_SOCK_PATH} \"$FC\" {} --mem-bytes {MEM_BYTES} --window-bytes 524288 2>&1); \
                    FRC=$?; rm -f {sock}; \
                    if [ $FRC -eq 0 ]; then \
-                     BOUT=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
+                     BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
                      BRC=$?; \
                    fi; \
                  fi; \
@@ -5959,7 +5959,7 @@ mod linux_main {
                 "/bin/cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
                  C=$(/bin/cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
-                 /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 4 --mode uploaded --seed {seed} --tag wc{seq} >/dev/null 2>&1 || true; \
+                 /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 4 --mode uploaded --seed {seed} --tag wc{seq} >/dev/null 2>&1 || true; \
                  V=$(/bin/cladefsctl --timeout 1 version \"$C\" 2>/dev/null | awk '{{print $NF}}'); \
                  if [ -n \"$V\" ]; then \
                    /bin/cladefs-memory-driver warm-version {GRPC_SOCK_PATH} \"$C\" \"$V\" >/dev/null 2>&1 || true; \
@@ -6184,7 +6184,7 @@ mod linux_main {
                 "/bin/cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
                  C=$(/bin/cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
-                 /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 1 --blocks 2 --mode uploaded --seed {} --tag kr{seq} >/dev/null 2>&1 || true; \
+                 /bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 1 --blocks 2 --mode uploaded --seed {} --tag kr{seq} >/dev/null 2>&1 || true; \
                  {shred_part} \
                  /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
                  echo KMS_TENANT_OK",
@@ -6224,9 +6224,9 @@ mod linux_main {
                 "/bin/cladefsctl --timeout 1 grant {t1} >/dev/null 2>&1 || true; \
                  C=$(/bin/cladefsctl --timeout 2 create --tenant {t1} 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
-                 /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" write 0 16384 {s1} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 3; }}; \
-                 /bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" write 32768 16384 {s2} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 4; }}; \
-                 PH=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$C\" read-hash --ro-only 2>/dev/null | awk '/^BLOCK_STATE /{{print $4}}'); \
+                 /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 0 16384 {s1} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 3; }}; \
+                 /bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 32768 16384 {s2} >/dev/null 2>&1 || {{ /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 4; }}; \
+                 PH=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" read-hash --ro-only 2>/dev/null | awk '/^BLOCK_STATE /{{print $4}}'); \
                  V=$(/bin/cladefsctl --timeout 2 version \"$C\" 2>/dev/null | awk '{{print $NF}}'); \
                  if [ -z \"$V\" ] || [ -z \"$PH\" ]; then /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 5; fi; \
                  printf '%s %s %s\\n' \"$C\" \"$V\" \"$PH\"",
@@ -6292,7 +6292,7 @@ mod linux_main {
             let fork_cmd = format!(
                 "FC=$(/bin/cladefsctl --timeout 2 fork-version{eph} --tenant {t2} {cid} {ver} 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$FC\" ]; then exit 2; fi; \
-                 FHOUT=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
+                 FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
                  FHRC=$?; \
                  FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
                  if [ $FHRC -ne 0 ] || [ \"$FH\" != \"{phash}\" ]; then \
@@ -6332,7 +6332,7 @@ mod linux_main {
                     let post_cmd = format!(
                         "OUT=$(/bin/cladefsctl --timeout 2 fork-version --tenant {t2} {cid} {ver} 2>&1); RC=$?; \
                          if [ $RC -eq 0 ]; then printf 'ACL_POST_UNSHARE_ALLOWED: %s\\n' \"$OUT\"; exit 98; fi; \
-                         FHOUT=$(/bin/cladefs-rewind-driver block-op {VMS_SOCK_PATH} {forked_id} read-hash --ro-only 2>&1); \
+                         FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {forked_id} read-hash --ro-only 2>&1); \
                          FHRC=$?; \
                          FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
                          /bin/cladefsctl --timeout 1 delete {forked_id} >/dev/null 2>&1 || true; \

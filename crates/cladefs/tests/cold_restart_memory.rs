@@ -6,7 +6,7 @@
 //! caches within it, and its work within the bounds scaled to it ([`dirty`], [`uploads`]), while its
 //! cells write with the bucket refusing their uploads, and as it starts again after a kill: its boot
 //! scan finds the cells, opens them, replays their logs and uploads what they hold while their VMs
-//! open them again. The RewindVM's full_chaos suite saw a guest's kernel kill such a daemon at 183
+//! open them again. Falsim's full_chaos suite saw a guest's kernel kill such a daemon at 183
 //! MiB of anonymous memory against 64 MiB, seconds after a crash, its page cache and its uploads
 //! going by defaults of their own (256 MiB, 512 MiB) that no budget of its scaled; one daemon serves
 //! every tenant of its host, so that a restart past its memory is a crash loop of every tenant's.

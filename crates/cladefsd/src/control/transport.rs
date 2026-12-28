@@ -319,7 +319,7 @@ async fn serve_control_with(
     tenants: PathBuf,
 ) -> std::io::Result<()> {
     use futures::StreamExt as _;
-    crate::rewind_faults::install();
+    crate::falsim_faults::install();
     let shutdown_daemon = Arc::clone(&daemon);
     let routes = routes(daemon, tenants).await;
     let failed = Arc::new(std::sync::OnceLock::new());

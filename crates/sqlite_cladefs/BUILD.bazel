@@ -82,10 +82,10 @@ cladefs_rust_library(
     ] + all_crate_deps(normal = True),
 )
 
-# Falsim exploration's node agent and driver (tools/rewind, //:rewind_bins).
+# Falsim exploration's node agent and driver (tools/falsim, //:falsim_bins).
 cladefs_rust_binary(
-    name = "cladefs-rewind-driver",
-    srcs = ["src/bin/cladefs-rewind-driver.rs"],
+    name = "cladefs-falsim-driver",
+    srcs = ["src/bin/cladefs-falsim-driver.rs"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = ["@platforms//os:linux"],
     deps = [":sqlite_cladefs"] + _PROD_DEPS + all_crate_deps(normal = True),
