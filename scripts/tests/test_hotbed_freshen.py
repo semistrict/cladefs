@@ -4,6 +4,7 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -130,10 +131,16 @@ done
                         ["build", "--config=madsim", "//:madsim_tests", "//:madsim_fuzz_tests"],
                         ["build", "--config=sim", "//crates/local_cell:shuttle_test"],
                     ]
+                    if sys.platform.startswith("linux"):
+                        expected.append([
+                            "build", f"--config=musl-{os.uname().machine}",
+                            "//:release_bins", "//vendor:firecracker",
+                            "//guest/tests/guest-agent:guest-agent",
+                        ])
                     if fail_on == grpc:
                         expected = expected[:1]
                     elif fail_on == "--config=madsim":
-                        expected.pop()
+                        expected = expected[:4]
                     self.assertEqual([[a for a in args[len(startup):] if not a.startswith("--jobs=")]
                                       for args in calls[:-1]], expected)
 
