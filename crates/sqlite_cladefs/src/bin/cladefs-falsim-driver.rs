@@ -5605,7 +5605,8 @@ mod linux_main {
                      fi; \
                      /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
                      if [ $SRC -ne 0 ] || [ $WRC -ne 0 ]; then \
-                       if [ $SRC -eq 0 ] && ! printf '%s' \"$WOUT\" | grep -qE 'EMFILE|Too many open files|refused the connection'; then \
+                       if ([ $SRC -eq 0 ] || [ $WRC -eq 0 ]) && \
+                          ! printf '%s %s' \"$SOUT\" \"$WOUT\" | grep -qE 'EMFILE|Too many open files|refused the connection'; then \
                          exit 2; \
                        fi; \
                        if /bin/cladefsctl --timeout 1 cells >/dev/null 2>&1 && \
