@@ -403,6 +403,37 @@ class Ci(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ran_log.read_text().splitlines(), ["cells::open_works"])
 
+    def test_isolated_runner_forwards_ignored_flags_to_execution(self):
+        # Board 17867: passing --ignored or --include-ignored must reach the test execution
+        # invocation too, not only the --list pass.
+        runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
+        for flag in ("--ignored", "--include-ignored"):
+            with tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                ran_log = tmp / "ran.log"
+                fake_bin = tmp / "fake_test"
+                fake_bin.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "for arg in \"$@\"; do\n"
+                    "  if [[ \"$arg\" == \"--list\" ]]; then\n"
+                    "    echo 'slow::ignored_case: test'\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "done\n"
+                    "printf '%s\\n' \"$*\" >> \"$RAN_LOG\"\n"
+                )
+                fake_bin.chmod(0o755)
+                done = subprocess.run(
+                    ["python3", str(runner), str(fake_bin), flag],
+                    env={"PATH": os.environ["PATH"], "RAN_LOG": str(ran_log)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                invocations = ran_log.read_text().splitlines()
+                self.assertEqual(len(invocations), 1)
+                self.assertIn(flag, invocations[0].split(), invocations[0])
+                self.assertIn("slow::ignored_case", invocations[0].split(), invocations[0])
+
     def test_isolated_shuttle_runner_rejects_a_partial_or_empty_listing(self):
         runner = ROOT / "tools/bazel/run_isolated_rust_test.py"
         with tempfile.TemporaryDirectory() as directory:

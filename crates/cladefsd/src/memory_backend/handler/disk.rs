@@ -1592,6 +1592,7 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         let discard = match self.checked_discard(index, at, len) {
             Ok(discard) => discard,
             Err(errno) => return Ok(Err(errno)),
@@ -1679,6 +1680,7 @@ impl Vm {
             Err(errno) => return Ok(Err(errno)),
         };
         let disk = self.regions[index].disk_mut().expect("disk verified above");
+        #[cfg(target_os = "linux")]
         let size = disk.size;
         // Pending before any of its pages goes: a fault served meanwhile, of a page or a node not
         // held yet, reads zeros then, rather than put back for good what storage still holds.

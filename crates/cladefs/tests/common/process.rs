@@ -5,6 +5,7 @@
 //! Spawning an extent daemon, waiting for its sockets and reaping its process.
 
 use cladefs::config::{DiskEntryConfig, PlacementSpec};
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};

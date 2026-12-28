@@ -796,6 +796,16 @@ impl VirtioPci {
         }
     }
 
+    /// The extent store device's configured ID, if this transport carries one.
+    pub(crate) fn extent_store_id(&self) -> Option<&str> {
+        self.device.extent_store_id()
+    }
+
+    /// Whether this transport's cell is currently released.
+    pub(crate) fn is_cell_released(&self) -> bool {
+        self.released
+    }
+
     /// Has the device let go of what it serves the guest from, the machine paused: an extent store
     /// device's cell, for a live migration's hand-over (`virtio_extent::Device::release_cell`).
     pub(crate) fn release_cell(&mut self) -> Result<()> {

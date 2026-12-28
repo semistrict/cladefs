@@ -18,6 +18,7 @@
 #[cfg(target_os = "linux")]
 mod train;
 
+#[cfg(target_os = "linux")]
 const USAGE: &str = "usage: cladefs-guest (lisafsd | 9pd | nfsd | train) ARG...";
 
 #[cfg(not(target_os = "linux"))]

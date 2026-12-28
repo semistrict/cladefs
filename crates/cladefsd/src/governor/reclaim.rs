@@ -103,6 +103,7 @@ const TELLS: Duration = Duration::from_secs(5);
 
 /// How long the daemon's cache doesn't grow after a pass took something, so as not to fill what
 /// was just freed.
+#[cfg(target_os = "linux")]
 const HOLD: Duration = Duration::from_secs(5);
 
 /// The host's swap, in bytes.
