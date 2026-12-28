@@ -77,9 +77,10 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<ObjectBucket>) {
                 // (TASK-330.2).
                 crate::process::sample_on(&daemon);
                 if let Some(file) = &file {
+                    let (daemon_full, daemon_key) = daemon_line(&daemon).await;
                     let lines = [
                         stats.line(),
-                        daemon_line(&daemon).await,
+                        daemon_full,
                         crate::metrics::requests_line(),
                         uploads_line(&daemon),
                         cache_line(&daemon),
@@ -89,13 +90,33 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<ObjectBucket>) {
                         memory_line(&daemon),
                         crate::process::line_on(&daemon),
                     ];
+                    // Compare without self-updating stats/IO counters (`stats_written_bytes`,
+                    // `io_*`) so rewriting the stats file does not immediately trigger another
+                    // rewrite on the next `STATS_POLL` tick (board 17569).
+                    let compare_key = [
+                        lines[0].as_str(),
+                        daemon_key.as_str(),
+                        lines[2].as_str(),
+                        lines[3].as_str(),
+                        lines[4].as_str(),
+                        lines[5].as_str(),
+                        lines[6].as_str(),
+                        lines[7].as_str(),
+                        lines[8].as_str(),
+                    ];
+                    let process_line = &lines[lines.len() - 1];
                     // cladefs: the process's line, its CPU time changing each poll, every
                     // PROCESS_EVERY at most, unless the rest changed (TASK-330.2).
-                    let (rest, process) = lines.split_at(lines.len() - 1);
                     let changed = {
                         let guard = state.lock().unwrap();
-                        guard.written.get(..rest.len()) != Some(rest)
-                            || (guard.written.last() != process.last()
+                        guard.written.len() != lines.len()
+                            || guard
+                                .written
+                                .iter()
+                                .take(compare_key.len())
+                                .zip(compare_key.iter())
+                                .any(|(prev, cur)| prev.as_str() != *cur)
+                            || (guard.written.last() != Some(process_line)
                                 && guard.at_process.elapsed() >= PROCESS_EVERY)
                     };
                     if changed {
@@ -103,7 +124,11 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<ObjectBucket>) {
                             log::warn!("cladefsd: writing {}: {err}", file.display());
                         }
                         let mut guard = state.lock().unwrap();
-                        guard.written = lines.to_vec();
+                        guard.written = compare_key
+                            .into_iter()
+                            .map(str::to_owned)
+                            .chain(std::iter::once(process_line.clone()))
+                            .collect();
                         guard.at_process = Instant::now();
                     }
                 }
@@ -172,8 +197,10 @@ fn fetches_line(daemon: &Daemon) -> String {
 }
 
 /// cladefs: what serving the cells cost `daemon` (`crate::stats::Stats::named`), as a line of
-/// `NAME=COUNT` after `daemon:`.
-async fn daemon_line(daemon: &Daemon) -> String {
+/// `NAME=COUNT` after `daemon:`. Returns `(full_line, change_key)` where `change_key` omits
+/// `stats_written_bytes` and `io_*` so writing the stats file itself does not trigger an immediate
+/// rewrite on the next poll (board 17569).
+async fn daemon_line(daemon: &Daemon) -> (String, String) {
     let named = cladefs_core::stats::stats().named().map(|(name, count)| format!("{name}={count}"));
     // cladefs: and how long its cells' commits waited to be made durable (TASK-165.9): each
     // bucket of `local_cell::Lags` a count of its own, within its bound, the last beyond.
@@ -206,7 +233,8 @@ async fn daemon_line(daemon: &Daemon) -> String {
         all.named().map(|(kind, bytes)| format!("written_{kind}_bytes={bytes}")).into();
     written.push(format!("written_writes={}", all.writes));
     written.push(daemon.versions.stats());
-    written.push(format!("stats_written_bytes={}", daemon.stats_written.load(Ordering::Relaxed)));
+    let stats_written =
+        format!("stats_written_bytes={}", daemon.stats_written.load(Ordering::Relaxed));
     let (framing_read, seen_ahead) = local_cell::framing_reads();
     let once = [
         format!("segments_framed_in_place={}", local_cell::segments_framed_in_place()),
@@ -226,9 +254,9 @@ async fn daemon_line(daemon: &Daemon) -> String {
         format!("held_parts_skipped={}", parts.skipped_parts),
     ];
     let io = process_io().await.map(|(name, bytes)| format!("io_{name}={bytes}"));
-    format!(
+    let prefix = format!(
         "daemon: {} local_lag_count={} local_lag_max_us={} local_lag_p50_ms={} \
-         local_lag_p99_ms={} local_lag_within_50ms={} {} {} {} {} {} {}",
+         local_lag_p99_ms={} local_lag_within_50ms={} {} {} {}",
         named.join(" "),
         lags.count,
         lags.max_us,
@@ -238,10 +266,11 @@ async fn daemon_line(daemon: &Daemon) -> String {
         buckets.join(" "),
         timed.join(" "),
         written.join(" "),
-        once.join(" "),
-        held.join(" "),
-        io.join(" ")
-    )
+    );
+    let suffix = format!("{} {}", once.join(" "), held.join(" "));
+    let full = format!("{prefix} {stats_written} {suffix} {}", io.join(" "));
+    let key = format!("{prefix} {suffix}");
+    (full, key)
 }
 
 /// cladefs: what this process wrote, as the kernel counts it (/proc/self/io): the bytes it had
