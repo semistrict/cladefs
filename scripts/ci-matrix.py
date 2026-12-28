@@ -151,6 +151,14 @@ PATTERNS = {
         r"^(gpl/|\.bazelrc$|tools/bazel/(unkernel|unkernel_kernel)\.bzl$|"
         r"tools/bazel/(wasm_function_names|unkernel_kit_lds)\.py$|crates/fused_guest/)"
     ),
+    # Real-kernel Falsim smoke (`uffd_commit_vq`): covers Linux UFFD + F_COMMIT_VQ + O_DIRECT +
+    # VirtIO disk power-loss faults + tools/falsim harness packaging without overlapping MadSim.
+    "falsim_smoke": re.compile(
+        r"^(tools/falsim/|crates/(cladefsd|local_cell|bucket_cell|cladefs_core|cladefs|"
+        r"sqlite_cladefs|cladefs_wire|cladefs_proto|extent_frame|extent_keys|formats|"
+        rf"formats_macros|base32_id|extent_device|block_device|cladefs_config)/|"
+        rf"{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
+    ),
 }
 
 
@@ -348,6 +356,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         "run_ops_examples": want("ops_examples"),
         "run_firecracker_series": run_firecracker_series,
         "run_unkernel_sanitizers": run_unkernel_sanitizers,
+        "run_falsim_smoke": want("falsim_smoke"),
         "save_cache": full,
     }
 
@@ -397,6 +406,7 @@ def main(argv=None):
         "run_ops_examples": "true" if result["run_ops_examples"] else "false",
         "run_firecracker_series": "true" if result["run_firecracker_series"] else "false",
         "run_unkernel_sanitizers": "true" if result["run_unkernel_sanitizers"] else "false",
+        "run_falsim_smoke": "true" if result["run_falsim_smoke"] else "false",
         "save_cache": "true" if result["save_cache"] else "false",
     }
     if args.github_output:

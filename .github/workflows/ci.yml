@@ -85,6 +85,7 @@ jobs:
       run_ops_examples: ${{ steps.matrix.outputs.run_ops_examples }}
       run_firecracker_series: ${{ steps.matrix.outputs.run_firecracker_series }}
       run_unkernel_sanitizers: ${{ steps.matrix.outputs.run_unkernel_sanitizers }}
+      run_falsim_smoke: ${{ steps.matrix.outputs.run_falsim_smoke }}
       save_cache: ${{ steps.matrix.outputs.save_cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -601,6 +602,64 @@ jobs:
       - name: The fused guest's tests under ASan and UBSan
         if: ${{ !cancelled() }}
         run: bazel test --config=unkernel-asan --test_output=errors //gpl:fused_diff_test //gpl:fused_ext4_fuzz_test
+
+  # Short real-kernel Falsim smoke on PRs touching daemon/storage/Falsim code: runs `uffd_commit_vq`
+  # inside deterministic Linux KVM VMs (real userfaultfd + F_COMMIT_VQ + O_DIRECT + VirtIO disk
+  # power-loss faults + SIGTERM drain + cluster audit), which neither MadSim nor fixed-timing guest
+  # E2E covers, and gates `tools/falsim/` packaging and `/dev/falsim-cov` probes before merge.
+  falsim-smoke:
+    needs: [changes]
+    if: needs.changes.outputs.run_falsim_smoke == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Let the runner's user have KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-cladefs-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Falsim and rootfs tools
+        uses: ./.github/actions/apt-install
+        with:
+          packages: erofs-utils busybox-static e2fsprogs libarchive13t64 nix-bin ca-certificates xz-utils
+      - name: e2fsprogs, new enough for disk imports
+        uses: ./.github/actions/e2fsprogs
+      - name: Bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: falsim-smoke
+          r2-endpoint: https://dd9cf48ce5d9bc2fcb6b14c4c4db16c7.r2.cloudflarestorage.com
+          r2-bucket: cladefs-bazel-cache-us
+          r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
+          save-cache: ${{ needs.changes.outputs.save_cache }}
+      - name: Cache Falsim binary and guest kernel
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/falsim
+          key: falsim-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/run_kvm_explore.sh') }}
+          restore-keys: |
+            falsim-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Falsim smoke (uffd_commit_vq)
+        env:
+          EXPLORE_SUITES: uffd_commit_vq
+          EXPLORE_BUDGET_S: 90
+          EXPLORE_BRANCHES: 200
+          EXPLORE_JOBS: 2
+          EXPLORE_MINIMIZE: 0
+          EXPLORE_IO_ERROR_PPM: 200
+          EXPLORE_EDGE_PAUSE_PPM: 1000
+        run: |
+          FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
+          rm -rf "$HOME/.cache/falsim/target/release/deps" \
+                 "$HOME/.cache/falsim/target/release/build" \
+                 "$HOME/.cache/falsim/target/release/incremental" \
+                 "$HOME/.cache/falsim/target/release/.fingerprint" \
+                 "$HOME/.cache/falsim/guest-x86_64/kernel-out" \
+                 "$HOME/.cache/falsim/guest-x86_64/initrd-out"
 
   # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
