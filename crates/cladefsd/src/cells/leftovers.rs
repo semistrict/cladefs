@@ -224,8 +224,9 @@ pub(crate) async fn finish_removal(
             if let Some(pool) = daemon.disk_pool() {
                 pool.forget(cell, path);
             }
+            return Ok(());
         }
-        return Ok(());
+        return clear_empty_held(daemon, cell, path).await;
     }
     let removed = host_fs::blocking_async(|| {
         local_cell::TombstonedDir::lock_on(host, path).and_then(|dir| match dir {
@@ -254,6 +255,11 @@ pub(crate) async fn clear_empty(
     path: &Path,
 ) -> Result<(), Errno> {
     let _hold = hold_cell_alone_within(daemon, path, std::time::Duration::ZERO).await?;
+    clear_empty_held(daemon, cell, path).await
+}
+
+/// [`clear_empty`], with `path` already held alone.
+async fn clear_empty_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), Errno> {
     if exists(&path.join(local_cell::DESCRIPTION)).await?
         || host_fs::blocking_async(|| local_cell::deleting_host(path))
             .await

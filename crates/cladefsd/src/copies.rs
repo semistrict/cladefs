@@ -353,15 +353,22 @@ pub(crate) async fn remove(
     cells::remove_upload_interval(d, path);
     cladefs_core::host_cell::forget_directory_on(&d.host, path);
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    blocking(move || {
+    let removed = blocking(move || {
         local_cell::remove_left_dir_on(&local, &dir).map_err(|err| {
             log::warn!("cladefsd: removing {}: {err}", dir.display());
             Errno::EIO
         })
     })
-    .await?;
-    pool.forget(cell, path);
-    Ok(())
+    .await;
+    if removed.is_ok() {
+        pool.forget(cell, path);
+    } else {
+        // `remove_left_dir_on` unlinks `store` first; if a later step failed, finish removing the
+        // undescribed directory on the next sweep once the disk recovers. If `store` is still
+        // intact, `clear_empty` leaves it alone.
+        pool.leave(cell, path, Leftover::Empty);
+    }
+    removed
 }
 
 /// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or

@@ -618,6 +618,13 @@ pub(super) async fn delete_alone(
         {
             pool.forget(cell, &path);
         }
+    } else if let Some(pool) = daemon.disk_pool()
+        && let Some(cell) = DiskPool::cell_at(&path)
+    {
+        // If `delete_on_outcome` failed after tombstoning or unlinking `store`, finish the local
+        // removal on the next sweep once the disk recovers; if `store` is still intact,
+        // `finish_removal` leaves it alone.
+        pool.leave(cell, &path, crate::disks::Leftover::Removal);
     }
     let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
     DeleteResult { outcome, local_removed }
