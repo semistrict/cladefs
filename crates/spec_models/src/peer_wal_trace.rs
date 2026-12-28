@@ -76,6 +76,7 @@ pub enum PeerWalTraceEvent {
         old_peer: PeerRef,
         orphan_drain: bool,
         cold: u8,
+        head_peer: Option<PeerRef>,
     },
     StartAttach {
         host: u8,
@@ -161,6 +162,7 @@ pub enum PeerWalTraceEvent {
         writer_epoch: u8,
         old_peer: PeerRef,
         cold: u8,
+        head_peer: Option<PeerRef>,
     },
     StartDetach {
         host: u8,
@@ -172,9 +174,17 @@ pub enum PeerWalTraceEvent {
         host: u8,
         writer_epoch: u8,
         cold: u8,
+        head_peer: Option<PeerRef>,
+    },
+    DropReplica {
+        backup_host: u8,
+        backup_inc: u8,
+        writer_epoch: u8,
     },
     SweepReplica {
         backup_host: u8,
+        backup_inc: u8,
+        writer_epoch: u8,
     },
     CrashHost {
         host: u8,
@@ -239,6 +249,34 @@ impl PeerWalTraceAdapter {
         }
         None
     }
+
+    /// Returns true if any active writer in `state` still references `target` in its control
+    /// state (meaning a non-sweep drop of `target` would be premature).
+    fn writer_still_holds_peer(state: &State, target: PeerRef) -> bool {
+        for w in state.writer.iter().flatten() {
+            match *w {
+                WriterPhase::Recovering { prev_peer, .. } if prev_peer == target => return true,
+                WriterPhase::Serving { ctrl, .. } => match ctrl {
+                    PeerCtrl::Attaching { target: p, .. }
+                    | PeerCtrl::Attached { peer: p }
+                    | PeerCtrl::Failover { old: p }
+                    | PeerCtrl::Detaching { old: p, .. }
+                        if p == target =>
+                    {
+                        return true;
+                    }
+                    PeerCtrl::Handoff { old, new_peer, .. }
+                        if old == target || new_peer == target =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
@@ -258,8 +296,13 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
         candidates: &mut Vec<Action>,
     ) {
         match *event {
-            PeerWalTraceEvent::Take { host, as_orphan_drain, .. } => {
+            PeerWalTraceEvent::Take { host, as_orphan_drain, forced_lost: false, .. } => {
                 candidates.push(Action::Take { h: host, as_orphan_drain });
+            }
+            PeerWalTraceEvent::Take { forced_lost: true, .. }
+            | PeerWalTraceEvent::DropReplica { .. } => {
+                // Handled in `match_event_steps` (composite atomic Take+ForceRecover, or
+                // post-CAS drop correlation).
             }
             PeerWalTraceEvent::FenceAndRead { writer_epoch, .. } => {
                 if let Some(h) = Self::writer_host_for_epoch(state, writer_epoch) {
@@ -330,7 +373,7 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 candidates.push(Action::FinishDetach { h: host, drop_lost: false });
                 candidates.push(Action::FinishDetach { h: host, drop_lost: true });
             }
-            PeerWalTraceEvent::SweepReplica { backup_host } => {
+            PeerWalTraceEvent::SweepReplica { backup_host, .. } => {
                 candidates.push(Action::SweepReplica { b: backup_host });
             }
             PeerWalTraceEvent::CrashHost { host } => {
@@ -342,11 +385,74 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
         }
     }
 
+    fn match_event_steps(
+        &self,
+        model: &PeerWalModel,
+        state: &State,
+        event: &Self::Event,
+        candidates: &mut Vec<Vec<Action>>,
+    ) {
+        match *event {
+            PeerWalTraceEvent::Take { host, as_orphan_drain, forced_lost: true, .. } => {
+                // Production `head::take` collapses `Take` + `ForceRecover` into a single atomic
+                // CAS when `lost_peer` authorizes clearing the dead peer. Executing both model
+                // actions atomically guarantees `head_peer` is cleared immediately (even at end of
+                // trace) and prevents non-forced takes from ever silently invoking `ForceRecover`.
+                candidates.push(vec![
+                    Action::Take { h: host, as_orphan_drain },
+                    Action::ForceRecover { h: host },
+                ]);
+            }
+            PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } => {
+                let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
+                if state.head_peer == Some(target) {
+                    // Premature drop while `<C>head` still names this backup peer: emit
+                    // `Action::DropReplica`, which is disabled under `Rules::ALL` (`drop_after_cas`)
+                    // and violates `SingleFaultDurable` / `AckedNeverLost` when mutated off.
+                    let writer_h = Self::writer_host_for_epoch(state, writer_epoch).unwrap_or(1);
+                    candidates.push(vec![Action::DropReplica { h: writer_h, b: backup_host }]);
+                } else if state.inc[hidx(backup_host)] == backup_inc
+                    && state.replica[hidx(backup_host)]
+                        .is_some_and(|log| log.writer_epoch == writer_epoch)
+                {
+                    // Replica still present in model (e.g. after `FinishFailover` on a live
+                    // draining backup, or `FinishRecovery`/`FinishDetach` with `drop_lost=true`,
+                    // or prematurely during `Attaching`/`Handoff`): `SweepReplica` succeeds ONLY
+                    // if the stream has ended and `<C>head` no longer names this replica.
+                    candidates.push(vec![Action::SweepReplica { b: backup_host }]);
+                } else {
+                    // Replica was already cleared atomically by `LandHandoffCas`,
+                    // `FinishRecovery(drop_lost=false)`, or `FinishDetach(drop_lost=false)`.
+                    // Confirm post-CAS legality via `validate_post_state_steps`.
+                    candidates.push(Vec::new());
+                }
+            }
+            _ => {
+                let mut single = Vec::new();
+                self.match_event(model, state, event, &mut single);
+                for act in single {
+                    candidates.push(vec![act]);
+                }
+            }
+        }
+    }
+
     fn validate_post_state(
         &self,
+        model: &PeerWalModel,
+        prev: &State,
+        action: &Action,
+        next: &State,
+        event: &Self::Event,
+    ) -> Result<(), String> {
+        self.validate_post_state_steps(model, prev, std::slice::from_ref(action), next, event)
+    }
+
+    fn validate_post_state_steps(
+        &self,
         _model: &PeerWalModel,
-        _prev: &State,
-        _action: &Action,
+        prev: &State,
+        actions: &[Action],
         next: &State,
         event: &Self::Event,
     ) -> Result<(), String> {
@@ -364,28 +470,27 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                         next.head_epoch
                     ));
                 }
-                if !forced_lost && next.head_peer != head_peer {
+                if next.head_peer != head_peer {
                     return Err(format!(
                         "Take head_peer: model={:?} impl={head_peer:?}",
                         next.head_peer
                     ));
                 }
                 if forced_lost {
-                    // Production `head::take` collapses `Take` + `ForceRecover` into one CAS when
-                    // `peer_lost` is true, so impl reports `head_peer == None` while the model
-                    // enters `Recovering` with `lost_peer` set and takes silent `ForceRecover` next.
                     if head_peer.is_some() {
                         return Err(format!(
                             "forced_lost Take expected impl head_peer=None, got {head_peer:?}"
                         ));
                     }
+                    if !next.forced {
+                        return Err("forced_lost Take did not set model forced=true".into());
+                    }
                     match next.writer[hidx(host)] {
-                        Some(WriterPhase::Recovering { prev_peer, .. })
-                            if next.lost_peer == Some((prev_peer.host, prev_peer.inc)) => {}
+                        Some(WriterPhase::Serving { epoch, ctrl: PeerCtrl::Detached, .. })
+                            if epoch == head_epoch => {}
                         other => {
                             return Err(format!(
-                                "forced_lost Take requires Recovering with matching lost_peer, got writer={other:?} lost_peer={:?}",
-                                next.lost_peer
+                                "forced_lost Take expected Serving/Detached at epoch {head_epoch}, got {other:?}"
                             ));
                         }
                     }
@@ -437,23 +542,58 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     other => Err(format!("FenceAndRead writer[{taker}] not fenced: {other:?}")),
                 }
             }
-            PeerWalTraceEvent::UploadToS3 { host: _, writer_epoch: _, cold } => {
+            PeerWalTraceEvent::UploadToS3 { host, writer_epoch, cold } => {
+                match prev.writer[hidx(host)] {
+                    Some(
+                        WriterPhase::Serving { epoch, .. } | WriterPhase::Recovering { epoch, .. },
+                    ) if epoch == writer_epoch => {}
+                    other => {
+                        return Err(format!(
+                            "UploadToS3 prev writer[{host}] epoch mismatch: expected {writer_epoch}, got {other:?}"
+                        ));
+                    }
+                }
                 if next.cold != cold {
                     return Err(format!("UploadToS3 cold: model={} impl={cold}", next.cold));
                 }
                 Ok(())
             }
             PeerWalTraceEvent::FinishRecovery {
-                host, writer_epoch, orphan_drain, cold, ..
+                host,
+                writer_epoch,
+                old_peer,
+                orphan_drain,
+                cold,
+                head_peer,
             } => {
+                if head_peer.is_some() {
+                    return Err(format!(
+                        "FinishRecovery impl head_peer not cleared: {head_peer:?}"
+                    ));
+                }
                 if next.head_peer.is_some() {
                     return Err(format!(
-                        "FinishRecovery head_peer not cleared: {:?}",
+                        "FinishRecovery model head_peer not cleared: {:?}",
                         next.head_peer
                     ));
                 }
-                if next.cold < cold {
-                    return Err(format!("FinishRecovery cold: model={} < impl={cold}", next.cold));
+                match prev.writer[hidx(host)] {
+                    Some(WriterPhase::Recovering {
+                        epoch,
+                        prev_peer,
+                        orphan_drain: m_orphan_drain,
+                        ..
+                    }) if epoch == writer_epoch
+                        && prev_peer == old_peer
+                        && m_orphan_drain == orphan_drain => {}
+                    other => {
+                        return Err(format!(
+                            "FinishRecovery prev writer[{host}]: expected Recovering(epoch={writer_epoch}, prev_peer={old_peer:?}, orphan_drain={orphan_drain}), got {other:?}"
+                        ));
+                    }
+                }
+                if next.cold != cold {
+                    return Err(format!("FinishRecovery cold: model={} impl={cold}", next.cold));
                 }
                 if orphan_drain {
                     if next.writer[hidx(host)].is_some() {
@@ -548,50 +688,73 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                         next.inc[hidx(backup_host)]
                     ));
                 }
+                if replica_end < seq {
+                    return Err(format!("PeerAppend impl replica_end={replica_end} < seq={seq}"));
+                }
                 match next.replica[hidx(backup_host)] {
-                    Some(log)
-                        if log.writer_epoch == writer_epoch && log.end == replica_end.max(seq) =>
-                    {
+                    Some(log) if log.writer_epoch == writer_epoch && log.end == replica_end => {
                         Ok(())
                     }
                     other => Err(format!(
-                        "PeerAppend replica[{backup_host}]: expected epoch={writer_epoch} end={}, got {other:?}",
-                        replica_end.max(seq)
+                        "PeerAppend replica[{backup_host}]: expected epoch={writer_epoch} end={replica_end}, got {other:?}"
                     )),
                 }
             }
-            PeerWalTraceEvent::FailHandoffNewAppend { host, need_cold, .. } => {
+            PeerWalTraceEvent::FailHandoffNewAppend { host, writer_epoch, seq, need_cold } => {
+                if need_cold < seq {
+                    return Err(format!("FailHandoffNewAppend need_cold={need_cold} < seq={seq}"));
+                }
                 match next.writer[hidx(host)] {
                     Some(WriterPhase::Serving {
+                        epoch,
                         ctrl: PeerCtrl::Handoff { need_cold: m_need_cold, .. },
                         ..
-                    }) if m_need_cold == need_cold => Ok(()),
+                    }) if epoch == writer_epoch && m_need_cold == need_cold => Ok(()),
                     other => Err(format!(
-                        "FailHandoffNewAppend writer[{host}]: expected need_cold={need_cold}, got {other:?}"
+                        "FailHandoffNewAppend writer[{host}]: expected epoch={writer_epoch} need_cold={need_cold}, got {other:?}"
                     )),
                 }
             }
-            PeerWalTraceEvent::AckViaPeer { host, max_peer_acked, acked, .. } => {
+            PeerWalTraceEvent::AckViaPeer { host, writer_epoch, seq, max_peer_acked, acked } => {
+                if seq == 0 || seq > max_peer_acked || seq > acked {
+                    return Err(format!(
+                        "AckViaPeer invalid watermarks: seq={seq} max_peer_acked={max_peer_acked} acked={acked}"
+                    ));
+                }
                 if next.acked != acked {
                     return Err(format!("AckViaPeer acked: model={} impl={acked}", next.acked));
                 }
                 match next.writer[hidx(host)] {
-                    Some(WriterPhase::Serving { max_peer_acked: m_max, .. })
-                        if m_max == max_peer_acked =>
+                    Some(WriterPhase::Serving { epoch, max_peer_acked: m_max, .. })
+                        if epoch == writer_epoch && m_max == max_peer_acked =>
                     {
                         Ok(())
                     }
                     other => Err(format!(
-                        "AckViaPeer writer[{host}]: expected max_peer_acked={max_peer_acked}, got {other:?}"
+                        "AckViaPeer writer[{host}]: expected epoch={writer_epoch} max_peer_acked={max_peer_acked}, got {other:?}"
                     )),
                 }
             }
-            PeerWalTraceEvent::AckViaS3 { cold, acked, .. } => {
-                if next.cold < cold {
-                    return Err(format!("AckViaS3 cold: model={} < impl={cold}", next.cold));
+            PeerWalTraceEvent::AckViaS3 { host, writer_epoch, seq, cold, acked } => {
+                match next.writer[hidx(host)] {
+                    Some(WriterPhase::Serving { epoch, .. }) if epoch == writer_epoch => {}
+                    other => {
+                        return Err(format!(
+                            "AckViaS3 writer[{host}]: expected Serving at epoch={writer_epoch}, got {other:?}"
+                        ));
+                    }
                 }
-                if next.acked < acked {
-                    return Err(format!("AckViaS3 acked: model={} < impl={acked}", next.acked));
+                if next.cold != cold {
+                    return Err(format!("AckViaS3 cold: model={} impl={cold}", next.cold));
+                }
+                if next.acked != acked {
+                    return Err(format!("AckViaS3 acked: model={} impl={acked}", next.acked));
+                }
+                if seq == 0 || seq > next.cold || seq > next.acked {
+                    return Err(format!(
+                        "AckViaS3 seq={seq} out of range for cold={} acked={}",
+                        next.cold, next.acked
+                    ));
                 }
                 Ok(())
             }
@@ -640,8 +803,11 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 cold,
                 need_cold,
             } => {
-                if next.cold < cold {
-                    return Err(format!("IssueHandoffCas cold: model={} < impl={cold}", next.cold));
+                if next.cold != cold {
+                    return Err(format!("IssueHandoffCas cold: model={} impl={cold}", next.cold));
+                }
+                if cold < need_cold {
+                    return Err(format!("IssueHandoffCas cold={cold} < need_cold={need_cold}"));
                 }
                 if next.head_peer != Some(new_peer) {
                     return Err(format!(
@@ -671,7 +837,19 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     other => Err(format!("IssueHandoffCas writer[{host}]: got {other:?}")),
                 }
             }
-            PeerWalTraceEvent::LandHandoffCas { host, writer_epoch, new_peer, .. } => {
+            PeerWalTraceEvent::LandHandoffCas { host, writer_epoch, old_peer, new_peer } => {
+                match prev.writer[hidx(host)] {
+                    Some(WriterPhase::Serving {
+                        epoch,
+                        ctrl: PeerCtrl::Handoff { old, new_peer: m_new, cas_sent: true, .. },
+                        ..
+                    }) if epoch == writer_epoch && old == old_peer && m_new == new_peer => {}
+                    other => {
+                        return Err(format!(
+                            "LandHandoffCas prev writer[{host}]: expected Handoff({old_peer:?}->{new_peer:?}, cas_sent=true) at epoch {writer_epoch}, got {other:?}"
+                        ));
+                    }
+                }
                 if next.head_peer != Some(new_peer) {
                     return Err(format!(
                         "LandHandoffCas head_peer: model={:?} impl={new_peer:?}",
@@ -705,15 +883,30 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     "DetectBackupFailed writer[{host}]: expected Failover({old_peer:?}, max={max_peer_acked}), got {other:?}"
                 )),
             },
-            PeerWalTraceEvent::FinishFailover { host, writer_epoch, cold, .. } => {
+            PeerWalTraceEvent::FinishFailover { host, writer_epoch, old_peer, cold, head_peer } => {
+                if head_peer.is_some() {
+                    return Err(format!(
+                        "FinishFailover impl head_peer not cleared: {head_peer:?}"
+                    ));
+                }
                 if next.head_peer.is_some() {
                     return Err(format!(
-                        "FinishFailover head_peer not cleared: {:?}",
+                        "FinishFailover model head_peer not cleared: {:?}",
                         next.head_peer
                     ));
                 }
-                if next.cold < cold {
-                    return Err(format!("FinishFailover cold: model={} < impl={cold}", next.cold));
+                match prev.writer[hidx(host)] {
+                    Some(WriterPhase::Serving {
+                        epoch, ctrl: PeerCtrl::Failover { old }, ..
+                    }) if epoch == writer_epoch && old == old_peer => {}
+                    other => {
+                        return Err(format!(
+                            "FinishFailover prev writer[{host}]: expected Failover({old_peer:?}) at epoch {writer_epoch}, got {other:?}"
+                        ));
+                    }
+                }
+                if next.cold != cold {
+                    return Err(format!("FinishFailover cold: model={} impl={cold}", next.cold));
                 }
                 match next.writer[hidx(host)] {
                     Some(WriterPhase::Serving { epoch, ctrl: PeerCtrl::Detached, .. })
@@ -726,25 +919,47 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     )),
                 }
             }
-            PeerWalTraceEvent::StartDetach { host, writer_epoch, .. } => {
+            PeerWalTraceEvent::StartDetach { host, writer_epoch, committed, max_peer_acked } => {
                 match next.writer[hidx(host)] {
                     Some(WriterPhase::Serving {
-                        epoch, ctrl: PeerCtrl::Detaching { .. }, ..
-                    }) if epoch == writer_epoch => Ok(()),
+                        epoch,
+                        committed: m_committed,
+                        max_peer_acked: m_max,
+                        ctrl: PeerCtrl::Detaching { .. },
+                        ..
+                    }) if epoch == writer_epoch
+                        && m_committed == committed
+                        && m_max == max_peer_acked =>
+                    {
+                        Ok(())
+                    }
                     other => Err(format!(
-                        "StartDetach writer[{host}]: expected Detaching, got {other:?}"
+                        "StartDetach writer[{host}]: expected Detaching(epoch={writer_epoch}, committed={committed}, max_peer_acked={max_peer_acked}), got {other:?}"
                     )),
                 }
             }
-            PeerWalTraceEvent::FinishDetach { host, cold, .. } => {
+            PeerWalTraceEvent::FinishDetach { host, writer_epoch, cold, head_peer } => {
+                if head_peer.is_some() {
+                    return Err(format!("FinishDetach impl head_peer not cleared: {head_peer:?}"));
+                }
                 if next.head_peer.is_some() {
                     return Err(format!(
-                        "FinishDetach head_peer not cleared: {:?}",
+                        "FinishDetach model head_peer not cleared: {:?}",
                         next.head_peer
                     ));
                 }
-                if next.cold < cold {
-                    return Err(format!("FinishDetach cold: model={} < impl={cold}", next.cold));
+                match prev.writer[hidx(host)] {
+                    Some(WriterPhase::Serving {
+                        epoch, ctrl: PeerCtrl::Detaching { .. }, ..
+                    }) if epoch == writer_epoch => {}
+                    other => {
+                        return Err(format!(
+                            "FinishDetach prev writer[{host}]: expected Detaching at epoch {writer_epoch}, got {other:?}"
+                        ));
+                    }
+                }
+                if next.cold != cold {
+                    return Err(format!("FinishDetach cold: model={} impl={cold}", next.cold));
                 }
                 if next.writer[hidx(host)].is_some() {
                     return Err(format!(
@@ -754,7 +969,52 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 }
                 Ok(())
             }
-            PeerWalTraceEvent::SweepReplica { backup_host } => {
+            PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } => {
+                let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
+                if next.inc[hidx(backup_host)] != backup_inc {
+                    return Err(format!(
+                        "DropReplica inc[{backup_host}]: model={} impl={backup_inc}",
+                        next.inc[hidx(backup_host)]
+                    ));
+                }
+                if writer_epoch == 0 || writer_epoch > next.head_epoch {
+                    return Err(format!(
+                        "DropReplica writer_epoch={writer_epoch} invalid for head_epoch={}",
+                        next.head_epoch
+                    ));
+                }
+                if next.head_peer == Some(target) {
+                    return Err(format!("DropReplica premature: head_peer still names {target:?}"));
+                }
+                if actions.is_empty() && Self::writer_still_holds_peer(next, target) {
+                    return Err(format!(
+                        "DropReplica premature: active writer still references {target:?}"
+                    ));
+                }
+                if next.replica[hidx(backup_host)]
+                    .is_some_and(|log| log.writer_epoch == writer_epoch)
+                {
+                    return Err(format!(
+                        "DropReplica replica[{backup_host}] still holds epoch {writer_epoch}"
+                    ));
+                }
+                Ok(())
+            }
+            PeerWalTraceEvent::SweepReplica { backup_host, backup_inc, writer_epoch } => {
+                if prev.inc[hidx(backup_host)] != backup_inc {
+                    return Err(format!(
+                        "SweepReplica prev inc[{backup_host}]: model={} impl={backup_inc}",
+                        prev.inc[hidx(backup_host)]
+                    ));
+                }
+                match prev.replica[hidx(backup_host)] {
+                    Some(log) if log.writer_epoch == writer_epoch => {}
+                    other => {
+                        return Err(format!(
+                            "SweepReplica prev replica[{backup_host}]: expected epoch {writer_epoch}, got {other:?}"
+                        ));
+                    }
+                }
                 if next.replica[hidx(backup_host)].is_some() {
                     return Err(format!("SweepReplica replica[{backup_host}] still Some"));
                 }
@@ -793,20 +1053,10 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
         next_event: Option<&Self::Event>,
         actions: &mut Vec<Action>,
     ) {
-        // 1. Complete `Take` + `ForceRecover` atomicity when `head::take` cleared a declared-lost
-        //    peer in one CAS.
-        for h in 1..=(NUM_HOSTS as u8) {
-            if let Some(WriterPhase::Recovering { prev_peer, fenced: false, .. }) =
-                state.writer[hidx(h)]
-                && state.lost_peer == Some((prev_peer.host, prev_peer.inc))
-            {
-                actions.push(Action::ForceRecover { h });
-            }
-        }
-        // 2. When object storage batch-uploads multiple commits in one segment (`UploadToS3`
-        //    jumps `cold` by > 1 under `allow_mid_segment`, where the model increments `cold` by
-        //    1 per step), allow intermediate `UploadToS3` / `UploadRecovered` steps strictly
-        //    below the event's observed `cold`.
+        // When object storage batch-uploads multiple commits in one segment (`UploadToS3` jumps
+        // `cold` by > 1 under `allow_mid_segment`, where the model increments `cold` by 1 per
+        // step), allow intermediate `UploadToS3` / `UploadRecovered` steps strictly below the
+        // event's observed `cold`.
         if let Some(PeerWalTraceEvent::UploadToS3 { host, cold, .. }) = next_event
             && state.cold + 1 < *cold
         {
@@ -859,5 +1109,159 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
             Action::CrashHost { .. } => "CrashHost",
             Action::DeclarePeerLoss { .. } => "DeclarePeerLoss",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(epoch: u8, host: u8, inc: u8) -> PeerRef {
+        PeerRef { epoch, host, inc }
+    }
+
+    #[test]
+    fn rejects_impossible_durability_snapshots_and_premature_drop() {
+        // AckViaS3 with bogus seq/epoch/cold/acked must be rejected.
+        let bad_ack = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::LocalCommit { host: 1, writer_epoch: 1, seq: 1, mid_segment: false },
+            PeerWalTraceEvent::UploadToS3 { host: 1, writer_epoch: 1, cold: 1 },
+            PeerWalTraceEvent::AckViaS3 { host: 1, writer_epoch: 9, seq: 2, cold: 0, acked: 0 },
+        ];
+        assert!(validate_peer_wal_trace(Rules::ALL, &bad_ack).is_err());
+
+        // PeerAppend with truncated replica_end=0 must be rejected.
+        let p = peer(1, 2, 1);
+        let bad_append = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::LocalCommit { host: 1, writer_epoch: 1, seq: 1, mid_segment: false },
+            PeerWalTraceEvent::PeerAppend {
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 1,
+                seq: 1,
+                replica_end: 0,
+            },
+        ];
+        assert!(validate_peer_wal_trace(Rules::ALL, &bad_append).is_err());
+
+        // Premature DropReplica right after AckViaPeer (before head clear) must be rejected.
+        let premature_drop = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::LocalCommit { host: 1, writer_epoch: 1, seq: 1, mid_segment: false },
+            PeerWalTraceEvent::PeerAppend {
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 1,
+                seq: 1,
+                replica_end: 1,
+            },
+            PeerWalTraceEvent::AckViaPeer {
+                host: 1,
+                writer_epoch: 1,
+                seq: 1,
+                max_peer_acked: 1,
+                acked: 1,
+            },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        assert!(validate_peer_wal_trace(Rules::ALL, &premature_drop).is_err());
+    }
+
+    #[test]
+    fn forced_take_completes_atomically_and_non_forced_take_cannot_force_recover() {
+        let p = peer(1, 2, 1);
+        let prefix = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::LocalCommit { host: 1, writer_epoch: 1, seq: 1, mid_segment: false },
+            PeerWalTraceEvent::PeerAppend {
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 1,
+                seq: 1,
+                replica_end: 1,
+            },
+            PeerWalTraceEvent::AckViaPeer {
+                host: 1,
+                writer_epoch: 1,
+                seq: 1,
+                max_peer_acked: 1,
+                acked: 1,
+            },
+            PeerWalTraceEvent::CrashHost { host: 1 },
+            PeerWalTraceEvent::CrashHost { host: 2 },
+            PeerWalTraceEvent::DeclarePeerLoss { backup_host: 2, backup_inc: 1 },
+        ];
+
+        // Truncated right after forced Take: final_state must already have head_peer=None and
+        // writer Serving/Detached (atomic Take + ForceRecover).
+        let mut forced = prefix.clone();
+        forced.push(PeerWalTraceEvent::Take {
+            host: 3,
+            head_epoch: 2,
+            head_peer: None,
+            as_orphan_drain: false,
+            forced_lost: true,
+        });
+        let report = validate_peer_wal_trace(Rules::ALL, &forced)
+            .expect("forced Take must atomically complete ForceRecover");
+        assert!(report.final_state.head_peer.is_none());
+        assert!(report.final_state.forced);
+        assert!(matches!(
+            report.final_state.writer[hidx(3)],
+            Some(WriterPhase::Serving { epoch: 2, ctrl: PeerCtrl::Detached, .. })
+        ));
+
+        // Non-forced Take preserving head_peer=Some(p) followed directly by LocalCommit must NOT
+        // be allowed to silently ForceRecover.
+        let mut non_forced = prefix;
+        non_forced.push(PeerWalTraceEvent::Take {
+            host: 3,
+            head_epoch: 2,
+            head_peer: Some(p),
+            as_orphan_drain: false,
+            forced_lost: false,
+        });
+        non_forced.push(PeerWalTraceEvent::LocalCommit {
+            host: 3,
+            writer_epoch: 2,
+            seq: 1,
+            mid_segment: false,
+        });
+        assert!(validate_peer_wal_trace(Rules::ALL, &non_forced).is_err());
     }
 }

@@ -38,60 +38,128 @@ fn normalize_cell_trace(
         node_to_host.insert(node_local::node_id_u64(nid), (i + 1) as u8);
     }
 
-    // Order-preserving dense commit sequence mapping for this cell (`0 -> 0`, commits -> `1..=8`).
-    let mut raw_seqs: BTreeSet<u64> = BTreeSet::new();
+    // Strictly order-preserving dense commit sequence mapping for this cell (`0 -> 0`, observed
+    // `LocalCommit` sequences in ascending raw order -> `1..=N`, unknown non-zero values ->
+    // `u8::MAX` so fabricated/out-of-range values fail post-state validation rather than silently
+    // clamping to a prior commit).
+    let mut raw_commits: BTreeSet<u64> = BTreeSet::new();
+    let mut raw_epochs: BTreeSet<u64> = BTreeSet::new();
+    let mut record_epoch = |e: u64| {
+        if e > 0 {
+            raw_epochs.insert(e);
+        }
+    };
     for ev in raw {
         if ev.cell != Some(cell) {
             continue;
         }
         match &ev.kind {
-            PeerWalEventKind::LocalCommit { seq, .. }
-            | PeerWalEventKind::PeerAppend { seq, .. }
-            | PeerWalEventKind::FailHandoffNewAppend { seq, .. }
-            | PeerWalEventKind::AckViaPeer { seq, .. }
-            | PeerWalEventKind::AckViaS3 { seq, .. } => {
+            PeerWalEventKind::LocalCommit { writer_epoch, seq, .. } => {
+                record_epoch(*writer_epoch);
                 if *seq > 0 {
-                    raw_seqs.insert(*seq);
+                    raw_commits.insert(*seq);
                 }
             }
-            PeerWalEventKind::UploadToS3 { cold, .. }
-            | PeerWalEventKind::FinishRecovery { cold, .. }
-            | PeerWalEventKind::FinishFailover { cold, .. }
-            | PeerWalEventKind::FinishDetach { cold, .. } => {
-                if *cold > 0 {
-                    raw_seqs.insert(*cold);
+            PeerWalEventKind::Take { head_epoch, head_peer, .. } => {
+                record_epoch(*head_epoch);
+                if let Some(p) = head_peer {
+                    record_epoch(p.epoch);
                 }
             }
-            PeerWalEventKind::FenceAndRead { replica_end, .. } => {
-                if *replica_end > 0 {
-                    raw_seqs.insert(*replica_end);
+            PeerWalEventKind::FenceAndRead { writer_epoch, promised_epoch, .. } => {
+                record_epoch(*writer_epoch);
+                record_epoch(*promised_epoch);
+            }
+            PeerWalEventKind::UploadToS3 { writer_epoch, .. }
+            | PeerWalEventKind::PeerAppend { writer_epoch, .. }
+            | PeerWalEventKind::FailHandoffNewAppend { writer_epoch, .. }
+            | PeerWalEventKind::AckViaPeer { writer_epoch, .. }
+            | PeerWalEventKind::AckViaS3 { writer_epoch, .. }
+            | PeerWalEventKind::StartDetach { writer_epoch, .. }
+            | PeerWalEventKind::DropReplica { writer_epoch, .. } => {
+                record_epoch(*writer_epoch);
+            }
+            PeerWalEventKind::FinishRecovery { writer_epoch, old_peer, head_peer, .. }
+            | PeerWalEventKind::FinishFailover { writer_epoch, old_peer, head_peer, .. } => {
+                record_epoch(*writer_epoch);
+                record_epoch(old_peer.epoch);
+                if let Some(p) = head_peer {
+                    record_epoch(p.epoch);
                 }
             }
-            _ => {}
+            PeerWalEventKind::FinishDetach { writer_epoch, head_peer, .. } => {
+                record_epoch(*writer_epoch);
+                if let Some(p) = head_peer {
+                    record_epoch(p.epoch);
+                }
+            }
+            PeerWalEventKind::StartAttach { writer_epoch, target, .. }
+            | PeerWalEventKind::IssueAttachCas { writer_epoch, target } => {
+                record_epoch(*writer_epoch);
+                record_epoch(target.epoch);
+            }
+            PeerWalEventKind::LandAttachCas { writer_epoch, peer } => {
+                record_epoch(*writer_epoch);
+                record_epoch(peer.epoch);
+            }
+            PeerWalEventKind::StartHandoff { writer_epoch, old_peer, new_peer, .. }
+            | PeerWalEventKind::IssueHandoffCas { writer_epoch, old_peer, new_peer, .. }
+            | PeerWalEventKind::LandHandoffCas { writer_epoch, old_peer, new_peer } => {
+                record_epoch(*writer_epoch);
+                record_epoch(old_peer.epoch);
+                record_epoch(new_peer.epoch);
+            }
+            PeerWalEventKind::DetectBackupFailed { writer_epoch, old_peer, .. } => {
+                record_epoch(*writer_epoch);
+                record_epoch(old_peer.epoch);
+            }
+            PeerWalEventKind::RegisterHost { .. }
+            | PeerWalEventKind::StartBackupDrain { .. }
+            | PeerWalEventKind::CrashHost { .. }
+            | PeerWalEventKind::DeclarePeerLoss { .. } => {}
         }
     }
-    let seq_list: Vec<u64> = raw_seqs.into_iter().collect();
+    let seq_list: Vec<u64> = raw_commits.into_iter().collect();
     let map_seq = |s: u64| -> u8 {
         if s == 0 {
             return 0;
         }
         match seq_list.binary_search(&s) {
-            Ok(i) => (i + 1) as u8,
-            Err(i) => i as u8,
+            Ok(i) => u8::try_from(i + 1).unwrap_or(u8::MAX),
+            Err(_) => u8::MAX,
         }
     };
+    // Map a raw handoff `watermark` directly without synthesizing it from `need_cold`: if it names
+    // an observed commit use that ID; if it is the exact `+1` successor of an observed commit (the
+    // next commit not yet submitted when handoff starts), use `prev + 1`; otherwise `u8::MAX` so
+    // any corrupted watermark is rejected by `PeerWalTraceAdapter`.
+    let map_watermark = |w: u64| -> u8 {
+        if w == 0 {
+            return 0;
+        }
+        if let Ok(i) = seq_list.binary_search(&w) {
+            return u8::try_from(i + 1).unwrap_or(u8::MAX);
+        }
+        if w == 1 && seq_list.is_empty() {
+            return 1;
+        }
+        if let Ok(i) = seq_list.binary_search(&(w - 1)) {
+            return u8::try_from(i + 2).unwrap_or(u8::MAX);
+        }
+        u8::MAX
+    };
 
-    let mut epoch_map: HashMap<u64, u8> = HashMap::new();
-    let mut next_epoch = 1u8;
-    let mut map_epoch = |e: u64| -> u8 {
+    // Order-preserving epoch mapping: sorting raw epochs ensures a decreasing raw epoch remains
+    // decreasing after projection and cannot be disguised as monotonic.
+    let epoch_list: Vec<u64> = raw_epochs.into_iter().collect();
+    let map_epoch = |e: u64| -> u8 {
         if e == 0 {
             return 0;
         }
-        *epoch_map.entry(e).or_insert_with(|| {
-            let v = next_epoch;
-            next_epoch += 1;
-            v
-        })
+        match epoch_list.binary_search(&e) {
+            Ok(i) => u8::try_from(i + 1).unwrap_or(u8::MAX),
+            Err(_) => u8::MAX,
+        }
     };
 
     // Track per-host incarnation counter and whether a host currently holds writer or replica
@@ -105,7 +173,7 @@ fn normalize_cell_trace(
 
     let map_peer = |peer: &PeerSnap,
                     inc_map: &HashMap<[u8; 16], (u8, u8)>,
-                    map_epoch: &mut dyn FnMut(u64) -> u8|
+                    map_epoch: &dyn Fn(u64) -> u8|
      -> PeerRef {
         let &(host, inc) = inc_map.get(&peer.incarnation).unwrap_or_else(|| {
             panic!("unknown peer incarnation {:?} ({})", peer.incarnation, peer.addr)
@@ -147,8 +215,7 @@ fn normalize_cell_trace(
                 PeerWalEventKind::Take { head_epoch, head_peer, as_orphan_drain, forced_lost } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
                     let head_epoch = map_epoch(*head_epoch);
-                    let head_peer =
-                        head_peer.as_ref().map(|p| map_peer(p, &inc_map, &mut map_epoch));
+                    let head_peer = head_peer.as_ref().map(|p| map_peer(p, &inc_map, &map_epoch));
                     has_writer[(host - 1) as usize] = true;
                     out.push(PeerWalTraceEvent::Take {
                         host,
@@ -187,9 +254,16 @@ fn normalize_cell_trace(
                         cold: c,
                     });
                 }
-                PeerWalEventKind::FinishRecovery { writer_epoch, old_peer, orphan_drain, cold } => {
+                PeerWalEventKind::FinishRecovery {
+                    writer_epoch,
+                    old_peer,
+                    orphan_drain,
+                    cold,
+                    head_peer,
+                } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let old_peer = map_peer(old_peer, &inc_map, &mut map_epoch);
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
+                    let head_peer = head_peer.as_ref().map(|p| map_peer(p, &inc_map, &map_epoch));
                     has_replica[(old_peer.host - 1) as usize] = false;
                     if *orphan_drain {
                         has_writer[(host - 1) as usize] = false;
@@ -200,11 +274,12 @@ fn normalize_cell_trace(
                         old_peer,
                         orphan_drain: *orphan_drain,
                         cold: map_seq(*cold),
+                        head_peer,
                     });
                 }
                 PeerWalEventKind::StartAttach { writer_epoch, target, .. } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let target = map_peer(target, &inc_map, &mut map_epoch);
+                    let target = map_peer(target, &inc_map, &map_epoch);
                     has_replica[(target.host - 1) as usize] = true;
                     out.push(PeerWalTraceEvent::StartAttach {
                         host,
@@ -214,7 +289,7 @@ fn normalize_cell_trace(
                 }
                 PeerWalEventKind::IssueAttachCas { writer_epoch, target } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let target = map_peer(target, &inc_map, &mut map_epoch);
+                    let target = map_peer(target, &inc_map, &map_epoch);
                     out.push(PeerWalTraceEvent::IssueAttachCas {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
@@ -223,7 +298,7 @@ fn normalize_cell_trace(
                 }
                 PeerWalEventKind::LandAttachCas { writer_epoch, peer } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let peer = map_peer(peer, &inc_map, &mut map_epoch);
+                    let peer = map_peer(peer, &inc_map, &map_epoch);
                     out.push(PeerWalTraceEvent::LandAttachCas {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
@@ -301,21 +376,20 @@ fn normalize_cell_trace(
                     writer_epoch,
                     old_peer,
                     new_peer,
-                    watermark: _,
+                    watermark,
                     need_cold,
                 } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let old_peer = map_peer(old_peer, &inc_map, &mut map_epoch);
-                    let new_peer = map_peer(new_peer, &inc_map, &mut map_epoch);
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
+                    let new_peer = map_peer(new_peer, &inc_map, &map_epoch);
                     has_replica[(new_peer.host - 1) as usize] = true;
-                    let nc = map_seq(*need_cold);
                     out.push(PeerWalTraceEvent::StartHandoff {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
                         old_peer,
                         new_peer,
-                        watermark: nc + 1,
-                        need_cold: nc,
+                        watermark: map_watermark(*watermark),
+                        need_cold: map_seq(*need_cold),
                     });
                 }
                 PeerWalEventKind::IssueHandoffCas {
@@ -326,8 +400,8 @@ fn normalize_cell_trace(
                     need_cold,
                 } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let old_peer = map_peer(old_peer, &inc_map, &mut map_epoch);
-                    let new_peer = map_peer(new_peer, &inc_map, &mut map_epoch);
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
+                    let new_peer = map_peer(new_peer, &inc_map, &map_epoch);
                     out.push(PeerWalTraceEvent::IssueHandoffCas {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
@@ -339,8 +413,8 @@ fn normalize_cell_trace(
                 }
                 PeerWalEventKind::LandHandoffCas { writer_epoch, old_peer, new_peer } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let old_peer = map_peer(old_peer, &inc_map, &mut map_epoch);
-                    let new_peer = map_peer(new_peer, &inc_map, &mut map_epoch);
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
+                    let new_peer = map_peer(new_peer, &inc_map, &map_epoch);
                     has_replica[(old_peer.host - 1) as usize] = false;
                     out.push(PeerWalTraceEvent::LandHandoffCas {
                         host,
@@ -351,7 +425,7 @@ fn normalize_cell_trace(
                 }
                 PeerWalEventKind::DetectBackupFailed { writer_epoch, old_peer, max_peer_acked } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let old_peer = map_peer(old_peer, &inc_map, &mut map_epoch);
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
                     out.push(PeerWalTraceEvent::DetectBackupFailed {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
@@ -359,14 +433,16 @@ fn normalize_cell_trace(
                         max_peer_acked: map_seq(*max_peer_acked),
                     });
                 }
-                PeerWalEventKind::FinishFailover { writer_epoch, old_peer, cold } => {
+                PeerWalEventKind::FinishFailover { writer_epoch, old_peer, cold, head_peer } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let old_peer = map_peer(old_peer, &inc_map, &mut map_epoch);
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
+                    let head_peer = head_peer.as_ref().map(|p| map_peer(p, &inc_map, &map_epoch));
                     out.push(PeerWalTraceEvent::FinishFailover {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
                         old_peer,
                         cold: map_seq(*cold),
+                        head_peer,
                     });
                 }
                 PeerWalEventKind::StartDetach { writer_epoch, committed, max_peer_acked } => {
@@ -378,19 +454,39 @@ fn normalize_cell_trace(
                         max_peer_acked: map_seq(*max_peer_acked),
                     });
                 }
-                PeerWalEventKind::FinishDetach { writer_epoch, cold } => {
+                PeerWalEventKind::FinishDetach { writer_epoch, cold, head_peer } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
+                    let head_peer = head_peer.as_ref().map(|p| map_peer(p, &inc_map, &map_epoch));
                     has_writer[(host - 1) as usize] = false;
                     out.push(PeerWalTraceEvent::FinishDetach {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
                         cold: map_seq(*cold),
+                        head_peer,
                     });
                 }
-                PeerWalEventKind::DropReplica { backup_host, is_sweep, .. } => {
-                    if *is_sweep && let Some(&b) = node_to_host.get(backup_host) {
-                        has_replica[(b - 1) as usize] = false;
-                        out.push(PeerWalTraceEvent::SweepReplica { backup_host: b });
+                PeerWalEventKind::DropReplica {
+                    backup_host,
+                    backup_inc,
+                    writer_epoch,
+                    is_sweep,
+                } => {
+                    let Some(&b) = node_to_host.get(backup_host) else { continue };
+                    let &(_, b_inc) = inc_map.get(backup_inc).expect("backup inc registered");
+                    has_replica[(b - 1) as usize] = false;
+                    let epoch = map_epoch(*writer_epoch);
+                    if *is_sweep {
+                        out.push(PeerWalTraceEvent::SweepReplica {
+                            backup_host: b,
+                            backup_inc: b_inc,
+                            writer_epoch: epoch,
+                        });
+                    } else {
+                        out.push(PeerWalTraceEvent::DropReplica {
+                            backup_host: b,
+                            backup_inc: b_inc,
+                            writer_epoch: epoch,
+                        });
                     }
                 }
                 PeerWalEventKind::RegisterHost { .. }
@@ -563,7 +659,8 @@ async fn run_zero_pause_handoff() -> TraceReport<State, Action> {
     let cell = create_wal_cell(&mgr).await;
     let (attached_tx, attached_rx) = futures::channel::oneshot::channel();
     let (handoff_tx, handoff_rx) = futures::channel::oneshot::channel();
-    let (done_tx, done_rx) = futures::channel::oneshot::channel();
+    let (during_done_tx, during_done_rx) = futures::channel::oneshot::channel();
+    let (close_tx, close_rx) = futures::channel::oneshot::channel();
 
     let writer = nodes[0].spawn(async move {
         let g = guest().await;
@@ -571,10 +668,13 @@ async fn run_zero_pause_handoff() -> TraceReport<State, Action> {
         commit_one(&g, cell, 10).await;
         attached_tx.send(()).unwrap();
         handoff_rx.await.unwrap();
+        // Commits while S3 uploads are paused and `Ctrl::Handoff` is waiting on `need_cold`:
+        // MUST be acknowledged via peer(s) during handoff (zero pause).
         for i in 11..=13u64 {
             commit_one(&g, cell, i).await;
         }
-        done_tx.send(()).unwrap();
+        during_done_tx.send(()).unwrap();
+        close_rx.await.unwrap();
         g.close();
     });
 
@@ -582,14 +682,30 @@ async fn run_zero_pause_handoff() -> TraceReport<State, Action> {
     let b1 = wait_wal_peer(&bucket, cell).await;
     let b1_idx = host_at(&b1.addr, 3).unwrap() as usize - 1;
 
+    // Pause bucket uploads before initiating drain so `StartHandoff` waits on `need_cold` until
+    // our overlapping commits are acknowledged through peer(s) during handoff.
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
     let drain_id = nodes[b1_idx].id();
     let drain_task = nodes[b1_idx]
         .spawn(async move { daemon_on(drain_id).unwrap().drain(Duration::from_secs(60)).await });
-    madsim::time::sleep(Duration::from_millis(50)).await;
+    let bound = Bound::new(Duration::from_secs(10));
+    loop {
+        if recorder.snapshot().iter().any(|ev| {
+            ev.cell == Some(CellId { tenant: 0, id: cell })
+                && matches!(ev.kind, PeerWalEventKind::StartHandoff { .. })
+        }) {
+            break;
+        }
+        assert!(!bound.passed(), "handoff never started before timeout");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
     handoff_tx.send(()).unwrap();
-    done_rx.await.unwrap();
-    writer.await.unwrap();
+    during_done_rx.await.unwrap();
+    // Unblock S3 so `need_cold` uploads, handoff CAS lands, and B1 drain finishes cleanly.
+    faults.set(Odds::NONE);
     drain_task.await.unwrap().unwrap();
+    close_tx.send(()).unwrap();
+    writer.await.unwrap();
     wait_wal_peer_cleared(&bucket, cell).await;
 
     let raw = recorder.snapshot();
@@ -603,6 +719,10 @@ async fn run_zero_pause_handoff() -> TraceReport<State, Action> {
     assert!(cov.observed_counts.contains_key("StartHandoff"));
     assert!(cov.observed_counts.contains_key("IssueHandoffCas"));
     assert!(cov.observed_counts.contains_key("LandHandoffCas"));
+    assert!(
+        report.final_state.w_zero_pause_handoff,
+        "handoff pilot must witness a commit acknowledged during handoff"
+    );
     report
 }
 
