@@ -211,8 +211,8 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             .is_err()
         {
             log::warn!(
-                "cladefsd: draining: peer WAL store still had {} active replica(s) after timeout",
-                store.active_count()
+                "cladefsd: draining: the Peer WAL store still holds replicas: {:?}",
+                store.held_replicas()
             );
         }
     }

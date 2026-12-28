@@ -806,6 +806,14 @@ impl PeerWalClient for GrpcPeerWalClient {
         let site = self.site.clone();
         let (home, root) = self.region_fields();
         Box::pin(async move {
+            // Sent once, and lost as its peer or its sender is: the peer then sees to it itself
+            // (`spawn_orphan_drainer`).
+            fail::fail_point!("peer_wal::drop", |_| {
+                Err(PeerWalError::Unavailable("failpoint: the drop is lost".into()))
+            });
+            if bucket_cell::buggify!(0.25) {
+                return Err(PeerWalError::Unavailable("buggify: the drop is lost".into()));
+            }
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
             };
@@ -836,10 +844,12 @@ impl PeerWalClient for GrpcPeerWalClient {
 
 /// Spawns the background orphan self-drainer task for `store`.
 ///
-/// Whenever a writer crashes without dropping its backup replica on this host, the orphan drainer
-/// checks `<C>head` after `ORPHAN_GRACE` (or immediately on `SIGTERM` controlled drain):
+/// Whenever a replica's writer is gone and nobody dropped it (its writer or the one that took the
+/// cell crashed first, or the `Drop` was lost, which is sent once), the orphan drainer checks
+/// `<C>head` after `ORPHAN_GRACE` (`DRAIN_ORPHAN_GRACE` on `SIGTERM` controlled drain):
 /// - If `<C>head.wal_peer` no longer names this `(incarnation, writer_epoch)` (or the cell is
-///   deleted), it drops the stale local replica immediately.
+///   deleted), it drops the stale local replica immediately, fenced or not.
+/// - If it does, but another writer has the cell, it leaves both to that writer.
 /// - Otherwise, it takes the cell with `require_wal_peer = Some(self_peer)` (never fencing a live
 ///   replacement writer), stages and uploads the recovered tail to object storage, clears
 ///   `<C>head.wal_peer = None`, and drops the replica.

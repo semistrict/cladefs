@@ -618,6 +618,17 @@ impl ReplicaSession {
     }
 }
 
+/// A replica a [`PeerWalStore`] holds, as a log line says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldReplica {
+    pub cell: CellId,
+    pub writer_epoch: u64,
+    /// Past `writer_epoch`, a later writer of the cell fenced it, to read what it holds.
+    pub promised_epoch: u64,
+    /// Whether its writer's stream is connected.
+    pub connected: bool,
+}
+
 struct ActiveReplica {
     writer_epoch: u64,
     /// The [`ReplicaSession`] it is of: the last one opened.
@@ -1105,6 +1116,21 @@ impl PeerWalStore {
         cells.values().filter(|e| e.active.is_some()).count()
     }
 
+    /// Every replica held on this host.
+    pub fn held_replicas(&self) -> Vec<HeldReplica> {
+        let cells = self.lock_cells();
+        let held = |(&cell, entry): (&CellId, &CellBackup)| {
+            let active = entry.active.as_ref()?;
+            Some(HeldReplica {
+                cell,
+                writer_epoch: active.writer_epoch,
+                promised_epoch: entry.promised_epoch,
+                connected: active.stream_connected,
+            })
+        };
+        cells.iter().filter_map(held).collect()
+    }
+
     /// Waits until every active replica session has been dropped (during controlled shutdown).
     pub async fn wait_empty(&self) {
         loop {
@@ -1119,8 +1145,8 @@ impl PeerWalStore {
     /// Returns whether `(cell, writer_epoch)` is still an active, un-fenced replica whose writer
     /// stream is disconnected (re-checked by the orphan drainer right before taking `<C>head`).
     ///
-    /// Skips replicas already fenced by a higher `promised_epoch` (`fence_and_read`), since a
-    /// legitimate replacement writer is already uploading the recovered tail (review #1550 #6508).
+    /// Not one fenced by a higher `promised_epoch` (`fence_and_read`): a replacement writer has
+    /// taken the cell, and uploads the recovered tail itself (review #1550 #6508).
     pub fn is_disconnected(&self, cell: CellId, writer_epoch: u64) -> bool {
         let cells = self.lock_cells();
         cells.get(&cell).is_some_and(|e| {
@@ -1131,16 +1157,16 @@ impl PeerWalStore {
         })
     }
 
-    /// Returns the sessions whose writer stream disconnected at least `min_age` ago without
-    /// dropping the replica and without being fenced by a replacement writer (candidates for
-    /// orphan self-drain; review #1550 #6508). A writer back since has another session.
+    /// The sessions whose writer's stream ended at least `min_age` ago without its replica
+    /// dropped. A writer back since has another session. The replica of one may be fenced: what
+    /// fenced it drops it once done, but may die first, or its `Drop` be lost, which nothing sends
+    /// again (rule `sweep_fenced`, board 20059).
     pub fn orphaned_since(&self, min_age: Duration) -> Vec<ReplicaSession> {
         let now = Instant::now();
         let cells = self.lock_cells();
         let mut out = Vec::new();
         for (&cell, entry) in &*cells {
             if let Some(active) = &entry.active
-                && entry.promised_epoch <= active.writer_epoch
                 && !active.stream_connected
                 && active
                     .disconnected_at
@@ -1691,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn orphaned_since_skips_fenced_replica() {
+    fn a_fenced_replica_is_an_orphan_whose_cell_is_not_to_be_taken() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
@@ -1709,11 +1735,13 @@ mod tests {
             let orphans = store.orphaned_since(Duration::ZERO);
             assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
 
-            // Once a replacement writer fences at epoch 2, the orphan drainer must skip this
-            // replica so it never fences the recovering taker (review #1550 #6508).
+            // Once a replacement writer fences at epoch 2, the orphan drainer must not take the
+            // cell from it (review #1550 #6508), but still sees to the replica, which that writer
+            // may never drop (board 20059).
             read(&store, cell, 2).await;
             assert!(!store.is_disconnected(cell, 1));
-            assert!(store.orphaned_since(Duration::ZERO).is_empty());
+            let orphans = store.orphaned_since(Duration::ZERO);
+            assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
         });
     }
 

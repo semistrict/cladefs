@@ -139,8 +139,9 @@ A `W` whose record `B1` refused isn't dead: `B1` answers nothing more on its str
 If `W` dies and no host takes the cell, `B1` holds the only copy of its tail.
 So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough that it doesn't fence a live `W` paused for a live migration or reopening (2 s once `B1` is itself draining), then checks `<C>head`:
 - If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files, unless `W` opened another stream to it meanwhile.
+  It does so for a fenced replica too (`sweep_fenced`): the `T` that fenced it sends its `Drop` once, which is lost if `T` dies first or `B1` is out of reach.
 - If it does, but `head.epoch` is past `E` or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
-  `B1` keeps the replica and leaves the head alone.
+  `B1` keeps the replica (`sweep_checks_head`), leaves the head alone, and looks again.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
   Its take is conditional on the head still naming `(E, B1, I1)` at epoch `E`, so that it never fences a writer that took the cell since.
 
