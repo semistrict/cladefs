@@ -59,6 +59,7 @@ _MEMBER_CARGO_MANIFESTS = [
     "//crates/cladefs_lisafs_guest:Cargo.toml",
     "//crates/cladefs_nfs_guest:Cargo.toml",
     "//crates/cladefs_proto:Cargo.toml",
+    "//crates/cladefs_wasm:Cargo.toml",
     "//crates/cladefs_wire:Cargo.toml",
     "//crates/cladefsd:Cargo.toml",
     "//crates/confine:Cargo.toml",

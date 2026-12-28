@@ -13,12 +13,12 @@
 //! unrefreshed past [`PIN_STALE`] (e.g. after a reader host crashes), the collector stops keeping
 //! `at` on its behalf and deletes the stale pin.
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::Error;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::bucket::{self, Created, Refused, Updated, Version};
 use crate::bucket::{Bucket, Meta};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::layout::{self, CellId, Reference};
 #[cfg(feature = "full")]
 use futures::future::BoxFuture;
@@ -77,7 +77,7 @@ pub fn stale(bucket: &impl Bucket, meta: &Meta) -> bool {
 }
 
 /// An active expiring GC pin held by one read-only open of a cell at segment `at`.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 #[derive(Clone, Debug)]
 pub struct ReaderPin {
     cell: CellId,
@@ -87,7 +87,7 @@ pub struct ReaderPin {
     version: Version,
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl ReaderPin {
     /// Creates a disjoint expiring GC pin keeping `cell`'s state at `at` alive in `bucket`.
     /// Refused if this build doesn't write `bucket` at its storage version.
@@ -162,6 +162,7 @@ impl ReaderPin {
     /// [`PIN_RELEASE_TIMEOUT`] so an unreachable bucket never stalls unmount or drop, relying on
     /// collector stale-pin reaping after [`PIN_STALE`] if the bucket stays down (review 1478
     /// #6350).
+    #[cfg(feature = "full")]
     pub async fn release_best_effort(self, bucket: &impl Bucket) {
         let pin_key = self.key.clone();
         let pin_cell = self.cell;

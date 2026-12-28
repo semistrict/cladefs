@@ -10,7 +10,7 @@
 
 use crate::Error;
 use crate::layout::{self, Location};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::recovery::Lengths;
 use crate::recovery::State;
 use bincode::Options as _;
@@ -35,7 +35,7 @@ pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, 
 
 /// The checkpoint of `state`, of version `format` of [`layout::FORMAT`], its bucket's
 /// ([`layout::format_for_storage`]), and the lengths it keeps.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub fn encode_kept_as(
     state: &State,
     encrypting: impl layout::KeyArg,
@@ -72,7 +72,7 @@ pub fn encode_kept_as(
 
 /// A checkpoint's appendix of segment lengths, prefixed with `format`, its version of
 /// [`layout::FORMAT`].
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
     let mut bytes = format.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");
@@ -131,7 +131,7 @@ pub fn decode_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<State
 /// Like [`decode_under`], also returning the signing [`extent_frame::KeyId`] recorded in the
 /// checkpoint frame header (review 272 #1520).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_under_with_key(
+pub fn decode_under_with_key(
     bytes: &[u8],
     keys: &dyn extent_frame::Keys,
 ) -> Result<(State, extent_frame::KeyId), Error> {

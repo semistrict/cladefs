@@ -316,6 +316,40 @@ impl Ring {
         state.deks.is_empty() && state.encrypted.is_empty()
     }
 
+    /// Constructs a standalone [`Ring`] directly from unwrapped `(cell, generation, secret)` DEKs,
+    /// matching the `wasm-client` pure-Rust `Ring::from_deks` API.
+    pub fn from_deks(
+        deks: Vec<(CellId, u32, Secret)>,
+        mut encrypted: BTreeSet<u64>,
+        encrypting: Option<KeyId>,
+    ) -> Arc<Self> {
+        let mut state = RingState { encrypting, ..RingState::default() };
+        for (cell, generation, secret) in deks {
+            encrypted.insert(cell.id);
+            state.places.insert(cell.id, cell);
+            state.deks.insert(KeyId { cell: cell.id, generation }, Arc::new(secret));
+        }
+        state.encrypted = encrypted;
+        Arc::new(Self { state: RwLock::new(Arc::new(state)), owner: None, kms: None })
+    }
+
+    /// Returns a cloned copy of all active `(cell, generation, secret)` DEKs currently held in this
+    /// ring (empty if revoked), matching the `wasm-client` pure-Rust `Ring::clone_deks` API.
+    pub fn clone_deks(&self) -> Vec<(CellId, u32, Secret)> {
+        let state = self.state.read().unwrap();
+        if state.revocation != Revocation::Active {
+            return Vec::new();
+        }
+        state
+            .deks
+            .iter()
+            .filter_map(|(id, secret)| {
+                let cell = *state.places.get(&id.cell)?;
+                Some((cell, id.generation, Secret::from_bytes(secret.expose())))
+            })
+            .collect()
+    }
+
     /// The generations of `cell`'s DEK it holds, in order.
     pub fn generations(&self, cell: u64) -> Vec<u32> {
         let state = self.state.read().unwrap();
