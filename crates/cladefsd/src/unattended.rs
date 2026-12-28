@@ -276,10 +276,8 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
     let mut turns = Turns::new();
     let mut under_way = FuturesUnordered::new();
     loop {
-        let (draining, ending) = (
-            *told.phase.borrow_and_update() >= Phase::Draining,
-            *told.ending.borrow_and_update(),
-        );
+        let (draining, ending) =
+            (*told.phase.borrow_and_update() >= Phase::Draining, *told.ending.borrow_and_update());
         {
             // Weak, as the daemon's end is this task's.
             let Some(d) = d.upgrade() else { return };
