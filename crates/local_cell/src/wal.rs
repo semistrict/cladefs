@@ -420,12 +420,21 @@ impl LogRecord {
     }
 
     /// Makes `raw`, its segment's raw data, hold the runs it names, as its commit wrote them:
-    /// those it holds, written into it; whether it does, those it checks, or those synced.
-    /// Rejects any run whose end exceeds [`crate::MAX_RAW_SEGMENT_BYTES`] before resizing `raw`
-    /// (board 15098). For `Runs::Synced`, validates every run against `disk_len` via
-    /// [`Self::check_synced`] and returns a hard error on short data.
+    /// those it holds, written into it (when `materialize` is true); whether it does, those it
+    /// checks, or those synced. Rejects any run whose end exceeds [`crate::MAX_RAW_SEGMENT_BYTES`]
+    /// before resizing `raw` (board 15098). When `materialize` is false (during WAL recovery and
+    /// read-only verification), `Runs::Held` validates run bounds and exact payload length and
+    /// advances `data_len` without resizing `raw`, so an untrusted log with a large sparse offset
+    /// cannot trigger a 1 GiB heap allocation. For `Runs::Synced`, validates every run against
+    /// `disk_len` via [`Self::check_synced`] and returns a hard error on short data.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn restore(&self, raw: &mut Vec<u8>, disk_len: usize) -> Result<bool, Error> {
+    fn restore(
+        &self,
+        raw: &mut Vec<u8>,
+        disk_len: usize,
+        data_len: &mut u64,
+        materialize: bool,
+    ) -> Result<bool, Error> {
         if matches!(self.runs, Runs::Synced) {
             self.check_synced(disk_len)?;
             return Ok(true);
@@ -451,15 +460,32 @@ impl LogRecord {
                     raw.get(run).is_some_and(|run| extent_frame::crc(run) == crc)
                 })),
             Runs::Held(Bytes(bytes)) => {
+                // Verify the total run length matches the held payload before touching `raw` so a
+                // malformed record with a huge offset cannot allocate up to MAX_RAW_SEGMENT_BYTES
+                // before failing the trailing length check.
+                let Some(total) =
+                    runs.iter().try_fold(0usize, |acc, run| acc.checked_add(run.len()))
+                else {
+                    return Ok(false);
+                };
+                if total != bytes.len() {
+                    return Ok(false);
+                }
                 let mut at = 0usize;
                 for run in runs {
+                    if run.is_empty() {
+                        continue;
+                    }
                     let Some(next_at) = at.checked_add(run.len()) else { return Ok(false) };
                     let Some(held) = bytes.get(at..next_at) else { return Ok(false) };
-                    if raw.len() < run.end {
-                        raw.resize(run.end, 0);
+                    *data_len = (*data_len).max(run.end as u64);
+                    if materialize {
+                        if raw.len() < run.end {
+                            raw.resize(run.end, 0);
+                        }
+                        let Some(dst) = raw.get_mut(run) else { return Ok(false) };
+                        dst.copy_from_slice(held);
                     }
-                    let Some(dst) = raw.get_mut(run) else { return Ok(false) };
-                    dst.copy_from_slice(held);
                     at = next_at;
                 }
                 Ok(at == bytes.len())
@@ -892,8 +918,8 @@ impl Recovered {
         for (footer, number) in &self.segments {
             let segment = SegmentId { cell: cell.id, number: *number };
             if let Some(kept) = self.closing.get(number) {
-                let Logged { records, data, encryption, _permit, .. } =
-                    log_records(dir, segment, Some(keys))?;
+                let Logged { records, data_len, encryption, _permit, .. } =
+                    log_records(dir, segment, Some(keys), false)?;
                 ensure!(
                     records.get(..kept.len()) == Some(&kept[..]),
                     "{segment:?}'s log changed since its recovery"
@@ -905,9 +931,8 @@ impl Recovered {
                     Ok::<u64, Error>(max_end.max(run_end))
                 })?;
                 ensure!(
-                    end <= data.len() as u64,
-                    "{segment:?}'s runs end at {end}, past raw file length {}",
-                    data.len()
+                    end <= data_len,
+                    "{segment:?}'s runs end at {end}, past raw file length {data_len}"
                 );
                 footer
                     .validate_runs_within(end)
@@ -962,7 +987,7 @@ impl Recovered {
             let Some(kept) = self.closing.get(number) else { continue };
             let segment = SegmentId { cell: cell.id, number: *number };
             let Logged { records, mut data, encryption, _permit, .. } =
-                log_records(dir, segment, Some(keys))?;
+                log_records(dir, segment, Some(keys), true)?;
             ensure!(
                 records.get(..kept.len()) == Some(&kept[..]),
                 "{segment:?}'s log changed since its recovery"
@@ -1234,7 +1259,8 @@ fn recover_mode<D: Dir>(
         };
         let records = match (&footer, raw.contains(&number)) {
             (None, true) => {
-                let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
+                let Logged { records, refused, .. } =
+                    log_records(dir, segment, read_only_keys, false)?;
                 if refused {
                     refusing.insert(number);
                 }
@@ -1247,7 +1273,8 @@ fn recover_mode<D: Dir>(
             // prefer the newer log over the stale framed file instead of discarding durable
             // commits.
             (Some(found_footer), true) if acknowledged(found_footer) && own.contains(&number) => {
-                let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
+                let Logged { records, refused, .. } =
+                    log_records(dir, segment, read_only_keys, false)?;
                 if after_start(&records) {
                     footer = None;
                     if refused {
@@ -1339,7 +1366,7 @@ fn recover_mode<D: Dir>(
             // commit is the bucket's, whole, whatever is left of the segments after it.
             Found::Whole(footer) => match &footer.contents.continued {
                 Some(continued) if !acknowledged(footer) && !ended(at, continued.commit) => {
-                    (log_records(dir, segment, read_only_keys)?.records, true)
+                    (log_records(dir, segment, read_only_keys, false)?.records, true)
                 }
                 _ => {
                     framed_whole.push(number);
@@ -1424,7 +1451,7 @@ fn recover_mode<D: Dir>(
         // crash may keep a cache-only directory's log, its raw file's removal kept too.
         let mut records = match closing.remove(&number) {
             Some(records) => records,
-            None if raw.contains(&number) => log_records(dir, segment, None)?.records,
+            None if raw.contains(&number) => log_records(dir, segment, None, false)?.records,
             None => Vec::new(),
         };
         if records.last().is_some_and(|record| record.continued.is_some()) {
@@ -1612,8 +1639,11 @@ struct Logged<'a> {
     /// The whole records of its log, the commits it holds, up to the first whose runs its raw data
     /// doesn't hold ([`LogRecord`]).
     records: Vec<Contents>,
-    /// Its raw data, as stored, with the runs the records hold written into it.
+    /// Its raw data, as stored, with the runs the records hold written into it (when materialized).
     data: Vec<u8>,
+    /// The logical raw segment length after restoring every kept record (equal to `data.len()`
+    /// when materialized, without allocating for `Runs::Held` gaps when only validating).
+    data_len: u64,
     /// cladefs: whether there is such a record, whose commit is then not durable, nor those after
     /// it: a flush makes a commit durable only once its record and its runs' data both are
     /// (TASK-334).
@@ -1629,17 +1659,27 @@ struct Logged<'a> {
 /// What the log of `segment` and its raw file hold ([`Logged`]); none if it has no log. Read
 /// holding no key, as recovery reads, its records' MACs unchecked if it is encrypted, its data as
 /// stored; cladefs: or holding `keys`, the cell's, which give its encryption, and which its header
-/// and records must be authentic under (TASK-411.5).
+/// and records must be authentic under (TASK-411.5). When `materialize` is false, `Runs::Held`
+/// records are validated against `MAX_RAW_SEGMENT_BYTES` and exact payload length without resizing
+/// `data`, preventing unauthenticated/unbounded heap allocation during recovery.
 fn log_records<'a, D: Dir>(
     dir: &'a D,
     segment: SegmentId,
     keys: Option<&bucket_cell::keys::Ring>,
+    materialize: bool,
 ) -> Result<Logged<'a>, Error> {
     let bytes = match dir.open(&log_path(segment), false) {
         Ok(log) => read_file(&log, crate::MAX_LOG_BYTES)?,
         Err(err) if not_found(&err) => {
             let (records, data) = (Vec::new(), Vec::new());
-            return Ok(Logged { records, data, refused: false, encryption: None, _permit: None });
+            return Ok(Logged {
+                records,
+                data,
+                data_len: 0,
+                refused: false,
+                encryption: None,
+                _permit: None,
+            });
         }
         Err(err) => return Err(err.into()),
     };
@@ -1654,19 +1694,23 @@ fn log_records<'a, D: Dir>(
     let _permit = dir.host().map(|host| host.framing.acquire(raw_len, dir.concurrent()));
     let mut data = read_file(&raw, crate::MAX_RAW_SEGMENT_BYTES)?;
     let disk_len = data.len();
+    let mut data_len = disk_len as u64;
     for record in &records {
         record.check_synced(disk_len).with_context(|| format!("{segment:?}'s log"))?;
     }
     let mut whole = 0usize;
     for record in &records {
-        if !record.restore(&mut data, disk_len).with_context(|| format!("{segment:?}'s log"))? {
+        if !record
+            .restore(&mut data, disk_len, &mut data_len, materialize)
+            .with_context(|| format!("{segment:?}'s log"))?
+        {
             break;
         }
         whole += 1;
     }
     let refused = whole < records.len();
     let records = records.into_iter().take(whole).map(|record| record.contents).collect();
-    Ok(Logged { records, data, refused, encryption, _permit })
+    Ok(Logged { records, data, data_len, refused, encryption, _permit })
 }
 
 /// The footer of a segment closed again, left open, or framed part way, from the records of its
