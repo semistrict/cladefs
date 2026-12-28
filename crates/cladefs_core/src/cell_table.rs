@@ -774,6 +774,8 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
     /// The connection writing the cell `key` names, if one does that isn't going; or, if none
     /// does, the cell held for the daemon. `EBUSY` if a connection going holds it, or the
     /// daemon: one going would carry out no request of its guest's, which is gone (TASK-79.34).
+    /// The tests' ([`Self::writer_or_hold_async`]).
+    #[cfg(any(test, feature = "testing"))]
     pub fn writer_or_hold(&self, key: &Path) -> Result<Holding<C, S, P>, Errno> {
         match self.try_claim(key, &Claim::DaemonOrWriter, false)? {
             Ok(claimed) => Ok(self.holding(key, claimed)),
@@ -794,13 +796,14 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
     }
 
     /// Resizes the cell at `key` to `new_capacity` bytes: through its open writer if a connection
-    /// writes it, else holding its path while `open_closed` opens it (taking ownership of the
-    /// hold so cancellation still closes before releasing it), `capacity` checks that a closed
-    /// cell is not shrunk (`EBUSY`), `set` updates its capacity, and `close` closes it before
-    /// letting the hold go (TASK-44.6, TASK-79.34).
+    /// writes it, else holding its path, waited for `wait` at most (`EBUSY`), while `open_closed`
+    /// opens it (taking ownership of the hold so cancellation still closes before releasing it),
+    /// `capacity` checks that a closed cell is not shrunk (`EBUSY`), `set` updates its capacity,
+    /// and `close` closes it before letting the hold go (TASK-44.6, TASK-79.34).
     pub async fn resize_cell<H, FutW, FutO, FutC>(
         &self,
         key: &Path,
+        wait: Duration,
         new_capacity: u64,
         resize_writer: impl FnOnce(Arc<C>, u64) -> FutW,
         open_closed: impl FnOnce(Option<Hold<C, S, P>>) -> FutO,
@@ -815,7 +818,7 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         FutC: std::future::Future<Output = Result<(), Errno>>,
     {
         let hold = match rules().through_holder {
-            true => match self.writer_or_hold(key)? {
+            true => match self.writer_or_hold_async(key, wait).await? {
                 Holding::Writer(writer) => return resize_writer(writer, new_capacity).await,
                 Holding::Held(hold) => Some(hold),
             },
@@ -914,12 +917,18 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         };
         drop(inner);
         drop(refused);
-        // Reopening and deleting can hurry a going connection (TASK-216,
+        // Whoever waits for a going connection's cell says what for, which may hurry it (TASK-216,
         // board 18749). The callback may itself take the table lock.
-        match (wanted, claim) {
-            (Some(hurry), Claim::Writer(_)) => hurry(CloseRequest::Reopen),
-            (Some(hurry), Claim::Delete) => hurry(CloseRequest::Delete),
-            _ => {}
+        let request = match claim {
+            Claim::Writer(_) => Some(CloseRequest::Reopen),
+            Claim::Delete => Some(CloseRequest::Delete),
+            Claim::Daemon | Claim::Mount => Some(CloseRequest::StepAside),
+            // Works through the cell its holder has open, once it has: a stat asked again and again
+            // would keep an upload from ever starting.
+            Claim::DaemonOrWriter => None,
+        };
+        if let (Some(hurry), Some(request)) = (wanted, request) {
+            hurry(request);
         }
         tried
     }
@@ -1090,13 +1099,18 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         Ok(())
     }
 
-    /// Has `wanted` called as a writer or deletion waits for its going connection
-    /// (TASK-216): a writer's hold alone, whose connection's cell, closing, may take as long as
-    /// its bucket. Nothing for the daemon's.
+    /// Has `wanted` called as a writer, a deletion or the daemon waits for its going connection
+    /// (TASK-216), with what it waits for: a writer's hold alone, whose connection's cell, closing,
+    /// may take as long as its bucket. Nothing for the daemon's.
     pub fn when_wanted(&self, wanted: HurryClose) {
         let mut inner = self.table.inner.lock().unwrap();
         if let Some(Entry::Writer { wanted: slot, .. }) = inner.entries.get_mut(&self.key) {
             *slot = Some(wanted);
+            // Those who wait already found nothing to call, or what this takes the place of: they
+            // look again, and call this.
+            if let Some(waiting) = inner.waiting.remove(&self.key) {
+                waiting.notify(usize::MAX);
+            }
         }
     }
 
@@ -1784,7 +1798,12 @@ mod shuttle_tests {
                 };
                 let writing = writer.writing.lock().unwrap();
                 let writing = writing.as_ref().unwrap();
-                writing.hold.hold().when_wanted(Arc::new(move |_| hurry.send(()).unwrap()));
+                writing.hold.hold().when_wanted(Arc::new(move |request| {
+                    // Asked for once to step aside, and once alone with the cell, to end.
+                    if request == CloseRequest::Reopen {
+                        hurry.send(()).unwrap();
+                    }
+                }));
                 writing.cell.clone()
             };
             conn.going.store(true, Ordering::SeqCst);
@@ -2041,6 +2060,7 @@ mod shuttle_tests {
             table
                 .resize_cell(
                     key,
+                    Duration::MAX,
                     capacity,
                     |writer, cap| async move { writer.resize(cap).await },
                     |hold| {
@@ -2379,7 +2399,8 @@ mod tests {
     }
 
     /// Connection::drop keeps the writer hold until the uploader stops. Deletion
-    /// must hurry it before acquiring that hold, while still waiting for release.
+    /// must hurry it before acquiring that hold, while still waiting for release. The daemon's
+    /// other work says only that it waits, and what works through an open cell not even that.
     #[test]
     fn deletion_hurries_close_under_writer_hold() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -2391,21 +2412,23 @@ mod tests {
                 table.hold_to_write(key, Arc::downgrade(&writer), Duration::ZERO).await.unwrap();
             let cell = Arc::new("closing");
             held.open(&cell).unwrap();
-            let hurried = Arc::new(AtomicBool::new(false));
-            let signal = hurried.clone();
-            held.when_wanted(Arc::new(move |request| {
-                assert_eq!(request, CloseRequest::Delete);
-                signal.store(true, Ordering::Relaxed);
-            }));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let asks = asked.clone();
+            held.when_wanted(Arc::new(move |request| asks.lock().unwrap().push(request)));
+            let asked = move || std::mem::take(&mut *asked.lock().unwrap());
             assert_eq!(table.hold_for_delete(key, Duration::MAX).await.err(), Some(Errno::EBUSY));
             drop((writer, cell));
             let mut ordinary = Box::pin(table.hold_async(key, Duration::MAX));
             assert!(futures::poll!(&mut ordinary).is_pending());
             drop(ordinary);
-            assert!(!hurried.load(Ordering::Relaxed));
+            assert_eq!(asked(), [CloseRequest::StepAside]);
+            let mut through = Box::pin(table.writer_or_hold_async(key, Duration::MAX));
+            assert!(futures::poll!(&mut through).is_pending());
+            drop(through);
+            assert_eq!(asked(), []);
             let mut deletion = Box::pin(table.hold_for_delete(key, Duration::MAX));
             assert!(futures::poll!(&mut deletion).is_pending());
-            assert!(hurried.load(Ordering::Relaxed));
+            assert_eq!(asked(), [CloseRequest::Delete]);
             drop(held);
             let hold = deletion.await.unwrap();
             let mut alone = Box::pin(hold.alone(Duration::MAX));
@@ -2413,6 +2436,29 @@ mod tests {
             table.closed(key);
             drop(alone.await.unwrap());
             assert!(table.is_empty());
+        });
+    }
+
+    /// Whoever waits for a cell before its holder says what to call has it called all the same.
+    #[test]
+    fn a_waiter_calls_what_its_holder_says_later() {
+        let table = Table::new();
+        let key = Path::new("cell");
+        let writer = connection(true);
+        let (held, _) = write(&table, key, &writer).unwrap();
+        let mut waiting = Box::pin(table.hold_async(key, Duration::MAX));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            assert!(futures::poll!(&mut waiting).is_pending());
+            for _ in 0..2 {
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let asks = asked.clone();
+                held.when_wanted(Arc::new(move |request| asks.lock().unwrap().push(request)));
+                assert!(futures::poll!(&mut waiting).is_pending());
+                assert_eq!(*asked.lock().unwrap(), [CloseRequest::StepAside]);
+            }
+            drop(held);
+            drop(waiting.await.unwrap());
         });
     }
 

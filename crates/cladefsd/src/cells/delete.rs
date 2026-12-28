@@ -704,9 +704,27 @@ async fn torn_unmade_removed(
 /// I/O errors as `EIO`. Ownership of ephemeral cells is enforced in the bucket on `<child>head`
 /// (storage v11).
 pub(super) async fn is_ephemeral_dir(path: &Path) -> Result<bool, Errno> {
+    described(path, |path| local_cell::host_ephemeral(path)).await
+}
+
+/// cladefs: whether nothing of what is at `path` is ever its bucket's to get, as its description
+/// says: an ephemeral cell's directory, until it is promoted, or a version's.
+pub(crate) async fn never_uploads(path: &Path) -> Result<bool, Errno> {
+    described(path, |path| {
+        Ok(local_cell::host_ephemeral(path)? || local_cell::host_version(path)?.is_some())
+    })
+    .await
+}
+
+/// Whether the description of the cell directory at `path` says so, as `says` reads it: `false`
+/// if there is none.
+async fn described(
+    path: &Path,
+    says: impl Fn(&Path) -> Result<bool, anyhow::Error> + Send + 'static,
+) -> Result<bool, Errno> {
     let check = path.to_owned();
-    host_fs::blocking_async(move || match local_cell::host_ephemeral(&check) {
-        Ok(ephemeral) => Ok(ephemeral),
+    host_fs::blocking_async(move || match says(&check) {
+        Ok(said) => Ok(said),
         Err(err)
             if err.chain().any(|cause| {
                 cause

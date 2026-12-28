@@ -332,10 +332,17 @@ The ID of one that a hand-over's target makes says which plan it was made for, b
 The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover`, the **sweep of copies** or `DropCell`.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 
-**Offer** (of a cell): What a hand-over's source says of the cell it closed, good for one move: its copy and how many writes its record has had (`swaps`).
+**Offer** (of a cell): What a hand-over's source says of the cell it closed, good for one move: its copy, how many writes its record has had (`swaps`), and, if its log is **whole**, the log's last commit (`whole_through`).
 Any write of the record ends it, the move itself, an abort's and an opening's on the source among them.
 The source's directory holds it as the record `offered`, the target's as `staged`.
 _Avoid_: reservation, ticket (post-copy's), grant (pre-copy's)
+
+**Whole** (a closed cell's log): Known by its host to hold, with the bucket, every commit of the cell's answered for, so that a backup peer has nothing it lacks (`local_cell`'s `WholeLogs`).
+What closed the cell without loss knows it, and a hand-over's target from the offer; a daemon that restarted doesn't.
+
+**Unattended** (a closed cell): One whose bucket may lack commits its directory holds, with no uploader running: just moved here, found at boot, left by an uploader that failed, or closed for a hand-over (`local_cell`'s `Unuploaded`).
+The daemon opens it for its uploader alone (`cladefsd::unattended`), one closed for a hand-over only minutes later or as it drains, and a drain waits for that.
+_Avoid_: orphan (a replica whose writer is lost), unopened
 
 **Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).
 It removes a hand-over's leftovers at boot and from time to time, whether or not anyone finishes the hand-over; but a persistent cell's old copy stays for `FinishCellHandover` or `DropCell`.

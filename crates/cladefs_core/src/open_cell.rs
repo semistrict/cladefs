@@ -765,6 +765,13 @@ impl OpenCell {
         Some(std::sync::Arc::new(uploader.cut_short()))
     }
 
+    /// cladefs: as [`OpenCell::cut_short`], of an open cell closing for a hand-over, which takes
+    /// what the bucket lacks along: nobody uploads it here meanwhile.
+    pub fn cut_for_hand_over(&self) -> Option<crate::cell_table::Wanted> {
+        let hurry = self.uploader.as_ref()?.hurry_close();
+        Some(Arc::new(move || hurry(local_cell::upload::CloseRequest::HandOver)))
+    }
+
     /// The number of the open cell's latest commit.
     pub fn committed(&self) -> Result<u64> {
         self.local.last_commit().map_err(errno)

@@ -1730,6 +1730,13 @@ message StartCellHandoverRequest {
 message CellOffer {
   uint64 copy = 1; // the source's directory of the cell
   uint64 swaps = 2; // the writes of the cell's head so far
+  // The last commit of the cell's log, if the source knows that the directory and the bucket hold
+  // every commit answered for: absent, the cell's backup peer may be alone in having some, and the
+  // target opens the cell only with that peer.
+  optional uint64 whole_through = 3;
+  // The epoch of the cell's last writer: with a backup peer of a later one, whole_through no longer
+  // holds. 0 from a build before it.
+  uint64 epoch = 4;
 }
 message StartCellHandoverResponse {
   repeated bytes digests = 1; // the cell's SHA-256 alone, forward over the control plane

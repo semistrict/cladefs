@@ -292,7 +292,8 @@ pub struct Taking {
     /// The fencing token of the taker's placement.
     pub token: u64,
     /// The local directory it writes the cell in, which the record names from then on
-    /// ([`layout::Record::copy`]); none of a taker with none.
+    /// ([`layout::Record::copy`]); none of a taker with none, nor of a backup peer's own
+    /// ([`Still::Peer`]).
     pub copy: Option<u64>,
     /// The kind the cell is of, given it if it has none: refused if it has another
     /// ([`Error::OtherKind`]), as a cell has one (doc-20).
@@ -310,10 +311,38 @@ pub struct Taking {
     /// Whether this host supports process-scoped NVMe Peer WAL (`Fsync::Wal`,
     /// `docs/design/peer-wal.md`).
     pub peer_wal_enabled: bool,
-    /// When `Some(peer)`, require that EVERY takeover CAS attempt still
-    /// carries `head.wal_peer == Some(peer)`, returning [`Error::Fenced`] otherwise (used by
-    /// backup-side orphan self-drain so it never fences a live replacement writer).
-    pub require_wal_peer: Option<layout::WalPeer>,
+    /// What the head has to say still: [`Error::Fenced`] otherwise.
+    pub still: Still,
+}
+
+/// cladefs: what a cell's head has to say still for a taking to go on, asked of every head its
+/// conditional write would go over: so that a taking made for what its host held of the cell never
+/// fences whoever took the cell since.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Still {
+    /// Nothing: a placement takes the cell from whoever has it.
+    #[default]
+    Anything,
+    /// It names this backup peer, of the epoch whose writer it backs up: the peer's own drain of
+    /// what a crashed writer left with it, never of a writer after it, though a take keeps the peer.
+    /// The cell stays in the directory the head names: the writer's, which has all that the peer
+    /// has, and is what is left of the cell should the peer go before it uploaded that.
+    Peer(layout::WalPeer),
+    /// It names the directory the taking writes the cell in ([`Taking::copy`]): an upload of what
+    /// that directory holds, with nobody asking for the cell here.
+    Here,
+}
+
+impl Still {
+    /// [`Error::Fenced`] if `head` says it no more, to a taking in the directory `copy`.
+    pub fn check(&self, head: &Head, copy: Option<u64>) -> Result<(), Error> {
+        let still = match self {
+            Self::Anything => true,
+            Self::Peer(peer) => head.wal_peer.as_ref() == Some(peer) && head.epoch == peer.epoch,
+            Self::Here => head.is_in(copy),
+        };
+        still.then_some(()).ok_or(Error::Fenced)
+    }
 }
 
 impl std::fmt::Debug for Taking {
@@ -327,7 +356,7 @@ impl std::fmt::Debug for Taking {
             .field("force_drop_wal", &self.force_drop_wal)
             .field("level", &self.level)
             .field("peer_wal_enabled", &self.peer_wal_enabled)
-            .field("require_wal_peer", &self.require_wal_peer)
+            .field("still", &self.still)
             .finish()
     }
 }
@@ -447,15 +476,7 @@ pub(crate) async fn take_cancellable(
             false
         };
         let kind = check_takeable(cell, &head, token, taking.kind)?;
-        // Recovery-only Peer WAL orphan drainer takeovers must verify on EVERY CAS attempt that
-        // `<C>head` still belongs to the exact crashed writer epoch (`head.epoch == peer.epoch`),
-        // so an orphan drainer can never fence a replacement writer or handover receiver that took
-        // `<C>head` while preserving `head.wal_peer`.
-        if let Some(required_peer) = &taking.require_wal_peer
-            && (head.wal_peer.as_ref() != Some(required_peer) || head.epoch != required_peer.epoch)
-        {
-            return Err(Error::Fenced);
-        }
+        taking.still.check(&head, taking.copy)?;
         let epoch = head
             .epoch
             .checked_add(1)
@@ -485,11 +506,14 @@ pub(crate) async fn take_cancellable(
         if level == Some(layout::Fsync::Wal) && !taking.peer_wal_enabled {
             return Err(Error::WalUnavailable { cell });
         }
+        // A backup peer only uploads for the cell in the directory the head names; any other taker
+        // says its own.
+        let copy = if matches!(taking.still, Still::Peer(_)) { head.copy } else { taking.copy };
         let mut next = Head {
             epoch,
             holder,
             token,
-            copy: taking.copy,
+            copy,
             kind,
             wal_peer: next_wal_peer,
             level,

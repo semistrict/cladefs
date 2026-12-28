@@ -136,6 +136,15 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
 7. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
    Until then its own commits wait for S3; after, the next one attaches a fresh backup.
 
+**A host whose own log is whole needs no `B1`** (`skip_peer_only_if_whole`).
+A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.
+But a host that closed the cell with every commit local knows that its log and S3 hold all there is, and remembers it in memory (`local_cell`'s `WholeLogs`); a hand-over's offer carries it to the target with the log (`whole_through`, the log's last commit).
+Such a host takes the cell without steps 1, 3 and 4, uploads the tail from its own disk, and clears `wal_peer` as in step 6, whether `B1` is there, lost or restarted.
+That holds only while no other directory's writer took the cell since (`whole_only_while_named`): the head names that directory still, and its epoch is at most one past the one the log was whole at.
+A log short of the commit it was whole through is not whole either.
+A target that restarted hears of it again when the hand-over is asked for again, and takes the source's word as long as `<C>head` names no backup peer attached since the offer (`said_while_same_peer`): whoever took the cell since then, the target's own upload included, answered for nothing by a peer of its own.
+A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
+
 A take whose `B1` is there but can't give what it holds is refused with what `B1` answered (`WalUnreadable`), as waiting for `B1` to come back changes nothing.
 
 ### 6. Orphan Self-Drain on `B1`
@@ -151,8 +160,9 @@ It knows its own replica there by the epoch and the incarnation alone, never by 
   `B1` keeps the replica (`sweep_checks_head`), leaves the head alone, and looks again.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
   Its take is conditional on the head still naming `(E, B1, I1)` at epoch `E`, so that it never fences a writer that took the cell since.
+  The head goes on naming `W`'s directory (`orphan_drain_keeps_home`): `B1` only uploads for the cell, and if it goes before it did, `W`'s host still has the cell and its log, to upload or to be told that `B1` is lost.
 
 ## Formal Verification
 
-The protocol—takes, zombie writers, appends, the zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, and operator loss declarations—is model-checked by [`spec_models::peer_wal`](../../crates/spec_models/src/peer_wal.rs) (`bazel test //crates/spec_models:peer_wal_spec_test`).
+The protocol—takes, zombie writers, appends, the zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, closed cells opened again or moved with their logs, and operator loss declarations—is model-checked by [`spec_models::peer_wal`](../../crates/spec_models/src/peer_wal.rs) (`bazel test //crates/spec_models:peer_wal_spec_test`).
 Each rule named above has a spec mutation that removes it and must break an invariant.

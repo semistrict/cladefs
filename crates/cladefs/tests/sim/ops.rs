@@ -303,6 +303,8 @@ pub enum Op {
     DrainHost {
         host: u8,
         restart_after: bool,
+        /// Whether the host's disk goes with it, if it drained cleanly, as a pod's does.
+        lose_disk: bool,
     },
     DeclareWalLost {
         cell_idx: u8,

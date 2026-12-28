@@ -665,7 +665,7 @@ async fn receive_cell(offered: ReceiveCellHandoverRequest) -> Result<Received, t
 }
 
 /// [`receive_cell`], by `host`.
-async fn receive_cell_at(
+pub(super) async fn receive_cell_at(
     host: u8,
     offered: ReceiveCellHandoverRequest,
 ) -> Result<Received, tonic::Status> {
@@ -768,9 +768,18 @@ async fn made_uploading_every(
 }
 
 async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
-    let barrier = connect(1)
+    quiesce_at(1, 10, cell).await
+}
+
+/// Has `host` close `cell`, which has `source_token` there, for a hand-over.
+pub(super) async fn quiesce_at(
+    host: u8,
+    source_token: u64,
+    cell: u64,
+) -> QuiesceCellHandoverResponse {
+    let barrier = connect(host)
         .await
-        .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant: 0, cell, source_token: 10 })
+        .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant: 0, cell, source_token })
         .await
         .unwrap()
         .into_inner();
@@ -2156,7 +2165,8 @@ impl Written {
 
 /// Makes a cell on host 1, persistent or `ephemeral`, written and closed: a plan of it to host 2, its
 /// secret one of its own. A persistent one is of `level`: not `Wal` where host 2, its backup peer,
-/// restarts while the cell stays on host 1, or once it moved (board 19672).
+/// restarts while the cell stays on host 1, or opens it once it moved, before the plan was asked for
+/// again (board 19672).
 async fn written_plan(
     nodes: &[madsim::runtime::NodeHandle],
     mgr: &madsim::runtime::NodeHandle,
@@ -2205,7 +2215,9 @@ async fn held(node: &madsim::runtime::NodeHandle, calls: usize) {
 
 /// The target is cut short right after its move landed, its answer lost and the source gone with it:
 /// the cell is its own, persistent or ephemeral, with nothing to finish, once it is back, or running
-/// on (boards 19193, 19223). Asked again, it says so, and has no use for the source.
+/// on (boards 19193, 19223). Asked again, it says so, and has no use for the source. Only the backup
+/// of a cell's commits that the target had itself went as it restarted: until it is asked again, it
+/// doesn't open such a cell, as nobody but the plan says that what moved was whole.
 #[madsim::test]
 async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
     use cladefs::cladefsd::migration::TargetFault;
@@ -2215,17 +2227,19 @@ async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
         hosts_keeping(2, &bucket, Kept { extra_rw_disks: 1, ..Kept::ephemeral(2) });
     let mgr = manager();
     let mut all = Vec::new();
-    // Whether the cell is ephemeral, whether its target restarts, and whether the cell is opened
-    // before the target is asked again. The restarts first, which would end what the others find.
-    for (ephemeral, restarts, opened_first) in [
-        (false, true, true),
-        (true, true, true),
-        (true, true, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, true),
+    // The level of the cell, ephemeral if it has none, whether its target restarts, and whether the
+    // cell is opened before the target is asked again. The restarts first, which would end what the
+    // others find.
+    for (level, restarts, opened_first) in [
+        (Some(FsyncLevel::Ordered), true, true),
+        (None, true, true),
+        (None, true, false),
+        (Some(FsyncLevel::Wal), true, false),
+        (Some(FsyncLevel::Wal), false, true),
+        (None, false, true),
     ] {
-        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Wal).await;
+        let (ephemeral, of_level) = (level.is_none(), level.unwrap_or(FsyncLevel::Ordered));
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, of_level).await;
         arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
         let offered = offering(&mgr, &plan, 1).await;
         let err = received(&mgr, &offered, 2).await.unwrap_err();
@@ -2236,14 +2250,11 @@ async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
             nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
             if opened_first {
                 written.check(&nodes[1]).await;
-                // Uploaded whole: it needs neither host's backup of it from here on.
-                let request = SyncCellRequest { tenant: 0, cell: written.id().id };
-                while head::get(&*bucket, written.id()).await.unwrap().unwrap().wal_peer.is_some() {
-                    let syncing =
-                        mgr.spawn(async move { connect(2).await.sync_cell(request).await });
-                    syncing.await.unwrap().unwrap();
-                    madsim::time::sleep(Duration::from_millis(20)).await;
-                }
+            } else if head::get(&*bucket, written.id()).await.unwrap().unwrap().wal_peer.is_some() {
+                // Not where all it wrote was uploaded in time.
+                let opening = async move { guest().await.open_cell(written.id()).await.map(drop) };
+                let opened = nodes[1].spawn(opening).await.unwrap();
+                assert_eq!(opened, Err(cladefs::Errno::EBUSY));
             }
         }
         all.push((again, written, opened_first));

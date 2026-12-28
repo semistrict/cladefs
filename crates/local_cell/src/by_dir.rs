@@ -30,6 +30,11 @@ impl<T: Copy> ByDir<T> {
         self.map().insert(dir.to_owned(), of);
     }
 
+    /// [`Self::set`], if there is none of `dir`.
+    pub(crate) fn set_if_none(&self, dir: &Path, of: T) {
+        self.map().entry(dir.to_owned()).or_insert(of);
+    }
+
     pub(crate) fn get(&self, dir: &Path) -> Option<T> {
         self.map().get(dir).copied()
     }
@@ -38,8 +43,23 @@ impl<T: Copy> ByDir<T> {
         self.map().remove(dir)
     }
 
+    /// Has the one of `dir`, if there is one, be as `change` makes it.
+    pub(crate) fn update(&self, dir: &Path, change: impl FnOnce(T) -> T) {
+        if let Some(of) = self.map().get_mut(dir) {
+            *of = change(*of);
+        }
+    }
+
+    /// Removes the one of `dir`, if `of` says to of it.
+    pub(crate) fn remove_if(&self, dir: &Path, of: impl FnOnce(T) -> bool) {
+        let mut map = self.map();
+        if map.get(dir).copied().is_some_and(of) {
+            map.remove(dir);
+        }
+    }
+
     /// Every one, in their directories' order.
-    pub(crate) fn all(&self) -> Vec<T> {
-        self.map().values().copied().collect()
+    pub(crate) fn all(&self) -> Vec<(PathBuf, T)> {
+        self.map().iter().map(|(dir, &of)| (dir.clone(), of)).collect()
     }
 }

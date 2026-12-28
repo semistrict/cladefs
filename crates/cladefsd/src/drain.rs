@@ -10,6 +10,8 @@
 //!
 //! [`drain`] does, in order:
 //!
+//! 0. It waits for the daemon's boot to end, if that is under way and its disks have cells
+//!    ([`crate::boot::Boot`]): what of theirs is to be uploaded is known only then.
 //! 1. The health service says NOT_SERVING ([`super::stop_serving`]), within [`REPORTING`]: past
 //!    it, its reporter gone, the drain goes on, and fails (board 8503).
 //! 2. The daemon drains: its VM sockets take no more connections,
@@ -23,25 +25,27 @@
 //!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
 //!    closed, as a connection whose VM process goes closes it.
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
-//!    ([`Work`]); closes the versions it keeps open for forks; and waits
-//!    for every cell's uploader
+//!    ([`Work`]); closes the versions it keeps open for forks; waits for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
-//!    ([`crate::bucket::uploaders`]).
+//!    ([`crate::bucket::uploaders`]); and uploads what cells that nobody has open have here alone
+//!    too, as those a hand-over just brought, or found on a disk at boot ([`crate::unattended`]).
 //! 4. Beside that, and never before it, it waits for the Peer WAL replicas it holds of other hosts'
 //!    cells to go: told as the drain began, their writers hand off to another peer, and those of
 //!    writers lost are drained here (`crate::peer_wal`). Its peer service answers Peer WAL calls
 //!    until the last is gone, as a writer cut off before would have its cell taken from it, and
 //!    then stops. A replica that never goes fails the drain, but takes no time from this host's
 //!    own cells, whose commits are nowhere else once its disk is gone (board 19950).
-//! 5. It asks which cells' uploaders stopped with commits the bucket lacks, now or earlier in the
-//!    daemon's life, their cells not uploaded since ([`local_cell::Host::unuploaded`]):
+//! 5. It asks which cells of this host the bucket may lack commits of still, whoever opened them
+//!    last, or nobody ([`local_cell::Host::unuploaded`]):
 //!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
-//!    says it drained, and those commits would go with it.
+//!    says it drained, and those commits would go with it. So it does with a disk it could not
+//!    list, or, its boot failed or not ended within the bound, never opened, which may have such
+//!    cells.
 //!
 //! All of it within a bound, `[daemon].drain_secs` seconds ([`bound`]): past it, what is left is
 //! logged, and the daemon exits anyway, failing; its cells' commits that weren't durable are
-//! lost, as at a crash, and those durable that weren't uploaded are uploaded by the next daemon to
-//! open their cells. cladefs: the daemon's last spans, if it exports them, are exported in what is
+//! lost, as at a crash, and those durable that weren't uploaded are uploaded by the next daemon on
+//! this host's disks. cladefs: the daemon's last spans, if it exports them, are exported in what is
 //! left of the bound once the drain is done, or not at all (`super::otel::shutdown`, board 8569):
 //! a collector that never answers holds its exit no longer.
 
@@ -88,6 +92,10 @@ impl Progress {
 
     pub fn reached(&self, phase: Phase) -> bool {
         *self.0.borrow() >= phase
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Phase> {
+        self.0.subscribe()
     }
 
     /// Returns once the drain has reached `phase`: at once if it has.
@@ -174,6 +182,9 @@ pub struct Left {
     /// cladefs: cells that closed without commits they had answered for, which their directories
     /// here lack, and no VM opened since (board 19668).
     pub lost: usize,
+    /// cladefs: disks not listed, as they failed, or as the daemon's boot never came to open them:
+    /// what commits their cells have there is not known.
+    pub disks: usize,
     /// Un-dropped Peer WAL backup replica sessions still held on this host past the drain bound.
     pub peer_wal_replicas: usize,
 }
@@ -193,6 +204,7 @@ impl std::fmt::Display for Left {
             uploaders,
             unuploaded,
             lost,
+            disks,
             peer_wal_replicas,
         } = self;
         write!(
@@ -205,6 +217,9 @@ impl std::fmt::Display for Left {
         }
         if *lost > 0 {
             write!(f, ", and {lost} cells closed without their last commits")?;
+        }
+        if *disks > 0 {
+            write!(f, ", and {disks} disks whose cells can't be listed")?;
         }
         if *peer_wal_replicas > 0 {
             write!(f, ", and {peer_wal_replicas} Peer WAL backup replicas")?;
@@ -237,6 +252,7 @@ impl std::fmt::Display for Left {
 /// there, its outermost entry (doc-24).
 pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), Left> {
     let began = tokio::time::Instant::now();
+    let never_known = crate::boot::ended(daemon, within).await;
     let reported = tokio::time::timeout(REPORTING.min(within), daemon.stop_serving()).await;
     let health = reported.is_err();
     if health {
@@ -308,16 +324,23 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         }
         s.active_count()
     });
+    let disks = never_known.max(daemon.disk_pool().map_or(0, |pool| pool.unknown()));
     let unuploaded = daemon.host.local().unuploaded();
     if !unuploaded.is_empty() {
         log::error!(
             "cladefsd: draining: commits of cells {unuploaded:?} are on this host's disk alone: \
-             opened by a daemon here again, they are uploaded"
+             a daemon started here again uploads them"
         );
     }
     let lost = daemon.host.local().all_lost_commits();
     for lost in &lost {
         log::error!("cladefsd: draining: {lost}");
+    }
+    if disks > 0 {
+        log::error!(
+            "cladefsd: draining: {disks} disks may have cells that this daemon did not list, with \
+             commits that are there alone: a daemon started here again uploads them"
+        );
     }
     match drained {
         Ok(true)
@@ -326,6 +349,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 && fuse_failed == 0
                 && unuploaded.is_empty()
                 && lost.is_empty()
+                && disks == 0
                 && peer_wal_replicas == 0 =>
         {
             Ok(())
@@ -349,13 +373,15 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
             unuploaded: unuploaded.len(),
             lost: lost.len(),
+            disks,
             peer_wal_replicas,
         }),
     }
 }
 
-/// Returns once `daemon` has let go of every cell it has open, and their uploaders have stopped:
-/// whether it could tell. A peer's call still running may open another after.
+/// Returns once `daemon` has let go of every cell it has open, and every cell with commits the
+/// bucket lacks — open or closed, moved in or found at boot — has been uploaded and its uploader
+/// stopped: whether it could tell. A peer's call still running may open another after.
 async fn cells_uploaded(daemon: &Arc<Daemon>) -> bool {
     daemon.connections_work.done().await;
     daemon.embedded_work.done().await;
@@ -363,7 +389,10 @@ async fn cells_uploaded(daemon: &Arc<Daemon>) -> bool {
     crate::cells::close_all_kept(daemon).await;
     daemon.cleanup_work.done().await;
     let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-    uploaders.wait_for(|uploading| *uploading == 0).await.is_ok()
+    // Those of the cells closed until now first, as what one leaves undone nobody sees to.
+    let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+    crate::unattended::finish(daemon).await;
+    uploaded && uploaders.wait_for(|left| *left == 0).await.is_ok()
 }
 
 /// Returns once `daemon` holds no Peer WAL replica, and has stopped its peer service, after that,

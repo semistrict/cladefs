@@ -397,13 +397,15 @@ async fn offer(
     let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
     refuse_half_promoted(path).await?;
     let head = held(b, p.cell).await?.head;
-    let offer = Offer::of(&head).map_err(|_| stale())?;
+    let mut offer = Offer::of(&head).map_err(|_| stale())?;
     if offer.copy != copy_at(path) || !p.at_source(&head) {
         return Err(stale());
     }
     // Whichever commit the plan names: what the cell answered for since, or before a cold move,
     // whose plan names none, only this host knows it lost.
     cells::check_whole(d, path).await.map_err(|err| Status::data_loss(err.to_string()))?;
+    offer.whole_through =
+        host_fs::blocking_async(|| d.host.local().whole_through(path, offer.copy, &head)).await;
     let standing = HandOver::of(path, OFFERED).await.map_err(errno)?;
     if let Some(said) = standing.filter(|said| said.swaps == Some(offer.swaps)) {
         // One offer at a time: which move a head's write was tells no one but its target.
@@ -1008,13 +1010,18 @@ async fn accept(d: &Arc<Daemon>, p: &Plan, peer: &str, coming: &Coming) -> Resul
     if !staged.disk.accepts_new_cells() {
         return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
     }
+    // Before the move is asked for: one that lands has this host hold commits that the bucket may
+    // lack, whether or not its answer gets here, or this host's own note of it is made.
+    if !p.is_ephemeral() {
+        host_fs::blocking_async(|| d.host.local().count_handing_over(&staged.path, p.cell)).await;
+    }
     let landed = moved(&b, p, coming, &staged).await;
     #[cfg(madsim)]
     if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
         return Err(Status::unavailable("interrupted after its move"));
     }
-    let landed = landed?;
-    copies::adopt(d, pool, p.cell, &staged.path, &landed).await.map_err(errno)?;
+    landed?;
+    copies::unmark(d, pool, p.cell, &staged.path, STAGED).await.map_err(errno)?;
     Ok(counts)
 }
 
@@ -1037,8 +1044,10 @@ async fn stage(
             let said = format!("cell {} is here, and not by this plan's move", p.cell);
             return Err(saying(Errno::ESTALE, said));
         }
-        copies::forget_own_peer(d, p.cell, &found).await.map_err(errno)?;
-        copies::settle(d, p.cell).await.map_err(errno)?.ok_or_else(stale)?;
+        let path = copies::settle(d, p.cell).await.map_err(errno)?.ok_or_else(stale)?;
+        // This daemon may have started since it moved the cell, and know nothing of its log, be it
+        // that the upload of the cell took it since: the source's word holds still.
+        brings(d, &path, c.offer.whole_since(head), head).await;
         return Ok(None);
     }
     if !c.offer.is_live(head) || !p.at_source(head) {
@@ -1059,6 +1068,7 @@ async fn stage(
             && cells::exists(&path.join(local_cell::DESCRIPTION)).await.map_err(errno)?
         {
             let disk = pool.disk_of(&path).ok_or_else(stale)?;
+            brings(d, &path, c.offer.whole_through, head).await;
             return Ok(Some(Staged { path, disk, _hold: hold }));
         }
     }
@@ -1092,7 +1102,18 @@ async fn stage(
         discard(d, p.cell, &path).await;
         return Err(err);
     }
+    brings(d, &path, c.offer.whole_through, head).await;
     Ok(Some(Staged { path, disk, _hold: hold }))
+}
+
+/// Has this host know of the log in the directory at `path`, which a hand-over brought here, what
+/// the source said of it, `head` the cell's: whole up to `through`, or that nobody knows. An
+/// opening that finds it whole needs no backup peer of the source's writer, which may be lost by
+/// then, this host's daemon before a restart among them (board 19672). The head names that peer
+/// until the bucket has what the log holds (review #1540 #6492).
+async fn brings(d: &Daemon, path: &Path, through: Option<u64>, head: &Head) {
+    let Some(through) = through else { return };
+    host_fs::blocking_async(|| d.host.local().brought_whole(path, through, head.epoch)).await;
 }
 
 /// `EEXIST` if one of `copies` is a cell's directory that no hand-over left: it would be found

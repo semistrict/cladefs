@@ -12,9 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked, cells_on};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{
-    CellModel, Crash, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held,
-};
+use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::left_over;
@@ -198,6 +196,7 @@ impl ExecCtx {
         for cell in open {
             self.close_open_guest_for_cell(cell).await;
         }
+        Box::pin(self.evacuate()).await;
         self.decommission_lost_hosts().await;
         for idx in 0..self.model.cells.len() {
             Box::pin(self.verify_surviving_cell(idx)).await;
@@ -265,6 +264,39 @@ impl ExecCtx {
         self.observer().milestone("daemon_restarted_for_its_disk");
     }
 
+    /// Ends some of the hosts as a rolling update ends pods, one after another: drained, and their
+    /// disks gone with them if they drained cleanly, new ones in their places. Before anything syncs
+    /// the cells, or opens those that nobody opened since they moved: what the bucket lacks of them
+    /// is the hosts' to upload.
+    async fn evacuate(&mut self) {
+        // A take that its caller gave up on may be under way still: what a host answers beside it is
+        // to be seen as the cells are read back.
+        if self.model.cells.iter().any(|cell| !cell.deleted && cell.contested) {
+            return;
+        }
+        for idx in 0..self.model.cells.len() {
+            assert!(self.settle(idx, true).await, "a healed hand-over is settled");
+        }
+        // Before any host's disk is wiped: each clears what failed makings left with no restart.
+        self.verify_nothing_left_over().await;
+        for h in 1..=self.host_count() {
+            // An ephemeral cell goes with its host's disk, and would be read back no more.
+            let mut cells = self.model.cells.iter().filter(|cell| !cell.deleted);
+            let has_ephemeral = cells.any(|cell| cell.is_ephemeral() && cell.owner == h);
+            if has_ephemeral || madsim::rand::random::<bool>() {
+                continue;
+            }
+            // One that can't upload all it has says so, healed or not: a cell's commits lost as it
+            // closed, or left in a Peer WAL that is.
+            let drained = self.drain_and_stop(h, DRAINED_WITHIN, true, false).await;
+            self.observer().milestone(match drained {
+                Ok(()) => "final_host_evacuated",
+                Err(_) => "final_host_kept_its_disk",
+            });
+            self.start_host(h).await;
+        }
+    }
+
     /// Decommissions each host lost with its disk, as its operator must: that ends the heads of the
     /// ephemeral cells lost with it, and of no other cell, each of which is read back after this.
     async fn decommission_lost_hosts(&mut self) {
@@ -305,10 +337,12 @@ impl ExecCtx {
                 }
                 _ => {}
             }
-            assert!(
-                healing.elapsed() < HEALED_WITHIN,
-                "cell {idx}, its host decommissioned, has a head still: {place:?}"
-            );
+            if healing.elapsed() >= HEALED_WITHIN {
+                let head = self.head_of(idx).await;
+                panic!(
+                    "cell {idx}, its host decommissioned, has a head still: {place:?}, {head:?}"
+                );
+            }
             if !self.cluster.config.background_collector {
                 self.collected().await;
             }
@@ -756,10 +790,8 @@ impl ExecCtx {
         }
         // No writer left, nor anything of one in flight: each host drained, then down.
         for h in 1..=self.host_count() {
-            let drained = self.cluster.drain_host(h, DRAINED_WITHIN).await;
+            let drained = self.drain_and_stop(h, DRAINED_WITHIN, false, false).await;
             drained.unwrap_or_else(|err| panic!("host {h} drains not, healed: {err}"));
-            self.cluster.crash_host(h, false, false).await;
-            self.model.on_host_crash(h, Crash::Stopped, 0);
         }
         let bucket = self.cluster.bucket.clone();
         let sweeping = self.cluster.collector_handle().spawn(async move {

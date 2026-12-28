@@ -80,7 +80,7 @@ _SPECS = [
         tags = ["manual", "spec_models"] + (
             ["exclusive"] if spec in ["bucket", "ephemeral", "handover", "part-slabs", "reader-pins"] else []
         ),
-        timeout = "eternal" if spec == "bucket" else ("long" if spec in ["ephemeral", "handover", "part-slabs"] else "moderate"),
+        timeout = "eternal" if spec == "bucket" else ("long" if spec in ["ephemeral", "handover", "part-slabs", "peer-wal"] else "moderate"),
     )
     for spec in _SPECS
 ]

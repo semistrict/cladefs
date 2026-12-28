@@ -77,7 +77,7 @@ const LAN_LATENCY_MAX: Duration = Duration::from_millis(2);
 /// Uses `tokio::time::sleep` (which is `madsim` virtual time under `--cfg madsim`) to model WAN
 /// RTT plus per-stream transfer time without slowing down real wall-clock test execution.
 #[derive(Debug)]
-struct WanBucket {
+pub(super) struct WanBucket {
     inner: Arc<object_store::memory::InMemory>,
     blocked: std::sync::Mutex<Option<madsim::task::NodeId>>,
     stalled: AtomicU64,
@@ -139,7 +139,7 @@ impl WanBucket {
         })
     }
 
-    fn set_wan(&self, rtt: Duration, bytes_per_sec: u64) {
+    pub(super) fn set_wan(&self, rtt: Duration, bytes_per_sec: u64) {
         self.rtt_ms.store(rtt.as_millis() as u64, Ordering::Relaxed);
         self.bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
     }
@@ -326,7 +326,7 @@ impl ObjectStore for WanBucket {
 
 /// Creates a clean, deterministic simulation bucket backed by [`WanBucket`] (no random buggify
 /// faults) wrapped in [`ObjectBucket`].
-fn wan_world() -> (Arc<ObjectBucket>, Arc<WanBucket>) {
+pub(super) fn wan_world() -> (Arc<ObjectBucket>, Arc<WanBucket>) {
     let _ = cladefs::cladefsd::logging::to_stderr();
     let wan = WanBucket::new();
     let bucket = ObjectBucket::new(wan.clone(), "");

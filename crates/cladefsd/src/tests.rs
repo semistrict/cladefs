@@ -348,7 +348,7 @@ fn disconnected_failed_local_fork_retires_child() {
     control(crate::cells::sync(daemon, base)).unwrap();
     // Only now: a daemon that has one opens no cell by a path of its client's, as `base` was.
     let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
-        daemon.host.bucket_host(),
+        daemon.host.local(),
         &[root.join("disk")],
     ))
     .unwrap();

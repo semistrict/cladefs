@@ -29,6 +29,7 @@ use cladefs::cladefsd::control::proto::{
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
 use madsim::rand::Rng as _;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -75,6 +76,9 @@ pub(super) struct Move {
     told: Vec<Said>,
     /// Whether one of them ended it.
     over: bool,
+    /// The cell's tokens at whichever of the two hosts drained cleanly since, with its head out of
+    /// reach: it answered for the cell if that turns out to be its own.
+    drained: BTreeSet<u64>,
 }
 
 impl Move {
@@ -248,6 +252,7 @@ impl ExecCtx {
             taken: Take::No,
             told: Vec::new(),
             over: false,
+            drained: BTreeSet::new(),
         }
     }
 
@@ -607,6 +612,40 @@ impl ExecCtx {
         }
     }
 
+    /// `host` drained, and said that the bucket has all it answered for: also of a persistent cell
+    /// whose hand-over isn't settled, if the cell's head says that it is `host`'s, whatever becomes
+    /// of the hand-over and of `host`'s disk after.
+    pub(super) async fn note_moving_drained(&mut self, host: u8) {
+        let mut its = Vec::new();
+        for m in &self.moves {
+            let kept = |at: u8, losses: u64| at == host && self.disk_losses(host) == losses;
+            let c = &self.model.cells[m.cell];
+            let whole = !c.contested && !c.disk_lost && !c.on_left_copy && c.crash.is_none();
+            if kept(m.src, m.src_losses) && c.owner == host && whole {
+                its.push((m.cell, c.token));
+            }
+            // One taken there lacks what its source alone had, and that host can't answer for it.
+            let up_since = self.cluster.state.boots(host) == m.dst_boots;
+            if kept(m.dst, m.dst_losses) && up_since && !m.was_taken() {
+                its.push((m.cell, m.target_token()));
+            }
+        }
+        for (idx, token) in its {
+            match self.place_of(idx).await {
+                Some(place) if token > 0 && place == (Place::Persistent { token }) => {
+                    self.model.cells[idx].drained();
+                    self.observer().milestone("moving_cells_host_drained");
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(m) = self.moves.iter_mut().find(|m| m.cell == idx) {
+                        m.drained.insert(token);
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a flush on `host` may fail.
     pub(super) fn disk_in_trouble(&self, host: u8) -> bool {
         self.disk_faults_on || self.disk_is_out(host)
@@ -883,18 +922,27 @@ impl ExecCtx {
                 panic!("cell {} of host {owner} is gone", self.model.cells[idx].cell);
             }
             Place::Persistent { token } => {
+                let moved = m.target_token() == token && !m.was_taken();
+                // Nobody used it since, nor has a move landed once either host was gone.
+                if m.drained.contains(&token) && (moved || m.target_token() != token) {
+                    self.model.cells[idx].drained();
+                    self.observer().milestone(match moved {
+                        true => "moved_cells_host_drained_unread",
+                        false => "unmoved_cells_host_drained_unread",
+                    });
+                }
                 let since = if self.disk_losses(m.dst) != m.dst_losses {
                     Some(Crash::DiskLost)
                 } else {
                     let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
                     rebooted.then_some(Crash::PowerLost)
                 };
-                if m.target_token() != token || m.taken != Take::Landed && m.was_taken() {
-                    self.model.cells[idx].settle_crash();
+                if m.target_token() == token && m.taken == Take::Landed {
+                    self.model.cells[idx].taken_beside(m.dst, token, since);
                     return;
                 }
-                if m.taken == Take::Landed {
-                    self.model.cells[idx].taken_beside(m.dst, token, since);
+                if !moved {
+                    self.model.cells[idx].settle_crash();
                     return;
                 }
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without

@@ -396,19 +396,29 @@ pub mod faults {
         fail_disk(node, dir, libc::EIO);
     }
 
-    /// cladefs: [`kill_disk`], each call failing with `errno`: with `ENOSPC`, as a full disk's do
-    /// that add to what is at `dir`.
+    /// cladefs: [`kill_disk`], each call failing with `errno`.
     pub fn fail_disk(node: madsim::task::NodeId, dir: &std::path::Path, errno: i32) {
+        fail(node, dir, super::Fails::Every(errno));
+    }
+
+    /// cladefs: has the disk mounted at `dir` on simulated node `node` be full from now on, until
+    /// [`revive_disk`]: each call that adds to what is under it fails with `ENOSPC`, and what is
+    /// there reads, syncs and goes as it did.
+    pub fn fill_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        fail(node, dir, super::Fails::Adding);
+    }
+
+    fn fail(node: madsim::task::NodeId, dir: &std::path::Path, fails: super::Fails) {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut dead = super::DEAD.lock().unwrap();
         dead.retain(|((s, _), _, _)| super::sim_alive(*s));
         dead.retain(|(of, at, _)| !(*of == host && *at == dir));
-        dead.push((host, dir, errno));
+        dead.push((host, dir, fails));
     }
 
-    /// cladefs: has the disk at `dir` on `node` that [`kill_disk`] killed serve again, all it
-    /// held as it was.
+    /// cladefs: has the disk at `dir` on `node` that [`kill_disk`] killed, or that is
+    /// full ([`fill_disk`]), serve again, all it held as it was.
     pub fn revive_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
@@ -1118,18 +1128,43 @@ pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
     out
 }
 
-/// cladefs: the disks dead ([`faults::kill_disk`]): by the host whose they are, at the components
-/// of the directories they are mounted at, with the error their calls fail with.
-static DEAD: Mutex<Vec<(Host, Vec<OsString>, i32)>> = Mutex::new(Vec::new());
+/// cladefs: the disks dead ([`faults::kill_disk`]) or full ([`faults::fill_disk`]): by the host whose
+/// they are, at the components of the directories they are mounted at, with which calls fail.
+static DEAD: Mutex<Vec<(Host, Vec<OsString>, Fails)>> = Mutex::new(Vec::new());
+
+/// What of a disk that a test failed ([`DEAD`]) fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fails {
+    /// Every call, with this `errno`.
+    Every(i32),
+    /// Those that add to what it holds, with `ENOSPC`: it is full.
+    Adding,
+}
 
 /// cladefs: fails a call on what is at the components `at` if a dead disk of the current
 /// host holds it ([`faults::kill_disk`]).
 fn dead(at: &[OsString]) -> io::Result<()> {
+    failing(at, |fails| match fails {
+        Fails::Every(code) => Some(code),
+        Fails::Adding => None,
+    })
+}
+
+/// cladefs: fails a call adding to what is at the components `at` if a full disk of the current host
+/// holds it ([`faults::fill_disk`]).
+fn full(at: &[OsString]) -> io::Result<()> {
+    failing(at, |fails| (fails == Fails::Adding).then_some(libc::ENOSPC))
+}
+
+/// Fails with the `errno` that `of` says of a disk of the current host's that a test failed and that
+/// holds what is at the components `at`, if any.
+fn failing(at: &[OsString], of: impl Fn(Fails) -> Option<i32>) -> io::Result<()> {
     let Ok(_) = madsim::runtime::Handle::try_current() else { return Ok(()) };
     let host = (current_sim(), Some(madsim::plugin::node()));
     let dead = DEAD.lock().unwrap();
-    match dead.iter().find(|(of, dir, _)| *of == host && at.starts_with(dir)) {
-        Some(&(_, _, code)) => Err(errno(code)),
+    let mut holding = dead.iter().filter(|(on, dir, _)| *on == host && at.starts_with(dir));
+    match holding.find_map(|&(_, _, fails)| of(fails)) {
+        Some(code) => Err(errno(code)),
         None => Ok(()),
     }
 }
@@ -1174,17 +1209,19 @@ fn injected(what: std::fmt::Arguments<'_>, code: i32) -> io::Error {
     error
 }
 
-/// Fails `what`, a call changing a simulated host's disk, adding data if `adds`, as the odds say:
-/// drawn only while they are above none, so that a seed's run with none draws as before; and
-/// only on a host's node, the simulation's own calls never.
-fn faulted(what: std::fmt::Arguments<'_>, adds: bool) -> io::Result<()> {
+/// Fails `what`, a call changing a simulated host's disk, adding to what is at the components
+/// `adds_at` if it adds anything: on a full disk ([`full`]), or as the odds say, drawn only while
+/// they are above none, so that a seed's run with none draws as before; and only on a host's node,
+/// the simulation's own calls never.
+fn faulted(what: std::fmt::Arguments<'_>, adds_at: Option<&[OsString]>) -> io::Result<()> {
     use madsim::rand::Rng as _;
+    adds_at.map_or(Ok(()), full)?;
     let Some(fail) = drawn(|odds| odds.fail) else { return Ok(()) };
     let mut rng = madsim::rand::thread_rng();
     if !rng.gen_bool(fail.min(1.0)) {
         return Ok(());
     }
-    let code = match adds && rng.gen_bool(0.5) {
+    let code = match adds_at.is_some() && rng.gen_bool(0.5) {
         true => libc::ENOSPC,
         false => libc::EIO,
     };
@@ -1380,7 +1417,7 @@ impl OpenOptions {
                     return Err(errno(libc::EISDIR));
                 }
                 if self.truncate && !stat.dir && stat.len > 0 {
-                    faulted(format_args!("truncating {}", path.display()), false)?;
+                    faulted(format_args!("truncating {}", path.display()), None)?;
                     fs.set_len(inode, 0)?;
                 }
                 inode
@@ -1389,7 +1426,7 @@ impl OpenOptions {
                 if err.raw_os_error() == Some(libc::ENOENT) && (self.create || self.create_new) =>
             {
                 fs.parent(path)?;
-                faulted(format_args!("creating {}", path.display()), true)?;
+                faulted(format_args!("creating {}", path.display()), Some(&components(path)))?;
                 let inode = fs.create(path)?;
                 inode
             }
@@ -1467,7 +1504,10 @@ impl File {
         record_op_at(OpKind::MutMeta, &self.at);
         self.with(|fs| {
             let adds = len > fs.data(self.inode)?.len() as u64;
-            faulted(format_args!("setting inode {}'s length to {len}", self.inode), adds)?;
+            faulted(
+                format_args!("setting inode {}'s length to {len}", self.inode),
+                adds.then_some(&self.at[..]),
+            )?;
             fs.set_len(self.inode, len)
         })
     }
@@ -1479,7 +1519,7 @@ impl File {
         record_op_at(OpKind::Sync, &self.at);
         syncs(&self.at)?;
         self.with(|fs| {
-            faulted(format_args!("syncing inode {}", self.inode), false)?;
+            faulted(format_args!("syncing inode {}", self.inode), None)?;
             fs.sync(self.inode)
         })
     }
@@ -1544,7 +1584,7 @@ impl File {
             if offset >= fs.data(self.inode)?.len() as u64 {
                 return Ok(());
             }
-            faulted(format_args!("punching inode {} at {offset}", self.inode), false)?;
+            faulted(format_args!("punching inode {} at {offset}", self.inode), None)?;
             fs.punch(self.inode, offset, len)
         })
     }
@@ -1663,7 +1703,7 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
-        faulted(format_args!("making the directory {}", path.display()), true)?;
+        faulted(format_args!("making the directory {}", path.display()), Some(&components(path)))?;
         fs.create_dir(path)
     })
 }
@@ -1682,7 +1722,10 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
                 Ok(inode) if fs.stat(inode)?.dir => {}
                 Ok(_) => return Err(errno(libc::EEXIST)),
                 Err(_) => {
-                    faulted(format_args!("making the directory {}", at.display()), true)?;
+                    faulted(
+                        format_args!("making the directory {}", at.display()),
+                        Some(&components(&at)),
+                    )?;
                     fs.create_dir(&at)?
                 }
             }
@@ -1698,7 +1741,7 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
-        faulted(format_args!("removing {}", path.display()), false)?;
+        faulted(format_args!("removing {}", path.display()), None)?;
         fs.remove(path, false)
     })
 }
@@ -1710,7 +1753,7 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
-        faulted(format_args!("removing the directory {}", path.display()), false)?;
+        faulted(format_args!("removing the directory {}", path.display()), None)?;
         fs.remove(path, true)
     })
 }
@@ -1722,7 +1765,7 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
-        faulted(format_args!("removing {} and all in it", path.display()), false)?;
+        faulted(format_args!("removing {} and all in it", path.display()), None)?;
         fs.remove_all(path)
     })
 }
@@ -1735,7 +1778,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     dead_at(from)?;
     dead_at(to)?;
     with(|fs| {
-        faulted(format_args!("renaming {} to {}", from.display(), to.display()), false)?;
+        faulted(format_args!("renaming {} to {}", from.display(), to.display()), None)?;
         fs.rename(from, to)
     })
 }
@@ -1748,7 +1791,10 @@ pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()>
     dead_at(from)?;
     dead_at(to)?;
     with(|fs| {
-        faulted(format_args!("linking {} at {}", from.display(), to.display()), true)?;
+        faulted(
+            format_args!("linking {} at {}", from.display(), to.display()),
+            Some(&components(to)),
+        )?;
         fs.link(from, to)
     })
 }
@@ -1858,7 +1904,10 @@ impl FileExt for File {
         self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();
-            faulted(format_args!("writing {len} bytes of inode {} at {offset}", self.inode), true)?;
+            faulted(
+                format_args!("writing {len} bytes of inode {} at {offset}", self.inode),
+                Some(&self.at),
+            )?;
             fs.write(self.inode, offset, buf)?;
             Ok(buf.len())
         })

@@ -11,8 +11,99 @@
 use crate::Daemon;
 use anyhow::Context;
 use cladefs_config::RatchetPolicy;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::watch;
+
+/// cladefs: how far a daemon's boot is, for a drain that comes before it ended. What a crash left on
+/// the daemon's disks alone is known, and uploaded, only once it booted: a drain that took a daemon
+/// with no disks open for one with nothing to upload would answer Ok over those commits.
+pub(crate) struct Boot {
+    /// The directories of the disks it boots with, once it is told to.
+    disks: OnceLock<Vec<PathBuf>>,
+    ended: watch::Sender<bool>,
+}
+
+/// A boot under way, until dropped.
+struct UnderWay<'a>(&'a Boot);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.ended.send_replace(true);
+    }
+}
+
+impl Boot {
+    pub(crate) fn new() -> Self {
+        Self { disks: OnceLock::new(), ended: watch::channel(false).0 }
+    }
+
+    /// The daemon is to boot from `config`.
+    pub(crate) fn told(&self, config: &cladefs_config::Config) {
+        // A daemon boots once, from one configuration, whoever says so first.
+        let _ = self.disks.set(config.disks.iter().map(|disk| disk.path.clone()).collect());
+    }
+}
+
+/// Waits for `daemon`'s boot to end, well or not, `within` at most, if its disks have cells: how
+/// many of them it never came to know, whose commits a drain can't say are in the bucket. None at
+/// once if no disk has cells, or it was never told to boot; none of a boot that ended well, whose
+/// pool says what it could not list.
+pub(crate) async fn ended(daemon: &Arc<Daemon>, within: Duration) -> usize {
+    let by = tokio::time::Instant::now() + within;
+    let mut over = daemon.boot.ended.subscribe();
+    let looked = tokio::select! {
+        biased;
+        // The sender lives as long as the daemon.
+        _ = over.wait_for(|ended| *ended) => None,
+        with_cells = disks_with_cells(daemon, by) => Some(with_cells),
+    };
+    match looked {
+        Some(0) => return 0,
+        Some(with_cells) => {
+            if tokio::time::timeout(until(by), over.wait_for(|ended| *ended)).await.is_err() {
+                log::error!("cladefsd: draining: the daemon's boot did not end within {within:?}");
+                return with_cells;
+            }
+        }
+        None => {}
+    }
+    match (daemon.disk_pool(), looked) {
+        (Some(_), _) => 0,
+        (None, Some(with_cells)) => with_cells,
+        (None, None) => disks_with_cells(daemon, by).await,
+    }
+}
+
+/// The time left until `by`: none once it is past.
+fn until(by: tokio::time::Instant) -> Duration {
+    by.saturating_duration_since(tokio::time::Instant::now())
+}
+
+/// How many of the disks `daemon` boots with have cells, or don't say by `by` that they have none.
+/// Each is looked at on a task of its own: a disk that hangs keeps the thread that looks at it, and
+/// a drain waits for that no longer than its bound.
+async fn disks_with_cells(daemon: &Arc<Daemon>, by: tokio::time::Instant) -> usize {
+    let looks = daemon.boot.disks.get().into_iter().flatten().map(|disk| {
+        let root = disk.clone();
+        let look = daemon.spawn(async move { crate::disks::may_have_cells(&root).await });
+        async move {
+            let looked = tokio::time::timeout(until(by), look).await;
+            looked
+                .map_err(|late| late.to_string())
+                .and_then(|look| look.map_err(|e| e.to_string()))
+                .unwrap_or_else(|err| {
+                    log::error!(
+                        "cladefsd: looking for cells on the disk at {}: {err}",
+                        disk.display()
+                    );
+                    true
+                })
+        }
+    });
+    futures::future::join_all(looks).await.into_iter().filter(|may| *may).count()
+}
 
 /// Boots `daemon` from a validated TOML [`cladefs_config::Config`] (hotbed question 547, board
 /// 15645): opens its managed [`super::disks::DiskPool`], part-cache shards, Peer WAL, per-disk
@@ -52,6 +143,8 @@ pub(super) async fn boot_embedded_with_vars(
     mut config: cladefs_config::Config,
     extra_vars: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
+    daemon.boot.told(&config);
+    let under_way = UnderWay(&daemon.boot);
     // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
     // disk mount starts one host's process after its peers', so that a peer names it, and a
     // manager asks of it, before it serves: a hand-over to it is refused meanwhile.
@@ -168,7 +261,7 @@ pub(super) async fn boot_embedded_with_vars(
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
     let pool = crate::disks::DiskPool::open(
-        daemon.host.bucket_host(),
+        daemon.host.local(),
         &disk_entries,
         &disk_defaults,
         enable_part_cache && !separate_part_cache,
@@ -391,6 +484,7 @@ pub(super) async fn boot_embedded_with_vars(
         if let Some(store) = peer_wal_store {
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);
         }
+        crate::unattended::start(daemon)?;
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {
@@ -404,6 +498,8 @@ pub(super) async fn boot_embedded_with_vars(
     })();
 
     if let Err(err) = publish_rest {
+        // This boot is over: the drain waits for none.
+        drop(under_way);
         // Startup already failed. Preserve its error after bounded teardown.
         let _ = daemon.drain(Duration::from_secs(5)).await;
         daemon.serving.send_replace(false);

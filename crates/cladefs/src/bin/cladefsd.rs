@@ -110,19 +110,23 @@ fn main() -> anyhow::Result<()> {
     // before the signals that drain it are blocked.
     let daemon = libcladefs::Daemon::new()?;
     let drain = cladefs::cladefsd::drain::bound_from(cfg.daemon.drain_secs);
+    let otlp = cfg.telemetry.otlp;
+    // cladefs: told of its disks before a signal can have it drain, one that came already too.
+    let config = libcladefs::Config::from_config(cfg);
+    daemon.about_to_boot(&config);
     let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     drain_on_signals(signals, daemon.clone(), drain, stopping.clone())
         .context("handling SIGTERM, SIGINT and SIGHUP")?;
     // Start OTLP tracing if configured (TASK-258, TASK-707). Its exporter threads start after the
     // signals that drain it are blocked, as every thread but the drain's.
     use cladefs::cladefsd::otel::Tracing;
-    match cladefs::cladefsd::otel::configure(cfg.telemetry.otlp).map_err(anyhow::Error::msg)? {
+    match cladefs::cladefsd::otel::configure(otlp).map_err(anyhow::Error::msg)? {
         Tracing::Off => {}
         Tracing::Exported => log::info!("cladefsd: exporting spans over OTLP"),
     }
     // cladefs: its boot run on the daemon's runtime, which raises the limit of open files first
     // (libcladefs).
-    let boot = futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)));
+    let boot = futures::executor::block_on(daemon.boot(config));
     // A signal can interrupt boot while it holds volume locks. Once one came, the signal thread
     // owns the exit, whose status is its drain's: boot's error, an interruption or a refusal of
     // its own, is only logged, never returned past a drain still releasing those locks.

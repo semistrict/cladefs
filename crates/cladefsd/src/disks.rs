@@ -221,6 +221,9 @@ pub(crate) struct DegradedDisk {
 
 /// The daemon's managed pool of local disks, and the cells' directories on them.
 pub(crate) struct DiskPool {
+    /// What counts the cells whose commits the bucket may lack: a directory found on a disk, or
+    /// brought by a hand-over, among them from when it is the cell ([`DiskPool::set`]).
+    host: Arc<local_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
     /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
     degraded: Vec<DegradedDisk>,
@@ -244,7 +247,7 @@ impl DiskPool {
     /// Opens and validates all configured `[[disks]]`, creating `cells/` and (when requested)
     /// `part-cache/` inside each root and applying each disk's [`DiskPolicy`].
     pub(crate) async fn open(
-        host: &Arc<bucket_cell::Host>,
+        host: &Arc<local_cell::Host>,
         entries: &[DiskEntryConfig],
         defaults: &DiskDefaultsConfig,
         enable_part_cache: bool,
@@ -315,9 +318,10 @@ impl DiskPool {
                         (is_eio(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
                     })?;
                 }
-                let host_disk = HostDisk::of_on_async(host, &cells_dir).await.map_err(|err| {
-                    (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
-                })?;
+                let host_disk =
+                    HostDisk::of_on_async(host.bucket(), &cells_dir).await.map_err(|err| {
+                        (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                    })?;
                 Ok((id.clone(), cells_dir, part_cache_dir, host_disk, policy.clone(), owned, root))
             }
             .await;
@@ -371,6 +375,7 @@ impl DiskPool {
             }));
         }
         let pool = Self {
+            host: Arc::clone(host),
             disks,
             degraded,
             part_cache_dirs,
@@ -389,7 +394,7 @@ impl DiskPool {
     /// Creates a [`DiskPool`] from root directories (for tests).
     #[cfg(any(test, not(madsim)))]
     pub(crate) async fn from_roots(
-        host: &Arc<bucket_cell::Host>,
+        host: &Arc<local_cell::Host>,
         roots: &[PathBuf],
     ) -> Result<Self, String> {
         let entries: Vec<DiskEntryConfig> = roots
@@ -412,7 +417,7 @@ impl DiskPool {
     /// had their names, which no lookup would find.
     async fn list_all(&self) -> Result<(), String> {
         for (at, disk) in self.disks.iter().enumerate() {
-            match list(disk).await {
+            match list(&disk.cells_dir).await {
                 Ok(listed) if !listed.unnamed.is_empty() => {
                     let names: Vec<_> =
                         listed.unnamed.iter().take(8).map(|p| p.display().to_string()).collect();
@@ -426,7 +431,7 @@ impl DiskPool {
                         if listed.unnamed.len() > names.len() { ", ..." } else { "" },
                     ));
                 }
-                Ok(listed) => self.add_listed(listed),
+                Ok(listed) => self.add_listed(listed).await,
                 Err(err) => {
                     log::warn!("cladefsd: listing the cells of disk {}: {err}", disk.id);
                     self.unlisted.lock().unwrap().insert(at);
@@ -442,9 +447,9 @@ impl DiskPool {
         let unlisted: Vec<usize> = self.unlisted.lock().unwrap().iter().copied().collect();
         for at in unlisted {
             let Some(disk) = self.disks.get(at) else { continue };
-            match list(disk).await {
+            match list(&disk.cells_dir).await {
                 Ok(listed) if listed.unnamed.is_empty() => {
-                    self.add_listed(listed);
+                    self.add_listed(listed).await;
                     self.unlisted.lock().unwrap().remove(&at);
                 }
                 Ok(listed) => log::error!(
@@ -457,19 +462,40 @@ impl DiskPool {
         }
     }
 
-    /// Adds what a listing found, but for what is known already, by who made it since.
-    fn add_listed(&self, listed: Listed) {
+    /// Adds what a listing found, but for what is known already, by who made it since. What a cell
+    /// has here may be all there is of its last commits, until a look at its bucket says otherwise.
+    async fn add_listed(&self, listed: Listed) {
         for (cell, path, left) in listed.leftovers {
             // One known is being made.
             if self.state(cell, &path).is_none() {
                 self.leave(cell, &path, left);
             }
         }
-        let mut copies = self.copies.lock().unwrap();
         for (cell, copy) in listed.copies {
+            if self.state(cell, &copy.path).is_some() {
+                continue;
+            }
+            // Counted if its description can't be read: what looks at it then finds out.
+            let uploads = !crate::cells::never_uploads(&copy.path).await.unwrap_or(false);
+            // Known and counted at once: whoever lists the disk beside this one takes what is known
+            // for counted, and the disk for listed.
+            let mut copies = self.copies.lock().unwrap();
             let of = copies.entry(cell).or_default();
-            if of.iter().all(|known| known.path != copy.path) {
-                of.push(copy);
+            if of.iter().any(|known| known.path == copy.path) {
+                continue;
+            }
+            of.push(copy.clone());
+            if !uploads {
+                continue;
+            }
+            match copy.state {
+                CopyState::Cell => self.host.count_unattended(&copy.path, cell),
+                // The head says whose it is. A move here may have landed that this host heard
+                // nothing of, a crash or its bucket's trouble taking the answer.
+                CopyState::Offered | CopyState::Staged => {
+                    self.host.count_handing_over(&copy.path, cell);
+                }
+                CopyState::Left => {}
             }
         }
     }
@@ -725,7 +751,17 @@ impl DiskPool {
     /// Whether a cell not among those known may be on a disk of the pool's all the same: one that
     /// booted offline, or that a fault kept from being listed.
     fn partial(&self) -> bool {
-        !self.degraded.is_empty() || !self.unlisted.lock().unwrap().is_empty()
+        self.unknown() > 0
+    }
+
+    /// Whether a disk of the pool's is not listed that may be yet ([`Self::list_rest`]).
+    pub(crate) fn unlisted(&self) -> bool {
+        !self.unlisted.lock().unwrap().is_empty()
+    }
+
+    /// How many disks of the pool's may have cells not among those known ([`Self::partial`]).
+    pub(crate) fn unknown(&self) -> usize {
+        self.degraded.len() + self.unlisted.lock().unwrap().len()
     }
 
     /// Every directory of `cell`'s that is known, and whether there can be no other: for whoever
@@ -779,13 +815,29 @@ impl DiskPool {
         copies.iter().filter(|(_, of)| of.iter().any(unsettled)).map(|(&cell, _)| cell).collect()
     }
 
-    /// The directory at `path` is `cell`'s, and `state`.
+    /// The directory at `path` is `cell`'s, and `state`. One that is the cell from now on, as a
+    /// hand-over brought it, or left it here, holds commits that nobody uploads
+    /// ([`local_cell::Host::unattended`]): said here, where it becomes so, whoever has it do so.
+    /// One whose offer ended is as it was before it was offered: closed for a hand-over.
     pub(crate) fn set(&self, cell: CellId, path: &Path, state: CopyState) {
-        let mut copies = self.copies.lock().unwrap();
-        let of = copies.entry(cell).or_default();
-        match of.iter_mut().find(|copy| copy.path == path) {
-            Some(copy) => copy.state = state,
-            None => of.push(CellCopy { path: path.to_owned(), state }),
+        let before = {
+            let mut copies = self.copies.lock().unwrap();
+            let of = copies.entry(cell).or_default();
+            match of.iter_mut().find(|copy| copy.path == path) {
+                Some(copy) => Some(std::mem::replace(&mut copy.state, state)),
+                None => {
+                    of.push(CellCopy { path: path.to_owned(), state });
+                    None
+                }
+            }
+        };
+        match (before, state) {
+            (Some(CopyState::Staged), CopyState::Cell) => self.host.count_unattended(path, cell),
+            (Some(CopyState::Offered), CopyState::Cell) => {
+                self.host.count_handing_over(path, cell);
+            }
+            (_, CopyState::Left) => self.host.strike_closed(path),
+            _ => {}
         }
     }
 
@@ -959,10 +1011,22 @@ fn exists(path: &Path, stat: std::io::Result<host_fs::Metadata>) -> Result<bool,
     }
 }
 
-/// Lists `disk`'s cell directories: all of them, or its error.
-async fn list(disk: &ManagedDisk) -> std::io::Result<Listed> {
+/// Whether the disk at `root`, which may not be open, has cells, or can't be told to have none.
+pub(crate) async fn may_have_cells(root: &Path) -> bool {
+    match list(&root.join(CELLS_SUBDIR)).await {
+        Ok(listed) => !listed.copies.is_empty() || !listed.unnamed.is_empty(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            log::warn!("cladefsd: listing the cells of the disk at {}: {err}", root.display());
+            true
+        }
+    }
+}
+
+/// Lists the cell directories in `cells_dir`, a disk's: all of them, or its error.
+async fn list(cells_dir: &Path) -> std::io::Result<Listed> {
     let mut listed = Listed::default();
-    let mut tenants = host_fs::aio::read_dir(&disk.cells_dir).await?;
+    let mut tenants = host_fs::aio::read_dir(cells_dir).await?;
     while let Some(tenant_entry) = tenants.next_entry().await? {
         let name = tenant_entry.file_name();
         let Some(tenant) = name.to_str().and_then(base32_id::parse_padded) else { continue };
@@ -1071,7 +1135,7 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_finds_no_cell_whose_making_began_meanwhile() {
         let root = tempfile::tempdir().unwrap();
-        let host = bucket_cell::Host::new();
+        let host = local_cell::Host::new();
         let pool = DiskPool::from_roots(&host, &[root.path().join("disk")]).await.unwrap();
         let pool = Arc::new(pool);
         let cell = CellId { tenant: 0, id: 1 };
@@ -1097,7 +1161,7 @@ mod ensure_tenant_dirs_tests {
     async fn ensure_tenant_dirs_preserves_filesystem_errno_instead_of_enospc() {
         let dir = tempfile::tempdir().unwrap();
         let disk_root = dir.path().join("disk0");
-        let host = Arc::new(bucket_cell::Host::new());
+        let host = local_cell::Host::new();
         let entry = DiskEntryConfig {
             id: Some("d0".into()),
             path: disk_root.clone(),

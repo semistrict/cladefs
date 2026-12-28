@@ -225,6 +225,10 @@ pub struct Origin {
     pub epoch: u64,
 }
 
+/// cladefs: the copy ([`Head::copy`]) of a directory whose name gives none, one its maker chose the
+/// path of: any number may go by it, on any hosts.
+pub const UNNAMED_COPY: u64 = 1;
+
 /// A cell's head as a reader finds it (doc-33): what made it and whose it is ([`crate::record`]),
 /// its keys ([`crate::keys`]), its kind ([`crate::cell`]), its writer's taking (of the epoch after
 /// the taking before, by `holder`, with the fencing token `token`), and what the cell holds: its
@@ -409,8 +413,8 @@ pub struct Record {
     /// The one local directory that is the cell, of those any host has of it: a random number,
     /// never 0, drawn as the directory was made, and in its name. Every other directory of the cell
     /// is a leftover. An ephemeral cell always names one; a persistent cell, its writer's, if that
-    /// has any. A hand-over changes it for good, so that who holds a
-    /// directory tells from the record alone whether the cell left it.
+    /// has any: a backup peer that uploads for it leaves it as it is. A hand-over changes it for
+    /// good, so that who holds a directory tells from the record alone whether the cell left it.
     pub copy: Option<u64>,
     /// Host incarnation owning an ephemeral cell while `end == 0`. Mutually exclusive with
     /// `promoting`, `wal_peer`, and `epoch != 0`.
@@ -747,6 +751,12 @@ impl Head {
     /// Whether the cell was deleted: no writer takes it again.
     pub fn deleted(&self) -> bool {
         self.epoch == Self::FINAL
+    }
+
+    /// cladefs: whether the cell is in the local directory `copy`, and in no other: not one of the
+    /// name every directory outside an extent daemon's disks goes by ([`UNNAMED_COPY`]).
+    pub fn is_in(&self, copy: Option<u64>) -> bool {
+        copy.is_some_and(|copy| copy > UNNAMED_COPY) && self.copy == copy
     }
 
     /// cladefs: `cell`'s head as a reader finds it of `record` and its newest state, `state`, if it

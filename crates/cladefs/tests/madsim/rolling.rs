@@ -33,8 +33,10 @@ struct Disk {
     ephemeral: bool,
     /// The tag of its blocks ([`block_of`]).
     tag: u64,
-    /// The sequences of its extents, written on each host it was on.
+    /// The sequences of its extents, written on each host its guest ran on.
     written: Vec<u64>,
+    /// The hosts that its guest ran on.
+    ran_on: usize,
 }
 
 /// The fencing token of the placement on `host`, the VM manager's.
@@ -42,16 +44,27 @@ fn token(host: u8) -> u64 {
     u64::from(host) * 10
 }
 
-/// The VM's guest at a disk of its own, on one host: writing until it is paused.
-struct Guest {
-    pause: futures::channel::oneshot::Sender<()>,
-    writing: madsim::task::JoinHandle<Paused>,
+/// The VM's guest at a disk of its own, on one host.
+enum Guest {
+    /// Writing until it is paused.
+    Running {
+        pause: futures::channel::oneshot::Sender<()>,
+        writing: madsim::task::JoinHandle<Paused>,
+    },
+    /// It stays away: nobody opens the disk on this host.
+    Away(Disk),
 }
 
 impl Guest {
     async fn paused(self) -> Paused {
-        self.pause.send(()).unwrap();
-        self.writing.await.unwrap()
+        match self {
+            Self::Running { pause, writing } => {
+                pause.send(()).unwrap();
+                writing.await.unwrap()
+            }
+            // Closed long since: its plan names no last commit.
+            Self::Away(disk) => Paused { disk, barrier: QuiesceCellHandoverResponse::default() },
+        }
     }
 }
 
@@ -69,6 +82,7 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
     let (began, begun) = futures::channel::oneshot::channel();
     let writing = node.spawn(async move {
         let (cell, tag) = (disk.cell, disk.tag);
+        disk.ran_on += 1;
         let g = guest().await;
         opened(|| g.open_cell(cladefs::CellId { tenant: 0, id: cell })).await;
         for &sequence in &disk.written {
@@ -101,7 +115,7 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
         Paused { disk, barrier }
     });
     begun.await.unwrap();
-    Guest { pause, writing }
+    Guest::Running { pause, writing }
 }
 
 /// Has host `to` receive the disk that `plan` moves from host `from`, by `offered`, and returns the
@@ -127,9 +141,11 @@ async fn arrived(
     unreachable!("the loop has no end")
 }
 
-/// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on:
-/// each disk by a hand-over of its own, all at the same time. The manager may call a first try off,
-/// and the target may crash as it receives: it asks again until the move is done.
+/// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on, but
+/// for one that stays away now and then: that disk's last commits are the hosts' to upload, whose
+/// drains wait for it, and its last backup peer, which may be the source, is let go of. Each disk
+/// moves by a hand-over of its own, all at the same time. The manager may call a first try off, and
+/// the target may crash as it receives: it asks again until the move is done.
 async fn moved(
     nodes: &mut [NodeHandle],
     manager: &NodeHandle,
@@ -176,11 +192,12 @@ async fn moved(
     let arriving = arriving.map(|(plan, offered)| arrived(manager, (from, to), plan, offered));
     let plans = join_all(arriving).await;
     receive_ram(target, from, memory, &exported.1).await;
-    // Every disk's guest goes on: one that stayed away would leave the disk's last backup peer its
-    // replica, which may be the source (board 19969).
     let mut guests = Vec::new();
     for disk in disks {
-        guests.push(resumed(target, to, disk).await);
+        guests.push(match madsim::rand::thread_rng().gen_bool(0.3) {
+            true => Guest::Away(disk),
+            false => resumed(target, to, disk).await,
+        });
     }
     left((&*source, from), manager, exported, plans.iter()).await;
     guests
@@ -205,12 +222,12 @@ async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
     for (tag, level) in [(1, FsyncLevel::Ordered), (2, FsyncLevel::Wal)] {
         let cell = made_cell(&manager, CellKind::Disk, level).await;
         cells.push(cell);
-        let disk = Disk { cell, ephemeral: false, tag, written: Vec::new() };
+        let disk = Disk { cell, ephemeral: false, tag, written: Vec::new(), ran_on: 0 };
         guests.push(resumed(&nodes[0], 1, disk).await);
     }
     let (_, cell) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
     cells.push(cell);
-    let disk = Disk { cell, ephemeral: true, tag: 3, written: Vec::new() };
+    let disk = Disk { cell, ephemeral: true, tag: 3, written: Vec::new(), ran_on: 0 };
     guests.push(resumed(&nodes[0], 1, disk).await);
 
     for host in 1..HOSTS {
@@ -226,7 +243,7 @@ async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
     let last = &nodes[usize::from(HOSTS) - 1];
     for guest in guests {
         let disk = guest.paused().await.disk;
-        assert!(disk.written.len() >= usize::from(HOSTS), "{:?}", disk.written);
+        assert!(disk.written.len() >= disk.ran_on, "{:?}", disk.written);
         resumed(last, HOSTS, disk).await.paused().await;
     }
 }

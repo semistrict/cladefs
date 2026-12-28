@@ -39,6 +39,8 @@ mod rolling;
 pub mod sim;
 #[path = "madsim/sqlite.rs"]
 mod sqlite;
+#[path = "madsim/unopened.rs"]
+mod unopened;
 #[path = "madsim/wal.rs"]
 mod wal;
 
@@ -1023,6 +1025,9 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "gc_quiet_verified",
         "disk_call_failed",
         "disk_crash_cut",
+        "host_drained_disk_lost",
+        "unopened_cell_host_drained",
+        "final_host_evacuated",
         "network_lossy",
         "reopen_equivalence_checked",
         "final_cell_verified",

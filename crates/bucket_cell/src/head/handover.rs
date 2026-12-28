@@ -29,13 +29,22 @@ pub struct Offer {
     pub copy: u64,
     /// The writes of its record before this offer: one more ends it.
     pub swaps: u64,
+    /// The epoch of its last writer before this offer: a backup peer attached since is of a later one.
+    pub epoch: u64,
+    /// The last commit of its log, if its source knows that the directory and the bucket hold every
+    /// commit of the cell's answered for: its backup peer ([`Head::wal_peer`]) has nothing that they
+    /// lack. None says that the peer may.
+    pub whole_through: Option<u64>,
 }
 
 impl Offer {
-    /// An offer of the cell of `head`: [`Error::Stale`] if no host has it in a directory of its own.
+    /// An offer of the cell of `head`, which says nothing of its log: [`Error::Stale`] if no host has
+    /// it in a directory of its own.
     pub fn of(head: &Head) -> Result<Self, Error> {
         match head.copy {
-            Some(copy) if !head.deleted() => Ok(Self { copy, swaps: head.swaps }),
+            Some(copy) if !head.deleted() => {
+                Ok(Self { copy, swaps: head.swaps, epoch: head.epoch, whole_through: None })
+            }
             _ => Err(Error::Stale),
         }
     }
@@ -48,6 +57,15 @@ impl Offer {
     /// Whether a move by this offer may still land on `head`: nothing wrote it since.
     pub fn is_live(&self, head: &Head) -> bool {
         self.holds(head) && head.swaps == self.swaps
+    }
+
+    /// What this offer's source said of the log ([`Self::whole_through`]), if it holds by `head`, the
+    /// cell's since a move by this offer: no writer since answers for commits by a backup peer of its
+    /// own, whether or not one took the cell (`spec_models::peer_wal`'s rule `said_while_same_peer`).
+    /// None too of a head that names no peer: there is none to do without.
+    pub fn whole_since(&self, head: &Head) -> Option<u64> {
+        let same_peer = head.wal_peer.as_ref().is_some_and(|peer| peer.epoch <= self.epoch);
+        self.whole_through.filter(|_| same_peer)
     }
 }
 

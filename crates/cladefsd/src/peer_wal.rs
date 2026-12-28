@@ -869,9 +869,10 @@ impl PeerWalClient for GrpcPeerWalClient {
 /// - If `<C>head.wal_peer` no longer names this `(incarnation, writer_epoch)` (or the cell is
 ///   deleted), it drops the stale local replica immediately, fenced or not.
 /// - If it does, but another writer has the cell, it leaves both to that writer.
-/// - Otherwise, it takes the cell with `require_wal_peer` as the head names this host (never fencing a live
-///   replacement writer), stages and uploads the recovered tail to object storage, clears
-///   `<C>head.wal_peer = None`, and drops the replica.
+/// - Otherwise, it takes the cell with `Still::Peer(self_peer)` as the head names this host (never
+///   fencing a live replacement writer, nor moving the cell out of the directory `<C>head` names),
+///   stages and uploads the recovered tail to object storage, clears `<C>head.wal_peer = None`, and
+///   drops the replica.
 pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>) {
     let daemon_bg = Arc::clone(&daemon);
     drop(daemon.spawn(async move {
@@ -1004,4 +1005,6 @@ async fn drain_one_orphan(
     }
     // Best-effort removal of ephemeral orphan-drain scratch dir; wiped again on next boot.
     let _ = host_fs::aio::remove_dir_all(&scratch).await;
+    // What it had is the bucket's, or the replica's still, which a drain counts as such.
+    daemon.host.local().strike_closed(&scratch);
 }

@@ -8308,9 +8308,16 @@ func (x *StartCellHandoverRequest) GetPlan() *CellHandover {
 // A cell as its source closed it, for one move of it. Any write of the cell's head since
 // ends it: its move, an abort, or the cell's next opening at the source.
 type CellOffer struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Copy          uint64                 `protobuf:"varint,1,opt,name=copy,proto3" json:"copy,omitempty"`   // the source's directory of the cell
-	Swaps         uint64                 `protobuf:"varint,2,opt,name=swaps,proto3" json:"swaps,omitempty"` // the writes of the cell's head so far
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Copy  uint64                 `protobuf:"varint,1,opt,name=copy,proto3" json:"copy,omitempty"`   // the source's directory of the cell
+	Swaps uint64                 `protobuf:"varint,2,opt,name=swaps,proto3" json:"swaps,omitempty"` // the writes of the cell's head so far
+	// The last commit of the cell's log, if the source knows that the directory and the bucket hold
+	// every commit answered for: absent, the cell's backup peer may be alone in having some, and the
+	// target opens the cell only with that peer.
+	WholeThrough *uint64 `protobuf:"varint,3,opt,name=whole_through,json=wholeThrough,proto3,oneof" json:"whole_through,omitempty"`
+	// The epoch of the cell's last writer: with a backup peer of a later one, whole_through no longer
+	// holds. 0 from a build before it.
+	Epoch         uint64 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8355,6 +8362,20 @@ func (x *CellOffer) GetCopy() uint64 {
 func (x *CellOffer) GetSwaps() uint64 {
 	if x != nil {
 		return x.Swaps
+	}
+	return 0
+}
+
+func (x *CellOffer) GetWholeThrough() uint64 {
+	if x != nil && x.WholeThrough != nil {
+		return *x.WholeThrough
+	}
+	return 0
+}
+
+func (x *CellOffer) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
 	}
 	return 0
 }
@@ -9384,10 +9405,13 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\tcommitted\x18\x01 \x01(\x04R\tcommitted\x12!\n" +
 	"\fwriter_epoch\x18\x02 \x01(\x04R\vwriterEpoch\"a\n" +
 	"\x18StartCellHandoverRequest\x125\n" +
-	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04planJ\x04\b\x02\x10\x03R\btransfer\"5\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04planJ\x04\b\x02\x10\x03R\btransfer\"\x87\x01\n" +
 	"\tCellOffer\x12\x12\n" +
 	"\x04copy\x18\x01 \x01(\x04R\x04copy\x12\x14\n" +
-	"\x05swaps\x18\x02 \x01(\x04R\x05swaps\"m\n" +
+	"\x05swaps\x18\x02 \x01(\x04R\x05swaps\x12(\n" +
+	"\rwhole_through\x18\x03 \x01(\x04H\x00R\fwholeThrough\x88\x01\x01\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x04R\x05epochB\x10\n" +
+	"\x0e_whole_through\"m\n" +
 	"\x19StartCellHandoverResponse\x12\x18\n" +
 	"\adigests\x18\x01 \x03(\fR\adigests\x126\n" +
 	"\x06offers\x18\x02 \x03(\v2\x1e.cladefs.cladefsd.v1.CellOfferR\x06offers\"\xb9\x01\n" +
@@ -9862,6 +9886,7 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_init() {
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[89].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[102].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[125].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -140,7 +140,8 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     makings.insert(0, disk(true));
     makings.extend([disk(false), making]);
     kinds.push((alone, makings));
-    // Forks that do, each deleted once its disk works again, as no caller knows of it.
+    // Forks that do, each deleted once its disk works again, as no caller knows of it. Of the first
+    // of two cells, as a crash may cut a making short.
     let write = Op::GuestWriteCommit {
         cell_idx: 0,
         commit: SimCommit::Uploaded,
@@ -157,7 +158,8 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
         fsync: SimFsync::Ordered,
         warm: false,
     };
-    let mut forks = vec![making, write, Op::MakeVersion { cell_idx: 0, keep_last: 0 }, disk(true)];
+    let mut forks = vec![making, making, write];
+    forks.extend([Op::MakeVersion { cell_idx: 0, keep_last: 0 }, disk(true)]);
     forks.extend([fork; 8]);
     forks.push(disk(false));
     kinds.push((alone, forks));
@@ -268,7 +270,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
             },
             Op::BucketFault { level: BucketFaultLevel::Healthy },
             // Drain host 2 (zone-0, the cross-zone backup peer for host 1 in zone-1) -> B1 -> B2 handoff!
-            Op::DrainHost { host: 2, restart_after: true },
+            Op::DrainHost { host: 2, restart_after: true, lose_disk: true },
             Op::GuestWriteCommit {
                 cell_idx: 0,
                 commit: SimCommit::Ordered,
@@ -808,7 +810,8 @@ fn left_log_seeds() -> Vec<Aimed> {
                 Op::RestartHost { host: 1 },
             ];
             ops.extend_from_slice(then);
-            let tape = tape::encode_schedule(&base_schedule(0, quiet, ops));
+            // One whose hand-over is left to land, where others have its caller abort it at once.
+            let tape = tape::encode_schedule(&base_schedule(3, quiet, ops));
             out.push(Aimed { tape, reaches });
         }
     }
@@ -854,10 +857,10 @@ fn refused_forced_take_seeds() -> Vec<Aimed> {
     use BucketBackend::{GcsRegional, GcsZonal, InMemory};
     use BucketFaultLevel::{BlackHole, Healthy};
     let outcomes = [
-        (InMemory, Healthy, 0, dropped),
-        (InMemory, Healthy, 1, kept),
-        (GcsRegional, BlackHole, 3, kept),
-        (GcsZonal, BlackHole, 9, kept),
+        (InMemory, Healthy, 0, kept),
+        (InMemory, Healthy, 1, dropped),
+        (GcsRegional, BlackHole, 0, kept),
+        (GcsZonal, BlackHole, 10, kept),
     ];
     let aimed = |(bucket, level, seed, reaches)| Aimed {
         tape: refused_forced_take(bucket, level, seed),
@@ -908,7 +911,7 @@ fn refused_forced_take(bucket: BucketBackend, level: BucketFaultLevel, seed: u64
 fn peer_wal_gone_seeds() -> Vec<Aimed> {
     vec![
         Aimed {
-            tape: peer_wal_dropped_by_a_refused_take(3),
+            tape: peer_wal_dropped_by_a_refused_take(2),
             reaches: &["wal_dropped_by_a_refused_take", "settled_by_a_sync"],
         },
         Aimed {
@@ -1239,7 +1242,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
 
     // A live copy that nobody ended, and the cell moved since. Steps in this order are too rare in
     // random runs (1 in 600).
-    for seed in 254..=257 {
+    for seed in 255..=258 {
         out.push(tape::encode_schedule(&moved_with_a_copy_left_behind(seed)));
     }
 
@@ -1329,6 +1332,45 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             ops.push(moved(0, 2, HandoverAction::CommitWithoutPreCopy));
         }
         ops.extend(lost.map(|host| crashed(host, true)));
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
+    // 2e. A persistent cell written and moved at once, that nobody opens on its target before that
+    //     host drains and its disk goes (board 20186). Two of each: a run takes the move back now
+    //     and then. No zombie's put is held, which would outlast the drain's bound.
+    for (seed, fsync) in (260..).zip([SimFsync::Ordered, SimFsync::Wal].repeat(2)) {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.buggify = false;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            // At it until the move closes the cell, with commits not uploaded yet.
+            Op::GuestOpen { cell_idx: 0 },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 3,
+                salt: 111,
+            },
+            Op::HandoverCell {
+                cell_idx: 0,
+                target_host: 2,
+                action: HandoverAction::CommitWithoutPreCopy,
+                with_others: false,
+                beside: Beside::WAIT,
+            },
+            Op::DrainHost { host: 2, restart_after: true, lose_disk: true },
+            Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
@@ -1526,7 +1568,9 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
     }
 
     // 2. Kind::Memory cell + LargeExtent + MakePublic + dying collector + ShredCell + ForgetTenantKeys.
-    {
+    // By several seeds: the last check finds the public base where it was made one, unless it drains
+    // that host first, whose disk goes then.
+    for seed in [302, 310, 313, 314] {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.compress_segments = false;
         cfg.defer_warm = true;
@@ -1566,7 +1610,7 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
             Op::ForgetTenantKeys { host: 0, tenant: 1 },
             Op::GuestReadVerify { cell_idx: 0 },
         ];
-        out.push(tape::encode_schedule(&base_schedule(302, cfg, ops)));
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
     out.extend(left_public_copy_seeds());
@@ -1597,20 +1641,24 @@ fn uploaded_cell(host: u8, cell_idx: u8) -> [Op; 2] {
 }
 
 /// Schedules that bring a cell back to a copy it left, a public base there still (board 19988): by
-/// its manager, or by the last check, which finds its owner's disk lost.
+/// its manager, or by the last check, which finds its owner's disk lost. The latter by several
+/// seeds: the last check may drain the host with that copy too, whose disk goes then.
 fn left_public_copy_seeds() -> Vec<Vec<u8>> {
     let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
     let lost = Op::CrashHost { host: 3, lose_disk: true, restart_now: true };
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
-    [(303, [take(2), take(1)]), (304, [take(3), lost])]
+    let by_last_check = [304, 320, 321, 322, 323, 324].map(|seed| (seed, [take(3), lost]));
+    [(303, [take(2), take(1)])]
+        .into_iter()
+        .chain(by_last_check)
         .map(|(seed, moved)| {
             let mut ops = uploaded_cell(1, 0).to_vec();
             ops.push(Op::MakePublic { cell_idx: 0 });
             ops.extend(moved);
             tape::encode_schedule(&base_schedule(seed, cfg, ops))
         })
-        .to_vec()
+        .collect()
 }
 
 /// Schedules whose last calls delete cells, or shred them, the bucket out of reach: given up on by
@@ -1982,8 +2030,8 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         Op::CrashHost { host: 3, lose_disk: true, restart_now: false },
         Op::RestartHost { host: 1 },
         Op::RestartHost { host: 2 },
-        Op::DrainHost { host: 2, restart_after: false },
-        Op::DrainHost { host: 3, restart_after: false },
+        Op::DrainHost { host: 2, restart_after: false, lose_disk: true },
+        Op::DrainHost { host: 3, restart_after: false, lose_disk: false },
         Op::DeclareWalLost { cell_idx: 0 },
         Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },

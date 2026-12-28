@@ -659,6 +659,17 @@ impl CellModel {
         sealed
     }
 
+    /// The host whose disk has the cell drained, and said that the bucket has all it answered for.
+    pub fn drained(&mut self) {
+        self.closing_refused = false;
+        // A cell it made and nobody wrote may have no head yet (doc-33 "Cells made off the bucket
+        // path").
+        let head_durable = self.told_durable()
+            || !(self.ordered_pending.is_empty() && self.ordered_freed.is_empty());
+        self.promote_all_to_cold();
+        self.head_durable = head_durable;
+    }
+
     /// A commit of `commit` was acknowledged, and with it every commit before it.
     pub fn commit_acknowledged(&mut self, commit: SimCommit) {
         match commit {
@@ -1185,6 +1196,30 @@ impl ClusterModel {
 
     fn host_idx(host: u8) -> usize {
         usize::from(host.saturating_sub(1))
+    }
+
+    /// `host` drained, and said that the bucket has every commit it answered for: those of the
+    /// persistent cells its disk has, whoever opened them last or nobody, `Ordered` ones too, as a
+    /// clean stop is no crash.
+    ///
+    /// Not of one that may be another host's by now, whose taking may have left some of its commits
+    /// behind, nor of one this host was given with nothing of it on its disk.
+    ///
+    /// Whether that was more than its guests' cells' uploaders had to see to: a cell nobody opened
+    /// there, with commits not known to be in the bucket until now.
+    pub fn on_host_drained(&mut self, host: u8) -> bool {
+        let its = |cell: &&mut CellModel| cell.owner == host && !cell.deleted;
+        let mut unopened = false;
+        for cell in self.cells.iter_mut().filter(its) {
+            let has_it = !cell.disk_lost && !cell.on_left_copy && cell.surely_its_owners();
+            if cell.is_ephemeral() || !has_it {
+                continue;
+            }
+            let uploaded = cell.ordered_pending.is_empty() && cell.wal_durable.is_empty();
+            unopened |= !cell.opened_by_owner && !uploaded;
+            cell.drained();
+        }
+        unopened
     }
 
     /// Record a host crash (`Crash::DiskLost` wipes local NVMe/ephemeral data on `host`).

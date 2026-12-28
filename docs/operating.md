@@ -150,8 +150,8 @@ The control plane finds out which, cell by cell, each by its own plan.
    RAM that hasn't all arrived goes with the source.
 4. **Clean up on the source:**
    - For each cell that moved (`EEXIST` from `AbortCellHandover`, or a `ReceiveCellHandover` that succeeded), call `FinishCellHandover` on the source with its plan so its old copy doesn't make the drain exit `1`.
-   - For each persistent cell that stayed on the source, call `SyncCell` there.
-     `QuiesceCellHandover` has a cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
+   - For each persistent cell that stayed on the source, call `SyncCell` there before starting the VM elsewhere, or wait for the source's clean drain to upload it.
+     `QuiesceCellHandover` closes a cell without uploading its last commits, and the daemon otherwise leaves it to a retry of the hand-over for 5 minutes (or until it drains): calling `SyncCell` uploads it at once so another host can take it right away.
      Leave time for it before `sandbox-host` exits, and treat a cell it fails for as one whose host was lost.
 5. **Start the VM from its disks, as after a crash:** on the destination, if any of its cells is there, which then [takes the others as a stopped VM's](#starting-a-stopped-vm-on-another-host).
    Never start it on the source again once one of its cells has left.
@@ -202,9 +202,6 @@ Its success says that the cell never moved, and brings back nothing: any host ca
 
 ### Known limits
 
-- A cell that has moved is uploaded by its new host only once something opens it there, and that host's drain passes over it if nothing has.
-  Until then, commits that the bucket lacked can be lost with that host, even one that drains cleanly.
-  So open every cell on the destination as soon as it has arrived, and never end a destination before that.
 - VMs move live only between builds with the same `VIRTIO_EXTENT_VERSION`.
   A rollout that changes it must [stop them and boot them again](#rolling-out-a-build).
 
@@ -360,7 +357,7 @@ Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need rea
 ## A fixed host, under systemd
 
 A **fixed host** is a machine that keeps its disk from one `cladefsd` to the next, such as a test host, a build worker or a developer's machine.
-Everything above about losing a host holds for it too; besides, a daemon started again still has the cells of the one before on disk, and uploads what they hold once a VM reopens them or a caller runs `SyncCell`.
+Everything above about losing a host holds for it too; besides, a daemon started again finds the cells of the one before and uploads what they still hold.
 
 `cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the daemon.
 When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their cells.
@@ -558,6 +555,12 @@ A [FUSE disk file](#host-and-remote-storage-interfaces) has its own fsync settin
 A resize, and a version a guest's VM process makes, of a Wal cell are answered on the same condition as its guest's `fsync`; of any other cell, once Local.
 
 **Uploaded** means the bucket has acknowledged the commit.
+A host uploads every commit it holds that the bucket lacks, whether or not a guest has the cell open: those of an open cell behind its commits, and those of a closed one from the moment its directory is the host's, moved there by a hand-over or found on its disks as the daemon starts.
+Nothing waits for that but a drain: a guest opens such a cell at once, and goes on uploading it from there.
+A cell that another host took since is never taken back to upload it.
+A cell closed for a hand-over (`QuiesceCellHandover`) goes with the hand-over: its host uploads it only if it is still there, neither moved nor opened, 5 minutes after it was closed or its hand-over given up, or once the host drains.
+A Wal cell's backup peer uploads what it holds of one a minute after its writer closed.
+Past either upload, a plan with the old `writer_epoch` is refused (`ESTALE`): have the VM go on at the source, and quiesce again.
 The `F_DISK` driver sends dirty runs without the upload flag.
 Guest `fsync`, `sync`, `syncfs` and unmount cannot substitute for `SyncCell` (`cladefsctl sync TENANT/CELL`).
 That RPC waits for existing cell commits.
@@ -591,6 +594,8 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   Each writer performs a make-before-break handoff to a healthy peer `B2` (attaching `B2`, waiting for `B1`'s segments to upload, atomically swapping `<C>head.wal_peer` from `B1` to `B2`, and dropping `B1`), while `B1` also self-drains any orphaned replicas from crashed writers to object storage before exiting cleanly.
 - **Uncontrolled single-node loss:**
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
+    A host that knows it has the whole log, as it closed the cell itself or got it by a hand-over, needs no `B1`: it opens the cell and uploads the tail whether `B1` is still there or not.
+    It knows until its daemon restarts.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
 A backup peer holds at most 1 GiB of a cell that object storage lacks.
@@ -606,6 +611,8 @@ If **both** the writer and its backup peer are permanently lost simultaneously b
 
 **Irreversible across all tenants.**
 Confirm that both the writer and the named backup incarnation are permanently dead and fenced before declaring loss.
+The writer's host counts as long as it has the cell's directory, closed or open, as does a host the cell moved to: such a host may have every commit, and uploads them itself once it reaches the bucket.
+Only if it is refused there too, as when its daemon restarted before the upload, declare the loss and keep the cell on that host: it goes on from its own log, and uploads all that the log holds.
 Restrict writes and deletes under `lost-wal-volumes/` to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
@@ -1147,7 +1154,7 @@ For **each VM**, use the following sequence.
    Put both `committed` and `writer_epoch` in its plan.
    Use zeros only for a cell that was already closed, and for an ephemeral one, which `QuiesceCellHandover` refuses: releasing it is enough.
    If the writer has yet to acquire the cell, retry `EAGAIN` before release.
-   The barrier makes the last commit local and lets close skip waiting for upload.
+   The barrier makes the last commit local and lets close skip waiting for upload: the destination uploads what the bucket lacks, from when the cell moves.
    Release disks with `PATCH /cladefs/{id}` and close SQLite.
    Even on cancellation, close and reopen quiesced cells before allowing writes again.
 4. Save the final plans durably, then pass each to `StartCellHandover` on the source.
@@ -1165,6 +1172,7 @@ For **each VM**, use the following sequence.
    The source has the cell until that write, and the destination has it from then on.
    No `SyncCell` or `CreateCell` is needed for those disks.
    Existing bucket data stays in the bucket.
+   The call doesn't wait for the commits that the bucket lacks: the destination uploads them behind it, with no need of the source or of its backup peer, and a drain of the destination waits for them.
    The hosts skip spare logs and temporary frames.
    A segment still needed by local recovery can overlap data already uploaded.
    The receive response reports transferred and reused payload for this attempt.
@@ -1247,7 +1255,7 @@ An ephemeral cell lives on its host alone and can't be taken from the bucket (`E
 The VM boots anew: its RAM is gone, unless it was [saved as a snapshot](#snapshotting-and-restoring-across-hosts).
 
 1. **Have the old host upload, if it is still there.**
-   Once the VM is stopped, call `SyncCell` there for each persistent cell; waiting for a clean drain alone suffices only for cells still open when the drain begins, not for cells already closed after a crash or `QuiesceCellHandover`.
+   Once the VM is stopped, call `SyncCell` there for each persistent cell, or wait for the daemon's clean drain.
    A lost host can't: a `WAL` cell's last commits then come from its backup peer, and an `ORDERED` cell goes on from its last upload.
 2. **Take each cell on the new host.**
    Call `CreateCell` with the cell's tenant, ID, capacity and kind, and a `token` greater than its last.
@@ -1421,6 +1429,7 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 - `SIGTERM`, `SIGINT`, `SIGHUP`: initiate a clean drain within `[daemon].drain_secs` (default 60 s) and exit.
   The drain moves no VM and disconnects those left: [move them first](#how-a-host-ends).
   A second signal during drain is ignored.
+  One that comes as the daemon starts waits, within the same bound, for it to have started if its disks have cells, whose commits it then uploads as any drain does; with no cells it exits at once.
 - `SIGQUIT` (Linux): dumps every thread's stack to the log via `eu-stack` (bounded to 30 s).
 - `SIGKILL`: terminates immediately (unclean; VMs exit 158/160).
 
@@ -1650,9 +1659,10 @@ On `SIGTERM` the daemon drains (`crates/cladefsd/src/drain.rs`) within `[daemon]
 - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish;
 - copies of cells this host pulls from another end at once, answering `UNAVAILABLE`, as do live copies it sends, whose stream just ends: none of those cells has moved yet, so they stay with their sources, where the hand-over is aborted, or tried again once this host is back;
 - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
+- every closed cell with commits that the bucket lacks, one just moved here, found at boot or closed for a hand-over that didn't take it among them, is opened for its uploader alone and uploaded the same way, tried again until the deadline if the bucket fails;
 - once both are done, clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
-  Timeout logs what remained and exits `1`, as for a replica that no writer releases, whatever became of the host's own cells; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
-  On a fixed host, keep the disk then: it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
+  Timeout logs what remained and exits `1`, as for a replica that no writer releases, whatever became of the host's own cells; so does a cell with commits still not uploaded, named in the log, a cell that closed without its last commits, unless a VM opened it since, a disk with cells that the daemon could never list, or never opened as it failed to start or the disk hung, and an export or FUSE disk file that didn't close.
+  On a fixed host, keep the disk then: it may hold the only copy of those commits, which the next daemon there uploads.
   A pod's disk can't be kept: see [How a host ends](#how-a-host-ends).
 
 ### Rolling out a build
