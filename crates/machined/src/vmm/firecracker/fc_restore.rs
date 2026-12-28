@@ -302,6 +302,7 @@ impl Vm {
                 root_dax_window_bytes: restored_cfg.root_dax_window_bytes,
                 balloon: restored_cfg.balloon,
                 nested_virtualization: restored_kvm.nested(),
+                disable_pause_exits: false,
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,

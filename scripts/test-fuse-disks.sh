@@ -4,10 +4,10 @@
 # found in the LICENSE file.
 
 # Run the FUSE disk files' tests (board 16153, crates/cladefs/tests/fuse.rs), ignored in the
-# workspace's run: a daemon's disk cells mounted as files through /dev/fuse, a pattern and an XFS
+# workspace's run: a daemon's disk cells mounted as files through /dev/fuse, a pattern and an ext4
 # loop-mounted on one read back by the next daemon of the host's disks. They need root (a mount
 # every user reaches, loop devices), /dev/fuse (`modprobe fuse`, which this loads if it can),
-# loop devices, and mkfs.xfs, xfs_repair and fstrim (xfsprogs, util-linux;
+# loop devices, and mke2fs, e2fsck and fstrim (e2fsprogs, util-linux;
 # scripts/host-packages.txt): run as root, or through sudo. Optional first argument is a test-name
 # regex (default: `.`).
 set -euo pipefail
@@ -19,8 +19,8 @@ source "$root/scripts/lib/bazel-test.sh"
 [[ -e /dev/fuse ]] || { echo "$0: no /dev/fuse: the kernel has no FUSE" >&2; exit 1; }
 [[ -e /dev/loop-control ]] || modprobe loop
 [[ -e /dev/loop-control ]] || { echo "$0: no /dev/loop-control: the kernel has no loop devices" >&2; exit 1; }
-for tool in mkfs.xfs xfs_repair fstrim losetup; do
-    command -v "$tool" > /dev/null || { echo "$0: no $tool: install xfsprogs and util-linux" >&2; exit 1; }
+for tool in mke2fs e2fsck fstrim losetup; do
+    command -v "$tool" > /dev/null || { echo "$0: no $tool: install e2fsprogs and util-linux" >&2; exit 1; }
 done
 regex="${1:-.}"
 if (( $# > 1 )); then

@@ -215,9 +215,8 @@ fn fuzz_pax_xattr_oci_and_disk_size() {
 
         let mut c = InputCursor::new(input);
         let disk_size = c.u64();
-        let fs = match c.u8() % 3 {
+        let fs = match c.u8() % 2 {
             0 => DiskFs::Ext4,
-            1 => DiskFs::Xfs,
             _ => DiskFs::Raw,
         };
         let _ = validate_disk_size(disk_size, fs);

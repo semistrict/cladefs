@@ -1463,7 +1463,7 @@ pub(super) fn is_all_zero(page: &[u8]) -> bool {
 /// discarded, holes, the rest written.
 /// Minimum contiguous all-zero page run (64 KiB at 4 KiB pages) converted to `BlockDevice::discard`
 /// during incremental `F_DISK` `COMMIT_DIRTY` flushes. Smaller zero runs (such as trailing zeroed
-/// 4 KiB blocks in database WAL or XFS log commits) stay as regular writes so they stay on the v3
+/// 4 KiB blocks in database WAL or ext4 journal commits) stay as regular writes so they stay on the v3
 /// delta journal instead of forcing a full radix-tree checkpoint.
 #[cfg(target_os = "linux")]
 pub(super) const DISK_WRITE_DISCARD_MIN_PAGES: usize = 16;

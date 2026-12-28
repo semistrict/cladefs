@@ -18,8 +18,8 @@
 
 use super::device::MadsimGuestDevice;
 use super::{
-    Bound, Cuts, Kept, RemoveFailpoint, block_of, connect, daemon_on, guest, hosts_keeping,
-    kill_down, manager, peer, within, world, world_of_objects,
+    Bound, Cuts, Kept, RemoveFailpoint, block_of, connect, daemon_on, guest, host_at,
+    hosts_keeping, kill_down, manager, peer, within, world, world_of_objects,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -125,7 +125,24 @@ async fn wait_for_attached_peer(
     }
 }
 
-async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
+/// Opens a cell with `open`, asking again while the backup peer of the host that had it can't be
+/// reached (`EBUSY`), as a VMM does. Any other refusal fails the test.
+/// For an opening that may have to read a replica another host keeps: elsewhere `EBUSY` is a bug,
+/// which asking again would hide.
+pub(super) async fn opened<T, F>(open: impl Fn() -> F) -> T
+where
+    F: Future<Output = Result<T, cladefs::Errno>>,
+{
+    for _ in 0..40 {
+        match open().await {
+            Err(cladefs::Errno::EBUSY) => madsim::time::sleep(Duration::from_millis(25)).await,
+            answer => return answer.unwrap(),
+        }
+    }
+    panic!("the cell's backup peer is never reached");
+}
+
+pub(super) async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
     for _ in 0..40 {
         if g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_ok() {
             return true;
@@ -266,9 +283,7 @@ async fn verify_blocks(
 }
 
 fn host_index_for_addr(addr: &str, count: u8) -> u8 {
-    (1..=count)
-        .find(|&h| peer(h).to_string() == addr)
-        .unwrap_or_else(|| panic!("unknown peer addr {addr}"))
+    host_at(addr, count).unwrap_or_else(|| panic!("unknown peer addr {addr}"))
 }
 
 #[madsim::test]
@@ -778,6 +793,7 @@ async fn peer_wal_handoff_mid_segment_crash_recovers_from_replacement_peer() {
 
 /// A cell whose writer's host is lost for good, some of its commits its backup peer's alone.
 struct LostWriter {
+    bucket: Arc<ObjectBucket>,
     nodes: Vec<madsim::runtime::NodeHandle>,
     _roots: Vec<std::path::PathBuf>,
     _ended: crate::Ended,
@@ -855,17 +871,17 @@ impl LostWriter {
         kill_down(nodes[0].id()).await;
         host_fs::lose(nodes[0].id());
         faults.set(Odds::NONE);
-        Self { nodes, _roots, _ended, mgr, cell, backup, replacement, expected }
+        Self { bucket, nodes, _roots, _ended, mgr, cell, backup, replacement, expected }
     }
 
     /// The replacement host takes the cell, fences + reads the backup peer, uploads what it held
     /// to cold storage, and serves every acknowledged block byte-for-byte.
-    async fn is_taken_whole(self) {
-        let Self { cell, replacement, .. } = self;
+    async fn is_taken_whole(&self) {
+        let Self { cell, replacement, .. } = *self;
         let take = async move { take_wal_cell(replacement, cell, 20, false).await.unwrap() };
         self.mgr.spawn(take).await.unwrap();
         let node = self.nodes[(replacement - 1) as usize].clone();
-        verify_blocks(node, cell, self.expected).await;
+        verify_blocks(node, cell, self.expected.clone()).await;
     }
 }
 
@@ -874,6 +890,34 @@ async fn peer_wal_writer_crash_recovers_acked_tail_from_backup_peer() {
     let _latency = WalLatencyGuard::nvme();
     // Both small and multi-part (96 KiB) commits.
     LostWriter::after(vec![4096, 16 * 1024, 96 * 1024, 8192]).await.is_taken_whole().await;
+}
+
+/// A taker's `Drop` is sent once: lost, the backup host is rid of the replica all the same, fenced
+/// as it is, and drains (board 20059).
+#[madsim::test]
+async fn peer_wal_replica_whose_drop_is_lost_goes_without_it() {
+    let _latency = WalLatencyGuard::nvme();
+    let lost = LostWriter::after(vec![4096]).await;
+    let backup = lost.nodes[usize::from(lost.backup) - 1].clone();
+    let held = || daemon_on(backup.id()).unwrap().peer_wal_store().unwrap().held_replicas();
+    let losing = RemoveFailpoint("peer_wal::drop");
+    fail::cfg("peer_wal::drop", "return").unwrap();
+    let (bucket, cell) = (lost.bucket.clone(), lost.cell);
+    lost.is_taken_whole().await;
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
+    // Past the `Drop`, sent as the head is cleared.
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    let left = held();
+    assert!(
+        matches!(&left[..], [one] if one.promised_epoch > one.writer_epoch && !one.connected),
+        "the replica was dropped, or not fenced: {left:?}"
+    );
+    drop(losing);
+    // The grace period, and some polls.
+    madsim::time::sleep(Duration::from_secs(70)).await;
+    let left = held();
+    assert!(left.is_empty(), "a replica that no head names is kept: {left:?}");
+    drain_within(&backup, Duration::from_secs(30)).await;
 }
 
 /// The peer answers no more once it has sent some of what it holds, or none: the takeover ends all
@@ -1161,10 +1205,22 @@ async fn peer_wal_writer_lost_as_its_backups_disk_is_full_loses_no_answered_comm
 
 #[madsim::test]
 async fn peer_wal_orphan_self_drain_on_backup_shutdown() {
+    orphan_self_drains(Kept::peer_wal(2)).await;
+}
+
+/// The head names the backup peer as its writer dialled it, by another address than the backup's
+/// own: the replica is no less the only copy of the commits answered, and is not dropped as
+/// another's.
+#[madsim::test]
+async fn peer_wal_orphan_self_drain_of_a_backup_known_by_another_address() {
+    orphan_self_drains(Kept::peer_wal(2).with_peers_by_name()).await;
+}
+
+async fn orphan_self_drains(kept: Kept) {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
+    let (nodes, _roots) = hosts_keeping(2, &bucket, kept);
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
     mgr.spawn(async {
@@ -1203,7 +1259,8 @@ async fn peer_wal_orphan_self_drain_on_backup_shutdown() {
     });
 
     attached_rx.await.unwrap();
-    let _ = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    assert_eq!(attached.addr == peer(2).to_string(), !kept.peers_by_name, "{attached:?}");
     faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
     tail_tx.send(()).unwrap();
     let expected = done_rx.await.unwrap();

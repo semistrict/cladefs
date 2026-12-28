@@ -1226,7 +1226,7 @@ async fn shadowed(
     let disks = Disks {
         roots: vec![world.root.clone(), world.root.join("cache1")],
         part_cache: KEPT.shards(&world.root),
-        still_staging: false,
+        still_moving: false,
     };
     let compared = match served(shadow.id(), reopening::SHADOW_WITHIN).await {
         Ok(fresh) => {

@@ -11,8 +11,8 @@
 //!   the daemon it is for, as a VM manager does ([`CellMove`](cladefs::cladefsd::control::cell_move)):
 //!   `incarnation`; `plan CELL TARGET_INCARNATION SOURCE_PEER` on the source, which prints the MOVE
 //!   the others take; `pre-copy MOVE` on the target; `start MOVE` on the source, which prints it with
-//!   what was offered; `receive MOVE` on the target; `abort MOVE` on the source, which prints `KEPT`
-//!   or `MOVED`.
+//!   what was offered; `receive MOVE` on the target; `finish MOVE` on the source, once received; or
+//!   `abort MOVE` there, which prints `KEPT` or `MOVED`.
 //!
 //! Speaks the exact `Mappings` Unix-socket protocol Firecracker and `libmachine-firecracker` use,
 //! supporting both real `/dev/userfaultfd` lazy fault handling (with optional `uffd-wp`) and eager
@@ -434,7 +434,7 @@ mod imp {
     async fn cmd_move(args: &[String]) -> Result<()> {
         const USAGE: &str = "usage: move incarnation GRPC_SOCK | \
              move plan GRPC_SOCK CELL TARGET_INCARNATION SOURCE_PEER | \
-             move pre-copy|start|receive|abort GRPC_SOCK MOVE";
+             move pre-copy|start|receive|finish|abort GRPC_SOCK MOVE";
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let [step, grpc_sock, ref rest @ ..] = args[..] else { bail!(USAGE) };
         let planned = |hex: &str| CellMove::from_hex(hex).context("MOVE is none this printed");
@@ -461,6 +461,9 @@ mod imp {
             }
             ("receive", &[moving]) => {
                 planned(moving)?.receive(&mut daemon).await.context("ReceiveCellHandover")?;
+            }
+            ("finish", &[moving]) => {
+                planned(moving)?.finish(&mut daemon).await.context("FinishCellHandover")?;
             }
             ("abort", &[moving]) => match planned(moving)?.abort(&mut daemon).await {
                 Ok(_) => println!("KEPT"),

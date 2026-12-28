@@ -176,15 +176,15 @@ Ran: generic/001 generic/470
 Not run: generic/470
 Passed all 2 tests
 XFSTESTS_EXIT exit status: 0
-XFSTESTS_ASKED 2/2 xfs/004 xfs/005
-xfs/004        - output mismatch (see /xfstests/results//xfs/004.out.bad)
-xfs/005         1s
-Ran: xfs/004 xfs/005
-Failures: xfs/004
+XFSTESTS_ASKED 2/2 ext4/004 ext4/005
+ext4/004        - output mismatch (see /xfstests/results//ext4/004.out.bad)
+ext4/005         1s
+Ran: ext4/004 ext4/005
+Failures: ext4/004
 Failed 1 of 2 tests
 XFSTESTS_EXIT exit status: 1
 ";
-    const KNOWN: [&str; 1] = ["xfs/004"];
+    const KNOWN: [&str; 1] = ["ext4/004"];
     const SKIPS: [&str; 1] = ["This test requires a valid $LOGWRITES_DEV"];
 
     fn verdict(stdout: &str, known: &[&str], skips: &[&str]) -> Result<(), String> {
@@ -195,14 +195,14 @@ XFSTESTS_EXIT exit status: 1
     fn what_is_known_passes() {
         assert_eq!(verdict(SAID, &KNOWN, &SKIPS), Ok(()));
         // A known failure of another part, or one that skipped itself, isn't one that passed.
-        assert_eq!(verdict(SAID, &["xfs/004", "xfs/900", "generic/470"], &SKIPS), Ok(()));
+        assert_eq!(verdict(SAID, &["ext4/004", "ext4/900", "generic/470"], &SKIPS), Ok(()));
     }
 
     #[test]
     fn what_is_not_known_fails_by_name() {
         for (known, skips, said) in [
-            (&[][..], &SKIPS[..], "failed, not known to: [\"xfs/004\"]"),
-            (&["xfs/004", "xfs/005"], &SKIPS, "take them from the list: [\"xfs/005\"]"),
+            (&[][..], &SKIPS[..], "failed, not known to: [\"ext4/004\"]"),
+            (&["ext4/004", "ext4/005"], &SKIPS, "take them from the list: [\"ext4/005\"]"),
             (&KNOWN, &[], "generic/470: This test requires a valid $LOGWRITES_DEV"),
         ] {
             let why = verdict(SAID, known, skips).unwrap_err();
@@ -213,7 +213,7 @@ XFSTESTS_EXIT exit status: 1
     #[test]
     fn a_skip_is_known_by_how_its_reason_begins() {
         assert_eq!(verdict(SAID, &KNOWN, &["generic/470: This test requires"]), Ok(()));
-        for skip in ["$LOGWRITES_DEV", "generic/47: This test", "xfs/470: This test requires"] {
+        for skip in ["$LOGWRITES_DEV", "generic/47: This test", "ext4/470: This test requires"] {
             let why = verdict(SAID, &KNOWN, &[skip]).unwrap_err();
             assert!(why.contains("generic/470: This test requires"), "{skip}: {why}");
         }
@@ -240,7 +240,7 @@ XFSTESTS_EXIT exit status: 1
     fn a_stretch_of_lines_lost_fails() {
         let lines: Vec<&str> = SAID.lines().collect();
         let says_nothing = |line: &&str| {
-            ["generic/001 ", "xfs/00", "Passed ", "Failed "].iter().any(|it| line.starts_with(it))
+            ["generic/001 ", "ext4/00", "Passed ", "Failed "].iter().any(|it| line.starts_with(it))
         };
         for from in 0..lines.len() {
             for to in from + 1..=lines.len() {

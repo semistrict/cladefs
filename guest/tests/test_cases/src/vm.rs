@@ -580,7 +580,7 @@ impl Vm {
     /// socket's path is short (SUN_LEN), and qualified by PID, per-process run token, and monotonic
     /// call sequence so PID reuse across runs or repeated spawns in one test never collide with a
     /// stale socket (board 14649).
-    fn own_socket(name: &str) -> PathBuf {
+    pub(crate) fn own_socket(name: &str) -> PathBuf {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU32, Ordering};
         static RUN: OnceLock<u32> = OnceLock::new();
@@ -2170,7 +2170,7 @@ mod tests {
 
     // A sibling test can fork between bind and close. Shut down the shared socket so even
     // a child that hasn't reached exec yet can't keep it listening (boards 15814, 17143).
-    fn leave_stale_socket(listener: UnixListener) {
+    fn leave_stale_socket(listener: UnixListener, path: &Path) {
         use nix::sys::socket::{Shutdown, shutdown};
         use std::os::fd::AsRawFd;
 
@@ -2181,6 +2181,21 @@ mod tests {
             Err(nix::errno::Errno::ENOTCONN) => {}
             Err(err) => panic!("shutting down test API listener: {err}"),
         }
+        drop(listener);
+        // Board 20503: on macOS, `shutdown` on a listening socket returns `ENOTCONN`, so a child
+        // forked by a sibling test between `bind` and `drop` may briefly hold an inherited copy
+        // until its `exec`. Wait for that listener to close before probing the stale socket.
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while api_socket_has_live_listener(path).unwrap_or(false)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
     }
 
     /// Board 14649: `Vm::api_socket` produces distinct paths per call that fit `SUN_LEN`,
@@ -2207,7 +2222,7 @@ mod tests {
         );
         assert!(live_path.exists(), "live socket must not be unlinked");
 
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &live_path);
         assert!(live_path.exists());
         clean_stale_api_socket(&live_path).unwrap();
         assert!(!live_path.exists(), "stale socket must be removed before spawning Firecracker");
@@ -2225,7 +2240,7 @@ mod tests {
         let listener = UnixListener::bind(&drop_api).unwrap();
         #[cfg(target_os = "linux")]
         let _inherited_drop = listener.try_clone().unwrap();
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &drop_api);
         dropped.api = drop_api.clone();
         dropped.api_inode = socket_inode(&drop_api).unwrap();
         assert!(drop_api.exists());
@@ -2238,7 +2253,7 @@ mod tests {
         let listener = UnixListener::bind(&wait_api).unwrap();
         #[cfg(target_os = "linux")]
         let _inherited_wait = listener.try_clone().unwrap();
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &wait_api);
         waited.api = wait_api.clone();
         waited.api_inode = socket_inode(&wait_api).unwrap();
         let (status, _) = waited.wait().unwrap();
@@ -2251,11 +2266,11 @@ mod tests {
         // over `replaced_api` so Linux ext4/tmpfs cannot recycle the freed inode.
         let mut replaced = firecracker(dir.path(), &["true"]);
         let replaced_api = dir.path().join("replaced.api");
-        leave_stale_socket(UnixListener::bind(&replaced_api).unwrap());
+        leave_stale_socket(UnixListener::bind(&replaced_api).unwrap(), &replaced_api);
         replaced.api = replaced_api.clone();
         replaced.api_inode = socket_inode(&replaced_api).unwrap();
         let replacement_stage = dir.path().join("replaced.api.new");
-        leave_stale_socket(UnixListener::bind(&replacement_stage).unwrap());
+        leave_stale_socket(UnixListener::bind(&replacement_stage).unwrap(), &replacement_stage);
         let replacement_inode = socket_inode(&replacement_stage).unwrap();
         assert_ne!(
             replacement_inode, replaced.api_inode,
@@ -2274,7 +2289,7 @@ mod tests {
         // after child exit must NOT unlink the active replacement listener.
         let mut recycled = firecracker(dir.path(), &["true"]);
         let recycled_api = dir.path().join("recycled.api");
-        leave_stale_socket(UnixListener::bind(&recycled_api).unwrap());
+        leave_stale_socket(UnixListener::bind(&recycled_api).unwrap(), &recycled_api);
         recycled.api = recycled_api.clone();
         recycled.api_inode = socket_inode(&recycled_api).unwrap();
         std::fs::remove_file(&recycled_api).unwrap();

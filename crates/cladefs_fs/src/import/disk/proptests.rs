@@ -22,7 +22,7 @@ use super::super::{
 };
 use super::{
     DiskFs, DiskImporter, FileData, InodeKind, MAX_TOTAL_XATTR_BYTES, MAX_TOTAL_XATTR_COUNT,
-    MIN_EXT4_BYTES, MIN_XFS_BYTES, validate_disk_size,
+    MIN_EXT4_BYTES, validate_disk_size,
 };
 
 const LONG_DIR: &str = "d/long_dir_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -985,11 +985,6 @@ fn edge_disk_size() -> BoxedStrategy<u64> {
         MIN_EXT4_BYTES,
         MIN_EXT4_BYTES + 1,
         MIN_EXT4_BYTES + align,
-        MIN_XFS_BYTES - align,
-        MIN_XFS_BYTES - 1,
-        MIN_XFS_BYTES,
-        MIN_XFS_BYTES + 1,
-        MIN_XFS_BYTES + align,
         u64::MAX - align,
         u64::MAX - align + 1,
         u64::MAX - 1,
@@ -1106,7 +1101,7 @@ proptest! {
     #[test]
     fn validate_disk_size_matches_exact_oracle(
         disk_size in edge_disk_size(),
-        fs in prop_oneof![Just(DiskFs::Ext4), Just(DiskFs::Xfs), Just(DiskFs::Raw)],
+        fs in prop_oneof![Just(DiskFs::Ext4), Just(DiskFs::Raw)],
     ) {
         let block = u64::from(cladefs_core::OpenCell::BLOCK_SIZE);
         let align = cladefs_core::pages::page_size().max(block);

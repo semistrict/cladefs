@@ -53,12 +53,15 @@ impl TestDaxDisk {
 
     #[cfg(feature = "host")]
     fn uses_oracle(&self) -> bool {
-        matches!(self, Self::Ext4 | Self::LargeExt4)
+        cfg!(target_os = "linux") && matches!(self, Self::Ext4 | Self::LargeExt4)
     }
 }
 
 /// AF_VSOCK port for host-side Untracked DAX Mutation Oracle barriers.
 const ORACLE_PORT: u32 = 5081;
+/// Set to `0` on non-Linux hosts where the Linux-only `VerifyDiskDax` oracle is unavailable
+/// (board 20499).
+const ORACLE_ENV: &str = "CLADEFS_DAX_DISK_ORACLE";
 
 /// What the guest is: `write`, the first VM, or `read`, the second.
 const ROLE: &str = "CLADEFS_DAX_DISK_ROLE";
@@ -126,6 +129,13 @@ RUN apk add --no-cache e2fsprogs util-linux
                 vm.vsock(&uds);
                 Some((uds, listener))
             } else {
+                if role == "read" && matches!(self, Self::Ext4 | Self::LargeExt4) {
+                    eprintln!(
+                        "dax-disk: skipping VerifyDiskDax oracle barrier on non-Linux host \
+                         (requires Linux PAGEMAP_SCAN + process_vm_readv)"
+                    );
+                    vm.env(&CString::new(format!("{ORACLE_ENV}=0"))?);
+                }
                 None
             };
             let firecracker =
@@ -427,10 +437,15 @@ mod guest {
                     assert_eq!(fs::read(MAPPED).unwrap(), pattern(0xa5), "{MAPPED}");
                     assert!(is_dax(WRITTEN) && is_dax(MAPPED), "the files, mounted again, DAX");
                     assert_eq!(disk_window(self.window()).made, 0, "reads built struct pages");
-                    let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
-                    verify_ext4();
-                    oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
-                    oracle.finish();
+                    if std::env::var(ORACLE_ENV).as_deref() == Ok("0") {
+                        verify_ext4();
+                        umount();
+                    } else {
+                        let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
+                        verify_ext4();
+                        oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
+                        oracle.finish();
+                    }
                     println!("OK");
                 }
                 role => panic!("no role {role:?}"),

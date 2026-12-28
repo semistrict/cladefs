@@ -86,8 +86,8 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 
     const RAM_MIB: u32 = 512;
 
-    fn uds(tag: &str, name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cladefs-{tag}-{}-{name}.vsock", std::process::id()))
+    fn uds(_tag: &str, name: &str) -> PathBuf {
+        Vm::own_socket(&format!("{name}.vsock"))
     }
 
     fn listen(uds: &Path, port: u32) -> anyhow::Result<UnixListener> {
@@ -166,7 +166,13 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 // The guest's Ordered flush may still be queued. VerifyDiskDax
                 // drains it before comparing the paused VM with committed blocks.
                 writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-                crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
+                if cfg!(target_os = "linux") {
+                    crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
+                } else {
+                    eprintln!(
+                        "dax-disk-snapshot: skipping VerifyDiskDax oracle barrier on non-Linux host"
+                    );
+                }
                 let made = ctrl.call(async |c| {
                     c.make_version(MakeVersionRequest {
                         tenant: cell.tenant,
@@ -825,6 +831,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                         plan: Some(plan.clone()),
                         peer: peers[0].clone(),
                         digests: started.digests,
+                        offers: started.offers,
                     })
                     .await
                 })?;
@@ -931,11 +938,17 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     })
                     .await
                 })?;
-                crate::dax_oracle::assert_clean_disk_dax(
-                    &dst_sock,
-                    disk_src_id,
-                    "post-copy complete",
-                )?;
+                if cfg!(target_os = "linux") {
+                    crate::dax_oracle::assert_clean_disk_dax(
+                        &dst_sock,
+                        disk_src_id,
+                        "post-copy complete",
+                    )?;
+                } else {
+                    eprintln!(
+                        "dax-disk-snapshot: skipping VerifyDiskDax oracle barrier on non-Linux host"
+                    );
+                }
                 src_ctrl.call(async |c| {
                     c.end_memory_post_copy(EndMemoryPostCopyRequest {
                         tenant: src_mem.tenant,
@@ -1022,7 +1035,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{DEVICE, fsck, mkfs, mount_dax, umount};
     use crate::guest_dax::{is_dax, role_from_host, run, try_vsock_connect};
     use std::fs;
@@ -1140,8 +1152,8 @@ mod guest {
     impl Test for TestDaxDiskSnapshot {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let before = pattern(8 * MIB as usize, 0x11);
             let after = pattern(8 * MIB as usize, 0x22);
@@ -1189,7 +1201,7 @@ mod guest {
             verify_file(&format!("/mnt/disk/only-{who}"), &own);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-{who}").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -1198,8 +1210,8 @@ mod guest {
     impl Test for TestDaxDiskLiveMigration {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let base_data = pattern(4 * MIB as usize, 0x41);
             write_file("/mnt/disk/base", &base_data, true);
@@ -1254,7 +1266,7 @@ mod guest {
             verify_file("/mnt/disk/after-migration", &after);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-dst").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

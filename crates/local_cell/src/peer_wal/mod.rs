@@ -618,6 +618,17 @@ impl ReplicaSession {
     }
 }
 
+/// A replica a [`PeerWalStore`] holds, as a log line says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldReplica {
+    pub cell: CellId,
+    pub writer_epoch: u64,
+    /// Past `writer_epoch`, a later writer of the cell fenced it, to read what it holds.
+    pub promised_epoch: u64,
+    /// Whether its writer's stream is connected.
+    pub connected: bool,
+}
+
 struct ActiveReplica {
     writer_epoch: u64,
     /// The [`ReplicaSession`] it is of: the last one opened.
@@ -906,6 +917,11 @@ impl PeerWalStore {
                 return Err(refused);
             }
             let disk = &self.disks[active.disk_idx];
+            // Honour disk health and placement (`!Offline` and `!ReadOnly`): a disk made
+            // `read_only` or taken offline refuses further backup records (board 20443).
+            if !disk.host_disk.accepts_writes() {
+                return Err(PeerWalError::ResourceExhausted);
+            }
             // Its writer waits for the bucket then, where a cell of this host's would be refused its
             // guest's writes.
             let Some(charge) = Charge::admitted(&disk.host_disk, write_len) else {
@@ -1100,6 +1116,21 @@ impl PeerWalStore {
         cells.values().filter(|e| e.active.is_some()).count()
     }
 
+    /// Every replica held on this host.
+    pub fn held_replicas(&self) -> Vec<HeldReplica> {
+        let cells = self.lock_cells();
+        let held = |(&cell, entry): (&CellId, &CellBackup)| {
+            let active = entry.active.as_ref()?;
+            Some(HeldReplica {
+                cell,
+                writer_epoch: active.writer_epoch,
+                promised_epoch: entry.promised_epoch,
+                connected: active.stream_connected,
+            })
+        };
+        cells.iter().filter_map(held).collect()
+    }
+
     /// Waits until every active replica session has been dropped (during controlled shutdown).
     pub async fn wait_empty(&self) {
         loop {
@@ -1114,8 +1145,8 @@ impl PeerWalStore {
     /// Returns whether `(cell, writer_epoch)` is still an active, un-fenced replica whose writer
     /// stream is disconnected (re-checked by the orphan drainer right before taking `<C>head`).
     ///
-    /// Skips replicas already fenced by a higher `promised_epoch` (`fence_and_read`), since a
-    /// legitimate replacement writer is already uploading the recovered tail (review #1550 #6508).
+    /// Not one fenced by a higher `promised_epoch` (`fence_and_read`): a replacement writer has
+    /// taken the cell, and uploads the recovered tail itself (review #1550 #6508).
     pub fn is_disconnected(&self, cell: CellId, writer_epoch: u64) -> bool {
         let cells = self.lock_cells();
         cells.get(&cell).is_some_and(|e| {
@@ -1126,16 +1157,16 @@ impl PeerWalStore {
         })
     }
 
-    /// Returns the sessions whose writer stream disconnected at least `min_age` ago without
-    /// dropping the replica and without being fenced by a replacement writer (candidates for
-    /// orphan self-drain; review #1550 #6508). A writer back since has another session.
+    /// The sessions whose writer's stream ended at least `min_age` ago without its replica
+    /// dropped. A writer back since has another session. The replica of one may be fenced: what
+    /// fenced it drops it once done, but may die first, or its `Drop` be lost, which nothing sends
+    /// again (rule `sweep_fenced`, board 20059).
     pub fn orphaned_since(&self, min_age: Duration) -> Vec<ReplicaSession> {
         let now = Instant::now();
         let cells = self.lock_cells();
         let mut out = Vec::new();
         for (&cell, entry) in &*cells {
             if let Some(active) = &entry.active
-                && entry.promised_epoch <= active.writer_epoch
                 && !active.stream_connected
                 && active
                     .disconnected_at
@@ -1153,11 +1184,17 @@ impl PeerWalStore {
         }
     }
 
-    /// The disk with the most room for a new replica; none, if none has any.
+    /// The disk with the most room for a new replica among disks accepting new cells (`Online` and
+    /// `ReadWrite`); none, if none qualifies (board 20443).
     fn pick_disk(&self) -> Result<usize, PeerWalError> {
-        let rooms = self.disks.iter().map(|disk| disk.host_disk.spare_for_new_backup());
-        let most = rooms.enumerate().filter(|&(_, room)| room > 0);
-        let most = most.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
+        let rooms = self.disks.iter().enumerate().filter_map(|(idx, disk)| {
+            if !disk.host_disk.accepts_new_cells() {
+                return None;
+            }
+            let room = disk.host_disk.spare_for_new_backup();
+            (room > 0).then_some((idx, room))
+        });
+        let most = rooms.max_by_key(|&(idx, room)| (room, std::cmp::Reverse(idx)));
         most.map(|(idx, _)| idx).ok_or(PeerWalError::ResourceExhausted)
     }
 }
@@ -1680,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn orphaned_since_skips_fenced_replica() {
+    fn a_fenced_replica_is_an_orphan_whose_cell_is_not_to_be_taken() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
@@ -1698,11 +1735,13 @@ mod tests {
             let orphans = store.orphaned_since(Duration::ZERO);
             assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
 
-            // Once a replacement writer fences at epoch 2, the orphan drainer must skip this
-            // replica so it never fences the recovering taker (review #1550 #6508).
+            // Once a replacement writer fences at epoch 2, the orphan drainer must not take the
+            // cell from it (review #1550 #6508), but still sees to the replica, which that writer
+            // may never drop (board 20059).
             read(&store, cell, 2).await;
             assert!(!store.is_disconnected(cell, 1));
-            assert!(store.orphaned_since(Duration::ZERO).is_empty());
+            let orphans = store.orphaned_since(Duration::ZERO);
+            assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
         });
     }
 
@@ -1743,5 +1782,77 @@ mod tests {
             let expected: Vec<_> = kept.into_iter().chain([sample_record(2, 1)]).collect();
             assert_eq!(held, expected, "dropped: {dropped}");
         }
+    }
+
+    #[tokio::test]
+    async fn pick_disk_and_append_honor_disk_health_and_placement() {
+        use bucket_cell::host_disk::{DiskHealthState, DiskPlacement, Sample};
+
+        let tmp0 = tempfile::tempdir().unwrap();
+        let tmp1 = tempfile::tempdir().unwrap();
+        // Use distinct in-memory HostDisks so disk0 and disk1 have independent health/placement
+        // even when both tempdirs share the same host filesystem.
+        let hd0 = HostDisk::in_memory(|| Sample { size: 4 << 30, free: 4 << 30, used: 0 });
+        let hd1 = HostDisk::in_memory(|| Sample { size: 4 << 30, free: 4 << 30, used: 0 });
+        // Give disk0 more room so healthy placement would prefer disk0 over disk1.
+        hd0.set_cap(Some(2 << 30));
+        hd1.set_cap(Some(1 << 30));
+        let store = PeerWalStore::open(
+            vec![
+                PeerWalDisk { root: tmp0.path().to_path_buf(), host_disk: Arc::clone(&hd0) },
+                PeerWalDisk { root: tmp1.path().to_path_buf(), host_disk: Arc::clone(&hd1) },
+            ],
+            MAX_RECOVERY_BYTES,
+        )
+        .await
+        .unwrap();
+
+        let has_replicas = |root: &Path| {
+            std::fs::read_dir(root.join(PEER_WAL_SUBDIR))
+                .ok()
+                .and_then(|mut entries| entries.next())
+                .is_some()
+        };
+
+        // 1. Offline disk0: new replica must land on healthy disk1.
+        while hd0.record_sample_error() != DiskHealthState::Offline {}
+        let c1 = CellId { tenant: 9, id: 1 };
+        let s1 = store.open_replica(c1, 1, 0).await.unwrap();
+        store.append(&s1, &sample_record(1, 0)).await.unwrap();
+        assert!(!has_replicas(tmp0.path()));
+        assert!(has_replicas(tmp1.path()));
+
+        // 2. Draining disk0: still skipped for new replicas.
+        hd0.record_sample_ok();
+        hd0.set_placement(DiskPlacement::Drain);
+        let c2 = CellId { tenant: 9, id: 2 };
+        let s2 = store.open_replica(c2, 1, 0).await.unwrap();
+        store.append(&s2, &sample_record(1, 0)).await.unwrap();
+        assert!(!has_replicas(tmp0.path()));
+
+        // 3. ReadOnly disk0: skipped for new replicas; both ReadOnly refuses open_replica.
+        hd0.set_placement(DiskPlacement::ReadOnly);
+        hd1.set_placement(DiskPlacement::ReadOnly);
+        let c3 = CellId { tenant: 9, id: 3 };
+        assert_eq!(
+            store.open_replica(c3, 1, 0).await.unwrap_err(),
+            PeerWalError::ResourceExhausted
+        );
+
+        // 4. Existing replica on a disk turned ReadOnly refuses further appends.
+        assert_eq!(
+            store.append(&s1, &sample_record(2, 0)).await,
+            Err(PeerWalError::ResourceExhausted)
+        );
+
+        // 5. Existing replica on a draining disk continues accepting appends while healthy,
+        //    and refuses appends once the disk goes Offline.
+        hd1.set_placement(DiskPlacement::Drain);
+        store.append(&s1, &sample_record(2, 0)).await.unwrap();
+        while hd1.record_sample_error() != DiskHealthState::Offline {}
+        assert_eq!(
+            store.append(&s1, &sample_record(3, 0)).await,
+            Err(PeerWalError::ResourceExhausted)
+        );
     }
 }

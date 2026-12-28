@@ -9,8 +9,9 @@ fn validate_file_request_rejects_reserved_names_escapes_and_oversized_files() {
     let staged = Path::new("/tmp/staged");
     for bad in [
         MigrateFileRequest { path: "store.deleted".into(), ..Default::default() },
-        MigrateFileRequest { path: "migrating".into(), ..Default::default() },
-        MigrateFileRequest { path: "migrating.new".into(), ..Default::default() },
+        MigrateFileRequest { path: "unmade".into(), ..Default::default() },
+        MigrateFileRequest { path: "offered".into(), ..Default::default() },
+        MigrateFileRequest { path: "staged".into(), ..Default::default() },
         MigrateFileRequest { path: "../escape".into(), ..Default::default() },
         MigrateFileRequest { path: "/abs".into(), ..Default::default() },
         MigrateFileRequest { path: "logs/".into(), len: 1, ..Default::default() },

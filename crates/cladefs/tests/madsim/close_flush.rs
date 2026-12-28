@@ -38,6 +38,8 @@ struct Scene {
     roots: Vec<PathBuf>,
     manager: madsim::runtime::NodeHandle,
     child: u64,
+    /// The cell's directory on the first host.
+    directory: PathBuf,
 }
 
 impl Scene {
@@ -45,6 +47,7 @@ impl Scene {
     async fn new() -> Self {
         let mut scene = Self::without_a_cell().await;
         (_, scene.child) = fork_ephemeral(&scene.nodes[0], &scene.manager).await.unwrap();
+        scene.directory = scene.directories(1).await.remove(0);
         scene
     }
 
@@ -63,6 +66,7 @@ impl Scene {
             cell
         };
         scene.child = scene.nodes[0].spawn(making).await.unwrap();
+        scene.directory = scene.directories(1).await.remove(0);
         scene.sync().await.unwrap();
         scene
     }
@@ -80,37 +84,39 @@ impl Scene {
             }
         }
         let manager = manager();
-        Self { bucket: bucket_faults, nodes, roots, manager, child: 0 }
+        let directory = PathBuf::new();
+        Self { bucket: bucket_faults, nodes, roots, manager, child: 0, directory }
     }
 
     fn cell(&self) -> cladefs::CellId {
         cladefs::CellId { tenant: 0, id: self.child }
     }
 
-    /// The cell's directory on host `host` (from 1).
-    fn directory(&self, host: usize) -> PathBuf {
-        self.roots[host - 1]
-            .join("cells")
-            .join(base32_id::Padded(0).to_string())
-            .join(base32_id::Padded(self.child).to_string())
+    /// The cell's directories on host `host` (from 1).
+    async fn directories(&self, host: usize) -> Vec<PathBuf> {
+        let dirs = cell_dirs(&self.nodes[host - 1], &self.roots[host - 1]).await;
+        dirs.into_iter().filter_map(|(cell, dir)| (cell == self.child).then_some(dir)).collect()
     }
 
+    /// Whether host `host` has a directory of the cell, one staged for a hand-over aside.
     async fn has_directory(&self, host: usize) -> bool {
-        let directory = self.directory(host);
-        self.nodes[host - 1]
-            .spawn(async move { host_fs::may_block(|| host_fs::exists(&directory).unwrap()) })
-            .await
-            .unwrap()
+        let directories = self.directories(host).await;
+        let looking = async move {
+            let staged =
+                |dir: &PathBuf| host_fs::exists(&dir.join(cladefs_core::cell_dir::STAGED)).unwrap();
+            host_fs::may_block(|| !directories.iter().all(staged))
+        };
+        self.nodes[host - 1].spawn(looking).await.unwrap()
     }
 
     /// The first host's disk fails every call on `name` in the cell's directory, until
     /// [`Self::disk_recovers_at`].
     fn disk_fails_at(&self, name: &str) {
-        host_fs::faults::kill_disk(self.nodes[0].id(), &self.directory(1).join(name));
+        host_fs::faults::kill_disk(self.nodes[0].id(), &self.directory.join(name));
     }
 
     fn disk_recovers_at(&self, name: &str) {
-        host_fs::faults::revive_disk(self.nodes[0].id(), &self.directory(1).join(name));
+        host_fs::faults::revive_disk(self.nodes[0].id(), &self.directory.join(name));
     }
 
     /// The first host's disk fails every call on the logs of the cell, which its flushes write,
@@ -121,7 +127,7 @@ impl Scene {
 
     /// [`Self::disk_fails`], full.
     fn disk_fills(&self) {
-        let logs = self.directory(1).join("logs");
+        let logs = self.directory.join("logs");
         host_fs::faults::fail_disk(self.nodes[0].id(), &logs, libc::ENOSPC);
     }
 
@@ -141,6 +147,28 @@ impl Scene {
         let memory = vm.goes();
         madsim::time::sleep(Duration::from_millis(20)).await;
         self.disk_recovers();
+        memory
+    }
+
+    /// The cell, on host 1, closes without the second of its VM's two commits, answered both, and
+    /// its directory stays: a drop has it close, its disk failing, and then fails itself, by a look
+    /// at the same disk ([`TOMBSTONE`], which nothing before it asks for).
+    async fn loses_commits(&self) -> Memory {
+        let mut vm = self.vm(1).await;
+        vm.write().await;
+        madsim::time::sleep(SETTLED).await;
+        self.disk_fails();
+        vm.write().await;
+        let memory = vm.goes();
+        madsim::time::sleep(SETTLED).await;
+        self.disk_fails_at(TOMBSTONE);
+        let request = DropCellRequest { tenant: 0, cell: self.child };
+        let dropping = async move { connect(1).await.drop_cell(request).await };
+        let dropped = promptly(self.manager.spawn(dropping)).await.unwrap().unwrap_err();
+        assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
+        self.disk_recovers_at(TOMBSTONE);
+        self.disk_recovers();
+        madsim::time::sleep(SETTLED).await;
         memory
     }
 
@@ -388,28 +416,13 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     scene.arrives_with(moving, &memory).await;
 }
 
-/// A drop has a cell whose disk fails close without its last commits, and then fails itself, by a
-/// look at the same disk ([`TOMBSTONE`], which nothing before it asks for). What is left of the
-/// cell is not the cell: its host refuses to move it, saying so, and keeps it. A VM opens it again
-/// as after a crash of its host, and then it moves.
+/// What is left of a cell that closed without commits it had answered for is not the cell: its host
+/// refuses to move it, saying so, and keeps it. A VM opens it again as after a crash of its host, and
+/// then it moves.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     let scene = Scene::new().await;
-    let mut vm = scene.vm(1).await;
-    vm.write().await;
-    madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    vm.write().await;
-    let memory = vm.goes();
-    madsim::time::sleep(SETTLED).await;
-    scene.disk_fails_at(TOMBSTONE);
-    let request = DropCellRequest { tenant: 0, cell: scene.child };
-    let dropping = async move { connect(1).await.drop_cell(request).await };
-    let dropped = promptly(scene.manager.spawn(dropping)).await.unwrap().unwrap_err();
-    assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
-    scene.disk_recovers_at(TOMBSTONE);
-    scene.disk_recovers();
-    madsim::time::sleep(SETTLED).await;
+    let memory = scene.loses_commits().await;
 
     // Neither its live copy nor the cell itself.
     let moving = scene.manager.spawn(allowed_to_move(1, 2, scene.child)).await.unwrap().unwrap();
@@ -426,6 +439,18 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     let mut left = vm.goes();
     left.0.extend(memory.0.into_iter().filter(|&(sequence, _)| sequence == 1));
     scene.arrives_with(moving, &left).await;
+}
+
+/// Nor is a host done whose cell closed so: its drain ends at once, nothing left to wait for, and
+/// fails for that cell alone. An ephemeral cell has no uploader whose commits left would say it.
+#[madsim::test]
+async fn a_drain_fails_for_a_cell_that_lost_commits() {
+    use cladefs::cladefsd::drain::Left;
+    let scene = Scene::new().await;
+    scene.loses_commits().await;
+    let draining = async { current_daemon().unwrap().drain(Duration::from_secs(60)).await };
+    let drained = promptly(scene.nodes[0].spawn(draining)).await.unwrap();
+    assert_eq!(drained, Err(Left { lost: 1, ..Left::default() }));
 }
 
 /// A VM process with the cell's block image attached, whose commits the daemon answers from a queue

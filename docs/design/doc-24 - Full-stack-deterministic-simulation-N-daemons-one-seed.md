@@ -209,7 +209,9 @@ Every host serves again.
 Every cell opens where the model has it, or is taken, on another host if its own crashed, and is read whole.
 A Peer WAL whose writer and backup are both lost must refuse the take; only then is the loss declared.
 Every persistent cell then syncs, and leaves no Peer WAL behind.
-No host keeps the staging directory of a making or a hand-over that failed.
+Every hand-over settles, its cells where their heads and its caller's answers have them, and an ephemeral cell can still move once more.
+Every host lost with its disk is decommissioned, which ends the heads of the ephemeral cells lost with it and of no other.
+No host keeps the directory of a making or a hand-over that failed.
 A cell the model can't decide (never told durable and its host lost, or a deletion that gave no answer) is counted by a milestone of its own, `final_cell_*`, not passed over.
 
 Some schedules then hold the collector to both its promises.
@@ -246,7 +248,7 @@ A failure fails the run unless `crates/cladefs/tests/madsim-known` lists its tes
 | Nightly, hotbed | 20,000 others; the fuzzer an hour a harness, its corpus carried over |
 
 The nightly sizes come from `scripts/hunt-scale.py`.
-`scripts/sim-coverage.sh` reports nightly which branches of the protocol code the seeds never took.
+`scripts/sim-coverage.sh` reports nightly which branches of the crates it builds the seeds never took, file by file.
 
 A kept seed is a regression test only of the code of its day: a change that adds one random draw sends it down another path.
 So a bug's test is the generator, oracle or BUGGIFY site that finds its class, with the seed on top.

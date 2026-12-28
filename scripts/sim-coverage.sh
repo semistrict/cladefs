@@ -9,8 +9,8 @@
 # OUT (default target/sim-coverage/WHICH):
 #
 #   coverage.json   llvm-cov's export, every file's regions, lines and branches
-#   branches.md     the protocol files' branch coverage, and each branch side no seed took
-#                   (scripts/coverage-branches.py)
+#   branches.md     the branch coverage of every file the simulation builds, and each branch
+#                   side no seed took (scripts/coverage-branches.py)
 #
 #   scripts/sim-coverage.sh madsim [OUT]   the unified full-stack simulation (crates/cladefs/tests/
 #                                          madsim.rs + tests/sim/), its rule searches aside, over
@@ -53,5 +53,5 @@ madsim)
     exit 2
     ;;
 esac
-"$root/scripts/coverage-branches.py" "$out/coverage.json" --simulation "$which" > "$out/branches.md"
+"$root/scripts/coverage-branches.py" "$out/coverage.json" --simulation > "$out/branches.md"
 echo "sim-coverage: $out/branches.md"

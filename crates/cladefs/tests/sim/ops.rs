@@ -61,16 +61,91 @@ pub enum StaleAsk {
     TakeBackOldToken,
 }
 
-/// Cell handover actions (`AllowCellPreCopy`, `PreCopyCellHandover`,
-/// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `AbortCellHandover`).
+/// Actions of a cell's handover, of either kind (`AllowCellPreCopy`, `PreCopyCellHandover`,
+/// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `FinishCellHandover`,
+/// `AbortCellHandover`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandoverAction {
     PreCopyAndCommit,
     PreCopyAndCancel,
+    /// Its caller goes away with the live copy made, and never ends it.
+    PreCopyAndLeave,
     CommitWithoutPreCopy,
     StartAndAbort,
-    /// Copied ahead, and neither handed over nor cancelled: the copy is left to its target.
-    PreCopyAndLeave,
+}
+
+/// What happens to a hand-over while it is under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum During {
+    Nothing,
+    /// The host loses power, its disk kept.
+    CrashSource,
+    CrashTarget,
+    /// The host is lost with its disk, another taking its place.
+    LoseSource,
+    LoseTarget,
+    /// The daemon dies alone, all it wrote kept, synced or not.
+    StopSource,
+    StopTarget,
+    /// The disk the cell is on, or is to be on, is gone until it is brought back.
+    SourceDiskOut,
+    TargetDiskOut,
+    CutPeers,
+    /// Its caller asks for its end.
+    Abort,
+    /// Its caller asks for it once more.
+    Again,
+    OpenOnSource,
+    OpenOnTarget,
+    DeleteOnSource,
+    /// Another call takes the persistent cell there, at the token that the move would give it.
+    TakeOnTarget,
+    /// An operator takes the target's host for lost, and then it is.
+    DecommissionTarget,
+}
+
+impl During {
+    pub const ALL: [Self; 17] = [
+        Self::Nothing,
+        Self::CrashSource,
+        Self::CrashTarget,
+        Self::LoseSource,
+        Self::LoseTarget,
+        Self::StopSource,
+        Self::StopTarget,
+        Self::SourceDiskOut,
+        Self::TargetDiskOut,
+        Self::CutPeers,
+        Self::Abort,
+        Self::Again,
+        Self::OpenOnSource,
+        Self::OpenOnTarget,
+        Self::DecommissionTarget,
+        Self::DeleteOnSource,
+        Self::TakeOnTarget,
+    ];
+
+    pub fn from_index(i: u8) -> Self {
+        Self::ALL[usize::from(i) % Self::ALL.len()]
+    }
+
+    /// Its place among [`Self::ALL`], for [`Self::from_index`].
+    pub fn index(self) -> u8 {
+        Self::ALL.iter().position(|&during| during == self).expect("every one is among them") as u8
+    }
+}
+
+/// How a hand-over goes beside other steps: `during` comes a while `after` it was asked for, and
+/// it is left under way. [`Beside::WAIT`], and its answer is waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Beside {
+    pub after: u8,
+    pub during: During,
+}
+
+impl Beside {
+    pub const WAIT: Self = Self { after: 0, during: During::Nothing };
+    pub const UNDER_WAY: Self = Self { after: 1, during: During::Nothing };
 }
 
 /// Governor pressure / limit actions (`SetMemoryLimit`, `SetMemoryWeight`, `SetTenantInFlight`,
@@ -92,6 +167,10 @@ pub enum DiskGovAction {
     SetReadWrite,
     CapAndClear,
 }
+
+/// Of an [`Op::SetPeers`]'s mask, past any host's bit: the host is given its peers by their names,
+/// which they don't know themselves by.
+pub const PEERS_BY_NAME: u8 = 1 << 7;
 
 /// One step of a unified distributed simulation schedule.
 ///
@@ -209,11 +288,15 @@ pub enum Op {
         inc_idx: u8,
     },
 
-    // --- Cell handover, of either kind (pre-copy / quiesce / receive / abort) ---
+    // --- Handover of a cell of either kind (pre-copy / quiesce / receive / finish / abort) ---
     HandoverCell {
         cell_idx: u8,
         target_host: u8,
         action: HandoverAction,
+        /// Whether the host's other cells of the tenant go at the same time, of either kind, by a
+        /// plan each.
+        with_others: bool,
+        beside: Beside,
     },
 
     // --- Peer WAL & cluster control ---
@@ -226,6 +309,7 @@ pub enum Op {
     },
     SetPeers {
         host: u8,
+        /// A bit for each host it is given for a peer, and [`PEERS_BY_NAME`].
         peer_mask: u8,
     },
     DiskGovernance {
@@ -299,11 +383,16 @@ pub enum Op {
     },
     /// An operator's `cladefsctl ratchet` to this build's storage version, hosts serving.
     RatchetBucket,
+    /// The disk that has the cell goes out from under its guest, until it is brought back: what the
+    /// guest commits next is answered from memory, and its close can't make it local.
+    TakeDiskOut {
+        cell_idx: u8,
+    },
 }
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 46;
+    pub const VARIANT_COUNT: usize = 47;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -354,6 +443,7 @@ impl Op {
             Self::DiskFault { .. } => 43,
             Self::AdvanceTime { .. } => 44,
             Self::RatchetBucket => 45,
+            Self::TakeDiskOut { .. } => 46,
         }
     }
 
@@ -406,6 +496,7 @@ impl Op {
             Self::DiskFault { .. } => "DiskFault",
             Self::AdvanceTime { .. } => "AdvanceTime",
             Self::RatchetBucket => "RatchetBucket",
+            Self::TakeDiskOut { .. } => "TakeDiskOut",
         }
     }
 }

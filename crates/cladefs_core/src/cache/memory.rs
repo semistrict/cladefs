@@ -51,7 +51,6 @@ pub(super) const RETRY_MOST: std::time::Duration = std::time::Duration::from_mil
 /// full and room may still return (board 5662, board 11703).
 pub(super) async fn alloc_with_retry(
     slabs: &Arc<slabs::HostSlabs>,
-    total_is_the_hosts: impl Fn() -> bool,
     arena: ArenaId,
     pages: u64,
 ) -> Result<PartSlab, slabs::NoMemory> {
@@ -59,18 +58,17 @@ pub(super) async fn alloc_with_retry(
     let alloc = |(slabs, arena, pages): &(Arc<slabs::HostSlabs>, ArenaId, u64), wait| {
         slabs.alloc(*arena, *pages, wait)
     };
-    with_memory(slabs, total_is_the_hosts, arena, asked, alloc).await.0
+    with_memory(slabs, arena, asked, alloc).await.0
 }
 
 /// cladefs: populates `slab`, placed, of `arena` (board 14629), as [`alloc_with_retry`]
 /// allocates: what it came to, and the slab.
 pub(super) async fn populate_with_retry(
     slabs: &Arc<slabs::HostSlabs>,
-    total_is_the_hosts: impl Fn() -> bool,
     arena: ArenaId,
     slab: PartSlab,
 ) -> (Result<(), slabs::NoMemory>, PartSlab) {
-    with_memory(slabs, total_is_the_hosts, arena, slab, |slab, wait| slab.populate(wait)).await
+    with_memory(slabs, arena, slab, |slab, wait| slab.populate(wait)).await
 }
 
 /// cladefs: what an allocation of `arena`'s memory goes through: `attempt` on `held`, without
@@ -79,7 +77,6 @@ pub(super) async fn populate_with_retry(
 /// board 11703). What it came to, and `held` back.
 pub(super) async fn with_memory<H: Send + 'static, T: Send + 'static>(
     slabs: &Arc<slabs::HostSlabs>,
-    total_is_the_hosts: impl Fn() -> bool,
     arena: ArenaId,
     // Moved into a blocking task and back, but where it waits on the thread it is on.
     #[cfg_attr(any(madsim, feature = "shuttle"), allow(unused_mut))] mut held: H,
@@ -87,6 +84,8 @@ pub(super) async fn with_memory<H: Send + 'static, T: Send + 'static>(
 ) -> (Result<T, slabs::NoMemory>, H) {
     let mut pause = RETRY_FIRST;
     loop {
+        // Before it tries: a cap raised since then may have room, though it grows no more.
+        let raises = slabs.total_cap_raises();
         let tried = match attempt(&held, slabs::Wait::No) {
             Ok(done) => Ok(done),
             Err(slabs::NoMemory) => {
@@ -112,7 +111,7 @@ pub(super) async fn with_memory<H: Send + 'static, T: Send + 'static>(
         };
         match tried {
             Ok(done) => return (Ok(done), held),
-            Err(slabs::NoMemory) if slabs.room_may_come(arena) && total_is_the_hosts() => {
+            Err(slabs::NoMemory) if slabs.room_may_come(arena, raises) => {
                 waiting_for_memory();
                 #[cfg(not(feature = "shuttle"))]
                 {
@@ -190,5 +189,53 @@ pub(super) fn spawn_page_in(
     #[cfg(not(feature = "shuttle"))]
     if let Some(cache) = cache.upgrade() {
         drop(cache.pager().spawn(page_in));
+    }
+}
+
+/// A cap raised to the most it comes to as an allocation fails under it: the page-in, hearing of the
+/// failure only once the cap grows no more, tries again, as there is room now, whether it began
+/// under the lower cap or the cap fell and rose again as it tried; and at that cap, full, it fails
+/// rather than wait for good (reviews 1844 and 1846).
+#[cfg(all(test, not(madsim), not(feature = "shuttle")))]
+#[tokio::test]
+async fn an_allocation_failing_as_the_cap_is_raised_is_tried_again() {
+    use std::sync::atomic::AtomicBool;
+
+    const LOW: u64 = slabs::SLAB;
+    const MOST: u64 = 2 * slabs::SLAB;
+
+    /// An allocation of a slab, as the governor looks at the host's memory around it.
+    struct Governed {
+        slabs: Arc<slabs::HostSlabs>,
+        arena: ArenaId,
+        /// Whether a look lowers the cap as the first try begins.
+        dips: AtomicBool,
+    }
+    fn a_slab(governed: &Governed, wait: slabs::Wait) -> Result<PartSlab, slabs::NoMemory> {
+        let Governed { slabs, arena, dips } = governed;
+        if dips.swap(false, Ordering::Relaxed) {
+            slabs.set_total_cap(Some(LOW), true);
+        }
+        let got = slabs.alloc(*arena, slabs::SLAB / slabs::page_size(), slabs::Wait::No);
+        if got.is_err() && wait == slabs::Wait::Yes {
+            // A look between the failure and the page-in's hearing of it.
+            slabs.set_total_cap(Some(MOST), false);
+        }
+        got
+    }
+    for dips in [false, true] {
+        let host = crate::Host::new();
+        let slabs = host.slabs();
+        let arena = slabs.create_arena().unwrap();
+        match dips {
+            false => slabs.set_total_cap(Some(LOW), true),
+            true => slabs.set_total_cap(Some(MOST), false),
+        }
+        let governed =
+            |dips: bool| Governed { slabs: slabs.clone(), arena, dips: AtomicBool::new(dips) };
+        let _first = a_slab(&governed(false), slabs::Wait::No).unwrap();
+        let second = with_memory(slabs, arena, governed(dips), a_slab).await.0;
+        let _second = second.unwrap_or_else(|_| panic!("the raised cap has room (dips: {dips})"));
+        assert!(with_memory(slabs, arena, governed(false), a_slab).await.0.is_err(), "full");
     }
 }

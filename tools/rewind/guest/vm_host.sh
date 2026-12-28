@@ -23,6 +23,10 @@ fail() {
     exit 1
 }
 
+# What the daemon's memory governor leaves free of the node's memory: by default half, which its VMs
+# and its bucket's directory would have it take from its caches.
+DAEMON_HEADROOM_BYTES="${DAEMON_HEADROOM_BYTES:-16777216}"
+
 mkdir -p /run/cladefsd /run/vm /data/cells /data/bucket /tmp/logs
 [ -c /dev/kvm ] || fail vm_host "this node has no /dev/kvm: is nested_kvm on?"
 cat > /tmp/cladefsd.toml <<TOML
@@ -36,6 +40,7 @@ url = "file:///data/bucket"
 
 [memory]
 bytes = "${DAEMON_MEM_BYTES:-67108864}"
+headroom = "${DAEMON_HEADROOM_BYTES}"
 
 [disk]
 cache_cap = "8388608"

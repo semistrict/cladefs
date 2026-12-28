@@ -19,11 +19,13 @@
 #
 # The tests run workerd's cluster suite with each instance's objects' databases in SQLite cells of a
 # cladefsd of its own (CLUSTER_CELLS_CLADEFSD), through the extension (CLUSTER_CELLS_EXTENSION),
-# both this build's: the library must be the daemon's build, as their wire is not frozen.
+# both this build's test variants: the library must be the daemon's build, as their wire is not
+# frozen, and a test's sandbox has none of what the daemon's memory governor needs of a host.
 #
 # The density benchmark (vendor/workerd's tests/cluster/density.mjs, whose header lists its
 # OPTIONS) measures how many Durable Objects one workerd holds live at once, and what each costs,
-# in workerd's default storage and on cells, with descriptors raised to the hard limit.
+# in workerd's default storage and on cells, with descriptors raised to the hard limit. Its daemon is
+# as it ships, so the host is to be set up for it: `cladefsd --setup-host`, as root.
 set -euo pipefail
 
 root=${BUILD_WORKSPACE_DIRECTORY:?run it as: bazel run //tools/workerd[:test] [-- BAZEL_ARGS...]}

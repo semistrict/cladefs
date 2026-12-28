@@ -25,8 +25,7 @@
 //! 8. Reboot into a fresh reader VM on the same cell and verify EVERY byte of both files survived!
 //!
 //! On unpatched Linux 6.18.62, step 5's `fallocate` (and `ftruncate`) calls
-//! `ext4_break_layouts()` (XFS: `xfs_break_layouts(..., BREAK_UNMAP)`) -> `dax_break_layout()` -> `dax_delete_mapping_range()`
-//! without flushing dirty DAX entries first, erasing `PAGECACHE_TAG_DIRTY` from `i_pages` so
+//! `ext4_break_layouts()` -> `dax_break_layout()` -> `dax_delete_mapping_range()` without flushing dirty DAX entries first, erasing `PAGECACHE_TAG_DIRTY` from `i_pages` so
 //! `fsync`/`sync`/`umount` never invoke `vext_dax_flush` for `[0x1000, 0x3E00000)` — leaving
 //! `[0x1000, 0x3E00000)` all zeros after reboot while `[0, 0x1000)`, `[0x3E00000, 0x3E4D7D8)`, and
 //! `[0x3E4D7D8, 0x45E4FFA)` stay intact.
@@ -123,7 +122,6 @@ RUN apk add --no-cache e2fsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{MNT, mkfs, mount_dax, umount, wait_for_disk};
     use crate::guest_dax::is_dax;
     use nix::libc;
@@ -401,8 +399,8 @@ mod guest {
             let role = std::env::var(ROLE).expect("role env");
             match role.as_str() {
                 "write" => {
-                    mkfs(FsKind::Ext4);
-                    mount_dax(FsKind::Ext4);
+                    mkfs();
+                    mount_dax();
 
                     write_go_linker_pattern();
                     assert!(is_dax(GO_BIN), "GO_BIN is not DAX");
@@ -422,7 +420,7 @@ mod guest {
                     crate::guest_init::say_out("WRITE_OK");
                 }
                 "verify" => {
-                    mount_dax(FsKind::Ext4);
+                    mount_dax();
                     assert!(is_dax(GO_BIN), "GO_BIN is not DAX on verify");
                     assert!(is_dax(TRUNC_BIN), "TRUNC_BIN is not DAX on verify");
                     summarize_and_check(GO_BIN, FINAL_FILE_LEN, 1, "post-clean-umount-reboot");

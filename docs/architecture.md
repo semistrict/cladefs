@@ -7,7 +7,7 @@ See the [glossary](glossary.md) for terminology, the [code guide](code.md) for s
 ## How it fits together
 
 ```text
-Linux guest     XFS or ext4 on /dev/vextN
+Linux guest     ext4 on /dev/vextN
                 virtio_extent driver, F_DISK
                        │
                 disk bytes in a DAX window, requests over vsock
@@ -145,6 +145,6 @@ The daemon records its incarnation in `[disk].ephemeral_journal`.
 `DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
 
 For a live hand-over, the target copies segments while the guest runs.
-The source releases the cell before the target takes it.
-The [ephemeral model](../crates/spec_models/src/ephemeral.rs) checks this ordering.
+Then the source closes the cell and offers it, the target stages a whole copy of it, synced, and moves the cell with one conditional write of its record, which names the host and the one local directory (`<CELL>.<COPY>`) that is the cell.
+The [hand-over model](../crates/spec_models/src/handover.rs) checks this against crashes, power losses, late writes, aborts and decommissioned hosts, and the [VM move model](../crates/spec_models/src/vm_move.rs) what a manager does with several cells.
 See [ephemeral migration](operating.md#ephemeral-cells-suspendresume-and-peer-migration) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).

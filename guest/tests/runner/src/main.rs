@@ -820,16 +820,16 @@ fn outcome_json(result: &TestResult, run: &serde_json::Value, repeat: u32) -> se
     })
 }
 
-/// cladefs: the command that runs `case` again on a host as it ran (scripts/test-host.sh), its
+/// cladefs: the command that runs `case` again on a host as it ran (scripts/test-e2e.sh), its
 /// knobs `knobs`.
 fn replay(case: &str, knobs: &BTreeMap<String, String>) -> String {
-    let mut words =
-        vec!["CLADEFS_WORKSPACE_TESTS=0".to_owned(), format!("CLADEFS_E2E_TEST={case}")];
     let others = knobs.iter().filter(|(name, _)| {
         !["CLADEFS_WORKSPACE_TESTS", "CLADEFS_E2E_TEST"].contains(&name.as_str())
     });
-    words.extend(others.map(|(name, value)| format!("{name}={}", shell_word(value))));
-    words.push("scripts/test-host.sh".to_owned());
+    let mut words: Vec<String> =
+        others.map(|(name, value)| format!("{name}={}", shell_word(value))).collect();
+    words.push("scripts/test-e2e.sh".to_owned());
+    words.push(shell_word(case));
     words.join(" ")
 }
 
@@ -1233,9 +1233,8 @@ mod tests {
                 "took_secs": 41.5,
                 "limit_secs": 180,
                 "commit": "abc123",
-                "replay": "CLADEFS_WORKSPACE_TESTS=0 CLADEFS_E2E_TEST=fxfs-guest-checks-dax \
-                    CLADEFS_E2E_REPEATS=5 CLADEFS_GUEST_CMDLINE='cladefs.dax_fail_maps=1 quiet' \
-                    CLADEFS_SEED=77 scripts/test-host.sh",
+                "replay": "CLADEFS_E2E_REPEATS=5 CLADEFS_GUEST_CMDLINE='cladefs.dax_fail_maps=1 quiet' \
+                    CLADEFS_SEED=77 scripts/test-e2e.sh fxfs-guest-checks-dax",
                 "knobs": {
                     "CLADEFS_E2E_REPEATS": "5",
                     "CLADEFS_E2E_TEST": "--tag dax-gate",
@@ -1311,9 +1310,6 @@ mod tests {
                 &serde_json::Value::Null
             )
         );
-        assert_eq!(
-            outcome["replay"],
-            "CLADEFS_WORKSPACE_TESTS=0 CLADEFS_E2E_TEST=runner-deadlock scripts/test-host.sh"
-        );
+        assert_eq!(outcome["replay"], "scripts/test-e2e.sh runner-deadlock");
     }
 }

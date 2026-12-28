@@ -27,8 +27,8 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - Rust PRs run one warm Bazel `unit` job (remaining tests, FUSE and RPC latency excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + the VM tests (`guest/tests`) + shuttle/loom +
   strict libmachine + madsim; PRs that change only the VM tests run it too), one
-  Bazel `madsim` job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base`, no rule
-  searches), `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
+  Bazel `madsim` job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base` and the
+  corpus once, no rule searches), `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
   firecracker-lock, Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
@@ -54,8 +54,11 @@ TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 # Board 17858: Bazel's exclusive tag serializes test actions but leaves the
 # measurement in the same VM after the whole suite and its disk traffic.
 LATENCY_TARGET = "//crates/cladefs:latency_budget_test"
+# The guest tests' host half, which the suite builds but doesn't run. It calls cladefsd's control
+# API: a pull request that changes only that API runs no job `guest`, and broke it unseen (#447).
+GUEST_CASES_TARGET = "//guest/tests/test_cases:test_cases_host"
 # One Bazel invocation shares dependency builds and saves one workspace archive.
-SUITE_TARGETS = f"//crates/... -{LATENCY_TARGET}"
+SUITE_TARGETS = f"//crates/... {GUEST_CASES_TARGET} -{LATENCY_TARGET}"
 
 # Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
@@ -111,7 +114,8 @@ PATTERNS = {
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
-        r"^(workers/|crates/gc_wasm/|tools/bazel/(wasm\.bzl|run_worker_check\.sh)$|"
+        # A storage version raised in crates/formats changes which buckets the collector takes.
+        r"^(workers/|crates/(gc_wasm|formats)/|tools/bazel/(wasm\.bzl|run_worker_check\.sh)$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "cocci": re.compile(
@@ -281,11 +285,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         ))
 
     if want("guest"):
-        linux.append(linux_entry(
-            "guest",
-            "guest",
-            packages="xfsprogs",
-        ))
+        linux.append(linux_entry("guest", "guest"))
 
     if want("go"):
         linux.append(linux_entry("go", "go"))

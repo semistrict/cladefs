@@ -30,7 +30,7 @@ tempfile = "3.27.0"
 # The cladefs repository whose guest tests these are.
 cladefs = { path = "../../../crates/cladefs", optional = true, features = ["testing"] }
 futures = { version = "0.3.34", optional = true }
-# cladefs's extent store, whose directory the crash test takes before it copies it (TASK-129).
+# cladefs's extent store, which says what of a cell's directory is in the clear.
 local_cell = { path = "../../../crates/local_cell", optional = true }
 # cladefs's frames, whose trailers say whether a run's objects are encrypted (TASK-411.15).
 extent_frame = { path = "../../../crates/extent_frame", optional = true }
@@ -43,6 +43,6 @@ tokio = { version = "1", optional = true, features = ["rt", "time", "net", "sync
 # How a disk's ext4 is laid out, the importer's and the cases' guests'.
 ext4_layout = { path = "../../../crates/ext4_layout" }
 # cladefs's SQLite workloads (sqlite-ext4-dax-disk), which the host runs through the SQLite extension
-# it loads, and the guest on XFS: one SQLite, rusqlite's bundled, on both.
+# it loads, and the guest on ext4: one SQLite, rusqlite's bundled, on both.
 sqlite_workloads = { path = "../../../crates/sqlite_workloads" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }

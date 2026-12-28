@@ -9,6 +9,7 @@ use super::proto::*;
 use super::status::{bounded, bucket_status, saying, status};
 use crate::cells;
 use crate::storage;
+use bucket_cell::head::handover::Offer;
 use cladefs_core::Errno;
 use std::collections::{BTreeMap, BTreeSet};
 use tonic::{Request, Response, Status};
@@ -169,8 +170,10 @@ impl Control {
         request: Request<StartCellHandoverRequest>,
     ) -> Result<Response<StartCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let digest = crate::migration::handover::start(&self.daemon, req.plan).await?;
-        Ok(Response::new(StartCellHandoverResponse { digests: vec![digest] }))
+        let (digest, Offer { copy, swaps }) =
+            crate::migration::handover::start(&self.daemon, req.plan).await?;
+        let (digests, offers) = (vec![digest.to_vec()], vec![CellOffer { copy, swaps }]);
+        Ok(Response::new(StartCellHandoverResponse { digests, offers }))
     }
 
     pub(super) async fn receive_cell_handover_rpc(
@@ -178,10 +181,25 @@ impl Control {
         request: Request<ReceiveCellHandoverRequest>,
     ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let (transferred_bytes, reused_bytes) =
-            crate::migration::handover::receive(&self.daemon, req.plan, req.peer, req.digests)
-                .await?;
+        let offers = req.offers.into_iter();
+        let offers = offers.map(|CellOffer { copy, swaps }| Offer { copy, swaps }).collect();
+        let (transferred_bytes, reused_bytes) = crate::migration::handover::receive(
+            &self.daemon,
+            req.plan,
+            req.peer,
+            req.digests,
+            offers,
+        )
+        .await?;
         Ok(Response::new(ReceiveCellHandoverResponse { transferred_bytes, reused_bytes }))
+    }
+
+    pub(super) async fn finish_cell_handover_rpc(
+        &self,
+        request: Request<FinishCellHandoverRequest>,
+    ) -> Result<Response<FinishCellHandoverResponse>, Status> {
+        crate::migration::handover::finish(&self.daemon, request.into_inner().plan).await?;
+        Ok(Response::new(FinishCellHandoverResponse {}))
     }
 
     pub(super) async fn abort_cell_handover_rpc(

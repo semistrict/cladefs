@@ -268,10 +268,10 @@ type MachineSpec struct {
 	Boot *Boot `protobuf:"bytes,3,opt,name=boot,proto3" json:"boot,omitempty"`
 	// Its network: none (no network card at all) if absent.
 	Network *Network `protobuf:"bytes,4,opt,name=network,proto3" json:"network,omitempty"`
-	// The `Kind::Disk` cell holding its XFS root filesystem, a cell of machined's embedded cladefs
+	// The `Kind::Disk` cell holding its ext4 root filesystem, a cell of machined's embedded cladefs
 	// daemon (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and
 	// ForkCell make one), attached as the machine's `F_DISK` extent store device tagged "root": its
-	// kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always
+	// kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always
 	// rw rootwait`, put before `boot.command_line`). Required: every machine boots from a cell. One
 	// machine at a time has a cell open: a second start of one on it fails.
 	Root *Cell `protobuf:"bytes,5,opt,name=root,proto3" json:"root,omitempty"`
@@ -283,7 +283,7 @@ type MachineSpec struct {
 	// and value at most 256 bytes.
 	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// The size of its root's DAX window, a multiple of 2 MiB subject to the combined Linux limit
-	// in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` XFS root
+	// in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` ext4 root
 	// block device (`/dev/vext0`) from the daemon's extent cache, shared by every machine on the
 	// host: 0 infers the window from the root cell's capacity on Linux and selects the default
 	// 64 GiB sparse window reservation on macOS; any non-zero value must be at least the root disk's
@@ -327,9 +327,16 @@ type MachineSpec struct {
 	// `/sys/block/vextN/tag` and `/sys/block/vextN/device/tag`). At most 8 extra disks per machine.
 	// Each cell must belong to the same tenant as `root` and must not duplicate `root` or another
 	// extra disk.
-	ExtraDisks    []*ExtraDisk `protobuf:"bytes,13,rep,name=extra_disks,json=extraDisks,proto3" json:"extra_disks,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ExtraDisks []*ExtraDisk `protobuf:"bytes,13,rep,name=extra_disks,json=extraDisks,proto3" json:"extra_disks,omitempty"`
+	// Stops the host's KVM from exiting at the machine's PAUSEs (Linux x86_64 only, and only with
+	// `nested_virtualization`). On AMD, KVM before Linux 7.1 otherwise tunes how many PAUSEs pass
+	// without an exit in a guest of the machine's too, whose own hypervisor may have asked for an
+	// exit at each: a nested guest that counts them, as a deterministic simulator does, needs this.
+	// The cost falls on a machine of several vCPUs on a busy host: KVM no longer runs another vCPU
+	// where one spins on a lock whose holder is not running.
+	DisablePauseExits bool `protobuf:"varint,14,opt,name=disable_pause_exits,json=disablePauseExits,proto3" json:"disable_pause_exits,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *MachineSpec) Reset() {
@@ -451,6 +458,13 @@ func (x *MachineSpec) GetExtraDisks() []*ExtraDisk {
 		return x.ExtraDisks
 	}
 	return nil
+}
+
+func (x *MachineSpec) GetDisablePauseExits() bool {
+	if x != nil {
+		return x.DisablePauseExits
+	}
+	return false
 }
 
 // A secondary `Kind::Disk` cell attached to a machine alongside `MachineSpec.root` (`/dev/vext0`).
@@ -2348,7 +2362,7 @@ var File_machined_v1_machined_proto protoreflect.FileDescriptor
 
 const file_machined_v1_machined_proto_rawDesc = "" +
 	"\n" +
-	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xfd\x04\n" +
+	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xad\x05\n" +
 	"\vMachineSpec\x12\x14\n" +
 	"\x05vcpus\x18\x01 \x01(\rR\x05vcpus\x12!\n" +
 	"\fmemory_bytes\x18\x02 \x01(\x04R\vmemoryBytes\x12%\n" +
@@ -2364,7 +2378,8 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\x15memory_backend_socket\x18\v \x01(\tR\x13memoryBackendSocket\x12!\n" +
 	"\fcpu_template\x18\f \x01(\tR\vcpuTemplate\x127\n" +
 	"\vextra_disks\x18\r \x03(\v2\x16.machined.v1.ExtraDiskR\n" +
-	"extraDisks\x1a9\n" +
+	"extraDisks\x12.\n" +
+	"\x13disable_pause_exits\x18\x0e \x01(\bR\x11disablePauseExits\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8b\x01\n" +

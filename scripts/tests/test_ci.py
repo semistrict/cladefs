@@ -39,10 +39,10 @@ UBUNTU_COM = ["azure.archive.ubuntu.com", "archive.ubuntu.com", "security.ubuntu
 FALLBACKS = ["mirrors.edge.kernel.org", "mirrors.mit.edu"]
 TEST_SH = ROOT / "scripts" / "test.sh"
 # The packages only some parts' tests run, and the parts: Coccinelle's spatch, which the scripts'
-# tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; libclang, which the
+# tests run (test_cocci_guest.py); libclang, which the
 # VMM's build needs (userfaultfd-sys's bindgen); elfutils/sqlite3 for workspace/unit/worker. lld,
 # which every Bazel Linux job's exec links need, is ./.github/actions/bazel's alone.
-OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "libclang-dev": {"firecracker"}}
+OWN = {"coccinelle": {"scripts"}, "libclang-dev": {"firecracker"}}
 
 
 def job():
@@ -191,7 +191,9 @@ class Ci(unittest.TestCase):
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
         self.assertTrue(linux_by_name["unit"]["skip_fuse"])
         latency = "//crates/cladefs:latency_budget_test"
-        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
+        # The guest cases compile on a PR that runs no guest job: they call the control API (#447).
+        guest_cases = "//guest/tests/test_cases:test_cases_host"
+        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... {guest_cases} -{latency}")
         self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
@@ -264,7 +266,8 @@ class Ci(unittest.TestCase):
         self.assertEqual(
             [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
              if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
-            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+            [("workspace", f"//crates/... {guest_cases} -{latency}", "workspace"),
+             ("RPC latency", latency, "latency")],
         )
         self.assertTrue(main_by_name["workspace"]["use_bazel"])
         self.assertFalse(main_by_name["workspace"]["skip_fuse"])
@@ -1724,3 +1727,7 @@ class BazelAction(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), ["--no-fail-fast", "--foo", "--bar"])
+
+
+if __name__ == "__main__":
+    unittest.main()

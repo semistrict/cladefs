@@ -9,7 +9,7 @@
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
-/// Where cgroup v2 is mounted, which governed mode requires (`super::governed_checks`).
+/// Where cgroup v2 is mounted, which the governor requires (`super::governed_checks`).
 pub const ROOT: &str = "/sys/fs/cgroup";
 
 /// The path of the cgroup `/proc/<pid>/cgroup` names (`0::/<path>`), the root's for `0::/`, as in

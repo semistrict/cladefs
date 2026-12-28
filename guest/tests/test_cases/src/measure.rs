@@ -325,7 +325,7 @@ mod host {
         /// The path of the vsock's Unix socket of the VM `name`, as [`Requests::new`] makes it:
         /// that of its port P is this with `_P` after it.
         pub fn uds_of(name: &str) -> PathBuf {
-            std::env::temp_dir().join(format!("cladefs-{}-{name}.vsock", std::process::id()))
+            crate::vm::Vm::own_socket(&format!("{name}.vsock"))
         }
 
         /// The path of the vsock's Unix socket, Firecracker's `uds_path`.
