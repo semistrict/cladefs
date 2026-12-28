@@ -80,12 +80,20 @@ fn malformed_arguments_are_rejected_before_startup() {
         "--faults", "--invalid"];
     refuses(s3, &bucket, 1, "unknown argument \"--invalid\"");
     let vm_crash = env!("CARGO_BIN_EXE_cladefs-vm-crash");
-    refuses(vm_crash, &["--invalid"], 1, "its role is host");
+    refuses(vm_crash, &["--invalid"], 1, "expected role 'host', 'host-round', or 'draw-seed'");
     refuses(vm_crash, &["host", "control.sock"], 1, "usage: cladefs-vm-crash host");
     #[rustfmt::skip]
     let host = ["host", "/run/cladefsd/control.sock", "/run/cladefsd/vms.sock", "/vm", "/run/vm",
-        "--rounds", "3", "--steps", "24", "--invalid"];
+        "--rounds", "3", "--steps", "24", "--vcpus", "2", "--daemon-log", "/tmp/logs/cladefsd.log",
+        "--invalid"];
     refuses(vm_crash, &host, 1, "unexpected [\"--invalid\"]");
+    refuses(vm_crash, &["host-round", "control.sock"], 1, "usage: cladefs-vm-crash host-round");
+    #[rustfmt::skip]
+    let host_round = ["host-round", "/run/cladefsd/control.sock", "/run/cladefsd/vms.sock", "/vm",
+        "/run/vm", "--cell", "0/a3d81g0000", "--seed", "1", "--durable", "0", "--steps", "12",
+        "--vcpus", "2", "--format", "--kill", "--may-lose", "--daemon-log",
+        "/tmp/logs/cladefsd.log", "--invalid"];
+    refuses(vm_crash, &host_round, 1, "unexpected flag \"--invalid\"");
 }
 
 #[test]
