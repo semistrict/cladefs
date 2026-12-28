@@ -49,6 +49,7 @@ pub(super) struct State {
     idle_empty: Mutex<Option<(std::time::Instant, u64, u64)>>,
     /// Timestamp of the last forced allocator collection/trim during governor sweeps so we return
     /// abandoned/arena pages promptly without locking allocator arenas on every 100 ms tick.
+    #[cfg(all(target_os = "linux", not(madsim)))]
     last_allocator_collect: Mutex<Option<std::time::Instant>>,
 }
 
@@ -75,6 +76,7 @@ impl State {
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             disk_commits,
             idle_empty: Mutex::new(None),
+            #[cfg(all(target_os = "linux", not(madsim)))]
             last_allocator_collect: Mutex::new(None),
         }
     }
@@ -503,13 +505,17 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> Pinned {
     // returned buffers and zstd contexts cannot refill past `room` between governor ticks.
     local_cell::evict_framing_buffers_to(room);
     let room = room.saturating_sub(local_cell::framing_buffers_bytes());
-    // Trim shared direct-I/O bounce buffers and aligned read/write scratch buffers within room.
-    let direct_target = room.min(commit_limit);
+    // Trim shared direct-I/O bounce buffers and aligned read/write scratch buffers within a
+    // non-overlapping split of the remaining room so simultaneous refills cannot exceed `room`.
+    let io_budget = room.min(commit_limit);
+    let direct_target =
+        (io_budget.saturating_mul(2) / 3).min(bucket_cell::direct::DEFAULT_SPARE_CAP);
     bucket_cell::direct::evict_spares_to(direct_target);
-    let room = room.saturating_sub(bucket_cell::direct::spare_bytes());
-    let scratch_target = room.min(commit_limit);
+    let scratch_target = io_budget.saturating_sub(direct_target);
     local_cell::evict_scratch_to(scratch_target);
-    let room = room.saturating_sub(local_cell::scratch_bytes());
+    let room = room
+        .saturating_sub(bucket_cell::direct::spare_bytes())
+        .saturating_sub(local_cell::scratch_bytes());
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }

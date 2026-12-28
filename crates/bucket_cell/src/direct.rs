@@ -118,15 +118,22 @@ const SPARE_MOST: usize = (1 << 20) + 2 * (DIRECT_BLOCK as usize);
 /// Default total byte ceiling of idle direct-I/O bounce buffers kept across all threads. Keeping
 /// spares in a bounded process-wide pool rather than per-thread storage prevents hundreds of
 /// daemon worker threads from each pinning 1 MiB+ of ungoverned memory.
-const DEFAULT_SPARE_CAP: u64 = 16 << 20;
-const MAX_SPARE_COUNT: usize = 32;
+pub const DEFAULT_SPARE_CAP: u64 = 16 << 20;
+const MAX_SMALL_SPARES: usize = 16;
+const MAX_LARGE_SPARES: usize = 16;
 
-/// Small-buffer boundary: writes of `<= SMALL_DIRECT` bytes avoid borrowing a 1 MiB write-back
-/// buffer when a much smaller spare fits, keeping large spares available for large direct writes.
+/// Small-buffer boundary: writes of `<= SMALL_DIRECT` bytes use the small bucket so a burst of
+/// 4 KiB WAL/header writes never fills the slots reserved for large (up to 1 MiB) write-back
+/// buffers, and small writes do not steal large spares.
 const SMALL_DIRECT: usize = 64 << 10;
 
+struct DirectBuckets {
+    small: Vec<Aligned>,
+    large: Vec<Aligned>,
+}
+
 struct DirectPool {
-    kept: Mutex<Vec<Aligned>>,
+    kept: Mutex<DirectBuckets>,
     bytes: AtomicU64,
     cap: AtomicU64,
 }
@@ -134,7 +141,7 @@ struct DirectPool {
 impl DirectPool {
     const fn new() -> Self {
         Self {
-            kept: Mutex::new(Vec::new()),
+            kept: Mutex::new(DirectBuckets { small: Vec::new(), large: Vec::new() }),
             bytes: AtomicU64::new(0),
             cap: AtomicU64::new(DEFAULT_SPARE_CAP),
         }
@@ -146,21 +153,17 @@ impl DirectPool {
 
     fn take(&self, blocks: u64) -> Aligned {
         let need = (blocks.max(1) * DIRECT_BLOCK) as usize;
-        let max_fit = if need <= SMALL_DIRECT {
-            need.saturating_mul(2).max(SMALL_DIRECT)
-        } else {
-            usize::MAX
-        };
         let popped = {
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            let best = kept
+            let bucket = if need <= SMALL_DIRECT { &mut kept.small } else { &mut kept.large };
+            let best = bucket
                 .iter()
                 .enumerate()
-                .filter(|(_, buf)| buf.len >= need && buf.len <= max_fit)
+                .filter(|(_, buf)| buf.len >= need)
                 .min_by_key(|(_, buf)| buf.len)
                 .map(|(i, _)| i);
             best.map(|i| {
-                let buf = kept.swap_remove(i);
+                let buf = bucket.swap_remove(i);
                 self.bytes.fetch_sub(buf.len as u64, Ordering::AcqRel);
                 buf
             })
@@ -177,20 +180,37 @@ impl DirectPool {
         if cap == 0 || (len as u64) > cap {
             return;
         }
-        let excess = {
+        let evicted = {
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
             // Reload `cap` under lock so a concurrent `evict_to` lowering `cap` cannot race.
             let cap = self.cap.load(Ordering::Acquire);
             let cur = self.bytes.load(Ordering::Acquire);
-            if cap > 0 && kept.len() < MAX_SPARE_COUNT && cur.saturating_add(len as u64) <= cap {
-                kept.push(aligned);
+            let (bucket, limit) = if len <= SMALL_DIRECT {
+                (&mut kept.small, MAX_SMALL_SPARES)
+            } else {
+                (&mut kept.large, MAX_LARGE_SPARES)
+            };
+            if cap > 0 && bucket.len() < limit && cur.saturating_add(len as u64) <= cap {
+                bucket.push(aligned);
                 self.bytes.fetch_add(len as u64, Ordering::AcqRel);
                 None
+            } else if cap > 0
+                && let Some((idx, smallest_len)) =
+                    bucket.iter().enumerate().min_by_key(|(_, b)| b.len).map(|(i, b)| (i, b.len))
+                && len > smallest_len
+                && cur.saturating_sub(smallest_len as u64).saturating_add(len as u64) <= cap
+            {
+                // Replace the smallest undersized entry in this bucket when I/O sizes grow so the
+                // bucket cannot stay permanently full of undersized spares.
+                let old = std::mem::replace(&mut bucket[idx], aligned);
+                let delta = (len - old.len) as u64;
+                self.bytes.fetch_add(delta, Ordering::AcqRel);
+                Some(old)
             } else {
                 Some(aligned)
             }
         };
-        drop(excess);
+        drop(evicted);
     }
 
     fn evict_to(&self, target: u64) -> u64 {
@@ -202,10 +222,13 @@ impl DirectPool {
         let mut dropped = Vec::new();
         let freed = {
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            let mut total: u64 = kept.iter().map(|b| b.len as u64).sum();
+            let mut total: u64 =
+                kept.small.iter().chain(kept.large.iter()).map(|b| b.len as u64).sum();
             let before = total;
             while total > cap {
-                let Some(buf) = kept.pop() else { break };
+                let Some(buf) = kept.large.pop().or_else(|| kept.small.pop()) else {
+                    break;
+                };
                 total = total.saturating_sub(buf.len as u64);
                 dropped.push(buf);
             }
@@ -673,5 +696,28 @@ mod tests {
         assert_eq!(pool.bytes(), large_bytes, "4 KiB take must leave 1 MiB spare intact");
         pool.give(small);
         assert_eq!(pool.bytes(), large_bytes + DIRECT_BLOCK);
+
+        // Filling the small bucket with 32 x 4 KiB buffers must not prevent caching and reusing
+        // subsequent 1 MiB buffers, and growing within a bucket replaces undersized entries.
+        let pool2 = DirectPool::new();
+        for _ in 0..32 {
+            pool2.give(Aligned::zeroed(1));
+        }
+        let small_total = pool2.bytes();
+        assert_eq!(small_total, (MAX_SMALL_SPARES as u64) * DIRECT_BLOCK);
+        pool2.give(Aligned::zeroed(blocks));
+        assert_eq!(pool2.bytes(), small_total + (1 << 20));
+        let reused_large = pool2.take(blocks);
+        assert_eq!(reused_large.len, 1 << 20);
+        assert_eq!(pool2.bytes(), small_total, "1 MiB take must reuse cached large spare");
+
+        // Growing from 128 KiB to 1 MiB in a full large bucket replaces undersized entries.
+        let medium = (128 << 10) / DIRECT_BLOCK;
+        for _ in 0..MAX_LARGE_SPARES {
+            pool2.give(Aligned::zeroed(medium));
+        }
+        pool2.give(reused_large);
+        let after_replace = pool2.take(blocks);
+        assert_eq!(after_replace.len, 1 << 20);
     }
 }

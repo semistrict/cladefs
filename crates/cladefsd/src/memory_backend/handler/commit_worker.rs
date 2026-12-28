@@ -91,7 +91,7 @@ impl DiskCopyPool {
                         let mut scratch = Vec::new();
                         let mut tracked = 0usize;
                         let mut seen_shrink = shrink_counter.load(Ordering::Acquire);
-                        let mut needs_collect = false;
+                        let mut idle_since: Option<Instant> = None;
                         loop {
                             let job = {
                                 let mut q =
@@ -109,18 +109,46 @@ impl DiskCopyPool {
                                             );
                                         }
                                     }
-                                    if scratch.capacity() > 0 || needs_collect {
-                                        let (guard, wait_res) = worker
-                                            .cv
-                                            .wait_timeout(q, COMMIT_IDLE_SHRINK_DELAY)
+                                    let collect_left = idle_since.map(|since| {
+                                        COMMIT_IDLE_SHRINK_DELAY.saturating_sub(since.elapsed())
+                                    });
+                                    if collect_left == Some(Duration::ZERO) {
+                                        idle_since = None;
+                                        if scratch.capacity() > 0 {
+                                            scratch = Vec::new();
+                                            sync_pool_scratch(
+                                                &scratch,
+                                                &mut tracked,
+                                                &scratch_counter,
+                                            );
+                                        }
+                                        drop(q);
+                                        #[cfg(not(madsim))]
+                                        crate::memory::collect_thread_heap();
+                                        q = worker
+                                            .queue
+                                            .lock()
                                             .unwrap_or_else(PoisonError::into_inner);
-                                        q = guard;
-                                        let cur_shrink = shrink_counter.load(Ordering::Acquire);
-                                        if (wait_res.timed_out() || cur_shrink != seen_shrink)
-                                            && q.is_empty()
-                                        {
-                                            seen_shrink = cur_shrink;
-                                            if scratch.capacity() > 0 {
+                                        continue;
+                                    }
+                                    let wait_for = match (collect_left, scratch.capacity() > 0) {
+                                        (Some(left), _) => Some(left),
+                                        (None, true) => Some(COMMIT_IDLE_SHRINK_DELAY),
+                                        (None, false) => None,
+                                    };
+                                    match wait_for {
+                                        Some(dur) => {
+                                            let (guard, wait_res) = worker
+                                                .cv
+                                                .wait_timeout(q, dur)
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            q = guard;
+                                            let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                                            if (wait_res.timed_out() || cur_shrink != seen_shrink)
+                                                && q.is_empty()
+                                                && scratch.capacity() > 0
+                                            {
+                                                seen_shrink = cur_shrink;
                                                 scratch = Vec::new();
                                                 sync_pool_scratch(
                                                     &scratch,
@@ -128,28 +156,19 @@ impl DiskCopyPool {
                                                     &scratch_counter,
                                                 );
                                             }
-                                            if wait_res.timed_out() && needs_collect {
-                                                needs_collect = false;
-                                                drop(q);
-                                                #[cfg(not(madsim))]
-                                                crate::memory::collect_thread_heap();
-                                                q = worker
-                                                    .queue
-                                                    .lock()
-                                                    .unwrap_or_else(PoisonError::into_inner);
-                                            }
                                         }
-                                    } else {
-                                        q = worker
-                                            .cv
-                                            .wait(q)
-                                            .unwrap_or_else(PoisonError::into_inner);
+                                        None => {
+                                            q = worker
+                                                .cv
+                                                .wait(q)
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                        }
                                     }
                                 }
                                 q.pop_front().expect("checked non-empty")
                             };
                             job(&mut scratch);
-                            needs_collect = true;
+                            idle_since = Some(Instant::now());
                             let cur_shrink = shrink_counter.load(Ordering::Acquire);
                             if cur_shrink != seen_shrink {
                                 seen_shrink = cur_shrink;
@@ -245,7 +264,7 @@ impl DiskFlushPool {
                         let mut coalesce_buf = Vec::new();
                         let mut tracked = 0usize;
                         let mut seen_shrink = shrink_counter.load(Ordering::Acquire);
-                        let mut needs_collect = false;
+                        let mut idle_since: Option<Instant> = None;
                         loop {
                             let driver = {
                                 let (lock, cv) = &*shared;
@@ -287,16 +306,41 @@ impl DiskFlushPool {
                                     if let Some(drv) = ready_driver {
                                         break drv;
                                     }
+                                    let collect_left = idle_since.map(|since| {
+                                        COMMIT_IDLE_SHRINK_DELAY
+                                            .saturating_sub(now.saturating_duration_since(since))
+                                    });
+                                    if collect_left == Some(Duration::ZERO) {
+                                        idle_since = None;
+                                        if coalesce_buf.capacity() > 0 {
+                                            coalesce_buf = Vec::new();
+                                            sync_pool_scratch(
+                                                &coalesce_buf,
+                                                &mut tracked,
+                                                &scratch_counter,
+                                            );
+                                        }
+                                        drop(s);
+                                        #[cfg(not(madsim))]
+                                        crate::memory::collect_thread_heap();
+                                        s = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                                        continue;
+                                    }
                                     let next_delay = s
                                         .delayed
                                         .first_key_value()
                                         .map(|(&(at, _), _)| at.saturating_duration_since(now));
-                                    let idle_work = coalesce_buf.capacity() > 0 || needs_collect;
-                                    let wait_for = match (next_delay, idle_work) {
-                                        (Some(d), true) => Some(d.min(COMMIT_IDLE_SHRINK_DELAY)),
-                                        (Some(d), false) => Some(d),
-                                        (None, true) => Some(COMMIT_IDLE_SHRINK_DELAY),
-                                        (None, false) => None,
+                                    let shrink_wait =
+                                        match (collect_left, coalesce_buf.capacity() > 0) {
+                                            (Some(left), _) => Some(left),
+                                            (None, true) => Some(COMMIT_IDLE_SHRINK_DELAY),
+                                            (None, false) => None,
+                                        };
+                                    let wait_for = match (next_delay, shrink_wait) {
+                                        (Some(a), Some(b)) => Some(a.min(b)),
+                                        (Some(a), None) => Some(a),
+                                        (None, Some(b)) => Some(b),
+                                        (None, None) => None,
                                     };
                                     match wait_for {
                                         Some(dur) => {
@@ -319,15 +363,6 @@ impl DiskFlushPool {
                                                     &scratch_counter,
                                                 );
                                             }
-                                            if idle_timeout && needs_collect {
-                                                needs_collect = false;
-                                                drop(s);
-                                                #[cfg(not(madsim))]
-                                                crate::memory::collect_thread_heap();
-                                                s = lock
-                                                    .lock()
-                                                    .unwrap_or_else(PoisonError::into_inner);
-                                            }
                                         }
                                         None => {
                                             s = cv.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -336,7 +371,7 @@ impl DiskFlushPool {
                                 }
                             };
                             driver.drive(&mut coalesce_buf);
-                            needs_collect = true;
+                            idle_since = Some(Instant::now());
                             let cur_shrink = shrink_counter.load(Ordering::Acquire);
                             if cur_shrink != seen_shrink {
                                 seen_shrink = cur_shrink;
