@@ -414,6 +414,7 @@ pub(crate) fn errno_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) 
 /// daemon's, so that a kept cell placed later than the one on another host that took the cell last
 /// takes it over (TASK-266: `ESTALE`, its head taken with the daemon's token before it was
 /// placed). Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360).
+#[cfg(all(test, not(madsim)))]
 pub(crate) fn create(
     daemon: &Arc<Daemon>,
     path: PathBuf,
