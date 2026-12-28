@@ -1834,10 +1834,12 @@ impl BlockDevice {
         ensure!(!self.read_only, "block device is read-only");
         let block_size = self.block_size();
         whole_blocks(offset, len, block_size, "discarding")?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("discard range {offset} + {len} overflows u64"))?;
         let mut inner = self.lock()?;
         self.sync_warm_nodes(&mut inner);
-        // Synchronous discard still computes the end after locking (board 17923).
-        let chunks = offset / block_size..(offset + len) / block_size;
+        let chunks = offset / block_size..end / block_size;
         block_on(inner.pages.discard_cancellable(&**self.device, chunks, cancel))
     }
 
@@ -1917,7 +1919,6 @@ impl BlockDevice {
     }
 
     /// Async variant of [`BlockDevice::resize`].
-    #[cfg(madsim)]
     pub async fn resize_async(&self, size: u64) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock_async().await?;
@@ -3965,5 +3966,25 @@ mod tests {
             remaining, base_extents,
             "exact orphan scan must reclaim every staged extent across a >MAX_STAGED_SPAN gap"
         );
+    }
+
+    #[test]
+    fn discard_rejects_overflowing_aligned_range() {
+        const BS: usize = 4096;
+        let fake = FakeDevice::new(16 * BS as u64, BS as u32);
+        let bd = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
+        bd.write(0, &[0x5a; BS]).unwrap();
+
+        let offset = u64::MAX - (BS as u64 - 1);
+        let len = BS as u64;
+        assert!(bd.discard(offset, len).is_err(), "sync discard must reject u64 overflow");
+        assert!(
+            block_on(bd.discard_async(offset, len)).is_err(),
+            "async discard must reject u64 overflow"
+        );
+
+        let mut got = [0u8; BS];
+        bd.read(0, &mut got).unwrap();
+        assert_eq!(got, [0x5a; BS], "rejected overflowing discard must not mutate device");
     }
 }

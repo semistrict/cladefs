@@ -89,6 +89,7 @@ pub(crate) use commit_memory::DiskCommitMemory;
 
 #[cfg(target_os = "linux")]
 use cold::*;
+#[cfg(target_os = "linux")]
 use commit_memory::*;
 use commit_queue::*;
 #[cfg(target_os = "linux")]

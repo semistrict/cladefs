@@ -123,6 +123,15 @@ pub(crate) enum CopyState {
     Left,
 }
 
+/// What a [`CellReservation`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reserved {
+    /// A call for a cell whose ID its caller named.
+    Named,
+    /// The making of a new cell whose ID nobody was told yet, or its clearing, having failed.
+    Untold,
+}
+
 /// One directory of a cell's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CellCopy {
@@ -144,20 +153,21 @@ pub(crate) enum Found {
 pub(crate) enum Leftover {
     /// A making that failed or was cut short: cleaned up if it is unmade still.
     Making,
-    /// A fork that failed, whose cell no caller was told of: deleted, made whole or not.
-    Fork,
-    /// A removal of an unmade cell that was cut short, a failed fork's or a drop: the rest of the
-    /// directory goes, and nothing of the bucket's but an ephemeral cell's head. It may be alive on
-    /// another host, and a deletion does its part in the bucket before the directory says so.
+    /// A removal that was cut short past its point of no return (`store.deleted`): finished here
+    /// alone, as a deletion does its part in the bucket before its tombstone is there.
     Removal,
+    /// A cell directory with neither a description nor a marker (`store`, `store.deleted`,
+    /// `unmade`): what a removal's last steps or a making's first left, cleared after retiring any
+    /// ephemeral head it may name.
+    Empty,
 }
 
 /// What a disk's listing found in its tenants' directories.
 #[derive(Default)]
 struct Listed {
     copies: Vec<(CellId, CellCopy)>,
-    /// Those a cell's making left unmade, among `copies` too, and those with nothing of a cell left
-    /// in them, or not yet.
+    /// Those a cell's making or removal left, among `copies` too, and those with nothing of a cell
+    /// left in them, or not yet.
     leftovers: Vec<(CellId, PathBuf, Leftover)>,
     /// Names of a build before copies had theirs.
     unnamed: Vec<PathBuf>,
@@ -230,7 +240,7 @@ pub(crate) struct DiskPool {
     /// found may be there. A lookup that misses lists them again.
     unlisted: Mutex<BTreeSet<usize>>,
     /// Caller-named cells currently being created/taken across the pool.
-    inflight: Mutex<HashSet<CellId>>,
+    inflight: Mutex<HashMap<CellId, Reserved>>,
 }
 
 impl DiskPool {
@@ -372,7 +382,7 @@ impl DiskPool {
             copies: Mutex::default(),
             leftovers: Mutex::default(),
             unlisted: Mutex::default(),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
         };
         for dev in shared_devs {
             pool.sync_shared_host_disk(dev);
@@ -572,7 +582,7 @@ impl DiskPool {
         let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
         host_fs::aio::create_dir_all_durably(&dir).await.map_err(|err| {
             log::warn!("cladefsd: creating tenant dir {}: {err}", dir.display());
-            Errno::EIO
+            io_errno(&err)
         })?;
         Ok(dir)
     }
@@ -582,16 +592,26 @@ impl DiskPool {
     /// re-granting remains idempotent.
     pub(crate) async fn ensure_tenant_dirs(&self, tenant: u64) -> Result<Vec<PathBuf>, Errno> {
         let mut dirs = Vec::with_capacity(self.disks.len());
+        let mut first_err: Option<Errno> = None;
         for disk in &self.disks {
             let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
-            if host_fs::aio::is_dir(&dir).await.is_ok_and(|dir| dir) {
-                dirs.push(dir);
-            } else if let Ok(created) = Self::ensure_tenant_dir(disk, tenant).await {
-                dirs.push(created);
+            match host_fs::aio::is_dir(&dir).await {
+                Ok(true) => dirs.push(dir),
+                Ok(false) => match Self::ensure_tenant_dir(disk, tenant).await {
+                    Ok(created) => dirs.push(created),
+                    Err(errno) => {
+                        first_err.get_or_insert(errno);
+                    }
+                },
+                Err(err) => {
+                    let errno = io_errno(&err);
+                    log::warn!("cladefsd: checking tenant dir {}: {err}", dir.display());
+                    first_err.get_or_insert(errno);
+                }
             }
         }
         if dirs.is_empty() {
-            return Err(Errno::ENOSPC);
+            return Err(first_err.unwrap_or(Errno::ENOSPC));
         }
         Ok(dirs)
     }
@@ -637,23 +657,35 @@ impl DiskPool {
     /// an on-disk cell directory exists in `DiskPool` — matching `DropCell` (`find_managed_cell`)
     /// rather than answering `AlreadyExists` while `DropCell` answers `ENOENT`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
+        self.reserve(cell, Reserved::Named)
+    }
+
+    /// Reserves `cell`, a new one whose ID nobody was told, as [`Self::reserve_cell`] does, and
+    /// hides it: whoever found the ID in the bucket finds no cell of it here ([`Self::find`]),
+    /// whose commits its clearing, should its making fail, would lose.
+    pub(crate) fn reserve_untold(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
+        self.reserve(cell, Reserved::Untold)
+    }
+
+    fn reserve(self: &Arc<Self>, cell: CellId, by: Reserved) -> Result<CellReservation, Errno> {
+        use std::collections::hash_map::Entry;
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inflight.insert(cell) {
-            return Err(Errno::EBUSY);
-        }
+        let Entry::Vacant(free) = inflight.entry(cell) else { return Err(Errno::EBUSY) };
+        free.insert(by);
         Ok(CellReservation { pool: Arc::clone(self), cell })
     }
 
     /// Whether `cell` currently holds an active in-flight reservation in this pool.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
-        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&cell)
+        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&cell)
     }
 
     /// Finds `cell` on the pool's disks. A `stat` that fails is `EIO`, never taken for no cell
-    /// there: a cell taken for absent would be made anew on another disk (board 14795). Nor is a
-    /// cell not found, if a disk booted degraded (offline), or could not be listed: that is `EIO`
-    /// too (review 424 #2633, review 427 #2663).
+    /// there: a cell taken for absent would be made anew on another disk (board 14795). One nobody
+    /// was told of yet is `EBUSY` ([`Self::reserve_untold`]). Nor is a cell not found, if a disk
+    /// booted degraded (offline), or could not be listed: that is `EIO` too (review 424 #2633,
+    /// review 427 #2663).
     pub(crate) async fn find(&self, cell: CellId) -> Result<Found, Errno> {
         let found = self.find_stated(cell).await;
         if matches!(found, Ok(Found::Cell(_))) || self.unlisted.lock().unwrap().is_empty() {
@@ -694,17 +726,21 @@ impl DiskPool {
     where
         F: AsyncFnMut(&Path) -> Result<bool, Errno>,
     {
+        self.told(cell)?;
         let mut ask = false;
         let (copies, whole) = self.look(cell);
         for CellCopy { path, state } in copies {
             if state == CopyState::Left || !there(&path).await? {
                 continue;
             }
+            // Its making may have begun since: it is reserved from before it has a directory.
+            self.told(cell)?;
             match state {
                 CopyState::Cell => return Ok(Found::Cell(path)),
                 _ => ask = true,
             }
         }
+        self.told(cell)?;
         match ask {
             true => Ok(Found::AskHead),
             false if whole => Ok(Found::Nowhere),
@@ -759,6 +795,15 @@ impl DiskPool {
             })?;
         }
         Ok(())
+    }
+
+    /// Fails (`EBUSY`) if `cell` is a new one whose ID nobody was told yet ([`Self::reserve_untold`]).
+    fn told(&self, cell: CellId) -> Result<(), Errno> {
+        let held = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match held.get(&cell) {
+            Some(Reserved::Untold) => Err(Errno::EBUSY),
+            Some(Reserved::Named) | None => Ok(()),
+        }
     }
 
     /// The cells with a directory that a hand-over closed or brought, which a sweep looks at
@@ -1012,16 +1057,17 @@ async fn list(cells_dir: &Path) -> std::io::Result<Listed> {
                     }
                     listed.copies.push((cell, CellCopy { path, state }));
                 }
-                None => listed.leftovers.push((cell, path, Leftover::Making)),
+                None => listed.leftovers.push((cell, path, Leftover::Empty)),
             }
         }
     }
     Ok(listed)
 }
 
-/// What the cell directory at `path` is, by the names in it, and what left it if it is unmade, for a
-/// sweep to clear: none if it has neither a cell's description nor what a making or a deletion leaves. One
-/// that a hand-over was bringing was made elsewhere: it is the sweep's.
+/// What the cell directory at `path` is, by the names in it, and what left it if it is unmade or
+/// being removed, for a sweep to clear: none if it has neither a cell's description nor what a
+/// making or a deletion leaves. One that a hand-over was bringing was made elsewhere: it is the
+/// sweep's.
 async fn kept_in(path: &Path) -> std::io::Result<Option<(CopyState, Option<Leftover>)>> {
     let (mut described, mut deleting, mut unmade) = (false, false, false);
     let mut state = CopyState::Cell;
@@ -1037,7 +1083,113 @@ async fn kept_in(path: &Path) -> std::io::Result<Option<(CopyState, Option<Lefto
             _ => {}
         }
     }
-    let left = if deleting { Leftover::Removal } else { Leftover::Making };
-    let left = (unmade && state != CopyState::Staged).then_some(left);
+    let left = if deleting {
+        Some(Leftover::Removal)
+    } else if unmade && state != CopyState::Staged {
+        Some(Leftover::Making)
+    } else {
+        None
+    };
     Ok((described || deleting || unmade).then_some((state, left)))
+}
+
+/// Maps a host filesystem `io::Error` to its Linux [`Errno`], preserving transient disk errors
+/// instead of collapsing them into `EIO` or `ENOSPC` (board 19109).
+fn io_errno(err: &std::io::Error) -> Errno {
+    if let Some(raw) = err.raw_os_error() {
+        return match raw {
+            libc::ENOSPC | libc::EDQUOT => Errno::ENOSPC,
+            libc::EROFS => Errno::EROFS,
+            libc::EACCES => Errno::EACCES,
+            libc::EPERM => Errno::EPERM,
+            libc::EMFILE => Errno::EMFILE,
+            libc::ENFILE => Errno::ENFILE,
+            libc::ENOTDIR => Errno::ENOTDIR,
+            libc::ENOENT => Errno::ENOENT,
+            libc::EEXIST => Errno::EEXIST,
+            libc::EINVAL => Errno::EINVAL,
+            libc::EBUSY => Errno::EBUSY,
+            libc::EIO => Errno::EIO,
+            _ => Errno::EIO,
+        };
+    }
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+        std::io::ErrorKind::ReadOnlyFilesystem => Errno::EROFS,
+        std::io::ErrorKind::StorageFull => Errno::ENOSPC,
+        std::io::ErrorKind::NotADirectory => Errno::ENOTDIR,
+        std::io::ErrorKind::NotFound => Errno::ENOENT,
+        std::io::ErrorKind::AlreadyExists => Errno::EEXIST,
+        std::io::ErrorKind::InvalidInput => Errno::EINVAL,
+        _ => Errno::EIO,
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+
+    /// Board 19989: a lookup that began before the cell's making did, and finds the directory that
+    /// made meanwhile, doesn't hand it out: whoever writes to it would lose what it wrote, should
+    /// the making fail.
+    #[tokio::test]
+    async fn a_lookup_finds_no_cell_whose_making_began_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let host = local_cell::Host::new();
+        let pool = DiskPool::from_roots(&host, &[root.path().join("disk")]).await.unwrap();
+        let pool = Arc::new(pool);
+        let cell = CellId { tenant: 0, id: 1 };
+        let path = pool.new_dir(&pool.disks[0], cell, CopyState::Cell).await.unwrap();
+        let mut making = None;
+        let found = pool.find_with(cell, async |_: &Path| {
+            making = Some(pool.reserve_untold(cell)?);
+            Ok(true)
+        });
+        assert_eq!(found.await, Err(Errno::EBUSY));
+        drop(making);
+        pool.forget(cell, &path);
+        let found = pool.find_with(cell, async |_: &Path| Ok(false)).await;
+        assert_eq!(found, Ok(Found::Nowhere));
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod ensure_tenant_dirs_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ensure_tenant_dirs_preserves_filesystem_errno_instead_of_enospc() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_root = dir.path().join("disk0");
+        let host = local_cell::Host::new();
+        let entry = DiskEntryConfig {
+            id: Some("d0".into()),
+            path: disk_root.clone(),
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_core::config::PlacementSpec::ReadWrite,
+        };
+        let pool =
+            DiskPool::open(&host, &[entry], &DiskDefaultsConfig::default(), false).await.unwrap();
+
+        // Place a regular file where the tenant directory belongs so `create_dir_all_durably`
+        // fails with EEXIST / ENOTDIR rather than ENOSPC (board 19109).
+        let tenant = 42u64;
+        let blocking_file =
+            disk_root.join(CELLS_SUBDIR).join(base32_id::Padded(tenant).to_string());
+        std::fs::write(&blocking_file, b"not a dir").unwrap();
+
+        let err = pool.ensure_tenant_dirs(tenant).await.expect_err("file blocking tenant dir");
+        assert_ne!(err, Errno::ENOSPC, "must preserve real filesystem errno, not fabricate ENOSPC");
+        assert!(
+            err == Errno::EEXIST || err == Errno::ENOTDIR,
+            "unexpected errno for blocking file: {err:?}"
+        );
+
+        assert_eq!(io_errno(&std::io::Error::from_raw_os_error(libc::EIO)), Errno::EIO);
+        assert_eq!(io_errno(&std::io::Error::from_raw_os_error(libc::EROFS)), Errno::EROFS);
+        assert_eq!(io_errno(&std::io::Error::from_raw_os_error(libc::EACCES)), Errno::EACCES);
+    }
 }

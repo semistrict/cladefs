@@ -284,10 +284,6 @@ impl RunningDaemon {
         if ephemeral {
             cfg.disk.ephemeral_journal = Some(host_dir.join("ephemeral"));
         }
-        if std::env::var_os("CLADEFS_BENCH_REQUESTS").is_some() {
-            cfg.telemetry.log_level =
-                Some("info,bucket_cell::object_bucket=debug,bucket_cell::fetch=debug".to_owned());
-        }
         cfg.disks.push(common::process::disk_entry(disk_dir));
 
         let config_path = common::write_config(&host_dir.join("cladefs.toml"), &cfg);
@@ -299,6 +295,12 @@ impl RunningDaemon {
             .env_remove("CLADEFSD_BUCKET")
             .env_remove("CLADEFSD_TOKEN")
             .stdout(Stdio::null());
+        if std::env::var_os("CLADEFS_BENCH_REQUESTS").is_some() {
+            cmd.env(
+                "CLADEFS_LOG_LEVEL",
+                "info,bucket_cell::object_bucket=debug,bucket_cell::fetch=debug",
+            );
+        }
         // Each request of object storage logged, if `CLADEFS_BENCH_REQUESTS` names a directory, to
         // a file there named for its host's: what a boot's steps wait on, in order (board 16958).
         match std::env::var_os("CLADEFS_BENCH_REQUESTS") {

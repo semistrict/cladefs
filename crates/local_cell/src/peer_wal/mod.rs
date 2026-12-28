@@ -349,7 +349,12 @@ fn decode_frame(bytes: &[u8]) -> Result<Frame, PeerWalError> {
             "peer WAL frame crc mismatch: expected {expected:#x}, got {actual:#x}"
         )));
     }
-    let record: ReplicaRecord = bincode::deserialize(payload)
+    use bincode::Options as _;
+    let record: ReplicaRecord = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(payload.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(payload)
         .map_err(|e| PeerWalError::Invalid(format!("decode record: {e}")))?;
     record.check_bounds()?;
     Ok(Frame::Whole(record, aligned_len))

@@ -37,6 +37,7 @@ use macros::{guest, host};
 pub struct TestDaxDiskSnapshot;
 pub struct TestDaxDiskVersion;
 pub struct TestDaxDiskLiveMigration {
+    #[cfg_attr(feature = "guest", allow(dead_code))]
     pub post_copy: bool,
 }
 

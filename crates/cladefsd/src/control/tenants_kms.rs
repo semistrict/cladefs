@@ -6,7 +6,7 @@
 
 use super::Control;
 use super::proto::*;
-use super::status::{reply, saying, status};
+use super::status::{cell_id, reply, saying, status};
 use crate::cells;
 use crate::disk;
 use crate::memory;
@@ -143,7 +143,7 @@ impl Control {
         request: Request<ShredCellRequest>,
     ) -> Result<Response<ShredCellResponse>, Status> {
         let ShredCellRequest { tenant, cell } = request.into_inner();
-        let cell = cladefs_core::CellId { tenant, id: cell };
+        let cell = cell_id(tenant, cell)?;
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
         let shredded = cladefs_core::bucket::shred_cell_on(&self.daemon.host, &bucket, cell)
             .await

@@ -105,13 +105,25 @@ struct PendingForgets {
     /// knows this shard's own marker is obsolete without letting a local `Shard::evict` failure
     /// erase an authoritative marker (review 357 #2107).
     superseded_by_peer: HashSet<String>,
+    /// Keys whose removal is backed by a peer shard's durable superseding marker (either from
+    /// live `Cache::adopt` or from `drop_superseded_found` marker reconciliation), distinct from
+    /// local evictions and `invalidate_all` so `Holdings::busy_objects` never excuses a
+    /// resurrected peer-superseded copy.
+    #[cfg(madsim)]
+    peer_marked: HashSet<String>,
 }
 
 impl PendingForgets {
-    fn insert(&mut self, key: String, superseded_by_peer: bool) {
+    fn insert(&mut self, key: String, superseded_by_peer: bool, peer_marked: bool) {
         if superseded_by_peer {
             self.superseded_by_peer.insert(key.clone());
         }
+        #[cfg(madsim)]
+        if superseded_by_peer || peer_marked {
+            self.peer_marked.insert(key.clone());
+        }
+        #[cfg(not(madsim))]
+        let _ = peer_marked;
         self.queued.insert(key);
     }
 
@@ -121,6 +133,11 @@ impl PendingForgets {
 
     fn is_superseded_by_peer(&self, key: &str) -> bool {
         self.superseded_by_peer.contains(key)
+    }
+
+    #[cfg(madsim)]
+    fn is_peer_marked(&self, key: &str) -> bool {
+        self.superseded_by_peer.contains(key) || self.peer_marked.contains(key)
     }
 
     #[cfg(madsim)]
@@ -442,10 +459,10 @@ impl Cache {
                         continue;
                     }
                     let defer = other.health.is_offline() && include_offline != Some(other_at);
-                    other.drop_superseded(&key, defer).await;
+                    other.drop_superseded_for_marker(&key, defer).await;
                 }
                 if drop_self && shard.may_hold(&key) {
-                    shard.drop_superseded(&key, false).await;
+                    shard.drop_superseded_for_marker(&key, false).await;
                 }
                 if !peer_err {
                     self.settle_superseding_locked(&key).await;
@@ -1135,7 +1152,12 @@ impl Cache {
         }
         let result = self.shards[target].adopt(key, from).await;
         if matches!(result, Ok(true)) {
-            self.shards[target].pending_forgets.lock().unwrap().superseded_by_peer.remove(key);
+            {
+                let mut pending = self.shards[target].pending_forgets.lock().unwrap();
+                pending.superseded_by_peer.remove(key);
+                #[cfg(madsim)]
+                pending.peer_marked.remove(key);
+            }
             for &i in &holders {
                 // Never block a healthy disk's WAL adoption on an offline disk's unlink: put off
                 // until the shard passes health probes.
@@ -1279,6 +1301,8 @@ impl Cache {
     pub fn holdings(&self) -> Holdings {
         let mut busy = false;
         let mut left = std::collections::BTreeSet::new();
+        let mut busy_objects = std::collections::BTreeSet::new();
+        let mut busy_parts = std::collections::BTreeSet::new();
         let initialized: Vec<bool> = self.shards.iter().map(Shard::is_initialized).collect();
         let budgets: Vec<u64> =
             self.shards.iter().map(|shard| shard.budget.load(Ordering::Relaxed)).collect();
@@ -1291,14 +1315,36 @@ impl Cache {
                 }
                 let kept = {
                     let index = shard.kept.lock().unwrap();
-                    busy |= !index.removing.is_empty();
+                    let pending = shard.pending_forgets.lock().unwrap();
+                    busy |= !index.removing.is_empty() || !pending.is_empty();
+                    // A copy superseded by a peer shard's durable superseding marker (either via
+                    // live `Cache::adopt` or recovered marker reconciliation) must be discarded by
+                    // a fresh daemon before `opened_holdings` even while our unlink is pending
+                    // (board 14755). Keep those keys out of `busy_objects` so resurrected copies
+                    // are caught.
+                    let peer_superseded =
+                        |key: &str| pending.is_peer_marked(key) || index.superseded.contains(key);
+                    for key in &index.removing {
+                        if !peer_superseded(key) {
+                            busy_objects.insert((at, key.clone()));
+                        }
+                    }
+                    for key in pending.queued.iter().chain(pending.in_flight.keys()) {
+                        if !peer_superseded(key) {
+                            busy_objects.insert((at, key.clone()));
+                        }
+                    }
                     let mut out = BTreeMap::new();
                     for (key, object) in &index.objects {
                         busy |= object.forgotten || !object.busy.is_empty();
                         left.extend(object.left.iter().map(|&part| (at, key.clone(), part)));
                         if object.forgotten || index.removing.contains(key) || !object.readable() {
+                            if !peer_superseded(key) {
+                                busy_objects.insert((at, key.clone()));
+                            }
                             continue;
                         }
+                        busy_parts.extend(object.busy.keys().map(|&part| (at, key.clone(), part)));
                         let parts = object
                             .kept
                             .keys()
@@ -1310,12 +1356,11 @@ impl Cache {
                     }
                     out
                 };
-                busy |= !shard.pending_forgets.lock().unwrap().is_empty();
                 Some(kept)
             })
             .collect();
         let bytes = (!busy).then(|| self.bytes());
-        Holdings { shards, initialized, budgets, bytes, left }
+        Holdings { shards, initialized, budgets, bytes, left, busy_objects, busy_parts }
     }
 
     /// cladefs: what it kept as it opened ([`Cache::holdings`]): what it found on its disks, those
@@ -1343,4 +1388,11 @@ pub struct Holdings {
     /// The parts, by shard and object, a write that failed or was cancelled may have left on the
     /// disk, which it doesn't count (board 19888).
     pub left: std::collections::BTreeSet<(usize, String, u64)>,
+    /// Objects on each shard whose on-disk file is mid-transition (`removing`, `pending_forgets`,
+    /// `forgotten`, or tail being written so `!readable()`), which a crash-copy taken mid-syscall
+    /// may already or still find on disk (board 20072).
+    pub busy_objects: std::collections::BTreeSet<(usize, String)>,
+    /// Parts on each shard currently being written or punched (`object.busy`), which a crash-copy
+    /// taken mid-syscall may already or still find on disk (board 20072).
+    pub busy_parts: std::collections::BTreeSet<(usize, String, u64)>,
 }

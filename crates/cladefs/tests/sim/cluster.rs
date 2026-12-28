@@ -347,6 +347,21 @@ pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId
     marked.filter_map(|(path, stat)| Some((cell_named(path.parent()?)?, stat.len))).collect()
 }
 
+/// Those of [`cells_on`] with a directory whose removal began, and is past its point of no return,
+/// or whose making has just begun: described by a tombstone, or by nothing, whatever else they hold.
+pub fn cells_half_removed(node: madsim::task::NodeId) -> BTreeSet<CellId> {
+    let disk = host_fs::walk_disk(node);
+    disk.iter()
+        .filter(|(_, stat)| stat.dir)
+        .filter_map(|(dir, _)| {
+            let cell = cell_named(dir)?;
+            let has = |name| disk.contains_key(&dir.join(name));
+            let half = has("store.deleted") || (!has("store") && !has("unmade"));
+            half.then_some(cell)
+        })
+        .collect()
+}
+
 /// The directories of `cell` on the disks of the host `node`: the cell itself, and the copies that a
 /// hand-over staged or left there.
 pub fn dirs_of(node: madsim::task::NodeId, cell: CellId) -> Vec<PathBuf> {

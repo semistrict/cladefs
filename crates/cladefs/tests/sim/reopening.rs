@@ -16,7 +16,7 @@ use super::observer::Outcome;
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
-use cladefs::cladefsd::held::{Cell, Held};
+use cladefs::cladefsd::held::{Cell, HeadKek, Held};
 use cladefs_core::{CellId, Errno, ExtentId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -65,12 +65,15 @@ fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> 
         .collect()
 }
 
-/// What makings and hand-overs that failed left on the disks of the host of `node`, for nobody.
+/// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
+/// nobody.
 pub async fn left_over(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
     let disk = host_fs::walk_disk(node.id());
     let brought = staged(&disk).into_iter().map(|dir| format!("/{}, staged", dir.display()));
-    let brought: Vec<String> = brought.collect();
-    Ok(unmade_for_nobody(node).await?.into_iter().chain(brought).collect())
+    let half = super::cluster::cells_half_removed(node.id())
+        .into_iter()
+        .map(|cell| format!("cell {cell}: half removed"));
+    Ok(unmade_for_nobody(node).await?.into_iter().chain(brought).chain(half).collect())
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
@@ -91,6 +94,7 @@ impl Shadow {
         held: &Held,
         decided: &BTreeMap<CellId, Decided>,
         disks: &Disks,
+        unpolled_shred_ok: &BTreeSet<CellId>,
     ) -> Result<Vec<String>, String> {
         let Shadow { node: shadow, daemon, before, token } = self;
         // Its files on disk as its boot left them, before opening cells reads into the small cache and
@@ -200,7 +204,7 @@ impl Shadow {
         }
         found.extend(compare_cells(held, &reopened, decided));
         found.extend(compare_caches(held, &reopened));
-        found.extend(compare_keks(shadow, daemon, held).await);
+        found.extend(compare_keks(shadow, daemon, held, unpolled_shred_ok).await);
         found.extend(thrown_away(held, &reopened, before, &after_boot, &after, disks));
         found.extend(kept_for_nobody(shadow).await?);
         drop(opened);
@@ -229,14 +233,17 @@ async fn unmade_for_nobody(node: &madsim::runtime::NodeHandle) -> Result<Vec<Str
     reading.await.map_err(|err| format!("reading unmade cells: {err}"))
 }
 
-/// Those of [`unmade_for_nobody`] that `shadow`'s boot doesn't clear in good time (board 19787).
+/// Those of [`unmade_for_nobody`] and half-removed directories that `shadow`'s boot doesn't clear
+/// in good time (boards 19787, 19989).
 async fn kept_for_nobody(shadow: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
     let looking = madsim::time::Instant::now();
     loop {
         let kept = unmade_for_nobody(shadow).await?;
-        if kept.is_empty() || looking.elapsed() > SHADOW_WITHIN {
+        let removed = super::cluster::cells_half_removed(shadow.id());
+        if (kept.is_empty() && removed.is_empty()) || looking.elapsed() > SHADOW_WITHIN {
             let said = |dir| format!("{dir}: for nobody, and kept by a fresh daemon");
-            return Ok(kept.into_iter().map(said).collect());
+            let half = |cell| format!("cell {cell}: half removed, and kept so by a fresh daemon");
+            return Ok(kept.into_iter().map(said).chain(removed.into_iter().map(half)).collect());
         }
         madsim::time::sleep(Duration::from_secs(1)).await;
     }
@@ -318,10 +325,13 @@ impl ExecCtx {
         held.cells.retain(|cell, _| !left_out.contains(cell));
         held.failed.retain(|cell, _| !left_out.contains(cell));
         let decided = self.decided_on(h);
+        let unpolled_shred_ok = self.unpolled_shred_ok_on(h);
         let compared = match served(|| state.daemon(h), SHADOW_WITHIN).await {
             Ok(daemon) => {
                 let shadow = Shadow { node: shadow.clone(), daemon, before, token: u64::from(h) };
-                shadow.compared(&held, &decided, &Disks::of(&root, &config)).await
+                shadow
+                    .compared(&held, &decided, &Disks::of(&root, &config), &unpolled_shred_ok)
+                    .await
             }
             Err(err) => Err(format!("the shadow: {err}")),
         };
@@ -382,6 +392,27 @@ impl ExecCtx {
             (id, Decided { state: cell.at_rest, cell: cell.told_durable() })
         });
         decided.collect()
+    }
+
+    /// Cells whose `CellShredded` event host `h` may legitimately not have observed yet:
+    /// - During the faulted workload: any cell shredded (or possibly shredded) on another host
+    ///   (never one acknowledged on `h` itself, where `forget_on` runs synchronously).
+    /// - After healing (`self.healed`): never any published shred (`c.shredded`), only cells whose
+    ///   `ShredCell` failed before `events::publish` was confirmed (`c.shred_unsure`).
+    fn unpolled_shred_ok_on(&self, h: u8) -> BTreeSet<CellId> {
+        self.model
+            .cells
+            .iter()
+            .filter(|c| {
+                if self.healed {
+                    c.shred_unsure && !c.shredded
+                } else {
+                    (c.shredded || c.shred_unsure || c.ending == Some(super::model::Ending::Shred))
+                        && c.shredded_by != Some(h)
+                }
+            })
+            .map(|c| CellId { tenant: c.tenant, id: c.cell })
+            .collect()
     }
 }
 
@@ -514,6 +545,11 @@ fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
         };
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
+            // Objects currently being adopted, created, forgotten, or unlinked on `live` may
+            // already or still be on disk when the crash-copy is taken mid-syscall (board 20072).
+            if here.busy_objects.contains(&(disk, key.clone())) {
+                continue;
+            }
             let (kept, fresh) = (on_disk.get(key), there.get(key));
             let (kept_parts, fresh_parts): (Option<BTreeSet<u64>>, Option<BTreeSet<u64>>) =
                 match (kept, fresh) {
@@ -521,9 +557,12 @@ fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
                         let kept_set: BTreeSet<u64> = kept.keys().copied().collect();
                         let mut fresh_set: BTreeSet<u64> = BTreeSet::new();
                         for (&part, range) in fresh {
-                            // Left by a write cut off: excused while board 19888 is open.
+                            // Left by a write cut off (board 19888), or currently being written or
+                            // punched on `live` (board 20072).
                             let left = here.left.contains(&(disk, key.clone(), part));
-                            if !kept.contains_key(&part) && (left || shares_fs_blocks(kept, range))
+                            let busy_part = here.busy_parts.contains(&(disk, key.clone(), part));
+                            if !kept.contains_key(&part)
+                                && (left || busy_part || shares_fs_blocks(kept, range))
                             {
                                 shared_block_bytes += range.end - range.start;
                             } else {
@@ -590,18 +629,32 @@ async fn compare_keks(
     node: &madsim::runtime::NodeHandle,
     shadow: &Arc<cladefs::cladefsd::Daemon>,
     live: &Held,
+    unpolled_shred_ok: &BTreeSet<CellId>,
 ) -> Vec<String> {
     let mut found = Vec::new();
     for (cell, generation, kek) in &live.keks {
         let (daemon, cell, generation) = (shadow.clone(), *cell, *generation);
         let unwrapped = node.spawn(async move { daemon.head_kek(cell, generation).await }).await;
         match unwrapped {
-            Ok(Ok(Some(head))) if head.expose() == kek.expose() => {}
-            Ok(Ok(Some(_))) => found.push(format!(
+            Ok(Ok(HeadKek::Key(head))) if head.expose() == kek.expose() => {}
+            Ok(Ok(HeadKek::Key(_))) => found.push(format!(
                 "cell {cell}'s KEK of generation {generation} kept here is not its head's"
             )),
             // A cell whose head never landed: nothing to hold its KEK against.
-            Ok(Ok(None)) => {}
+            Ok(Ok(HeadKek::Absent)) => {}
+            // Shredded on another host: `CellShredded` propagates asynchronously via `events`
+            // polling during the workload, so a host that has not yet observed it (and did not
+            // itself acknowledge the shred) legitimately holds the KEK until its next poll.
+            // After healing, published shreds are never in `unpolled_shred_ok`.
+            Ok(Ok(HeadKek::Shredded)) => {
+                if live.shredded_cells.contains(&cell) || !unpolled_shred_ok.contains(&cell) {
+                    found.push(format!(
+                        "cell {cell}'s KEK of generation {generation}, kept here, unwraps not \
+                         from its head on a fresh daemon: cell {cell} is shredded (known_here={})",
+                        live.shredded_cells.contains(&cell),
+                    ));
+                }
+            }
             Ok(Err(err)) => found.push(format!(
                 "cell {cell}'s KEK of generation {generation}, kept here, unwraps not from its \
                  head on a fresh daemon: {err}"

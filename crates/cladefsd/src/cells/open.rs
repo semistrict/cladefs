@@ -27,23 +27,9 @@ pub(crate) async fn new_cell(daemon: &Arc<Daemon>, tenant: u64) -> Result<CellId
     })
 }
 
-/// cladefs: a new cell of `tenant`'s, its ID given by `daemon`'s bucket up front, and the directory
-/// on `disk` that it is to be made in ([`crate::disks::DiskPool::new_dir`]): its opening makes it
-/// and takes it there in a single taking (epoch 1), with nothing to rename. Whoever makes it, and
-/// fails, says so ([`clean_unmade`]).
-pub(crate) async fn new_managed_cell(
-    daemon: &Arc<Daemon>,
-    disk: &crate::disks::ManagedDisk,
-    tenant: u64,
-) -> Result<(PathBuf, CellId), Errno> {
-    let pool = daemon.disk_pool().ok_or(Errno::ENOTSUP)?;
-    let cell = new_cell(daemon, tenant).await?;
-    let path = pool.new_dir(disk, cell, crate::disks::CopyState::Cell).await?;
-    Ok((path, cell))
-}
-
 /// cladefs: makes `cell` in a directory of its own on `disk`, as `make` does at the path it is
-/// given, and cleans up what a making that failed left there.
+/// given, and cleans up what a making that failed left there. For a caller-named cell; new cells
+/// whose ID nobody was told yet go through [`making_managed_cell`].
 pub(crate) async fn make_in_new_dir<T, E: From<Errno>>(
     daemon: &Arc<Daemon>,
     disk: &crate::disks::ManagedDisk,
@@ -57,19 +43,6 @@ pub(crate) async fn make_in_new_dir<T, E: From<Errno>>(
         clean_failed(daemon, cell, &path).await;
     }
     made
-}
-
-/// cladefs: makes a new cell of `tenant`'s in a directory of its own on a disk the pool picks, as
-/// `make` does at the path it is given, of the cell it is given ([`make_in_new_dir`]).
-pub(crate) async fn make_new<T>(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-    make: impl AsyncFnOnce(PathBuf, CellOf) -> Result<T, CellError>,
-) -> Result<T, CellError> {
-    let disk = daemon.disk_pool().ok_or(Errno::ENOTSUP)?.pick_disk()?;
-    let cell = new_cell(daemon, tenant).await?;
-    let make = async |path| make(path, CellOf::Minted(cell)).await;
-    make_in_new_dir(daemon, &disk, cell, make).await
 }
 
 /// cladefs: cleans up what a making of `cell` at `path` that failed left there, if anything: best
@@ -167,7 +140,7 @@ pub(crate) struct New {
     /// What it holds.
     pub kind: Kind,
     /// The new cell it is (TASK-364): one of the connection's tenant's, or one whose ID was
-    /// allocated before, for the directory it is made in ([`new_managed_cell`]).
+    /// allocated before, for the directory it is made in ([`making_managed_cell`]).
     pub of: CellOf,
     /// Whether the new cell is a standalone host-local ephemeral cell (doc-25).
     pub ephemeral: bool,
@@ -465,6 +438,7 @@ pub(crate) fn errno_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) 
 /// daemon's, so that a kept cell placed later than the one on another host that took the cell last
 /// takes it over (TASK-266: `ESTALE`, its head taken with the daemon's token before it was
 /// placed). Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360).
+#[cfg(all(test, not(madsim)))]
 pub(crate) fn create(
     daemon: &Arc<Daemon>,
     path: PathBuf,
@@ -593,6 +567,41 @@ pub(crate) async fn take_disk_cell_open(
     held.open_cell.start_disk_evidence_prediction();
     release_held(held).await;
     Ok(made)
+}
+
+/// Makes the minted cell `minted`, of `kind` and `capacity` bytes, a standalone ephemeral one, at
+/// `path` on `daemon`, which must not exist (`EEXIST`), and closes it.
+pub(crate) async fn create_minted_ephemeral(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    capacity: u64,
+    minted: CellId,
+    kind: Kind,
+) -> Result<CellId, CellError> {
+    let _held = hold(daemon, path).await?;
+    if exists(path).await? {
+        return Err(Errno::EEXIST.into());
+    }
+    attached_detailed(daemon, path, async |keeping| {
+        let of = CellOf::Minted(minted);
+        OpenCell::create_ephemeral_closed_on(&daemon.host, path, capacity, of, kind, &keeping).await
+    })
+    .await
+}
+
+/// Makes a new managed cell of `tenant`'s, a standalone ephemeral one, on one of `daemon`'s disks
+/// ([`create_minted_ephemeral`], [`making_managed_cell`]).
+pub(crate) async fn create_managed_ephemeral(
+    daemon: &Arc<Daemon>,
+    disk: &Arc<crate::disks::ManagedDisk>,
+    tenant: u64,
+    capacity: u64,
+    kind: Kind,
+) -> Result<CellId, CellError> {
+    let making = async |path: PathBuf, minted| {
+        create_minted_ephemeral(daemon, &path, capacity, minted, kind).await
+    };
+    making_managed_cell(daemon, disk, (tenant, None), making).await
 }
 
 /// Creates the minted cell `minted` in its directory `path` on `daemon` (which must not

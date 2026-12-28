@@ -38,7 +38,6 @@ pub use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::Writer;
 use cladefs_core::pages::Arena;
 use cladefs_core::{CellId, CellOf, Errno, OpenCell};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -241,19 +240,11 @@ pub(crate) fn opening_count() -> usize {
 /// `budget` is 75% of `files`, or `None` when `RLIM_INFINITY`.
 #[cfg(not(madsim))]
 pub(crate) fn nofile_budget() -> Result<Option<(usize, usize)>, Errno> {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: Reads the process's open-file soft limit into `limit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        let err = std::io::Error::last_os_error();
+    let files = crate::open_files_limit().map_err(|err| {
         log::error!("cladefsd: reading RLIMIT_NOFILE for FD admission: {err}");
-        return Err(io_errno(&err));
-    }
-    if limit.rlim_cur == libc::RLIM_INFINITY {
-        return Ok(None);
-    }
-    let files = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
-    let budget = files.saturating_sub(files / 4);
-    Ok(Some((files, budget)))
+        io_errno(&err)
+    })?;
+    Ok(files.map(|files| (files, files - files / 4)))
 }
 
 /// Admits one embedded cell opening if the process retains at least 25% of `RLIMIT_NOFILE`
@@ -463,10 +454,10 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
-            let cell = cells::new_cell(&daemon, tenant).await?;
-            let new = cells::New { capacity, kind, of: CellOf::Minted(cell), ephemeral: false };
-            cells::make_in_new_dir(&daemon, &disk, cell, async |path: PathBuf| {
-                embed(&daemon, &path, Some(new), arena_of(&daemon, tenant)?, false).await
+            cells::making_managed_cell(&daemon, &disk, (tenant, None), async |path, id| {
+                let new = cells::New { capacity, kind, of: CellOf::Minted(id), ephemeral: false };
+                let arena = arena_of(&daemon, tenant)?;
+                embed(&daemon, &path, Some(new), arena, false).await
             })
             .await
         })
@@ -527,18 +518,14 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
-            let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
             let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
-            let made = async {
-                let into = (path.as_path(), Some(tenant), Some(id));
-                cells::fork_version(&daemon, forked, capacity, into).await?;
-                embed(&daemon, &path, None, arena_of(&daemon, tenant)?, false).await
-            };
-            let made = made.await;
-            if let Err(err) = &made {
-                cells::retire_failed_fork(&daemon, id, path, &(*err).into()).await;
-            }
-            made
+            cells::making_managed_cell(&daemon, &disk, (tenant, None), async |path, id| {
+                let to = (path.as_path(), Some(tenant), Some(id));
+                cells::fork_version(&daemon, forked, capacity, to).await?;
+                let arena = arena_of(&daemon, tenant)?;
+                embed(&daemon, &path, None, arena, false).await
+            })
+            .await
         })
         .await
     }

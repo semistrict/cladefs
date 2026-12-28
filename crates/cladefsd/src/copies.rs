@@ -326,21 +326,28 @@ pub(crate) async fn remove(
     cells::remove_upload_interval(d, path);
     cladefs_core::host_cell::forget_directory_on(&d.host, path);
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    blocking(move || {
+    let removed = blocking(move || {
         local_cell::remove_left_dir_on(&local, &dir).map_err(|err| {
             log::warn!("cladefsd: removing {}: {err}", dir.display());
             Errno::EIO
         })
     })
-    .await?;
-    pool.forget(cell, path);
-    Ok(())
+    .await;
+    if removed.is_ok() {
+        pool.forget(cell, path);
+    } else {
+        // `remove_left_dir_on` unlinks `store` first; if a later step failed, finish removing the
+        // undescribed directory on the next sweep once the disk recovers. If `store` is still
+        // intact, `clear_empty` leaves it alone.
+        pool.leave(cell, path, Leftover::Empty);
+    }
+    removed
 }
 
 /// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
-/// the one's before it, left unmade ([`cells::clean_unmade`]), what forks that failed did
-/// ([`cells::failed_fork_removed`]), the rest of a removal cut short, and what hand-overs did
-/// ([`sweep`]).
+/// the one's before it, left unmade ([`cells::clean_unmade`]), the rest of a removal cut short
+/// ([`cells::finish_removal`]), undescribed leftovers ([`cells::clear_empty`]), and what hand-overs
+/// did ([`sweep`]).
 /// What fails is left as it is, for the next sweep of them all: unmade, it opens as no cell.
 pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
@@ -349,13 +356,8 @@ pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     for (cell, path, left) in pool.leftovers() {
         let cleared = match left {
             Leftover::Making => clean(d, cell, &path).await,
-            Leftover::Fork => cells::failed_fork_removed(d, cell, &path).await,
-            Leftover::Removal => match cells::drop_here_result(d, path.clone()).await {
-                Ok(_) => Ok(()),
-                // Whoever asked for the removal finished it since.
-                Err(err) if err.errno == Errno::ENOENT => Ok(()),
-                Err(err) => Err(err.errno),
-            },
+            Leftover::Removal => cells::finish_removal(d, cell, &path).await,
+            Leftover::Empty => cells::clear_empty(d, cell, &path).await,
         };
         match cleared {
             Ok(()) => {

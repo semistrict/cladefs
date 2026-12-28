@@ -228,8 +228,104 @@ fn fuzz_cell_directory_and_framed_formats() {
         repair_cell_dir_hashes,
     );
 
-    assert!(stats.seeds_loaded >= 10, "expected golden seeds from formats/cell-directory");
+    if std::env::var_os("CLADEFS_FUZZ_REPLAY_HEX").is_none()
+        && std::env::var_os("CLADEFS_FUZZ_REPLAY_FILE").is_none()
+    {
+        assert!(stats.seeds_loaded >= 10, "expected golden seeds from formats/cell-directory");
+    }
     assert!(stats.executions > 0);
+}
+
+/// Builds a synthetic `FXLG` segment log for cell 7 / segment 3 containing a single `Runs::Held`
+/// record at `(offset, run_len)` carrying `held_len` bytes, with valid header and record hashes.
+fn synthetic_held_run_log(offset: u64, run_len: u64, held_len: usize) -> Vec<u8> {
+    let salt: u64 = 0x5a1d;
+    let mut buf = vec![0u8; LOG_RECORDS_OFF];
+    buf[..4].copy_from_slice(b"FXLG");
+    buf[4..8].copy_from_slice(&local_cell::FORMAT.current.to_le_bytes());
+    buf[8..16].copy_from_slice(&salt.to_le_bytes());
+    buf[16..24].copy_from_slice(&7u64.to_le_bytes());
+    buf[24..32].copy_from_slice(&3u64.to_le_bytes());
+    buf[32..40].copy_from_slice(&7u64.to_le_bytes());
+    buf[40..44].copy_from_slice(&1u32.to_le_bytes());
+    buf[44..44 + SALT_LEN].fill(0x33);
+    let header_hash = rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+        &buf[..LOG_HASHED_LEN],
+        &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+    );
+    buf[LOG_HASHED_LEN..LOG_HEADER_LEN].copy_from_slice(&header_hash.to_le_bytes());
+
+    // Bincode-encoded versioned `LogRecord { contents, runs: Runs::Held(Bytes(..)) }` + 32-byte MAC.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&local_cell::FORMAT.current.to_le_bytes());
+    payload.extend_from_slice(&1u64.to_le_bytes()); // commits.len()
+    payload.extend_from_slice(&0x0010_0002u64.to_le_bytes()); // commits[0]
+    payload.extend_from_slice(&1u64.to_le_bytes()); // extents.len()
+    payload.extend_from_slice(&7u64.to_le_bytes()); // ExtentId.cell
+    payload.extend_from_slice(&1u64.to_le_bytes()); // ExtentId.sequence
+    payload.extend_from_slice(&offset.to_le_bytes());
+    payload.extend_from_slice(&run_len.to_le_bytes());
+    payload.extend_from_slice(&0u64.to_le_bytes()); // own.len()
+    payload.extend_from_slice(&0u64.to_le_bytes()); // frees.len()
+    payload.push(0); // root: None
+    payload.extend_from_slice(&2u64.to_le_bytes()); // next_sequence
+    payload.push(0); // capacity: None
+    payload.push(0); // continued: None
+    payload.extend_from_slice(&0u64.to_le_bytes()); // versions.len()
+    payload.extend_from_slice(&2u32.to_le_bytes()); // Runs::Held variant
+    payload.extend_from_slice(&(held_len as u64).to_le_bytes());
+    payload.extend(std::iter::repeat_n(0xabu8, held_len));
+    payload.extend_from_slice(&[0u8; MAC_LEN]);
+
+    let start = buf.len();
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&payload);
+    repair_salted_records(&mut buf[start..], salt);
+    buf
+}
+
+#[test]
+fn recover_rejects_sparse_held_run_without_large_allocation() {
+    let valid_store = format!(
+        "{}{}\nblock_size 4096\ncell {}/{}\ncapacity 1048576\n",
+        local_cell::DESCRIPTION_HEADER,
+        local_cell::FORMAT.current,
+        base32_id::Short(0x2f),
+        base32_id::Short(7),
+    );
+    let cell_pad = Padded(7u64).to_string();
+    let seg_pad = Padded(3u64).to_string();
+
+    // Case 1: Hunt ci-4fb5e395 reproducer shape — zero-length run at 1008 MiB with 16 held bytes.
+    // Case 2: Matching length run at 1008 MiB with 16 held bytes on a 0-byte raw segment file.
+    for (offset, run_len, held_len) in
+        [(0x3f00_000f_u64, 0u64, 16usize), (1008u64 << 20, 16u64, 16usize)]
+    {
+        let log = synthetic_held_run_log(offset, run_len, held_len);
+        let dir = MemDir::serial();
+        write_mem_file(&dir, local_cell::DESCRIPTION, valid_store.as_bytes());
+        for sub in [
+            "segments".to_owned(),
+            format!("segments/{cell_pad}"),
+            "extents".to_owned(),
+            format!("extents/{cell_pad}"),
+            "logs".to_owned(),
+            format!("logs/{cell_pad}"),
+            "open-segments".to_owned(),
+            format!("open-segments/{cell_pad}"),
+            "open-extents".to_owned(),
+            format!("open-extents/{cell_pad}"),
+        ] {
+            let _ = dir.create_dir(&sub);
+        }
+        write_mem_file(&dir, &format!("logs/{cell_pad}/{seg_pad}"), &log);
+        write_mem_file(&dir, &format!("open-segments/{cell_pad}/{seg_pad}"), &[]);
+
+        // Must stay within `BoundedAlloc` without allocating ~1 GiB for the sparse offset.
+        let _guard = fuzz_engine::HeapGuard::enter(64 << 20);
+        let _ = LocalCell::recover(dir);
+    }
 }
 
 const BLOCK: usize = 4096;

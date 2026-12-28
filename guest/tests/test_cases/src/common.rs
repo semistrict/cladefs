@@ -84,12 +84,6 @@ pub fn say_daemon_stats(test_setup: &TestSetup, name: &str) {
     }
 }
 
-/// cladefs: the `daemon:` line of a daemon's stats file at `path`, its fields by name: what
-/// fxfs-guest-shared-disk and fxfs-guest-sandboxes report and check of their daemons' writes.
-pub fn daemon_stats(path: &Path) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
-    stats_line(path, "daemon")
-}
-
 /// cladefs: the line of a daemon's stats file at `path` that `about:` begins, its fields by name.
 pub fn stats_line(
     path: &Path,
@@ -105,75 +99,6 @@ pub fn stats_line(
         .collect())
 }
 
-/// cladefs: what a process cost its host, as its kernel counts it, whatever the process says of
-/// itself: what an A/B of LangSmith's pin and a candidate compares of their daemons, the pin's
-/// daemon from before it counted its own writes and memory among them (TASK-330.4).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ProcessCosts {
-    /// What its kernel wrote to disks for it (/proc/PID/io's `write_bytes`; macOS's
-    /// `ri_diskio_byteswritten`).
-    pub disk_written: u64,
-    /// The most memory it held at once (/proc/PID/status's `VmHWM`; macOS's
-    /// `ri_lifetime_max_phys_footprint`).
-    pub peak_rss: u64,
-    /// Its CPU time, its user and system time, in seconds (/proc/PID/stat's; macOS's).
-    pub cpu_secs: f64,
-}
-
-impl ProcessCosts {
-    /// The process `pid`'s, as it runs.
-    #[cfg(target_os = "linux")]
-    pub fn of(pid: u32) -> anyhow::Result<Self> {
-        let read = |file: &str| {
-            let path = format!("/proc/{pid}/{file}");
-            fs::read_to_string(&path).with_context(|| format!("reading {path}"))
-        };
-        Self::parse(&read("io")?, &read("status")?, &read("stat")?, clock_ticks())
-    }
-
-    /// The process `pid`'s, as it runs: what macOS's kernel counts of it ([`usage`]).
-    #[cfg(target_os = "macos")]
-    #[allow(deprecated, reason = "libc's mach_timebase_info, which mach2 has too: the same call")]
-    pub fn of(pid: u32) -> anyhow::Result<Self> {
-        use nix::libc;
-        let usage = usage(pid)?;
-        // Its times are in Mach's absolute time units, of the timebase's fraction of a nanosecond.
-        let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
-        // SAFETY: Writes the timebase into `timebase`.
-        let read = unsafe { libc::mach_timebase_info(&mut timebase) };
-        anyhow::ensure!(read == 0, "the Mach timebase: {read}");
-        let ticks = (usage.ri_user_time + usage.ri_system_time) as f64;
-        Ok(Self {
-            disk_written: usage.ri_diskio_byteswritten,
-            peak_rss: usage.ri_lifetime_max_phys_footprint,
-            cpu_secs: ticks * f64::from(timebase.numer) / f64::from(timebase.denom) / 1e9,
-        })
-    }
-
-    /// From a process's /proc files, `io`, `status` and `stat`, and its kernel's clock ticks a
-    /// second, `ticks`.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux's, and its test's"))]
-    fn parse(io: &str, status: &str, stat: &str, ticks: f64) -> anyhow::Result<Self> {
-        let field = |text: &str, name: &str| -> anyhow::Result<u64> {
-            let line = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
-            let value = line.with_context(|| format!("no {name}"))?.trim();
-            Ok(value.trim_end_matches(" kB").trim().parse()?)
-        };
-        // Past the command's parentheses, which may hold spaces: state is the third field, utime
-        // the fourteenth, stime the fifteenth.
-        let after = &stat[stat.rfind(')').context("no command in stat")? + 2..];
-        let fields: Vec<&str> = after.split(' ').collect();
-        let ticked = |at: usize| -> anyhow::Result<f64> {
-            Ok(fields.get(at - 3).context("a short stat")?.parse::<u64>()? as f64)
-        };
-        Ok(Self {
-            disk_written: field(io, "write_bytes")?,
-            peak_rss: field(status, "VmHWM")? << 10,
-            cpu_secs: (ticked(14)? + ticked(15)?) / ticks,
-        })
-    }
-}
-
 /// cladefs: what macOS's kernel counts of process `pid` (`proc_pid_rusage`): its memory, resident
 /// and its footprint, its disk's writes and its CPU time.
 #[cfg(target_os = "macos")]
@@ -187,61 +112,6 @@ pub fn usage(pid: u32) -> anyhow::Result<nix::libc::rusage_info_v4> {
     };
     anyhow::ensure!(read == 0, "process {pid}'s usage: {}", std::io::Error::last_os_error());
     Ok(usage)
-}
-
-#[cfg(target_os = "linux")]
-fn clock_ticks() -> f64 {
-    // SAFETY: sysconf reads a constant of the system's.
-    (unsafe { nix::libc::sysconf(nix::libc::_SC_CLK_TCK) }) as f64
-}
-
-/// cladefs: the memory limit nearest this process in its cgroups (memory.max, its own cgroup's or
-/// the nearest ancestor's that sets one), and what that cgroup holds now that reclaim can't take
-/// back (memory.stat's anon and shmem: no swap takes them): what the kernel's OOM killer goes by.
-/// None where no cgroup sets a limit.
-pub fn cgroup_memory() -> Option<(u64, u64)> {
-    let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let mut dir = Path::new("/sys/fs/cgroup")
-        .join(cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim_start_matches('/'));
-    loop {
-        if let Ok(max) = fs::read_to_string(dir.join("memory.max")) {
-            let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
-            if let Some(held) = unreclaimable(&max, &stat) {
-                return Some(held);
-            }
-        }
-        // The root's, which sets none, is the last.
-        if dir == Path::new("/sys/fs/cgroup") || !dir.pop() {
-            return None;
-        }
-    }
-}
-
-/// A cgroup's limit, `max` (memory.max's, `max` for none), and what of it its `stat`
-/// (memory.stat's) says reclaim can't take back: None for no limit.
-fn unreclaimable(max: &str, stat: &str) -> Option<(u64, u64)> {
-    let max = max.trim().parse().ok()?;
-    let field = |name: &str| {
-        let value = stat.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
-        value.and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(0)
-    };
-    Some((max, field("anon") + field("shmem")))
-}
-
-/// cladefs: the memory process `pid` holds now (macOS's resident size, [`usage`]), 0 if it says
-/// none, as Linux's.
-#[cfg(target_os = "macos")]
-pub fn resident(pid: u32) -> u64 {
-    usage(pid).map_or(0, |usage| usage.ri_resident_size)
-}
-
-/// cladefs: the memory process `pid` holds now (/proc/PID/status's `VmRSS`), 0 if it says none.
-#[cfg(target_os = "linux")]
-pub fn resident(pid: u32) -> u64 {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let kib = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
-    kib.and_then(|kib| kib.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()).unwrap_or(0)
-        << 10
 }
 
 /// cladefs: a case's measurements, in the fs bench's shape (test_fs_bench.rs), which
@@ -338,14 +208,6 @@ impl Measured {
         !self.failed.is_empty()
     }
 
-    /// Records a process's costs ([`ProcessCosts`]), each a workload named `name.` and the cost.
-    pub fn costs(&mut self, name: &str, costs: ProcessCosts) {
-        let (gib, mib) = ((1u64 << 30) as f64, (1u64 << 20) as f64);
-        self.lower(format!("{name}.disk_written"), "GiB", costs.disk_written as f64 / gib);
-        self.lower(format!("{name}.peak_rss"), "MiB", costs.peak_rss as f64 / mib);
-        self.lower(format!("{name}.cpu"), "s", costs.cpu_secs);
-    }
-
     /// Writes them to CLADEFS_BENCH_RESULTS, if set.
     pub fn save(&self) -> anyhow::Result<()> {
         let Some(dir) = std::env::var_os("CLADEFS_BENCH_RESULTS") else { return Ok(()) };
@@ -379,35 +241,24 @@ pub fn check_durable_median(test_setup: &TestSetup, name: &str) -> anyhow::Resul
 /// what it keeps for a window grows with the pages it maps, which it bounds so (TASK-150.3).
 pub const MAX_DAX_WINDOW: u64 = 64 << 30;
 
-/// cladefs: a case's DAX window: as large as the data, the host's memory, or
-/// `CLADEFS_DAX_WINDOW_MIB`'s if set ([`Window::Large`]); or a small window's, whose cases check it
-/// fills ([`Window::Small`]), as fxfs-guest-checks-dax-small's, which a large one fails (TASK-227).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Window {
-    Large,
-    Small(u64),
-}
-
-/// cladefs: the bytes of a case's DAX window `window` asks for ([`Window`]): the window is address
-/// space, not memory, the daemon's pages it maps one copy whatever the windows' sizes, as
-/// virtio-pmem maps a whole image; its guest makes struct pages for what it reaches alone
-/// (TASK-92.8), and its VM process keeps changes for those pages alone (TASK-227).
-pub fn dax_window(window: Window) -> anyhow::Result<u64> {
+/// cladefs: the bytes of a case's DAX window: as large as the data, the host's memory, or
+/// `CLADEFS_DAX_WINDOW_MIB`'s if set. The window is address space, not memory, the daemon's pages
+/// it maps one copy whatever the windows' sizes, as virtio-pmem maps a whole image; its guest makes
+/// struct pages for what it reaches alone (TASK-92.8), and its VM process keeps changes for those
+/// pages alone (TASK-227).
+pub fn dax_window() -> anyhow::Result<u64> {
     let given = std::env::var("CLADEFS_DAX_WINDOW_MIB").ok();
-    window_bytes(window, given.as_deref(), host_memory()?)
+    window_bytes(given.as_deref(), host_memory()?)
 }
 
-/// cladefs: [`dax_window`]'s bytes, of `window`, `given` CLADEFS_DAX_WINDOW_MIB's, and the host's
-/// memory, `memory` bytes: a large window's `given`'s, or the host's memory, rounded down to a
+/// cladefs: [`dax_window`]'s bytes, `given` CLADEFS_DAX_WINDOW_MIB's, and the host's memory,
+/// `memory` bytes: `given`'s, or the host's memory, rounded down to a
 /// window's 2 MiB, at most [`MAX_DAX_WINDOW`].
-fn window_bytes(window: Window, given: Option<&str>, memory: u64) -> anyhow::Result<u64> {
+fn window_bytes(given: Option<&str>, memory: u64) -> anyhow::Result<u64> {
     const ALIGNMENT: u64 = 2 << 20;
-    match window {
-        Window::Small(bytes) => Ok(bytes),
-        Window::Large if let Some(mib) = given.filter(|mib| !mib.is_empty()) => {
-            Ok(mib.parse::<u64>().context("CLADEFS_DAX_WINDOW_MIB")? << 20)
-        }
-        Window::Large => Ok((memory / ALIGNMENT * ALIGNMENT).min(MAX_DAX_WINDOW)),
+    match given.filter(|mib| !mib.is_empty()) {
+        Some(mib) => Ok(mib.parse::<u64>().context("CLADEFS_DAX_WINDOW_MIB")? << 20),
+        None => Ok((memory / ALIGNMENT * ALIGNMENT).min(MAX_DAX_WINDOW)),
     }
 }
 
@@ -993,33 +844,6 @@ pub fn serve_forked_memory(
     serve_forked_memory_with_diffs(cladefsd, persisted, socket, &[])
 }
 
-/// cladefs: like [`serve_forked_memory`], forking the shared memory cell version into
-/// `target_tenant` so a cross-tenant restored VM's pmem window matches its extent device's tenant.
-pub fn serve_forked_memory_for_tenant(
-    cladefsd: &Path,
-    persisted: PersistedMemory,
-    target_tenant: u64,
-    socket: &Path,
-) -> anyhow::Result<cladefs::CellId> {
-    use cladefs::cladefsd::control::proto::ForkCellRequest;
-    let control = control(cladefsd)?;
-    let PersistedMemory { tenant, cell, version, .. } = persisted;
-    let forked = control.call(async |client| {
-        client
-            .fork_cell(ForkCellRequest {
-                version,
-                tenant,
-                cell,
-                target_tenant: Some(target_tenant),
-                ..Default::default()
-            })
-            .await
-    })?;
-    let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
-    serve_memory(&control, fork, socket, &[])?;
-    Ok(fork)
-}
-
 /// cladefs: a fork of the version `persisted` names, on the daemon at `cladefsd`, with sparse
 /// Firecracker diff memory files `diff_files` overlaid oldest-to-newest before serving at `socket`.
 pub fn serve_forked_memory_with_diffs(
@@ -1154,30 +978,6 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    /// TASK-330.4: a cgroup's limit and what reclaim can't take back of what it holds, its anon
-    /// and shmem; none without a limit.
-    #[test]
-    fn a_cgroups_unreclaimable_memory_reads_from_its_files() {
-        let stat = "anon 1000\nfile 9000\nkernel 5\nshmem 200\nfile_dirty 7\n";
-        assert_eq!(unreclaimable("17179869184\n", stat), Some((17179869184, 1200)));
-        assert_eq!(unreclaimable("max\n", stat), None);
-    }
-
-    /// TASK-330.4: a process's costs are its kernel's counts, its command's spaces and all.
-    #[test]
-    fn a_processs_costs_read_from_its_proc_files() {
-        let io = "rchar: 10\nwchar: 20\nsyscr: 1\nsyscw: 2\nread_bytes: 4096\nwrite_bytes: 8192\n\
-                  cancelled_write_bytes: 0\n";
-        let status = "Name:\tcladefsd\nVmPeak:\t  900 kB\nVmHWM:\t    512 kB\nVmRSS:\t 400 kB\n";
-        let stat = "42 (cladefsd) S 1 42 42 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 9 0";
-        let costs = ProcessCosts::parse(io, status, stat, 100.0).unwrap();
-        assert_eq!(costs, ProcessCosts { disk_written: 8192, peak_rss: 512 << 10, cpu_secs: 3.0 });
-        assert_eq!(
-            format!("{:#}", ProcessCosts::parse("rchar: 1\n", status, stat, 100.0).unwrap_err()),
-            "no write_bytes"
-        );
-    }
-
     /// TASK-164.12: a test's daemon keeps a part cache of its own in the test's directory, as
     /// production's does, unless CLADEFSD_PART_CACHE is said, by the daemon's environment or this
     /// process's, which it takes as it is, empty for none.
@@ -1195,20 +995,16 @@ mod tests {
     }
 
     /// TASK-227: a case's DAX window is the host's memory, rounded down to 2 MiB, at most a
-    /// window's 64 GiB, or CLADEFS_DAX_WINDOW_MIB's, unless it is a small window's, which stays so:
-    /// fxfs-guest-checks-dax-small's window_filled failed in 64 GiB (GCE r886).
+    /// window's 64 GiB, or CLADEFS_DAX_WINDOW_MIB's.
     #[test]
     fn windows_are_as_large_as_the_hosts_memory() {
         let host = |kib: u64| mem_total(&format!("MemTotal:       {kib} kB\nMemFree:  1 kB\n"));
         let (gib, mib) = (1 << 30, 1 << 20);
-        let large = |kib| window_bytes(Window::Large, None, host(kib).unwrap()).unwrap();
+        let large = |kib| window_bytes(None, host(kib).unwrap()).unwrap();
         assert_eq!(large(32_853_144), 31 * gib + 338 * mib);
         assert_eq!(large(256 << 20), MAX_DAX_WINDOW);
-        let small = Window::Small(64 * mib);
-        assert_eq!(window_bytes(small, None, 32 * gib).unwrap(), 64 * mib);
-        assert_eq!(window_bytes(small, Some("8192"), 32 * gib).unwrap(), 64 * mib);
-        assert_eq!(window_bytes(Window::Large, Some("1024"), 32 * gib).unwrap(), gib);
-        assert_eq!(window_bytes(Window::Large, Some(""), 4 * gib).unwrap(), 4 * gib);
+        assert_eq!(window_bytes(Some("1024"), 32 * gib).unwrap(), gib);
+        assert_eq!(window_bytes(Some(""), 4 * gib).unwrap(), 4 * gib);
         assert!(mem_total("MemFree: 1 kB\n").is_err());
     }
 

@@ -14,8 +14,9 @@
 //!
 //! It is configured by one TOML file, `--config`'s or the one `CLADEFS_CONFIG` names: every key is
 //! described in `cladefs_config`, shown in `docs/cladefs.example.toml`, and explained for operators
-//! in `docs/operating.md`. The environment gives it secrets and what each placement changes alone:
-//! `CLADEFSD_TOKEN` (the fencing token, as `--token` or `[daemon].token`), the object storage's
+//! in `docs/operating.md`. The environment gives it secrets, per-invocation logging overrides
+//! (`CLADEFS_LOG_LEVEL`, `CLADEFS_LOG_FORMAT`, which override `[telemetry]`), and what each
+//! placement changes alone: `CLADEFSD_TOKEN` (the fencing token, as `--token` or `[daemon].token`), the object storage's
 //! credentials (`AWS_*`, `GOOGLE_*`, `AZURE_*`), the KMS's, and OpenTelemetry's `OTEL_*`
 //! (`docs/tracing.md`). Without a bucket, a disk to keep cells on and a token that isn't zero, it
 //! refuses to start.

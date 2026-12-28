@@ -907,7 +907,8 @@ mod proptests {
                 model.set_range(l, false);
             }
 
-            let mut out = vec![123..456];
+            let mut out = Vec::new();
+            out.push(123..456);
             normalize_guest_dirty_runs(raw_runs, &extra_pages, &lazy_ranges, disk_size, ps, &mut out);
             for r in &out {
                 prop_assert!(r.end <= disk_size, "normalized run {r:?} exceeds disk_size={disk_size}");

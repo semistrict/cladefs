@@ -30,6 +30,7 @@
 #   EXPLORE_BRANCHES   each suite's --branches (default 2000)
 #   EXPLORE_JOBS       each suite's --jobs, a cluster of 4 VMs (~1.4 GiB) each
 #                      (default nproc/4, 1..12)
+#   EXPLORE_VM_JOBS    --jobs for vm_* suites running nested KVM (default min(EXPLORE_JOBS, 4))
 #   EXPLORE_WALL_TIMEOUT_S  each branch's --wall-timeout-s (default 300: a branch of today's
 #                      cladefs takes 30-100 s of wall time, more with many beside it)
 #   EXPLORE_EXTRA_ARGS more arguments for explore.py
@@ -70,6 +71,10 @@ if [ -z "${EXPLORE_JOBS:-}" ]; then
     EXPLORE_JOBS=$(( $(nproc) / 4 ))
     [ "$EXPLORE_JOBS" -lt 1 ] && EXPLORE_JOBS=1
     [ "$EXPLORE_JOBS" -gt 12 ] && EXPLORE_JOBS=12
+fi
+if [ -z "${EXPLORE_VM_JOBS:-}" ]; then
+    EXPLORE_VM_JOBS="$EXPLORE_JOBS"
+    [ "$EXPLORE_VM_JOBS" -gt 4 ] && EXPLORE_VM_JOBS=4
 fi
 
 # 1. Falsim at FALSIM_REV: checkout and release binary, cached by commit.
@@ -240,9 +245,10 @@ for suite in "${SUITES[@]}"; do
     REPORT_PATH="$ARTIFACTS_DIR/kvm-${suite}-report.json"
     rm -f "$REPORT_PATH"
     SUITE_ROOTFS="$ROOTFS"
-    case "$suite" in vm_*) SUITE_ROOTFS="$VM_ROOTFS" ;; esac
+    SUITE_JOBS="$EXPLORE_JOBS"
+    case "$suite" in vm_*) SUITE_ROOTFS="$VM_ROOTFS"; SUITE_JOBS="$EXPLORE_VM_JOBS" ;; esac
     echo ""
-    echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${EXPLORE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
+    echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${SUITE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
     set +e
     bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/rewind/explore.py" \
         --suite "$suite" \
@@ -252,7 +258,7 @@ for suite in "${SUITES[@]}"; do
         --rootfs "$SUITE_ROOTFS" \
         --time-budget-s "$EXPLORE_BUDGET_S" \
         --branches "$EXPLORE_BRANCHES" \
-        --jobs "$EXPLORE_JOBS" \
+        --jobs "$SUITE_JOBS" \
         --wall-timeout-s "$EXPLORE_WALL_TIMEOUT_S" \
         --report-out "$REPORT_PATH" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

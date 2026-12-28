@@ -273,7 +273,7 @@ pub async fn import_disk_keeping_on(
             )
             .await?
         };
-        let unfinished = Unfinished { host: host.clone(), path: Some(path.to_owned()) };
+        let unfinished = Unfinished::of(host, path, of);
         let (device, kind) = storage.into_parts();
         let open_cell = match kind {
             crate::storage::Kind::Image { cell, .. } => {
@@ -330,6 +330,7 @@ pub async fn import_disk_keeping_on(
             unfinished.delete().await;
             return Err(Error::new(errno));
         }
+        fail::fail_point!("cladefsd::publishing_import");
         if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
             unfinished.delete().await;
             return Err(err);
