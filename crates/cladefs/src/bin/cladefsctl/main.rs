@@ -99,8 +99,8 @@
 //! `HOST:PORT`, none without any, all of the daemon's own site (`SetScopedPeers`); with `--bucket
 //! URL`, with or without the daemon, it publishes them to the bucket at URL instead, for every
 //! daemon on it to take, and prints `generation N`, the peer list's new generation.
-//! Bucket-backed cells move through the bucket (`sync`, `take`/`place`, `drop`); a VM manager moves
-//! ephemeral ones by the hand-over calls of the control API (`StartCellHandover`).
+//! A running VM's cells move by the control API's hand-over calls alone (`QuiesceCellHandover`,
+//! `StartCellHandover`, `ReceiveCellHandover`, `FinishCellHandover`), which a VM manager makes.
 //! `memory-limit` limits the memory the daemon holds extents' pages in to
 //! BYTES, or lifts the limit with `none` (`SetMemoryLimit`); `memory-weight` weighs a tenant's
 //! memory against the others' (`SetMemoryWeight`); `in-flight` sets the bytes in flight a tenant's

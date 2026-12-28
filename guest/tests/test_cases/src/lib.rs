@@ -45,7 +45,7 @@ use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_rocksdb_crash;
 use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
-use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot, TestDaxDiskVersion};
+use test_dax_disk_snapshot::{TestDaxDiskSnapshot, TestDaxDiskToAnotherHost, TestDaxDiskVersion};
 mod test_dax_disk_trim;
 use test_dax_disk_trim::TestDaxDiskTrim;
 mod test_dax_disk_zeroes;
@@ -326,14 +326,14 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestDaxDiskSnapshot),
         ),
         TestCase::new(
-            "dax-disk-live-migration",
+            "dax-disk-stop-and-restore",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration { post_copy: false }),
+            Box::new(TestDaxDiskToAnotherHost { post_copy: false }),
         ),
         TestCase::new(
             "dax-disk-post-copy",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration { post_copy: true }),
+            Box::new(TestDaxDiskToAnotherHost { post_copy: true }),
         ),
         TestCase::new(
             "dax-disk-fio-powerloss",

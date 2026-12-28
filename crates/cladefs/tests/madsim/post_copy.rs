@@ -908,6 +908,114 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
+/// Whether the object at `key` holds a cell's data.
+fn holds_data(key: &str) -> bool {
+    use bucket_cell::layout::Kind;
+    let kind = bucket_cell::layout::kind(key);
+    matches!(kind, Kind::Segment { .. } | Kind::Extent { .. } | Kind::Checkpoint { .. })
+}
+
+/// A move waits for no upload, from the guest's pause until its source host is let go: the bucket
+/// takes no commit of the VM's disks from before the guest writes them until it has read them on the
+/// other host, whose copy is the only one by then, its source gone with its disk. All a move may wait
+/// for in the bucket is the cells' records.
+#[madsim::test]
+async fn a_move_waits_for_no_upload() {
+    /// Far more than any of a move's steps takes, and any backoff of its bucket's requests.
+    const STEP: Duration = Duration::from_secs(60);
+    /// The VM's RAM, on either host.
+    const MEMORY: u64 = u64::MAX - 1;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    // The `Wal` disk's commits are durable on this backup peer. Without one they wait for the bucket,
+    // as they must, and so would the guest, whether it is moved or not.
+    mgr.spawn(answers_peers(2)).await.unwrap();
+    let mut disks = Vec::new();
+    for level in [FsyncLevel::Ordered, FsyncLevel::Wal] {
+        disks.push((made_cell(&mgr, CellKind::Disk, level).await, 0));
+    }
+    gate.hold_writes(Some(holds_data));
+    let mut plans = Vec::new();
+    for (secret, (cell, sequence)) in (91..).zip(&mut disks) {
+        let writing = paused_writer(&nodes[0], *cell, cladefs::Commit::Ordered);
+        let written = madsim::time::timeout(STEP, writing).await;
+        let (at, barrier) = written.expect("pausing the guest waited for an upload");
+        *sequence = at;
+        plans.push(placing(secret, *cell, (10, 12), &barrier));
+    }
+    let exported = export_ram(&nodes[0], MEMORY).await;
+    let manager = &mgr;
+    let moving = futures::future::join_all(plans.iter().map(|plan| async move {
+        let offered = offering(manager, plan, 1).await;
+        received(manager, &offered, 2).await.unwrap();
+    }));
+    let moving = madsim::time::timeout(STEP, moving).await;
+    moving.expect("the disks' hand-over waited for an upload");
+    // The guest runs on the new host from here on, before all its RAM is there, and has its disks
+    // open until its old host is gone.
+    let opened = async || {
+        let disks = disks.clone();
+        let opening = nodes[1].spawn(async move {
+            let mut opened = Vec::new();
+            for (cell, sequence) in disks {
+                let g = guest().await;
+                g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                opened.push((g, cladefs::ExtentId { cell, sequence }));
+            }
+            opened
+        });
+        let opened = madsim::time::timeout(STEP, opening).await;
+        opened.expect("opening a moved disk waited for an upload").unwrap()
+    };
+    let read = async |opened: Vec<(cladefs::cladefsd::guest::Guest, cladefs::ExtentId)>| {
+        let reading = nodes[1].spawn(async move {
+            for (g, extent) in &opened {
+                let read = g.read(*extent, 0, 4096).await.unwrap();
+                assert!(read == block_of(77, extent.sequence), "{extent:?} differs");
+            }
+            opened
+        });
+        let read = madsim::time::timeout(STEP, reading).await;
+        read.expect("reading a moved disk waited for an upload").unwrap()
+    };
+    let running = read(opened().await).await;
+    let receiving = receive_ram(&nodes[1], 1, MEMORY, &exported.1);
+    let received = madsim::time::timeout(STEP, receiving).await;
+    received.expect("the VM's RAM waited for an upload");
+    let leaving = async {
+        left((&nodes[0], 1), &mgr, exported, plans.iter()).await;
+        let drained = async { serving().await.drain(STEP).await };
+        assert_eq!(nodes[0].spawn(drained).await.unwrap(), Ok(()));
+    };
+    let gone = madsim::time::timeout(STEP, leaving).await;
+    gone.expect("letting go of the source host waited for an upload");
+    fence_host(nodes[0].id()).await;
+    for (g, _) in read(running).await {
+        g.close();
+    }
+    // Opened anew, they are read from what the new host alone keeps.
+    for (g, _) in read(opened().await).await {
+        g.close();
+    }
+    // Neither disk's commits are in the bucket yet, and they go there, from the new host, once it
+    // takes them.
+    let mut uploads = Vec::new();
+    for (cell, _) in disks {
+        let mut upload = mgr.spawn(async move {
+            connect(2).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        });
+        let early = madsim::time::timeout(Duration::from_secs(5), &mut upload).await;
+        assert!(early.is_err(), "{cell} was uploaded, so its move had no upload to wait for");
+        uploads.push(upload);
+    }
+    gate.hold_writes(None);
+    for upload in uploads {
+        madsim::time::timeout(STEP, upload).await.expect("a released upload is stuck").unwrap();
+    }
+}
+
 /// Exports the RAM of a paused VM on host `source`: the VM, and the ticket of its RAM.
 pub(super) async fn export_ram(
     source: &madsim::runtime::NodeHandle,
