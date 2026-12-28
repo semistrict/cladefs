@@ -82,6 +82,9 @@ pub enum TargetFault {
     /// as one whose disk failed the marker's sync.
     MarkedStaged,
     FileUnanswered,
+    /// Flips a bit of the next piece with data that a persistent hand-over's target reads from its
+    /// source, live or closed, once: as what carried it, or either host's memory, may.
+    PieceDamaged,
     /// Has the target refuse the cell it is asked to move.
     Refuses(Errno),
     /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
@@ -144,6 +147,22 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// `piece`, damaged if [`TargetFault::PieceDamaged`] is armed on `daemon`, which it then no longer is.
+#[cfg(madsim)]
+fn damaged(
+    daemon: &Daemon,
+    mut piece: crate::peers::proto::MigrateFileRequest,
+) -> crate::peers::proto::MigrateFileRequest {
+    let mut fault = daemon.migrations.fault.armed.lock().unwrap();
+    if let Some(byte) = piece.bytes.first_mut()
+        && *fault == Some(TargetFault::PieceDamaged)
+    {
+        *byte ^= 1;
+        *fault = None;
+    }
+    piece
 }
 
 /// Per-daemon hand-over state (no process-wide statics).

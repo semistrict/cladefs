@@ -6,7 +6,7 @@ import AppKit
 import SwiftUI
 
 /// A new ext4 disk image: the embedded ext4 seed grown in the fused guest to the image's size
-/// (`cladefs_fskit_make_ext4`), never `mkfs`. CladeFS makes and mounts ext4 only.
+/// (`cladefs_fskit_make_ext4`), never `mkfs`. CladeFS makes ext4 only.
 enum Ext4Image {
     /// The seed's size (`EXT4_SEED_BYTES`).
     static let minimumMiB: UInt64 = 256

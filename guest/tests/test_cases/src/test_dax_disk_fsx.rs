@@ -416,7 +416,6 @@ RUN apk add --no-cache e2fsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{MNT, fsck, mkfs, mount_dax, umount, wait_for_disk};
     use crate::guest_dax::{is_dax, try_vsock_connect};
     use nix::libc;
@@ -1525,8 +1524,8 @@ mod guest {
 
             match phase.as_str() {
                 "seed" => {
-                    mkfs(FsKind::Ext4);
-                    mount_dax(FsKind::Ext4);
+                    mkfs();
+                    mount_dax();
                     let collapse = probe_collapse_range();
                     assert!(
                         collapse,
@@ -1549,12 +1548,12 @@ mod guest {
                     drop(file);
                     File::open(MNT).unwrap().sync_all().unwrap();
                     umount();
-                    fsck(FsKind::Ext4);
+                    fsck();
                     eprintln!("fsx guest: seed phase complete (len={:#x})", engine.ref_buf.len());
                     println!("FSX_PHASE_OK seed");
                 }
                 "tight" => {
-                    mount_dax(FsKind::Ext4);
+                    mount_dax();
                     let file = OpenOptions::new().read(true).write(true).open(FSX_PATH).unwrap();
                     assert!(is_dax(FSX_PATH), "{FSX_PATH} must be DAX");
                     let mut engine = FsxEngine::new(seed, "tight", true);
@@ -1574,12 +1573,12 @@ mod guest {
                     drop(file);
                     File::open(MNT).unwrap().sync_all().unwrap();
                     umount();
-                    fsck(FsKind::Ext4);
+                    fsck();
                     eprintln!("fsx guest: tight phase complete (len={:#x})", engine.ref_buf.len());
                     println!("FSX_PHASE_OK tight");
                 }
                 "eager" => {
-                    mount_dax(FsKind::Ext4);
+                    mount_dax();
                     let file = OpenOptions::new().read(true).write(true).open(FSX_PATH).unwrap();
                     assert!(is_dax(FSX_PATH), "{FSX_PATH} must be DAX");
                     let mut engine = FsxEngine::new(seed, "eager", true);
@@ -1630,7 +1629,7 @@ mod guest {
                     panic!("host did not SIGKILL eager VM");
                 }
                 "verify" => {
-                    mount_dax(FsKind::Ext4);
+                    mount_dax();
                     drop_caches();
                     let file = File::open(FSX_PATH).unwrap();
                     assert!(is_dax(FSX_PATH), "{FSX_PATH} must be DAX");
@@ -1642,7 +1641,7 @@ mod guest {
                     drop(file);
                     verify_cold_corpus("verify");
                     umount();
-                    fsck(FsKind::Ext4);
+                    fsck();
                     eprintln!(
                         "fsx guest: post-crash cold-restore verification passed (len={:#x})",
                         engine.ref_buf.len()

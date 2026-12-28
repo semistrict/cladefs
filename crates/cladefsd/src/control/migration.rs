@@ -194,6 +194,14 @@ impl Control {
         Ok(Response::new(ReceiveCellHandoverResponse { transferred_bytes, reused_bytes }))
     }
 
+    pub(super) async fn finish_cell_handover_rpc(
+        &self,
+        request: Request<FinishCellHandoverRequest>,
+    ) -> Result<Response<FinishCellHandoverResponse>, Status> {
+        crate::migration::handover::finish(&self.daemon, request.into_inner().plan).await?;
+        Ok(Response::new(FinishCellHandoverResponse {}))
+    }
+
     pub(super) async fn abort_cell_handover_rpc(
         &self,
         request: Request<AbortCellHandoverRequest>,

@@ -590,16 +590,19 @@ impl Vm {
         result
     }
 
-    /// A version of its memory cell, made now; of an ephemeral cell, a checkpoint: what a persist
-    /// answers, which `/snapshot/create` returns. Its cell, and the version (`CellVersion`'s
-    /// fields), or 0 and what the checkpoint committed, ephemeral, as a memory cell's snapshot
-    /// was answered before (`memory_cell`).
+    /// A version of its memory cell, made now, its image flushed; of an ephemeral cell, a
+    /// checkpoint: what a persist answers, which `/snapshot/create` returns. Its cell, and the
+    /// version (`CellVersion`'s fields), or 0 and what the checkpoint committed, ephemeral, as a
+    /// memory cell's snapshot was answered before (`memory_cell`).
     pub(super) fn version(&self) -> Result<serde_json::Value, Error> {
         let cell = self.cell().cell();
         if self.cell().is_ephemeral() {
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             let committed = (self.runtime)
-                .block_on(Box::pin(self.cell().quiesce_ephemeral()))
+                .block_on(Box::pin(async {
+                    self.cell().commit_image_frees().await?;
+                    self.cell().quiesce_ephemeral().await
+                }))
                 .map_err(|err| Error::Core(err.context("checkpointing its memory cell")))?;
             return Ok(serde_json::json!({
                 "tenant": cell.tenant, "cell": cell.id, "version": 0,
@@ -608,7 +611,10 @@ impl Vm {
         }
         // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let version = (self.runtime)
-            .block_on(Box::pin(self.cell().make_version(None)))
+            .block_on(Box::pin(async {
+                self.cell().commit_image_frees().await?;
+                self.cell().make_version(None).await
+            }))
             .map_err(|err| Error::Core(err.context("making a version of its memory cell")))?;
         let version = CellVersion { tenant: cell.tenant, cell: cell.id, version };
         let mut result = serde_json::to_value(version).expect("a version as JSON");

@@ -146,6 +146,8 @@ boxed_service! {
             -> StartCellHandoverResponse = start_cell_handover_rpc;
         rpc receive_cell_handover(ReceiveCellHandoverRequest)
             -> ReceiveCellHandoverResponse = receive_cell_handover_rpc;
+        rpc finish_cell_handover(FinishCellHandoverRequest)
+            -> FinishCellHandoverResponse = finish_cell_handover_rpc;
         rpc abort_cell_handover(AbortCellHandoverRequest)
             -> AbortCellHandoverResponse = abort_cell_handover_rpc;
         rpc wait_memory_post_copy(WaitMemoryPostCopyRequest)

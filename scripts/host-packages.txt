@@ -7,8 +7,8 @@ build-essential pkg-config python3 curl ca-certificates git rsync e2fsprogs sqli
 # e2fsprogs 1.47.1 or later, docs/operating.md): Debian's and Ubuntu's e2fsprogs only suggest
 # it. Its -dev package, named alike across their releases, unlike the library's own.
 libarchive-dev
-# mkfs.xfs, for the guest tests' own kernel XFS, which they make as root (script_run's Loop): a
-# jailed run's are root's.
+# mkfs.xfs, for the RAM-backed host disk the nightly's measurements keep their results on
+# (scripts/perf_nightly.py), as their earlier records' was.
 xfsprogs
 # Clang builds Firecracker's bindings. Linux builds link with lld, and libclang-rt-dev
 # provides sanitizer headers and runtimes.

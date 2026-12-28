@@ -195,7 +195,7 @@ host_tree() {
 
 # host_kernel KIND [WORK] builds cladefs's x86-64 guest kernel of KIND from the source
 # (scripts/build-guest-kernel.sh): release; debug (lockdep, KCSAN, DEBUG_ATOMIC_SLEEP); kasan
-# (KASAN, KFENCE, UBSAN, lockdep); xfs-debug (XFS_DEBUG, online scrub); ext4-debug (EXT4_DEBUG,
+# (KASAN, KFENCE, UBSAN, lockdep); ext4-debug (EXT4_DEBUG,
 # ext4's own checks); coverage (gcov of fs/cladefs); or rust-checks (its Rust's debug
 # assertions and overflow checks). It builds in the work directory WORK (default
 # $work/guest-kernel-KIND), its log host_kernel_log (default RESULTS/guest-kernel.log), and
@@ -213,16 +213,15 @@ host_tree() {
 host_kernel() {
     local kind=$1 kernel_work=${2:-$work/guest-kernel-$1} key cache built old
     local log=${host_kernel_log:-$results/guest-kernel.log}
-    local debug=0 kasan=0 xfs_debug=0 ext4_debug=0 coverage=0
+    local debug=0 kasan=0 ext4_debug=0 coverage=0
     case $kind in
         release) ;;
         debug) debug=1 ;;
         kasan) kasan=1 ;;
-        xfs-debug) xfs_debug=1 ;;
         ext4-debug) ext4_debug=1 ;;
         coverage) coverage=1 ;;
         *)
-            echo "host_kernel: a kernel is release, debug, kasan, xfs-debug, ext4-debug or coverage" >&2
+            echo "host_kernel: a kernel is release, debug, kasan, ext4-debug or coverage" >&2
             return 2
             ;;
     esac
@@ -263,8 +262,7 @@ host_kernel_build() {
     measurement_refuses "The $kind guest kernel's build"
     env -u RUSTUP_TOOLCHAIN CLADEFS_GUEST_KERNEL_WORK="$1" \
         CLADEFS_GUEST_KERNEL_DEBUG="$debug" CLADEFS_GUEST_KERNEL_KASAN="$kasan" \
-        CLADEFS_GUEST_KERNEL_XFS_DEBUG="$xfs_debug" CLADEFS_GUEST_KERNEL_EXT4_DEBUG="$ext4_debug" \
-        CLADEFS_GUEST_KERNEL_COVERAGE="$coverage" \
+        CLADEFS_GUEST_KERNEL_EXT4_DEBUG="$ext4_debug" CLADEFS_GUEST_KERNEL_COVERAGE="$coverage" \
         "$repo/scripts/build-guest-kernel.sh" x86_64 > "$log" 2>&1
 }
 

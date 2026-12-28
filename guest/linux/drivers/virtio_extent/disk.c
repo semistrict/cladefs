@@ -2,8 +2,8 @@
 // Copyright 2026 The cladefs Authors.
 /*
  * cladefs: an extent device whose DAX window is its cell's block device, byte for byte (doc-4's
- * F_DISK, board 14870), as a disk: a gendisk over the window, which stock filesystems (ext4, XFS)
- * mount, with -o dax too, the window's dax_device its DAX host.
+ * F_DISK, board 14870), as a disk: a gendisk over the window, which a stock filesystem (ext4)
+ * mounts, with -o dax too, the window's dax_device its DAX host.
  *
  * Bios and filesystem DAX share the same memory. Bios ask dax_direct_access only for a kernel
  * address, so window.c serves them without making struct pages. The host serves the image as
@@ -614,7 +614,7 @@ static void vext_disk_submit_bio(struct bio *bio)
 
 	/*
 	 * A COMMIT persists all reported runs atomically in one COW root. When a write bio carries
-	 * both REQ_PREFLUSH and REQ_FUA (such as ext4/JBD2's or XFS's journal commit block), drain
+	 * both REQ_PREFLUSH and REQ_FUA (such as ext4/JBD2's journal commit block), drain
 	 * prior dirty runs first: if they fit alongside this bio in one chunk, copy and commit both
 	 * in one atomic RPC; if prior dirty runs overflow a chunk, finish publishing all prior data
 	 * before copying the FUA bio so the commit record can never be published ahead of its data.

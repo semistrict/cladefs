@@ -2,7 +2,7 @@
 
 The multi-VM server for CladeFS (board 13467): one process running many microVMs — **Firecracker** on Linux (KVM) or **libmachine** (`crates/libmachine`) on arm64 macOS (Hypervisor.framework) — managed over `machined.v1.Machined` ([`proto/machined/v1/machined.proto`](proto/machined/v1/machined.proto)).
 It embeds cladefs's extent daemon, one per process, shared by its machines (`libcladefs`, board 13471), and serves that daemon's `cladefs.cladefsd.v1.Cladefsd` (and its health service) on the same endpoint, so that one endpoint manages both cells and machines.
-Every machine boots from a `Kind::Disk` cell (board 13992): its `root`, XFS-DAX on `/dev/vext0` (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait`); `CreateCell`, `ImportImage` and `ForkCell` of the Cladefsd service make one, and a cell is one machine's at a time.
+Every machine boots from a `Kind::Disk` cell (board 13992): its `root`, ext4-DAX on `/dev/vext0` (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rw rootwait`); `CreateCell`, `ImportImage` and `ForkCell` of the Cladefsd service make one, and a cell is one machine's at a time.
 
 ## Linux Firecracker density & lifecycle features
 
@@ -11,7 +11,7 @@ On Linux, `machined` spawns each Firecracker process (`--api-sock`, `--enable-pc
 - **Per-VM process isolation (`--vm-uid-base`, default `100000`):** every Firecracker process runs under its own unique unprivileged `(uid, gid)` pair (distinct from `machined` and every sibling VM), `CLONE_NEWNS` + `pivot_root` + `umount2(MNT_DETACH)` root containing only its own staged sockets/devices/artifacts, `CLONE_NEWPID`, `CLONE_NEWIPC`, `CLONE_NEWUTS`, and `CLONE_NEWNET`, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE=0`, `PR_SET_PDEATHSIG(SIGKILL)`, cleared environment, and a cell-scoped `cladefsd` Unix socket (`0600`, owned by the VM's UID/GID).
   Fails hard if `machined` lacks root privileges rather than silently running unisolated.
 - **Per-VM cgroup v2 leaf (`--cgroup-base`, default `/sys/fs/cgroup/machined-vms`):** places every Firecracker child into its own leaf cgroup v2 outside `machined`'s own cgroup with `+memory` enabled before `InstanceStart` / `/snapshot/load`, so that the memory governor of `machined`'s embedded `cladefsd` sees each VM's own memory pressure, and may count the VM in when it has the kernel move cold memory to zram.
-- **XFS-DAX `F_DISK` + `Mappings` memory backend:** attaches the root cell via `PUT /cladefs/root` (`disk: true`, vsock `stream` on port `0x4658_0000`) paired with a backend-served `PUT /pmem/root` sized to the disk cell (or `root_dax_window_bytes`), backed by either a caller-supplied `memory_backend_socket` or an automatically managed host-local ephemeral `Kind::Memory` cell.
+- **ext4-DAX `F_DISK` + `Mappings` memory backend:** attaches the root cell via `PUT /cladefs/root` (`disk: true`, vsock `stream` on port `0x4658_0000`) paired with a backend-served `PUT /pmem/root` sized to the disk cell (or `root_dax_window_bytes`), backed by either a caller-supplied `memory_backend_socket` or an automatically managed host-local ephemeral `Kind::Memory` cell.
   The guest's RAM must hold what its `virtio_extent` driver pins for the windows at probe (about 35 MiB a TiB) twice over (board 17376); a host whose KVM has no TDP MMU (`kvm.tdp_mmu`, `kvm_intel.ept`, `kvm_amd.npt`) takes at most 512 GiB of windows a VM, as does any guest that can see VMX or SVM, including on restore.
   The snapshot sidecar records the windows so a restore checks them before Firecracker loads it (board 17371).
 - **Virtio-balloon (`balloon: true`):** configures `free_page_reporting: true`, `deflate_on_oom: true`, `stats_polling_interval_s: 0` (zero idle polling wakeups).
@@ -55,7 +55,7 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   What an earlier machined left there goes as it starts.
 - `--helper PATH` (alias `--firecracker`): the VMM binary (`firecracker` on Linux, defaulting to beside `machined`, `PATH`, or `/usr/local/bin/firecracker`; `machined-vm` beside `machined` on macOS).
 - `--cgroup-base PATH` (Linux only): base directory under `/sys/fs/cgroup` for per-VM cgroup v2 leaves (defaults to `/sys/fs/cgroup/machined-vms`).
-  Placement fails hard by default so that no VM silently runs where `cladefsd`'s memory governor can't tell its memory pressure; pass `--allow-ungoverned-cgroup` to opt out in unprivileged dev/test environments.
+  A VM that can't be placed in one doesn't start: `cladefsd`'s memory governor couldn't tell its memory pressure.
 - `--vm-uid-base UID` (Linux only): base unprivileged UID/GID for per-VM isolated Firecracker processes (defaults to `100000`, allocating a unique `(uid, gid)` per live VM).
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`): its disks, bucket, KMS and memory budget.
   Unless given (or `--cladefs-socket` is given), one local disk in `<state>/cladefs` with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made once): a developer's machine's.

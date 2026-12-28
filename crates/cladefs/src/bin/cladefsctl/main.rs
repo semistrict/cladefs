@@ -40,7 +40,7 @@
 //! back from the one after it (`ESTALE`), and its commits fail once a later one takes it. `sync`
 //! returns once every commit of the cell at DIR is durable and in object storage, as before a clean
 //! stop: through the daemon, a cell a VM has open as of then. `import` makes a disk cell at DIR, of
-//! CAPACITY bytes, holding a filesystem (ext4 unless `--fs` says XFS or a raw image) of the container image IMAGE
+//! CAPACITY bytes, holding a filesystem (ext4 unless `--fs` says a raw image) of the container image IMAGE
 //! (TASK-39.5), a base for VMs to boot forks of: IMAGE is an OCI image layout, as `skopeo copy`
 //! makes, or `docker save` (whose tarball is one, once extracted), holding the image REF names, or
 //! its only image; or a tar archive of one layer, gzipped or not, as `docker export` makes. Files
@@ -100,7 +100,7 @@
 //! URL`, with or without the daemon, it publishes them to the bucket at URL instead, for every
 //! daemon on it to take, and prints `generation N`, the peer list's new generation.
 //! A running VM's cells move by the control API's hand-over calls alone (`QuiesceCellHandover`,
-//! `StartCellHandover`, `ReceiveCellHandover`), which a VM manager makes.
+//! `StartCellHandover`, `ReceiveCellHandover`, `FinishCellHandover`), which a VM manager makes.
 //! `memory-limit` limits the memory the daemon holds extents' pages in to
 //! BYTES, or lifts the limit with `none` (`SetMemoryLimit`); `memory-weight` weighs a tenant's
 //! memory against the others' (`SetMemoryWeight`); `in-flight` sets the bytes in flight a tenant's

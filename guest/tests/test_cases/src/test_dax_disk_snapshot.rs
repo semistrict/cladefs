@@ -69,7 +69,8 @@ mod host {
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
-        DropVersionsRequest, EndMemoryPostCopyRequest, GetStatsRequest, HandoverCell,
+        DropVersionsRequest, EndMemoryPostCopyRequest, FinishCellHandoverRequest, GetStatsRequest,
+        HandoverCell,
         ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
         PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
         ResizeCellRequest, ServeMemoryRequest, ServePostCopyMemoryRequest,
@@ -821,11 +822,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 &serde_json::json!({ "state": "Released" }),
             )?;
 
-            let drop_source = || {
-                src_ctrl.call(async |c| {
-                    c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
-                })
-            };
             let paused = if let (Some(quiesced), Some(peers)) = (quiesced, &peers) {
                 let mut plan = live_plan.context("missing live disk plan")?;
                 plan.cells[0].committed = quiesced.committed;
@@ -844,13 +840,15 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     .await
                 })?;
                 ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
-                Some(src_fc)
+                Some((src_fc, plan))
             } else {
                 src_ctrl.call(async |c| {
                     c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
                 })?;
                 src_fc.kill()?;
-                drop_source()?;
+                src_ctrl.call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                })?;
                 dst_ctrl.call(async |c| {
                     c.create_cell(CreateCellRequest {
                         capacity: INITIAL,
@@ -961,7 +959,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                         "dax-disk-snapshot: skipping VerifyDiskDax oracle barrier on non-Linux host"
                     );
                 }
-                let src_fc = paused.context("missing disk hand-over")?;
+                let (src_fc, plan) = paused.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
                     c.end_memory_post_copy(EndMemoryPostCopyRequest {
                         tenant: src_mem.tenant,
@@ -980,7 +978,24 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 drop(reader);
                 drop(stream);
                 src_fc.kill()?;
-                drop_source()?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    match src_ctrl.call(async |c| {
+                        c.finish_cell_handover(FinishCellHandoverRequest {
+                            plan: Some(plan.clone()),
+                        })
+                        .await
+                    }) {
+                        Ok(_) => break,
+                        Err(err)
+                            if err.errno() == Some(cladefs::Errno::EAGAIN)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
                 // Remove the entire peer before touching cold RAM. A late
                 // request to the source must not be necessary even for pages
                 // that never faulted while the destination was live.
@@ -1042,7 +1057,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{DEVICE, fsck, mkfs, mount_dax, umount};
     use crate::guest_dax::{is_dax, role_from_host, run, try_vsock_connect};
     use std::fs;
@@ -1160,8 +1174,8 @@ mod guest {
     impl Test for TestDaxDiskSnapshot {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let before = pattern(8 * MIB as usize, 0x11);
             let after = pattern(8 * MIB as usize, 0x22);
@@ -1209,7 +1223,7 @@ mod guest {
             verify_file(&format!("/mnt/disk/only-{who}"), &own);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-{who}").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -1218,8 +1232,8 @@ mod guest {
     impl Test for TestDaxDiskToAnotherHost {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let base_data = pattern(4 * MIB as usize, 0x41);
             write_file("/mnt/disk/base", &base_data, true);
@@ -1274,7 +1288,7 @@ mod guest {
             verify_file("/mnt/disk/after-migration", &after);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-dst").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

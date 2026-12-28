@@ -25,21 +25,21 @@ use test_cells_per_host::TestCellsPerHost;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
 mod test_dax_dirty_tracking;
-use test_dax_dirty_tracking::{DirtyTrackFs, TestDaxDirtyTracking};
-mod test_dax_disk_cow;
-use test_dax_disk_cow::TestDaxDiskCow;
+use test_dax_dirty_tracking::TestDaxDirtyTracking;
+mod test_dax_disk_faults;
+use test_dax_disk_faults::TestDaxDiskFaults;
+mod test_dax_disk_file_stress;
+use test_dax_disk_file_stress::TestDaxDiskFileStress;
 mod test_dax_disk_fsx;
 use test_dax_disk_fsx::TestDaxDiskFsx;
 mod test_dax_disk_go_link;
 use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
 mod test_dax_xfstests;
-use test_dax_xfstests::{Suite as XfstestsSuite, TestDaxXfstests, XfstestsFs};
+use test_dax_xfstests::{Suite as XfstestsSuite, TestDaxXfstests};
 mod test_dax_disk_import;
-use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
+use test_dax_disk_import::TestDaxDiskImport;
 mod test_dax_disk_lmdb_crash;
 use test_dax_disk_lmdb_crash::TestDaxDiskLmdbCrash;
-mod test_dax_disk_reflink;
-use test_dax_disk_reflink::TestDaxDiskReflink;
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_rocksdb_crash;
@@ -156,7 +156,7 @@ macro_rules! tags {
 }
 
 tags! {
-    /// scripts/test-e2e.sh's cases unless it is told others: XFS/ext4 on `F_DISK` DAX block
+    /// scripts/test-e2e.sh's cases unless it is told others: ext4 on `F_DISK` DAX block
     /// devices, snapshots, live migration, online resize, pgbench, and the virtio-extent driver
     /// checks.
     E2e = "e2e",
@@ -220,11 +220,11 @@ impl Shard {
     }
 }
 
-/// xfstests' wider groups on `fs` ([`XfstestsSuite::Broad`]), the `part`th part of
+/// xfstests' wider groups ([`XfstestsSuite::Broad`]), the `part`th part of
 /// [`test_dax_xfstests::BROAD_PARTS`].
-fn broad_xfstests(name: &'static str, fs: XfstestsFs, part: usize) -> TestCase {
+fn broad_xfstests(name: &'static str, part: usize) -> TestCase {
     let suite = XfstestsSuite::Broad(Shard::new(part, test_dax_xfstests::BROAD_PARTS));
-    TestCase::new(name, &[Tag::Nightly], Box::new(TestDaxXfstests { fs, suite }))
+    TestCase::new(name, &[Tag::Nightly], Box::new(TestDaxXfstests { suite }))
 }
 
 pub fn test_cases() -> Vec<TestCase> {
@@ -232,34 +232,20 @@ pub fn test_cases() -> Vec<TestCase> {
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Ext4)),
         TestCase::new(
-            "dax-disk-dirty-tracking-xfs",
+            "dax-disk-dirty-tracking",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDirtyTracking { fs: DirtyTrackFs::Xfs }),
+            Box::new(TestDaxDirtyTracking),
         ),
         TestCase::new(
-            "dax-disk-dirty-tracking-ext4",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDirtyTracking { fs: DirtyTrackFs::Ext4 }),
-        ),
-        TestCase::new(
-            "dax-disk-xfstests-xfs",
+            "dax-disk-xfstests",
             &[Tag::Nightly],
-            Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs, suite: XfstestsSuite::Dax }),
-        ),
-        TestCase::new(
-            "dax-disk-xfstests-ext4",
-            &[Tag::Nightly],
-            Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4, suite: XfstestsSuite::Dax }),
+            Box::new(TestDaxXfstests { suite: XfstestsSuite::Dax }),
         ),
         // One after another, so that the nightly's shards, every Nth case each, run them apart.
-        broad_xfstests("dax-disk-xfstests-xfs-broad-1", XfstestsFs::Xfs, 1),
-        broad_xfstests("dax-disk-xfstests-xfs-broad-2", XfstestsFs::Xfs, 2),
-        broad_xfstests("dax-disk-xfstests-xfs-broad-3", XfstestsFs::Xfs, 3),
-        broad_xfstests("dax-disk-xfstests-xfs-broad-4", XfstestsFs::Xfs, 4),
-        broad_xfstests("dax-disk-xfstests-ext4-broad-1", XfstestsFs::Ext4, 1),
-        broad_xfstests("dax-disk-xfstests-ext4-broad-2", XfstestsFs::Ext4, 2),
-        broad_xfstests("dax-disk-xfstests-ext4-broad-3", XfstestsFs::Ext4, 3),
-        broad_xfstests("dax-disk-xfstests-ext4-broad-4", XfstestsFs::Ext4, 4),
+        broad_xfstests("dax-disk-xfstests-broad-1", 1),
+        broad_xfstests("dax-disk-xfstests-broad-2", 2),
+        broad_xfstests("dax-disk-xfstests-broad-3", 3),
+        broad_xfstests("dax-disk-xfstests-broad-4", 4),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
         TestCase::new("dax-disk-discards", &[Tag::Nightly], Box::new(TestDaxDisk::Discards)),
         // How many VMs on ext4-DAX forks of one base a host holds (board 5581), each boot's cell work
@@ -289,20 +275,11 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
         TestCase::new("dax-disk-ext4-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeExt4)),
         TestCase::new("dax-disk-go-link", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
+        TestCase::new("dax-disk-faults", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskFaults)),
         TestCase::new(
-            "dax-disk-xfs-cow",
+            "dax-disk-file-stress",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskCow { fs: crash_harness::FsKind::Xfs }),
-        ),
-        TestCase::new(
-            "dax-disk-ext4-faults",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskCow { fs: crash_harness::FsKind::Ext4 }),
-        ),
-        TestCase::new(
-            "dax-disk-xfs-reflink",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskReflink),
+            Box::new(TestDaxDiskFileStress),
         ),
         TestCase::new(
             "dax-disk-profile-16g",
@@ -319,16 +296,7 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::Manual],
             Box::new(TestDaxDisk::Profile(256 << 30)),
         ),
-        TestCase::new(
-            "dax-disk-import-xfs",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskImport { fs: DiskFsKind::Xfs }),
-        ),
-        TestCase::new(
-            "dax-disk-import-ext4",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
-        ),
+        TestCase::new("dax-disk-import", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskImport)),
         TestCase::new(
             "dax-disk-zeroes",
             &[Tag::E2e, Tag::Nightly],
@@ -350,16 +318,7 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::Manual],
             Box::new(TestDaxDiskTrim { window: 10 << 40 }),
         ),
-        TestCase::new(
-            "dax-disk-resize",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskResize { fs: crash_harness::FsKind::Ext4 }),
-        ),
-        TestCase::new(
-            "dax-disk-resize-xfs",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskResize { fs: crash_harness::FsKind::Xfs }),
-        ),
+        TestCase::new("dax-disk-resize", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskResize)),
         TestCase::new("dax-disk-version", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskVersion)),
         TestCase::new(
             "dax-disk-snapshot",
@@ -377,14 +336,9 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestDaxDiskToAnotherHost { post_copy: true }),
         ),
         TestCase::new(
-            "dax-disk-fio-powerloss-xfs",
+            "dax-disk-fio-powerloss",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestFioPowerloss { fs: crash_harness::FsKind::Xfs }),
-        ),
-        TestCase::new(
-            "dax-disk-fio-powerloss-ext4",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestFioPowerloss { fs: crash_harness::FsKind::Ext4 }),
+            Box::new(TestFioPowerloss),
         ),
         TestCase::new("dax-disk-lmdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskLmdbCrash)),
         TestCase::new("dax-disk-rocksdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskRocksdbCrash)),

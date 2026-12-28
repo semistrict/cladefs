@@ -390,7 +390,6 @@ DAEMON_PROBES = frozenset({
     "fdisk_attach",
     "fdisk_commit",
     "import_ext4_start",
-    "import_xfs_proto",
     "stream_auth_ok",
 })
 

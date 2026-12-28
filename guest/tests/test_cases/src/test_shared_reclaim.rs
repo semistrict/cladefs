@@ -392,7 +392,6 @@ mod host {
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{mkfs, mount_dax, umount, wait_for_disk};
     use nix::libc;
     use std::io::{BufRead as _, BufReader, Write as _};
@@ -455,8 +454,8 @@ mod guest {
     const RAM_SALT: u64 = 0x4a11;
 
     fn write_file() {
-        mkfs(FsKind::Ext4);
-        mount_dax(FsKind::Ext4);
+        mkfs();
+        mount_dax();
         let mut file = std::fs::File::create(FILE).unwrap();
         let mut chunk = vec![0u8; 256 * PAGE];
         for first in (0..EACH as usize / PAGE).step_by(256) {
@@ -482,7 +481,7 @@ mod guest {
     /// Uses one of the two over and over, the one the host said last. One thread does both, so that
     /// a page found wrong, or the host gone, ends the guest, and the host's wait for it.
     fn use_as_told() {
-        mount_dax(FsKind::Ext4);
+        mount_dax();
         let (file, ram) = (Region::file(), Region::ram());
         file.sweep();
         ram.sweep();
