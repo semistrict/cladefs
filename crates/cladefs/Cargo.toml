@@ -61,6 +61,7 @@ host_fs.workspace = true
 local_cell = { workspace = true, features = ["testing"] }
 madsim = "=0.2.34"
 node_local.workspace = true
+spec_models.workspace = true
 object_store.workspace = true
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
 proptest.workspace = true

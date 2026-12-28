@@ -563,6 +563,18 @@ pub(crate) async fn take_cancellable(
                     );
                 }
                 #[cfg(feature = "full")]
+                if level == Some(layout::Fsync::Wal) || head.wal_peer.is_some() {
+                    crate::trace_peer_wal!(
+                        Some(cell),
+                        crate::spec_trace::PeerWalEventKind::Take {
+                            head_epoch: held.head.epoch,
+                            head_peer: held.head.wal_peer.as_ref().map(Into::into),
+                            as_orphan_drain: matches!(taking.still, Still::Peer(_)),
+                            forced_lost: lost || taking.force_drop_wal,
+                        }
+                    );
+                }
+                #[cfg(feature = "full")]
                 let held = Held { opens_later, ..held };
                 return Ok(Some(held));
             }

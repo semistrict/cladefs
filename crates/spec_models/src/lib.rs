@@ -21,8 +21,10 @@ pub mod handover;
 pub mod liveness;
 pub mod part_slabs;
 pub mod peer_wal;
+pub mod peer_wal_trace;
 pub mod placed_parts;
 pub mod reader_pins;
+pub mod trace;
 pub mod vm_move;
 
 pub const ALL_SPECS: &[&str] = &[

@@ -207,6 +207,7 @@ cladefs_rust_test(
         "//crates/fuzz_engine",
         "//crates/host_fs",
         "//crates/node_local",
+        "//crates/spec_models",
         "//crates/sqlite_cladefs:sqlite_cladefs_madsim",
         "@crates//:rusqlite",
     ] + all_crate_deps(normal_dev = True),

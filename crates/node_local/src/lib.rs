@@ -180,6 +180,22 @@ pub fn runtime_id() -> Option<u64> {
     current_runtime_id()
 }
 
+/// Stable numeric ID for a simulated madsim node (`NodeId`), parsed from its decimal `Display`
+/// representation.
+#[cfg(madsim)]
+pub fn node_id_u64(id: madsim::task::NodeId) -> u64 {
+    id.to_string().parse::<u64>().unwrap_or(0)
+}
+
+/// Numeric ID of the currently executing simulated madsim node, or `0` outside a madsim runtime.
+pub fn current_node_id() -> u64 {
+    #[cfg(madsim)]
+    if madsim::runtime::Handle::try_current().is_ok() {
+        return node_id_u64(madsim::plugin::node());
+    }
+    0
+}
+
 /// Returns whether the madsim runtime with `id` is still alive.
 #[cfg(madsim)]
 pub fn is_runtime_live(id: u64) -> bool {

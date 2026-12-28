@@ -50,6 +50,8 @@ hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_m
   metadata.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/wal_loss.rs only_an_intact_declaration_for_this_volume_authorizes_loss
   wal_loss.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal_trace.rs peer_wal_trace_steady_state_and_clean_detach
+  spec_trace.rs
 
 crate cladefs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -357,6 +359,10 @@ crate spec_models harness
 e2e //crates/spec_models:spec_models_test spec_models/src/lib.rs placed_parts_model_and_mutations_hold
   bucket.rs cell_handover.rs check.rs dax_revocation.rs ephemeral.rs fdisk_reclaim.rs handover.rs
   lib.rs liveness.rs part_slabs.rs peer_wal.rs placed_parts.rs reader_pins.rs vm_move.rs
+e2e //crates/spec_models:spec_models_test spec_models/src/trace.rs timebox_finds_valid_linearization_for_overlapping_threads_and_rejects_inverted_order
+  trace.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal_trace.rs peer_wal_trace_rejects_broken_preserve_peer_on_take
+  peer_wal_trace.rs
 e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models.rs cli_dispatches_placed_parts_spec
   bin/spec_models.rs
 

@@ -1127,6 +1127,14 @@ pub fn unfence_host(node: madsim::task::NodeId) {
 }
 
 pub async fn kill_down(node: madsim::task::NodeId) {
+    let crashed_host = node_local::node_id_u64(node);
+    // Emit at the crash instant BEFORE `node_local::kill`'s 1s drain sleep so peer EOF
+    // detection on surviving hosts is ordered after the crash (Specular trigger-point rule).
+    bucket_cell::trace_peer_wal!(
+        host: crashed_host,
+        cell: None,
+        bucket_cell::spec_trace::PeerWalEventKind::CrashHost { crashed_host }
+    );
     while !node_local::kill(node).await {}
     forget_daemon(node);
 }
@@ -1143,6 +1151,12 @@ pub async fn fence_host(node: madsim::task::NodeId) {
 }
 
 pub async fn restart_host(node: madsim::task::NodeId) {
+    let crashed_host = node_local::node_id_u64(node);
+    bucket_cell::trace_peer_wal!(
+        host: crashed_host,
+        cell: None,
+        bucket_cell::spec_trace::PeerWalEventKind::CrashHost { crashed_host }
+    );
     let _ = node_local::kill(node).await;
     forget_daemon(node);
     node_local::start(node);
