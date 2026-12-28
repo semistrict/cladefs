@@ -11,7 +11,8 @@
 use crate::peer_wal::{
     Action, NUM_HOSTS, PeerCtrl, PeerRef, PeerWalModel, Rules, State, WriterPhase,
 };
-use crate::trace::{TraceAdapter, TraceMismatch, TraceReport, check_trace};
+use crate::trace::{AttemptFailure, TraceAdapter, TraceMismatch, TraceReport, check_trace};
+use stateright::Model;
 
 /// Code-counterpart actions of [`PeerWalModel`] tracked for trace coverage.
 ///
@@ -225,7 +226,101 @@ pub fn validate_peer_wal_trace(
 ) -> Result<TraceReport<State, Action>, TraceMismatch<State, Action>> {
     let model = trace_model(rules);
     let adapter = PeerWalTraceAdapter;
-    check_trace(&model, &adapter, trace)
+    let report = check_trace(&model, &adapter, trace)?;
+    verify_drop_correlations(&model, trace, &report)?;
+    Ok(report)
+}
+
+/// Verifies that every 0-action post-CAS [`PeerWalTraceEvent::DropReplica`] correlates 1-to-1
+/// with a single-use removal authorized by an earlier `LandHandoffCas`,
+/// `FinishRecovery(drop_lost=false)`, or `FinishDetach(drop_lost=false)` for the exact
+/// `(host, inc, writer_epoch)` tuple, rejecting unbacked or duplicate drop events.
+fn verify_drop_correlations(
+    model: &PeerWalModel,
+    trace: &[PeerWalTraceEvent],
+    report: &TraceReport<State, Action>,
+) -> Result<(), TraceMismatch<State, Action>> {
+    let mut cur_state = model.init_states()[0];
+    let mut step_cursor = 0usize;
+    let mut pending_drops: Vec<PeerRef> = Vec::new();
+
+    for (ev_idx, event) in trace.iter().enumerate() {
+        while let Some(step) = report.steps.get(step_cursor)
+            && step.event_index.is_none()
+        {
+            cur_state = step.state;
+            step_cursor += 1;
+        }
+        let start_cursor = step_cursor;
+        while let Some(step) = report.steps.get(step_cursor)
+            && step.event_index == Some(ev_idx)
+        {
+            match step.action {
+                Action::LandHandoffCas { h } => {
+                    if let Some(WriterPhase::Serving {
+                        ctrl: PeerCtrl::Handoff { old, .. }, ..
+                    }) = cur_state.writer[hidx(h)]
+                        && cur_state.inc[hidx(old.host)] == old.inc
+                        && cur_state.replica[hidx(old.host)]
+                            .is_some_and(|r| r.writer_epoch == old.epoch)
+                    {
+                        pending_drops.push(old);
+                    }
+                }
+                Action::FinishRecovery { h, drop_lost: false } => {
+                    if let Some(WriterPhase::Recovering { prev_peer, .. }) =
+                        cur_state.writer[hidx(h)]
+                        && cur_state.inc[hidx(prev_peer.host)] == prev_peer.inc
+                        && cur_state.replica[hidx(prev_peer.host)]
+                            .is_some_and(|r| r.writer_epoch == prev_peer.epoch)
+                    {
+                        pending_drops.push(prev_peer);
+                    }
+                }
+                Action::FinishDetach { h, drop_lost: false } => {
+                    if let Some(WriterPhase::Serving {
+                        ctrl: PeerCtrl::Detaching { old, .. }, ..
+                    }) = cur_state.writer[hidx(h)]
+                        && cur_state.inc[hidx(old.host)] == old.inc
+                        && cur_state.replica[hidx(old.host)]
+                            .is_some_and(|r| r.writer_epoch == old.epoch)
+                    {
+                        pending_drops.push(old);
+                    }
+                }
+                Action::CrashHost { h } => {
+                    pending_drops.retain(|p| p.host != h);
+                }
+                _ => {}
+            }
+            cur_state = step.state;
+            step_cursor += 1;
+        }
+
+        if let PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } = *event
+            && step_cursor == start_cursor
+        {
+            let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
+            if let Some(pos) = pending_drops.iter().position(|&p| p == target) {
+                pending_drops.swap_remove(pos);
+            } else {
+                return Err(TraceMismatch {
+                    failed_at: ev_idx,
+                    trace_len: trace.len(),
+                    event_debug: format!("{event:?}"),
+                    states_explored: report.states_explored,
+                    frontier_states: vec![cur_state],
+                    failures: vec![AttemptFailure::ObservationMismatch {
+                        reason: format!(
+                            "DropReplica for {target:?} has no matching prior CAS-authorized removal (or duplicate drop)"
+                        ),
+                    }],
+                    best_path: report.steps[..step_cursor].to_vec(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1263,5 +1358,53 @@ mod tests {
             mid_segment: false,
         });
         assert!(validate_peer_wal_trace(Rules::ALL, &non_forced).is_err());
+    }
+
+    #[test]
+    fn drop_replica_requires_single_use_prior_cas_removal() {
+        // Unbacked DropReplica with no prior attach or clear must be rejected.
+        let unbacked = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        assert!(validate_peer_wal_trace(Rules::ALL, &unbacked).is_err());
+
+        // Real post-detach DropReplica succeeds once, but duplicating it must be rejected.
+        let p = peer(1, 2, 1);
+        let mut valid_detach = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::StartDetach {
+                host: 1,
+                writer_epoch: 1,
+                committed: 0,
+                max_peer_acked: 0,
+            },
+            PeerWalTraceEvent::FinishDetach { host: 1, writer_epoch: 1, cold: 0, head_peer: None },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        validate_peer_wal_trace(Rules::ALL, &valid_detach)
+            .expect("single post-detach DropReplica must succeed");
+
+        valid_detach.push(PeerWalTraceEvent::DropReplica {
+            backup_host: 2,
+            backup_inc: 1,
+            writer_epoch: 1,
+        });
+        assert!(validate_peer_wal_trace(Rules::ALL, &valid_detach).is_err());
     }
 }

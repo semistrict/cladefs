@@ -129,25 +129,6 @@ fn normalize_cell_trace(
             Err(_) => u8::MAX,
         }
     };
-    // Map a raw handoff `watermark` directly without synthesizing it from `need_cold`: if it names
-    // an observed commit use that ID; if it is the exact `+1` successor of an observed commit (the
-    // next commit not yet submitted when handoff starts), use `prev + 1`; otherwise `u8::MAX` so
-    // any corrupted watermark is rejected by `PeerWalTraceAdapter`.
-    let map_watermark = |w: u64| -> u8 {
-        if w == 0 {
-            return 0;
-        }
-        if let Ok(i) = seq_list.binary_search(&w) {
-            return u8::try_from(i + 1).unwrap_or(u8::MAX);
-        }
-        if w == 1 && seq_list.is_empty() {
-            return 1;
-        }
-        if let Ok(i) = seq_list.binary_search(&(w - 1)) {
-            return u8::try_from(i + 2).unwrap_or(u8::MAX);
-        }
-        u8::MAX
-    };
 
     // Order-preserving epoch mapping: sorting raw epochs ensures a decreasing raw epoch remains
     // decreasing after projection and cannot be disguised as monotonic.
@@ -233,7 +214,10 @@ fn normalize_cell_trace(
                     replica_end,
                 } => {
                     let Some(&bh) = node_to_host.get(backup_host) else { continue };
-                    let &(_, b_inc) = inc_map.get(backup_inc).expect("backup inc registered");
+                    let b_inc = match inc_map.get(backup_inc) {
+                        Some(&(reg_host, inc)) if reg_host == bh => inc,
+                        _ => u8::MAX,
+                    };
                     out.push(PeerWalTraceEvent::FenceAndRead {
                         backup_host: bh,
                         backup_inc: b_inc,
@@ -307,14 +291,10 @@ fn normalize_cell_trace(
                 }
                 PeerWalEventKind::LocalCommit { writer_epoch, seq, mid_segment } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let seq = map_seq(*seq);
-                    if seq == 0 {
-                        continue;
-                    }
                     out.push(PeerWalTraceEvent::LocalCommit {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
-                        seq,
+                        seq: map_seq(*seq),
                         mid_segment: *mid_segment,
                     });
                 }
@@ -326,16 +306,15 @@ fn normalize_cell_trace(
                     replica_end,
                 } => {
                     let Some(&bh) = node_to_host.get(backup_host) else { continue };
-                    let &(_, b_inc) = inc_map.get(backup_inc).expect("backup inc registered");
-                    let seq = map_seq(*seq);
-                    if seq == 0 {
-                        continue;
-                    }
+                    let b_inc = match inc_map.get(backup_inc) {
+                        Some(&(reg_host, inc)) if reg_host == bh => inc,
+                        _ => u8::MAX,
+                    };
                     out.push(PeerWalTraceEvent::PeerAppend {
                         backup_host: bh,
                         backup_inc: b_inc,
                         writer_epoch: map_epoch(*writer_epoch),
-                        seq,
+                        seq: map_seq(*seq),
                         replica_end: map_seq(*replica_end),
                     });
                 }
@@ -360,14 +339,10 @@ fn normalize_cell_trace(
                 }
                 PeerWalEventKind::AckViaS3 { writer_epoch, seq, cold, acked } => {
                     let Some(&host) = node_to_host.get(&ev.host) else { continue };
-                    let seq = map_seq(*seq);
-                    if seq == 0 {
-                        continue;
-                    }
                     out.push(PeerWalTraceEvent::AckViaS3 {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
-                        seq,
+                        seq: map_seq(*seq),
                         cold: map_seq(*cold),
                         acked: map_seq(*acked),
                     });
@@ -383,13 +358,21 @@ fn normalize_cell_trace(
                     let old_peer = map_peer(old_peer, &inc_map, &map_epoch);
                     let new_peer = map_peer(new_peer, &inc_map, &map_epoch);
                     has_replica[(new_peer.host - 1) as usize] = true;
+                    let nc = map_seq(*need_cold);
+                    // Validate raw successor relation before projecting to dense commit IDs so
+                    // sparse commit IDs cannot mask a wrong watermark as the next dense commit.
+                    let wm = if nc != u8::MAX && need_cold.checked_add(1) == Some(*watermark) {
+                        nc.saturating_add(1)
+                    } else {
+                        u8::MAX
+                    };
                     out.push(PeerWalTraceEvent::StartHandoff {
                         host,
                         writer_epoch: map_epoch(*writer_epoch),
                         old_peer,
                         new_peer,
-                        watermark: map_watermark(*watermark),
-                        need_cold: map_seq(*need_cold),
+                        watermark: wm,
+                        need_cold: nc,
                     });
                 }
                 PeerWalEventKind::IssueHandoffCas {
@@ -472,8 +455,13 @@ fn normalize_cell_trace(
                     is_sweep,
                 } => {
                     let Some(&b) = node_to_host.get(backup_host) else { continue };
-                    let &(_, b_inc) = inc_map.get(backup_inc).expect("backup inc registered");
-                    has_replica[(b - 1) as usize] = false;
+                    let b_inc = match inc_map.get(backup_inc) {
+                        Some(&(reg_host, inc)) if reg_host == b => {
+                            has_replica[(b - 1) as usize] = false;
+                            inc
+                        }
+                        _ => u8::MAX,
+                    };
                     let epoch = map_epoch(*writer_epoch);
                     if *is_sweep {
                         out.push(PeerWalTraceEvent::SweepReplica {
