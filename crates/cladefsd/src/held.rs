@@ -95,10 +95,9 @@ impl Daemon {
         let cache = crate::storage::opened_cache(self);
         let part_cache = cache.as_ref().map(|cache| cache.holdings());
         let part_cache_opened = cache.as_ref().map(|cache| cache.opened_holdings().clone());
-        let (mut keks, shredded_cells) = match cladefs_core::bucket::made_kms_on(&self.host) {
-            Some(kms) => (kms.keks(), kms.shredded_cells()),
-            None => (Vec::new(), BTreeSet::new()),
-        };
+        let mut keks =
+            cladefs_core::bucket::made_kms_on(&self.host).map_or_else(Vec::new, |kms| kms.keks());
+        let shredded_cells = cladefs_core::bucket::shredded_cells_on(&self.host);
         // In order, as a test reads them: the simulation's runs the same, whatever a map's hasher.
         keks.sort_by_key(|&(cell, generation, _)| (cell, generation));
         Held { cells, failed, open, part_cache, part_cache_opened, keks, shredded_cells }
