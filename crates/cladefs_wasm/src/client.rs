@@ -6,7 +6,10 @@
 //! `KernelSnapshot` support (board 15939).
 
 use crate::cache::PartCache;
-use crate::device::{BLOCK_SIZE, BucketExtentDevice, MadeVersion, PrefetchPlan, PrefetchStats};
+use crate::device::{
+    BLOCK_SIZE, BucketExtentDevice, MadeVersion, PinAcquired, PinClock, PrefetchPlan,
+    PrefetchStats, delete_pin_bounded,
+};
 use crate::gateway::{HeadSummary, select_historical_checkpoint_key};
 use crate::kms::{
     KmsBridge, prepare_fork_keys, prepare_taking_keys, resolve_ring, resolve_ring_bounded,
@@ -450,7 +453,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         check_openable(&head_val)?;
         let resolved_kind = head_val.kind.unwrap_or(Kind::Disk);
 
-        let mut active_pin: Option<(ReaderPin, u64, Option<(u64, u64, u64)>)> = None;
+        let mut active_pin: Option<PinAcquired> = None;
         let opened = async {
             let (ring, state, evidence_origin) = match version_id {
                 Some(vid) => {
@@ -461,10 +464,16 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                         ))));
                     };
                     let pin_sent_ms = bucket.now();
+                    let pin_sent_mono = PinClock::now();
                     let pin = ReaderPin::acquire(&*bucket, cell, ver.at)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    active_pin = Some((pin, pin_sent_ms, Some((vid, ver.at, ver.epoch))));
+                    active_pin = Some(PinAcquired {
+                        pin,
+                        sent_ms: pin_sent_ms,
+                        sent_mono: pin_sent_mono,
+                        pinned_version: Some((vid, ver.at, ver.epoch)),
+                    });
 
                     // Re-verify the exact version on a fresh trusted read after the pin is live
                     // (matching native cladefs_core VersionReader; review 1997 #7705).
@@ -570,17 +579,62 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                         check_openable(walked)?;
 
                         if walked.end == 0 {
-                            let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
-                            settled = Some((ring, recovered.state, ev));
-                            break;
+                            let Some(origin) = origin else {
+                                // Empty root cell with zero segments and no parent origin: no
+                                // bucket extents exist to pin.
+                                settled = Some((ring, recovered.state, None));
+                                break;
+                            };
+                            // Newly finalized fork with zero local segments still inherits extents
+                            // from `origin.parent` at `origin.at` (review 2013 #7810). Pin the
+                            // parent origin directly and re-verify the child is still live at
+                            // `end == 0` with the same origin before returning.
+                            let pin_sent_ms = bucket.now();
+                            let pin_sent_mono = PinClock::now();
+                            let new_pin = ReaderPin::acquire(&*bucket, origin.parent, origin.at)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                            active_pin = Some(PinAcquired {
+                                pin: new_pin,
+                                sent_ms: pin_sent_ms,
+                                sent_mono: pin_sent_mono,
+                                pinned_version: None,
+                            });
+
+                            let Some(rechecked) =
+                                bucket_cell::states::trusted_waiting(&*bucket, cell)
+                                    .await
+                                    .map_err(|e| anyhow!("{e}"))?
+                            else {
+                                return Err(anyhow!(Error::NoCell));
+                            };
+                            check_openable(&rechecked)?;
+                            if !rechecked.mid_take()
+                                && rechecked.end == 0
+                                && rechecked.origin() == Some(origin)
+                            {
+                                let ev = Some((origin, evidence_tenant.unwrap_or(cell.tenant)));
+                                settled = Some((ring, recovered.state, ev));
+                                break;
+                            }
+                            if let Some(stale) = active_pin.take() {
+                                delete_pin_bounded(&*bucket, stale.pin.key()).await;
+                            }
+                            continue;
                         }
 
                         let cut = walked.end - 1;
                         let pin_sent_ms = bucket.now();
+                        let pin_sent_mono = PinClock::now();
                         let new_pin = ReaderPin::acquire(&*bucket, cell, cut)
                             .await
                             .map_err(|e| anyhow!("{e}"))?;
-                        active_pin = Some((new_pin, pin_sent_ms, None));
+                        active_pin = Some(PinAcquired {
+                            pin: new_pin,
+                            sent_ms: pin_sent_ms,
+                            sent_mono: pin_sent_mono,
+                            pinned_version: None,
+                        });
 
                         let Some(rechecked) =
                             bucket_cell::states::view_to(&*bucket, cell, walked.end, &ring)
@@ -601,11 +655,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                             settled = Some((ring, recovered.state, ev));
                             break;
                         }
-                        // Writer advanced or epoch changed before our pin landed; single-attempt
-                        // cleanup of this stale pin and retry recovery at the newer cut (#7808).
-                        if let Some((stale_pin, _, _)) = active_pin.take() {
-                            // Single-attempt best-effort delete before retrying; collector reaps stale pins.
-                            let _ = bucket.delete(stale_pin.key()).await;
+                        // Writer advanced or epoch changed before our pin landed; bounded cleanup
+                        // of this stale pin and retry recovery at the newer cut (#7808, #7809).
+                        if let Some(stale) = active_pin.take() {
+                            delete_pin_bounded(&*bucket, stale.pin.key()).await;
                         }
                     }
                     settled.ok_or_else(|| anyhow!(Error::Raced))?
@@ -623,17 +676,30 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 evidence_origin,
                 pin,
             ));
+            // Verify (or re-acquire for named versions) the initial pin lease BEFORE reading the
+            // superblock and admitting the handle, accounting for time spent during acquire, KMS,
+            // and checkpoint decode (review 2013 #7811).
+            if let Err(err) = device.ensure_reader_pin_fresh().await {
+                // Best-effort bounded close to release any acquired reader pin on open error.
+                let _ = device.close().await;
+                return Err(anyhow!("{err}"));
+            }
             let holder_dev = DeviceHolder::new(DeviceRef(Arc::clone(&device)));
             let blocks = match BlockDevice::open_read_only_async(holder_dev, Self::block_options())
                 .await
             {
                 Ok(blocks) => blocks,
                 Err(err) => {
-                    // Best-effort close to release any acquired reader pin on open error.
+                    // Best-effort bounded close to release any acquired reader pin on open error.
                     let _ = device.close().await;
                     return Err(err);
                 }
             };
+            if let Err(err) = device.ensure_reader_pin_fresh().await {
+                // Best-effort bounded close to release any acquired reader pin on open error.
+                let _ = device.close().await;
+                return Err(anyhow!("{err}"));
+            }
             Ok(Self {
                 device,
                 blocks,
@@ -647,10 +713,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         .await;
 
         if opened.is_err()
-            && let Some((pin, _, _)) = active_pin.take()
+            && let Some(stale) = active_pin.take()
         {
-            // Single-attempt best-effort delete after failed open; collector reaps stale pins (#7808).
-            let _ = bucket.delete(pin.key()).await;
+            delete_pin_bounded(&*bucket, stale.pin.key()).await;
         }
         opened
     }
