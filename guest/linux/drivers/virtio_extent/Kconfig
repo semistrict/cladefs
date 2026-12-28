@@ -4,5 +4,5 @@ config VIRTIO_EXTENT
 	tristate "Virtio extent-store device"
 	depends on VIRTIO && NET && VSOCKETS
 	help
-	  Serve a cladefs disk as /dev/vextN. With FS_DAX, XFS and ext4 can
+	  Serve a cladefs disk as /dev/vextN. With FS_DAX, ext4 can
 	  access the disk directly through the device's DAX window.

@@ -342,6 +342,27 @@ impl Fs {
         found
     }
 
+    /// Whether a crash this instant may leave anything at `path`, whichever of the changes not synced
+    /// it keeps ([`Self::crashed`]): what was removed, too, its parent not synced since.
+    pub fn may_outlive_a_crash(&self, path: &Path) -> bool {
+        let mut found = BTreeSet::from([ROOT]);
+        for name in components(path) {
+            let mut within = BTreeSet::new();
+            for number in found {
+                let Some(Inode::Dir(dir)) = self.inodes.get(&number) else { continue };
+                within.extend(dir.durable.get(&name));
+                within.extend(dir.changes.iter().filter_map(|change| match change {
+                    DirChange::Set(to, inode) | DirChange::Rename(_, to, inode) => {
+                        (*to == name).then_some(inode)
+                    }
+                    DirChange::Remove(_) => None,
+                }));
+            }
+            found = within;
+        }
+        !found.is_empty()
+    }
+
     /// What it holds, as a disk counts it: `file` of the bytes each file takes, but for its holes,
     /// each file once however many names it has, and `dir` for each directory but the root.
     pub fn used(&self, file: impl Fn(u64) -> u64, dir: u64) -> u64 {

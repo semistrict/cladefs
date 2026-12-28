@@ -328,6 +328,13 @@ pub struct WalPeer {
 pub const MAX_WAL_PEER_ADDR_LEN: usize = 256;
 
 impl WalPeer {
+    /// Whether this names the replica that the backup process `incarnation` holds for the writer of
+    /// `epoch`. Never by [`Self::addr`]: the writer dialled the host by a name of its choosing,
+    /// which needn't be the one the host has for itself.
+    pub fn names(&self, epoch: u64, incarnation: [u8; 16]) -> bool {
+        self.epoch == epoch && self.incarnation == incarnation
+    }
+
     /// Validates `self` against the owning taking record's epoch at the untrusted decode boundary.
     pub fn check(&self, record_epoch: u64) -> Result<(), String> {
         if self.epoch == 0 || self.epoch > record_epoch {

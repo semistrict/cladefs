@@ -546,7 +546,6 @@ int main(int argc, char** argv) {
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{mkfs, mount_dax, replay_and_fsck, umount, wait_for_disk};
     use crate::guest_dax::{is_dax, try_vsock_connect};
     use std::io::{BufRead, BufReader, Write};
@@ -588,8 +587,8 @@ mod guest {
             let acked_seq = std::env::var(ACKED_SEQ_ENV).expect("CLADEFS_ROCKSDB_ACKED_SEQ");
 
             if round == "verify" {
-                replay_and_fsck(FsKind::Ext4);
-                mount_dax(FsKind::Ext4);
+                replay_and_fsck();
+                mount_dax();
                 assert_db_dax();
                 let status = Command::new("/usr/local/bin/rocksdb-crash-driver")
                     .args([
@@ -612,12 +611,12 @@ mod guest {
 
             let round_num: usize = round.parse().expect("parse round");
             if round_num == 0 {
-                mkfs(FsKind::Ext4);
-                mount_dax(FsKind::Ext4);
+                mkfs();
+                mount_dax();
                 std::fs::create_dir_all(DB_DIR).expect("create rocksdb dir");
             } else {
-                replay_and_fsck(FsKind::Ext4);
-                mount_dax(FsKind::Ext4);
+                replay_and_fsck();
+                mount_dax();
                 assert_db_dax();
             }
 

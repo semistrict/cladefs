@@ -30,7 +30,7 @@ Paths below are relative to the repository root.
    For WAL policy, follow [`commit_ordered`](../crates/local_cell/src/cell/commit.rs) through [flush](../crates/local_cell/src/cell/flush.rs) and the [uploader](../crates/local_cell/src/upload.rs), including [gathering closed segments](../crates/local_cell/src/upload/gather.rs).
    The separate upload barrier is `SyncCell` in [cells/wal.rs](../crates/cladefsd/src/cells/wal.rs) (`sync`, `uploaded_and_detach`).
 
-The guest runs Linux XFS or ext4.
+The guest runs Linux ext4.
 Its journal and filesystem root are part of the disk's contents.
 File metadata operations stay inside that filesystem.
 For a runnable example see [the guest cases](../guest/tests/test_cases/src/lib.rs) and [testing](testing.md).
@@ -63,7 +63,7 @@ For a runnable example see [the guest cases](../guest/tests/test_cases/src/lib.r
 | [cladefsd](../crates/cladefsd/src) | `boot.rs`, `daemon.rs`, `control/` and `server.rs` run the daemon. `disks.rs` manages placement, `governor.rs` memory and `drain.rs` shutdown. |
 | [cladefs_config](../crates/cladefs_config/src/lib.rs) | The TOML schema shared by the daemon, CLI and collector. |
 | [cladefs_core](../crates/cladefs_core/src) | Cell directories and ownership, request handling, extent cache ([cache.rs](../crates/cladefs_core/src/cache.rs) and [cache/](../crates/cladefs_core/src/cache/)), shared memory arenas (`slabs.rs`) and DAX mappings (`dax/`). |
-| [cladefs_fs](../crates/cladefs_fs/src) | `import/disk.rs` builds XFS or ext4 images from a tar or OCI layout and imports raw images. `storage/` provides the host storage API. |
+| [cladefs_fs](../crates/cladefs_fs/src) | `import/disk.rs` builds ext4 images from a tar or OCI layout and imports raw images. `storage/` provides the host storage API. |
 | [local_cell](../crates/local_cell/src) | The extent store, segments, recovery, cell page cache and upload pipeline. [host_fs](../crates/host_fs) provides filesystem I/O and crash injection. |
 | [bucket_cell](../crates/bucket_cell/src) | [Bucket layout](../crates/bucket_cell/src/layout/), [object storage](../crates/bucket_cell/src/object_bucket/), writer fencing, versions, forks, [fetches](../crates/bucket_cell/src/fetch/), [part cache](../crates/bucket_cell/src/cache/) and `cladefs-gc`. |
 | [extent_frame](../crates/extent_frame), [extent_keys](../crates/extent_keys), [formats](../crates/formats) | Framing, encryption and KMS, frozen formats and storage ratchets. |

@@ -39,10 +39,10 @@ UBUNTU_COM = ["azure.archive.ubuntu.com", "archive.ubuntu.com", "security.ubuntu
 FALLBACKS = ["mirrors.edge.kernel.org", "mirrors.mit.edu"]
 TEST_SH = ROOT / "scripts" / "test.sh"
 # The packages only some parts' tests run, and the parts: Coccinelle's spatch, which the scripts'
-# tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; libclang, which the
+# tests run (test_cocci_guest.py); libclang, which the
 # VMM's build needs (userfaultfd-sys's bindgen); elfutils/sqlite3 for workspace/unit/worker. lld,
 # which every Bazel Linux job's exec links need, is ./.github/actions/bazel's alone.
-OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "libclang-dev": {"firecracker"}}
+OWN = {"coccinelle": {"scripts"}, "libclang-dev": {"firecracker"}}
 
 
 def job():

@@ -177,6 +177,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs a_booting_daemon_swe
   copies.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/tests.rs a_plan_decodes_to_what_it_says_or_is_refused
+  migration/handover/tests.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
   memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
@@ -208,10 +210,10 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
   daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs gates.rs governor.rs grants.rs grpc.rs guest.rs held.rs
-  http.rs lib.rs logging.rs memory.rs metrics.rs otel.rs otel/batch.rs peers.rs pool.rs
+  http.rs lib.rs logging.rs memory.rs metrics.rs old_xfs.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
-  testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/peer_wal.rs tests/soak.rs tests/stream.rs
-  tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs
+  testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/peer_wal.rs tests/persist.rs tests/soak.rs
+  tests/stream.rs tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs
 
 crate confine production
 hostile //crates/confine:confine_test confine/src/role/tests.rs the_gofer_is_refused_every_escape_but_its_listener_and_helper

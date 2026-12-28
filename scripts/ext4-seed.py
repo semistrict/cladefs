@@ -15,13 +15,13 @@ Needs e2fsprogs (mke2fs, e2fsck). The same version of it makes the same bytes.
 
 import argparse
 import os
-import shutil
 import struct
 import subprocess
 import tempfile
 
+from pylib.ext4 import BLOCK, tool
+
 SIZE = 256 << 20
-BLOCK = 4096
 # Zeros between two runs of bytes that cost less kept than another record's header.
 GAP = 8
 UUID = "00000000-0000-4000-8000-000000000000"
@@ -36,16 +36,6 @@ ARGS = [
     "lazy_itable_init=0,lazy_journal_init=0,nodiscard,packed_meta_blocks=1,root_owner=0:0,"
     f"hash_seed={HASH_SEED}",
 ]
-
-
-def tool(name):
-    path = os.pathsep.join(
-        [os.environ.get("PATH", ""), "/sbin", "/usr/sbin", "/opt/homebrew/opt/e2fsprogs/sbin"]
-    )
-    found = shutil.which(name, path=path)
-    if not found:
-        raise SystemExit(f"{name} not found: install e2fsprogs")
-    return found
 
 
 def records(block):

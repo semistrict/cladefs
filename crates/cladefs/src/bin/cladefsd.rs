@@ -9,7 +9,7 @@
 //! ```sh
 //! cladefsd --config PATH [--token N]
 //! cladefsd --setup-host [--config PATH]
-//! cladefsd --doctor [--config PATH | MEMORY_BYTES] [--daemon PID] [--vm <PID|CGROUP_PATH>]
+//! cladefsd --doctor [--config PATH] [--daemon PID] [--vm <PID|CGROUP_PATH>]
 //! ```
 //!
 //! It is configured by one TOML file, `--config`'s or the one `CLADEFS_CONFIG` names: every key is
@@ -63,15 +63,7 @@ fn main() -> anyhow::Result<()> {
     });
     if is_setup_host {
         cladefs::cladefsd::logging::to_stderr()?;
-        let floor = match config_path {
-            Some(path) => {
-                let cfg =
-                    cladefs_config::Config::from_toml_file(&path).map_err(anyhow::Error::msg)?;
-                cfg.memory.floor.map(cladefs_config::ByteSize::bytes)
-            }
-            None => None,
-        };
-        return setup_host(floor);
+        return setup_host(governor_config(config_path.as_deref())?);
     }
     let config_path = config_path.with_context(|| {
         format!(
@@ -199,44 +191,43 @@ fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Op
 
 /// `cladefsd --setup-host [--config PATH]`: the host's settings the memory governor needs (Linux's).
 #[cfg(not(madsim))]
-fn setup_host(floor: Option<u64>) -> anyhow::Result<()> {
+fn setup_host(memory: cladefs::cladefsd::governor::MemoryGovernorConfig) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    return cladefs::cladefsd::governor::setup_host(floor).map_err(anyhow::Error::msg);
+    return cladefs::cladefsd::governor::setup_host(memory).map_err(anyhow::Error::msg);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = floor;
+        let _ = memory;
         anyhow::bail!("cladefsd --setup-host: the memory governor's host settings are Linux's")
     }
 }
 
+/// The memory governor's settings, as the config at `path` has them, or their defaults without one.
+#[cfg(not(madsim))]
+fn governor_config(
+    path: Option<&std::path::Path>,
+) -> anyhow::Result<cladefs::cladefsd::governor::MemoryGovernorConfig> {
+    use cladefs::cladefsd::governor::MemoryGovernorConfig;
+    let Some(path) = path else { return Ok(MemoryGovernorConfig::default()) };
+    let config = cladefs_config::Config::from_toml_file(path).map_err(anyhow::Error::msg)?;
+    Ok(MemoryGovernorConfig::from_toml(&config.memory))
+}
+
 /// How `cladefsd --doctor` is called.
 #[cfg(not(madsim))]
-const DOCTOR_USAGE: &str = "cladefsd --doctor [--config PATH | MEMORY_BYTES] [--daemon PID] \
-                            [--vm <PID|CGROUP_PATH>]";
+const DOCTOR_USAGE: &str =
+    "cladefsd --doctor [--config PATH] [--daemon PID] [--vm <PID|CGROUP_PATH>]";
 
 /// `cladefsd --doctor` ([`DOCTOR_USAGE`]): the host's limits and kernel features, as the daemon
-/// checks them as it starts (`cladefsd::doctor`, board 14217), printed, the daemon started not: a
-/// memory size given, or a config fixing `[memory].bytes`, skips the memory governor's
-/// prerequisites. `--daemon` names a running daemon, whose cgroup is looked at in place of this
-/// process's. `--vm` also checks that a live VM process or cgroup v2 leaf is placed as shared memory
-/// reclaim needs it. Fails if the daemon would refuse to start or a check of the VM's required
-/// fails.
+/// checks them as it starts (`cladefsd::doctor`, board 14217), printed, the daemon started not.
+/// `--daemon` names a running daemon, whose cgroup is looked at in place of this process's. `--vm`
+/// also checks that a live VM process or cgroup v2 leaf is placed as shared memory reclaim needs it.
+/// Fails if the daemon would refuse to start or a check of the VM's required fails.
 #[cfg(not(madsim))]
 fn doctor(args: &[String]) -> anyhow::Result<()> {
     use anyhow::Context as _;
     use cladefs::cladefsd::doctor::Needs;
 
-    let needs_of = |path: &std::ffi::OsStr| -> anyhow::Result<Needs> {
-        let config = cladefs_config::Config::from_toml_file(std::path::Path::new(path))
-            .map_err(anyhow::Error::msg)?;
-        Ok(Needs {
-            governed: config.memory.bytes.is_none(),
-            floor: config.memory.floor.map(cladefs_config::ByteSize::bytes),
-            vm_cgroup_delegated: config.memory.vm_cgroup_delegated.unwrap_or(false),
-            daemon: None,
-        })
-    };
-    let (mut config, mut memory, mut daemon, mut vm) = (None, None, None, None);
+    let (mut config, mut daemon, mut vm) = (None, None, None);
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         let (flag, value) = match arg.split_once('=') {
@@ -247,35 +238,22 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
             "--config" | "-c" => &mut config,
             "--daemon" => &mut daemon,
             "--vm" => &mut vm,
-            _ if flag.starts_with('-') || memory.is_some() => {
-                anyhow::bail!("unexpected argument {arg:?}; usage: {DOCTOR_USAGE}")
-            }
-            _ => {
-                memory = Some(arg);
-                continue;
-            }
+            _ => anyhow::bail!("unexpected argument {arg:?}; usage: {DOCTOR_USAGE}"),
         };
         *to =
             Some(value.or_else(|| args.next()).with_context(|| format!("usage: {DOCTOR_USAGE}"))?);
     }
-    let environment = std::env::var_os(cladefs_config::CONFIG_ENV).filter(|path| !path.is_empty());
-    let needs = match (config, memory) {
-        (Some(_), Some(_)) => anyhow::bail!("usage: {DOCTOR_USAGE}"),
-        (Some(path), None) => needs_of(path.as_ref())?,
-        (None, Some(bytes)) => {
-            let _: u64 = bytes.parse().context("MEMORY_BYTES must be a number")?;
-            Needs::default()
-        }
-        (None, None) => match environment {
-            Some(path) => needs_of(&path)?,
-            None => Needs { governed: true, ..Needs::default() },
-        },
-    };
+    let config = config.map(std::path::PathBuf::from).or_else(|| {
+        std::env::var_os(cladefs_config::CONFIG_ENV)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    let memory = governor_config(config.as_deref())?;
     let daemon = daemon
         .map(str::parse::<libc::pid_t>)
         .transpose()
         .context("--daemon takes a process's ID")?;
-    let needs = Needs { daemon, ..needs };
+    let needs = Needs { memory, daemon };
     // As a boot raises it first (libcladefs).
     cladefs::cladefsd::raise_open_files_limit().context("raising the limit of open files")?;
     let host_report = cladefs::cladefsd::doctor::examine(needs);

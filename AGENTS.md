@@ -192,7 +192,7 @@ Every tool below runs through Bazel (never raw `cargo`):
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
 - **Falsim (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost no-ops in normal builds).
   `tools/rewind/run_kvm_explore.sh` runs it on a KVM host (hotbed schedule `rewind-explore-nightly`); its guests run `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
-  Its suite `vm_crash` runs the guest side too: our Firecracker and guest kernel on nested KVM, killed in the midst of XFS writes on a disk cell; one vCPU a VM, as an inner guest that spins stops Falsim's clock.
+  Its suite `vm_crash` runs the guest side too: our Firecracker and guest kernel on nested KVM, killed in the midst of ext4 writes on a disk cell; one vCPU a VM, as an inner guest that spins stops Falsim's clock.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
 - **CI and nightly hunters (`ci.yml`, `release.yml`, `nightly.yml`, `hunt.yml`):** `ci.yml` and `release.yml` run on GitHub Actions only — do not register them on hotbed or duplicate GitHub CI checks on hotbed.
   Hotbed runs only the Hotbed-scaled nightly hunters with disjoint seeds (`hunt.yml`, plus `nightly.yml`'s `plan`/`madsim-build`/`madsim-soak` with the 9 non-scaled GitHub-run jobs excluded), sized by `scripts/hunt-scale.py` (madsim seeds, fuzz seconds and corpus, soak, hostile cases, F_DISK seeds, proptests).
@@ -333,7 +333,8 @@ An emulator costs every operation a tenant makes an Arm interpreter's work, and 
   Don't build a guest program with `--config=musl-aarch64`, give a helper an initramfs, or enable kwemu in a kernel config.
   A guest that needs a program gets it compiled for wasm64 and fused in, as a subcommand of `cladefs-guest` or a program of its own.
 - **No tool binaries in a guest.**
-  Guests serve ext4 alone (the user, 2026-12-26: everything is ext4), as a VM's disks are.
+  Guests serve ext4 (the user, 2026-12-26: everything is ext4), as a VM's disks are.
+  XFS disks made before still open, in VMs and exports, with a warning in the daemon's log, but nothing tests them and no patch is kept for them (the user, 2026-12-28).
   An ext4 is made by stamping a template on the host (`crates/cladefs_fskit/src/ext4_seed.bin`, which `scripts/ext4-seed.py` makes) and growing it in the guest (`EXT4_IOC_RESIZE_FS`), as rekernel does with XFS, never by `mke2fs`.
 - **A bump is checked under the sanitizers.**
   Each `--config=unkernel-*` compiles the fused module differently, so a change to `gpl/`, its submodules or their toolchain runs `//gpl:fused_diff_test` and `//gpl:fused_ext4_fuzz_test` under `unkernel-tsan` and `unkernel-asan` (CI's `unkernel-sanitizers`), never `unkernel-fast` alone.

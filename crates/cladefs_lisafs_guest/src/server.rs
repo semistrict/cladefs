@@ -1346,6 +1346,7 @@ impl Session {
 
     fn handle_internal_fiemap(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
         const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+        const EXT4_SUPER_MAGIC: u64 = 0xef53;
         const STATX_ATTR_DAX: u64 = 0x0020_0000;
         const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 
@@ -1439,6 +1440,18 @@ impl Session {
         let dax_active = (stx.stx_attributes_mask & STATX_ATTR_DAX) != 0
             && (stx.stx_attributes & STATX_ATTR_DAX) != 0;
         if !dax_active {
+            return Err(libc::EOPNOTSUPP);
+        }
+
+        // Fail closed but for ext4, whose writes stay in the blocks a file has: an XFS may copy a
+        // shared extent elsewhere, or be about to, which its extent map doesn't tell.
+        // SAFETY: a `statfs` is integers, for which zeroes are valid.
+        let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw_fd` is open, and the call writes a `statfs` through the pointer.
+        if unsafe { libc::fstatfs(raw_fd, &mut stfs) } != 0 {
+            return Err(last_errno());
+        }
+        if stfs.f_type as u64 != EXT4_SUPER_MAGIC {
             return Err(libc::EOPNOTSUPP);
         }
 

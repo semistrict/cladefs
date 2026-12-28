@@ -85,7 +85,7 @@ cladefs_rust_test(
     deps = [
         "//crates/confine",
         "//crates/ext4_layout",
-        "//crates/libcladefs",
+        "//crates/libcladefs:libcladefs_for_test",
     ] + all_crate_deps(normal_dev = True),
 )
 
@@ -134,6 +134,6 @@ cladefs_rust_test(
     deps = [
         "//crates/confine",
         "//crates/ext4_layout",
-        "//crates/libcladefs",
+        "//crates/libcladefs:libcladefs_for_test",
     ] + all_crate_deps(normal_dev = True),
 )

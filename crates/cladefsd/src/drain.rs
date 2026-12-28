@@ -301,7 +301,13 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // 928 #5387).
     daemon.drain_phase.advance(Phase::StoppingControl);
     let exports_left = exports_failed.max(crate::export::count(daemon));
-    let peer_wal_replicas = daemon.peer_wal_store().map_or(0, |s| s.active_count());
+    let peer_wal_replicas = daemon.peer_wal_store().map_or(0, |s| {
+        let held = s.held_replicas();
+        if !held.is_empty() {
+            log::warn!("cladefsd: draining: the Peer WAL store still holds replicas: {held:?}");
+        }
+        s.active_count()
+    });
     let unuploaded = daemon.host.local().unuploaded();
     if !unuploaded.is_empty() {
         log::error!(
