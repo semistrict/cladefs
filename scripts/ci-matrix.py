@@ -25,7 +25,8 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   and run post-merge on `push: main` / nightly (`hunt.yml` also runs `soak` 30m/night).
   `musl-release` runs on nightly (`schedule`), `workflow_dispatch`, and `release.yml`.
 - Rust PRs run one warm Bazel `unit` job (remaining tests, FUSE and RPC latency excluded), one unified Bazel
-  `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
+  `clippy` job (`.rmeta`-only rustfmt + core + the VM tests (`guest/tests`) + shuttle/loom +
+  strict libmachine + madsim; PRs that change only the VM tests run it too), one
   Bazel `madsim` job (`fuzz-madsim` + targeted regression seeds + 20 fresh + `cold_base` and the
   corpus once, no rule searches), `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
   firecracker-lock, Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
@@ -103,6 +104,7 @@ PATTERNS = {
         r"libmachine_firecracker|machined)/|tools/bazel/(guest_kernel|kernel)\.bzl$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
+    "vm_tests": re.compile(r"^guest/tests/"),
     "go": re.compile(
         rf"^(go/|crates/cladefs_proto/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
@@ -232,6 +234,9 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 skip_fuse=True,
                 unit_targets=SUITE_TARGETS,
             ))
+
+    # Lints the VM tests too, which build against the daemon's crates: a change to either.
+    if want("rust") or want("vm_tests"):
         linux.append(linux_entry(
             "clippy",
             "clippy",
@@ -280,11 +285,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         ))
 
     if want("guest"):
-        linux.append(linux_entry(
-            "guest",
-            "guest",
-            packages="xfsprogs",
-        ))
+        linux.append(linux_entry("guest", "guest"))
 
     if want("go"):
         linux.append(linux_entry("go", "go"))

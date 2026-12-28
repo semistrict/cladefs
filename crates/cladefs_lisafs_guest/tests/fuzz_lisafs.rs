@@ -17,7 +17,9 @@ use cladefs_lisafs_guest::wire::{
     SOCK_HEADER_LEN, STATX_BASIC_STATS, STATX_MODE, STATX_SIZE, SetStatReq, SetStatResp,
     ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx, StatxTimestamp, Writer,
 };
-use fuzz_engine::{FuzzConfig, InputCursor};
+use fuzz_engine::FuzzConfig;
+#[cfg(target_os = "linux")]
+use fuzz_engine::InputCursor;
 use std::time::Duration;
 
 #[global_allocator]

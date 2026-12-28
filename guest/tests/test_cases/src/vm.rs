@@ -917,7 +917,7 @@ pub struct Firecracker {
     api_guard: Option<ApiSocketGuard>,
     console: PathBuf,
     /// cladefs: its jail's nodes of the block devices it writes, removed before `loops` go.
-    jail_devices: JailDevices,
+    _jail_devices: JailDevices,
     /// cladefs: the loop devices its disks are on, held as long as it is ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
     /// cladefs: the memory cell its memory backend serves, if it boots on one
@@ -994,7 +994,7 @@ impl Firecracker {
             api_inode: None,
             api_guard: Some(api_guard),
             console,
-            jail_devices,
+            _jail_devices: jail_devices,
             loops: Vec::new(),
             memory: None,
         };
@@ -1039,9 +1039,9 @@ impl Firecracker {
             .with_context(|| format!("the memory backend's persist answered {answer}"))
     }
 
-    /// cladefs: live-migration snapshot (`for_migration: true`, no `mem_file_path`): skips extent
-    /// device versioning while persisting guest RAM through the `Mappings` memory backend into a
-    /// memory cell version.
+    /// cladefs: a snapshot of a VM that goes on with its own disks (`for_migration: true`, no
+    /// `mem_file_path`), here or on another host: skips extent device versioning while persisting
+    /// guest RAM through the `Mappings` memory backend into a memory cell version.
     pub fn persist_memory_for_migration(
         &self,
         snapshot: &Path,
@@ -2127,7 +2127,7 @@ mod tests {
             api_inode: None,
             api_guard: None,
             console,
-            jail_devices: JailDevices::default(),
+            _jail_devices: JailDevices::default(),
             loops: Vec::new(),
             memory: None,
         }

@@ -286,7 +286,7 @@ pub(super) async fn run_connection(
                     connection.end_receiving();
                     went.await
                 }
-                () = crate::drain::closing_connections(&daemon) => {
+                () = daemon.drain_phase.until(crate::drain::Phase::ClosingConnections) => {
                     // Stop admitting new requests so no new mappings race with unmapping the
                     // window, then give a responsive peer (such as a long-lived host program using
                     // `libsqlite_cladefs_ext.so`) a moment to unmap and ACK before shutting down

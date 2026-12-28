@@ -255,7 +255,7 @@ pub(crate) async fn fork_version_with_fsync(
     }
     // The version first: refused, nothing is minted (a version of a bucket no root records,
     // `NotFound`, board 15163).
-    let (mut reader, source_capacity) = daemon
+    let (reader, source_capacity) = daemon
         .versions
         .with_live(daemon, (cell, version), Some(child_tenant), |reader| async move {
             validate_size(&reader, capacity).await?;
@@ -263,14 +263,25 @@ pub(crate) async fn fork_version_with_fsync(
             Ok((reader, source_capacity))
         })
         .await?;
-    let (path, child) = new_managed_cell(daemon, disk, child_tenant).await?;
-    let held = match hold_to_fork(daemon, &path).await {
-        Ok(held) => held,
-        Err(err) => {
-            clean_failed(daemon, child, &path).await;
-            return Err(err.into());
-        }
-    };
+    making_managed_cell(daemon, disk, (child_tenant, token), async move |path, child| {
+        let of = ((cell, version), reader, source_capacity);
+        fork_made(daemon, of, (&path, child), (token, capacity), fsync).await?;
+        Ok(child)
+    })
+    .await
+}
+
+/// Makes `child` at `path`, as [`fork_version_with_fsync`] says, a fork of `version` of `cell`,
+/// which `reader` reads, of `source_capacity` bytes.
+async fn fork_made(
+    daemon: &Arc<Daemon>,
+    ((cell, version), mut reader, source_capacity): ((CellId, u64), Arc<VersionReader>, u64),
+    (path, child): (&Path, CellId),
+    (token, capacity): (Option<u64>, u64),
+    fsync: bucket_cell::layout::Fsync,
+) -> Result<(), CellError> {
+    let child_tenant = child.tenant;
+    let held = hold_to_fork(daemon, path).await?;
     let forked = {
         let mut attempt = 0usize;
         loop {
@@ -283,7 +294,7 @@ pub(crate) async fn fork_version_with_fsync(
                 Ok(())
             })();
             let res = match kept_err {
-                Ok(()) => reader.fork_into(&path, child).await.map_err(|err| {
+                Ok(()) => reader.fork_into(path, child).await.map_err(|err| {
                     error_of(format_args!("forking version {version:x} of {cell} to {child}"), err)
                 }),
                 Err(err) => Err(err),
@@ -310,105 +321,49 @@ pub(crate) async fn fork_version_with_fsync(
             }
         }
     };
-    if let Err(err) = forked {
-        drop(held);
-        retire_failed_fork(daemon, child, path, &err).await;
-        return Err(err);
-    }
+    forked?;
     if capacity == 0 && fsync != bucket_cell::layout::Fsync::Wal {
         drop(held);
-        if let Some(token) = token
-            && let Err(err) = place(daemon, path.clone(), token, None).await
-        {
-            retire_failed_fork(daemon, child, path, &err).await;
-            return Err(err);
+        if let Some(token) = token {
+            place(daemon, path.to_owned(), token, Placing::NewFork).await?;
         }
-        return Ok(child);
+        return Ok(());
     }
     // Needs capacity resize and/or `Fsync::Wal` head stamping: place locally under `held` first
     // (if requested) so the single open + take carries `token` and `level = Some(Wal)`, then
     // resize and close cleanly.
-    let finished = async {
-        if let Some(token) = token {
-            let host = daemon.host.clone();
-            let place_path = path.clone();
-            blocking(move || {
-                Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
-                    .map_err(cladefs_core::Error::new)
-                    .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
-            })
-            .await??;
-        }
-        let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options { fsync, ..keeping };
-            let opening = Opening::keeping_on(
-                daemon.host.clone(),
-                keeping,
-                cladefs_core::ArenaChoice::BypassCache,
-            )
-            .guest(false);
-            OpenCell::open_with(&path, opening).await
+    if let Some(token) = token {
+        let host = daemon.host.clone();
+        let place_path = path.to_owned();
+        blocking(move || {
+            Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
+                .map_err(cladefs_core::Error::new)
+                .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
         })
-        .await?;
-        let opened = Arc::new(opened);
-        let sized = match capacity {
-            0 => Ok(()),
-            capacity => ensure_capacity(&opened, capacity, source_capacity).await,
-        };
-        let closed = release_checked(opened).await;
-        sized.and(closed).map_err(|errno| {
-            log::warn!(
-                "cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}"
-            );
-            CellError::from(errno)
-        })
+        .await??;
     }
-    .await;
+    let opened = attached_detailed(daemon, path, async |keeping| {
+        let keeping = local_cell::upload::Options { fsync, ..keeping };
+        let opening = Opening::keeping_on(
+            daemon.host.clone(),
+            keeping,
+            cladefs_core::ArenaChoice::BypassCache,
+        )
+        .guest(false);
+        OpenCell::open_with(path, opening).await
+    })
+    .await?;
+    let opened = Arc::new(opened);
+    let sized = match capacity {
+        0 => Ok(()),
+        capacity => ensure_capacity(&opened, capacity, source_capacity).await,
+    };
+    let closed = release_checked(opened).await;
     drop(held);
-    if let Err(err) = finished {
-        retire_failed_fork(daemon, child, path, &err).await;
-        return Err(err);
-    }
-    Ok(child)
-}
-
-/// cladefs: deletes `child`, at `path`, the new cell of a ForkCell that failed after making it,
-/// `failed` (board 16305; hotbed review 701 #4352, #4354): its directory here, and its head in the
-/// bucket, as DeleteCell would, so that a call answered with no ID leaves no cell behind to pin the
-/// version it forked. What a fault keeps from being deleted now, a later sweep deletes
-/// ([`crate::copies::sweep_all`]).
-pub(crate) async fn retire_failed_fork(
-    daemon: &Arc<Daemon>,
-    child: CellId,
-    path: PathBuf,
-    failed: &CellError,
-) {
-    fail::fail_point!("cladefsd::retiring_fork");
-    if let Err(err) = failed_fork_removed(daemon, child, &path).await {
-        log::warn!(
-            "cladefsd: deleting the fork {child}, as its making failed ({failed}), for later: {err}"
-        );
-        if let Some(pool) = daemon.disk_pool() {
-            pool.leave(child, &path, crate::disks::Leftover::Fork);
-        }
-    }
-}
-
-/// Deletes `child`, at `path`, a cell whose fork failed: its directory and its head if it was made,
-/// else what its making left, if anything.
-pub(crate) async fn failed_fork_removed(
-    daemon: &Arc<Daemon>,
-    child: CellId,
-    path: &Path,
-) -> Result<(), Errno> {
-    match cladefs_core::caller::finish_to_end(delete_result(daemon, path.to_owned())).await {
-        Ok(_) => Ok(()),
-        Err(err) if err.errno == Errno::ENOENT => {
-            let _hold = hold_cell_alone(daemon, path).await?;
-            clean_unmade(daemon, child, path).await
-        }
-        Err(err) => Err(err.errno),
-    }
+    sized.and(closed).map_err(|errno| {
+        log::warn!("cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}");
+        CellError::from(errno)
+    })
 }
 
 /// Hydration owns the protection until its worker stops.
@@ -434,38 +389,41 @@ pub(crate) fn remove_upload_interval(daemon: &Daemon, path: &Path) {
 }
 
 /// cladefs: forks the version `version` of `cell` on `daemon` to a new ephemeral cell in a directory
-/// of its own on `disk`, and returns it, its ID given once the fork is found allowed.
+/// of its own on `disk` (doc-25, TASK-698.3; `ForkCell`'s `ephemeral`), and returns its ID, given
+/// once the fork is found allowed.
 pub(crate) async fn fork_ephemeral_of_version_on(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     disk: &Arc<crate::disks::ManagedDisk>,
     tenant: Option<u64>,
 ) -> Result<CellId, CellError> {
-    let dest_tenant = tenant.unwrap_or(cell.tenant);
-    daemon
-        .versions
-        .with_live(daemon, (cell, version), tenant, |reader| {
-            let (daemon, disk) = (Arc::clone(daemon), Arc::clone(disk));
-            async move {
-                reader.prefetch_forks_prediction(dest_tenant);
-                let child = new_cell(&daemon, dest_tenant).await?;
-                make_in_new_dir(&daemon, &disk, child, async |path: PathBuf| {
-                    reader.fork_ephemeral_into(&path, child).await.map_err(|err| {
-                        error_of(
-                            format_args!("forking {cell} ephemerally to {}", path.display()),
-                            err,
-                        )
-                    })
-                })
-                .await?;
-                Ok(child)
-            }
+    let child_tenant = tenant.unwrap_or(cell.tenant);
+    // The version first: refused, nothing is minted.
+    let forking = |reader: Arc<VersionReader>| {
+        making_managed_cell(daemon, disk, (child_tenant, None), async move |path, child| {
+            fork_ephemeral_to(daemon, &reader, (cell, child), &path).await?;
+            Ok::<_, CellError>(child)
         })
-        .await
+    };
+    daemon.versions.with_live(daemon, (cell, version), tenant, forking).await
 }
 
-/// cladefs: forks the version `version` of `cell` on `daemon` to `to`, an ephemeral cell kept on
-/// this host alone (doc-25, TASK-698.3; `ForkCell`'s `ephemeral`).
+/// Forks the version `reader` reads, of `cell`, to `child`, an ephemeral cell at `path`.
+async fn fork_ephemeral_to(
+    daemon: &Arc<Daemon>,
+    reader: &Arc<VersionReader>,
+    (cell, child): (CellId, CellId),
+    path: &Path,
+) -> Result<(), CellError> {
+    let _child = hold_to_fork(daemon, path).await?;
+    reader.prefetch_forks_prediction(child.tenant);
+    reader.fork_ephemeral_into(path, child).await.map_err(|err| {
+        error_of(format_args!("forking {cell} ephemerally to {}", path.display()), err)
+    })
+}
+
+/// cladefs: forks the version `version` of `cell` on `daemon` to `to`, an ephemeral cell of a new
+/// ID.
 #[cfg(test)]
 pub(crate) async fn fork_ephemeral_of_version(
     daemon: &Arc<Daemon>,
@@ -474,21 +432,14 @@ pub(crate) async fn fork_ephemeral_of_version(
     to: PathBuf,
     tenant: Option<u64>,
 ) -> Result<CellId, Errno> {
-    let _child = hold_to_fork(daemon, &to).await?;
-    let dest_tenant = tenant.unwrap_or(cell.tenant);
-    daemon
-        .versions
-        .with_live(daemon, (cell, version), tenant, |reader| {
-            let to = to.clone();
-            async move {
-                reader.prefetch_forks_prediction(dest_tenant);
-                reader.fork_ephemeral(&to, dest_tenant).await.map_err(|err| {
-                    error_of(format_args!("forking {cell} ephemerally to {}", to.display()), err)
-                })
-            }
-        })
-        .await
-        .map_err(|e| e.errno)
+    let to = to.as_path();
+    let forking = |reader: Arc<VersionReader>| async move {
+        let child = new_cell(daemon, tenant.unwrap_or(cell.tenant)).await?;
+        fork_ephemeral_to(daemon, &reader, (cell, child), to).await?;
+        Ok::<_, CellError>(child)
+    };
+    let forked = daemon.versions.with_live(daemon, (cell, version), tenant, forking).await;
+    forked.map_err(|err| err.errno)
 }
 
 /// cladefs: `Ok` if `open_cell`, at a restore's `path` already on `daemon`, holds what the version

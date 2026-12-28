@@ -200,6 +200,7 @@ mod state;
 mod sync;
 pub use sync::wait_here;
 mod takings;
+pub use takings::MakingNew;
 mod timings;
 pub use timings::{DURABLE_PHASES, FLUSH_PHASES, FRAMING_PHASES, Phases, Timed, Timings, timings};
 pub mod untrusted;
@@ -238,7 +239,7 @@ pub use framing::{
 #[cfg(not(madsim))]
 pub use host::create_host_with;
 pub use host::{
-    DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta,
+    DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, PlacedLater,
     RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell,
     UnmadeDescription, UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir,
     create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,

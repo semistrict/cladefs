@@ -174,7 +174,7 @@ fn usage() -> anyhow::Error {
      CAPACITY TENANT/CELL [TOKEN] | \
      cladefsctl place TENANT/CELL TOKEN | \
      cladefsctl sync TENANT/CELL | \
-     cladefsctl import [--fs ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
+     cladefsctl import [--fs ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
      cladefsctl fork [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
      cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
@@ -587,11 +587,8 @@ impl Command {
                         ["--fs", given, ref tail @ ..] => {
                             filesystem = match given {
                                 "ext4" => ImportFilesystem::Ext4,
-                                "xfs" => ImportFilesystem::Xfs,
                                 "raw" => ImportFilesystem::Raw,
-                                _ => {
-                                    bail!("unknown --fs {given:?} (expected ext4, xfs, or raw)")
-                                }
+                                _ => bail!("unknown --fs {given:?} (expected ext4 or raw)"),
                             };
                             tail
                         }

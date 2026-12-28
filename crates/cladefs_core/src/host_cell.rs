@@ -752,7 +752,12 @@ pub async fn create_unmade_with_kind_on(
                         let Some(head) = read.head()? else {
                             return Err(bucket_cell::Error::NoCell.into());
                         };
-                        let kind = expected_kind.or(head.kind).unwrap_or(cell::Kind::Disk);
+                        let Some(kind) = expected_kind.or(head.kind) else {
+                            return Err(bucket_cell::Error::Corrupt(format!(
+                                "cell {cell}'s head names no kind"
+                            ))
+                            .into());
+                        };
                         created_dir_inode = create_dir().await?;
                         created_dir = true;
                         (cell, kind, Some(read), false)
@@ -1138,7 +1143,18 @@ pub fn unmade_on(host: &crate::Host, path: &Path) -> std::io::Result<bool> {
 /// Removes what a making that failed left at `path` on `host` (for non-bucket-owned temporary or
 /// ephemeral directories without a separately tracked inode).
 pub fn discard_on(host: &crate::Host, path: &Path) {
-    if let Err(err) = local_cell::remove_unmade_local_only_on(host.local(), path) {
+    discarded(host, path, local_cell::remove_unmade_local_only_on(host.local(), path));
+}
+
+/// Removes what a making that failed left at `path` on `host`, whose cell's head is ended, or
+/// another's: whatever its marker says it owns there.
+fn discard_ended_on(host: &crate::Host, path: &Path) {
+    discarded(host, path, local_cell::remove_unmade_local_only_force_on(host.local(), path));
+}
+
+/// Marks what is at `path` on `host` unmade still, if removing it, `removed`, failed.
+fn discarded(host: &crate::Host, path: &Path, removed: anyhow::Result<()>) {
+    if let Err(err) = removed {
         log::warn!("cladefs: removing {}, which a making left: {err:#}", path.display());
         if !local_cell::local_removed_despite_error(&err) {
             local_cell::left_unmade_on(host.local(), path);
@@ -1490,14 +1506,37 @@ pub(crate) async fn fork_ephemeral_from(
     };
     let Err(err) = made else { return Ok(()) };
     log::warn!("cladefs: forking ephemeral cell {cell} at {}: {err:#}", path.display());
-    host_fs::blocking_async(|| discard_on(host_ctx, path)).await;
-    if let Ok(bucket) = bucket_loaded_on(host_ctx, &url).await
-        && let Err(why) =
-            bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, on, child.owner).await
-    {
-        log::warn!("cladefs: ending failed ephemeral fork {cell}: {why:#}");
+    match bucket_loaded_on(host_ctx, &url).await {
+        Ok(bucket) => unmake_ephemeral(host_ctx, path, &bucket, (cell, child.owner)).await,
+        Err(why) => log::warn!("cladefs: ending failed ephemeral fork {cell}: {why:#}"),
     }
     Err(Error::new(err))
+}
+
+/// Undoes the making at `path` on `host` of the new ephemeral cell `cell`, which failed: its head
+/// ended, as `holder`, then its directory removed, which alone would say after a crash that there is
+/// one (board 19989). Marked unmade first, however far its making got: its host may die while the
+/// bucket is out, which this waits for, and the next start clears what is marked. Its caller clears
+/// what this can't.
+async fn unmake_ephemeral(
+    host: &crate::Host,
+    path: &Path,
+    bucket: &ObjectBucket,
+    (cell, holder): (CellId, u64),
+) {
+    let untaken = Some(bucket_cell::lifecycle::UnmadeHead::Untaken);
+    let marking = || local_cell::left_unmade_with_ownership_on(host.local(), path, untaken);
+    host_fs::blocking_async(marking).await;
+    let on = on_host(host, path);
+    match bucket_cell::lifecycle::delete_ephemeral(bucket, cell, on, holder).await {
+        // Another's, it is not the directory's to say.
+        Ok(_) | Err(bucket_cell::Error::Stale) => {
+            host_fs::blocking_async(|| discard_ended_on(host, path)).await;
+        }
+        Err(why) => {
+            log::warn!("cladefs: ending the head of {cell}, whose making failed: {why:#}");
+        }
+    }
 }
 
 /// cladefs: makes the directory at `path` for a fork's cell: `EEXIST` if anything is there.
@@ -1517,9 +1556,10 @@ pub fn on_host(host: &crate::Host, path: &Path) -> OnHost {
 }
 
 /// cladefs: creates a standalone (parentless) host-local ephemeral cell of `kind` and `capacity`
-/// bytes, the new cell `of` says ([`CellOf::New`] or [`CellOf::Minted`]), at `path` on `host`, unmade until the caller marks it whole: encrypted under
-/// a tenant-wrapped cell KEK via the host's KMS, writing nothing to the bucket and holding no
-/// bucket reference or `[disk].ephemeral_journal` entry.
+/// bytes at `path` on `host`, the new cell `of` says ([`CellOf::New`] or [`CellOf::Minted`];
+/// `EINVAL` for one the bucket may have: none is taken so), unmade until the caller marks it
+/// whole: encrypted under a tenant-wrapped cell KEK via the host's KMS, writing nothing to the
+/// bucket and holding no bucket reference or `[disk].ephemeral_journal` entry.
 pub async fn create_ephemeral_unmade_on(
     host: &crate::Host,
     path: &Path,
@@ -1535,24 +1575,26 @@ pub async fn create_ephemeral_unmade_on(
         CellOf::New(tenant) => new_cell(&bucket, tenant).await?,
         CellOf::Minted(cell) => cell,
         CellOf::Named(_) | CellOf::Taken(_) => {
-            return Err(anyhow::Error::new(Errno::EINVAL).into());
+            return Err(Failure::from(anyhow::Error::new(Errno::EINVAL)));
         }
     };
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
     let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
     let on = on_host(host, path);
-    let (checkpoint, ring, ring_hold) =
-        upload::create_standalone_ephemeral(&*bucket, &runtime, cell, capacity, owner, kind, on)
-            .await?;
-    if let Err(err) = host_fs::blocking_async(|| local_cell::create_cell_dir(path)).await {
-        drop(ring_hold);
-        if let Err(why) = bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, on, owner).await
-        {
-            log::warn!("cladefs: ending failed standalone ephemeral cell {cell}: {why:#}");
+    // Before its head, as a fork's is: a crash between the two leaves what says there may be one.
+    host_fs::blocking_async(|| local_cell::create_cell_dir(path))
+        .await
+        .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
+    let heading =
+        upload::create_standalone_ephemeral(&*bucket, &runtime, cell, capacity, owner, kind, on);
+    let (checkpoint, ring, ring_hold) = match heading.await {
+        Ok(headed) => headed,
+        Err(err) => {
+            unmake_ephemeral(host, path, &bucket, (cell, owner)).await;
+            return Err(err);
         }
-        return Err(Failure::local(err, format!("creating {}", path.display())));
-    }
+    };
     let made = host_fs::blocking_async(|| -> anyhow::Result<LocalCell<HostDir>> {
         let description = Description { block_size: BLOCK_SIZE, capacity, cell };
         local_cell::create_host_ephemeral_on(
@@ -1584,19 +1626,15 @@ pub async fn create_ephemeral_unmade_on(
     match made {
         Ok(local) => Ok((Arc::new(local), bucket, ring_hold)),
         Err(err) => {
-            host_fs::blocking_async(|| discard_on(host, path)).await;
-            if let Err(why) =
-                bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, on, owner).await
-            {
-                log::warn!("cladefs: ending failed standalone ephemeral cell {cell}: {why:#}");
-            }
+            drop(ring_hold);
+            unmake_ephemeral(host, path, &bucket, (cell, owner)).await;
             Err(Failure::from(err))
         }
     }
 }
 
-/// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`,
-/// marked whole (`made`).
+/// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`, as
+/// [`create_ephemeral_unmade_on`] does, marked whole (`made`).
 pub async fn create_ephemeral_on(
     host: &crate::Host,
     path: &Path,
@@ -1613,13 +1651,7 @@ pub async fn create_ephemeral_on(
         // Error path: best-effort close before discarding the unmade directory.
         let _ = local.close().await;
         drop((local, ring_hold));
-        host_fs::blocking_async(|| discard_on(host, path)).await;
-        if let Err(why) =
-            bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, on_host(host, path), holder)
-                .await
-        {
-            log::warn!("cladefs: ending unmade standalone ephemeral cell {cell}: {why:#}");
-        }
+        unmake_ephemeral(host, path, &bucket, (cell, holder)).await;
         return Err(Failure::from(err));
     }
     Ok((local, bucket, ring_hold))

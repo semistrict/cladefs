@@ -110,6 +110,7 @@ const (
 	Cladefsd_QuiesceCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/QuiesceCellHandover"
 	Cladefsd_StartCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
 	Cladefsd_ReceiveCellHandover_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
+	Cladefsd_FinishCellHandover_FullMethodName  = "/cladefs.cladefsd.v1.Cladefsd/FinishCellHandover"
 	Cladefsd_AbortCellHandover_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
 	Cladefsd_EndMemoryPostCopy_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
 	Cladefsd_DeleteCell_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
@@ -223,11 +224,24 @@ type CladefsdClient interface {
 	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
 	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
-	// it has, the source's copy of the cell is of no more use, and a persistent one's holds up the
-	// source's drain: remove it (a persistent cell's by DropCell, an ephemeral one's by
-	// AbortCellHandover, which answers EEXIST).
+	// it has, end the move with FinishCellHandover on the source.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
-	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// On the source, once the destination received the cell: removes the copy that the plan moved it
+	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+	// once that copy is gone for good, and again when retried. However late, it removes no other copy
+	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
+	// host, so that success says only that the host asked has no copy that this plan left, not where
+	// the cell is: it may have come back since. If a CreateCell took the cell, not the plan's move
+	// (ReceiveCellHandover, asked again, fails with ESTALE), commits that neither the bucket nor a
+	// Peer WAL backup had are in that copy alone, and go with it.
+	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
+	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
+	// cell itself, as the destination does; or if the host that got an ephemeral cell was
+	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
+	// as of a disk (EIO): ask again.
+	FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error)
+	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
+	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
 	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
 	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
 	// the source only on success.
@@ -252,7 +266,8 @@ type CladefsdClient interface {
 	ResizeCell(ctx context.Context, in *ResizeCellRequest, opts ...grpc.CallOption) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it.
+	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
+	// changed, if this host has the cell by a later placement.
 	PlaceCell(ctx context.Context, in *PlaceCellRequest, opts ...grpc.CallOption) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -613,6 +628,16 @@ func (c *cladefsdClient) ReceiveCellHandover(ctx context.Context, in *ReceiveCel
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReceiveCellHandoverResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_ReceiveCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FinishCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_FinishCellHandover_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1120,11 +1145,24 @@ type CladefsdServer interface {
 	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
 	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
-	// it has, the source's copy of the cell is of no more use, and a persistent one's holds up the
-	// source's drain: remove it (a persistent cell's by DropCell, an ephemeral one's by
-	// AbortCellHandover, which answers EEXIST).
+	// it has, end the move with FinishCellHandover on the source.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
-	// Take the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+	// On the source, once the destination received the cell: removes the copy that the plan moved it
+	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+	// once that copy is gone for good, and again when retried. However late, it removes no other copy
+	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
+	// host, so that success says only that the host asked has no copy that this plan left, not where
+	// the cell is: it may have come back since. If a CreateCell took the cell, not the plan's move
+	// (ReceiveCellHandover, asked again, fails with ESTALE), commits that neither the bucket nor a
+	// Peer WAL backup had are in that copy alone, and go with it.
+	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
+	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
+	// cell itself, as the destination does; or if the host that got an ephemeral cell was
+	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
+	// as of a disk (EIO): ask again.
+	FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error)
+	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
+	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
 	// if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
 	// (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
 	// the source only on success.
@@ -1149,7 +1187,8 @@ type CladefsdServer interface {
 	ResizeCell(context.Context, *ResizeCellRequest) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it.
+	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
+	// changed, if this host has the cell by a later placement.
 	PlaceCell(context.Context, *PlaceCellRequest) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -1410,6 +1449,9 @@ func (UnimplementedCladefsdServer) StartCellHandover(context.Context, *StartCell
 }
 func (UnimplementedCladefsdServer) ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReceiveCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishCellHandover not implemented")
 }
 func (UnimplementedCladefsdServer) AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortCellHandover not implemented")
@@ -1827,6 +1869,24 @@ func _Cladefsd_ReceiveCellHandover_Handler(srv interface{}, ctx context.Context,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).ReceiveCellHandover(ctx, req.(*ReceiveCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_FinishCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinishCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).FinishCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_FinishCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).FinishCellHandover(ctx, req.(*FinishCellHandoverRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2660,6 +2720,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReceiveCellHandover",
 			Handler:    _Cladefsd_ReceiveCellHandover_Handler,
+		},
+		{
+			MethodName: "FinishCellHandover",
+			Handler:    _Cladefsd_FinishCellHandover_Handler,
 		},
 		{
 			MethodName: "AbortCellHandover",

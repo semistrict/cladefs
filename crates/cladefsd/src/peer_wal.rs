@@ -197,10 +197,15 @@ pub(crate) async fn serve_stream(
         .cloned()
         .ok_or_else(|| Status::unavailable("peer WAL store is not enabled on this host"))?;
     let mut inbound = request.into_inner();
-    let first = inbound
-        .next()
-        .await
-        .ok_or_else(|| Status::invalid_argument("peer WAL stream closed before Open"))??;
+    // A stream that never says what it is for holds no replica here, and holds up no drain.
+    let first = tokio::select! {
+        biased;
+        first = inbound.next() => first,
+        () = crate::drain::started(&daemon) => {
+            return Err(Status::unavailable("the extent daemon drains, as it is about to exit"));
+        }
+    }
+    .ok_or_else(|| Status::invalid_argument("peer WAL stream closed before Open"))??;
     let Some(proto::peer_wal_client_msg::Body::Open(open)) = first.body else {
         return Err(Status::invalid_argument("first PeerWalStream message must be Open"));
     };
@@ -501,7 +506,8 @@ impl PeerWalStream for GrpcPeerWalStream {
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
         let tx = self.tx.clone();
         Box::pin(async move {
-            if drop_replica {
+            // Lost: the writer gone before it is sent, or the connection.
+            if drop_replica && !bucket_cell::buggify!(0.25) {
                 let msg = proto::PeerWalClientMsg {
                     body: Some(proto::peer_wal_client_msg::Body::Drop(proto::PeerWalStreamDrop {})),
                 };
@@ -511,6 +517,10 @@ impl PeerWalStream for GrpcPeerWalStream {
         })
     }
 }
+
+/// The BUGGIFY site at which a taker, the cell's head its own already, doesn't reach the peer whose
+/// replica it is to read.
+const FENCE_LOST: &str = "peer_wal.fence_lost";
 
 /// gRPC-backed [`PeerWalClient`] owned by [`Daemon`].
 pub(crate) struct GrpcPeerWalClient {
@@ -549,6 +559,12 @@ impl GrpcPeerWalClient {
     fn is_self_addr(daemon: &Daemon, addr: &str) -> bool {
         peers::address_on(daemon).is_some_and(|own| own == addr)
     }
+
+    /// Whether `peer` is this process, whatever address its writer knew it by.
+    fn is_self(daemon: &Daemon, peer: &WalPeer) -> bool {
+        daemon.peer_wal_incarnation() == Some(peer.incarnation)
+            || Self::is_self_addr(daemon, &peer.addr)
+    }
 }
 
 impl PeerWalClient for GrpcPeerWalClient {
@@ -581,7 +597,7 @@ impl PeerWalClient for GrpcPeerWalClient {
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
             };
-            if Self::is_self_addr(&daemon, &peer.addr) {
+            if Self::is_self(&daemon, &peer) {
                 let store = daemon
                     .peer_wal_store()
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
@@ -619,11 +635,14 @@ impl PeerWalClient for GrpcPeerWalClient {
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
             };
-            if Self::is_self_addr(&daemon, &peer.addr) {
+            if Self::is_self(&daemon, &peer) {
                 let store = daemon
                     .peer_wal_store()
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
                 return store.fence_and_read(cell, new_epoch, peer.incarnation).await;
+            }
+            if bucket_cell::buggify!(0.1, FENCE_LOST) {
+                return Err(PeerWalError::Unavailable("its fence lost, simulated".into()));
             }
             let (mut client, channel) =
                 peers::client_on(&daemon, &peer.addr).map_err(PeerWalError::Unavailable)?;
@@ -806,10 +825,18 @@ impl PeerWalClient for GrpcPeerWalClient {
         let site = self.site.clone();
         let (home, root) = self.region_fields();
         Box::pin(async move {
+            // Sent once, and lost as its peer or its sender is: the peer then sees to it itself
+            // (`spawn_orphan_drainer`).
+            fail::fail_point!("peer_wal::drop", |_| {
+                Err(PeerWalError::Unavailable("failpoint: the drop is lost".into()))
+            });
+            if bucket_cell::buggify!(0.25) {
+                return Err(PeerWalError::Unavailable("buggify: the drop is lost".into()));
+            }
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
             };
-            if Self::is_self_addr(&daemon, &peer.addr) {
+            if Self::is_self(&daemon, &peer) {
                 let store = daemon
                     .peer_wal_store()
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
@@ -836,11 +863,13 @@ impl PeerWalClient for GrpcPeerWalClient {
 
 /// Spawns the background orphan self-drainer task for `store`.
 ///
-/// Whenever a writer crashes without dropping its backup replica on this host, the orphan drainer
-/// checks `<C>head` after `ORPHAN_GRACE` (or immediately on `SIGTERM` controlled drain):
+/// Whenever a replica's writer is gone and nobody dropped it (its writer or the one that took the
+/// cell crashed first, or the `Drop` was lost, which is sent once), the orphan drainer checks
+/// `<C>head` after `ORPHAN_GRACE` (`DRAIN_ORPHAN_GRACE` on `SIGTERM` controlled drain):
 /// - If `<C>head.wal_peer` no longer names this `(incarnation, writer_epoch)` (or the cell is
-///   deleted), it drops the stale local replica immediately.
-/// - Otherwise, it takes the cell with `require_wal_peer = Some(self_peer)` (never fencing a live
+///   deleted), it drops the stale local replica immediately, fenced or not.
+/// - If it does, but another writer has the cell, it leaves both to that writer.
+/// - Otherwise, it takes the cell with `require_wal_peer` as the head names this host (never fencing a live
 ///   replacement writer), stages and uploads the recovered tail to object storage, clears
 ///   `<C>head.wal_peer = None`, and drops the replica.
 pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>) {
@@ -856,6 +885,12 @@ pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>
             let grace = if store.is_draining() { DRAIN_ORPHAN_GRACE } else { ORPHAN_GRACE };
             let orphans = store.orphaned_since(grace);
             for orphan in orphans {
+                // Counted before the store is looked at: a drain that finds it empty finds this
+                // work too, or this finds the store empty, and begins none.
+                let _doing = daemon_bg.cleanup_work.track();
+                if crate::drain::draining(&daemon_bg) && store.active_count() == 0 {
+                    return;
+                }
                 drain_one_orphan(&daemon_bg, &store, &orphan).await;
             }
             if crate::drain::draining(&daemon_bg) && store.active_count() == 0 {
@@ -882,11 +917,6 @@ async fn drain_one_orphan(
     orphan: &ReplicaSession,
 ) {
     let (cell, writer_epoch) = orphan.writer();
-    let Some(self_addr) = peers::address_on(daemon).map(str::to_owned) else {
-        return;
-    };
-    let self_peer =
-        WalPeer { epoch: writer_epoch, incarnation: store.incarnation(), addr: self_addr };
     let bucket = match crate::storage::daemon_bucket_on(daemon) {
         Ok(b) => b,
         Err(err) => {
@@ -913,12 +943,15 @@ async fn drain_one_orphan(
             return;
         }
     };
-    if head.wal_peer.as_ref() != Some(&self_peer) {
+    let ours = |peer: &WalPeer| peer.names(writer_epoch, store.incarnation());
+    let Some(self_peer) = head.wal_peer.clone().filter(ours) else {
         // Already superseded, detached, or replaced: safe to drop our local replica, unless the
-        // writer opened another stream to it while the head was read, which names it next.
+        // writer opened another stream to it while the head was read, which names it next. One a
+        // taker fenced too, whose `Drop` never came: the taker lets go of the head only once the
+        // bucket has all the replica holds.
         store.drop_session(orphan).await;
         return;
-    }
+    };
     if head.epoch != self_peer.epoch {
         // A replacement writer or a hand-over took `<C>head` already, preserving
         // `wal_peer` until it finishes recovering/uploading the tail. Never fence it, and keep our

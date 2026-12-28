@@ -7,7 +7,7 @@ See the [glossary](glossary.md) for terminology, the [code guide](code.md) for s
 ## How it fits together
 
 ```text
-Linux guest     XFS or ext4 on /dev/vextN
+Linux guest     ext4 on /dev/vextN
                 virtio_extent driver, F_DISK
                        │
                 disk bytes in a DAX window, requests over vsock

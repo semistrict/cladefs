@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! VM snapshots, forks, and live migration of `F_DISK` DAX block-device VMs (`/dev/vext0`):
+//! VM snapshots, forks, and moves to another host of `F_DISK` DAX block-device VMs (`/dev/vext0`):
 //!
 //! 1. **`dax-disk-snapshot`**:
 //!    - Boots a VM with a 1 GiB DAX window and a 320 MiB `F_DISK` cell (ext4, `-o dax`).
@@ -17,7 +17,8 @@
 //!      DAX reads all three files (`before-grow`, `after-grow`, `dirty-at-snap`), independent writes
 //!      stay isolated, and `e2fsck -f -n` passes on both forks.
 //!
-//! 2. **`dax-disk-live-migration`**:
+//! 2. **`dax-disk-stop-and-restore`** and **`dax-disk-post-copy`**, a VM that goes from daemon A
+//!    to daemon B:
 //!    - Boots a VM on daemon A with an `F_DISK` cell (ext4, `-o dax`), takes a base
 //!      memory-backend snapshot, and loads `src` with `track_dirty_pages: true`.
 //!    - Writes `round1` (4 MiB, synced) plus `dirty-abort` (1 MiB, unsynced).
@@ -25,18 +26,22 @@
 //!      versions created), exercises abort-safe `PATCH /cladefs/extents Released` (verifies
 //!      `Resume` and `CreateSnapshot` are refused while released), then `Open` + `Resumed`!
 //!    - Verifies `src` continues running, reads `round1` and `dirty-abort`, and writes `round2`.
-//!    - Pauses `src`, takes `Diff` snapshot `diff2` with `for_migration: true`, releases the disk
-//!      cell (`Released`), `SyncCell` on daemon A, `CreateCell` + `PlaceCell(token=2)` on daemon B,
-//!      `PUT /snapshot/load` on `dst` with `serve_forked_memory_with_diffs(&[diff1, diff2])`,
-//!      resumes `dst`, `DropCell` on daemon A.
+//!    - `dax-disk-post-copy` moves it running, straight between the daemons: the disk copied ahead
+//!      while the guest runs, then handed over, and RAM by post-copy, daemon A killed after.
+//!    - `dax-disk-stop-and-restore` stops it, and starts it from the bucket: takes `Diff` snapshot
+//!      `diff2`, releases the disk cell (`Released`), `SyncCell` on daemon A, kills `src` and drops
+//!      its cell, then `CreateCell` + `PlaceCell(token=2)` on daemon B, and `PUT /snapshot/load` on
+//!      `dst` with `serve_forked_memory_with_diffs(&[diff1, diff2])`.
 //!    - Verifies `dst` sees all files with DAX, writes `after-migration`, unmounts, and passes
-//!      `e2fsck -f -n`, with 0 cell versions created on the migrated disk cell.
+//!      `e2fsck -f -n`, with 0 cell versions created on the disk cell.
 
 use macros::{guest, host};
 
 pub struct TestDaxDiskSnapshot;
 pub struct TestDaxDiskVersion;
-pub struct TestDaxDiskLiveMigration {
+pub struct TestDaxDiskToAnotherHost {
+    /// Moved running, straight between the daemons, not stopped and restored from the bucket.
+    #[cfg_attr(feature = "guest", allow(dead_code))]
     pub post_copy: bool,
 }
 
@@ -65,8 +70,8 @@ mod host {
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
-        DropVersionsRequest, EndMemoryPostCopyRequest, GetStatsRequest, HandoverCell,
-        ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
+        DropVersionsRequest, EndMemoryPostCopyRequest, FinishCellHandoverRequest, GetStatsRequest,
+        HandoverCell, ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
         PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
         ResizeCellRequest, ServeMemoryRequest, ServePostCopyMemoryRequest,
         StartCellHandoverRequest, StartMemoryPostCopyRequest, SyncCellRequest,
@@ -483,7 +488,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
         Ok(())
     }
 
-    impl TestDaxDiskLiveMigration {
+    impl TestDaxDiskToAnotherHost {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
@@ -719,7 +724,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
             let mut reader = BufReader::new(stream.try_clone()?);
             hear(&mut reader, "round2-ready")?;
 
-            // 4. Live migrate src to daemon B over peers or through the shared bucket.
+            // 4. Move src to daemon B over peers, or stop it and restore it there.
             let uds_dst = uds("daxdisk-mig", "dst");
             let listen_dst = listen(&uds_dst, MIG_PORT)?;
             let mut dst_fc = Firecracker::spawn(dir, "dst", &Vm::api_socket("dst"), None, &[])?;
@@ -817,7 +822,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 &serde_json::json!({ "state": "Released" }),
             )?;
 
-            if let (Some(quiesced), Some(peers)) = (quiesced, &peers) {
+            let paused = if let (Some(quiesced), Some(peers)) = (quiesced, &peers) {
                 let mut plan = live_plan.context("missing live disk plan")?;
                 plan.cells[0].committed = quiesced.committed;
                 plan.cells[0].writer_epoch = quiesced.writer_epoch;
@@ -835,9 +840,14 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     .await
                 })?;
                 ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
+                Some((src_fc, plan))
             } else {
                 src_ctrl.call(async |c| {
                     c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                })?;
+                src_fc.kill()?;
+                src_ctrl.call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
                 })?;
                 dst_ctrl.call(async |c| {
                     c.create_cell(CreateCellRequest {
@@ -858,7 +868,8 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     })
                     .await
                 })?;
-            }
+                None
+            };
             let mem_dst = memory_socket("dst");
             let dst_mem = if let (Some(peers), Some(ticket)) = (&peers, &transfer) {
                 let made = dst_ctrl.call(async |c| {
@@ -948,6 +959,7 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                         "dax-disk-snapshot: skipping VerifyDiskDax oracle barrier on non-Linux host"
                     );
                 }
+                let (src_fc, plan) = paused.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
                     c.end_memory_post_copy(EndMemoryPostCopyRequest {
                         tenant: src_mem.tenant,
@@ -963,16 +975,27 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                     })?;
                     ensure!(list.versions.is_empty(), "migration persisted RAM on {mem}");
                 }
-            }
-            // Source releases the migrated cell completely after destination starts.
-            drop(reader);
-            drop(stream);
-            src_fc.kill()?;
-            src_ctrl.call(async |c| {
-                c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
-            })?;
-
-            if transfer.is_some() {
+                drop(reader);
+                drop(stream);
+                src_fc.kill()?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    match src_ctrl.call(async |c| {
+                        c.finish_cell_handover(FinishCellHandoverRequest {
+                            plan: Some(plan.clone()),
+                        })
+                        .await
+                    }) {
+                        Ok(_) => break,
+                        Err(err)
+                            if err.errno() == Some(cladefs::Errno::EAGAIN)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
                 // Remove the entire peer before touching cold RAM. A late
                 // request to the source must not be necessary even for pages
                 // that never faulted while the destination was live.
@@ -994,12 +1017,12 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                 dst_versions.versions
             );
 
-            println!("OK dax-disk-live-migration");
+            println!("OK dax-disk-to-another-host");
             Ok(())
         }
     }
 
-    impl Test for TestDaxDiskLiveMigration {
+    impl Test for TestDaxDiskToAnotherHost {
         fn linux_only(&self) -> Option<&'static str> {
             self.post_copy.then_some("post-copy requires Firecracker userfaultfd")
         }
@@ -1022,8 +1045,8 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK dax-disk-live-migration") {
-                return TestOutcome::Fail(format!("missing OK dax-disk-live-migration\n{output}"));
+            if !output.contains("OK dax-disk-to-another-host") {
+                return TestOutcome::Fail(format!("missing OK dax-disk-to-another-host\n{output}"));
             }
             TestOutcome::Pass
         }
@@ -1034,7 +1057,6 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{DEVICE, fsck, mkfs, mount_dax, umount};
     use crate::guest_dax::{is_dax, role_from_host, run, try_vsock_connect};
     use std::fs;
@@ -1152,8 +1174,8 @@ mod guest {
     impl Test for TestDaxDiskSnapshot {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let before = pattern(8 * MIB as usize, 0x11);
             let after = pattern(8 * MIB as usize, 0x22);
@@ -1201,17 +1223,17 @@ mod guest {
             verify_file(&format!("/mnt/disk/only-{who}"), &own);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-{who}").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }
     }
 
-    impl Test for TestDaxDiskLiveMigration {
+    impl Test for TestDaxDiskToAnotherHost {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             let base_data = pattern(4 * MIB as usize, 0x41);
             write_file("/mnt/disk/base", &base_data, true);
@@ -1234,7 +1256,7 @@ mod guest {
             verify_file("/mnt/disk/round1", &round1);
             verify_file("/mnt/disk/dirty-abort", &dirty_abort);
 
-            // Round 2 on `src`: synced + dirty unsynced data before real live migration to `dst`.
+            // Round 2 on `src`: synced + dirty unsynced data before it goes to `dst`.
             let round2 = pattern(4 * MIB as usize, 0x74);
             let dirty_mig = pattern(MIB as usize, 0x85);
             write_file("/mnt/disk/round2", &round2, true);
@@ -1266,7 +1288,7 @@ mod guest {
             verify_file("/mnt/disk/after-migration", &after);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-dst").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

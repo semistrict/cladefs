@@ -7,9 +7,10 @@
 //! the head is still that object ([`head::Read::left_by`]).
 
 use bucket_cell::head;
-use bucket_cell::layout::CellId;
+use bucket_cell::layout::{CellId, Head};
+use bucket_cell::lifecycle::Taken;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A taking an opening's writer left its host's next opening or `PlaceCell` to go on from
 /// ([`Takings::keep`]).
@@ -97,5 +98,58 @@ impl Takings {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         left.remove(&key).map(|(_, kept)| (kept.held, kept.reopenable))
+    }
+}
+
+/// The takings by which a host's makings of new cells hold them, each going on from the one before
+/// it ([`crate::Host::making_new`]).
+#[derive(Default)]
+pub(crate) struct Makings(Mutex<BTreeMap<CellId, Vec<Taken>>>);
+
+impl Makings {
+    /// Notes that `cell`, its head `found` if it has one, is about to be taken as `holder`, if it is
+    /// a new one being made: but one another host took meanwhile is that host's still, which may
+    /// have committed to it, whoever takes it after.
+    pub(crate) fn taking(&self, cell: CellId, found: Option<&Head>, holder: u64) {
+        let mut makings = self.lock();
+        let Some(takings) = makings.get_mut(&cell) else { return };
+        let from = found.map_or(0, |found| found.epoch);
+        if found.is_none_or(|found| found.epoch == 0 || takings.iter().any(|own| own.left(found))) {
+            takings.push(Taken { epoch: from.saturating_add(1), holder });
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, Vec<Taken>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A new cell being made on a host, from before its making takes it until this is dropped: so that,
+/// its making failing, its head is told from one another host has taken since
+/// (`bucket_cell::lifecycle::Maker`).
+pub struct MakingNew {
+    host: Arc<crate::Host>,
+    cell: CellId,
+}
+
+impl MakingNew {
+    /// The takings its host holds the cell by, or was about to.
+    pub fn takings(&self) -> Vec<Taken> {
+        self.host.makings.lock().get(&self.cell).cloned().unwrap_or_default()
+    }
+}
+
+impl Drop for MakingNew {
+    fn drop(&mut self) {
+        self.host.makings.lock().remove(&self.cell);
+    }
+}
+
+impl crate::Host {
+    /// cladefs: notes what it takes `cell`, a new one being made on it, as from now on, for as long
+    /// as what this returns is kept.
+    pub fn making_new(self: &Arc<Self>, cell: CellId) -> MakingNew {
+        self.makings.lock().insert(cell, Vec::new());
+        MakingNew { host: Arc::clone(self), cell }
     }
 }

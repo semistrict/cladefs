@@ -490,8 +490,8 @@ impl OpenCell {
         opening.create_ephemeral_kind(path, capacity, of, kind).await
     }
 
-    /// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`,
-    /// closes it cleanly, and returns its cell ID.
+    /// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`, the
+    /// new cell `of` says, closes it cleanly, and returns its cell ID.
     pub async fn create_ephemeral_closed_on(
         host: &crate::Host,
         path: impl AsRef<Path>,

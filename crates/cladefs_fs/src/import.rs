@@ -196,7 +196,7 @@ pub async fn import_memory_keeping_on(
         )
         .await?
     };
-    let unfinished = Unfinished { host: host.clone(), path: Some(path.to_owned()) };
+    let unfinished = Unfinished::of(host, path, of);
     let (device, kind) = storage.into_parts();
     let open_cell = match kind {
         crate::storage::Kind::Image { cell, .. } => {
@@ -204,39 +204,30 @@ pub async fn import_memory_keeping_on(
         }
         crate::storage::Kind::Memory => unreachable!("created on disk"),
     };
-    let write_all = move || -> Result<(), Error> {
-        let blocks = block_device::BlockDevice::open(device, block_device::Options::default())
-            .map_err(Error::new)?;
-        blocks.resize(size).map_err(Error::new)?;
+    let writing = async move {
+        let opening = block_device::BlockDevice::open_async(device, Default::default());
+        let blocks = opening.await.map_err(Error::new)?;
+        blocks.resize_async(size).await.map_err(Error::new)?;
         let page = blocks.block_size() as usize;
         let mut buffer = vec![0u8; MEMORY_IMPORT_BYTES];
         let mut offset = 0u64;
         while offset < size {
             let len = (size - offset).min(MEMORY_IMPORT_BYTES as u64) as usize;
             let chunk = &mut buffer[..len];
-            source.read_exact(chunk).map_err(Error::new)?;
+            host_fs::blocking_async(|| source.read_exact(chunk)).await.map_err(Error::new)?;
             for (at, run) in runs_of_zeros(chunk, page) {
                 let at = offset + at as u64;
-                match run {
-                    PageRun::Zeros(len) => blocks.discard(at, len as u64).map_err(Error::new)?,
-                    PageRun::Data(bytes) => blocks.write(at, bytes).map_err(Error::new)?,
-                }
+                let written = match run {
+                    PageRun::Zeros(len) => blocks.discard_async(at, len as u64).await,
+                    PageRun::Data(bytes) => blocks.write_async(at, bytes).await,
+                };
+                written.map_err(Error::new)?;
             }
             offset += len as u64;
         }
-        blocks.flush().map_err(Error::new)?;
-        Ok(())
+        blocks.flush_async().await.map_err(Error::new)
     };
-    // sync host_fs: non-madsim blocking-pool offload of synchronous `BlockDevice` writes; madsim
-    // uses `blocking_async` below.
-    #[cfg(not(madsim))]
-    let written = tokio::task::spawn_blocking(move || host_fs::may_block(write_all))
-        .await
-        .map_err(Error::new)
-        .and_then(|res| res);
-    #[cfg(madsim)]
-    let written = host_fs::blocking_async(write_all).await;
-    if let Err(err) = written {
+    if let Err(err) = writing.await {
         cladefs_core::open_cell::release(open_cell).await;
         unfinished.delete().await;
         return Err(err);
@@ -258,6 +249,7 @@ pub async fn import_memory_keeping_on(
         unfinished.delete().await;
         return Err(Error::new(errno));
     }
+    fail::fail_point!("cladefsd::publishing_import");
     if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
         unfinished.delete().await;
         return Err(err);
@@ -270,13 +262,24 @@ pub async fn import_memory_keeping_on(
 /// [`finish`](Self::finish)ed: as filling it fails ([`delete`](Self::delete)), or panics, or the
 /// future making it is dropped, as this drops. The future filling it, which owns its storage, is
 /// made after this, so it is dropped first, closing the storage, which [`Storage::delete_on`] needs
-/// closed.
+/// closed. One whose ID its caller minted is the caller's to delete, which alone knows a head another
+/// host took since from the making's.
 struct Unfinished {
     host: std::sync::Arc<cladefs_core::Host>,
     path: Option<PathBuf>,
 }
 
 impl Unfinished {
+    /// The cell `of` says, being made at `path` on `host`.
+    fn of(
+        host: &std::sync::Arc<cladefs_core::Host>,
+        path: &Path,
+        of: cladefs_core::CellOf,
+    ) -> Self {
+        let deletes = !matches!(of, cladefs_core::CellOf::Minted(_));
+        Self { host: host.clone(), path: deletes.then(|| path.to_owned()) }
+    }
+
     /// Keeps the cell, made whole.
     fn finish(mut self) {
         self.path = None;
@@ -284,7 +287,10 @@ impl Unfinished {
 
     /// Deletes the cell, half made.
     async fn delete(mut self) {
-        delete_half_made(self.host.clone(), self.path.take().expect("a cell being made")).await;
+        fail::fail_point!("cladefs_fs::import_failed");
+        if let Some(path) = self.path.take() {
+            delete_half_made(self.host.clone(), path).await;
+        }
     }
 }
 

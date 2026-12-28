@@ -62,7 +62,8 @@ pub enum StaleAsk {
 }
 
 /// Actions of a cell's handover, of either kind (`AllowCellPreCopy`, `PreCopyCellHandover`,
-/// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `AbortCellHandover`).
+/// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `FinishCellHandover`,
+/// `AbortCellHandover`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandoverAction {
     PreCopyAndCommit,
@@ -166,6 +167,10 @@ pub enum DiskGovAction {
     SetReadWrite,
     CapAndClear,
 }
+
+/// Of an [`Op::SetPeers`]'s mask, past any host's bit: the host is given its peers by their names,
+/// which they don't know themselves by.
+pub const PEERS_BY_NAME: u8 = 1 << 7;
 
 /// One step of a unified distributed simulation schedule.
 ///
@@ -283,7 +288,7 @@ pub enum Op {
         inc_idx: u8,
     },
 
-    // --- Handover of a cell of either kind (pre-copy / quiesce / receive / abort) ---
+    // --- Handover of a cell of either kind (pre-copy / quiesce / receive / finish / abort) ---
     HandoverCell {
         cell_idx: u8,
         target_host: u8,
@@ -304,6 +309,7 @@ pub enum Op {
     },
     SetPeers {
         host: u8,
+        /// A bit for each host it is given for a peer, and [`PEERS_BY_NAME`].
         peer_mask: u8,
     },
     DiskGovernance {

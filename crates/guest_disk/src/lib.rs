@@ -5,12 +5,15 @@
 //! The disk an unkernel guest serves: an ext4 on a block device of the guest's, which the guest
 //! program mounts itself. It is the guest's first process, with no initramfs to have mounted
 //! anything before it.
+//!
+//! A disk made before 2026-12-26 may hold an XFS instead, which is mounted too, though nothing tests
+//! it (`dead-ends/xfs-reflink-disks.md`), and keeps the size it has.
 
 #![cfg(target_os = "linux")]
 
 use std::ffi::{CString, c_char, c_ulong};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -29,19 +32,21 @@ pub struct Options {
 }
 
 impl Options {
-    /// ext4's own options.
-    fn data(self) -> String {
-        // An image says what ext4 does on finding it corrupt, and may ask for a panic: a tenant's
-        // image doesn't choose that.
-        let mut data = String::from("errors=remount-ro");
+    /// `filesystem`'s own options.
+    fn data(self, filesystem: Filesystem) -> String {
+        // Said either way, as an image may ask for it.
+        let mut data = String::from(if self.discard { "discard" } else { "nodiscard" });
+        if filesystem == Filesystem::Ext4 {
+            // An image says what ext4 does on finding it corrupt, and may ask for a panic: a
+            // tenant's image doesn't choose that. XFS shuts down, whatever the image.
+            data.push_str(",errors=remount-ro");
+        }
         if self.dax {
             data.push_str(",dax=always");
         }
         if self.read_only {
             data.push_str(",norecovery");
         }
-        // Said either way, as an image may ask for it.
-        data.push_str(if self.discard { ",discard" } else { ",nodiscard" });
         data
     }
 
@@ -51,23 +56,53 @@ impl Options {
     }
 }
 
-/// An ext4 the guest mounted, until [`Self::unmount`].
+/// What a disk holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filesystem {
+    Ext4,
+    /// As cladefs's disks were until 2026-12-26.
+    Xfs,
+}
+
+impl Filesystem {
+    /// What `dev` holds: an ext4, unless it starts as an XFS does. The mount refuses anything else.
+    fn of(dev: &Path) -> io::Result<Self> {
+        let mut magic = [0; 4];
+        File::open(dev)?.read_exact(&mut magic)?;
+        Ok(if magic == *b"XFSB" { Self::Xfs } else { Self::Ext4 })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+        }
+    }
+}
+
+/// A filesystem the guest mounted, until [`Self::unmount`].
 #[derive(Debug)]
 pub struct GuestDisk {
     dev: PathBuf,
     root: PathBuf,
+    filesystem: Filesystem,
 }
 
 impl GuestDisk {
-    /// Mounts the ext4 of `dev` at `root`, which it makes. [`prepare`] comes first: it is what
+    /// Mounts the filesystem of `dev` at `root`, which it makes. [`prepare`] comes first: it is what
     /// makes `dev`.
     pub fn mount(dev: &Path, root: &Path, options: Options) -> io::Result<Self> {
-        mount(dev, root, "ext4", options.flags(), &options.data())?;
-        Ok(Self { dev: dev.to_owned(), root: root.to_owned() })
+        let filesystem = Filesystem::of(dev)?;
+        mount(dev, root, filesystem.name(), options.flags(), &options.data(filesystem))?;
+        Ok(Self { dev: dev.to_owned(), root: root.to_owned(), filesystem })
     }
 
-    /// Grows the ext4 to fill its device, if it doesn't yet.
+    /// Grows an ext4 to fill its device, if it doesn't yet. An XFS keeps the size it has.
     pub fn grow(&self) -> io::Result<()> {
+        if self.filesystem == Filesystem::Xfs {
+            eprintln!("{} is an XFS, left the size it is", self.dev.display());
+            return Ok(());
+        }
         // Linux's ioctl numbers, the same on every architecture of ours.
         const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12, 114, size_t)
         const EXT4_IOC_RESIZE_FS: u32 = 0x4008_6610; // _IOW('f', 16, __u64)

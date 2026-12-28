@@ -119,6 +119,11 @@ config_setting(
 )
 
 config_setting(
+    name = "stamp_enabled",
+    values = {"stamp": "1"},
+)
+
+config_setting(
     name = "macos_arm64",
     constraint_values = [
         "@platforms//os:macos",

@@ -103,6 +103,7 @@ const TELLS: Duration = Duration::from_secs(5);
 
 /// How long the daemon's cache doesn't grow after a pass took something, so as not to fill what
 /// was just freed.
+#[cfg(target_os = "linux")]
 const HOLD: Duration = Duration::from_secs(5);
 
 /// The host's swap, in bytes.
@@ -809,9 +810,11 @@ mod tests {
     /// host brought to the target takes VMs again, and does so still with a little less.
     #[test]
     fn a_host_brought_to_the_target_is_not_full() {
+        use crate::governor::{HostMemory, MemoryBounds};
         let full = |headroom: u64, floor, held, host_available| {
-            let host = crate::governor::HostMemory { total: u64::MAX, available: host_available };
-            crate::governor::allowance(held, host, headroom, floor, true).full
+            let host = HostMemory { total: u64::MAX, available: host_available };
+            let bounds = MemoryBounds { ceiling: u64::MAX, memory: u64::MAX, headroom, floor };
+            crate::governor::allowance(held, host, &bounds, true).full
         };
         for headroom in [0, 1, 64 * MIB, 1 << 30, 16 << 30] {
             for floor in [SLAB, 1531 * MIB + 5, 8 << 30] {

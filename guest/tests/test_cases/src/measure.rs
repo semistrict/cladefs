@@ -38,9 +38,6 @@ use std::collections::BTreeMap;
 /// The vsock port a guest asks the host to measure it on.
 pub const PORT: u32 = 5056;
 
-/// The phase a guest that asks to be measured more than once says last.
-pub const LAST: &str = "end";
-
 /// /proc/meminfo's `text`, each value by its name, in bytes, but for counts, which have no unit.
 pub fn meminfo(text: &str) -> BTreeMap<String, u64> {
     (text.lines())
@@ -338,41 +335,7 @@ mod host {
 
         /// The next request of the guest of `firecracker`'s VM: an error if the VM exits first.
         pub fn next(&self, firecracker: &mut Firecracker) -> anyhow::Result<Request> {
-            Request::read(firecracker.accept(&self.listener)?)?
-                .context("the guest connected and asked nothing")
-        }
-
-        /// Answers every request of the guest of VM `vm`, whose process is `vmm`, on a thread of
-        /// its own, saying the host's memory at each through `host`, until [`Served::stop`]: for
-        /// a VM whose host side waits on other things as it runs, as one talking to the host on
-        /// another port does (TASK-136.1).
-        pub fn serve(self, host: HostMemory, vm: usize, vmm: u32) -> Served {
-            let path = self.path.clone();
-            let thread = std::thread::spawn(move || -> anyhow::Result<()> {
-                for stream in self.listener.incoming() {
-                    // A connection that asks nothing is [`Served::stop`]'s.
-                    let Some(request) = Request::read(stream?)? else { return Ok(()) };
-                    host.say(vm, &request.phase, Some(vmm), &request.guest)?;
-                    request.answer()?;
-                }
-                Ok(())
-            });
-            Served { path, thread }
-        }
-    }
-
-    /// The requests of a guest a thread answers ([`Requests::serve`]).
-    pub struct Served {
-        path: PathBuf,
-        thread: std::thread::JoinHandle<anyhow::Result<()>>,
-    }
-
-    impl Served {
-        /// Stops answering, once the requests made are answered, and says whether any failed.
-        pub fn stop(self) -> anyhow::Result<()> {
-            UnixStream::connect(&self.path)
-                .with_context(|| format!("connecting to {}", self.path.display()))?;
-            self.thread.join().map_err(|_| anyhow::anyhow!("the measuring thread panicked"))?
+            Request::read(firecracker.accept(&self.listener)?)
         }
     }
 
@@ -393,17 +356,15 @@ mod host {
     }
 
     impl Request {
-        /// The request the guest asks on `stream`: none if it asks nothing.
-        fn read(stream: UnixStream) -> anyhow::Result<Option<Self>> {
+        /// The request the guest asks on `stream`.
+        fn read(stream: UnixStream) -> anyhow::Result<Self> {
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
-            if line.is_empty() {
-                return Ok(None);
-            }
+            anyhow::ensure!(!line.is_empty(), "the guest connected and asked nothing");
             let asked = (line.trim_end().strip_prefix("measure "))
                 .with_context(|| format!("the guest asked {line:?}"))?;
             let (phase, guest) = asked.split_once(' ').unwrap_or((asked, ""));
-            Ok(Some(Request { phase: phase.to_owned(), guest: guest.to_owned(), stream }))
+            Ok(Request { phase: phase.to_owned(), guest: guest.to_owned(), stream })
         }
 
         /// Lets the guest go on.

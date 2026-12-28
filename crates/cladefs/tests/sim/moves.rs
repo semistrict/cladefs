@@ -10,7 +10,7 @@
 //! a cell until it is settled: its answer, or the abort that `docs/operating.md` prescribes when
 //! there is none, says where it is, and the cell's head must agree.
 
-use super::cluster::{Cluster, cells_marked, peer};
+use super::cluster::{self, Cluster, cells_marked, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::SimCommit;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, taking, verify_extents_on_guest};
@@ -22,9 +22,9 @@ use bucket_cell::layout::{CellId, Head};
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover,
-    DecommissionHostRequest, DeleteCellRequest, HandoverCell, PreCopyCellHandoverRequest,
-    QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, StartCellHandoverRequest,
-    StartCellHandoverResponse,
+    DecommissionHostRequest, DeleteCellRequest, FinishCellHandoverRequest, HandoverCell,
+    PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
+    StartCellHandoverRequest, StartCellHandoverResponse,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -43,7 +43,7 @@ type Answered = Option<Result<(), Refused>>;
 
 /// A refusal: its errno, if it carries one, and what it says, for a failure to show.
 #[derive(Clone, Debug)]
-pub(super) struct Refused(Option<Errno>, #[expect(dead_code, reason = "shown")] String);
+pub(super) struct Refused(Option<Errno>, String);
 
 impl From<tonic::Status> for Refused {
     fn from(status: tonic::Status) -> Self {
@@ -541,19 +541,7 @@ impl ExecCtx {
 
     /// The directories of the cell on `host`'s disks.
     fn dirs_of(&self, host: u8, idx: usize) -> Vec<PathBuf> {
-        let c = &self.model.cells[idx];
-        let tenant = base32_id::Padded(c.tenant).to_string();
-        let unnamed = base32_id::Padded(c.cell).to_string();
-        let disk = host_fs::walk_disk(self.cluster.host_node(host));
-        let named = |path: &Path| {
-            let part = |path: Option<&Path>| Some(path?.file_name()?.to_str()?.to_owned());
-            let of_tenant = part(path.parent()).is_some_and(|name| name == tenant)
-                && part(path.parent().and_then(Path::parent)).is_some_and(|name| name == "cells");
-            let name = part(Some(path)).unwrap_or_default();
-            let copy = cladefs_core::copies::parse(&name);
-            of_tenant && (name == unnamed || copy.is_some_and(|(cell, _)| cell == c.cell))
-        };
-        disk.into_keys().filter(|path| named(path)).map(|path| Path::new("/").join(path)).collect()
+        cluster::dirs_of(self.cluster.host_node(host), self.cell_of(idx))
     }
 
     /// Whether a directory of the cell on `host`'s disks is one that a hand-over staged there.
@@ -670,18 +658,80 @@ impl ExecCtx {
         self.agrees(&m, place);
         self.settled(&m, place);
         self.model.cells[idx].moving = None;
+        // Left out now and then, as by a manager that is gone: the daemon's own sweep removes an
+        // ephemeral cell's copy, and `drop_left_copies` a persistent one's.
+        if self.model.cells[idx].owner == m.dst && madsim::rand::thread_rng().gen_bool(0.7) {
+            self.finish(&m).await;
+        }
         self.last_plan = Some(m);
         true
     }
 
-    /// Now and then asks either host of the last plan settled to abort it once more, as a manager
-    /// that lost its answer would, however late: what is said is as true of its cell as before,
-    /// wherever it was used since.
-    pub(super) async fn abort_late(&mut self) {
+    /// Has the source of `m`, whose cell moved, remove the copy that it left, for good.
+    async fn finish(&mut self, m: &Move) {
+        let given = m.offered.as_ref().map(|offered| offered.offers[0].copy);
+        let mut copies = self.dirs_of(m.src, m.cell);
+        copies.retain(|dir| Some(cladefs_core::copies::at(dir)) == given);
+        let (cell, ephemeral) = (self.cell_of(m.cell), self.model.cells[m.cell].is_ephemeral());
+        match self.ask_to_finish(m.cell, m.src, &m.plan).await {
+            Some(Ok(())) => {
+                let node = self.cluster.host_node(m.src);
+                for copy in copies {
+                    assert!(
+                        !host_fs::may_outlive_a_crash(node, &copy),
+                        "host {} says that {}, which cell {cell} left, is gone",
+                        m.src,
+                        copy.display()
+                    );
+                }
+                self.observer().milestone(match ephemeral {
+                    true => "ephemeral_source_copy_removed",
+                    false => "persistent_source_copy_removed",
+                });
+            }
+            Some(Err(Refused(Some(Errno::EBUSY), said))) => {
+                panic!("cell {cell} moved from host {}, which says: {said}", m.src)
+            }
+            // Failed or unanswered, the copy is in nobody's way.
+            _ => {}
+        }
+    }
+
+    /// What `host` answers the finishing of `plan`, of the cell: `None` if nothing.
+    async fn ask_to_finish(&mut self, idx: usize, host: u8, plan: &CellHandover) -> Answered {
+        let mut cli = self.connect_on_manager(host).await.ok()?;
+        let left = self.model.cells[idx].owner != host;
+        if left {
+            self.model.cells[idx].copy_in_doubt(host);
+        }
+        let request = FinishCellHandoverRequest { plan: Some(plan.clone()) };
+        let answered = self.answered(cli.finish_cell_handover(request)).await;
+        if left && matches!(answered, Some(Ok(()))) && self.dirs_of(host, idx).is_empty() {
+            self.model.cells[idx].copy_gone(host);
+        }
+        answered
+    }
+
+    /// Now and then asks either host of the last plan settled to finish or to abort it once more, as
+    /// a manager that lost its answer would, however late: what is said is as true of its cell as
+    /// before, wherever it was used since, and nothing of it goes.
+    pub(super) async fn end_late(&mut self) {
         let late = self.last_plan.take_if(|_| madsim::rand::thread_rng().gen_bool(0.3));
         let Some(Move { cell: idx, src, dst, plan, .. }) = late else { return };
         let host = if madsim::rand::thread_rng().gen_bool(0.5) { src } else { dst };
         let before = self.left_by(idx, &plan).await;
+        if madsim::rand::thread_rng().gen_bool(0.5) {
+            if let Some(Ok(())) = self.ask_to_finish(idx, host, &plan).await {
+                assert!(
+                    before != Some(false) || self.left_by(idx, &plan).await != before,
+                    "host {host} says that cell {} left host {src} for good by the plan that its \
+                     head says it is there by",
+                    self.model.cells[idx].cell
+                );
+                self.observer().milestone("plan_finished_late");
+            }
+            return;
+        }
         let Ok(mut cli) = self.connect_on_manager(host).await else { return };
         let asked = cli.abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan.clone()) });
         let said = match self.answered(asked).await {
@@ -1057,6 +1107,17 @@ impl ExecCtx {
             }
             Err(None) => Err(Outcome::GaveUp),
         };
+        if action == HandoverAction::StartAndAbort && started.is_ok() {
+            // Finished before its target has it, the source would lose the one copy of the cell.
+            match self.ask_to_finish(idx, src, &plan).await {
+                Some(Ok(())) => panic!("finished, never received: {:?}", self.model.cells[idx]),
+                Some(Err(Refused(Some(Errno::EBUSY), _))) => {
+                    self.observer().milestone("handover_finished_too_soon");
+                }
+                // Failed or unanswered, as any call.
+                _ => {}
+            }
+        }
         // Refused, it may have closed the cell all the same.
         let started = match started {
             Ok(started) if action != HandoverAction::StartAndAbort => started,

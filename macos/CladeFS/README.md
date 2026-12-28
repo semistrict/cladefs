@@ -2,7 +2,7 @@
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`) that mounts ext4, on local disk images and on `cladefs` `Kind::Disk` cells, in a fused guest: the `unkernel` kernel with the guest's LISAFS server (`cladefs-guest lisafsd`, wasm64) linked into it, AOT-compiled with WABT’s `wasm2c` into one executable, `unkernel-fs-hardened`.
 Zero V8, zero Node.js, and no guest binary, initramfs or Arm code.
-CladeFS supports ext4 only.
+CladeFS makes ext4 only; it still mounts an XFS disk made before 2026-12-26, though nothing tests that.
 
 ## Architecture
 
@@ -10,7 +10,7 @@ CladeFS supports ext4 only.
   - For local ext4 disk images, spawns one hardened AOT `wasm2c` helper process per mount (`unkernel-fs-hardened --mem M --cpus N --blk-fd FD[:ro] --vsock-fd FD --sandbox --cmdline '… -- lisafsd --block-disk /dev/wda --max-message-size 2097152 --root /mnt/cell --vsock 5641'`) providing two-layer defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an OS-sandboxed process), zero JIT / `MAP_JIT`, and clean GPL-2.0 process separation from BSD-3-Clause `libcladefs_fskit.dylib`.
     The kernel command line after `--` is the guest program's: its subcommand, then its arguments.
     It unmounts cleanly via `MID_INTERNAL_SHUTDOWN`.
-  - Refuses a device holding no ext4 superblock by name, before any guest boots.
+  - Refuses a device holding neither an ext4 nor an old XFS by name, before any guest boots.
   - Makes every new ext4, a local image's or a cell's, from an embedded ext4 seed grown in the guest (`ext4_seed::make_ext4`, `lisafsd --grow`), never `mkfs`.
   - Translates Linux wire flags/errnos and maps macOS xattrs into Linux's `user.*` namespace.
 - **`macos/CladeFS`**: SwiftUI host app + FSKit `.appex`
@@ -111,7 +111,7 @@ Leave the forms unsaved.
 
 ## ext4 only: embedded seed + online grow
 
-CladeFS mounts and makes ext4 alone (the user's decision, 2026-12-26: every cladefs disk is ext4).
+CladeFS makes ext4 alone (the user's decision, 2026-12-26: every cladefs disk is ext4).
 To make a new ext4 without `mke2fs`, `crates/cladefs_fskit` writes an embedded seed: the nonzero bytes, under 8 KiB, of an empty 256 MiB ext4 that `scripts/ext4-seed.py` made (`ext4_seed.bin`).
 It gives each a random UUID and directory hash seed, in both of the seed's superblocks, with their checksums; the metadata's other checksums don't depend on either (`metadata_csum_seed`).
 On a larger device it then boots the fused guest once with `lisafsd --block-disk /dev/wda --grow`, whose `EXT4_IOC_RESIZE_FS` grows it to fill the device.

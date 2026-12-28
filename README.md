@@ -7,7 +7,7 @@ Each VM writes to its own disk.
 A clade is an ancestor and all its descendants.
 Here it is a base image and every fork grown from it, at any depth.
 
-- **In the guest**, Linux mounts XFS or ext4 on a DAX-capable disk (`/dev/vext0` for the first disk).
+- **In the guest**, Linux mounts ext4 on a DAX-capable disk (`/dev/vext0` for the first disk).
   The `virtio_extent` driver negotiates `VIRTIO_EXTENT_F_DISK`.
 - **On the host**, the extent daemon (`cladefsd`) maps each disk's logical blocks to extents through `BlockDevice`.
   It serves Firecracker on Linux and libmachine on Apple Silicon.
@@ -25,7 +25,7 @@ A host running hundreds of sandboxes from one image needs fast metadata operatio
 - **virtio-fs with DAX** shares the host's page cache, but the filesystem is on the host, so every `stat`, `create` or `readdir` the guest has not cached is a round trip out of the VM.
   cladefs began this way, and measured creates, cold stats, readdirs and unlinks at 8 to 55 times ext4's cost under nested KVM.
 
-XFS or ext4 handles metadata in the guest.
+ext4 handles metadata in the guest.
 With filesystem DAX, file data can be read directly from the disk window, sharing clean pages across VMs.
 A write makes the affected pages private.
 The host can share the data again after committing it to new extents.
@@ -79,7 +79,7 @@ See [architecture](docs/architecture.md) for the data path and [durability](docs
 
 ### Storage, branching and snapshots
 
-- **Three cell kinds:** DAX block-device disks (`Kind::Disk`, formatted with XFS or ext4), SQLite databases (`crates/sqlite_cladefs`), and VM memory images (`Kind::Memory`), each kept as a block device on the cell's extents (`crates/block_device`).
+- **Three cell kinds:** DAX block-device disks (`Kind::Disk`, formatted with ext4), SQLite databases (`crates/sqlite_cladefs`), and VM memory images (`Kind::Memory`), each kept as a block device on the cell's extents (`crates/block_device`).
 - **Versions and forks:** a writer can make a local version and fork it in constant time.
 - **VM snapshots:** pause a VM, capture its disk and memory cells, then [restore the snapshot](docs/operating.md#snapshotting-and-restoring-across-hosts).
 - **Ephemeral cells:** host-local forks support live hand-over between hosts.
@@ -102,7 +102,7 @@ See [architecture](docs/architecture.md) for the data path and [durability](docs
 
 ### Linux semantics and host tooling
 
-- **Guest filesystems:** XFS and ext4 provide their own file semantics.
+- **Guest filesystem:** ext4 provides its own file semantics.
   After the host grows the disk within the DAX window, the guest can grow its filesystem online.
 - **Host access and control API:** `cladefs` is a Rust library for creating, importing and managing cells; a gRPC control API on a Unix socket—with a Go client (`go/`) and the `cladefsctl` CLI—drives the daemon for a VM manager.
 
@@ -144,12 +144,12 @@ bazel test //guest/tests/runner:runner_test //scripts/tests:test_guest_tags
 bazel run //guest/tests/runner:runner -- list --tag e2e
 ```
 
-To import and fork a base on Linux, first [configure and start the daemon](docs/operating.md#configuration-three-tier-model) and install the [XFS import tools](docs/operating.md#disk-import-host-dependencies).
+To import and fork a base on Linux, first [configure and start the daemon](docs/operating.md#configuration-three-tier-model) and install the [import tools](docs/operating.md#disk-import-host-dependencies).
 Use the same configuration file and put a container export at `/tmp/alpine.tar` on that host, readable by the daemon.
 
 ```sh
 export CLADEFS_CONFIG=/etc/cladefs/cladefs.toml
-base=$(bazel run //crates/cladefs:cladefsctl -- import --fs xfs 1073741824 /tmp/alpine.tar)
+base=$(bazel run //crates/cladefs:cladefsctl -- import --fs ext4 1073741824 /tmp/alpine.tar)
 version=$(bazel run //crates/cladefs:cladefsctl -- version "$base")
 fork=$(bazel run //crates/cladefs:cladefsctl -- fork "$base" "$version")
 bazel run //crates/cladefs:cladefsctl -- stat "$fork"

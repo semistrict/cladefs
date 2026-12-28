@@ -1813,6 +1813,17 @@ impl OpenCell {
         self.local.root().map_err(errno)
     }
 
+    /// cladefs: commits what the open cell's block image freed after its last commit, if it did: a
+    /// `BlockDevice` frees what its new root no longer names once that root is committed, and leaves
+    /// the frees to its next commit. To call once the image is flushed and nothing writes it, before
+    /// what asks the cell to be at rest: a version, a checkpoint.
+    pub async fn commit_image_frees(&self) -> Result<()> {
+        if self.is_quiescent()? {
+            return Ok(());
+        }
+        self.commit_ordered(None).await
+    }
+
     /// cladefs: runs `then` once nothing is open, and none comes between: `EBUSY` with an extent
     /// open. Private pages, whose bytes no extent holds (TASK-203, backlog doc-13), are its VM
     /// process's, which refuses its snapshot while it holds any, before it asks for the version

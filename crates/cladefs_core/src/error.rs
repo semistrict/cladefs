@@ -58,6 +58,11 @@ impl Error {
                     .then_some(Errno::ENOENT)
             })
             .or_else(|| {
+                (self.0.chain())
+                    .any(|cause| cause.is::<local_cell::PlacedLater>())
+                    .then_some(Errno::ESTALE)
+            })
+            .or_else(|| {
                 (self.0.chain().any(|cause| cause.is::<local_cell::footprint::DiskFull>())
                     || crate::open_cell::full_disk(&self.0))
                 .then_some(Errno::ENOSPC)

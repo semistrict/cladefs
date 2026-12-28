@@ -6,7 +6,7 @@
 # Builds the EROFS rootfs Falsim exploration's guests boot (tools/rewind/explore.py): what
 # //:rewind_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
 # (--config=rewind-x86_64; --config=rewind-sancov-x86_64 with SANCOV=1), a static busybox, and
-# e2fsprogs + xfsprogs with their shared libraries. With VM=1, also a second image, which adds
+# e2fsprogs with its shared libraries. With VM=1, also a second image, which adds
 # cladefs's Firecracker, its guest kernel and an initramfs, for the suites whose nodes run real VMs.
 # Linux x86_64 only; run_kvm_explore.sh runs it.
 #
@@ -79,10 +79,10 @@ fi
 
 command -v mkfs.erofs >/dev/null 2>&1 || apt_install erofs-utils
 
-# e2fsprogs (a libarchive-capable mke2fs, debugfs) and xfsprogs (mkfs.xfs, xfs_db), dynamically
-# linked: collect each with its shared library closure, ld.so included.
-FS_TOOLS="$CACHE_DIR/x86_64-fs-tools-v2"
-FS_TOOL_NAMES=(mke2fs debugfs mkfs.xfs xfs_db)
+# e2fsprogs (a libarchive-capable mke2fs, and debugfs), dynamically linked: collect each with its
+# shared library closure, ld.so included.
+FS_TOOLS="$CACHE_DIR/x86_64-fs-tools-v3"
+FS_TOOL_NAMES=(mke2fs debugfs)
 fs_tools_ready() {
     local tool
     for tool in "${FS_TOOL_NAMES[@]}"; do
@@ -91,8 +91,8 @@ fs_tools_ready() {
     [ -f "$FS_TOOLS/lib/ld-linux-x86-64.so.2" ]
 }
 if ! fs_tools_ready; then
-    echo "=== Collecting e2fsprogs + xfsprogs and their shared libraries ==="
-    apt_install e2fsprogs xfsprogs
+    echo "=== Collecting e2fsprogs and its shared libraries ==="
+    apt_install e2fsprogs
     apt_install libarchive13t64 2>/dev/null || apt_install libarchive13
     rm -rf "$FS_TOOLS"
     mkdir -p "$FS_TOOLS/bin" "$FS_TOOLS/lib"
@@ -215,7 +215,7 @@ pack() {
 pack "$EROFS"
 
 # The VMs' image: what production boots, Firecracker built for musl with its seccomp filter and the
-# guest kernel of this tree, and an initramfs whose init is cladefs-vm-crash, with mkfs.xfs.
+# guest kernel of this tree, and an initramfs whose init is cladefs-vm-crash, with mke2fs.
 if [ "$VM" = 1 ]; then
     echo "=== Building Firecracker and the guest kernel ==="
     bazel build --config=musl-x86_64 //vendor:firecracker
@@ -227,8 +227,8 @@ if [ "$VM" = 1 ]; then
     rm -rf "$INITRAMFS"
     mkdir -p "$INITRAMFS"/{bin,dev,proc,sys,mnt,lib64,usr/lib/x86_64-linux-gnu}
     cp "$STAGE/bin/cladefs-vm-crash" "$INITRAMFS/init"
-    cp "$FS_TOOLS/bin/mkfs.xfs" "$INITRAMFS/bin/mkfs.xfs"
-    "$FS_TOOLS/lib/ld-linux-x86-64.so.2" --library-path "$FS_TOOLS/lib" --list "$FS_TOOLS/bin/mkfs.xfs" \
+    cp "$FS_TOOLS/bin/mke2fs" "$INITRAMFS/bin/mke2fs"
+    "$FS_TOOLS/lib/ld-linux-x86-64.so.2" --library-path "$FS_TOOLS/lib" --list "$FS_TOOLS/bin/mke2fs" \
         | awk '$2 == "=>" { print $3 }' \
         | xargs -I{} cp {} "$INITRAMFS/usr/lib/x86_64-linux-gnu/"
     cp "$FS_TOOLS/lib/ld-linux-x86-64.so.2" "$INITRAMFS/lib64/"

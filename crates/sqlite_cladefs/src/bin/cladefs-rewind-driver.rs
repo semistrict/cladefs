@@ -2026,18 +2026,6 @@ mod linux_main {
                         tar_push_file(&mut tar, "big/sparse.bin", 0o644, &big, &[]);
                         tar_finish(&mut tar);
                     }
-                    "xfs-valid" => {
-                        tar_push_dir(&mut tar, "app/", 0o755, &[]);
-                        tar_push_file(
-                            &mut tar,
-                            "app/data.txt",
-                            0o644,
-                            body.as_bytes(),
-                            &[("SCHILY.xattr.user.tag", b"xfsok")],
-                        );
-                        tar_push_symlink(&mut tar, "app/sym", "data.txt", &[]);
-                        tar_finish(&mut tar);
-                    }
                     "hostile-trunc" => {
                         tar_push_dir(&mut tar, "bad/", 0o755, &[]);
                         tar_push_file(&mut tar, "bad/cut.bin", 0o644, &vec![0x42u8; 8192], &[]);
@@ -3520,11 +3508,15 @@ mod linux_main {
             settled
         }
 
-        /// Ends the move: whether the cell had moved, if its source says.
+        /// Ends the move, cancelled or finished: whether the cell had moved, if its source says.
         fn settle(&self, moving: &str) -> Option<bool> {
             match Self::ask(&self.src, "abort", moving)?.as_str() {
                 "KEPT" => Some(false),
-                "MOVED" => Some(true),
+                "MOVED" => {
+                    // Left there, the source's copy is replaced as the cell comes back.
+                    let _ = Self::ask(&self.src, "finish", moving);
+                    Some(true)
+                }
                 _ => None,
             }
         }
@@ -4865,7 +4857,7 @@ mod linux_main {
     }
 
     // -------------------------------------------------------------------------
-    // Suite: import_fuzz (ext4, xfs, raw, import-memory + hostile tars)
+    // Suite: import_fuzz (ext4, raw, import-memory + hostile tars)
     // -------------------------------------------------------------------------
 
     fn op_import_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
@@ -4874,7 +4866,7 @@ mod linux_main {
         };
         let seq = st.op_seq;
         let roll = rng.range(100);
-        if roll < 52 {
+        if roll < 76 {
             // ext4 import with diverse valid & adversarial tarballs + BlockDevice::check()!
             let kinds = [
                 "valid-ext4",
@@ -4936,43 +4928,6 @@ mod linux_main {
                     bucket_cell::buggify::probe("op_import_fuzz_ext4_err");
                 }
                 _ => bucket_cell::buggify::probe("op_import_fuzz_ext4_net"),
-            }
-        } else if roll < 76 {
-            // XFS import (320 MiB sparse image via mkfs.xfs + xfs_db)!
-            let kind = if rng.chance(70) { "xfs-valid" } else { "special-names" };
-            let cmd = format!(
-                "T=/tmp/impfuzz-xfs-{seq}.tar; rm -f $T && \
-                 /bin/cladefs-rewind-driver import-gen $T --kind {kind} --seed {seq} >/dev/null && \
-                 OUT=$(/bin/cladefsctl --timeout 3 import --fs xfs 335544320 $T 2>&1); \
-                 RC=$?; rm -f $T; \
-                 if [ $RC -eq 0 ]; then \
-                   CID=$(printf '%s\\n' \"$OUT\" | tail -n 1 | awk '{{print $1}}'); \
-                   if [ -n \"$CID\" ]; then \
-                     /bin/cladefsctl --timeout 1 stat \"$CID\" >/dev/null || exit 98; \
-                     /bin/cladefsctl --timeout 1 delete \"$CID\" >/dev/null 2>&1 || true; \
-                   fi; \
-                 fi; \
-                 printf '%s\\n' \"$OUT\"; exit $RC"
-            );
-            match agent_exec(&st.hosts[host], 2800, &cmd) {
-                AgentReply::Ok(0, _) => {
-                    bucket_cell::buggify::probe("op_import_fuzz_xfs_ok");
-                }
-                AgentReply::Ok(rc, out) => {
-                    let is_transient_timeout =
-                        rc == 98 && (out.contains("ETIMEDOUT") || out.contains("no answer within"));
-                    if is_transient_timeout {
-                        bucket_cell::buggify::probe("op_import_fuzz_xfs_net");
-                    } else if rc == 98 || is_hard_corruption(&out) {
-                        chaos_fail(
-                            "import_xfs_corrupt",
-                            &format!("h{host} kind={kind} rc={rc}: {out}"),
-                        );
-                    } else {
-                        bucket_cell::buggify::probe("op_import_fuzz_xfs_err");
-                    }
-                }
-                _ => bucket_cell::buggify::probe("op_import_fuzz_xfs_net"),
             }
         } else if roll < 90 {
             // Raw disk import + BlockDevice::check()!

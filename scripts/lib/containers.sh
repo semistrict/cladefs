@@ -47,8 +47,11 @@ healthy_container() {
             status=healthy
     else
         # The container's health events since before it started, as they come, none missed,
-        # through a FIFO: no coproc in macOS's bash 3.2.
-        local events fifo action
+        # through a FIFO: no coproc in macOS's bash 3.2. Enforce one overall deadline across
+        # events rather than restarting HEALTHY_WITHIN on each event (board 17919).
+        local events fifo action within deadline remaining
+        within="${HEALTHY_WITHIN:-120}"
+        deadline=$((SECONDS + within))
         fifo=$(mktemp -u)
         mkfifo "$fifo"
         "$engine" events --since "$since" --filter "container=$id" \
@@ -56,7 +59,7 @@ healthy_container() {
         events=$!
         exec 3< "$fifo"
         rm "$fifo"
-        while read -r -t "${HEALTHY_WITHIN:-120}" action <&3; do
+        while (( (remaining = deadline - SECONDS) > 0 )) && read -r -t "$remaining" action <&3; do
             if [[ $action == "health_status: healthy" ]]; then
                 status=healthy
                 break

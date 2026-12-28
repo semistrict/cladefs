@@ -63,17 +63,36 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Builds logging settings directly from TOML `[telemetry]` (`log_format`, `log_level`).
+    /// Builds logging settings from TOML `[telemetry]` (`log_format`, `log_level`), with
+    /// non-empty `CLADEFS_LOG_FORMAT` / `CLADEFS_LOG_LEVEL` environment variables overriding the
+    /// config file (board 16969).
     pub fn from_telemetry(telemetry: &cladefs_config::TelemetryConfig) -> Result<Self, String> {
+        // Unset, or not UTF-8, which no value it takes is: none.
+        Self::from_telemetry_with_vars(telemetry, |name| std::env::var(name).ok())
+    }
+
+    /// Like [`Self::from_telemetry`], reading environment overrides from `var`.
+    pub fn from_telemetry_with_vars(
+        telemetry: &cladefs_config::TelemetryConfig,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
         let mut settings = Self::default();
-        match telemetry.log_format.as_deref() {
+        let env_format = var("CLADEFS_LOG_FORMAT").filter(|v| !v.is_empty());
+        let format_value = env_format.as_deref().or(telemetry.log_format.as_deref());
+        match format_value {
             None | Some("" | "text") => {}
             Some("json") => settings.format = Format::Json,
             Some(other) => {
-                return Err(format!("telemetry.log_format is text or json, not {other:?}"));
+                let source = if env_format.is_some() {
+                    "CLADEFS_LOG_FORMAT"
+                } else {
+                    "telemetry.log_format"
+                };
+                return Err(format!("{source} is text or json, not {other:?}"));
             }
         }
-        if let Some(levels) = &telemetry.log_level {
+        let env_level = var("CLADEFS_LOG_LEVEL").filter(|v| !v.is_empty());
+        if let Some(levels) = env_level.as_deref().or(telemetry.log_level.as_deref()) {
             settings.set_levels(levels)?;
         }
         Ok(settings)
@@ -143,8 +162,9 @@ impl Settings {
     }
 }
 
-/// Logs to standard error from now on, using TOML `[telemetry]` settings, unless the process has
-/// a log already.
+/// Logs to standard error from now on, using TOML `[telemetry]` settings overridden by any
+/// non-empty `CLADEFS_LOG_LEVEL` / `CLADEFS_LOG_FORMAT` environment variables (board 16969),
+/// unless the process has a log already.
 pub fn to_stderr_with(telemetry: &cladefs_config::TelemetryConfig) -> anyhow::Result<()> {
     install(Settings::from_telemetry(telemetry).map_err(anyhow::Error::msg)?)?;
     Ok(())
@@ -433,5 +453,42 @@ impl<'kvs> log::kv::VisitSource<'kvs> for JsonFields<'_> {
             Ok(())
         }
         .map_err(log::kv::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod telemetry_env_tests {
+    use super::*;
+
+    #[test]
+    fn env_overrides_telemetry_config() {
+        let telemetry = cladefs_config::TelemetryConfig {
+            log_format: Some("json".into()),
+            log_level: Some("warn".into()),
+            ..Default::default()
+        };
+        // No env: uses config file values.
+        let from_file = Settings::from_telemetry_with_vars(&telemetry, |_| None).unwrap();
+        assert_eq!(from_file.format, Format::Json);
+        assert_eq!(from_file.level, log::LevelFilter::Warn);
+
+        // Empty env vars do not clobber config file values.
+        let empty_env =
+            Settings::from_telemetry_with_vars(&telemetry, |_| Some(String::new())).unwrap();
+        assert_eq!(empty_env, from_file);
+
+        // Non-empty env vars override the config file (board 16969).
+        let overridden = Settings::from_telemetry_with_vars(&telemetry, |name| match name {
+            "CLADEFS_LOG_FORMAT" => Some("text".into()),
+            "CLADEFS_LOG_LEVEL" => Some("info,bucket_cell::object_bucket=debug".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(overridden.format, Format::Text);
+        assert_eq!(overridden.level, log::LevelFilter::Info);
+        assert_eq!(
+            overridden.targets,
+            vec![("bucket_cell::object_bucket".to_owned(), log::LevelFilter::Debug)]
+        );
     }
 }

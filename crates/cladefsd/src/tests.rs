@@ -337,14 +337,6 @@ fn disconnected_failed_local_fork_retires_child() {
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
-        daemon.host.bucket_host(),
-        &[root.join("disk")],
-    ))
-    .unwrap();
-    let disk = pool.pick_disk().unwrap();
-    let children =
-        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     let base = root.join("base");
     let (client, served) = connect(&base, 1 << 24);
     let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };
@@ -355,9 +347,17 @@ fn disconnected_failed_local_fork_retires_child() {
     let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
     control(crate::cells::sync(daemon, base)).unwrap();
     // Only now: a daemon that has one opens no cell by a path of its client's, as `base` was.
+    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
+        daemon.host.bucket_host(),
+        &[root.join("disk")],
+    ))
+    .unwrap();
+    let disk = pool.pick_disk().unwrap();
+    let children =
+        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     assert!(daemon.disk_pool.set(Arc::new(pool)).is_ok(), "a pool that this test didn't make");
     let (retiring, started) = std::sync::mpsc::channel();
-    fail::cfg_callback("cladefsd::retiring_fork", move || {
+    fail::cfg_callback("cladefsd::clearing_untold", move || {
         retiring.send(()).unwrap();
         futures::executor::block_on(cladefs_core::caller::gone());
     })
@@ -394,7 +394,7 @@ fn disconnected_failed_local_fork_retires_child() {
     );
     drop(other_request);
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
-    fail::remove("cladefsd::retiring_fork");
+    fail::remove("cladefsd::clearing_untold");
     fail::remove("cladefsd::sizing_fork_err");
     let cleaned = runtime
         .block_on(async { tokio::time::timeout(wait, daemon.cleanup_work.done()).await.is_ok() });
@@ -1102,6 +1102,10 @@ mod stream;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod f_disk;
 
+/// A VM's memory saved again and again, as a snapshot or a live move does.
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod persist;
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 
@@ -1403,7 +1407,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
 /// Board 17375: an export that fails by itself (its helper exits, its guest stops answering) is
 /// torn down at once, with no `Serve*` or `Stop*` asked for: its slot goes, from the count as
 /// from `List*Exports`, and its VM socket and version pin are released. The next `Serve*` starts
-/// it afresh.
+/// it afresh. One that fails only as a drain stops it fails the drain.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_export_releases_its_slot_socket_and_version() {
@@ -1465,7 +1469,17 @@ fn a_failed_export_releases_its_slot_socket_and_version() {
         assert!(listed());
         export::stop(daemon, key, false).await.unwrap();
         assert!(!daemon.exports.holds(key));
+
+        // One whose teardown fails as the daemon drains, its disk's last commit perhaps with it,
+        // fails the drain, though nothing of it is left by then.
+        export::serve(daemon, key, true, listen()).await.unwrap();
+        backend.unclean.store(true, Ordering::Release);
     });
+    let within = std::time::Duration::from_secs(60);
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, within));
+    assert_eq!(export::count(daemon), 0);
+    let left = crate::drain::Left { exports: 1, ..Default::default() };
+    assert_eq!(drained, Err(left));
 }
 
 #[test]
@@ -1566,6 +1580,10 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
         let _ = reached.send(());
         // Held until released, or until the test fails and drops its sender: never a deadline of
         // its own, which a slow host would turn into a panic inside the fork.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test failpoint callback blocks waiting for release"
+        )]
         tokio::task::block_in_place(|| {
             let _ = released.lock().unwrap().recv();
         });
