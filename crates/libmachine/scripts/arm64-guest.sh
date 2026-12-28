@@ -36,10 +36,9 @@ trap 'rm -f "$blob"' EXIT
     rm "$work/failed"
     LIBMACHINE_GUEST_DIR=$guest crates/libmachine/scripts/build-test-guest.sh >&2
     cp "$image" "$guest/Image"
-    # Build a sparse 320 MiB DAX-compatible XFS rootfs image directly from initramfs.cpio via a
-    # textual mkfs.xfs protofile (no mknod/CAP_MKNOD needed for /dev/console; works on Bookworm
-    # xfsprogs; macOS machined tests ingest it via DiskFs::Raw).
-    python3 scripts/xfs-image.py \
+    # A sparse 320 MiB ext4 of what initramfs.cpio holds, which needs no root (macOS machined tests
+    # ingest it via DiskFs::Raw).
+    python3 scripts/ext4-image.py \
         --cpio "$guest/initramfs.cpio" \
         --size 320M \
         --verify init \

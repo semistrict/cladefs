@@ -20,7 +20,7 @@ A guest maps shared pages straight from the host's memory (DAX), and reads that 
 
 The device has two modes:
 
-- **A disk** (`F_DISK`, The disk): the DAX window is the cell's block device, byte for byte, which stock XFS or ext4 mounts from `/dev/vextN`.
+- **A disk** (`F_DISK`, The disk): the DAX window is the cell's block device, byte for byte, which stock ext4 mounts from `/dev/vextN`.
   This is what guests run.
 - **Raw extents**, without `F_DISK`: the guest mints extents, reads, writes and frees them, and maps them into the window.
   The driver's self-test uses it, and a local process speaks the same requests to the extent daemon over a ring (`cladefs_core::extent_requests`).
@@ -152,7 +152,7 @@ The host waits 10 s for the answer.
 The host reads what its extent daemon, each VM process and each guest counted (`cladefsctl stats --json`, the control API's `GetStats`).
 With `F_STATS`, the device asks the guest for its part: it sets `stats_asked` to a new number and raises a configuration change; the guest answers with `STATS`, naming the ask, its data its stats as UTF-8 text, `VIRTIO_EXTENT_MAX_STATS` (64 KiB) at most: lines of a name and a value, a number or a histogram's numbers between commas (`NAME_hist`).
 An answer answers the asks before it too, as the guest may see only the latest.
-The driver answers with no text unless a filesystem registered what to say (`virtio_extent_set_stats`); XFS and ext4 register nothing.
+The driver answers with no text unless a filesystem registered what to say (`virtio_extent_set_stats`); ext4 registers nothing.
 The host waits 2 s for the answer, and reports the guest as not having answered past it.
 The device asks only once the driver acked `F_STATS`, and until it resets.
 
@@ -270,7 +270,7 @@ A new image is sized to the cell's capacity or the window, whichever is less, ro
   Every other request is refused (`EINVAL`).
 
 **Growing.**
-Growing an attached disk (`ResizeCell`, `cladefsctl resize`), by whole host pages up to the window's length, raises the cell's capacity, resizes the image and the window without disturbing dirty pages, and raises a configuration change; the driver asks `INFO` again and grows its disk, so that the filesystem can grow online (`xfs_growfs`, `resize2fs`).
+Growing an attached disk (`ResizeCell`, `cladefsctl resize`), by whole host pages up to the window's length, raises the cell's capacity, resizes the image and the window without disturbing dirty pages, and raises a configuration change; the driver asks `INFO` again and grows its disk, so that the filesystem can grow online (`resize2fs`).
 Past the window is `EINVAL`, and a shrink `ENOTSUP`.
 
 **Reclaiming private pages (Linux).**

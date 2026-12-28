@@ -225,8 +225,8 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         let emptied = crate::unattended::settling_until(daemon, store.wait_empty());
         if tokio::time::timeout(within.saturating_sub(began.elapsed()), emptied).await.is_err() {
             log::warn!(
-                "cladefsd: draining: peer WAL store still had {} active replica(s) after timeout",
-                store.active_count()
+                "cladefsd: draining: the Peer WAL store still holds replicas: {:?}",
+                store.held_replicas()
             );
         }
     }

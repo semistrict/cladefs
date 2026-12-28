@@ -9,7 +9,7 @@
 //! real `bucket_cell::collector::Collector`, real Peer WAL streams, real ephemeral live migrations,
 //! and real GCS/in-memory buckets, while feeding protocol transitions into [`ProtocolObserver`].
 
-use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, peer};
+use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, host_at, peer, peer_by_name};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
@@ -19,7 +19,9 @@ use super::model::{
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
 };
-use super::ops::{DiskGovAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk};
+use super::ops::{
+    DiskGovAction, NetFaultKind, Op, PEERS_BY_NAME, PressureAction, Schedule, StaleAsk,
+};
 use super::reopening::ObjectsCopy;
 use super::rpc::{
     CreateSpec, ForkSpec, TakeSpec, create_cell_req, fork_cell_req, set_disk_governance_req,
@@ -449,7 +451,7 @@ impl ExecCtx {
     }
 
     fn host_for_peer_addr(&self, addr: &str) -> Option<u8> {
-        (1..=self.host_count()).find(|&h| peer(h).to_string() == addr)
+        host_at(addr, self.host_count())
     }
 
     pub(super) async fn connect_on_manager(
@@ -2153,9 +2155,13 @@ impl ExecCtx {
             };
             let n = self.host_count();
             let mut scoped = Vec::new();
+            // By their names, or by the addresses they know themselves by.
+            let by_name = peer_mask & PEERS_BY_NAME != 0;
             for other in 1..=n {
                 if (peer_mask & (1 << (other - 1))) != 0 || other == h {
-                    scoped.push((peer(other).to_string(), self.zone_for(other)));
+                    let named = by_name && other != h;
+                    let addr = if named { peer_by_name(other) } else { peer(other).to_string() };
+                    scoped.push((addr, self.zone_for(other)));
                 }
             }
             let site = if self.schedule.config.scoped_site { "site-a" } else { "" };

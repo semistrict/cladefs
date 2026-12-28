@@ -4,7 +4,7 @@
 
 //! Hardened `wasm2c` AOT `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
 //!
-//! Mounts ext4 alone, on local disk images, FSKit block devices or `cladefs` `Kind::Disk` cells,
+//! Mounts ext4, and the XFS disks made before 2026-12-26, on local disk images, FSKit block devices or `cladefs` `Kind::Disk` cells,
 //! inside a jailed `wasm2c` AOT `unkernel` whose kernel runs the fused guest's `lisafsd`, with zero
 //! V8, zero Node.js, zero VM hypervisor, and zero kernel extensions. A new ext4, a cell's or an
 //! image's, is the embedded seed grown in the guest ([`ext4_seed::make_ext4`]), never `mke2fs`.
@@ -468,14 +468,17 @@ mod tests {
             assert!(ext4_seed::check_ext4_size(bad).is_err(), "{bad} accepted");
         }
 
-        // A device holding no ext4 is refused by name before any guest boots.
+        // A device holding no filesystem it mounts is refused by name before any guest boots.
         let plain = image("plain.img", 1 << 20);
         let plain_backing = open_target(&ResourceTarget::File(plain), true).unwrap();
         let refused =
             MountedVolume::mount_in_process(plain_backing, &MountConfig::new(PathBuf::new()))
                 .err()
                 .expect("a device without an ext4 must be refused");
-        assert!(format!("{refused:#}").contains("ext4 only"), "unexpected refusal: {refused:#}");
+        assert!(
+            format!("{refused:#}").contains("neither an ext4"),
+            "unexpected refusal: {refused:#}"
+        );
 
         // With the fused guest, make a new ext4 as cells and images are made (`make_ext4`: the seed
         // grown past its own size), exercise 2.5 MiB bulk read/write, batch

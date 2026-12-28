@@ -939,7 +939,6 @@ RUN apk add --no-cache e2fsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{fsck, mkfs, mount_dax, umount};
     use crate::guest_dax::run;
     use std::fs::{self, OpenOptions};
@@ -1059,8 +1058,8 @@ mod guest {
             run("ip", &["link", "set", "eth0", "up"]);
             udp_echo(&host_ip, host_port, "ping-hop0");
 
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
 
             // Keep live heap buffers across all 3 hosts to verify guest RAM (both pre-copy and
             // cutover deltas) survives two full live-migration hops!
@@ -1120,7 +1119,7 @@ mod guest {
             verify_file("/mnt/disk/final-node-c", &file_final);
 
             umount();
-            fsck(FsKind::Ext4);
+            fsck();
             writeln!(stream, "done-hop2").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         }

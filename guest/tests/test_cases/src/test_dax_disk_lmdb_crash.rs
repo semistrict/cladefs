@@ -412,7 +412,6 @@ if __name__ == "__main__":
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{mkfs, mount_dax, replay_and_fsck, umount, wait_for_disk};
     use crate::guest_dax::{is_dax, try_vsock_connect};
     use std::io::{BufRead, BufReader, Write};
@@ -441,8 +440,8 @@ mod guest {
             let acked_tx = std::env::var(ACKED_TX_ENV).expect("CLADEFS_LMDB_ACKED_TX");
 
             if round == "verify" {
-                replay_and_fsck(FsKind::Ext4);
-                mount_dax(FsKind::Ext4);
+                replay_and_fsck();
+                mount_dax();
                 assert!(is_dax(&format!("{DB_DIR}/data.mdb")), "data.mdb is not DAX after restore");
                 let status = Command::new("python3")
                     .args([
@@ -464,11 +463,11 @@ mod guest {
 
             let round_num: usize = round.parse().expect("parse round");
             if round_num == 0 {
-                mkfs(FsKind::Ext4);
-                mount_dax(FsKind::Ext4);
+                mkfs();
+                mount_dax();
             } else {
-                replay_and_fsck(FsKind::Ext4);
-                mount_dax(FsKind::Ext4);
+                replay_and_fsck();
+                mount_dax();
                 assert!(
                     is_dax(&format!("{DB_DIR}/data.mdb")),
                     "data.mdb is not DAX on round {round_num}"

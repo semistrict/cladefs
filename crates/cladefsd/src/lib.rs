@@ -165,6 +165,7 @@ pub mod logging;
 pub mod memory;
 pub mod metrics;
 pub mod migration;
+mod old_xfs;
 pub mod otel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod peer_cred;

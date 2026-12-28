@@ -39,10 +39,7 @@ from pylib.repo import ROOT
 NEXTEST = ".config/nextest.toml"
 # xfstests' cases, and their lists of what they leave out or let fail.
 XFSTESTS = "guest/tests/test_cases/src/test_dax_xfstests.rs"
-XFSTESTS_LISTS = ("EXCLUDED", "EXCLUDED_WITHOUT_SCRUB", "EXCLUDED_OF_EXT4", "KNOWN_FAILURES",
-                  "KNOWN_FAILURES_WITH_XFS_DEBUG", "KNOWN_SKIPS",
-                  "KNOWN_SKIPS_OF_EXT4", "KNOWN_SKIPS_OF_XFS",
-                  "KNOWN_SKIPS_WITH_XFS_DEBUG", "KNOWN_SKIPS_WITHOUT_XFS_DEBUG")
+XFSTESTS_LISTS = ("EXCLUDED", "KNOWN_FAILURES", "KNOWN_SKIPS")
 # Where cladefs's Rust tests are: not vendor/, Firecracker's and the guest kernel's sources.
 RUST = ["crates", "guest/tests"]
 

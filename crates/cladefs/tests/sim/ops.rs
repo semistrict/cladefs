@@ -168,6 +168,10 @@ pub enum DiskGovAction {
     CapAndClear,
 }
 
+/// Of an [`Op::SetPeers`]'s mask, past any host's bit: the host is given its peers by their names,
+/// which they don't know themselves by.
+pub const PEERS_BY_NAME: u8 = 1 << 7;
+
 /// One step of a unified distributed simulation schedule.
 ///
 /// Every variant name matches its entry in `rpc_inventory.rs` so `test_sim_exhaustiveness.py`
@@ -307,6 +311,7 @@ pub enum Op {
     },
     SetPeers {
         host: u8,
+        /// A bit for each host it is given for a peer, and [`PEERS_BY_NAME`].
         peer_mask: u8,
     },
     DiskGovernance {

@@ -21,7 +21,7 @@ pub enum Kind {
     Sqlite,
     /// A VM's memory: a `block_device` whose contents are its image (TASK-456).
     Memory,
-    /// A block-device disk image (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`, e.g. ext4 or XFS).
+    /// A block-device disk image (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`, e.g. an ext4).
     Disk,
 }
 

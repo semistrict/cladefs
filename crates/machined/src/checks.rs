@@ -812,7 +812,7 @@ mod platform {
             ));
         }
         let mut cmdline =
-            String::from("root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait");
+            String::from("root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rw rootwait");
         if let Some(ro_param) = ro_kernel_param(&spec.extra_disks) {
             cmdline.push(' ');
             cmdline.push_str(&ro_param);
@@ -1029,7 +1029,7 @@ mod platform {
             "i8042.noaux".to_owned(),
             "i8042.nokbd".to_owned(),
             "root=/dev/vext0".to_owned(),
-            "rootfstype=xfs".to_owned(),
+            "rootfstype=ext4".to_owned(),
             "rootflags=dax=always".to_owned(),
             "rw".to_owned(),
             "rootwait".to_owned(),

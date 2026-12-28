@@ -7,7 +7,7 @@
 # the tests that need Linux and KVM (the linux_test_env example): crates/libmachine/linux-test-env's
 # Dockerfile over this checkout's tracked files as they are now, libmachine's init and agent and
 # cladefs's arm64 guest kernel from the arm64 guest (crates/libmachine/scripts/arm64-guest.sh, or
-# LIBMACHINE_GUEST_DIR), formatted inside Linux as a sparse 32 GiB XFS disk image that macOS
+# LIBMACHINE_GUEST_DIR), formatted inside Linux as a sparse 32 GiB ext4 disk image that macOS
 # ingests via DiskFs::Raw: target/linux-test-env/rootfs.img (LIBMACHINE_LINUX_TEST_ENV). Needs
 # docker (any engine) and bsdtar, macOS's tar.
 #
@@ -40,12 +40,10 @@ docker build --platform linux/arm64 -f "$root/crates/libmachine/linux-test-env/D
 container=$(docker create --platform linux/arm64 "$image")
 trap 'docker rm -f "$container" >/dev/null' EXIT
 docker export "$container" > "$out/rootfs.tar.part"
-# Format a sparse 32 GiB DAX-compatible XFS image inside a privileged Linux arm64 container
-# via loopback mount so filenames with spaces, hard links, sticky bits, and merged-/usr symlinks
-# are preserved natively (mkfs.xfs is Linux-only; macOS ingests the resulting raw image with
+# A sparse 32 GiB ext4, made in Linux, whose mke2fs reads a tar (macOS ingests the raw image with
 # DiskFs::Raw).
-docker run --rm --privileged --platform linux/arm64 -v "$out:/out" "$image" \
-    python3 /work/scripts/xfs-image.py \
+docker run --rm --platform linux/arm64 -v "$out:/out" "$image" \
+    python3 /work/scripts/ext4-image.py \
         --tar /out/rootfs.tar.part \
         --size 32G \
         --verify sbin/libmachine-init \

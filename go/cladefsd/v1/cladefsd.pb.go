@@ -269,7 +269,7 @@ const (
 	CellKind_CELL_KIND_SQLITE CellKind = 1
 	// A VM's memory: a block_device whose contents are its image (TASK-456).
 	CellKind_CELL_KIND_MEMORY CellKind = 2
-	// A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. XFS or ext4).
+	// A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. an ext4).
 	CellKind_CELL_KIND_DISK CellKind = 3
 )
 
@@ -325,10 +325,9 @@ const (
 	// A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
 	// `-o dax=always` and online grow via `resize2fs`).
 	ImportFilesystem_IMPORT_FILESYSTEM_EXT4 ImportFilesystem = 1
-	// A sparse XFS filesystem inside a block-device cell (for `F_DISK` /
-	// `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
+	// XFS, which cladefs no longer makes; refused with FAILED_PRECONDITION (`ENOTSUP`).
 	ImportFilesystem_IMPORT_FILESYSTEM_XFS ImportFilesystem = 2
-	// A caller-built raw sparse disk image file (e.g. XFS or ext4) streamed directly into a
+	// A caller-built raw sparse disk image file (e.g. an ext4) streamed directly into a
 	// block-device cell via `SEEK_DATA`/`SEEK_HOLE` without host `mkfs` or mount (minimum 1 host
 	// page; `image` must be a regular file whose size is a non-zero page multiple `<= capacity`,
 	// and `reference` must be empty).
@@ -2201,11 +2200,11 @@ func (x *CreateCellResponse) GetCell() uint64 {
 // managed JBOD disk automatically.
 type ImportImageRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The most bytes it holds (for EXT4/XFS/RAW disk cells: the exact page-aligned disk image size).
+	// The most bytes it holds (for EXT4/RAW disk cells: the exact page-aligned disk image size).
 	Capacity uint64 `protobuf:"varint,2,opt,name=capacity,proto3" json:"capacity,omitempty"`
 	// The image, on the daemon's host: an OCI image layout (as `skopeo copy` makes, or
 	// `docker save`'s tarball extracted), a tar archive of one layer, gzipped or not (as
-	// `docker export` makes), a plain host directory tree (for EXT4/XFS), or a raw sparse disk
+	// `docker export` makes), a plain host directory tree (for EXT4), or a raw sparse disk
 	// image file (for RAW).
 	Image string `protobuf:"bytes,3,opt,name=image,proto3" json:"image,omitempty"`
 	// The image in the layout to import, by its reference; empty for its only image (or for a
@@ -2219,7 +2218,7 @@ type ImportImageRequest struct {
 	MakeVersion bool `protobuf:"varint,7,opt,name=make_version,json=makeVersion,proto3" json:"make_version,omitempty"`
 	// Whether to import into a standalone host-local ephemeral cell (doc-25): kept on host SSD
 	// alone with zero bucket uploads. Cannot be combined with `make_version` (INVALID_ARGUMENT).
-	// Supported for EXT4, XFS, and RAW block-device cells.
+	// Supported for EXT4 and RAW block-device cells.
 	Ephemeral     bool `protobuf:"varint,8,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

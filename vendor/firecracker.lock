@@ -1039,6 +1039,7 @@ dependencies = [
  "cladefs_fs",
  "cladefs_wire",
  "cladefsd",
+ "ext4_layout",
  "extent_frame",
  "extent_keys",
  "fail",
