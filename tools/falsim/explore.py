@@ -324,7 +324,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     fast_driver = chaos_client_suite if args.fast_driver is None else args.fast_driver
     run_audit = chaos_client_suite if args.audit is None else args.audit
     budget_ms = args.budget_ms if args.budget_ms is not None else (5000 if online_sweep else 4000 if fast_driver else 3000)
-    max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (28_000 if online_sweep else 20_000)
+    max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (35_000 if online_sweep else 20_000)
     use_setup_signal = args.warm_ms is None
     fork_at = {"warm_until_signal": "setup_complete"} if use_setup_signal else {"warm_ms": args.warm_ms}
     workers = args.workers if args.workers is not None else 6

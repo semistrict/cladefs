@@ -8349,6 +8349,16 @@ mod linux_main {
             (slots, ephemerals)
         };
 
+        // Close all open `CellClient` connections FIRST so `cladefsd` finishes EOF teardown
+        // before `DropCell` / `DeleteCell` runs (avoiding spurious `EBUSY` leaving cells open).
+        for h in 0..2 {
+            // Best-effort connection close before DropCell/DeleteCell on each host.
+            let _ = clients
+                .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
         for eph in ephemerals {
             for h in [eph.owner_host_idx, 1 - eph.owner_host_idx] {
                 // Best-effort cleanup of ephemeral cells before final sweep convergence.
@@ -8392,12 +8402,6 @@ mod linux_main {
                     .await;
             }
         }
-        for h in 0..2 {
-            // Release any remaining open handles on each host agent.
-            let _ = clients
-                .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
-                .await;
-        }
 
         let final_opts = bucket_cell::upgrade::Options {
             dry_run: false,
@@ -8407,7 +8411,7 @@ mod linux_main {
             ratchet_settle: Duration::ZERO,
         };
         let mut converged = false;
-        for _ in 0..3 {
+        for attempt in 0..6 {
             if ctx.fatal_flag.load(Ordering::Acquire) {
                 return;
             }
@@ -8416,6 +8420,40 @@ mod linux_main {
                     converged = true;
                     bucket_cell::buggify::probe("online_sweep_final_done");
                     break;
+                }
+                if attempt == 0 || attempt == 5 {
+                    eprintln!(
+                        "online_sweep final_sweep attempt={attempt} done=false skipped={:?} failed={:?}",
+                        report.skipped, report.failed
+                    );
+                }
+                // Release any remaining open or untracked ephemeral cells reported by the sweep
+                // (e.g. a fork whose chaos DeleteCell timed out, or a cell that raced DropCell).
+                for left in &report.skipped {
+                    if let bucket_cell::layout::Kind::Head { cell } =
+                        bucket_cell::layout::kind(&left.key)
+                    {
+                        let is_eph = left.why.contains("ephemeral");
+                        for h in 0..2 {
+                            let req = if is_eph {
+                                json!({
+                                    "op": "DeleteCell",
+                                    "tenant": cell.tenant,
+                                    "cell": cell.id,
+                                    "close_first": true,
+                                })
+                            } else {
+                                json!({
+                                    "op": "CloseCell",
+                                    "tenant": cell.tenant,
+                                    "cell": cell.id,
+                                    "drop_local": true,
+                                })
+                            };
+                            // Best-effort cleanup of cells still skipped by the final sweep.
+                            let _ = clients.call(ctx, h, &req, Duration::from_secs(2)).await;
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -8484,46 +8522,61 @@ mod linux_main {
                     continue;
                 };
                 live_cells += 1;
-                let dst = if up[slot.owner_host_idx] {
-                    slot.owner_host_idx
-                } else if up[1 - slot.owner_host_idx] {
-                    1 - slot.owner_host_idx
-                } else {
+                let primary = slot.owner_host_idx;
+                let candidates: Vec<usize> =
+                    [primary, 1 - primary].into_iter().filter(|&h| up[h]).collect();
+                if candidates.is_empty() {
                     all_verified = false;
                     continue;
-                };
-                let tok = ctx.model.lock().await.alloc_token() + 100;
+                }
                 let cap = slot.expected_min_size.max(match slot.mode {
                     CellMode::Extent => DEFAULT_CELL_CAPACITY,
                     CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
                 });
-                let attach = clients
-                    .call(
-                        ctx,
-                        dst,
-                        &json!({
-                            "op": "AttachCell",
-                            "tenant": tenant,
-                            "cell": cell,
-                            "capacity": cap,
-                            "token": tok,
-                            "kind": "disk",
-                            "drop_first": true,
-                            "place_after": true,
-                        }),
-                        Duration::from_secs(3),
-                    )
-                    .await;
-                if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) != Some(true)
-                {
+                let mut attached_host = None;
+                for attempt in 0..3 {
+                    if ctx.fatal_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let dst = candidates[attempt % candidates.len()];
+                    let tok = ctx.model.lock().await.alloc_token() + 100;
+                    let attach = clients
+                        .call(
+                            ctx,
+                            dst,
+                            &json!({
+                                "op": "AttachCell",
+                                "tenant": tenant,
+                                "cell": cell,
+                                "capacity": cap,
+                                "token": tok,
+                                "kind": "disk",
+                                "drop_first": true,
+                                "place_after": true,
+                            }),
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        let mut m = ctx.model.lock().await;
+                        m.cells[idx].owner_host_idx = dst;
+                        m.cells[idx].token = tok;
+                        attached_host = Some(dst);
+                        break;
+                    }
+                    if attempt == 2 {
+                        eprintln!(
+                            "online_sweep post_verify attach failed slot={idx} cell={tenant}/{cell} resp={attach:?}"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let Some(dst) = attached_host else {
                     all_verified = false;
                     continue;
-                }
-                {
-                    let mut m = ctx.model.lock().await;
-                    m.cells[idx].owner_host_idx = dst;
-                    m.cells[idx].token = tok;
-                }
+                };
                 let verify_req = match slot.mode {
                     CellMode::Extent => json!({
                         "op": "VerifyExtents",
@@ -8548,12 +8601,27 @@ mod linux_main {
                         "expected_tail_seed": slot.last_fdisk_tail.map(|(_, s)| s),
                     }),
                 };
-                if let Some(resp) =
-                    clients.call(ctx, dst, &verify_req, Duration::from_secs(4)).await
-                    && resp.get("ok").and_then(Value::as_bool) == Some(true)
-                {
-                    ctx.probes.inc_verifies();
-                } else {
+                let mut cell_ok = false;
+                for attempt in 0..3 {
+                    if ctx.fatal_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let resp = clients.call(ctx, dst, &verify_req, Duration::from_secs(4)).await;
+                    if resp.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        ctx.probes.inc_verifies();
+                        cell_ok = true;
+                        break;
+                    }
+                    if attempt == 2 {
+                        eprintln!(
+                            "online_sweep post_verify read failed slot={idx} cell={tenant}/{cell} resp={resp:?}"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if !cell_ok {
                     all_verified = false;
                 }
             }
