@@ -180,36 +180,81 @@ impl DirectPool {
         if cap == 0 || (len as u64) > cap {
             return;
         }
-        let evicted = {
+        let mut evicted = Vec::new();
+        {
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
             // Reload `cap` under lock so a concurrent `evict_to` lowering `cap` cannot race.
             let cap = self.cap.load(Ordering::Acquire);
-            let cur = self.bytes.load(Ordering::Acquire);
-            let (bucket, limit) = if len <= SMALL_DIRECT {
-                (&mut kept.small, MAX_SMALL_SPARES)
+            let mut cur = self.bytes.load(Ordering::Acquire);
+            let len_u64 = len as u64;
+            let is_small = len <= SMALL_DIRECT;
+            let limit = if is_small { MAX_SMALL_SPARES } else { MAX_LARGE_SPARES };
+            let bucket_len = if is_small { kept.small.len() } else { kept.large.len() };
+            if cap == 0 || len_u64 > cap {
+                evicted.push(aligned);
+            } else if bucket_len < limit && cur.saturating_add(len_u64) <= cap {
+                if is_small {
+                    kept.small.push(aligned);
+                } else {
+                    kept.large.push(aligned);
+                }
+                self.bytes.store(cur.saturating_add(len_u64), Ordering::Release);
             } else {
-                (&mut kept.large, MAX_LARGE_SPARES)
-            };
-            if cap > 0 && bucket.len() < limit && cur.saturating_add(len as u64) <= cap {
-                bucket.push(aligned);
-                self.bytes.fetch_add(len as u64, Ordering::AcqRel);
-                None
-            } else if cap > 0
-                && let Some((idx, smallest_len)) =
-                    bucket.iter().enumerate().min_by_key(|(_, b)| b.len).map(|(i, b)| (i, b.len))
-                && len > smallest_len
-                && cur.saturating_sub(smallest_len as u64).saturating_add(len as u64) <= cap
-            {
-                // Replace the smallest undersized entry in this bucket when I/O sizes grow so the
-                // bucket cannot stay permanently full of undersized spares.
-                let old = std::mem::replace(&mut bucket[idx], aligned);
-                let delta = (len - old.len) as u64;
-                self.bytes.fetch_add(delta, Ordering::AcqRel);
-                Some(old)
-            } else {
-                Some(aligned)
+                // Evict strictly smaller entries (smallest first) when I/O sizes grow so neither
+                // the slot limit nor the byte cap can permanently exclude larger buffers (e.g.
+                // 1 MiB write-backs after 128 KiB writes under a 2 MiB cap, or 1 MiB + 4 KiB
+                // unaligned reads when 16 x 1 MiB buffers sit at the 16 MiB cap).
+                let need_free = cur.saturating_add(len_u64).saturating_sub(cap);
+                let need_slot = bucket_len >= limit;
+                let bucket_smaller: u64 = if is_small { &kept.small } else { &kept.large }
+                    .iter()
+                    .filter(|b| b.len < len)
+                    .map(|b| b.len as u64)
+                    .sum();
+                let small_overflow: u64 =
+                    if !is_small { kept.small.iter().map(|b| b.len as u64).sum() } else { 0 };
+                let can_free_slot = !need_slot || bucket_smaller > 0;
+                if can_free_slot && bucket_smaller.saturating_add(small_overflow) >= need_free {
+                    let bucket = if is_small { &mut kept.small } else { &mut kept.large };
+                    while bucket.len() >= limit || cur.saturating_add(len_u64) > cap {
+                        let Some(idx) = bucket
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| b.len < len)
+                            .min_by_key(|(_, b)| b.len)
+                            .map(|(i, _)| i)
+                        else {
+                            break;
+                        };
+                        let old = bucket.swap_remove(idx);
+                        cur = cur.saturating_sub(old.len as u64);
+                        evicted.push(old);
+                    }
+                    if !is_small {
+                        while cur.saturating_add(len_u64) > cap {
+                            let Some(idx) = kept
+                                .small
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, b)| b.len)
+                                .map(|(i, _)| i)
+                            else {
+                                break;
+                            };
+                            let old = kept.small.swap_remove(idx);
+                            cur = cur.saturating_sub(old.len as u64);
+                            evicted.push(old);
+                        }
+                    }
+                    let bucket = if is_small { &mut kept.small } else { &mut kept.large };
+                    bucket.push(aligned);
+                    cur = cur.saturating_add(len_u64);
+                    self.bytes.store(cur, Ordering::Release);
+                } else {
+                    evicted.push(aligned);
+                }
             }
-        };
+        }
         drop(evicted);
     }
 
@@ -711,13 +756,59 @@ mod tests {
         assert_eq!(reused_large.len, 1 << 20);
         assert_eq!(pool2.bytes(), small_total, "1 MiB take must reuse cached large spare");
 
-        // Growing from 128 KiB to 1 MiB in a full large bucket replaces undersized entries.
+        // Growing from 128 KiB to 1 MiB in a full large bucket replaces an undersized entry and
+        // serves the next 1 MiB take from the pool rather than allocating afresh.
         let medium = (128 << 10) / DIRECT_BLOCK;
         for _ in 0..MAX_LARGE_SPARES {
             pool2.give(Aligned::zeroed(medium));
         }
+        let full_medium = small_total + (MAX_LARGE_SPARES as u64) * (128 << 10);
+        assert_eq!(pool2.bytes(), full_medium);
         pool2.give(reused_large);
+        let after_give = small_total + ((MAX_LARGE_SPARES - 1) as u64) * (128 << 10) + (1 << 20);
+        assert_eq!(pool2.bytes(), after_give, "1 MiB give must replace one 128 KiB spare");
         let after_replace = pool2.take(blocks);
         assert_eq!(after_replace.len, 1 << 20);
+        assert_eq!(
+            pool2.bytes(),
+            after_give - (1 << 20),
+            "1 MiB take must reuse the cached replacement spare"
+        );
+
+        // Under a tight 2 MiB byte cap filled with 16 x 128 KiB buffers, returning a 1 MiB buffer
+        // evicts enough smaller entries to fit and serve subsequent 1 MiB takes from the pool.
+        let tight = DirectPool::new();
+        tight.evict_to(2 << 20);
+        for _ in 0..MAX_LARGE_SPARES {
+            tight.give(Aligned::zeroed(medium));
+        }
+        assert_eq!(tight.bytes(), 2 << 20);
+        tight.give(after_replace);
+        assert_eq!(tight.bytes(), 2 << 20);
+        let hit_tight = tight.take(blocks);
+        assert_eq!(hit_tight.len, 1 << 20);
+        assert_eq!(
+            tight.bytes(),
+            1 << 20,
+            "tight-cap 1 MiB take must hit the pool after multi-entry eviction"
+        );
+
+        // At the default 16 MiB cap filled with 16 x 1 MiB buffers, a 1 MiB + 4 KiB unaligned
+        // bounce buffer evicts two 1 MiB spares so it is cached and reused.
+        let full_large = DirectPool::new();
+        for _ in 0..MAX_LARGE_SPARES {
+            full_large.give(Aligned::zeroed(blocks));
+        }
+        assert_eq!(full_large.bytes(), DEFAULT_SPARE_CAP);
+        full_large.give(Aligned::zeroed(blocks + 1));
+        let expected_unaligned = (14 << 20) + (1 << 20) + DIRECT_BLOCK;
+        assert_eq!(full_large.bytes(), expected_unaligned);
+        let hit_unaligned = full_large.take(blocks + 1);
+        assert_eq!(hit_unaligned.len, (1 << 20) + DIRECT_BLOCK as usize);
+        assert_eq!(
+            full_large.bytes(),
+            14 << 20,
+            "1 MiB + 4 KiB take must hit the pool after evicting two 1 MiB spares"
+        );
     }
 }
