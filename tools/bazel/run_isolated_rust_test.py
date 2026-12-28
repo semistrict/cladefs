@@ -12,6 +12,8 @@ When CLADEFS_UNIT_PROFILE=1, also applies .config/nextest.toml's [profile.unit]
 default-filter and slow-timeout per test, for scripts/test.sh's `unit` part.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
@@ -309,11 +311,15 @@ def main() -> int:
     prev_int = signal.signal(signal.SIGINT, handle_signal)
     prev_term = signal.signal(signal.SIGTERM, handle_signal)
 
+    # Forward ignore-selection flags from listing to execution so `--ignored` / `--include-ignored`
+    # replays actually execute ignored tests instead of passing vacuously (board 17867).
+    run_flags = [arg for arg in extra_args if arg in ("--ignored", "--include-ignored")]
+
     def run_one(name: str) -> tuple[str, int, str, str]:
         if stop_signal:
             return name, 128 + stop_signal[0], "", "interrupted\n"
         proc = subprocess.Popen(
-            [*nice_prefix, binary, "--exact", "--nocapture", name],
+            [*nice_prefix, binary, "--exact", "--nocapture", *run_flags, name],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

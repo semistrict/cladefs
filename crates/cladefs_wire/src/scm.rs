@@ -66,18 +66,27 @@ fn mark_close_on_exec(
 /// alive.
 unsafe fn take_received_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
     let mut owned = Vec::new();
+    let control_end = (msg.msg_control as usize).saturating_add(msg.msg_controllen as usize);
     // SAFETY: The kernel filled in `msg`'s control buffer, which the macros walk.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
     while !cmsg.is_null() {
         // SAFETY: `cmsg` is a valid control message header within `msg.msg_control`.
         unsafe {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let header = libc::CMSG_LEN(0) as usize;
-                let count = ((*cmsg).cmsg_len as usize - header) / size_of::<RawFd>();
-                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                let data = libc::CMSG_DATA(cmsg);
+                // Clamp to `msg.msg_controllen` so a truncated `SCM_RIGHTS` header on macOS
+                // (`MSG_CTRUNC`) never reads past the kernel-populated region into unused buffer
+                // slots (board 19203).
+                let cmsg_end =
+                    (cmsg as usize).saturating_add((*cmsg).cmsg_len as usize).min(control_end);
+                let data_bytes = cmsg_end.saturating_sub(data as usize);
+                let count = data_bytes / size_of::<RawFd>();
+                let data = data.cast::<RawFd>();
                 for index in 0..count {
                     let raw = std::ptr::read_unaligned(data.add(index));
-                    owned.push(OwnedFd::from_raw_fd(raw));
+                    if raw >= 0 {
+                        owned.push(OwnedFd::from_raw_fd(raw));
+                    }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(msg, cmsg);
@@ -124,7 +133,8 @@ fn send_iov(
     let len = (fds.len() * size_of::<RawFd>()) as u32;
     // SAFETY: CMSG_SPACE only computes a size.
     let space = unsafe { libc::CMSG_SPACE(len) } as usize;
-    let mut control = vec![0u8; space];
+    // Fill with `0xff` (-1 as `RawFd`) so an unpopulated slot can never alias fd 0 (stdin).
+    let mut control = vec![0xffu8; space];
     // SAFETY: A zeroed msghdr is a valid empty one.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_mut_ptr();
@@ -208,7 +218,8 @@ fn receive<F: From<OwnedFd>>(
     let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
     // SAFETY: CMSG_SPACE only computes a size.
     let space = unsafe { libc::CMSG_SPACE((max_fds * size_of::<RawFd>()) as u32) } as usize;
-    let mut control = vec![0u8; space];
+    // Fill with `0xff` (-1 as `RawFd`) so an unpopulated slot can never alias fd 0 (stdin).
+    let mut control = vec![0xffu8; space];
     // SAFETY: A zeroed msghdr is a valid empty one.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -233,6 +244,13 @@ fn receive<F: From<OwnedFd>>(
     };
     // SAFETY: `recvmsg` succeeded and populated `msg`'s control buffer (`control` is still alive).
     let owned = unsafe { take_received_fds(&msg) };
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        drop(owned);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SCM_RIGHTS control message truncated (MSG_CTRUNC)",
+        ));
+    }
     #[cfg(not(target_os = "linux"))]
     let owned = mark_close_on_exec(owned, close_on_exec)?;
     let fds = owned.into_iter().map(F::from).collect();
@@ -316,5 +334,44 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert!(write_end_closed(&mut w1), "memory first descriptor leaked");
         assert!(write_end_closed(&mut w2), "memory second descriptor leaked");
+    }
+
+    #[test]
+    fn receive_rejects_truncated_scm_rights_and_closes_partial_fds() {
+        // Send more descriptors than `MAX_FDS` so the kernel sets `MSG_CTRUNC` on receive
+        // (board 19203). Every partially installed descriptor must be closed by `receive`.
+        for (protocol, max_fds) in [
+            (Protocol::Extent, crate::wire::MAX_FDS),
+            (Protocol::Memory, crate::memory_backend::MAX_FDS),
+        ] {
+            let (tx, rx) = UnixStream::pair().unwrap();
+            let count = max_fds + 2;
+            let mut readers = Vec::with_capacity(count);
+            let mut writers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (r, w) = pipe_pair();
+                readers.push(r);
+                writers.push(w);
+            }
+            let raw: Vec<RawFd> = readers.iter().map(AsRawFd::as_raw_fd).collect();
+            let mut iov = [libc::iovec { iov_base: b"hi".as_ptr() as *mut _, iov_len: 2 }];
+            send_iov(&tx, &mut iov, raw.into_iter(), SEND_FLAGS, protocol).unwrap();
+            drop(readers);
+
+            let mut buf = [0u8; 2];
+            let err = match protocol {
+                Protocol::Extent => recv(&rx, &mut buf, false).map(|_| ()),
+                Protocol::Memory => recv_memory(&rx, &mut buf, 0).map(|_| ()),
+            }
+            .expect_err("truncated SCM_RIGHTS must fail with InvalidData");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            // Every descriptor that fit into the receiver's control buffer was installed in our
+            // process and must be closed immediately by `receive` (on macOS, XNU discards excess
+            // untransferred rights asynchronously via `unp_gc`).
+            let check_sync = if cfg!(target_os = "linux") { count } else { max_fds };
+            for (i, w) in writers.iter_mut().take(check_sync).enumerate() {
+                assert!(write_end_closed(w), "descriptor {i} leaked after MSG_CTRUNC truncation");
+            }
+        }
     }
 }

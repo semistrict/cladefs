@@ -16,8 +16,10 @@ pub struct TestDaxDiskTrim {
     pub window: u64,
 }
 
+#[cfg(feature = "guest")]
 const MIB: u64 = 1 << 20;
 /// An ext4 block group: the most ext4 discards at once.
+#[cfg(feature = "guest")]
 const GROUP: u64 = 128 * MIB;
 
 #[host]

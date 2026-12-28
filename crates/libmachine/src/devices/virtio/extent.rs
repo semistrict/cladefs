@@ -277,6 +277,10 @@ impl VirtioDevice for ExtentDevice {
         self.device.drop_snapshot();
     }
 
+    fn extent_store_id(&self) -> Option<&str> {
+        Some(&self.device.config().id)
+    }
+
     fn release_cell(&mut self) -> Result<()> {
         self.device.release_cell().map_err(|err| Error::ExtentStore(err.to_string()))
     }

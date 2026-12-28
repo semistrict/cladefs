@@ -128,7 +128,10 @@ impl Footer {
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| Corrupt("a footer: no version".into()))?;
         let version = format.check(u32::from_le_bytes(*version))?;
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(rest.len() as u64)
+            .reject_trailing_bytes();
         let footer: Self = match version {
             _ => options
                 .deserialize(rest)
@@ -485,3 +488,20 @@ pub fn epochs_path(cell: CellId) -> String {
 pub const EPOCHS: &str = "e/";
 /// cladefs: under an epoch's path, its extents stored on their own ([`extent_key`]).
 pub const EXTENTS: &str = "ext/";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_decode_rejects_crafted_huge_length_prefix_without_allocating() {
+        const TEST_FORMAT: formats::Format =
+            formats::Format { name: "segment footer", oldest: 1, current: 1 };
+        // Header version + cell(16) + segment(8) + epoch(8) + huge Vec length prefix for
+        // `contents.extents` (board 19107).
+        let mut bytes = TEST_FORMAT.current.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        assert!(Footer::decode(&bytes, TEST_FORMAT).is_err());
+    }
+}

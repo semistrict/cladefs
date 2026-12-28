@@ -650,7 +650,10 @@ pub(crate) fn read_versioned<R: serde::de::DeserializeOwned>(bytes: &[u8]) -> Re
     use bincode::Options as _;
     let (version, record) = bytes.split_first_chunk::<4>().ok_or_else(|| anyhow!("no version"))?;
     FORMAT.check(u32::from_le_bytes(*version))?;
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+    let options = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(record.len() as u64)
+        .reject_trailing_bytes();
     Ok(options.deserialize(record)?)
 }
 
@@ -794,5 +797,13 @@ mod tests {
         }
         let other = format!("{DESCRIPTION_HEADER}{}\nof another build", FORMAT.current + 1);
         assert!(CellFile::parse_unmade(other.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn read_versioned_rejects_crafted_huge_length_prefix_without_allocating() {
+        // Version + huge u64 Vec<u8> length prefix inside a 12-byte buffer (board 19107).
+        let mut bytes = FORMAT.current.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        assert!(read_versioned::<Vec<u8>>(&bytes).is_err());
     }
 }

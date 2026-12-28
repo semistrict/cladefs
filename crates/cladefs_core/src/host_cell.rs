@@ -752,7 +752,12 @@ pub async fn create_unmade_with_kind_on(
                         let Some(head) = read.head()? else {
                             return Err(bucket_cell::Error::NoCell.into());
                         };
-                        let kind = expected_kind.or(head.kind).unwrap_or(cell::Kind::Disk);
+                        let Some(kind) = expected_kind.or(head.kind) else {
+                            return Err(bucket_cell::Error::Corrupt(format!(
+                                "cell {cell}'s head names no kind"
+                            ))
+                            .into());
+                        };
                         created_dir_inode = create_dir().await?;
                         created_dir = true;
                         (cell, kind, Some(read), false)

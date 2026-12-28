@@ -1580,6 +1580,10 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
         let _ = reached.send(());
         // Held until released, or until the test fails and drops its sender: never a deadline of
         // its own, which a slow host would turn into a panic inside the fork.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test failpoint callback blocks waiting for release"
+        )]
         tokio::task::block_in_place(|| {
             let _ = released.lock().unwrap().recv();
         });

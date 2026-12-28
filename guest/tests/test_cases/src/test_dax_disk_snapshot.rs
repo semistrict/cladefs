@@ -41,6 +41,7 @@ pub struct TestDaxDiskSnapshot;
 pub struct TestDaxDiskVersion;
 pub struct TestDaxDiskToAnotherHost {
     /// Moved running, straight between the daemons, not stopped and restored from the bucket.
+    #[cfg_attr(feature = "guest", allow(dead_code))]
     pub post_copy: bool,
 }
 
@@ -70,8 +71,7 @@ mod host {
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
         DropVersionsRequest, EndMemoryPostCopyRequest, FinishCellHandoverRequest, GetStatsRequest,
-        HandoverCell,
-        ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
+        HandoverCell, ListCellsRequest, ListVersionsRequest, MakeVersionRequest, PlaceCellRequest,
         PreCopyCellHandoverRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
         ResizeCellRequest, ServeMemoryRequest, ServePostCopyMemoryRequest,
         StartCellHandoverRequest, StartMemoryPostCopyRequest, SyncCellRequest,

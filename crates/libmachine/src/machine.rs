@@ -218,26 +218,31 @@ impl Quiescence {
     fn change_cells(
         &mut self,
         release: bool,
-        mut change: impl FnMut(bool) -> Result<()>,
+        mut change: impl FnMut(bool) -> Result<bool>,
     ) -> Result<()> {
         if *self == Self::Active {
             return Err(Error::ExtentStore("pause the machine before changing cells".into()));
         }
-        // Both operations can fail after any prefix. Only a complete reopen
-        // (explicit or rollback) lifts the prohibition on running the guest.
+        let was_paused = *self == Self::Paused;
+        // Both operations can fail after any prefix. Only when no cell remains released
+        // does the prohibition on running the guest lift.
         *self = Self::NeedsReopen;
         if release {
             if let Err(original) = change(true) {
-                if let Err(rollback) = change(false) {
-                    return Err(Error::ExtentStore(format!(
-                        "{original}, reopening cells: {rollback}"
-                    )));
+                if was_paused {
+                    match change(false) {
+                        Ok(false) => *self = Self::Paused,
+                        Ok(true) => {}
+                        Err(rollback) => {
+                            return Err(Error::ExtentStore(format!(
+                                "{original}, reopening cells: {rollback}"
+                            )));
+                        }
+                    }
                 }
-                *self = Self::Paused;
                 return Err(original);
             }
-        } else {
-            change(false)?;
+        } else if !change(false)? {
             *self = Self::Paused;
         }
         Ok(())
@@ -1131,20 +1136,44 @@ impl Machine {
     /// uncommitted open extents. Their daemon must listen at a socket
     /// ([`ExtentDaemon::at_socket`](crate::ExtentDaemon::at_socket)), where they are opened again.
     pub fn release_extent_cells(&mut self) -> Result<()> {
-        self.change_extent_cells(true)
+        self.change_extent_cells(None, true)
     }
 
     /// Takes back the cells [`release_extent_cells`](Machine::release_extent_cells) let go of,
     /// between runs: the migration aborted, the machine goes on.
     pub fn reopen_extent_cells(&mut self) -> Result<()> {
-        self.change_extent_cells(false)
+        self.change_extent_cells(None, false)
     }
 
-    fn change_extent_cells(&mut self, release: bool) -> Result<()> {
+    /// Releases the extent store device named `id` (`PATCH /cladefs/{id}`, board 19532).
+    pub fn release_extent_cell(&mut self, id: &str) -> Result<()> {
+        self.change_extent_cells(Some(id), true)
+    }
+
+    /// Reopens the extent store device named `id` (`PATCH /cladefs/{id}`, board 19532).
+    pub fn reopen_extent_cell(&mut self, id: &str) -> Result<()> {
+        self.change_extent_cells(Some(id), false)
+    }
+
+    /// Whether the machine has an extent store device with configured ID `id`.
+    pub fn has_extent_store(&self, id: &str) -> bool {
+        let Some(pci) = self.live.pci.as_ref() else {
+            return false;
+        };
+        pci.quiesce().has_extent_store(id)
+    }
+
+    fn change_extent_cells(&mut self, id: Option<&str>, release: bool) -> Result<()> {
         let pci = self.live.pci.as_ref().ok_or_else(|| Error::ExtentStore("no PCI bus".into()))?;
         let mut devices = pci.quiesce();
         self.devices.change_cells(release, |release| {
-            if release { devices.release_cells() } else { devices.reopen_cells() }
+            match (id, release) {
+                (Some(id), true) => devices.release_cell(id)?,
+                (Some(id), false) => devices.reopen_cell(id)?,
+                (None, true) => devices.release_cells()?,
+                (None, false) => devices.reopen_cells()?,
+            }
+            Ok(devices.any_cell_released())
         })
     }
 
@@ -1561,7 +1590,7 @@ mod quiescence_tests {
                     return Err(Error::ExtentStore("second disk unavailable".into()));
                 }
                 disks[1] = true;
-                Ok(())
+                Ok(disks.iter().any(|&open| !open))
             });
             assert!(result.unwrap_err().to_string().contains("third disk busy"));
             assert_eq!(disks, [true, !fail_rollback, true]);
@@ -1569,7 +1598,7 @@ mod quiescence_tests {
             state
                 .change_cells(false, |_| {
                     disks.fill(true);
-                    Ok(())
+                    Ok(false)
                 })
                 .unwrap();
             state.may_resume().unwrap();

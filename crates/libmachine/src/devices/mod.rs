@@ -70,6 +70,36 @@ mod pc {
             self.transports.iter_mut().try_for_each(|t| t.reopen_cell())
         }
 
+        /// Has the extent store device named `id` let go of its cell (`PATCH /cladefs/{id}`).
+        pub(crate) fn release_cell(&mut self, id: &str) -> Result<()> {
+            let transport = self
+                .transports
+                .iter_mut()
+                .find(|t| t.extent_store_id() == Some(id))
+                .ok_or_else(|| Error::ExtentStore(format!("no extent store device {id:?}")))?;
+            transport.release_cell()
+        }
+
+        /// Has the extent store device named `id` take back its cell (`PATCH /cladefs/{id}`).
+        pub(crate) fn reopen_cell(&mut self, id: &str) -> Result<()> {
+            let transport = self
+                .transports
+                .iter_mut()
+                .find(|t| t.extent_store_id() == Some(id))
+                .ok_or_else(|| Error::ExtentStore(format!("no extent store device {id:?}")))?;
+            transport.reopen_cell()
+        }
+
+        /// Whether any extent store device currently has its cell released.
+        pub(crate) fn any_cell_released(&self) -> bool {
+            self.transports.iter().any(|t| t.is_cell_released())
+        }
+
+        /// Whether this machine has an extent store device with configured ID `id`.
+        pub(crate) fn has_extent_store(&self, id: &str) -> bool {
+            self.transports.iter().any(|t| t.extent_store_id() == Some(id))
+        }
+
         /// After a snapshot of the machine, `kept` or failed: every device carries on, what
         /// they took for a failed one dropped.
         pub(crate) fn snapshots_done(&mut self, kept: bool) {
