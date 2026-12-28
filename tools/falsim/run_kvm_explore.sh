@@ -65,7 +65,10 @@ EXPLORE_MAX_GROUPS="${EXPLORE_MAX_GROUPS:-8}"
 EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
 EXPLORE_MINIMIZE_BUDGET_MS="${EXPLORE_MINIMIZE_BUDGET_MS:-90000}"
 EXPLORE_EDGE_PAUSE_PPM="${EXPLORE_EDGE_PAUSE_PPM:-1000}"
-EXPLORE_IO_ERROR_PPM="${EXPLORE_IO_ERROR_PPM:-200}"
+# Default 0: Falsim's disk io_error_ppm also injects EIO into falsim-init's mount(/dev/vda) on
+# post-crash reboot (exiting 127 before cladefsd starts). Crash partial-flush/torn-write faults
+# remain enabled via disk_faults=True, and cladefsd injects EIO via falsim_faults.rs.
+EXPLORE_IO_ERROR_PPM="${EXPLORE_IO_ERROR_PPM:-0}"
 
 CORE_SUITES="full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash vm_handover"
 EXTRA_SUITES="pressure_reclaim_gc mixed ephemeral memory fencing deep multibucket stream_block import_fuzz storage_chaos uffd_memory fdisk_window hostile_fuzz security_drain crash_emfile fdisk_race tamper_fuzz two_bucket_outage toml_jbod warm_hydrator kms_rotate lifecycle_acl"

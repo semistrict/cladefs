@@ -286,7 +286,9 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     toml_jbod = args.toml_jbod or args.suite in ("toml_jbod", "storage_chaos")
     kms_file = args.kms_file or args.suite in ("kms_rotate", "multibucket")
     bucket_agent = args.bucket_agent or args.suite == "tamper_fuzz"
-    nofile = args.nofile if args.nofile else (104 if args.suite == "crash_emfile" else 0)
+    # cladefsd's most_connections() = (nofile - nofile/4) / cell_open_files() (212), so < 284
+    # intentionally serves 0 connections; 568 allows 2 connections under tight FD pressure.
+    nofile = args.nofile if args.nofile else (568 if args.suite == "crash_emfile" else 0)
 
     if args.colocate_driver and not args.protect_bucket:
         raise ValueError("--colocate-driver cannot be combined with --no-protect-bucket")

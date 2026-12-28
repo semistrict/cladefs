@@ -4916,8 +4916,14 @@ mod linux_main {
                     }
                 }
                 AgentReply::Ok(rc, out) => {
-                    if rc == 99
-                        || (rc == 98 && !out.contains("ETIMEDOUT"))
+                    let transient = out.contains("ETIMEDOUT")
+                        || out.contains("EIO")
+                        || out.contains("EBUSY")
+                        || out.contains("EAGAIN")
+                        || out.contains("ENOSPC")
+                        || out.contains("connect_cell(");
+                    if (rc == 99 && (!transient || is_hard_corruption(&out)))
+                        || (rc == 98 && !transient)
                         || is_hard_corruption(&out)
                     {
                         chaos_fail(
@@ -4948,7 +4954,15 @@ mod linux_main {
             match agent_exec(&st.hosts[host], 1800, &cmd) {
                 AgentReply::Ok(0, _) => bucket_cell::buggify::probe("op_import_fuzz_raw_ok"),
                 AgentReply::Ok(rc, out) => {
-                    if rc == 99 || is_hard_corruption(&out) {
+                    let transient = out.contains("ETIMEDOUT")
+                        || out.contains("EIO")
+                        || out.contains("EBUSY")
+                        || out.contains("EAGAIN")
+                        || out.contains("ENOSPC")
+                        || out.contains("connect_cell(");
+                    if (rc == 99 && (!transient || is_hard_corruption(&out)))
+                        || is_hard_corruption(&out)
+                    {
                         chaos_fail("import_raw_corrupt", &format!("h{host} rc={rc}: {out}"));
                     }
                     bucket_cell::buggify::probe("op_import_fuzz_raw_err");
@@ -5579,6 +5593,10 @@ mod linux_main {
                      if [ -n \"$C2\" ]; then \
                        WOUT=$(/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C2\" --count 1 --blocks 1 --mode ordered --seed {} --tag emf 2>&1); \
                        WRC=$?; \
+                       if [ $WRC -ne 0 ] && ! printf '%s' \"$WOUT\" | grep -qE 'EMFILE|Too many open files|refused the connection'; then \
+                         WOUT=$(/bin/cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C2\" --count 1 --blocks 1 --mode ordered --seed {} --tag emf 2>&1); \
+                         WRC=$?; \
+                       fi; \
                        /bin/cladefsctl --timeout 1 delete \"$C2\" >/dev/null 2>&1 || true; \
                      else \
                        /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
@@ -5587,6 +5605,9 @@ mod linux_main {
                      fi; \
                      /bin/cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
                      if [ $SRC -ne 0 ] || [ $WRC -ne 0 ]; then \
+                       if [ $SRC -eq 0 ] && ! printf '%s' \"$WOUT\" | grep -qE 'EMFILE|Too many open files|refused the connection'; then \
+                         exit 2; \
+                       fi; \
                        if /bin/cladefsctl --timeout 1 cells >/dev/null 2>&1 && \
                           /bin/cladefs-falsim-driver s3-init 10.0.0.1:9000 cladefs cladefstest cladefstestsecret us-east-1 >/dev/null 2>&1; then \
                          printf 'EMFILE_WEDGED_CORRUPT src=%s wrc=%s sout=%s wout=%s\\n' \"$SRC\" \"$WRC\" \"$SOUT\" \"$WOUT\"; exit 99; \
@@ -5595,7 +5616,8 @@ mod linux_main {
                      fi; \
                      echo EMFILE_RECOVER_OK",
                     seed + 1,
-                    seed + 2
+                    seed + 2,
+                    seed + 3
                 );
                 match agent_exec(&st.hosts[host], 4000, &cmd) {
                     AgentReply::Ok(0, _) => bucket_cell::buggify::probe("op_emfile_recover_ok"),

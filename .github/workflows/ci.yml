@@ -650,7 +650,6 @@ jobs:
           EXPLORE_BRANCHES: 200
           EXPLORE_JOBS: 2
           EXPLORE_MINIMIZE: 0
-          EXPLORE_IO_ERROR_PPM: 200
           EXPLORE_EDGE_PAUSE_PPM: 1000
         run: |
           FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
