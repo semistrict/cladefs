@@ -41,7 +41,8 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 |---|---|
 | [dax-disk](../guest/tests/test_cases/src/test_dax_disk.rs) | ext4 on `/dev/vext0`, DAX writes and mmap, reset, journal replay, e2fsck and readback. |
 | `dax-disk-import` | Mounts, checks and overwrites a host-imported disk image. |
-| `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-live-migration` | Online growth, snapshot/restore and migration. |
+| `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-stop-and-restore` | Online growth, snapshot/restore, and a VM stopped on one host and started on another. |
+| `dax-disk-post-copy` | A running VM moved straight to another host, its disk by a hand-over and its RAM by post-copy, the source daemon killed after. |
 | `dax-disk-zeroes` | Zeroed ranges of every size read zeros after a crash, and growing an ext4 commits almost nothing (`dax-disk-zeroes-profile`, manual, measures what they cost). |
 | `dax-disk-trim-profile-64g`, `dax-disk-trim-profile-10t` | Manual: what a discard costs by what its range holds, and an ext4's trim, fresh, again and in use. |
 | `dax-disk-fio-powerloss` | `fio` `--verify=xxhash --verify_state_save=1` across `mmap`, `psync`, `io_uring`, `direct=0/1`, `fallocate=native`, 4 KiB–8 MiB, `SIGKILL`, cold restore, fsck and `--verify_only`. |

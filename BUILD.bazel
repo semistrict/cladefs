@@ -18,6 +18,8 @@ exports_files([
     "rust-toolchain.toml",
     "docs/architecture.md",
     "docs/cladefs.example.toml",
+    "docs/examples/cladefsd-alerts.yml",
+    "docs/examples/cladefsd-deployment.yaml",
     "docs/examples/cladefsd.service",
     "docs/operating.md",
 ])

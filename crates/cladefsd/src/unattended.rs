@@ -28,7 +28,7 @@ use crate::{
     cells::{self, CellError, CellWriter},
     copies,
     disks::CopyState,
-    drain::Work,
+    drain::{Phase, Work},
 };
 use bucket_cell::layout::CellId;
 use cladefs_core::Errno;
@@ -91,6 +91,14 @@ impl State {
     pub(crate) fn new() -> Self {
         Self { running: Work::new(), ending: watch::channel(Ending::Not).0 }
     }
+
+    fn advance(&self, next: Ending) {
+        self.ending.send_if_modified(|now| {
+            let forward = *now < next;
+            *now = next.max(*now);
+            forward
+        });
+    }
 }
 
 /// Starts seeing to `d`'s cells that nobody has open, for as long as it runs.
@@ -98,7 +106,7 @@ pub(crate) fn start(d: &Arc<Daemon>) -> std::io::Result<()> {
     let running = d.unattended.running.track();
     let told = Told {
         host: d.host.local().clone(),
-        draining: d.draining.subscribe(),
+        phase: d.drain_phase.subscribe(),
         ending: d.unattended.ending.subscribe(),
     };
     let seeing_to = run(Arc::downgrade(d), told);
@@ -111,30 +119,12 @@ pub(crate) fn start(d: &Arc<Daemon>) -> std::io::Result<()> {
 /// Returns once no cell of `d`'s is left with commits that only this host has, but those whose
 /// uploaders run: for a drain, once nothing opens `d`'s cells, nor hands them over, any more.
 pub(crate) async fn finish(d: &Arc<Daemon>) {
-    d.unattended.ending.send_replace(Ending::NoneOpens);
+    d.unattended.advance(Ending::NoneOpens);
     while !settled(d).await {
         tokio::time::sleep(SETTLED_AGAIN).await;
     }
-    d.unattended.ending.send_replace(Ending::NoneComes);
+    d.unattended.advance(Ending::NoneComes);
     d.unattended.running.done().await;
-}
-
-/// `work`'s answer, what hand-overs left unsettled looked at again and again meanwhile: for a drain
-/// that waits for what a cell of its host's may hold up until it is known to be here, and uploaded,
-/// as the replica of one that moved to its own backup peer does. The daemon's own sweeps may be
-/// further apart than a drain takes.
-pub(crate) async fn settling_until<T>(d: &Arc<Daemon>, work: impl Future<Output = T>) -> T {
-    let settling = async {
-        loop {
-            settled(d).await;
-            tokio::time::sleep(SETTLED_AGAIN).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        answer = work => answer,
-        never = settling => never,
-    }
 }
 
 /// Whether every cell of `d`'s that a hand-over closed or brought is known to be here or not, as its
@@ -157,7 +147,7 @@ async fn settled(d: &Arc<Daemon>) -> bool {
 struct Told {
     /// Of the cells it is to see to.
     host: Arc<local_cell::Host>,
-    draining: watch::Receiver<bool>,
+    phase: watch::Receiver<Phase>,
     ending: watch::Receiver<Ending>,
 }
 
@@ -286,8 +276,10 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
     let mut turns = Turns::new();
     let mut under_way = FuturesUnordered::new();
     loop {
-        let (draining, ending) =
-            (*told.draining.borrow_and_update(), *told.ending.borrow_and_update());
+        let (draining, ending) = (
+            *told.phase.borrow_and_update() >= Phase::Draining,
+            *told.ending.borrow_and_update(),
+        );
         {
             // Weak, as the daemon's end is this task's.
             let Some(d) = d.upgrade() else { return };
@@ -340,7 +332,7 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
                 let left = left_at(&d, &path);
                 turns.ended(path, left);
             }
-            changed = told.draining.changed() => {
+            changed = told.phase.changed() => {
                 // The daemon went, and its cells' uploaders with it.
                 if changed.is_err() {
                     return;
