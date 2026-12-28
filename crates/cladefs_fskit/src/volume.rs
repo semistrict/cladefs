@@ -735,10 +735,10 @@ impl MountedVolume {
         // sandbox errors surface directly instead of turning into opaque guest block I/O panics.
         let mut probe = [0u8; 4096];
         backing.read_at(0, &mut probe).context("probing initial 4 KiB block of backing device")?;
-        // The guest's lisafsd mounts ext4 alone: refuse any other filesystem here, by name, rather
-        // than as an opaque mount failure from inside the guest.
+        // The guest's lisafsd mounts ext4, and the XFS disks of before 2026-12-26: refuse any other
+        // filesystem here, by name, rather than as an opaque mount failure from inside the guest.
         ensure!(
-            crate::ext4_seed::is_ext4(&probe),
+            crate::ext4_seed::is_ext4(&probe) || probe.starts_with(b"XFSB"),
             "not an ext4 filesystem (no ext4 superblock at offset 1024): CladeFS mounts ext4 only"
         );
 

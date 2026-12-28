@@ -1,6 +1,7 @@
 # Disks formatted as XFS with reflinks, mounted with DAX
 
-**Tried:** until 2026-12-26, the disks' default filesystem (`cladefsctl import --fs xfs`, the unkernel guests, most guest tests); deleted by the switch to ext4.
+**Tried:** until 2026-12-26, the disks' default filesystem (`cladefsctl import --fs xfs`, the unkernel guests, most guest tests); no longer made since the switch to ext4, their patches and tests deleted.
+Disks made before still open, with a warning (the user, 2026-12-28).
 **Idea:** XFS scales well, grows online, and copies a file inside a guest by sharing its extents (`FICLONE`), which costs no space.
 **Result:** Linux 6.18's DAX code was not right for shared extents.
 It took six patches of our own for it (a share count left on freed folios, 2 MiB entries under a 4 KiB copy-on-write fault, failed faults not rolled back, read faults taking each other's mappings away, folios disassociated while still referenced, page faults racing a copy-on-write `write(2)`), found one after another by losing or corrupting data in tests, and none of them was upstream.

@@ -251,7 +251,7 @@ _Avoid_: store, store directory
 _Avoid_: store
 
 **Block device**: A cell's contents as an array of logical blocks backed by extents (`block_device::BlockDevice`).
-A disk cell can hold an ext4 or a raw image.
+A disk cell can hold an ext4 or a raw image; one made before 2026-12-26 may hold an XFS, which still opens, with a warning.
 SQLite and VM memory cells use the block device directly.
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 

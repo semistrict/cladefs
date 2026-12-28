@@ -177,6 +177,14 @@ Without `--daemon` it takes the doctor's own cgroup, your shell's, for the daemo
   Before an ext4 import, `cladefsd` checks `mke2fs` on `PATH` (then `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin`) and refuses with `ENOTSUP` naming what is missing.
 - **Raw sparse disk image (`IMPORT_FILESYSTEM_RAW` / `--fs raw`):** requires no host `mkfs` tools; streams allocated extents directly via `SEEK_DATA`/`SEEK_HOLE` (regular file, non-zero page multiple `<= capacity`, `reference` empty).
 
+### Old XFS disks
+
+Disks were XFS until 2026-12-26.
+One made before still opens, in a VM, an export, the gofer and the Mac app, and `cladefsd` logs a warning naming its cell (`... disk is an XFS ...`).
+Nothing tests XFS any more, and the guest kernel no longer has the patches for files that share extents: under DAX, a file copied with `cp --reflink`, or its copy, may lose or corrupt data.
+Copy what matters to an ext4 disk.
+Exports and the gofer don't grow an XFS after `resize`: run `xfs_growfs` in a VM.
+
 ## Access to `/dev/userfaultfd`
 
 On Linux, DAX windows and `Mappings` memory backends handle KVM faults through `/dev/userfaultfd` (`vm.unprivileged_userfaultfd=1` does not suffice: only the device is used).

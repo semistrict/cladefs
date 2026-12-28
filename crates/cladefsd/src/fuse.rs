@@ -1080,9 +1080,10 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         // Run general radix-tree BFS warming and targeted boot-evidence resolve+prefetch
         // concurrently so boot-evidence extents start fetching immediately instead of waiting for
         // all 256 radix-tree nodes.
-        let _ = futures::future::join(
+        let _ = futures::future::join3(
             warm_blocks.warm_tree_async(256, keep_going.clone()),
             prefetch_fut,
+            crate::disk_image::warn_of_xfs(cell, &warm_blocks),
         )
         .await;
     });

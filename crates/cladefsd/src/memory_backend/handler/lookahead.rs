@@ -462,6 +462,7 @@ impl Vm {
         }
         let read = LookaheadRead::new(disk, 0..disk.size);
         let blocks = Arc::downgrade(disk.blocks.blocks());
+        let id = live.cell();
         let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
@@ -496,6 +497,7 @@ impl Vm {
             let Some(blocks) = blocks.upgrade() else {
                 return;
             };
+            crate::disk_image::warn_of_xfs(id, &blocks).await;
             let cancel_ref = &cancel;
             let daemon_ref = &daemon;
             let cell_ref = &cell;

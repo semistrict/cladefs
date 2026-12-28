@@ -76,6 +76,7 @@ impl Connection {
                 ));
             }
         };
+        crate::disk_image::warn_of_xfs(open_cell.cell(), &blocks).await;
         *guard = Some(DaxDisk {
             blocks,
             window_len,

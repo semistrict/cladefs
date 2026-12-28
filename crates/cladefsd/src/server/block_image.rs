@@ -553,6 +553,9 @@ impl BlockImage {
             open_block_device(open_cell_for_dev, read_only, daemon.memory.block_buffers.clone())
                 .await?;
         let (blocks, size, block_size) = opened;
+        if open_cell.kind() == Some(bucket_cell::cell::Kind::Disk) {
+            crate::disk_image::warn_of_xfs(open_cell.cell(), &blocks).await;
+        }
         let (queue, flusher) = if read_only {
             (None, None)
         } else {
@@ -572,12 +575,16 @@ impl BlockImage {
     pub(super) async fn attach_read_only(
         ro: Arc<cladefs_core::ReadOnlyCell>,
     ) -> Result<(Arc<Self>, BlockAttached), Errno> {
+        let (cell, kind) = (ro.cell(), ro.kind());
         let device = cladefs_fs::VersionDevice::from_read_only(ro, true).map_err(|err| {
             log::error!("cladefsd: creating VersionDevice for BLOCK_ATTACH: {err:#}");
             Errno::EIO
         })?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
         let blocks = open_ro_block_device(extent_device::DeviceHolder::new(device), opts).await?;
+        if kind == bucket_cell::cell::Kind::Disk {
+            crate::disk_image::warn_of_xfs(cell, &blocks).await;
+        }
         blocks.set_max_cached_nodes(MAX_CACHED_NODES);
         let size = blocks.size().map_err(|err| {
             log::error!("cladefsd: querying read-only BlockDevice size: {err:#}");
