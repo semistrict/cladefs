@@ -395,6 +395,7 @@ pub async fn reap_stale(
     let mut reaped = 0u64;
     for (host, (ping_meta, pong_meta)) in by_host {
         if active_open_hosts.contains(&host) {
+            #[cfg(feature = "full")]
             crate::buggify::probe("host_lease_reap_skipped_active");
             continue;
         }
@@ -432,6 +433,7 @@ pub async fn reap_stale(
         for key in verified_keys {
             match bucket.delete(&key).await {
                 Ok(()) | Err(bucket::Error::NotFound) => {
+                    #[cfg(feature = "full")]
                     crate::buggify::probe("host_lease_reaped");
                     reaped += 1;
                 }
