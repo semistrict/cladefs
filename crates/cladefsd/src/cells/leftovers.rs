@@ -258,7 +258,9 @@ pub(crate) async fn clear_empty(
         || host_fs::blocking_async(|| local_cell::deleting_host(path))
             .await
             .map_err(|err| stat_failed(path, err))?
-        || host_fs::blocking_async(|| unmade_on(&daemon.host, path)).await?
+        || host_fs::blocking_async(|| local_cell::unmade_marked_host_on(daemon.host.local(), path))
+            .await
+            .map_err(|err| stat_failed(path, err))?
     {
         return Ok(());
     }
