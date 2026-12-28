@@ -178,12 +178,40 @@ impl Drop for PublishGuard<'_> {
     }
 }
 
+#[cfg(target_family = "wasm")]
+fn wasm_monotonic_ms() -> Option<u64> {
+    use wasm_bindgen::JsCast as _;
+    let global = js_sys::global();
+    // Optional monotonic floor from `globalThis.performance.now()`; if unavailable in an
+    // embedder, callers fall back to `bucket.now()` clamped monotonically by `last_bucket_ms`.
+    let perf = match js_sys::Reflect::get(&global, &"performance".into()) {
+        Ok(v) => v,
+        Err(_) => return None, // performance global absent; caller uses bucket clock
+    };
+    let now_val = match js_sys::Reflect::get(&perf, &"now".into()) {
+        Ok(v) => v,
+        Err(_) => return None, // performance.now absent; caller uses bucket clock
+    };
+    let now_fn = match now_val.dyn_into::<js_sys::Function>() {
+        Ok(f) => f,
+        Err(_) => return None, // performance.now not callable; caller uses bucket clock
+    };
+    let ms_val = match now_fn.call0(&perf) {
+        Ok(v) => v,
+        Err(_) => return None, // performance.now threw; caller uses bucket clock
+    };
+    let ms = ms_val.as_f64()?;
+    if ms.is_finite() && ms >= 0.0 { Some(ms as u64) } else { None }
+}
+
 struct ActiveReaderPin {
     pin: Option<ReaderPin>,
     confirmed_ms: u64,
     last_bucket_ms: u64,
     #[cfg(not(target_family = "wasm"))]
     confirmed_instant: std::time::Instant,
+    #[cfg(target_family = "wasm")]
+    confirmed_mono_ms: Option<u64>,
     /// If opened at a named version `(version_id, at, epoch)`, an expired idle pin can be
     /// re-acquired after re-verifying that the exact version still stands on a trusted read
     /// (review 2000 #7756).
@@ -199,6 +227,8 @@ impl ActiveReaderPin {
             last_bucket_ms: confirmed_ms,
             #[cfg(not(target_family = "wasm"))]
             confirmed_instant: std::time::Instant::now(),
+            #[cfg(target_family = "wasm")]
+            confirmed_mono_ms: wasm_monotonic_ms(),
             pinned_version,
             expired: false,
         }
@@ -211,7 +241,10 @@ impl ActiveReaderPin {
         #[cfg(not(target_family = "wasm"))]
         let elapsed = bucket_elapsed.max(self.confirmed_instant.elapsed().as_millis() as u64);
         #[cfg(target_family = "wasm")]
-        let elapsed = bucket_elapsed;
+        let elapsed = match (self.confirmed_mono_ms, wasm_monotonic_ms()) {
+            (Some(start), Some(now)) => bucket_elapsed.max(now.saturating_sub(start)),
+            _ => bucket_elapsed,
+        };
         (now_ms, elapsed)
     }
 }
@@ -301,11 +334,15 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         if active.expired || elapsed >= PIN_LIVE_MS {
             active.expired = true;
             // Named-version handles can recover cleanly from an idle timeout by acquiring a fresh
-            // pin and re-verifying the exact version on a trusted read.
+            // pin and re-verifying the exact version on a trusted read, checking that the
+            // replacement pin is still within `PIN_LIVE_MS` at completion (review 2010 #7807)
+            // and using single-attempt best-effort deletion for stale pins (#7808).
             if let Some((vid, at, epoch)) = active.pinned_version {
                 let sent_ms = self.bucket.now().max(active.last_bucket_ms);
                 #[cfg(not(target_family = "wasm"))]
                 let sent_instant = std::time::Instant::now();
+                #[cfg(target_family = "wasm")]
+                let sent_mono_ms = wasm_monotonic_ms();
                 let new_pin = ReaderPin::acquire(&*self.bucket, self.cell, at).await?;
                 let check = async {
                     let Some(rechecked) =
@@ -330,19 +367,57 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 }
                 .await;
                 if let Err(err) = check {
-                    // Best-effort cleanup of unverified re-acquired pin; collector reaps stale pins.
-                    let _ = new_pin.release(&*self.bucket).await;
+                    // Single-attempt best-effort delete so offline/unavailable buckets never hang;
+                    // collector reaps stale pins after PIN_STALE (review 2010 #7808).
+                    let _ = self.bucket.delete(new_pin.key()).await;
                     return Err(err);
                 }
+                // Verify the replacement pin itself did not expire while acquiring/verifying
+                // before admitting reads (review 2010 #7807).
+                let done_bucket_ms = self.bucket.now().max(sent_ms);
+                let new_bucket_elapsed = done_bucket_ms.saturating_sub(sent_ms);
+                #[cfg(not(target_family = "wasm"))]
+                let new_elapsed = new_bucket_elapsed.max(sent_instant.elapsed().as_millis() as u64);
+                #[cfg(target_family = "wasm")]
+                let new_elapsed = match (sent_mono_ms, wasm_monotonic_ms()) {
+                    (Some(start), Some(now)) => new_bucket_elapsed.max(now.saturating_sub(start)),
+                    _ => new_bucket_elapsed,
+                };
+                if new_elapsed >= PIN_LIVE_MS {
+                    active.last_bucket_ms = done_bucket_ms;
+                    // Replacement pin already expired before completion; single-attempt cleanup.
+                    let _ = self.bucket.delete(new_pin.key()).await;
+                    return Err(Error::Stale);
+                }
                 if let Some(old) = active.pin.replace(new_pin) {
-                    // Best-effort cleanup of superseded expired pin.
-                    let _ = old.release(&*self.bucket).await;
+                    // Single-attempt best-effort delete of superseded expired pin (#7808).
+                    let _ = self.bucket.delete(old.key()).await;
+                }
+                // Re-check after old pin cleanup in case that single DELETE stalled past the
+                // replacement pin's lease (review 2010 #7807).
+                let post_bucket_ms = self.bucket.now().max(done_bucket_ms);
+                active.last_bucket_ms = post_bucket_ms;
+                let post_bucket_elapsed = post_bucket_ms.saturating_sub(sent_ms);
+                #[cfg(not(target_family = "wasm"))]
+                let post_elapsed =
+                    post_bucket_elapsed.max(sent_instant.elapsed().as_millis() as u64);
+                #[cfg(target_family = "wasm")]
+                let post_elapsed = match (sent_mono_ms, wasm_monotonic_ms()) {
+                    (Some(start), Some(now)) => post_bucket_elapsed.max(now.saturating_sub(start)),
+                    _ => post_bucket_elapsed,
+                };
+                if post_elapsed >= PIN_LIVE_MS {
+                    active.expired = true;
+                    return Err(Error::Stale);
                 }
                 active.confirmed_ms = sent_ms;
-                active.last_bucket_ms = sent_ms;
                 #[cfg(not(target_family = "wasm"))]
                 {
                     active.confirmed_instant = sent_instant;
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    active.confirmed_mono_ms = sent_mono_ms;
                 }
                 active.expired = false;
                 return Ok(());
@@ -353,6 +428,8 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             let sent_ms = now_ms;
             #[cfg(not(target_family = "wasm"))]
             let sent_instant = std::time::Instant::now();
+            #[cfg(target_family = "wasm")]
+            let sent_mono_ms = wasm_monotonic_ms();
             if let Some(pin) = active.pin.as_mut() {
                 match pin.refresh(&*self.bucket).await {
                     Ok(true) => {
@@ -369,6 +446,10 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                         #[cfg(not(target_family = "wasm"))]
                         {
                             active.confirmed_instant = sent_instant;
+                        }
+                        #[cfg(target_family = "wasm")]
+                        {
+                            active.confirmed_mono_ms = sent_mono_ms;
                         }
                     }
                     Ok(false) => {
@@ -1026,6 +1107,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let mut remaining_capacity = capacity;
         let mut remaining_version_cut = version_cut;
         let mut last_committed: Option<(Footer, State)> = None;
+        let mut version_cut_result: Option<(Footer, State)> = None;
 
         // If a previous seal attempt failed before state publication, ALWAYS finish uploading that
         // exact prepared ciphertext first (even if it carried a version cut) so a refused upload
@@ -1033,10 +1115,16 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         // review 1997 #7710, review 2000 #7757). Then continue below to seal any newly accepted
         // writes/frees or remaining barrier metadata.
         if let Some(prep) = writer.in_flight_seal.as_ref() {
+            let matched_version =
+                version_cut.is_some() && prep.version_cut == remaining_version_cut;
             let matched = prep.footer.contents.root.as_deref() == remaining_root
                 && prep.footer.contents.capacity == remaining_capacity
                 && prep.version_cut == remaining_version_cut;
             let res = self.upload_and_publish_in_flight(writer).await?;
+            if matched_version {
+                version_cut_result = Some(res.clone());
+                remaining_version_cut = None;
+            }
             last_committed = Some(res);
             if matched {
                 remaining_root = None;
@@ -1147,7 +1235,10 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             version_cut: remaining_version_cut,
         });
         let res = self.upload_and_publish_in_flight(writer).await?;
-        Ok(Some(res))
+        // When `version_cut` was already published by the resumed `in_flight_seal` segment N and
+        // subsequent pending writes sealed into segment N+1, return the exact `(footer, state)` of
+        // segment N carrying the requested version cut (review 2010 #7806).
+        Ok(version_cut_result.or(Some(res)))
     }
 
     /// Cuts a named read-only version of this cell at its current committed state, publishes it
@@ -1556,8 +1647,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
                 drop(writer_guard);
                 let mut pin_guard = self.reader_pin.lock().await;
                 if let Some(pin) = pin_guard.as_mut().and_then(|active| active.pin.take()) {
-                    // Best-effort release on close; collector reaps stale pins after PIN_STALE.
-                    let _ = pin.release(&*self.bucket).await;
+                    // Single-attempt best-effort delete so offline close never hangs retrying
+                    // indefinitely; collector reaps stale pins after PIN_STALE (review 2010 #7808).
+                    let _ = self.bucket.delete(pin.key()).await;
                 }
             }
             flush_result

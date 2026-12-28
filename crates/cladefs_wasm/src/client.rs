@@ -590,16 +590,22 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                             return Err(anyhow!(Error::NoCell));
                         };
                         check_openable(&rechecked)?;
-                        if rechecked.end == walked.end {
+                        // Require exact cut AND identical segment-to-epoch runs (and not mid-take)
+                        // so a takeover reusing a discarded late segment number can never fool the
+                        // post-pin check (review 2010 #7805).
+                        if !rechecked.mid_take()
+                            && rechecked.end == walked.end
+                            && rechecked.runs == walked.runs
+                        {
                             let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
                             settled = Some((ring, recovered.state, ev));
                             break;
                         }
-                        // Writer advanced past `cut` before our pin landed; release this stale
-                        // pin and retry recovery at the newer cut.
+                        // Writer advanced or epoch changed before our pin landed; single-attempt
+                        // cleanup of this stale pin and retry recovery at the newer cut (#7808).
                         if let Some((stale_pin, _, _)) = active_pin.take() {
-                            // Best-effort cleanup of superseded pin before retrying.
-                            let _ = stale_pin.release(&*bucket).await;
+                            // Single-attempt best-effort delete before retrying; collector reaps stale pins.
+                            let _ = bucket.delete(stale_pin.key()).await;
                         }
                     }
                     settled.ok_or_else(|| anyhow!(Error::Raced))?
@@ -643,8 +649,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         if opened.is_err()
             && let Some((pin, _, _)) = active_pin.take()
         {
-            // Best-effort cleanup of reader pin after failed open; collector reaps stale pins.
-            let _ = pin.release(&*bucket).await;
+            // Single-attempt best-effort delete after failed open; collector reaps stale pins (#7808).
+            let _ = bucket.delete(pin.key()).await;
         }
         opened
     }
