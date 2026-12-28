@@ -2999,16 +2999,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     );
                 } else {
                     // Nothing past `cold_acked` on `peer`: clear head and drop immediately.
-                    if writer.swap_wal_peer(Some(&peer), None).await.is_ok() {
-                        bucket_cell::trace_peer_wal!(
-                            Some(writer.cell()),
-                            bucket_cell::spec_trace::PeerWalEventKind::FinishRecovery {
-                                writer_epoch: writer.epoch(),
-                                old_peer: (&peer).into(),
-                                orphan_drain: matches!(self.options.still, head::Still::Peer(_)),
-                                cold: cold_acked,
-                            }
-                        );
+                    if let Ok(swapped) = writer.swap_wal_peer(Some(&peer), None).await {
+                        if swapped {
+                            bucket_cell::trace_peer_wal!(
+                                Some(writer.cell()),
+                                bucket_cell::spec_trace::PeerWalEventKind::FinishRecovery {
+                                    writer_epoch: writer.epoch(),
+                                    old_peer: (&peer).into(),
+                                    orphan_drain: matches!(
+                                        self.options.still,
+                                        head::Still::Peer(_)
+                                    ),
+                                    cold: cold_acked,
+                                    head_peer: writer.wal_peer().as_ref().map(Into::into),
+                                }
+                            );
+                        }
                         // Best-effort drop on old backup peer after `<C>head.wal_peer` cleared.
                         let _ = client.drop_replica(writer.cell(), &peer).await;
                     }

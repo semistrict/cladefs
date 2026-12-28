@@ -77,7 +77,13 @@ pub enum PeerWalEventKind {
     /// Object storage acknowledged commits through `cold` for `writer_epoch`.
     UploadToS3 { writer_epoch: u64, cold: u64 },
     /// Recovery cleared `<C>head.wal_peer = None` after uploading recovered commits.
-    FinishRecovery { writer_epoch: u64, old_peer: PeerSnap, orphan_drain: bool, cold: u64 },
+    FinishRecovery {
+        writer_epoch: u64,
+        old_peer: PeerSnap,
+        orphan_drain: bool,
+        cold: u64,
+        head_peer: Option<PeerSnap>,
+    },
     /// Writer opened a backup stream to `target` (setting `promised_epoch` on backup).
     StartAttach { writer_epoch: u64, target: PeerSnap, base_commit: u64 },
     /// Writer is issuing `<C>head.wal_peer = Some(target)` CAS.
@@ -123,11 +129,11 @@ pub enum PeerWalEventKind {
     /// Writer detected backup failure (or no replacement during drain) and entered `Failover`.
     DetectBackupFailed { writer_epoch: u64, old_peer: PeerSnap, max_peer_acked: u64 },
     /// Failover cleared `<C>head.wal_peer = None` and entered `Ctrl::Detached`.
-    FinishFailover { writer_epoch: u64, old_peer: PeerSnap, cold: u64 },
+    FinishFailover { writer_epoch: u64, old_peer: PeerSnap, cold: u64, head_peer: Option<PeerSnap> },
     /// Clean writer shutdown started (`closing = true` while `Attached`).
     StartDetach { writer_epoch: u64, committed: u64, max_peer_acked: u64 },
     /// Clean writer shutdown cleared `<C>head.wal_peer = None`.
-    FinishDetach { writer_epoch: u64, cold: u64 },
+    FinishDetach { writer_epoch: u64, cold: u64, head_peer: Option<PeerSnap> },
     /// Backup host dropped its replica for `(cell, writer_epoch)`.
     DropReplica { backup_host: u64, backup_inc: [u8; 16], writer_epoch: u64, is_sweep: bool },
     /// Simulated host crashed and lost process-scoped NVMe state.
@@ -158,18 +164,25 @@ pub fn emit_peer_wal(_make: impl FnOnce() -> PeerWalEvent) {}
 mod active {
     use super::PeerWalEvent;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Subscription = (u64, Arc<Mutex<Vec<PeerWalEvent>>>);
 
     /// Process-wide test-only counter of active trace recorders; acquire load avoids locking when
     /// tracing is off, and entries in `RECORDERS` are keyed per madsim runtime ID.
     static ACTIVE_RECORDERS: AtomicUsize = AtomicUsize::new(0);
 
-    /// Process-wide test-only trace map keyed per madsim runtime ID (`None` outside madsim) so
-    /// parallel simulated tests never mix traces and each guard clears its own entry on drop.
-    static RECORDERS: OnceLock<Mutex<HashMap<Option<u64>, Vec<PeerWalEvent>>>> = OnceLock::new();
+    /// Process-wide test-only monotonic subscription ID so overlapping recorders in the same
+    /// scope (e.g. concurrent non-madsim tests) keep independent buffers and never erase one
+    /// another on start or drop.
+    static NEXT_RECORDER_ID: AtomicU64 = AtomicU64::new(1);
 
-    fn recorders() -> &'static Mutex<HashMap<Option<u64>, Vec<PeerWalEvent>>> {
+    /// Process-wide test-only trace map keyed per madsim runtime ID (`None` outside madsim) so
+    /// parallel simulated tests never mix traces and each guard removes only its own subscription.
+    static RECORDERS: OnceLock<Mutex<HashMap<Option<u64>, Vec<Subscription>>>> = OnceLock::new();
+
+    fn recorders() -> &'static Mutex<HashMap<Option<u64>, Vec<Subscription>>> {
         RECORDERS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -184,52 +197,104 @@ mod active {
         }
     }
 
-    /// Records an event if a [`PeerWalRecorder`] is active for the current simulation runtime.
+    /// Records an event if one or more [`PeerWalRecorder`]s are active for the current simulation
+    /// runtime.
     pub fn emit_peer_wal(make: impl FnOnce() -> PeerWalEvent) {
         if ACTIVE_RECORDERS.load(Ordering::Acquire) == 0 {
             return;
         }
         let scope = current_scope();
-        let mut map = recorders().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(buf) = map.get_mut(&scope) {
-            buf.push(make());
+        let subs: Vec<Arc<Mutex<Vec<PeerWalEvent>>>> = {
+            let map = recorders().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match map.get(&scope) {
+                Some(list) if !list.is_empty() => {
+                    list.iter().map(|(_, buf)| Arc::clone(buf)).collect()
+                }
+                _ => return,
+            }
+        };
+        let ev = make();
+        if subs.len() == 1 {
+            subs[0].lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(ev);
+        } else {
+            for buf in subs {
+                buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(ev.clone());
+            }
         }
     }
 
     /// RAII guard that enables Peer WAL trace recording for the current simulation runtime and
-    /// removes its buffer on drop.
+    /// removes only its own subscription on drop.
     pub struct PeerWalRecorder {
         scope: Option<u64>,
+        id: u64,
+        buf: Arc<Mutex<Vec<PeerWalEvent>>>,
     }
 
     impl PeerWalRecorder {
         pub fn start() -> Self {
             let scope = current_scope();
+            let id = NEXT_RECORDER_ID.fetch_add(1, Ordering::Relaxed);
+            let buf = Arc::new(Mutex::new(Vec::new()));
             let mut map = recorders().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let inserted = map.insert(scope, Vec::new()).is_none();
-            if inserted {
-                ACTIVE_RECORDERS.fetch_add(1, Ordering::Release);
-            }
-            Self { scope }
+            map.entry(scope).or_default().push((id, Arc::clone(&buf)));
+            ACTIVE_RECORDERS.fetch_add(1, Ordering::Release);
+            Self { scope, id, buf }
         }
 
         pub fn snapshot(&self) -> Vec<PeerWalEvent> {
-            let map = recorders().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get(&self.scope).cloned().unwrap_or_default()
+            self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
         }
 
         pub fn drain(&self) -> Vec<PeerWalEvent> {
-            let mut map = recorders().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get_mut(&self.scope).map(std::mem::take).unwrap_or_default()
+            std::mem::take(&mut *self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         }
     }
 
     impl Drop for PeerWalRecorder {
         fn drop(&mut self) {
             let mut map = recorders().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.remove(&self.scope).is_some() {
-                ACTIVE_RECORDERS.fetch_sub(1, Ordering::Release);
+            if let Some(list) = map.get_mut(&self.scope) {
+                let before = list.len();
+                list.retain(|(id, _)| *id != self.id);
+                if list.len() < before {
+                    ACTIVE_RECORDERS.fetch_sub(1, Ordering::Release);
+                }
+                if list.is_empty() {
+                    map.remove(&self.scope);
+                }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::spec_trace::PeerWalEventKind;
+
+        #[test]
+        fn overlapping_recorders_stay_independent() {
+            let a = PeerWalRecorder::start();
+            emit_peer_wal(|| PeerWalEvent {
+                cell: None,
+                host: 1,
+                kind: PeerWalEventKind::CrashHost { crashed_host: 1 },
+            });
+            let b = PeerWalRecorder::start();
+            emit_peer_wal(|| PeerWalEvent {
+                cell: None,
+                host: 2,
+                kind: PeerWalEventKind::CrashHost { crashed_host: 2 },
+            });
+            assert_eq!(a.snapshot().len(), 2);
+            assert_eq!(b.snapshot().len(), 1);
+            drop(a);
+            emit_peer_wal(|| PeerWalEvent {
+                cell: None,
+                host: 3,
+                kind: PeerWalEventKind::CrashHost { crashed_host: 3 },
+            });
+            assert_eq!(b.snapshot().len(), 2);
         }
     }
 }
