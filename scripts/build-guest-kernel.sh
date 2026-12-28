@@ -95,6 +95,7 @@ commit 0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch
 commit 0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch
 commit 0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch
 commit 0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch
+commit 0030-x86-fpu-mark-x87-and-sse-in-use-for-falsim.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch

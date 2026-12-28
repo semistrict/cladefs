@@ -56,7 +56,8 @@ for patch in \\
     0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
     0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch \\
     0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch \\
-    0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch; do
+    0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch \\
+    0030-x86-fpu-mark-x87-and-sse-in-use-for-falsim.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Origin: guest/linux/falsim-xstate.patch on main of semistrict/falsim (board 20363).
+x86/fpu: mark x87 and SSE in use in xstate init and saves for Falsim
+
+When cladefs runs in a Falsim node with nested KVM on an Intel host, its
+Firecracker VMs must replay bit for bit.  Intel CPUs track whether x87 and
+SSE hold their init values and may omit them in XSAVE; on Intel hosts the
+x87 in-use bit can also turn on by itself, and no hypervisor can intercept
+XSAVE writing XINUSE to memory.
+
+Mark x87 and SSE as in use in init_fpstate and in every os_xsave() call,
+filling in their init values when a save omitted them, so every save holds
+identical bytes across Intel P-cores, Intel E-cores, and AMD cores.
+
+diff --git a/arch/x86/kernel/fpu/xstate.c b/arch/x86/kernel/fpu/xstate.c
+index da303714379c..572d1eb0457d 100644
+--- a/arch/x86/kernel/fpu/xstate.c
++++ b/arch/x86/kernel/fpu/xstate.c
+@@ -416,6 +416,16 @@ static void __init setup_init_fpu_buf(void)
+ 	 * here.
+ 	 */
+ 	fxsave(&init_fpstate.regs.fxsave);
++
++	/*
++	 * Falsim: mark x87 and SSE in use in the init state, which now holds
++	 * their init values. Every task starts from a restore of this state.
++	 * With the bits clear, an Intel performance core counts both as not
++	 * in use afterwards and an efficient core counts both as in use, so
++	 * the two save different headers. With the bits set, both cores count
++	 * them in use. See falsim_x87_sse_in_use() for the saves.
++	 */
++	init_fpstate.regs.xsave.header.xfeatures |= XFEATURE_MASK_FPSSE;
+ }
+ 
+ int xfeature_size(int xfeature_nr)
+diff --git a/arch/x86/kernel/fpu/xstate.h b/arch/x86/kernel/fpu/xstate.h
+index 1ea762e93086..e33c0237c5e2 100644
+--- a/arch/x86/kernel/fpu/xstate.h
++++ b/arch/x86/kernel/fpu/xstate.h
+@@ -207,6 +207,56 @@ static inline int __xfd_enable_feature(u64 which, struct fpu_guest *guest_fpu) {
+ }
+ #endif
+ 
++/*
++ * Falsim: mark x87 and SSE in use in a saved area, filling in their init
++ * values where the save left them out.
++ *
++ * A save writes a header bit for each part of the register state, and may
++ * write 0 and skip the registers for a part that holds its init values.
++ * When it does that is up to the CPU (Intel SDM Vol. 1, 13.6, "Processor
++ * tracking of XSAVE-managed state",
++ * https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html).
++ * An Intel performance core skips x87 or SSE after a restore that set it
++ * to init, and SSE after vzeroall. An Intel efficient core never skips
++ * them. An AMD core skips whichever holds init values. A recording made on
++ * one core would then hold different bytes from its replay on another.
++ *
++ * With both bits set, every save holds the same bytes on every CPU, and a
++ * restore from it marks both parts in use again. AVX needs nothing: both
++ * kinds of Intel core track it the same way.
++ */
++static inline void falsim_x87_sse_in_use(struct xregs_state *xsave)
++{
++	struct fxregs_state *init = &init_fpstate.regs.fxsave;
++	u64 missing = XFEATURE_MASK_FPSSE & ~xsave->header.xfeatures;
++
++	if (likely(!missing))
++		return;
++
++	/* x87: the legacy area up to MXCSR, and ST0-ST7. */
++	if (missing & XFEATURE_MASK_FP) {
++		memcpy(&xsave->i387, init, offsetof(struct fxregs_state, mxcsr));
++		memcpy(xsave->i387.st_space, init->st_space,
++		       sizeof(init->st_space));
++	}
++
++	/*
++	 * SSE: XMM0-XMM15. XSAVE and XSAVEOPT always write MXCSR. XSAVEC and
++	 * XSAVES, which write the compacted format, skip it along with the
++	 * XMM registers, and only while it holds its default.
++	 */
++	if (missing & XFEATURE_MASK_SSE) {
++		memcpy(xsave->i387.xmm_space, init->xmm_space,
++		       sizeof(init->xmm_space));
++		if (xsave->header.xcomp_bv & XCOMP_BV_COMPACTED_FORMAT) {
++			xsave->i387.mxcsr = MXCSR_DEFAULT;
++			xsave->i387.mxcsr_mask = init->mxcsr_mask;
++		}
++	}
++
++	xsave->header.xfeatures |= missing;
++}
++
+ /*
+  * Save processor xstate to xsave area.
+  *
+@@ -227,6 +277,8 @@ static inline void os_xsave(struct fpstate *fpstate)
+ 
+ 	/* We should never fault when copying to a kernel buffer: */
+ 	WARN_ON_FPU(err);
++
++	falsim_x87_sse_in_use(&fpstate->regs.xsave);
+ }
+ 
+ /*
