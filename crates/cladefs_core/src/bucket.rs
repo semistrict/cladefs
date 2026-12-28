@@ -569,6 +569,28 @@ pub fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
     state.pooled.get().is_some_and(|kms| kms.refuses(cell).is_some() || kms.is_shredded(cell))
 }
 
+/// cladefs: the cells `host` already knows are shredded, across both pre-init `early_forgets` and
+/// the initialized `CachingKms` (board 15152).
+#[cfg(madsim)]
+pub fn shredded_cells_on(host: &crate::Host) -> std::collections::BTreeSet<crate::CellId> {
+    let state = host.bucket_state();
+    let mut out = std::collections::BTreeSet::new();
+    {
+        let pending = state.early_forgets.lock().unwrap();
+        if let Some(list) = pending.as_ref() {
+            for (scope, _) in list {
+                if let keys::Scope::Cell(cell) = scope {
+                    out.insert(*cell);
+                }
+            }
+        }
+    }
+    if let Some(kms) = state.pooled.get() {
+        out.extend(kms.shredded_cells());
+    }
+    out
+}
+
 /// cladefs: the host's KMS, as its environment chooses it the first time it is asked for
 /// (`bucket_cell::bucket_kms::from_env`: `CLADEFS_KMS`'s, else the bucket KMS over the host's
 /// bucket given a master key, TASK-411.27), or [`set_kms`] set it before (TASK-411.3), its pools of

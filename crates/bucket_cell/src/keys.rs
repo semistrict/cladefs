@@ -1021,6 +1021,12 @@ impl CachingKms {
         self.shredded.lock().unwrap().contains(&cell)
     }
 
+    /// cladefs: the cells this host already knows are shredded ([`CachingKms::forget`]).
+    #[cfg(madsim)]
+    pub fn shredded_cells(&self) -> BTreeSet<CellId> {
+        self.shredded.lock().unwrap().clone()
+    }
+
     /// Snapshots both the control-API revocation epoch (`told_epochs`) and every per-KMS
     /// revocation epoch (`by_epochs`) for `tenant`: what an open (`keys::ring`), which takes its
     /// keys over awaits, compares as it ends so neither a control-API `forget` (board 14810) nor a

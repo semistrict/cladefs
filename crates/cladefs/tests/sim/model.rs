@@ -288,6 +288,11 @@ pub struct CellModel {
     pub capacity_told: bool,
     /// True if the cell was shredded (cryptographically erased; reads must fail).
     pub shredded: bool,
+    /// The host that acknowledged `ShredCell` (so its local KMS already forgot the cell).
+    pub shredded_by: Option<u8>,
+    /// True if a `ShredCell` call returned an error (not `EBUSY`) where `keys::shred` may have
+    /// landed on the bucket while `events::publish` did not complete.
+    pub shred_unsure: bool,
     /// The hosts whose copy of the cell is a public base, or may be: a file of each copy's own says
     /// so, which a copy the cell left keeps until it is dropped, and has when the cell is placed on
     /// it again (board 19988). [`Self::public`] is its owner's.
@@ -392,6 +397,8 @@ impl CellModel {
             lost: false,
             capacity_told: true,
             shredded: false,
+            shredded_by: None,
+            shred_unsure: false,
             public_on: BTreeMap::new(),
             guest_open: false,
             durable: BTreeMap::new(),

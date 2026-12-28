@@ -3030,3 +3030,34 @@ async fn a_host_drains_once_a_vm_with_cells_of_both_kinds_has_moved() {
     disk.check(&nodes[1]).await;
     fork.check(&nodes[1]).await;
 }
+
+/// A persistent cell moves to its target and is shredded there, still in its directory on the
+/// target: a late `AbortCellHandover` of that plan asked of the target must return `EEXIST` (the
+/// cell left its source), not `Ok(())`.
+#[madsim::test]
+async fn a_late_abort_on_the_target_after_shred_says_the_cell_left() {
+    use cladefs::cladefsd::control::proto::{AbortCellHandoverRequest, ShredCellRequest};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let (plan, cell) = written_plan(&nodes, &mgr, false, FsyncLevel::Ordered).await;
+    let id = cell.id();
+    mgr.spawn(async move {
+        let offered = start(plan.clone()).await;
+        receive_cell(offered).await.unwrap();
+        connect(2)
+            .await
+            .shred_cell(ShredCellRequest { tenant: id.tenant, cell: id.id })
+            .await
+            .expect("shredding the moved cell on its target");
+        let err = connect(2)
+            .await
+            .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan) })
+            .await
+            .expect_err("late abort on target after shred must report EEXIST");
+        assert!(err.message().contains("EEXIST"), "expected EEXIST, got: {err}");
+    })
+    .await
+    .unwrap();
+}
