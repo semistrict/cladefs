@@ -232,7 +232,8 @@ pub use dir::{
 /// cladefs: where a cell is: its tenant's cell, and its ID there (TASK-364).
 pub use extent_frame::segment::CellId;
 pub use framed::{
-    Aligned, Located, MAX_FRAMED_BYTES, Packed, Unpacked, read_object, read_whole, unpacks,
+    Aligned, Located, MAX_FRAMED_BYTES, Packed, Unpacked, evict_scratch_to, read_object,
+    read_whole, scratch_bytes, unpacks,
 };
 pub use framing::{
     buffers_bytes as framing_buffers_bytes, buffers_in_use_bytes as framing_buffers_in_use_bytes,
@@ -262,6 +263,7 @@ pub use layout::{
 };
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};
+pub use pool::set_idle_thread_hook;
 pub use raw::{RawFile, SECTOR};
 pub use segments::{
     Unsectored, commits_spanning_segments, framing_reads, segment_closes, segments_framed_in_place,

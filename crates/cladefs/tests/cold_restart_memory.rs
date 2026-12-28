@@ -147,11 +147,12 @@ struct Peaks {
 }
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
-const CACHES: [&str; 10] = [
+const CACHES: [&str; 11] = [
     "slabs",
     "pages",
     "held-parts",
     "framing-kept",
+    "io-spares",
     "recent",
     "tails",
     "decoded-kept",

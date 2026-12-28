@@ -65,11 +65,12 @@ const UPLOAD_OVERHEAD: u64 = 3 * MIB;
 const PROCESS_RSS_HEADROOM: u64 = 128 * MIB;
 
 /// Holders on the `memory:` / `sustained:` lines governed under the cache allowance.
-const CACHES: [&str; 10] = [
+const CACHES: [&str; 11] = [
     "slabs",
     "pages",
     "held-parts",
     "framing-kept",
+    "io-spares",
     "recent",
     "tails",
     "decoded-kept",

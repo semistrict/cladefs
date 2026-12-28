@@ -27,6 +27,8 @@ use std::ops::Range;
 #[cfg(not(madsim))]
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The block that direct I/O moves, and aligns memory to: the largest a host's disks have.
 pub const DIRECT_BLOCK: u64 = 4096;
@@ -108,41 +110,143 @@ impl Drop for Aligned {
     }
 }
 
-/// The most a thread keeps of a [`Buffer`] it let go, for its next: a 1 MiB part (or write-back's
-/// `CHUNK`) plus up to two rounding blocks so an unaligned 1 MiB direct read/write reuses its
-/// thread-local bounce buffer instead of allocating and zeroing 1 MiB + 4 KiB per part (board 2530
-/// / TASK-567). More is allocated for one that needs it, and freed with it, so that what a thread
-/// keeps, outside every budget, stays this small.
+/// The most of a single [`Buffer`] kept in the shared spare pool: a 1 MiB part (or write-back's
+/// `CHUNK`) plus up to two rounding blocks so an unaligned 1 MiB direct read/write reuses a spare
+/// bounce buffer instead of allocating and zeroing 1 MiB + 4 KiB per part (board 2530 / TASK-567).
 const SPARE_MOST: usize = (1 << 20) + 2 * (DIRECT_BLOCK as usize);
 
-thread_local! {
-    /// The memory of the last [`Buffer`] the thread let go, if no more than [`SPARE_MOST`].
-    // Per thread, a spare buffer's memory: no host's state, whichever host's thread reuses it.
-    static SPARE: std::cell::Cell<Option<Aligned>> = const { std::cell::Cell::new(None) };
+/// Default total byte ceiling of idle direct-I/O bounce buffers kept across all threads. Keeping
+/// spares in a bounded process-wide pool rather than per-thread storage prevents hundreds of
+/// daemon worker threads from each pinning 1 MiB+ of ungoverned memory.
+const DEFAULT_SPARE_CAP: u64 = 16 << 20;
+const MAX_SPARE_COUNT: usize = 32;
+
+/// Small-buffer boundary: writes of `<= SMALL_DIRECT` bytes avoid borrowing a 1 MiB write-back
+/// buffer when a much smaller spare fits, keeping large spares available for large direct writes.
+const SMALL_DIRECT: usize = 64 << 10;
+
+struct DirectPool {
+    kept: Mutex<Vec<Aligned>>,
+    bytes: AtomicU64,
+    cap: AtomicU64,
+}
+
+impl DirectPool {
+    const fn new() -> Self {
+        Self {
+            kept: Mutex::new(Vec::new()),
+            bytes: AtomicU64::new(0),
+            cap: AtomicU64::new(DEFAULT_SPARE_CAP),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    fn take(&self, blocks: u64) -> Aligned {
+        let need = (blocks.max(1) * DIRECT_BLOCK) as usize;
+        let max_fit = if need <= SMALL_DIRECT {
+            need.saturating_mul(2).max(SMALL_DIRECT)
+        } else {
+            usize::MAX
+        };
+        let popped = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let best = kept
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| buf.len >= need && buf.len <= max_fit)
+                .min_by_key(|(_, buf)| buf.len)
+                .map(|(i, _)| i);
+            best.map(|i| {
+                let buf = kept.swap_remove(i);
+                self.bytes.fetch_sub(buf.len as u64, Ordering::AcqRel);
+                buf
+            })
+        };
+        popped.unwrap_or_else(|| Aligned::zeroed(blocks))
+    }
+
+    fn give(&self, aligned: Aligned) {
+        let len = aligned.len;
+        if len > SPARE_MOST {
+            return;
+        }
+        let cap = self.cap.load(Ordering::Acquire);
+        if cap == 0 || (len as u64) > cap {
+            return;
+        }
+        let excess = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            // Reload `cap` under lock so a concurrent `evict_to` lowering `cap` cannot race.
+            let cap = self.cap.load(Ordering::Acquire);
+            let cur = self.bytes.load(Ordering::Acquire);
+            if cap > 0 && kept.len() < MAX_SPARE_COUNT && cur.saturating_add(len as u64) <= cap {
+                kept.push(aligned);
+                self.bytes.fetch_add(len as u64, Ordering::AcqRel);
+                None
+            } else {
+                Some(aligned)
+            }
+        };
+        drop(excess);
+    }
+
+    fn evict_to(&self, target: u64) -> u64 {
+        let cap = target.min(DEFAULT_SPARE_CAP);
+        let prev = self.cap.swap(cap, Ordering::AcqRel);
+        if cap >= prev && self.bytes.load(Ordering::Acquire) <= cap {
+            return 0;
+        }
+        let mut dropped = Vec::new();
+        let freed = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total: u64 = kept.iter().map(|b| b.len as u64).sum();
+            let before = total;
+            while total > cap {
+                let Some(buf) = kept.pop() else { break };
+                total = total.saturating_sub(buf.len as u64);
+                dropped.push(buf);
+            }
+            self.bytes.store(total, Ordering::Release);
+            before.saturating_sub(total)
+        };
+        drop(dropped);
+        freed
+    }
+}
+
+// The process's pool of spare direct-I/O bounce buffers: what it holds is no host's.
+static SPARES: DirectPool = DirectPool::new();
+
+/// Bytes currently held in the process-wide pool of spare direct-I/O bounce buffers.
+pub fn spare_bytes() -> u64 {
+    SPARES.bytes()
+}
+
+/// Lowers (or raises up to the default cap) the byte ceiling of idle direct-I/O bounce buffers
+/// and frees any excess buffers immediately, returning bytes freed.
+pub fn evict_spares_to(target: u64) -> u64 {
+    SPARES.evict_to(target)
 }
 
 /// cladefs: `len` bytes aligned to [`DIRECT_BLOCK`], what direct I/O reads into and writes from as
-/// they are: the thread's spare memory if it is large enough, which held what the last held, or
-/// memory allocated zeroed. Each write-back, read and write here used to allocate a zeroed buffer
-/// of its own: on Linux a MiB of fresh pages each, faulted in, zeroed and freed again, a quarter of
-/// the time of a cell's writes (TASK-433.8).
+/// they are: a spare buffer from the bounded process pool if one fits, which held what its last
+/// user held, or memory allocated zeroed. Each write-back, read and write here used to allocate a
+/// zeroed buffer of its own: on Linux a MiB of fresh pages each, faulted in, zeroed and freed
+/// again, a quarter of the time of a cell's writes (TASK-433.8).
 pub struct Buffer {
     aligned: Option<Aligned>,
     len: usize,
 }
 
 impl Buffer {
-    /// `len` bytes, aligned to [`DIRECT_BLOCK`]: what they hold is unspecified, zeros or what the
-    /// thread's last buffer held.
+    /// `len` bytes, aligned to [`DIRECT_BLOCK`]: what they hold is unspecified, zeros or what a
+    /// previous buffer held.
     pub fn new(len: usize) -> Self {
         let blocks = (len as u64).div_ceil(DIRECT_BLOCK).max(1);
-        let aligned = match SPARE.take() {
-            Some(spare) if spare.len as u64 >= blocks * DIRECT_BLOCK => spare,
-            spare => {
-                SPARE.set(spare);
-                Aligned::zeroed(blocks)
-            }
-        };
+        let aligned = SPARES.take(blocks);
         Self { aligned: Some(aligned), len }
     }
 
@@ -162,19 +266,11 @@ impl Buffer {
     }
 }
 
-/// Its memory is the thread's spare, if it is no more than [`SPARE_MOST`] and larger than the
-/// spare there.
+/// Returns its memory to the bounded spare pool if within [`SPARE_MOST`] and the current cap.
 impl Drop for Buffer {
     fn drop(&mut self) {
         let Some(aligned) = self.aligned.take() else { return };
-        if aligned.len > SPARE_MOST {
-            return;
-        }
-        let kept = match SPARE.take() {
-            Some(kept) if kept.len >= aligned.len => kept,
-            _ => aligned,
-        };
-        SPARE.set(Some(kept));
+        SPARES.give(aligned);
     }
 }
 
@@ -538,5 +634,44 @@ pub mod aio {
             None => read_fully(file, &mut buf.bytes_mut()[place], at).await?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_pool_bounds_retention_and_evicts_to_cap() {
+        let pool = DirectPool::new();
+        let blocks = (1 << 20) / DIRECT_BLOCK; // 1 MiB
+        let bufs: Vec<_> = (0..20).map(|_| pool.take(blocks)).collect();
+        for buf in bufs {
+            pool.give(buf);
+        }
+        assert!(
+            pool.bytes() <= DEFAULT_SPARE_CAP,
+            "direct pool retained {} bytes past {DEFAULT_SPARE_CAP} cap",
+            pool.bytes()
+        );
+        assert!(pool.bytes() >= 1 << 20, "expected retained spares before eviction");
+
+        // Lowering cap to 0 frees all kept buffers and blocks subsequent returns.
+        let freed = pool.evict_to(0);
+        assert!(freed >= 1 << 20);
+        assert_eq!(pool.bytes(), 0);
+        let extra = pool.take(blocks);
+        pool.give(extra);
+        assert_eq!(pool.bytes(), 0, "pool must not refill while cap is 0");
+
+        // Small writes should not steal a 1 MiB buffer when a small buffer can be allocated.
+        pool.evict_to(DEFAULT_SPARE_CAP);
+        pool.give(Aligned::zeroed(blocks));
+        let large_bytes = pool.bytes();
+        let small = pool.take(1);
+        assert_eq!(small.len, DIRECT_BLOCK as usize);
+        assert_eq!(pool.bytes(), large_bytes, "4 KiB take must leave 1 MiB spare intact");
+        pool.give(small);
+        assert_eq!(pool.bytes(), large_bytes + DIRECT_BLOCK);
     }
 }

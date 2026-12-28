@@ -47,6 +47,9 @@ pub(super) struct State {
     /// sustained `IdleOnly` pressure does not rescan every cached extent every 100 ms when no
     /// idle extents remain.
     idle_empty: Mutex<Option<(std::time::Instant, u64, u64)>>,
+    /// Timestamp of the last forced allocator collection/trim during governor sweeps so we return
+    /// abandoned/arena pages promptly without locking allocator arenas on every 100 ms tick.
+    last_allocator_collect: Mutex<Option<std::time::Instant>>,
 }
 
 impl State {
@@ -72,6 +75,7 @@ impl State {
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             disk_commits,
             idle_empty: Mutex::new(None),
+            last_allocator_collect: Mutex::new(None),
         }
     }
 
@@ -316,6 +320,8 @@ pub(super) struct Held {
     /// The framings' buffers, those of framings under way and those kept for the next.
     pub framing_in_use: u64,
     pub framing_kept: u64,
+    /// Shared spare direct-I/O bounce buffers and aligned read/write scratch buffers.
+    pub io_spares: u64,
     /// The fetchers' recent parts and objects' tails.
     pub recent: u64,
     pub tails: u64,
@@ -347,6 +353,7 @@ impl Held {
             held_parts: held_parts_on(daemon).bytes(),
             framing_in_use: local_cell::framing_buffers_in_use_bytes(),
             framing_kept: local_cell::framing_buffers_bytes(),
+            io_spares: bucket_cell::direct::spare_bytes() + local_cell::scratch_bytes(),
             recent: fetch.recent_bytes(),
             tails: fetch.tails_bytes(),
             decoded_kept: cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host),
@@ -366,6 +373,7 @@ impl Held {
             + self.pages
             + self.held_parts
             + self.framing_kept
+            + self.io_spares
             + self.recent
             + self.tails
             + self.decoded_kept
@@ -380,8 +388,8 @@ impl std::fmt::Display for Held {
         write!(
             f,
             "slabs={} pages={} pages-dirty={} pages-spare={} held-parts={} framing-in-use={} \
-             framing-kept={} recent={} tails={} decoded-kept={} versions={} disk-commits={} \
-             block-buffers={} uploads={} in-flight={} extents={}",
+             framing-kept={} io-spares={} recent={} tails={} decoded-kept={} versions={} \
+             disk-commits={} block-buffers={} uploads={} in-flight={} extents={}",
             self.slabs,
             self.pages,
             self.pages_dirty,
@@ -389,6 +397,7 @@ impl std::fmt::Display for Held {
             self.held_parts,
             self.framing_in_use,
             self.framing_kept,
+            self.io_spares,
             self.recent,
             self.tails,
             self.decoded_kept,
@@ -494,9 +503,17 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> Pinned {
     // returned buffers and zstd contexts cannot refill past `room` between governor ticks.
     local_cell::evict_framing_buffers_to(room);
     let room = room.saturating_sub(local_cell::framing_buffers_bytes());
+    // Trim shared direct-I/O bounce buffers and aligned read/write scratch buffers within room.
+    let direct_target = room.min(commit_limit);
+    bucket_cell::direct::evict_spares_to(direct_target);
+    let room = room.saturating_sub(bucket_cell::direct::spare_bytes());
+    let scratch_target = room.min(commit_limit);
+    local_cell::evict_scratch_to(scratch_target);
+    let room = room.saturating_sub(local_cell::scratch_bytes());
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }
+    collect_allocator_throttled(daemon);
     Pinned {
         held: disk_and_block
             .saturating_add(parts.bytes())
@@ -1284,7 +1301,9 @@ pub fn return_large_allocations() {
     {
         // mimalloc's arena slice granularity is 64 KiB and `arena.c` checks
         // `slice_count <= arena_max_object_size / 64 KiB`, so 960 KiB sends >= 1 MiB allocations
-        // directly to OS mmap/munmap.
+        // directly to OS mmap/munmap. Set `arena_purge_mult = 1` (10 ms instead of 40 ms) and
+        // `arena_purge_immediate_size = 64` KiB so freed multi-page slices purge promptly instead
+        // of accumulating committed RSS across long bursts.
         const ARENA_SLICE_KIB: usize = 64;
         const MAX_ARENA_OBJECT_KIB: std::ffi::c_long =
             ((MMAP_THRESHOLD >> 10) - ARENA_SLICE_KIB) as std::ffi::c_long;
@@ -1296,8 +1315,58 @@ pub fn return_large_allocations() {
                 MAX_ARENA_OBJECT_KIB,
             );
             libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, 10);
+            libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_arena_purge_mult, 1);
+            libmimalloc_sys::mi_option_set(
+                libmimalloc_sys::mi_option_arena_purge_immediate_size,
+                ARENA_SLICE_KIB as std::ffi::c_long,
+            );
         }
     }
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    local_cell::set_idle_thread_hook(collect_thread_heap);
+}
+
+/// Returns freed pages from the calling thread's heap and shared arenas to the OS (`mi_collect`
+/// on musl, `malloc_trim` on glibc). Mimalloc's `mi_collect` only visits the calling thread's
+/// `theap` plus shared arenas, so long-lived idle worker pools invoke this once after going idle.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) fn collect_thread_heap() {
+    #[cfg(target_env = "musl")]
+    // SAFETY: `mi_collect(true)` is thread-safe and reclaims unused pages for the calling thread
+    // and shared arenas.
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free heap pages to the OS.
+    unsafe {
+        let _ = libc::malloc_trim(0); // Return value only reports whether any memory was released.
+    }
+}
+
+/// Periodically forces allocator arena purging during governor sweeps (at most once every 2 s) so
+/// abandoned pages from exited threads and delayed arena purges return promptly to the OS.
+fn collect_allocator_throttled(daemon: &Daemon) {
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        let now = std::time::Instant::now();
+        let should_collect = {
+            let mut last =
+                daemon.memory.last_allocator_collect.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|prev| now.saturating_duration_since(prev) >= INTERVAL) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_collect {
+            collect_thread_heap();
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(madsim))))]
+    let _ = daemon;
 }
 
 /// cladefs: has the process hold in transparent huge pages only what it asks to hold in them, the

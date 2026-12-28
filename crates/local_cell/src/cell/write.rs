@@ -495,34 +495,12 @@ impl<D: Dir> LocalCell<D> {
         need: usize,
         run: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        thread_local! {
-            // Per thread: a spare buffer, zeroed whenever its cell changes; no host's state.
-            static WRITE_SCRATCH: std::cell::RefCell<(Option<u64>, Aligned)> =
-                const { std::cell::RefCell::new((None, Aligned::empty())) };
-        }
         const MAX_SCRATCH_CAP: usize = (2 << 20) + crate::framed::ALIGNMENT;
         let cell_id = self.cell.id;
-        WRITE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut entry) => {
-                let (last_cell, aligned) = &mut *entry;
-                // Zero the entire backing buffer whenever switching cells (before any resize
-                // that might shift `align_offset`) so no `fill` callback can ever inspect
-                // bytes left behind by a different cell on the same thread (reviews 299, 302).
-                if *last_cell != Some(cell_id) {
-                    aligned.clear();
-                    *last_cell = Some(cell_id);
-                }
-                aligned.ensure_capacity(need);
-                let res = run(&mut aligned.as_mut_slice()[..need]);
-                aligned.shrink_if_over(MAX_SCRATCH_CAP);
-                res
-            }
-            // Borrowed already, by a write within this one's: a buffer of its own.
-            Err(_) => {
-                let mut aligned = Aligned::new(need);
-                run(aligned.as_mut_slice())
-            }
-        })
+        let mut aligned = crate::framed::take_write_scratch(cell_id, need);
+        let res = run(&mut aligned.as_mut_slice()[..need]);
+        crate::framed::give_write_scratch(cell_id, aligned, MAX_SCRATCH_CAP);
+        res
     }
 
     pub async fn write_with(

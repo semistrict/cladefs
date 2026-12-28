@@ -1880,35 +1880,22 @@ impl<D: Dir> LocalCell<D> {
                     const MAX_READ_SCRATCH: usize = 256 << 10;
                     if len > MAX_READ_SCRATCH {
                         // Oversized direct read: use a scoped allocation so an `EIO` or panic
-                        // never retains a multi-megabyte buffer in thread-local storage
+                        // never retains a multi-megabyte buffer in the scratch pool
                         // (review 1031 #5657).
                         let mut data = Aligned::new(len);
                         file.read_at(data.as_mut_slice(), *offset)?;
                         out.copy_from_slice(data.as_slice());
                     } else {
-                        thread_local! {
-                            // Per thread: a bounded spare direct-I/O read scratch buffer; no host's
-                            // state (`file.read_at` overwrites `dst[..len]` completely on `Ok(())`,
-                            // review 992 #5569).
-                            static READ_SCRATCH: std::cell::RefCell<Aligned> =
-                                const { std::cell::RefCell::new(Aligned::empty()) };
+                        let mut aligned = crate::framed::take_read_scratch(len);
+                        let res = file.read_at(&mut aligned.as_mut_slice()[..len], *offset);
+                        if res.is_ok() {
+                            out.copy_from_slice(&aligned.as_slice()[..len]);
                         }
-                        READ_SCRATCH.with(|slot| match slot.try_borrow_mut() {
-                            Ok(mut aligned) => {
-                                aligned.ensure_capacity_exact(len);
-                                let dst = &mut aligned.as_mut_slice()[..len];
-                                file.read_at(dst, *offset)?;
-                                out.copy_from_slice(dst);
-                                Ok::<(), Error>(())
-                            }
-                            // Borrowed already, by a nested read on this thread: a buffer of its own.
-                            Err(_) => {
-                                let mut data = Aligned::new(len);
-                                file.read_at(data.as_mut_slice(), *offset)?;
-                                out.copy_from_slice(data.as_slice());
-                                Ok(())
-                            }
-                        })?;
+                        crate::framed::give_read_scratch(
+                            aligned,
+                            MAX_READ_SCRATCH + crate::framed::ALIGNMENT,
+                        );
+                        res?;
                     }
                 }
                 Located::Packed { part, skip, .. } => {
