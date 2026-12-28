@@ -169,7 +169,7 @@ mod host {
     fn window() -> anyhow::Result<u64> {
         match std::env::var("CLADEFS_PGBENCH_WINDOW_MIB") {
             Ok(mib) => Ok(mib.parse::<u64>()? << 20),
-            Err(_) => crate::common::dax_window(crate::common::Window::Large),
+            Err(_) => crate::common::dax_window(),
         }
     }
 

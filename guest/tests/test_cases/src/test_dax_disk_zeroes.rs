@@ -14,7 +14,7 @@
 //! 2. `grow`: makes a small ext4 in another part of the disk, mounts it, grows it to eight times
 //!    its size, waits until ext4's kernel thread has zeroed every new group's inode table, syncs, and
 //!    resets the VM. The daemon's disks have then committed little: those tables alone, written,
-//!    would be [`GROWN_TABLES`].
+//!    would be `GROWN_TABLES`.
 //! 3. `check`: reads the first part again as the model says; replays the ext4's journal, checks it
 //!    with e2fsck, and finds its size the grown one.
 //!
@@ -30,6 +30,7 @@ pub enum TestDaxDiskZeroes {
 }
 
 const MIB: u64 = 1 << 20;
+#[cfg(feature = "host")]
 const WINDOW: u64 = 64 << 30;
 const ROLE: &str = "CLADEFS_DAX_DISK_ZEROES_ROLE";
 
@@ -38,8 +39,10 @@ const FS_MADE: u64 = 4 << 30;
 const FS_GROWN: u64 = 32 << 30;
 const GROUP: u64 = 128 * MIB;
 /// The inode tables of the groups the growth adds: 2 MiB for each.
+#[cfg(feature = "host")]
 const GROWN_TABLES: u64 = (FS_GROWN - FS_MADE) / GROUP * 2 * MIB;
 /// The part of the disk `raw` works on, past the ext4's.
+#[cfg(feature = "guest")]
 const PART: u64 = FS_GROWN + 3 * MIB;
 const PART_LEN: u64 = 128 * MIB;
 

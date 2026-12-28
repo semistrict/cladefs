@@ -456,8 +456,7 @@ impl Daemon {
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
             cells::making_managed_cell(&daemon, &disk, (tenant, None), async |path, id| {
-                let new =
-                    cells::New { capacity, kind, of: CellOf::Minted(id), ephemeral: false };
+                let new = cells::New { capacity, kind, of: CellOf::Minted(id), ephemeral: false };
                 let arena = arena_of(&daemon, tenant)?;
                 embed(&daemon, &path, Some(new), arena, false).await
             })

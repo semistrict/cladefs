@@ -221,7 +221,8 @@ impl State {
         }
         let (version, payload) = bytes.split_first_chunk::<4>().ok_or(DecodeError::Truncated)?;
         FORMAT.check(u32::from_le_bytes(*version))?;
-        let Fields(state) = bincode_options().deserialize(payload)?;
+        let Fields(state) =
+            bincode_options().with_limit(payload.len() as u64).deserialize(payload)?;
         Ok(state)
     }
 }
@@ -757,5 +758,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decode_rejects_crafted_huge_string_length_prefix_without_allocating() {
+        // Version + huge u64 String length for `config.id` inside a 12-byte buffer (board 19107).
+        let mut bytes = FORMAT.current.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        assert!(matches!(State::decode(&bytes), Err(DecodeError::Decode(_))));
     }
 }

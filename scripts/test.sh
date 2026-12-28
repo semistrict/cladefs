@@ -113,11 +113,13 @@ if part clippy; then
     if [[ $clippy_part == all ]]; then
         (
             cd "$root"
-            bazel build --keep_going --config=rustfmt //crates/...
+            bazel build --keep_going --config=rustfmt //crates/... //guest/tests/...
+            # The VM tests (guest/tests) too: they build against the daemon's crates, so a change to
+            # those alone breaks them, and no other job of its pull request builds them (board 17507).
             # cladefs's own crates plus shuttle/loom targets in one --config=clippy-cladefs build
             # so Bazel reuses one Skyframe analysis pass and shared .rmeta artifacts (board 8607).
             bazel build --keep_going --config=clippy-cladefs -- \
-                //crates/... \
+                //crates/... //guest/tests/... \
                 "${shuttle_loom_targets[@]}" \
                 -//crates/libmachine/... -//crates/libmachine_agent/... \
                 -//crates/libmachine_firecracker/... -//crates/machine_net/... -//crates/machined/...
@@ -133,9 +135,9 @@ if part clippy; then
     elif [[ $clippy_part == core ]]; then
         (
             cd "$root"
-            bazel build --keep_going --config=rustfmt //crates/...
+            bazel build --keep_going --config=rustfmt //crates/... //guest/tests/...
             bazel build --keep_going --config=clippy-cladefs -- \
-                //crates/... \
+                //crates/... //guest/tests/... \
                 -//crates/libmachine/... -//crates/libmachine_agent/... \
                 -//crates/libmachine_firecracker/... -//crates/machine_net/... -//crates/machined/...
         )

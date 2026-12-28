@@ -556,7 +556,7 @@ impl DiskPool {
         let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
         host_fs::aio::create_dir_all_durably(&dir).await.map_err(|err| {
             log::warn!("cladefsd: creating tenant dir {}: {err}", dir.display());
-            Errno::EIO
+            io_errno(&err)
         })?;
         Ok(dir)
     }
@@ -566,16 +566,26 @@ impl DiskPool {
     /// re-granting remains idempotent.
     pub(crate) async fn ensure_tenant_dirs(&self, tenant: u64) -> Result<Vec<PathBuf>, Errno> {
         let mut dirs = Vec::with_capacity(self.disks.len());
+        let mut first_err: Option<Errno> = None;
         for disk in &self.disks {
             let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
-            if host_fs::aio::is_dir(&dir).await.is_ok_and(|dir| dir) {
-                dirs.push(dir);
-            } else if let Ok(created) = Self::ensure_tenant_dir(disk, tenant).await {
-                dirs.push(created);
+            match host_fs::aio::is_dir(&dir).await {
+                Ok(true) => dirs.push(dir),
+                Ok(false) => match Self::ensure_tenant_dir(disk, tenant).await {
+                    Ok(created) => dirs.push(created),
+                    Err(errno) => {
+                        first_err.get_or_insert(errno);
+                    }
+                },
+                Err(err) => {
+                    let errno = io_errno(&err);
+                    log::warn!("cladefsd: checking tenant dir {}: {err}", dir.display());
+                    first_err.get_or_insert(errno);
+                }
             }
         }
         if dirs.is_empty() {
-            return Err(Errno::ENOSPC);
+            return Err(first_err.unwrap_or(Errno::ENOSPC));
         }
         Ok(dirs)
     }
@@ -640,7 +650,7 @@ impl DiskPool {
     }
 
     /// Whether `cell` currently holds an active in-flight reservation in this pool.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
         self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&cell)
     }
@@ -1019,6 +1029,38 @@ async fn kept_in(path: &Path) -> std::io::Result<Option<(CopyState, Option<Lefto
     Ok((described || deleting || unmade).then_some((state, left)))
 }
 
+/// Maps a host filesystem `io::Error` to its Linux [`Errno`], preserving transient disk errors
+/// instead of collapsing them into `EIO` or `ENOSPC` (board 19109).
+fn io_errno(err: &std::io::Error) -> Errno {
+    if let Some(raw) = err.raw_os_error() {
+        return match raw {
+            libc::ENOSPC | libc::EDQUOT => Errno::ENOSPC,
+            libc::EROFS => Errno::EROFS,
+            libc::EACCES => Errno::EACCES,
+            libc::EPERM => Errno::EPERM,
+            libc::EMFILE => Errno::EMFILE,
+            libc::ENFILE => Errno::ENFILE,
+            libc::ENOTDIR => Errno::ENOTDIR,
+            libc::ENOENT => Errno::ENOENT,
+            libc::EEXIST => Errno::EEXIST,
+            libc::EINVAL => Errno::EINVAL,
+            libc::EBUSY => Errno::EBUSY,
+            libc::EIO => Errno::EIO,
+            _ => Errno::EIO,
+        };
+    }
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+        std::io::ErrorKind::ReadOnlyFilesystem => Errno::EROFS,
+        std::io::ErrorKind::StorageFull => Errno::ENOSPC,
+        std::io::ErrorKind::NotADirectory => Errno::ENOTDIR,
+        std::io::ErrorKind::NotFound => Errno::ENOENT,
+        std::io::ErrorKind::AlreadyExists => Errno::EEXIST,
+        std::io::ErrorKind::InvalidInput => Errno::EINVAL,
+        _ => Errno::EIO,
+    }
+}
+
 #[cfg(all(test, not(madsim)))]
 mod tests {
     use super::*;
@@ -1044,5 +1086,46 @@ mod tests {
         pool.forget(cell, &path);
         let found = pool.find_with(cell, async |_: &Path| Ok(false)).await;
         assert_eq!(found, Ok(Found::Nowhere));
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod ensure_tenant_dirs_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ensure_tenant_dirs_preserves_filesystem_errno_instead_of_enospc() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_root = dir.path().join("disk0");
+        let host = Arc::new(bucket_cell::Host::new());
+        let entry = DiskEntryConfig {
+            id: Some("d0".into()),
+            path: disk_root.clone(),
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_core::config::PlacementSpec::ReadWrite,
+        };
+        let pool =
+            DiskPool::open(&host, &[entry], &DiskDefaultsConfig::default(), false).await.unwrap();
+
+        // Place a regular file where the tenant directory belongs so `create_dir_all_durably`
+        // fails with EEXIST / ENOTDIR rather than ENOSPC (board 19109).
+        let tenant = 42u64;
+        let blocking_file =
+            disk_root.join(CELLS_SUBDIR).join(base32_id::Padded(tenant).to_string());
+        std::fs::write(&blocking_file, b"not a dir").unwrap();
+
+        let err = pool.ensure_tenant_dirs(tenant).await.expect_err("file blocking tenant dir");
+        assert_ne!(err, Errno::ENOSPC, "must preserve real filesystem errno, not fabricate ENOSPC");
+        assert!(
+            err == Errno::EEXIST || err == Errno::ENOTDIR,
+            "unexpected errno for blocking file: {err:?}"
+        );
+
+        assert_eq!(io_errno(&std::io::Error::from_raw_os_error(libc::EIO)), Errno::EIO);
+        assert_eq!(io_errno(&std::io::Error::from_raw_os_error(libc::EROFS)), Errno::EROFS);
+        assert_eq!(io_errno(&std::io::Error::from_raw_os_error(libc::EACCES)), Errno::EACCES);
     }
 }

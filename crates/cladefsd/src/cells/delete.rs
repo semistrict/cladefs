@@ -573,7 +573,8 @@ pub(super) async fn delete_alone(
     let _guards = (taking, held);
     // Offered to another host, whose move may land yet, or never: this may be all there is of its
     // last commits. What ends its branch too ends the offer with it.
-    if !delete_bucket && !is_ephemeral
+    if !delete_bucket
+        && !is_ephemeral
         && let Err(errno) = crate::copies::refuse_offered(daemon, &path)
     {
         return failed(errno.into());

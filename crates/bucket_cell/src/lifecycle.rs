@@ -303,7 +303,7 @@ mod full_ops {
     impl OnHost {
         /// Whether `head` has its cell here: not in another directory of this host's, which one
         /// that handed it over and got it back has too.
-        fn has(self, head: &Head) -> bool {
+        pub(super) fn has(self, head: &Head) -> bool {
             head.copy == Some(self.copy) && head.ephemeral_owner == Some(self.incarnation)
         }
     }

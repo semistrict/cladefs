@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::alloc::HeapGuard;
@@ -66,6 +68,9 @@ pub struct FuzzConfig {
     pub record_layout: Option<RecordLayout>,
     /// SanCov edge bucketing mode (`Afl` for stateless parsers, `Presence` for stateful simulators).
     pub edge_buckets: EdgeBuckets,
+    /// Optional cooperative stop flag checked before each iteration so tests can exit as soon as
+    /// a target condition is reached instead of burning the full budget (board 17955).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl FuzzConfig {
@@ -119,6 +124,7 @@ impl FuzzConfig {
             max_state_features: 1 << 16,
             record_layout: None,
             edge_buckets: EdgeBuckets::Afl,
+            stop: None,
         }
     }
 
@@ -173,6 +179,12 @@ impl FuzzConfig {
         if env_u64("CLADEFS_FUZZ_INPUT_SECS").is_none() {
             self.input_timeout = timeout;
         }
+        self
+    }
+
+    /// Sets an optional cooperative stop flag checked before each iteration (board 17955).
+    pub fn stop_when(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -552,6 +564,9 @@ where
     let mut last_new_at = executions;
 
     loop {
+        if config.stop.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
         if let Some(limit) = config.max_iters
             && executions >= limit
         {

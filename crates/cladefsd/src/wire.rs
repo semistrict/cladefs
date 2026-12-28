@@ -540,6 +540,11 @@ impl AsyncReceiver {
         if header.len > MAX_FRAME_PAYLOAD {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a message too large"));
         }
+        let carried = header.fds as usize;
+        if carried > MAX_FDS || fds.len() != carried {
+            let what = format!("a message of {carried} descriptors, {} received", fds.len());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+        }
         let admitted = admit(&header).await?;
         let deadline = tokio::time::Instant::now() + STALL + transfer_time(header.len);
         let mut payload = vec![0; header.len as usize];
@@ -570,5 +575,40 @@ impl AsyncReceiver {
     /// them, if `with_fds`.
     async fn read(&self, bytes: &mut [u8], with_fds: bool) -> io::Result<(usize, Vec<OwnedFd>)> {
         self.0.read(bytes, with_fds).await
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn async_receiver_rejects_unsolicited_fds_before_admit() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let mut pipe = [0 as libc::c_int; 2];
+        // SAFETY: `pipe` holds two raw fd slots.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` created both descriptors.
+        let (r, _w) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
+
+        // Header declares 0 FDs, but sender attaches 1 unsolicited FD (board 19203).
+        let header = Header { id: 1, kind: 1, fds: 0, len: 0, ..Header::default() };
+        scm::send(&tx, &[header.as_bytes()], &[r.as_fd()], false).unwrap();
+        drop(r);
+
+        let mut receiver = AsyncReceiver::new(rx).unwrap();
+        let admitted = AtomicBool::new(false);
+        let err = receiver
+            .receive(|_| {
+                admitted.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await
+            .map(|_| ())
+            .expect_err("unsolicited FD must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!admitted.load(Ordering::SeqCst), "admit must not run on FD count mismatch");
     }
 }

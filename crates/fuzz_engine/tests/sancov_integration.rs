@@ -4,7 +4,8 @@
 
 //! Proves that `--config=fuzz` wires LLVM SanCov 8-bit edge counters and CmpLog solving end-to-end.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 #[global_allocator]
@@ -13,9 +14,14 @@ static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 #[test]
 fn sancov_and_cmplog_solve_nested_magic_puzzle() {
     let best_stage = AtomicU8::new(0);
+    let solved = Arc::new(AtomicBool::new(false));
     let mut cfg = fuzz_engine::FuzzConfig::new("sancov_puzzle")
         .max_len(64)
-        .max_duration(Duration::from_secs(2))
+        // Bound by a fixed execution budget with a generous wall-clock backstop and exit as soon
+        // as all 4 comparisons are solved so a loaded CI node does not flake at 2 s (board 17955).
+        .max_iters(Some(250_000))
+        .max_duration(Duration::from_secs(30))
+        .stop_when(Arc::clone(&solved))
         .seed_bytes(vec![0u8; 16]);
     // From nothing, whatever corpus Hunt keeps (CLADEFS_FUZZ_CORPUS_DIR): a corpus holding the
     // puzzle's answer would pass this with SanCov's or CmpLog's wiring broken (review 1167).
@@ -24,6 +30,9 @@ fn sancov_and_cmplog_solve_nested_magic_puzzle() {
     let stats = fuzz_engine::run(cfg, |input| {
         let stage = sancov_probe_target::evaluate_puzzle(input);
         best_stage.fetch_max(stage, Ordering::Relaxed);
+        if stage >= 5 {
+            solved.store(true, Ordering::Relaxed);
+        }
     });
 
     if fuzz_engine::sancov_active() {

@@ -183,6 +183,11 @@ pub(crate) trait VirtioDevice: Send {
     /// after it, and no file names it.
     fn drop_snapshot(&mut self) {}
 
+    /// The extent store device's configured ID, if this device is one (`PATCH /cladefs/{id}`).
+    fn extent_store_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Lets go of what the device serves the guest from, its queues paused, the machine paused:
     /// an extent store device's cell, which a live migration hands over to another host. Nothing
     /// by default.
