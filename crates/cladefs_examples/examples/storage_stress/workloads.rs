@@ -54,12 +54,41 @@ fn fill_payload(buf: &mut [u8], kind: DataKind, seed: u64) {
             }
         }
         DataKind::Compressible => {
-            // ~2-3x compressible structured pattern (resembles ext4/source/JSON data), differing
-            // per seed and per block so deduplication does not collapse distinct writes.
-            let s = seed as u8;
-            for (i, b) in buf.iter_mut().enumerate() {
-                let blk = (i / BLOCK_SIZE as usize) as u8;
-                *b = b'a' + (((i % 16) as u8 ^ s ^ blk) & 0x0f);
+            // Structured ~2.5-3x compressible text/JSON-like records carrying unique per-block
+            // 64-bit `(seed, block_idx)` salt so every write is distinct for verification while
+            // compressing realistically under zstd.
+            const TOKENS: &[&[u8]] = &[
+                b"{\"kind\":\"record\",\"status\":\"committed\",\"tenant\":",
+                b",\"path\":\"/var/lib/cladefs/segments/chunk\",\"flags\":\"sync\",",
+                b"\"payload\":\"alpha-beta-gamma-delta-epsilon\",\"seq\":",
+                b",\"region\":\"us-east-1\",\"tier\":\"hot\"}\n",
+            ];
+            let mut rng = Rng::new(seed);
+            for (blk_idx, block) in buf.chunks_mut(BLOCK_SIZE as usize).enumerate() {
+                let mut pos = 0usize;
+                if block.len() >= 16 {
+                    block[..8].copy_from_slice(&seed.to_le_bytes());
+                    block[8..16].copy_from_slice(&(blk_idx as u64).to_le_bytes());
+                    pos = 16;
+                }
+                while pos < block.len() {
+                    let tok = TOKENS[(rng.next_u64() as usize) % TOKENS.len()];
+                    let copy_len = tok.len().min(block.len() - pos);
+                    block[pos..pos + copy_len].copy_from_slice(&tok[..copy_len]);
+                    pos += copy_len;
+                    if pos + 4 <= block.len() {
+                        // Mix a short 4-byte seeded hex digit tag between phrases.
+                        let v = rng.next_u64();
+                        let hex = [
+                            b"0123456789abcdef"[(v & 0xf) as usize],
+                            b"0123456789abcdef"[((v >> 4) & 0xf) as usize],
+                            b"0123456789abcdef"[((v >> 8) & 0xf) as usize],
+                            b"0123456789abcdef"[((v >> 12) & 0xf) as usize],
+                        ];
+                        block[pos..pos + 4].copy_from_slice(&hex);
+                        pos += 4;
+                    }
+                }
             }
         }
         DataKind::Mixed => {
@@ -107,10 +136,6 @@ impl Oracle {
         for idx in start_blk..start_blk + count {
             self.blocks.remove(&idx);
         }
-    }
-
-    fn live_bytes(&self) -> u64 {
-        self.blocks.len() as u64 * BLOCK_SIZE
     }
 
     fn verify(&self, blocks: &BlockDevice, max_offset: u64) -> Result<()> {
@@ -185,8 +210,8 @@ struct WorkerResult {
     oracle: Option<Oracle>,
 }
 
-/// Pre-fills `working_set` in 64 KiB sequential chunks, then drains to the bucket so the seed
-/// phase is cleanly excluded from steady-state stress metrics.
+/// Pre-fills `working_set` in up to 64 KiB sequential chunks (including any trailing 4 KiB-aligned
+/// partial chunk), then waits for upload so the seed phase is excluded from stress metrics.
 fn prefill_cell(
     env: &StressEnv,
     disk: &OpenedDiskCell,
@@ -195,22 +220,26 @@ fn prefill_cell(
     tracker: &mut LiveTracker,
     oracle: &mut Option<Oracle>,
 ) -> Result<()> {
-    let chunk_size = (64 << 10).min(cfg.working_set as usize);
-    let mut buf = vec![0u8; chunk_size];
-    let chunks = cfg.working_set / chunk_size as u64;
-    for i in 0..chunks {
-        let off = i * chunk_size as u64;
-        fill_payload(&mut buf, cfg.data_kind, seed.wrapping_add(i * 31 + 7));
-        disk.blocks.write(off, &buf)?;
-        tracker.set_range(off, chunk_size as u64, true);
+    let max_chunk = (64 << 10).min(cfg.working_set as usize);
+    let mut buf = vec![0u8; max_chunk];
+    let mut off = 0u64;
+    let mut chunk_idx = 0u64;
+    while off < cfg.working_set {
+        let len = max_chunk.min((cfg.working_set - off) as usize);
+        let slice = &mut buf[..len];
+        fill_payload(slice, cfg.data_kind, seed.wrapping_add(chunk_idx * 31 + 7));
+        disk.blocks.write(off, slice)?;
+        tracker.set_range(off, len as u64, true);
         if let Some(o) = oracle.as_mut() {
-            o.record_write(off, &buf);
+            o.record_write(off, slice);
         }
-        if (i + 1) % 64 == 0 || i + 1 == chunks {
+        off += len as u64;
+        chunk_idx += 1;
+        if chunk_idx.is_multiple_of(64) || off == cfg.working_set {
             disk.blocks.flush()?;
         }
     }
-    env.drain_cell(&disk.open_cell)?;
+    env.wait_uploaded(&disk.open_cell)?;
     Ok(())
 }
 
@@ -223,7 +252,7 @@ fn do_flush(
     let f0 = Instant::now();
     disk.blocks.flush()?;
     if cfg.sync_bucket {
-        env.drain_cell(&disk.open_cell)?;
+        env.wait_uploaded(&disk.open_cell)?;
     }
     flush_lats.push(f0.elapsed());
     let pace = cfg.pace();
@@ -260,7 +289,15 @@ fn run_cell_worker(
 
     let default_write_ops = (cfg.total_write / io_size as u64).max(1) as usize;
     let total_ops = match workload {
-        WorkloadKind::SmallSync => cfg.ops_limit.unwrap_or_else(|| default_write_ops.min(512)),
+        WorkloadKind::SmallSync => {
+            if let Some(limit) = cfg.ops_limit {
+                limit
+            } else if cfg.total_write_explicit {
+                default_write_ops
+            } else {
+                default_write_ops.min(512)
+            }
+        }
         WorkloadKind::ColdRead => cfg
             .ops_limit
             .unwrap_or_else(|| ((cfg.working_set / io_size as u64) as usize).clamp(64, 4096)),
@@ -356,57 +393,80 @@ fn run_cell_worker(
         }
         WorkloadKind::MixedRw => {
             let hot_slots = ((slots as f64 * cfg.hot_fraction).round() as u64).clamp(1, slots);
-            // Drive enough total ops so writes still hit `total_ops` (unless `--ops` was explicit).
-            let mixed_ops = if cfg.ops_limit.is_some() {
-                total_ops
-            } else {
-                let write_frac = (1.0 - cfg.read_ratio).max(0.10);
-                ((total_ops as f64) / write_frac).ceil() as usize
+            let run_read = |out: &mut WorkerResult, rng: &mut Rng, rbuf: &mut [u8]| -> Result<()> {
+                let slot = rng.range(slots);
+                let off = slot * io_size as u64;
+                let n = disk.blocks.read(off, rbuf)?;
+                ensure!(n == io_size, "short read in mixed-rw: {n}");
+                out.read_ops += 1;
+                out.logical_read_bytes += io_size as u64;
+                Ok(())
             };
-            for op in 0..mixed_ops {
-                if rng.f64() < cfg.read_ratio {
-                    let slot = rng.range(slots);
-                    let off = slot * io_size as u64;
-                    let n = disk.blocks.read(off, &mut rbuf)?;
-                    ensure!(n == io_size, "short read in mixed-rw: {n}");
-                    out.read_ops += 1;
-                    out.logical_read_bytes += io_size as u64;
+            let mut run_write = |out: &mut WorkerResult,
+                                 rng: &mut Rng,
+                                 wbuf: &mut [u8],
+                                 unflushed: &mut usize|
+             -> Result<()> {
+                let slot = if rng.f64() < 0.80 || hot_slots == slots {
+                    rng.range(hot_slots)
                 } else {
-                    let slot = if rng.f64() < 0.80 || hot_slots == slots {
-                        rng.range(hot_slots)
-                    } else {
-                        hot_slots + rng.range(slots - hot_slots)
-                    };
-                    let off = slot * io_size as u64;
-                    fill_payload(&mut wbuf, cfg.data_kind, rng.next_u64());
-                    disk.blocks.write(off, &wbuf)?;
-                    tracker.set_range(off, io_size as u64, true);
-                    if let Some(o) = oracle.as_mut() {
-                        o.record_write(off, &wbuf);
-                    }
-                    out.write_ops += 1;
-                    out.logical_written_bytes += io_size as u64;
-                    unflushed += 1;
-                    if unflushed >= ops_per_flush {
-                        do_flush(env, disk, cfg, &mut out.flush_latencies)?;
-                        out.flushes += 1;
-                        unflushed = 0;
-                        if out.flushes.is_multiple_of(8) {
-                            sample_disk(&mut out, &disk.cell_dir);
-                        }
-                    }
+                    hot_slots + rng.range(slots - hot_slots)
+                };
+                let off = slot * io_size as u64;
+                fill_payload(wbuf, cfg.data_kind, rng.next_u64());
+                disk.blocks.write(off, wbuf)?;
+                tracker.set_range(off, io_size as u64, true);
+                if let Some(o) = oracle.as_mut() {
+                    o.record_write(off, wbuf);
                 }
-                if op + 1 == mixed_ops && unflushed > 0 {
+                out.write_ops += 1;
+                out.logical_written_bytes += io_size as u64;
+                *unflushed += 1;
+                if *unflushed >= ops_per_flush {
                     do_flush(env, disk, cfg, &mut out.flush_latencies)?;
                     out.flushes += 1;
-                    unflushed = 0;
-                    sample_disk(&mut out, &disk.cell_dir);
+                    *unflushed = 0;
+                    if out.flushes.is_multiple_of(8) {
+                        sample_disk(out, &disk.cell_dir);
+                    }
                 }
+                Ok(())
+            };
+
+            if let Some(explicit_ops) = cfg.ops_limit {
+                for _ in 0..explicit_ops {
+                    if rng.f64() < cfg.read_ratio {
+                        run_read(&mut out, &mut rng, &mut rbuf)?;
+                    } else {
+                        run_write(&mut out, &mut rng, &mut wbuf, &mut unflushed)?;
+                    }
+                }
+            } else if cfg.read_ratio >= 1.0 {
+                // Pure-read case: run `total_ops` reads across the pre-filled working set.
+                for _ in 0..total_ops {
+                    run_read(&mut out, &mut rng, &mut rbuf)?;
+                }
+            } else {
+                // Run until the requested write volume (`total_ops` writes) is reached while
+                // sampling reads at the exact configured `--read-ratio`.
+                while (out.write_ops as usize) < total_ops {
+                    if rng.f64() < cfg.read_ratio {
+                        run_read(&mut out, &mut rng, &mut rbuf)?;
+                    } else {
+                        run_write(&mut out, &mut rng, &mut wbuf, &mut unflushed)?;
+                    }
+                }
+            }
+            if unflushed > 0 {
+                do_flush(env, disk, cfg, &mut out.flush_latencies)?;
+                out.flushes += 1;
+                sample_disk(&mut out, &disk.cell_dir);
             }
         }
         WorkloadKind::ChurnDiscard => {
-            // Alternating cycles: write a batch across working_set, flush, discard half, flush.
-            let batch_ops = ops_per_flush.max(8);
+            // Alternating cycles respecting `--ops-per-flush` verbatim: write `ops_per_flush`
+            // slots, flush, discard every even-indexed slot written in the batch, and flush.
+            let batch_ops = ops_per_flush;
             let mut written_ops = 0usize;
             let mut cursor = 0u64;
             while written_ops < total_ops {
@@ -429,20 +489,25 @@ fn run_cell_worker(
                 do_flush(env, disk, cfg, &mut out.flush_latencies)?;
                 out.flushes += 1;
 
-                // Discard every other slot written in this batch to stress sparse extents + frees.
-                for i in (0..this_batch).step_by(2) {
-                    let slot = (batch_start + i as u64) % slots;
-                    let off = slot * io_size as u64;
-                    disk.blocks.discard(off, io_size as u64)?;
-                    tracker.set_range(off, io_size as u64, false);
-                    if let Some(o) = oracle.as_mut() {
-                        o.record_discard(off, io_size as u64);
+                let mut discarded_any = false;
+                for idx in batch_start..batch_start + this_batch as u64 {
+                    if idx.is_multiple_of(2) {
+                        let slot = idx % slots;
+                        let off = slot * io_size as u64;
+                        disk.blocks.discard(off, io_size as u64)?;
+                        tracker.set_range(off, io_size as u64, false);
+                        if let Some(o) = oracle.as_mut() {
+                            o.record_discard(off, io_size as u64);
+                        }
+                        out.discard_ops += 1;
+                        out.logical_discarded_bytes += io_size as u64;
+                        discarded_any = true;
                     }
-                    out.discard_ops += 1;
-                    out.logical_discarded_bytes += io_size as u64;
                 }
-                do_flush(env, disk, cfg, &mut out.flush_latencies)?;
-                out.flushes += 1;
+                if discarded_any {
+                    do_flush(env, disk, cfg, &mut out.flush_latencies)?;
+                    out.flushes += 1;
+                }
                 sample_disk(&mut out, &disk.cell_dir);
             }
         }
@@ -471,8 +536,7 @@ fn run_cell_worker(
         WorkloadKind::MultiCell => unreachable!("dispatched above"),
     }
 
-    out.live_logical_bytes =
-        oracle.as_ref().map_or_else(|| tracker.live_bytes(), Oracle::live_bytes);
+    out.live_logical_bytes = tracker.live_bytes();
     out.oracle = oracle;
     Ok(out)
 }
@@ -482,11 +546,34 @@ pub fn run_workload(
     workload: WorkloadKind,
     cell_base: u64,
 ) -> Result<WorkloadReport> {
+    let run_tag = format!("stress-{}-{}", workload.name(), cell_base);
+    let env = Arc::new(StressEnv::new(cfg, &run_tag)?);
+    let result = run_workload_inner(&env, cfg, workload, cell_base);
+    let cleanup = env.cleanup_bucket();
+    match (result, cleanup) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Ok(_), Err(clean_err)) => Err(clean_err.context(format!(
+            "workload {} succeeded but failed to clean up bucket prefix {}",
+            workload.name(),
+            env.bucket_label()
+        ))),
+        (Err(run_err), Ok(())) => Err(run_err),
+        (Err(run_err), Err(clean_err)) => Err(run_err.context(format!(
+            "additionally failed to clean up bucket prefix {}: {clean_err:#}",
+            env.bucket_label()
+        ))),
+    }
+}
+
+fn run_workload_inner(
+    env: &Arc<StressEnv>,
+    cfg: &Config,
+    workload: WorkloadKind,
+    cell_base: u64,
+) -> Result<WorkloadReport> {
     let cells_n = cfg.effective_cells(workload);
     let io_size = cfg.effective_io_size(workload);
     let ops_per_flush = cfg.effective_ops_per_flush(workload);
-    let run_tag = format!("stress-{}-{}", workload.name(), cell_base);
-    let env = Arc::new(StressEnv::new(cfg, &run_tag)?);
 
     let needs_prefill = matches!(
         workload,
@@ -509,20 +596,24 @@ pub fn run_workload(
         let mut oracle = cfg.verify.then(Oracle::default);
         if needs_prefill {
             prefill_cell(
-                &env,
+                env,
                 &disk,
                 cfg,
                 cfg.seed ^ ((i as u64 + 1) * 1_000_003),
                 &mut tracker,
                 &mut oracle,
             )?;
+        } else {
+            // Drain the initial resize+flush before baseline snapshots so setup uploads never
+            // leak into the measured workload window.
+            env.wait_uploaded(&disk.open_cell)?;
         }
         cells.push(disk);
         trackers.push(tracker);
         oracles.push(oracle);
     }
 
-    // For `cold-read`, close all pre-filled cells and reopen them strictly from the bucket on
+    // For `cold-read`, close all pre-filled cells and reopen them read-only from the bucket on
     // fresh hosts before taking the "before" metric snapshots.
     let mut cold_hosts: Vec<Arc<cladefs_core::Host>> = Vec::new();
     if workload == WorkloadKind::ColdRead {
@@ -543,14 +634,23 @@ pub fn run_workload(
         cells = reopened;
     }
 
-    // Snapshot all instrumentation counters AFTER prefill (and cold reopen, if applicable).
+    let active_upload_metrics = |cold_hosts: &[Arc<cladefs_core::Host>]| {
+        if workload == WorkloadKind::ColdRead {
+            let refs: Vec<&cladefs_core::Host> = cold_hosts.iter().map(Arc::as_ref).collect();
+            StressEnv::sum_upload_metrics(&refs)
+        } else {
+            StressEnv::sum_upload_metrics(&[env.host.as_ref()])
+        }
+    };
+
+    // Snapshot all instrumentation counters AFTER prefill/setup drain (and cold reopen).
     let dev_before: Vec<DeviceSnapshot> = cells.iter().map(|c| c.counters.snapshot()).collect();
     let bd_before: Vec<block_device::FlushStats> =
         cells.iter().map(|c| c.blocks.flush_stats()).collect();
     let s3_before = env.bucket_stats();
     let written_before = local_cell::written();
     let reloc_before = local_cell::relocations_committed();
-    let upload_before = env.upload_metrics();
+    let upload_before = active_upload_metrics(&cold_hosts);
 
     // Execute the stress phase across all cells concurrently.
     let wall_t0 = Instant::now();
@@ -560,7 +660,7 @@ pub fn run_workload(
             for ((i, disk), (tracker, oracle)) in
                 cells.iter().enumerate().zip(trackers.into_iter().zip(oracles.into_iter()))
             {
-                let env_ref = &env;
+                let env_ref = env;
                 handles.push(scope.spawn(move || {
                     run_cell_worker(env_ref, disk, cfg, workload, i, tracker, oracle)
                 }));
@@ -574,9 +674,6 @@ pub fn run_workload(
         })?;
     let wall = wall_t0.elapsed();
 
-    // Drain remaining uploads to object storage and close every cell so all coalesced segments,
-    // checkpoints, relocations, and inline cleanups finish cleanly before snapshotting S3 stats.
-    let drain_t0 = Instant::now();
     let mut dev_delta = DeviceSnapshot::default();
     let mut bd_total = block_device::FlushStats::default();
     for (i, disk) in cells.iter().enumerate() {
@@ -593,22 +690,35 @@ pub fn run_workload(
     }
 
     let cell_ids: Vec<_> = cells.iter().map(|c| c.cell_id).collect();
-    if workload == WorkloadKind::ColdRead {
+    let drain_t0 = Instant::now();
+    let (s3_after, written_after, reloc_after, upload_after) = if workload == WorkloadKind::ColdRead
+    {
+        // Cold-read performs zero writes: snapshot before teardown so close activity never skews
+        // read metrics, while keeping cold hosts alive through the upload_metrics snapshot.
+        let snap = (
+            env.bucket_stats(),
+            local_cell::written(),
+            local_cell::relocations_committed(),
+            active_upload_metrics(&cold_hosts),
+        );
         for (cold_host, disk) in cold_hosts.into_iter().zip(cells.into_iter()) {
             StressEnv::close_disk_cell(&cold_host, disk)?;
         }
+        snap
     } else {
+        // Wait for all committed epochs to upload and cleanly close cells (without synthesizing an
+        // extra commit) so coalesced uploads, checkpoints, relocations, and inline cleanup finish.
         for disk in cells {
             StressEnv::close_disk_cell(&env.host, disk)?;
         }
-    }
+        (
+            env.bucket_stats(),
+            local_cell::written(),
+            local_cell::relocations_committed(),
+            active_upload_metrics(&cold_hosts),
+        )
+    };
     let drain = drain_t0.elapsed();
-
-    // Snapshot end counters BEFORE inspecting bucket inventory or running GC/verification.
-    let s3_after = env.bucket_stats();
-    let written_after = local_cell::written();
-    let reloc_after = local_cell::relocations_committed();
-    let upload_after = env.upload_metrics();
 
     let mut write_ops = 0u64;
     let mut read_ops = 0u64;
@@ -698,8 +808,9 @@ pub fn run_workload(
         flush_p50_us,
         flush_p99_us,
         flush_max_us,
+        ops_layer: "object_bucket",
         block_to_extent_wa: ratio(dev_delta.write_bytes, logical_written_bytes),
-        local_disk_wa: ratio(local.total_written_bytes, logical_written_bytes),
+        cell_file_wa: ratio(local.total_written_bytes, logical_written_bytes),
         s3_upload_wa: ratio(s3.uploaded_total_bytes, logical_written_bytes),
         s3_data_wa: ratio(
             s3.uploaded_segments_bytes + s3.uploaded_extents_bytes,

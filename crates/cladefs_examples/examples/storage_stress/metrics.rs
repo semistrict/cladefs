@@ -539,9 +539,10 @@ pub struct WorkloadReport {
     pub flush_p99_us: f64,
     pub flush_max_us: f64,
 
-    // Key amplification ratios.
+    // Key amplification ratios and measurement layer metadata.
+    pub ops_layer: &'static str,
     pub block_to_extent_wa: f64,
-    pub local_disk_wa: f64,
+    pub cell_file_wa: f64,
     pub s3_upload_wa: f64,
     pub s3_data_wa: f64,
     pub s3_read_amp: f64,
@@ -628,12 +629,12 @@ pub fn print_summary_table(reports: &[WorkloadReport]) {
         "workload",
         "cells",
         "written",
-        "S3 ops",
+        "Obj ops",
         "PUTs",
         "GETs",
         "DELs",
         "Ext WA",
-        "Disk WA",
+        "Cell WA",
         "S3 WA",
         "Spc Amp",
         "Rd Amp",
@@ -653,8 +654,8 @@ pub fn print_summary_table(reports: &[WorkloadReport]) {
         } else {
             "-".into()
         };
-        let disk_wa = if r.logical_written_bytes > 0 {
-            format!("{:.2}x", r.local_disk_wa)
+        let cell_wa = if r.logical_written_bytes > 0 {
+            format!("{:.2}x", r.cell_file_wa)
         } else {
             "-".into()
         };
@@ -677,12 +678,18 @@ pub fn print_summary_table(reports: &[WorkloadReport]) {
             r.s3.total_gets,
             r.s3.total_deletes,
             ext_wa,
-            disk_wa,
+            cell_wa,
             s3_wa,
             spc_amp,
             rd_amp,
         );
     }
+    println!(
+        "\nNote: Obj ops are ObjectBucket-level requests (S3 multipart Create >= 16 MiB = 1 create; retries excluded)."
+    );
+    println!(
+        "      Cell WA = LocalCell file writes / logical written (excludes Peer WAL and part-cache I/O)."
+    );
 }
 
 pub fn print_detail(r: &WorkloadReport) {
@@ -711,8 +718,9 @@ pub fn print_detail(r: &WorkloadReport) {
         r.flush_max_us,
     );
     println!(
-        "  s3 ops:   total={} (create={} update={} overwrite={} get={} get-range={} head={} list={} list-delim={} del={} del-batch={} fail={})  ops/MiB={:.2}  ops/flush={:.2}  puts/flush={:.2}",
+        "  obj ops:  total={} [{}] (create={} update={} overwrite={} get={} get-range={} head={} list={} list-delim={} del={} del-batch={} fail={})  ops/MiB={:.2}  ops/flush={:.2}  puts/flush={:.2}",
         r.s3.total_ops,
+        r.ops_layer,
         r.s3.create,
         r.s3.update,
         r.s3.overwrite,
@@ -739,9 +747,9 @@ pub fn print_detail(r: &WorkloadReport) {
         r.s3.total_request_ms,
     );
     println!(
-        "  amp:      block->extent={:.2}x  local-disk={:.2}x  s3-upload={:.2}x (data={:.2}x)  s3-read={:.2}x  s3-space={:.2}x (live={} bucket={})",
+        "  amp:      block->extent={:.2}x  cell-file={:.2}x  s3-upload={:.2}x (data={:.2}x)  s3-read={:.2}x  s3-space={:.2}x (live={} bucket={})",
         r.block_to_extent_wa,
-        r.local_disk_wa,
+        r.cell_file_wa,
         r.s3_upload_wa,
         r.s3_data_wa,
         r.s3_read_amp,

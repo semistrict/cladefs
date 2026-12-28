@@ -129,6 +129,7 @@ pub struct Config {
     pub disk_size: u64,
     pub working_set: u64,
     pub total_write: u64,
+    pub total_write_explicit: bool,
     pub io_size: usize,
     pub io_size_explicit: bool,
     pub ops_per_flush: usize,
@@ -158,6 +159,7 @@ pub struct Config {
 
     // Bucket & pacing knobs.
     pub bucket_url: Option<String>,
+    pub keep_bucket: bool,
     pub s3_rtt_ms: u64,
     pub pace_ms: u64,
     pub dir: Option<PathBuf>,
@@ -181,6 +183,7 @@ impl Default for Config {
             disk_size: 256 << 20,
             working_set: 16 << 20,
             total_write: 32 << 20,
+            total_write_explicit: false,
             io_size: 4096,
             io_size_explicit: false,
             ops_per_flush: 32,
@@ -206,6 +209,7 @@ impl Default for Config {
             upload_closed: true,
             part_cache_size: 0,
             bucket_url: None,
+            keep_bucket: false,
             s3_rtt_ms: 0,
             pace_ms: 0,
             dir: None,
@@ -223,16 +227,22 @@ impl Config {
 Usage: storage-stress [OPTIONS] [WORKLOAD...]
 
 Stress-test cladefs's storage stack (BlockDevice -> OpenCell -> LocalCell -> Uploader -> Bucket)
-and report S3 request counts, write/read/space amplification, framing, relocation, and GC metrics.
+and report ObjectBucket request counts, write/read/space amplification, framing, relocation, and GC.
+
+Note on operation counts: reported bucket ops are measured at the ObjectBucket layer (an S3
+multipart Create >= 16 MiB counts as 1 create, and hidden backend retries are excluded). Cell WA
+measures logical bytes submitted to LocalCell files (excluding Peer WAL and part-cache writes).
 
 Workloads (default: all):
   seq-write       Sequential streaming writes with periodic flushes
   rand-write      Uniform random overwrites across a pre-filled working set
   hot-overwrite   Skewed overwrites (90% of writes hit --hot-fraction of working set)
-  small-sync      Frequent tiny synchronous flushes (1 write/flush by default)
-  mixed-rw        Mixed reads and writes (--read-ratio reads, skewed writes)
+  small-sync      Frequent tiny synchronous flushes (default: 1 write/flush, capped at 512 ops unless
+                  --ops or --total-write is set)
+  mixed-rw        Mixed reads and writes (--read-ratio reads; runs until --total-write is written,
+                  or --ops total ops, or --total-write/--io-size pure reads when --read-ratio=1.0)
   churn-discard   Repeated write -> flush -> discard (TRIM) -> overwrite cycles
-  cold-read       Reopen cell from bucket in empty local dir and run seq + random reads
+  cold-read       Reopen cell read-only from bucket in empty local dir and run seq + random reads
   multi-cell      Concurrent mixed overwrite/sync stress across multiple cells (default 4)
   all             Run all workloads above
 
@@ -241,11 +251,12 @@ Workload scale & pattern:
   --disk-size SIZE        Logical disk capacity per cell (default: 256M)
   --working-set SIZE      Active pre-filled region per cell (default: 16M)
   --total-write SIZE      Total logical bytes written per cell in stress phase (default: 32M)
-  --io-size SIZE          Block I/O size, multiple of 4K (default: 4K; seq-write uses 64K if unset)
+  --io-size SIZE          Block I/O size, multiple of 4K (default: 4K; seq-write uses 64K,
+                          churn-discard uses 32K if unset)
   --ops-per-flush N       Writes per BlockDevice::flush (default: 32; small-sync uses 1 if unset)
   --ops N                 Explicit operation count override for the stress phase
   --cells N               Concurrent cells per workload (default: 1; multi-cell defaults to 4)
-  --read-ratio F          Read fraction for mixed-rw, 0.0..1.0 (default: 0.70)
+  --read-ratio F          Read fraction for mixed-rw, 0.0..=1.0 (default: 0.70)
   --hot-fraction F        Hot working-set fraction for hot-overwrite, 0.01..1.0 (default: 0.10)
   --data KIND             incompressible|compressible|zero|mixed (default: incompressible)
   --seed N                Deterministic PRNG seed (default: 0x51a7cafe12345678)
@@ -256,7 +267,7 @@ Storage-layer tuning:
   --segment-size SIZE     LocalCell segment_size threshold (default: 32M)
   --large-extent SIZE     LocalCell large_extent threshold (default: 4M)
   --max-extent-blocks N   BlockDevice max_extent_blocks (default: 512 = 2M)
-  --sparse-denom N        BlockDevice sparse compaction denominator >=2 (default: 8 = <12.5% live)
+  --sparse-denom N        BlockDevice sparse compaction denominator 2..=u32::MAX (default: 8)
   --upload-interval-ms MS Uploader interval in ms (default: 1000)
   --ack-coalesce-ms MS    Uploader ack_coalesce in ms (default: 1500)
   --checkpoint-every N    Segments between checkpoints (default: 64)
@@ -266,7 +277,9 @@ Storage-layer tuning:
   --part-cache-size SIZE  Enable host disk part cache of SIZE bytes (default: 0 = disabled)
 
 Bucket & environment:
-  --bucket-url URL        Use real object store URL (s3://, file://, gs://); default: InMemory
+  --bucket-url URL        Use real object store URL (s3://, file://, gs://); default: InMemory.
+                          Creates a unique per-run prefix and cleans it up on exit unless --keep-bucket
+  --keep-bucket           Keep objects created under --bucket-url after the run finishes
   --s3-rtt-ms MS          Simulated per-call S3 PUT/GET RTT on InMemory store (default: 0)
   --pace-ms MS            Sleep MS between flushes to span upload intervals (default: 0)
   --dir PATH              Local directory for cell files (overrides CLADEFS_BENCH_DIR/tempdir)
@@ -293,7 +306,10 @@ Checks & output:
                 }
                 "--disk-size" => cfg.disk_size = parse_size(&next_val(&mut iter, &arg)?)?,
                 "--working-set" => cfg.working_set = parse_size(&next_val(&mut iter, &arg)?)?,
-                "--total-write" => cfg.total_write = parse_size(&next_val(&mut iter, &arg)?)?,
+                "--total-write" => {
+                    cfg.total_write = parse_size(&next_val(&mut iter, &arg)?)?;
+                    cfg.total_write_explicit = true;
+                }
                 "--io-size" => {
                     cfg.io_size = usize::try_from(parse_size(&next_val(&mut iter, &arg)?)?)
                         .context("--io-size overflows usize")?;
@@ -366,6 +382,7 @@ Checks & output:
                     cfg.part_cache_size = parse_size(&next_val(&mut iter, &arg)?)?;
                 }
                 "--bucket-url" => cfg.bucket_url = Some(next_val(&mut iter, &arg)?),
+                "--keep-bucket" => cfg.keep_bucket = true,
                 "--s3-rtt-ms" => {
                     cfg.s3_rtt_ms = next_val(&mut iter, &arg)?
                         .parse()
@@ -437,7 +454,12 @@ Checks & output:
             self.hot_fraction
         );
         ensure!(self.max_extent_blocks >= 1, "--max-extent-blocks must be >= 1");
-        ensure!(self.sparse_denom >= 2, "--sparse-denom must be >= 2");
+        ensure!(
+            (2..=u32::MAX as u64).contains(&self.sparse_denom),
+            "--sparse-denom ({}) must be in 2..={}",
+            self.sparse_denom,
+            u32::MAX
+        );
         ensure!(self.segment_size >= BLOCK_SIZE, "--segment-size must be >= {BLOCK_SIZE}");
         ensure!(self.large_extent >= BLOCK_SIZE, "--large-extent must be >= {BLOCK_SIZE}");
         ensure!(self.checkpoint_every >= 1, "--checkpoint-every must be >= 1");
