@@ -19,7 +19,7 @@
 //!   extents), so that bulk writes stay in segments; one at least an eighth live is kept whole, as
 //!   disks overwrite random blocks in mixed extents (board 15418).
 //! - **An old disk may be an XFS**, as cladefs made them until 2026-12-26: it is served as any
-//!   other, with a warning in the log ([`warn_of_xfs`]).
+//!   other, with a warning in the log ([`crate::old_xfs`]).
 //!
 //! I/O to the cell blocks the calling thread ([`BlockDevice`]'s rule): a caller on the daemon's
 //! runtime opens it on a blocking thread.
@@ -139,25 +139,6 @@ pub(crate) fn open(
     }
     let size = blocks.size()?;
     Ok((blocks, size))
-}
-
-/// Logs a warning if `blocks`, `cell`'s image just opened, holds an XFS. Those go on working, but
-/// nothing tests them, and the guest kernel no longer has the patches that kept files sharing
-/// extents right under DAX (`dead-ends/xfs-reflink-disks.md`).
-///
-/// It reads the disk's first block, maybe from the bucket: an opening that must not wait for that
-/// has it done in the background.
-pub(crate) async fn warn_of_xfs(cell: cladefs_core::CellId, blocks: &BlockDevice) {
-    let mut magic = [0; 4];
-    match blocks.read_async(0, &mut magic).await {
-        Ok(_) if magic == *b"XFSB" => log::warn!(
-            "cladefsd: {cell}'s disk is an XFS, which cladefs no longer makes or tests: files in it \
-             that share extents (cp --reflink) may lose data under DAX; copy it to an ext4 disk"
-        ),
-        Ok(_) => {}
-        // Only the warning is lost: whoever mounts the disk reads this block too, and is told.
-        Err(err) => log::debug!("cladefsd: looking for an XFS in {cell}'s disk: {err:#}"),
-    }
 }
 
 /// The errno an [`open`] that failed with `err` fails its caller with: the one it carries, or

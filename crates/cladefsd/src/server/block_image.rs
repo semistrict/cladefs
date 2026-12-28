@@ -17,6 +17,7 @@
 //! doesn't pass, and the image fails for its client.
 
 use super::*;
+use crate::old_xfs;
 use crate::refused::{Refusals, commit_errno};
 use block_device::ranges::{BoundedRanges, Full};
 use block_device::{BlockDevice, Contents};
@@ -495,6 +496,8 @@ pub(super) struct BlockImage {
     read_only: bool,
     queue: Option<Arc<BlockQueue>>,
     flusher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Of a disk cell's image, never a SQLite cell's.
+    xfs_look: Mutex<Option<old_xfs::Look>>,
 }
 
 /// Source bytes for a `BLOCK_COMMIT` payload (either inline socket bytes or a shared transfer
@@ -553,9 +556,8 @@ impl BlockImage {
             open_block_device(open_cell_for_dev, read_only, daemon.memory.block_buffers.clone())
                 .await?;
         let (blocks, size, block_size) = opened;
-        if open_cell.kind() == Some(bucket_cell::cell::Kind::Disk) {
-            crate::disk_image::warn_of_xfs(open_cell.cell(), &blocks).await;
-        }
+        let xfs_look = (open_cell.kind() == Some(bucket_cell::cell::Kind::Disk))
+            .then(|| old_xfs::Look::start(daemon, open_cell.cell(), Arc::clone(&blocks)));
         let (queue, flusher) = if read_only {
             (None, None)
         } else {
@@ -566,13 +568,20 @@ impl BlockImage {
             let handle = daemon.spawn(run_flusher(flushing, b, c, peer));
             (Some(queue), Some(handle))
         };
-        let image = Arc::new(Self { blocks, read_only, queue, flusher: Mutex::new(flusher) });
+        let image = Arc::new(Self {
+            blocks,
+            read_only,
+            queue,
+            flusher: Mutex::new(flusher),
+            xfs_look: Mutex::new(xfs_look),
+        });
         Ok((image, BlockAttached { size, block_size }))
     }
 
     /// Opens a read-only `BlockDevice` for a `ReadOnlyCell` snapshot (`Opening::ReadOnlySqlite` or
     /// pinned read-only open).
     pub(super) async fn attach_read_only(
+        daemon: &Daemon,
         ro: Arc<cladefs_core::ReadOnlyCell>,
     ) -> Result<(Arc<Self>, BlockAttached), Errno> {
         let (cell, kind) = (ro.cell(), ro.kind());
@@ -582,17 +591,21 @@ impl BlockImage {
         })?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
         let blocks = open_ro_block_device(extent_device::DeviceHolder::new(device), opts).await?;
-        if kind == bucket_cell::cell::Kind::Disk {
-            crate::disk_image::warn_of_xfs(cell, &blocks).await;
-        }
+        let xfs_look = (kind == bucket_cell::cell::Kind::Disk)
+            .then(|| old_xfs::Look::start(daemon, cell, Arc::clone(&blocks)));
         blocks.set_max_cached_nodes(MAX_CACHED_NODES);
         let size = blocks.size().map_err(|err| {
             log::error!("cladefsd: querying read-only BlockDevice size: {err:#}");
             Errno::EIO
         })?;
         let block_size = blocks.block_size() as u32;
-        let image =
-            Arc::new(Self { blocks, read_only: true, queue: None, flusher: Mutex::new(None) });
+        let image = Arc::new(Self {
+            blocks,
+            read_only: true,
+            queue: None,
+            flusher: Mutex::new(None),
+            xfs_look: Mutex::new(xfs_look),
+        });
         Ok((image, BlockAttached { size, block_size }))
     }
 
@@ -874,6 +887,10 @@ impl BlockImage {
                 s.pending_discards.clear();
             }
             queue.wake.notify_one();
+        }
+        let look = self.xfs_look.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(look) = look {
+            look.stop().await;
         }
         let handle = self.flusher.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle

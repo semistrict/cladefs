@@ -739,7 +739,8 @@ impl MountedVolume {
         // filesystem here, by name, rather than as an opaque mount failure from inside the guest.
         ensure!(
             crate::ext4_seed::is_ext4(&probe) || probe.starts_with(b"XFSB"),
-            "not an ext4 filesystem (no ext4 superblock at offset 1024): CladeFS mounts ext4 only"
+            "neither an ext4 (no superblock at offset 1024) nor an old XFS disk: CladeFS mounts \
+             nothing else"
         );
 
         let vsock_port = DEFAULT_VSOCK_PORT;

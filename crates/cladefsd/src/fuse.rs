@@ -1083,7 +1083,7 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         let _ = futures::future::join3(
             warm_blocks.warm_tree_async(256, keep_going.clone()),
             prefetch_fut,
-            crate::disk_image::warn_of_xfs(cell, &warm_blocks),
+            crate::old_xfs::warn(cell, &warm_blocks),
         )
         .await;
     });

@@ -570,6 +570,7 @@ impl Vm {
         #[cfg(target_os = "linux")]
         {
             self.refresh_vq_fast_path(index)?;
+            self.spawn_xfs_look(index);
             self.spawn_disk_tree_warm(index);
         }
         Ok(Ok(size))

@@ -235,6 +235,9 @@ pub(super) struct LookaheadTrackerState {
     /// `abort_all()` (`discard_disk` / `resize_disk`) only aborts lookahead tasks (review 396
     /// finding 2414).
     pub(super) reclaim_handle: Option<tokio::task::JoinHandle<()>>,
+    /// The look for an XFS ([`Vm::spawn_xfs_look`]), one of `tasks`, which is no lookahead: only
+    /// `abort_and_wait` aborts it.
+    pub(super) xfs_look: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -426,6 +429,9 @@ impl LookaheadTracker {
         if let Some(handle) = state.reclaim_handle.take() {
             handle.abort();
         }
+        if let Some(handle) = state.xfs_look.take() {
+            handle.abort();
+        }
         while state.tasks > 0 || state.reclaim_active {
             state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
@@ -438,7 +444,57 @@ impl LookaheadTracker {
     }
 }
 
+/// An auxiliary task's hold of its disk's tracker ([`LookaheadTracker::enter_aux_task`]), let go of
+/// as it ends or is aborted. The task drops what it upgraded of the disk before this.
+#[cfg(target_os = "linux")]
+struct AuxTask {
+    tracker: Arc<LookaheadTracker>,
+    runtime: tokio::runtime::Handle,
+    blocks: std::sync::Weak<BlockDevice>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AuxTask {
+    fn drop(&mut self) {
+        if !self.tracker.reclaim_cancel.load(Ordering::Acquire)
+            && let Some(blocks) = self.blocks.upgrade()
+        {
+            self.tracker.schedule_reclaim_if_needed(&self.runtime, &blocks);
+            drop(blocks);
+        }
+        self.tracker.leave_task();
+    }
+}
+
 impl Vm {
+    /// Has the disk just attached, a live cell's or a version's, looked at for an XFS
+    /// ([`crate::old_xfs::warn`]), whatever the host's memory pressure: one block read,
+    /// which the attachment doesn't wait for, and `detach_disk` aborts and joins.
+    #[cfg(target_os = "linux")]
+    pub(super) fn spawn_xfs_look(&mut self, index: usize) {
+        let Some(disk) = self.regions[index].disk() else {
+            return;
+        };
+        let tracker = Arc::clone(&disk.lookahead_tracker);
+        if !tracker.enter_aux_task() {
+            return;
+        }
+        let cell = disk.blocks.cell().cell();
+        let blocks = Arc::downgrade(disk.blocks.blocks());
+        let task = AuxTask {
+            tracker: Arc::clone(&tracker),
+            runtime: self.runtime.clone(),
+            blocks: blocks.clone(),
+        };
+        let handle = self.runtime.spawn(async move {
+            let _task = task;
+            if let Some(blocks) = blocks.upgrade() {
+                crate::old_xfs::warn(cell, &blocks).await;
+            }
+        });
+        tracker.state.lock().unwrap_or_else(PoisonError::into_inner).xfs_look = Some(handle);
+    }
+
     /// Board 15654: non-blocking radix-tree metadata pre-warmer launched on `attach_disk`.
     /// Walks committed non-hole tree nodes (up to 2,048 leaves) reading ONLY blocks already
     /// resident in `ExtentCache` RAM (`try_extent_for_list_hot` + `try_read_present`), issuing
@@ -462,29 +518,11 @@ impl Vm {
         }
         let read = LookaheadRead::new(disk, 0..disk.size);
         let blocks = Arc::downgrade(disk.blocks.blocks());
-        let id = live.cell();
         let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
         let runtime = self.runtime.clone();
-
-        struct TreeWarmGuard {
-            tracker: Arc<LookaheadTracker>,
-            runtime: tokio::runtime::Handle,
-            blocks: std::sync::Weak<BlockDevice>,
-        }
-        impl Drop for TreeWarmGuard {
-            fn drop(&mut self) {
-                if !self.tracker.reclaim_cancel.load(Ordering::Acquire)
-                    && let Some(blocks) = self.blocks.upgrade()
-                {
-                    self.tracker.schedule_reclaim_if_needed(&self.runtime, &blocks);
-                    drop(blocks);
-                }
-                self.tracker.leave_task();
-            }
-        }
-        let guard = TreeWarmGuard {
+        let guard = AuxTask {
             tracker: Arc::clone(&tracker),
             runtime: runtime.clone(),
             blocks: blocks.clone(),
@@ -497,7 +535,6 @@ impl Vm {
             let Some(blocks) = blocks.upgrade() else {
                 return;
             };
-            crate::disk_image::warn_of_xfs(id, &blocks).await;
             let cancel_ref = &cancel;
             let daemon_ref = &daemon;
             let cell_ref = &cell;

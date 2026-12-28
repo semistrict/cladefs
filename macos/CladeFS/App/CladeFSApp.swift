@@ -1203,7 +1203,7 @@ struct MountTargetView: View {
             .formStyle(.grouped)
             .frame(height: 120)
             .disabled(mounting)
-            Text("CladeFS mounts ext4 only.")
+            Text("CladeFS mounts ext4, and its older XFS disks.")
                 .foregroundStyle(.secondary)
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)

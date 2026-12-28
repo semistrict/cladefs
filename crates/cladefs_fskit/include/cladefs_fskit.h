@@ -111,7 +111,7 @@ typedef struct CladefsByteBuf {
 } CladefsByteBuf;
 
 // Mount the ext4 on a file path or `file://` / `cladefs://` URL in the fused guest. A device
-// holding no ext4 is refused by name.
+// holding neither that nor an old XFS is refused by name.
 CladefsVolume *cladefs_fskit_mount_target(
     const char *target,
     const CladefsMountConfig *config,

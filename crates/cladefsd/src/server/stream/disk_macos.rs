@@ -76,7 +76,11 @@ impl Connection {
                 ));
             }
         };
-        crate::disk_image::warn_of_xfs(open_cell.cell(), &blocks).await;
+        let xfs_look = crate::old_xfs::Look::start(
+            self.tenant.daemon(),
+            open_cell.cell(),
+            Arc::clone(&blocks),
+        );
         *guard = Some(DaxDisk {
             blocks,
             window_len,
@@ -84,6 +88,7 @@ impl Connection {
             mapped_chunks: std::collections::BTreeMap::new(),
             pending_discards: BoundedRanges::new(crate::memory_backend::MAX_DISK_PENDING_DISCARDS),
             failed: false,
+            _xfs_look: xfs_look,
         });
         Ok(size)
     }
