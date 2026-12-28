@@ -147,6 +147,8 @@ _TEST_CI_DATA = [
             "test_ops_examples.py": [
                 "//:docs/architecture.md",
                 "//:docs/cladefs.example.toml",
+                "//:docs/examples/cladefsd-alerts.yml",
+                "//:docs/examples/cladefsd-deployment.yaml",
                 "//:docs/examples/cladefsd.service",
                 "//:docs/operating.md",
                 "//crates/cladefsd:crate_files",
