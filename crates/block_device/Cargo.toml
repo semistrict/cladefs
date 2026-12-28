@@ -19,6 +19,8 @@ thiserror.workspace = true
 [features]
 # A window of memory of its own for tests, here and in sqlite_cladefs' (`testing`).
 testing = []
+# Async read/write/resize/close methods for wasm32 clients (`cladefs_wasm`).
+async-api = []
 
 [lints]
 workspace = true

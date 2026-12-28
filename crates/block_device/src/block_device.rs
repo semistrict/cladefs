@@ -799,7 +799,7 @@ impl BlockDevice {
 
     /// Async variant of [`BlockDevice::close`]. Refuses mapped devices because
     /// synchronous [`Window::map`] callbacks cannot run inside an async executor (review 514 #3282).
-    #[cfg(madsim)]
+    #[cfg(any(madsim, feature = "async-api"))]
     pub async fn close_async(&self) -> Result<(), Error> {
         ensure!(
             self.window.is_none(),
@@ -1907,11 +1907,17 @@ impl BlockDevice {
     }
 
     /// Async variant of [`BlockDevice::resize`].
-    #[cfg(madsim)]
+    #[cfg(any(madsim, feature = "async-api"))]
     pub async fn resize_async(&self, size: u64) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock_async().await?;
         inner.pages.resize(&**self.device, size).await
+    }
+
+    /// Async variant of [`BlockDevice::size`].
+    #[cfg(any(madsim, feature = "async-api"))]
+    pub async fn size_async(&self) -> Result<u64, Error> {
+        Ok(self.lock_async().await?.pages.size())
     }
 
     /// The contents' bytes, as written.
@@ -2236,7 +2242,7 @@ impl BlockDevice {
     }
 
     /// Async variant of [`BlockDevice::flush_with_capacity`].
-    #[cfg(madsim)]
+    #[cfg(any(madsim, feature = "async-api"))]
     pub async fn flush_with_capacity_async(&self, capacity: u64) -> Result<(), Error> {
         self.flush_inner_async(Some(capacity)).await
     }

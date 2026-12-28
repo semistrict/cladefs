@@ -448,6 +448,13 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
 
+    #[cfg(all(feature = "wasm-client", not(feature = "full")))]
+    fn random_u64(&self) -> u64 {
+        let mut buf = [0u8; 8];
+        extent_keys::random::fill(&mut buf);
+        u64::from_le_bytes(buf)
+    }
+
     /// cladefs: the ratchet saying which storage version is written through this bucket (doc-28,
     /// board 15048). Every implementation gives its own: a wrapper delegates or loads it, rather
     /// than falling back, unsaid, to this build's current version.

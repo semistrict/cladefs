@@ -283,12 +283,8 @@ fn listed_then_gone(cell: CellId) -> Error {
 /// Creates `state`, `cell`'s, at its key: written once, one of its own landed though its answer
 /// was lost found its own ([`bucket::create`]); another's there, corrupt. The writer's alone
 /// ([`crate::Writer`], of `full`, board 16378).
-#[cfg(feature = "full")]
-pub(crate) async fn create(
-    bucket: &impl Bucket,
-    cell: CellId,
-    state: &EpochState,
-) -> Result<(), Error> {
+#[cfg(any(feature = "full", feature = "wasm-client"))]
+pub async fn create(bucket: &impl Bucket, cell: CellId, state: &EpochState) -> Result<(), Error> {
     let (_, bytes) = state.encode_for_storage(bucket.ratchet().storage())?;
     let key = layout::state(cell, state.epoch, state.n);
     match bucket::create(bucket, &key, bytes).await? {
