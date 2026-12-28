@@ -131,7 +131,7 @@ pub fn decode_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<State
 /// Like [`decode_under`], also returning the signing [`extent_frame::KeyId`] recorded in the
 /// checkpoint frame header (review 272 #1520).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_under_with_key(
+pub fn decode_under_with_key(
     bytes: &[u8],
     keys: &dyn extent_frame::Keys,
 ) -> Result<(State, extent_frame::KeyId), Error> {

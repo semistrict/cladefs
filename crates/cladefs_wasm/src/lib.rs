@@ -29,9 +29,11 @@ pub use client::{
 };
 pub use device::{BatchRangeRequest, BucketExtentDevice, PrefetchItem, PrefetchPlan};
 pub use gateway::{
-    ByteSpan, CheckpointScope, ForkOriginCheck, GatewayBucketKms, HeadSummary, HeadTransition,
-    KekHeadCheck, KeyClassification, LiveObjectScope, MaterializedCheckpoint, VersionSummary,
-    classify_key, inspect_authenticated_checkpoint_scope, inspect_head,
-    materialize_shared_checkpoint, validate_head_transition, verify_head_kek,
+    ByteSpan, CheckpointScope, EpochStateTransition, ForkOriginCheck, GatewayBucketKms,
+    HeadSummary, HeadTransition, KekHeadCheck, KeyClassification, LiveObjectScope,
+    MaterializedCheckpoint, VersionSummary, classify_key, inspect_authenticated_checkpoint_scope,
+    inspect_bucket_head, inspect_head, inspect_head_with_state, materialize_shared_checkpoint,
+    validate_epoch_state_transition, validate_head_transition, verify_bucket_head_kek,
+    verify_head_kek, verify_head_kek_with_state,
 };
 pub use kms::KmsBridge;

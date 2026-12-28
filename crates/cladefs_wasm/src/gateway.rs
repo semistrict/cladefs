@@ -14,10 +14,12 @@ use crate::kms::{KmsBridge, resolve_ring};
 use base32_id::Short;
 use bucket_cell::bucket::{self, Bucket, BucketFuture, Created};
 use bucket_cell::checkpoint;
-use bucket_cell::layout::{self, CellId, Head, Joined, Record};
+use bucket_cell::keys::Ring;
+use bucket_cell::layout::{self, CellId, EpochState, Fsync, Head, Joined, Record};
 use bucket_cell::metadata::Metadata;
 use bucket_cell::object;
 use bucket_cell::record::Made;
+use bucket_cell::recovery::State;
 use bucket_cell::{Error, head, identity, keys, recovery, states};
 use extent_frame::KeyId;
 use extent_keys::kms::bucket::{self as kms_bucket, KekObject, TenantKek};
@@ -140,11 +142,18 @@ pub struct KeyClassification {
     pub evidence_tenant: Option<String>,
 }
 
-fn decode_record_head(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
-    let record = Record::decode(cell, bytes)?;
-    match Head::joined(cell, record, None)? {
+fn decode_record_head(
+    cell: CellId,
+    head_bytes: &[u8],
+    state_bytes: Option<(u64, u64, &[u8])>,
+) -> Result<Head, Error> {
+    let record = Record::decode(cell, head_bytes)?;
+    let state = state_bytes
+        .map(|(epoch, seq, bytes)| EpochState::decode(cell, epoch, seq, bytes))
+        .transpose()?;
+    match Head::joined(cell, record, state)? {
         Joined::Head(head) => Ok(head),
-        Joined::Behind => Err(Error::Corrupt(format!("{cell}: impossible behind state on None"))),
+        Joined::Behind => Err(Error::Stale),
     }
 }
 
@@ -204,6 +213,7 @@ pub fn classify_key(key: &str) -> KeyClassification {
         layout::Kind::Evidence { at, tenant, .. } => {
             (Some(*at), None, None, Some(Short(*tenant).to_string()))
         }
+        layout::Kind::ReaderPin { at, .. } => (Some(*at), None, None, None),
         _ => (None, None, None, None),
     };
 
@@ -214,6 +224,7 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::State { .. } => (true, true, true, true),
         layout::Kind::Evidence { .. } => (true, true, true, true),
         layout::Kind::Reference { .. } => (true, true, true, true),
+        layout::Kind::ReaderPin { .. } => (false, false, true, false),
         layout::Kind::Head { .. } => (false, true, true, false),
         layout::Kind::Identity | layout::Kind::Buckets => (false, true, false, false),
         // Never expose KEK objects, GC leases, retired marks, ephemeral indexes, or unknown keys
@@ -222,7 +233,6 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::CollectorLease { .. }
         | layout::Kind::Retired { .. }
         | layout::Kind::Pin { .. }
-        | layout::Kind::ReaderPin { .. }
         | layout::Kind::Hold { .. }
         | layout::Kind::Mirror { .. }
         | layout::Kind::Decommissioned { .. }
@@ -283,10 +293,33 @@ pub struct HeadSummary {
     pub ephemeral: bool,
 }
 
-/// Decodes raw `head` bytes for `cell` and returns a JSON-safe [`HeadSummary`] (all 64-bit
-/// identifiers/tokens encoded as decimal/base32 strings so JS IEEE-754 never truncates them).
+/// Decodes raw `head` record bytes for `cell` (optionally joined with its newest `EpochState`
+/// bytes) and returns a JSON-safe [`HeadSummary`] (all 64-bit identifiers/tokens encoded as
+/// decimal/base32 strings so JS IEEE-754 never truncates them; review 1997 #7701).
+pub fn inspect_head_with_state(
+    cell: CellId,
+    head_bytes: &[u8],
+    state_bytes: Option<(u64, u64, &[u8])>,
+) -> Result<HeadSummary, Error> {
+    let head = decode_record_head(cell, head_bytes, state_bytes)?;
+    Ok(HeadSummary::from_head(cell, &head))
+}
+
+/// Decodes raw `head` record bytes for `cell` without an `EpochState` (record metadata only; use
+/// [`inspect_head_with_state`] or [`inspect_bucket_head`] when segment/version progress is needed).
 pub fn inspect_head(cell: CellId, bytes: &[u8]) -> Result<HeadSummary, Error> {
-    let head = decode_record_head(cell, bytes)?;
+    inspect_head_with_state(cell, bytes, None)
+}
+
+/// Resolves `cell`'s authoritative trusted joined [`Head`] directly from `bucket` (record + newest
+/// epoch state) and returns its [`HeadSummary`] (review 1997 #7701).
+pub async fn inspect_bucket_head<B: Bucket>(
+    bucket: &B,
+    cell: CellId,
+) -> Result<HeadSummary, Error> {
+    let Some(head) = states::trusted_waiting(bucket, cell).await? else {
+        return Err(Error::NoCell);
+    };
     Ok(HeadSummary::from_head(cell, &head))
 }
 
@@ -355,16 +388,12 @@ pub struct KekHeadCheck {
     pub has_shared_versions: bool,
 }
 
-/// Decodes `head_bytes` for `cell` and checks whether `wrapped` matches a KEK actually stored in
-/// `head.keks`, whether the head is live, and (for foreign shared-version unwraps) whether the
-/// KEK generation is bounded to `max_shared_dek_gen` (review 514 #3249, review 522 #3336).
-pub fn verify_head_kek(
+fn verify_kek_on_head(
     cell: CellId,
-    head_bytes: &[u8],
+    head: &Head,
     wrapped: &[u8],
     max_shared_dek_gen: Option<u32>,
-) -> Result<KekHeadCheck, Error> {
-    let head = decode_record_head(cell, head_bytes)?;
+) -> KekHeadCheck {
     let kek_generation =
         head.keks.iter().find(|k| k.wrapped.0.as_slice() == wrapped).map(|k| k.generation);
     let present = kek_generation.is_some();
@@ -384,7 +413,7 @@ pub fn verify_head_kek(
         },
         None => false,
     };
-    Ok(KekHeadCheck {
+    KekHeadCheck {
         cell: cell.to_string(),
         present,
         kek_generation,
@@ -395,7 +424,48 @@ pub fn verify_head_kek(
         ephemeral: head.ephemeral_owner.is_some(),
         default_tenant,
         has_shared_versions,
-    })
+    }
+}
+
+/// Decodes `head_bytes` (optionally joined with `state_bytes`) for `cell` and checks whether
+/// `wrapped` matches a KEK stored in `head.keks`, whether the head is live, and whether the KEK
+/// generation is allowed for shared-version reads (review 514 #3249, review 522 #3336, review
+/// 1997 #7701).
+pub fn verify_head_kek_with_state(
+    cell: CellId,
+    head_bytes: &[u8],
+    state_bytes: Option<(u64, u64, &[u8])>,
+    wrapped: &[u8],
+    max_shared_dek_gen: Option<u32>,
+) -> Result<KekHeadCheck, Error> {
+    let head = decode_record_head(cell, head_bytes, state_bytes)?;
+    Ok(verify_kek_on_head(cell, &head, wrapped, max_shared_dek_gen))
+}
+
+/// Decodes raw `head` record bytes for `cell` without an `EpochState` and verifies `wrapped`. Use
+/// [`verify_head_kek_with_state`] or [`verify_bucket_head_kek`] when `has_shared_versions` or
+/// epoch progress is needed (review 1997 #7701).
+pub fn verify_head_kek(
+    cell: CellId,
+    head_bytes: &[u8],
+    wrapped: &[u8],
+    max_shared_dek_gen: Option<u32>,
+) -> Result<KekHeadCheck, Error> {
+    verify_head_kek_with_state(cell, head_bytes, None, wrapped, max_shared_dek_gen)
+}
+
+/// Resolves `cell`'s authoritative trusted joined [`Head`] directly from `bucket` and verifies
+/// `wrapped` against it (review 1997 #7701).
+pub async fn verify_bucket_head_kek<B: Bucket>(
+    bucket: &B,
+    cell: CellId,
+    wrapped: &[u8],
+    max_shared_dek_gen: Option<u32>,
+) -> Result<KekHeadCheck, Error> {
+    let Some(head) = states::trusted_waiting(bucket, cell).await? else {
+        return Err(Error::NoCell);
+    };
+    Ok(verify_kek_on_head(cell, &head, wrapped, max_shared_dek_gen))
 }
 
 /// Exclusive byte range `[start, end)` within a stored R2 object.
@@ -485,10 +555,9 @@ pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
     if target_head.ephemeral_owner.is_some() {
         return Err(Error::Read(format!("cell {target_cell} is ephemeral")));
     }
-    if target_head.deks.is_empty() && !target_head.keks.is_empty() {
-        return Err(Error::Corrupt(format!("cell {target_cell} has KEKs without DEKs")));
-    }
-    if target_head.deks.is_empty() && target_head.origin().is_some() {
+    // Unconditionally require at least one own DEK on `target_head` so `checkpoint::decode_under`
+    // can never fall into collector-only unchecked mode on an empty ring (review 1997 #7711).
+    if target_head.deks.is_empty() {
         return Err(Error::Corrupt(format!(
             "cell {target_cell} has no own DEKs on head for authenticated checkpoint inspection"
         )));
@@ -496,7 +565,14 @@ pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
 
     let kms = GatewayBucketKms::new(Arc::clone(&bucket), master_keys);
     let ring = resolve_ring(&*bucket, &kms, target_cell, &target_head, false).await?;
-    let state = checkpoint::decode_under(checkpoint_bytes, &ring.of(target_cell.id))?;
+    let (state, auth_key) =
+        checkpoint::decode_under_with_key(checkpoint_bytes, &ring.of(target_cell.id))?;
+    if state.cell != target_cell {
+        return Err(Error::Corrupt(format!(
+            "checkpoint belongs to {}, not {target_cell}",
+            state.cell
+        )));
+    }
     if state.through != Some(expected_at) {
         return Err(Error::Corrupt(format!(
             "checkpoint through {:?} does not match expected cut {expected_at}",
@@ -584,41 +660,26 @@ pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
         }
     }
 
-    // O(1) DEK cap resolution for `/v1/kms/unwrap` (review 535 #3436).
+    // Unified DEK cap resolution covering BOTH the authenticated checkpoint signer AND every live
+    // own-cell object, failing hard on any missing or undecodable live tail (review 535 #3436,
+    // review 1997 #7712).
     if need_dek_cap {
+        let mut cap = auth_key.generation;
         if target_head.deks.len() == 1 {
-            max_live_dek_gen = Some(target_head.deks[0].generation);
+            cap = cap.max(target_head.deks[0].generation);
         } else {
-            let mut own_keys: Vec<(u64, &String)> = by_key
-                .keys()
-                .filter_map(|k| {
-                    if layout::owner(k) != Some(target_cell) {
-                        return None;
-                    }
-                    let seg = match layout::kind(k) {
-                        layout::Kind::Segment { segment, .. }
-                        | layout::Kind::Extent { segment, .. } => segment,
-                        _ => 0,
-                    };
-                    Some((seg, k))
-                })
-                .collect();
-            own_keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
-            for &(_, key) in own_keys.iter().take(8) {
-                if let Some(tail) = object::tail(&*bucket, key).await? {
-                    let parts = tail.open(&ring.of(target_cell.id))?;
-                    let g = parts.frame.encryption.keyed().0.generation;
-                    max_live_dek_gen = Some(max_live_dek_gen.map_or(g, |cur| cur.max(g)));
-                }
-            }
-            // Fallback DEK cap hint from checkpoint signer when no own-cell extents exist; `None`
-            // leaves the caller without an extra generation cap.
-            if max_live_dek_gen.is_none()
-                && let Ok(frame) = extent_frame::Frame::of(checkpoint_bytes)
-            {
-                max_live_dek_gen = Some(frame.encryption.keyed().0.generation);
+            let mut own_keys: Vec<&String> =
+                by_key.keys().filter(|k| layout::owner(k) == Some(target_cell)).collect();
+            own_keys.sort_unstable();
+            for key in own_keys {
+                let tail = object::tail(&*bucket, key)
+                    .await?
+                    .ok_or_else(|| Error::Lost(format!("missing live object tail {key}")))?;
+                let parts = tail.open(&ring.of(target_cell.id))?;
+                cap = cap.max(parts.frame.encryption.keyed().0.generation);
             }
         }
+        max_live_dek_gen = Some(cap);
     }
 
     Ok(CheckpointScope {
@@ -683,13 +744,13 @@ pub fn validate_head_transition(
     };
     let expected_format = layout::format_for_storage(storage)?;
 
-    let next = decode_record_head(cell, next_bytes)?;
+    let next = decode_record_head(cell, next_bytes, None)?;
     if next.format > expected_format {
         return Err(Error::Format { cell, format: next.format });
     }
     // Validate encoding at the bucket's storage version; encoded bytes are discarded.
     let _ = Record::of(&next).encode_for_storage(storage)?;
-    let prev = prev_bytes.map(|prev| decode_record_head(cell, prev)).transpose()?;
+    let prev = prev_bytes.map(|prev| decode_record_head(cell, prev, None)).transpose()?;
 
     match prev {
         None => {
@@ -702,6 +763,14 @@ pub fn validate_head_transition(
                 return Err(Error::Corrupt(
                     "new head cannot be created as ephemeral or with a local copy".into(),
                 ));
+            }
+            if next.opened.is_some() {
+                return Err(Error::Corrupt(
+                    "new head cannot be created with an opened epoch".into(),
+                ));
+            }
+            if next.wal_peer.is_some() || next.level == Some(Fsync::Wal) {
+                return Err(Error::WalUnavailable { cell });
             }
             if next.end != 0 || next.swaps != 0 || next.epoch != 0 {
                 return Err(Error::Corrupt(format!(
@@ -794,6 +863,18 @@ pub fn validate_head_transition(
             if prev.ephemeral_owner.is_some() {
                 return Err(Error::Stale);
             }
+            // A browser gateway has no Peer WAL recovery capability: refuse touching any
+            // WAL-backed cell or introducing a WAL level/peer (review 1997 #7703).
+            if prev.wal_peer.is_some()
+                || prev.level == Some(Fsync::Wal)
+                || next.wal_peer.is_some()
+                || next.level == Some(Fsync::Wal)
+            {
+                return Err(Error::WalUnavailable { cell });
+            }
+            if prev.level.is_some() && next.level != prev.level {
+                return Err(Error::Corrupt("head fsync level cannot be mutated".into()));
+            }
             if next.ephemeral_owner.is_some() {
                 return Err(Error::Corrupt("head update cannot set ephemeral_owner".into()));
             }
@@ -809,58 +890,13 @@ pub fn validate_head_transition(
             if next.token < prev.token {
                 return Err(Error::Stale);
             }
-            if next.end < prev.end {
+            // Every conditional record write must strictly increment `swaps` (matching
+            // `head::write`; review 1997 #7704).
+            if next.swaps <= prev.swaps {
                 return Err(Error::Corrupt(format!(
-                    "head end regressed ({} < {})",
-                    next.end, prev.end
-                )));
-            }
-            // Preserve every previously committed segment-to-epoch run in `0..prev.end`, and
-            // require any newly appended run to start at or beyond `prev.end` under `next.epoch`
-            // so committed segments cannot be remapped (review 522 #3341; review 533 #3414).
-            if !next.runs.starts_with(&prev.runs) {
-                return Err(Error::Corrupt(
-                    "head update must preserve previously committed segment runs".into(),
-                ));
-            }
-            for &(from, run_epoch) in &next.runs[prev.runs.len()..] {
-                if from < prev.end || from >= next.end {
-                    return Err(Error::Corrupt(format!(
-                        "appended segment run starting at {from} must lie in {}..{}",
-                        prev.end, next.end
-                    )));
-                }
-                if run_epoch != next.epoch {
-                    return Err(Error::Corrupt(format!(
-                        "appended segment run epoch {run_epoch} must match head epoch {}",
-                        next.epoch
-                    )));
-                }
-            }
-            // When `end` advances, every newly acknowledged segment (`prev.end..next.end`) MUST
-            // map to `next.epoch` — preventing a writer from omitting its new run and extending a
-            // fenced writer's previous run (review 535 #3433).
-            if next.end > prev.end && next.epoch_of(prev.end) != Some(next.epoch) {
-                return Err(Error::Corrupt(format!(
-                    "head advancing end {}..{} must map new segments to current epoch {} (got {:?})",
-                    prev.end,
-                    next.end,
-                    next.epoch,
-                    next.epoch_of(prev.end)
-                )));
-            }
-            if next.swaps < prev.swaps {
-                return Err(Error::Corrupt(format!(
-                    "head swaps regressed ({} < {})",
+                    "head update must strictly increment swaps ({} <= {})",
                     next.swaps, prev.swaps
                 )));
-            }
-            if (next.end > prev.end || (next.epoch > prev.epoch && !next.deleted()))
-                && next.swaps <= prev.swaps
-            {
-                return Err(Error::Corrupt(
-                    "head swap/takeover must strictly increment swaps".into(),
-                ));
             }
             let (is_fork_finalize, fork_check) = match (&prev.made, &next.made) {
                 (Made::Forking { origin: a, version }, Made::Clone(b)) if a == b => (
@@ -894,6 +930,42 @@ pub fn validate_head_transition(
             }
             if is_takeover && next.holder == 0 {
                 return Err(Error::Corrupt("head takeover must set a non-zero holder".into()));
+            }
+            // Preserve the first opened epoch across all subsequent takes and updates, and
+            // require the first takeover of an unopened cell to open at `next.epoch` (matching
+            // `head::take_cancellable`; review 1997 #7704).
+            match prev.opened {
+                Some(opened) if next.opened != Some(opened) => {
+                    return Err(Error::Corrupt(format!(
+                        "head opened epoch cannot be rewritten ({:?} != Some({opened}))",
+                        next.opened
+                    )));
+                }
+                None if is_takeover && next.opened != Some(next.epoch) => {
+                    return Err(Error::Corrupt(format!(
+                        "first takeover must set opened=Some({}) (got {:?})",
+                        next.epoch, next.opened
+                    )));
+                }
+                None if !is_takeover && next.opened.is_some() => {
+                    return Err(Error::Corrupt(format!(
+                        "non-takeover update cannot set opened epoch ({:?})",
+                        next.opened
+                    )));
+                }
+                _ => {}
+            }
+            // Clearing a host local `copy` is only permitted on transitions that actually
+            // relinquish ownership (takeover, delete, or shred; review 1997 #7704).
+            if prev.copy.is_some()
+                && next.copy.is_none()
+                && !is_takeover
+                && !next.deleted()
+                && !next.shredded
+            {
+                return Err(Error::Corrupt(
+                    "same-epoch head update cannot drop existing local copy".into(),
+                ));
             }
 
             if next.owner != prev.owner {
@@ -1004,6 +1076,192 @@ pub fn validate_head_transition(
     }
 }
 
+/// Validated `EpochState` publication metadata returned by [`validate_epoch_state_transition`]
+/// so the gateway enforces monotonic segment progress, run prefixes, taking-epoch match, and
+/// version count limits on every `Kind::State` write (review 1997 #7702).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochStateTransition {
+    pub cell: String,
+    pub epoch: String,
+    pub seq: String,
+    pub prev_end: u64,
+    pub next_end: u64,
+    pub versions: usize,
+}
+
+/// Validates a client-submitted per-epoch state write (`<C>e/<epoch>/s/<seq>`) against the
+/// bucket's storage ratchet, the cell's live taking `Record`, and the prior published/frozen
+/// `EpochState` if any (review 1997 #7702).
+pub fn validate_epoch_state_transition(
+    cell: CellId,
+    formats_bytes: Option<&[u8]>,
+    head_bytes: &[u8],
+    prev_state: Option<(u64, u64, &[u8])>,
+    epoch: u64,
+    seq: u64,
+    next_state_bytes: &[u8],
+) -> Result<EpochStateTransition, Error> {
+    let storage = match formats_bytes {
+        Some(raw) => Metadata::decode(raw)?.storage,
+        None => formats::gates::CURRENT_STORAGE,
+    };
+    let expected_format = layout::format_for_storage(storage)?;
+
+    let record = Record::decode(cell, head_bytes)?;
+    if record.deleted() {
+        return Err(Error::Deleted);
+    }
+    if record.shredded {
+        return Err(keys::shredded(cell));
+    }
+    if record.ephemeral_owner.is_some() || record.promoting.is_some() {
+        return Err(Error::Stale);
+    }
+    if record.wal_peer.is_some() || record.level == Some(Fsync::Wal) {
+        return Err(Error::WalUnavailable { cell });
+    }
+    if record.epoch == 0 || epoch != record.epoch {
+        return Err(Error::Fenced);
+    }
+
+    let next_state = EpochState::decode(cell, epoch, seq, next_state_bytes)?;
+    if next_state.format > expected_format {
+        return Err(Error::Format { cell, format: next_state.format });
+    }
+    // Validate encoding at the bucket's storage version; encoded bytes are discarded.
+    let _ = next_state.encode_for_storage(storage)?;
+    if next_state.versions.len() > layout::MAX_VERSIONS {
+        return Err(Error::Corrupt(format!(
+            "epoch state carries {} versions (max {})",
+            next_state.versions.len(),
+            layout::MAX_VERSIONS
+        )));
+    }
+    let Joined::Head(next_head) = Head::joined(cell, record.clone(), Some(next_state.clone()))?
+    else {
+        return Err(Error::Fenced);
+    };
+
+    let prev_end = if let Some((prev_epoch, prev_seq, prev_bytes)) = prev_state {
+        let prev_state = EpochState::decode(cell, prev_epoch, prev_seq, prev_bytes)?;
+        if (next_state.epoch, next_state.n) <= (prev_state.epoch, prev_state.n) {
+            return Err(Error::Stale);
+        }
+        if next_state.end < prev_state.end {
+            return Err(Error::Corrupt(format!(
+                "epoch state end regressed ({} < {})",
+                next_state.end, prev_state.end
+            )));
+        }
+        if next_state.closed_end < prev_state.closed_end {
+            return Err(Error::Corrupt(format!(
+                "epoch state closed_end regressed ({} < {})",
+                next_state.closed_end, prev_state.closed_end
+            )));
+        }
+        if next_state.epoch == prev_state.epoch
+            && (next_state.closed_end != prev_state.closed_end
+                || next_state.runs != prev_state.runs)
+        {
+            return Err(Error::Corrupt(
+                "same-epoch state cannot mutate frozen closed_end or closed runs".into(),
+            ));
+        }
+        let Joined::Head(prev_head) = Head::joined(cell, record, Some(prev_state))? else {
+            return Err(Error::Fenced);
+        };
+        if !next_head.runs.starts_with(&prev_head.runs) {
+            return Err(Error::Corrupt(
+                "epoch state update must preserve previously committed segment runs".into(),
+            ));
+        }
+        for &(from, run_epoch) in &next_head.runs[prev_head.runs.len()..] {
+            if from < prev_head.end || from >= next_head.end {
+                return Err(Error::Corrupt(format!(
+                    "appended segment run starting at {from} must lie in {}..{}",
+                    prev_head.end, next_head.end
+                )));
+            }
+            if run_epoch != next_state.epoch && next_state.epoch == prev_epoch {
+                return Err(Error::Corrupt(format!(
+                    "appended segment run epoch {run_epoch} must match state epoch {}",
+                    next_state.epoch
+                )));
+            }
+        }
+        if next_state.epoch == prev_epoch
+            && next_head.end > prev_head.end
+            && next_head.epoch_of(prev_head.end) != Some(next_state.epoch)
+        {
+            return Err(Error::Corrupt(format!(
+                "state advancing end {}..{} must map new segments to epoch {} (got {:?})",
+                prev_head.end,
+                next_head.end,
+                next_state.epoch,
+                next_head.epoch_of(prev_head.end)
+            )));
+        }
+        prev_head.end
+    } else {
+        0
+    };
+
+    Ok(EpochStateTransition {
+        cell: cell.to_string(),
+        epoch: next_state.epoch.to_string(),
+        seq: next_state.n.to_string(),
+        prev_end,
+        next_end: next_state.end,
+        versions: next_state.versions.len(),
+    })
+}
+
+/// Selects the authoritative historical DEK generation for signing a missing checkpoint of `cell`
+/// covering `state`: the maximum DEK generation across all live own-cell objects referenced by
+/// `state` (failing hard if any live own-cell tail is missing or fails authentication), or the
+/// oldest own DEK generation if `state` holds no own-cell extents yet (review 533 #3411, review
+/// 1997 #7712).
+pub(crate) async fn select_historical_checkpoint_key<B: Bucket>(
+    bucket: &B,
+    cell: CellId,
+    state: &State,
+    ring: &Ring,
+) -> Result<(Arc<Secret>, KeyId), Error> {
+    let mut max_live_gen: Option<u32> = None;
+    let mut unique_own_keys: BTreeSet<String> = BTreeSet::new();
+    for loc in state.extents.values() {
+        if layout::owner(&loc.key) == Some(cell) {
+            unique_own_keys.insert(loc.key.to_string());
+        }
+    }
+    for key in &unique_own_keys {
+        let tail = object::tail(bucket, key)
+            .await?
+            .ok_or_else(|| Error::Lost(format!("missing live object tail {key}")))?;
+        let parts = tail.open(&ring.of(cell.id))?;
+        let g = parts.frame.encryption.keyed().0.generation;
+        max_live_gen = Some(max_live_gen.map_or(g, |cur| cur.max(g)));
+    }
+    let own_deks: Vec<(u32, Secret)> = ring
+        .clone_deks()
+        .into_iter()
+        .filter(|(c, _, _)| *c == cell)
+        .map(|(_, g, s)| (g, s))
+        .collect();
+    match max_live_gen {
+        Some(target_gen) => own_deks
+            .into_iter()
+            .find(|(g, _)| *g == target_gen)
+            .map(|(g, s)| (Arc::new(s), KeyId { cell: cell.id, generation: g })),
+        None => own_deks
+            .into_iter()
+            .min_by_key(|(g, _)| *g)
+            .map(|(g, s)| (Arc::new(s), KeyId { cell: cell.id, generation: g })),
+    }
+    .ok_or_else(|| Error::Kms(format!("missing DEK for cell {cell} to materialize checkpoint")))
+}
+
 /// Result of materializing a parent version checkpoint server-side on the gateway (review 514
 /// #3277).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1065,10 +1323,16 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
     let ring = resolve_ring(&*bucket, &kms, parent, &parent_head, false).await?;
 
     // Authenticate any already-present checkpoint instead of trusting HEAD existence (review 522
-    // #3355).
+    // #3355, review 1997 #7711).
     let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
     if let Some(existing) = bucket::get(&*bucket, &ckpt_key).await? {
         let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+        if decoded.cell != parent {
+            return Err(Error::Corrupt(format!(
+                "existing checkpoint {ckpt_key} belongs to {}, not {parent}",
+                decoded.cell
+            )));
+        }
         if decoded.through != Some(ver.at) {
             return Err(Error::Corrupt(format!(
                 "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -1087,41 +1351,9 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
 
     // Sign a missing historical checkpoint with the historical DEK generation actually used by
     // `ver`'s live data (or the oldest available DEK generation if empty) rather than a newer
-    // post-cut rotated private DEK (review 533 #3411).
-    let mut max_live_gen: Option<u32> = None;
-    let mut unique_own_keys: BTreeSet<String> = BTreeSet::new();
-    for loc in recovered.state.extents.values() {
-        if layout::owner(&loc.key) == Some(parent) {
-            unique_own_keys.insert(loc.key.to_string());
-        }
-    }
-    for key in &unique_own_keys {
-        if let Some(tail) = object::tail(&*bucket, key).await?
-            && let Ok(parts) = tail.open(&ring.of(parent.id))
-        {
-            let g = parts.frame.encryption.keyed().0.generation;
-            max_live_gen = Some(max_live_gen.map_or(g, |cur| cur.max(g)));
-        }
-    }
-    let own_deks: Vec<(u32, Secret)> = ring
-        .clone_deks()
-        .into_iter()
-        .filter(|(c, _, _)| *c == parent)
-        .map(|(_, g, s)| (g, s))
-        .collect();
-    let encrypting = match max_live_gen {
-        Some(target_gen) => own_deks
-            .into_iter()
-            .find(|(g, _)| *g == target_gen)
-            .map(|(g, s)| (Arc::new(s), KeyId { cell: parent.id, generation: g })),
-        None => own_deks
-            .into_iter()
-            .min_by_key(|(g, _)| *g)
-            .map(|(g, s)| (Arc::new(s), KeyId { cell: parent.id, generation: g })),
-    }
-    .ok_or_else(|| {
-        Error::Kms(format!("missing DEK for parent {parent} to materialize checkpoint"))
-    })?;
+    // post-cut rotated private DEK (review 533 #3411, review 1997 #7712).
+    let encrypting =
+        select_historical_checkpoint_key(&*bucket, parent, &recovered.state, &ring).await?;
     let format = layout::format_for_storage(bucket.ratchet().storage())?;
     let (ckpt_bytes, _) = checkpoint::encode_kept_as(&recovered.state, &encrypting, format);
     match bucket::create(&*bucket, &ckpt_key, ckpt_bytes).await? {
@@ -1133,6 +1365,12 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
         }),
         Created::Exists(existing) => {
             let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+            if decoded.cell != parent {
+                return Err(Error::Corrupt(format!(
+                    "existing checkpoint {ckpt_key} belongs to {}, not {parent}",
+                    decoded.cell
+                )));
+            }
             if decoded.through != Some(ver.at) {
                 return Err(Error::Corrupt(format!(
                     "existing checkpoint {ckpt_key} has mismatched through {:?}",

@@ -16,9 +16,11 @@ use bytes::Bytes;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bucket metadata written at the current storage version that both sides speak.
+#[allow(dead_code)]
 pub fn interop_metadata() -> Metadata {
     Metadata::at(formats::gates::CURRENT_STORAGE)
 }
@@ -30,14 +32,14 @@ pub fn interop_bucket(root: PathBuf) -> DirBucket {
 
 pub struct DirBucket {
     root: PathBuf,
-    ratchet: gates::Ratchet,
+    ratchet: Arc<gates::Ratchet>,
     rng: AtomicU64,
 }
 
 impl DirBucket {
     pub fn open(root: PathBuf, ratchet: gates::Ratchet) -> Self {
         fs::create_dir_all(&root).expect("create bucket root dir");
-        Self { root, ratchet, rng: AtomicU64::new(0x9e37_79b9_7f4a_7c15) }
+        Self { root, ratchet: Arc::new(ratchet), rng: AtomicU64::new(0x9e37_79b9_7f4a_7c15) }
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -199,5 +201,13 @@ impl Bucket for DirBucket {
 
     fn ratchet(&self) -> &gates::Ratchet {
         &self.ratchet
+    }
+
+    fn ratchet_shared(&self) -> Arc<gates::Ratchet> {
+        Arc::clone(&self.ratchet)
+    }
+
+    async fn stopping(&self) {
+        std::future::pending::<()>().await
     }
 }

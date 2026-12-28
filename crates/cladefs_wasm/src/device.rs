@@ -18,11 +18,12 @@ use bucket_cell::layout::{
     self, CellId, Chain, Contents, Footer, Head, KeyArg as _, NewVersion, Origin, PART,
 };
 use bucket_cell::object::{self, Tail};
+use bucket_cell::reader_pin::{PIN_LIVE_MS, PIN_REFRESH, ReaderPin};
 use bucket_cell::recovery::State;
 use bucket_cell::{EPOCH_SHIFT, Error};
 use bytes::Bytes;
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
+use extent_device::{Device, DeviceFuture, ExtentId, WriteFlags, WriteOptions};
 use extent_frame::Parts;
 use extent_frame::segment::{TAG_SHIFT, epoch_of};
 use futures::StreamExt as _;
@@ -151,6 +152,38 @@ struct MutableState {
     evidence: Option<EvidenceRecorder>,
 }
 
+/// RAII guard that latches `failed = true` if an epoch-state publication future is dropped
+/// (cancelled) or returns an ambiguous error before completing `states::create` + `states::count`
+/// (hotbed review 1997 #7706).
+struct PublishGuard<'a> {
+    failed: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> PublishGuard<'a> {
+    fn arm(failed: &'a AtomicBool) -> Self {
+        Self { failed, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct ActiveReaderPin {
+    pin: Option<ReaderPin>,
+    confirmed_ms: u64,
+    expired: bool,
+}
+
 /// `extent_device::Device` backed directly by `bucket_cell::Bucket` + `PartCache`.
 pub struct BucketExtentDevice<B: Bucket, C: PartCache> {
     bucket: Arc<B>,
@@ -160,16 +193,19 @@ pub struct BucketExtentDevice<B: Bucket, C: PartCache> {
     read_only: bool,
     storage_version: u32,
     budget: TransferBudget,
+    closed: AtomicBool,
     fenced: AtomicBool,
-    /// Latched after an ambiguous `head::swap` failure so retries cannot silently report success
-    /// with an empty batch or double-commit (review 514 #3257).
+    /// Latched after an ambiguous `states::create`/`count` failure or cancellation so retries
+    /// cannot silently roll back to a stale `held.head` (review 514 #3257, review 1997 #7706).
     failed: AtomicBool,
     mutable: Mutex<MutableState>,
     writer: futures::lock::Mutex<Option<WriterState>>,
+    reader_pin: futures::lock::Mutex<Option<ActiveReaderPin>>,
 }
 
 impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
     /// Creates a read-only device over recovered `state` (for a version or head snapshot).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_read_only(
         bucket: Arc<B>,
         cache: Arc<C>,
@@ -178,6 +214,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         ring: Arc<Ring>,
         storage_version: u32,
         evidence_origin: Option<(Origin, u64)>,
+        reader_pin: Option<(ReaderPin, u64)>,
     ) -> Self {
         let evidence = evidence_origin.map(|(origin, tenant)| {
             let origin_extents: BTreeSet<ExtentId> = state.extents.keys().copied().collect();
@@ -198,6 +235,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             read_only: true,
             storage_version,
             budget: TransferBudget::new(BLOCK_SIZE as usize, TRANSFER_BUDGET_BYTES),
+            closed: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             mutable: Mutex::new(MutableState {
@@ -208,7 +246,43 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 evidence,
             }),
             writer: futures::lock::Mutex::new(None),
+            reader_pin: futures::lock::Mutex::new(reader_pin.map(|(pin, confirmed_ms)| {
+                ActiveReaderPin { pin: Some(pin), confirmed_ms, expired: false }
+            })),
         }
+    }
+
+    /// Ensures any active read-only GC pin is still within [`PIN_LIVE_MS`], refreshing it once
+    /// [`PIN_REFRESH`] has elapsed (hotbed review 1997 #7705).
+    async fn ensure_reader_pin_fresh(&self) -> Result<(), Error> {
+        let mut guard = self.reader_pin.lock().await;
+        let Some(active) = guard.as_mut() else {
+            return Ok(());
+        };
+        if active.expired {
+            return Err(Error::Stale);
+        }
+        let now = self.bucket.now();
+        let elapsed = now.saturating_sub(active.confirmed_ms);
+        if elapsed >= PIN_LIVE_MS {
+            active.expired = true;
+            return Err(Error::Stale);
+        }
+        if elapsed >= PIN_REFRESH.as_millis() as u64 {
+            let sent_ms = now;
+            if let Some(pin) = active.pin.as_mut() {
+                match pin.refresh(&*self.bucket).await {
+                    Ok(true) => active.confirmed_ms = sent_ms,
+                    Ok(false) => {
+                        active.expired = true;
+                        active.pin = None;
+                        return Err(Error::Stale);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Creates a writable device holding `held` (after `head::take`) over recovered `state`.
@@ -250,6 +324,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             read_only: false,
             storage_version,
             budget: TransferBudget::new(BLOCK_SIZE as usize, TRANSFER_BUDGET_BYTES),
+            closed: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             mutable: Mutex::new(MutableState {
@@ -266,6 +341,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 next_state_n,
                 in_flight_seal: None,
             })),
+            reader_pin: futures::lock::Mutex::new(None),
         }
     }
 
@@ -660,143 +736,17 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
     ///   `failed = true` so the device refuses further mutations.
     /// - Returns `(footer, committed_state_snapshot)` captured under the same `writer` lock so
     ///   `make_version` checkpoints capture the exact segment state (review 514 #3276).
-    async fn seal_and_upload(
+    async fn upload_and_publish_prepared(
         &self,
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-        version_cut: Option<NewVersion>,
-    ) -> Result<Option<(Footer, State)>, Error> {
-        if self.read_only {
-            return Err(Error::Read("cell is read-only".into()));
-        }
-        if self.is_fenced() {
-            return Err(Error::Fenced);
-        }
-        if self.is_failed() {
-            return Err(Error::Read("device failed after ambiguous commit".into()));
-        }
-        let mut writer_guard = self.writer.lock().await;
-        if self.is_fenced() {
-            return Err(Error::Fenced);
-        }
-        if self.is_failed() {
-            return Err(Error::Read("device failed after ambiguous commit".into()));
-        }
-        let writer =
-            writer_guard.as_mut().ok_or_else(|| Error::Read("cell has no active writer".into()))?;
-
-        // If a previous seal attempt failed before `head::swap`, finish uploading that exact
-        // prepared ciphertext first so retries never regenerate fresh random salts and collide
-        // with their own earlier partial upload (review 522 #3349).
-        let reuse_prepared = writer.in_flight_seal.as_ref().is_some_and(|prep| {
-            prep.footer.contents.root.as_deref() == root
-                && prep.footer.contents.capacity == capacity
-                && prep.version_cut == version_cut
-        });
-
-        let prepared = if reuse_prepared {
-            writer.in_flight_seal.take().unwrap()
-        } else {
-            if writer.in_flight_seal.is_some() {
-                return Err(Error::Read(
-                    "previous upload attempt failed; retry the same flush or reopen the cell"
-                        .into(),
-                ));
-            }
-            // Promote open_extents into sealed_pending so they become write-once immediately while
-            // remaining readable and recoverable until head::swap succeeds (review 514 #3257, #3267).
-            let (batch_extents, frees, batch_free_count) = {
-                let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-                let open = std::mem::take(&mut st.open_extents);
-                for (id, bytes) in open {
-                    st.sealed_pending.insert(id, bytes);
-                }
-                let extents: Vec<(ExtentId, Vec<u8>)> =
-                    st.sealed_pending.iter().map(|(&id, b)| (id, b.clone())).collect();
-                let frees = st.pending_frees.clone();
-                let free_count = frees.len();
-                (extents, frees, free_count)
-            };
-
-            if batch_extents.is_empty()
-                && frees.is_empty()
-                && root.is_none()
-                && capacity.is_none()
-                && version_cut.is_none()
-            {
-                return Ok(None);
-            }
-
-            let encrypting = self.ring.try_encrypting()?;
-            let format = layout::format_for_storage(self.storage_version)?;
-            let epoch = writer.held.head.epoch;
-            let seg_num = writer.chain.next_segment();
-
-            let mut data = Vec::new();
-            let mut packed_extents: Vec<(ExtentId, u64, u64)> = Vec::new();
-            let mut own_meta: Vec<(u64, u64)> = Vec::new();
-            let mut own_uploads: Vec<(String, Bytes)> = Vec::new();
-            let mut max_seq = writer.chain.next_sequence();
-
-            for (extent, bytes) in &batch_extents {
-                if extent.cell == self.cell.id {
-                    max_seq = max_seq.max(extent.sequence.saturating_add(1));
-                }
-                if extent.cell == self.cell.id && bytes.len() >= OWN_EXTENT_THRESHOLD {
-                    let own_key = layout::extent_key(self.cell, epoch, seg_num, *extent);
-                    let framed = layout::own_extent_as(*extent, bytes, &encrypting, format);
-                    own_meta.push((extent.sequence, bytes.len() as u64));
-                    own_uploads.push((own_key, Bytes::from(framed)));
-                } else {
-                    let offset = data.len() as u64;
-                    let len = bytes.len() as u64;
-                    data.extend_from_slice(bytes);
-                    packed_extents.push((*extent, offset, len));
-                }
-            }
-
-            let commit_epoch = writer.next_commit_epoch;
-            let commit_tag = writer.chain.tag(commit_epoch);
-            let contents = Contents {
-                commits: vec![commit_tag],
-                extents: packed_extents,
-                own: own_meta,
-                frees,
-                root: root.map(|r| r.to_vec()),
-                next_sequence: max_seq,
-                capacity,
-                continued: None,
-                versions: version_cut.into_iter().collect(),
-            };
-
-            let mut next_chain = writer.chain;
-            let footer = next_chain.try_close(contents)?;
-            let footer_bytes = layout::encode_segment_footer_as(&footer, format);
-            let seg_bytes =
-                Bytes::from(extent_frame::framed(&data, &footer_bytes, encrypting.as_key()));
-            let seg_key = layout::segment(self.cell, footer.segment, epoch);
-            let data_len = data.len() as u64;
-
-            PreparedSeal {
-                batch_extents,
-                batch_free_count,
-                data_len,
-                own_uploads,
-                seg_key,
-                seg_bytes,
-                footer,
-                next_chain,
-                commit_epoch,
-                version_cut,
-            }
-        };
-
+        writer: &mut WriterState,
+        prepared: PreparedSeal,
+    ) -> Result<(Footer, State), Error> {
         let epoch = writer.held.head.epoch;
 
         // Upload own extents first (required by cladefs recovery invariant: segment footer may
         // only reference own-extent objects that already exist in the bucket). Refuse any
         // immutable key collision whose bytes differ (review 514 #3256), and keep `prepared`
-        // intact in `writer.in_flight_seal` on pre-CAS error so retries upload identical bytes
+        // intact in `writer.in_flight_seal` on pre-publish error so retries upload identical bytes
         // (review 522 #3349).
         for (own_key, own_bytes) in &prepared.own_uploads {
             match bucket::create(&*self.bucket, own_key, own_bytes.to_vec()).await {
@@ -836,6 +786,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         writer.next_state_n = state_n.saturating_add(1);
         let epoch_state = layout::EpochState::of(&next_head, epoch, state_n);
         let holder = writer.held.head.holder;
+        let mut publish_guard = PublishGuard::arm(&self.failed);
         let published = async {
             bucket_cell::states::create(&*self.bucket, self.cell, &epoch_state).await?;
             bucket_cell::states::count(&*self.bucket, self.cell, (epoch, holder)).await
@@ -843,6 +794,8 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         .await;
         match published {
             Ok(()) => {
+                publish_guard.disarm();
+                next_head.state = Some((epoch, state_n));
                 writer.held.head = next_head;
                 writer.chain = prepared.next_chain;
                 const MAX_LOCAL_COMMIT_EPOCH: u64 = (1u64 << TAG_SHIFT) - 1;
@@ -889,19 +842,184 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                         }
                     }
                 }
-                Ok(Some((prepared.footer, state_snapshot)))
+                Ok((prepared.footer, state_snapshot))
             }
             Err(Error::Fenced) => {
+                publish_guard.disarm();
                 self.fenced.store(true, Ordering::Release);
                 Err(Error::Fenced)
             }
             Err(err) => {
-                // The head CAS outcome is ambiguous; latch failed so callers cannot proceed with a
-                // divergent local view or report an empty retry as durable (review 514 #3257).
-                self.failed.store(true, Ordering::Release);
+                // `publish_guard` stays armed and latches `self.failed = true` on drop so callers
+                // cannot proceed with a divergent local view or report an empty retry as durable
+                // (review 514 #3257, review 1997 #7706).
                 Err(err)
             }
         }
+    }
+
+    async fn seal_and_upload(
+        &self,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        version_cut: Option<NewVersion>,
+    ) -> Result<Option<(Footer, State)>, Error> {
+        if self.read_only {
+            return Err(Error::Read("cell is read-only".into()));
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Read("cell is closed".into()));
+        }
+        if self.is_fenced() {
+            return Err(Error::Fenced);
+        }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
+        let mut writer_guard = self.writer.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Read("cell is closed".into()));
+        }
+        if self.is_fenced() {
+            return Err(Error::Fenced);
+        }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
+        let writer =
+            writer_guard.as_mut().ok_or_else(|| Error::Read("cell has no active writer".into()))?;
+
+        // Enforce native `MAX_VERSIONS` bound under the writer lock BEFORE uploading any segment so
+        // recovery cannot rediscover a refused version cut (review 1997 #7713).
+        if let Some(cut) = version_cut {
+            let most = layout::MAX_VERSIONS;
+            if !cut.keep_last.is_some_and(|keep| (keep as usize) <= most)
+                && writer.held.head.versions.len() >= most
+            {
+                return Err(Error::Read(format!(
+                    "cell {} already has {} versions (max {most})",
+                    self.cell,
+                    writer.held.head.versions.len()
+                )));
+            }
+        }
+
+        let mut remaining_root = root;
+        let mut remaining_capacity = capacity;
+        let mut remaining_version_cut = version_cut;
+        let mut last_committed: Option<(Footer, State)> = None;
+
+        // If a previous seal attempt failed before state publication, finish uploading that exact
+        // prepared ciphertext first so retries never regenerate fresh random salts and collide
+        // with their own earlier partial upload (review 522 #3349). Then continue below to seal any
+        // newly accepted writes/frees or remaining barrier metadata (review 1997 #7710).
+        if let Some(prep) = writer.in_flight_seal.as_ref() {
+            if prep.version_cut.is_some() && prep.version_cut != version_cut {
+                return Err(Error::Read(
+                    "previous version upload failed; retry make_version or reopen the cell".into(),
+                ));
+            }
+            let prep = writer.in_flight_seal.take().unwrap();
+            let matched = prep.footer.contents.root.as_deref() == remaining_root
+                && prep.footer.contents.capacity == remaining_capacity
+                && prep.version_cut == remaining_version_cut;
+            let res = self.upload_and_publish_prepared(writer, prep).await?;
+            last_committed = Some(res);
+            if matched {
+                remaining_root = None;
+                remaining_capacity = None;
+                remaining_version_cut = None;
+            }
+        }
+
+        // Promote open_extents into sealed_pending so they become write-once immediately while
+        // remaining readable and recoverable until publication succeeds (review 514 #3257, #3267).
+        let (batch_extents, frees, batch_free_count) = {
+            let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+            let open = std::mem::take(&mut st.open_extents);
+            for (id, bytes) in open {
+                st.sealed_pending.insert(id, bytes);
+            }
+            let extents: Vec<(ExtentId, Vec<u8>)> =
+                st.sealed_pending.iter().map(|(&id, b)| (id, b.clone())).collect();
+            let frees = st.pending_frees.clone();
+            let free_count = frees.len();
+            (extents, frees, free_count)
+        };
+
+        if batch_extents.is_empty()
+            && frees.is_empty()
+            && remaining_root.is_none()
+            && remaining_capacity.is_none()
+            && remaining_version_cut.is_none()
+        {
+            return Ok(last_committed);
+        }
+
+        let encrypting = self.ring.try_encrypting()?;
+        let format = layout::format_for_storage(self.storage_version)?;
+        let epoch = writer.held.head.epoch;
+        let seg_num = writer.chain.next_segment();
+
+        let mut data = Vec::new();
+        let mut packed_extents: Vec<(ExtentId, u64, u64)> = Vec::new();
+        let mut own_meta: Vec<(u64, u64)> = Vec::new();
+        let mut own_uploads: Vec<(String, Bytes)> = Vec::new();
+        let mut max_seq = writer.chain.next_sequence();
+
+        for (extent, bytes) in &batch_extents {
+            if extent.cell == self.cell.id {
+                max_seq = max_seq.max(extent.sequence.saturating_add(1));
+            }
+            if extent.cell == self.cell.id && bytes.len() >= OWN_EXTENT_THRESHOLD {
+                let own_key = layout::extent_key(self.cell, epoch, seg_num, *extent);
+                let framed = layout::own_extent_as(*extent, bytes, &encrypting, format);
+                own_meta.push((extent.sequence, bytes.len() as u64));
+                own_uploads.push((own_key, Bytes::from(framed)));
+            } else {
+                let offset = data.len() as u64;
+                let len = bytes.len() as u64;
+                data.extend_from_slice(bytes);
+                packed_extents.push((*extent, offset, len));
+            }
+        }
+
+        let commit_epoch = writer.next_commit_epoch;
+        let commit_tag = writer.chain.tag(commit_epoch);
+        let contents = Contents {
+            commits: vec![commit_tag],
+            extents: packed_extents,
+            own: own_meta,
+            frees,
+            root: remaining_root.map(|r| r.to_vec()),
+            next_sequence: max_seq,
+            capacity: remaining_capacity,
+            continued: None,
+            versions: remaining_version_cut.into_iter().collect(),
+        };
+
+        let mut next_chain = writer.chain;
+        let footer = next_chain.try_close(contents)?;
+        let footer_bytes = layout::encode_segment_footer_as(&footer, format);
+        let seg_bytes =
+            Bytes::from(extent_frame::framed(&data, &footer_bytes, encrypting.as_key()));
+        let seg_key = layout::segment(self.cell, footer.segment, epoch);
+        let data_len = data.len() as u64;
+
+        let prepared = PreparedSeal {
+            batch_extents,
+            batch_free_count,
+            data_len,
+            own_uploads,
+            seg_key,
+            seg_bytes,
+            footer,
+            next_chain,
+            commit_epoch,
+            version_cut: remaining_version_cut,
+        };
+        let res = self.upload_and_publish_prepared(writer, prepared).await?;
+        Ok(Some(res))
     }
 
     /// Cuts a named read-only version of this cell at its current committed state, publishes it
@@ -929,6 +1047,12 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             Created::Exists(existing) => {
                 let decoded =
                     checkpoint::decode_under(&existing.bytes, &self.ring.of(self.cell.id))?;
+                if decoded.cell != self.cell {
+                    return Err(Error::Corrupt(format!(
+                        "existing checkpoint {ckpt_key} belongs to {}, not {}",
+                        decoded.cell, self.cell
+                    )));
+                }
                 if decoded.through != Some(footer.segment) {
                     return Err(Error::Corrupt(format!(
                         "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -939,6 +1063,9 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         }
 
         let mut writer_guard = self.writer.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Read("cell is closed".into()));
+        }
         if self.is_fenced() {
             return Err(Error::Fenced);
         }
@@ -955,19 +1082,24 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             let state_n = writer.next_state_n;
             writer.next_state_n = state_n.saturating_add(1);
             let epoch_state = layout::EpochState::of(&next_head, epoch, state_n);
+            let mut publish_guard = PublishGuard::arm(&self.failed);
             let published = async {
                 bucket_cell::states::create(&*self.bucket, self.cell, &epoch_state).await?;
                 bucket_cell::states::count(&*self.bucket, self.cell, (epoch, holder)).await
             }
             .await;
             match published {
-                Ok(()) => writer.held.head = next_head,
+                Ok(()) => {
+                    publish_guard.disarm();
+                    next_head.state = Some((epoch, state_n));
+                    writer.held.head = next_head;
+                }
                 Err(Error::Fenced) => {
+                    publish_guard.disarm();
                     self.fenced.store(true, Ordering::Release);
                     return Err(Error::Fenced);
                 }
                 Err(err) => {
-                    self.failed.store(true, Ordering::Release);
                     return Err(err);
                 }
             }
@@ -987,6 +1119,9 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         if self.read_only {
             return Err(Error::Read("cell is read-only".into()));
         }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Read("cell is closed".into()));
+        }
         if self.is_fenced() {
             return Err(Error::Fenced);
         }
@@ -994,6 +1129,9 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             return Err(Error::Read("device failed after ambiguous commit".into()));
         }
         let mut writer_guard = self.writer.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Read("cell is closed".into()));
+        }
         if self.is_fenced() {
             return Err(Error::Fenced);
         }
@@ -1005,12 +1143,13 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         if writer.held.head.version(version_id).is_none() {
             return Err(Error::Lost(format!("version {} not found", Short(version_id))));
         }
-        let next_head = writer.held.head.clone().sharing(version_id, shared);
+        let mut next_head = writer.held.head.clone().sharing(version_id, shared);
         let epoch = writer.held.head.epoch;
         let holder = writer.held.head.holder;
         let state_n = writer.next_state_n;
         writer.next_state_n = state_n.saturating_add(1);
         let epoch_state = layout::EpochState::of(&next_head, epoch, state_n);
+        let mut publish_guard = PublishGuard::arm(&self.failed);
         let published = async {
             bucket_cell::states::create(&*self.bucket, self.cell, &epoch_state).await?;
             bucket_cell::states::count(&*self.bucket, self.cell, (epoch, holder)).await
@@ -1018,23 +1157,21 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         .await;
         match published {
             Ok(()) => {
+                publish_guard.disarm();
+                next_head.state = Some((epoch, state_n));
                 writer.held.head = next_head;
                 Ok(())
             }
             Err(Error::Fenced) => {
+                publish_guard.disarm();
                 self.fenced.store(true, Ordering::Release);
                 Err(Error::Fenced)
             }
-            Err(err) => {
-                self.failed.store(true, Ordering::Release);
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 }
 
-#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
-#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
 impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<B, C> {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.budget.allocate_buffer(size)
@@ -1052,192 +1189,252 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
         Some(self.storage_version)
     }
 
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), AnyError> {
-        let dst = buffer.as_mut_slice();
-        if dst.is_empty() {
-            return Ok(());
-        }
-        // Check uncommitted open and sealed-pending extents first (review 514 #3257, #3267).
-        let open_hit = {
-            let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-            st.open_extents.get(&extent).or_else(|| st.sealed_pending.get(&extent)).cloned()
-        };
-        if let Some(bytes) = open_hit {
-            let start = usize::try_from(offset).context("extent read offset overflow")?;
-            let end = start.checked_add(dst.len()).context("extent read end overflow")?;
-            if end > bytes.len() {
-                bail!("open extent {extent:?} short read {start}..{end} > {}", bytes.len());
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            let dst = buffer.as_mut_slice();
+            if dst.is_empty() {
+                return Ok(());
             }
-            dst.copy_from_slice(&bytes[start..end]);
-            return Ok(());
-        }
+            // Check uncommitted open and sealed-pending extents first (review 514 #3257, #3267).
+            let open_hit = {
+                let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+                st.open_extents.get(&extent).or_else(|| st.sealed_pending.get(&extent)).cloned()
+            };
+            if let Some(bytes) = open_hit {
+                let start = usize::try_from(offset).context("extent read offset overflow")?;
+                let end = start.checked_add(dst.len()).context("extent read end overflow")?;
+                if end > bytes.len() {
+                    bail!("open extent {extent:?} short read {start}..{end} > {}", bytes.len());
+                }
+                dst.copy_from_slice(&bytes[start..end]);
+                return Ok(());
+            }
 
-        let loc = {
-            let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-            st.state.extents.get(&extent).cloned()
-        }
-        .ok_or_else(|| anyhow!(extent_device::NoExtent(extent)))?;
+            if self.read_only {
+                self.ensure_reader_pin_fresh().await.map_err(|e| anyhow!("{e}"))?;
+            }
 
-        let read_end =
-            offset.checked_add(dst.len() as u64).ok_or_else(|| anyhow!("extent read overflow"))?;
-        if read_end > loc.len {
-            bail!("extent {extent:?} read {offset}..{read_end} past length {}", loc.len);
-        }
+            let loc = {
+                let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+                st.state.extents.get(&extent).cloned()
+            }
+            .ok_or_else(|| anyhow!(extent_device::NoExtent(extent)))?;
 
-        self.record_read_evidence(extent, offset, dst.len() as u64);
+            let read_end = offset
+                .checked_add(dst.len() as u64)
+                .ok_or_else(|| anyhow!("extent read overflow"))?;
+            if read_end > loc.len {
+                bail!("extent {extent:?} read {offset}..{read_end} past length {}", loc.len);
+            }
 
-        let parts = self.open_parts(&loc.key).await.map_err(|e| anyhow!("{e}"))?;
-        let abs_start = loc.offset.checked_add(offset).context("object offset overflow")?;
-        let abs_end = abs_start.checked_add(dst.len() as u64).context("object end overflow")?;
-        if abs_end > parts.frame.data_len {
-            bail!(
-                "extent {extent:?} range {abs_start}..{abs_end} exceeds authenticated object data_len {}",
-                parts.frame.data_len
-            );
-        }
-        let part_range = parts.frame.parts_of(abs_start..abs_end);
+            self.record_read_evidence(extent, offset, dst.len() as u64);
 
-        let mut dst_pos = 0usize;
-        for part_index in part_range {
-            let part_bytes =
-                self.load_part(&loc.key, &parts, part_index).await.map_err(|e| anyhow!("{e}"))?;
-            let part_start = part_index * PART;
-            let copy_start = abs_start.max(part_start) - part_start;
-            let copy_end = abs_end.min(part_start + part_bytes.len() as u64) - part_start;
-            let copy_len = (copy_end - copy_start) as usize;
-            dst[dst_pos..dst_pos + copy_len]
-                .copy_from_slice(&part_bytes[copy_start as usize..copy_end as usize]);
-            dst_pos += copy_len;
-        }
-        Ok(())
+            let parts = self.open_parts(&loc.key).await.map_err(|e| anyhow!("{e}"))?;
+            let abs_start = loc.offset.checked_add(offset).context("object offset overflow")?;
+            let abs_end = abs_start.checked_add(dst.len() as u64).context("object end overflow")?;
+            if abs_end > parts.frame.data_len {
+                bail!(
+                    "extent {extent:?} range {abs_start}..{abs_end} exceeds authenticated object data_len {}",
+                    parts.frame.data_len
+                );
+            }
+            let part_range = parts.frame.parts_of(abs_start..abs_end);
+
+            let mut dst_pos = 0usize;
+            for part_index in part_range {
+                let part_bytes = self
+                    .load_part(&loc.key, &parts, part_index)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                let part_start = part_index * PART;
+                let copy_start = abs_start.max(part_start) - part_start;
+                let copy_end = abs_end.min(part_start + part_bytes.len() as u64) - part_start;
+                let copy_len = (copy_end - copy_start) as usize;
+                dst[dst_pos..dst_pos + copy_len]
+                    .copy_from_slice(&part_bytes[copy_start as usize..copy_end as usize]);
+                dst_pos += copy_len;
+            }
+            Ok(())
+        })
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), AnyError> {
-        self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        })
     }
 
-    async fn write_slices_with_opts(
-        &self,
+    fn write_slices_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), AnyError> {
-        if self.read_only {
-            bail!("cell {} is read-only", self.cell);
-        }
-        if self.is_fenced() {
-            return Err(anyhow!(Error::Fenced));
-        }
-        if self.is_failed() {
-            bail!("cell {} failed after ambiguous commit", self.cell);
-        }
-        if extent.cell != self.cell.id {
-            return Err(anyhow!(extent_device::OtherCell(extent)));
-        }
-        let total: usize = slices.iter().map(|s| s.len()).sum();
-        let start = usize::try_from(offset).context("write offset overflow")?;
-        let end = start.checked_add(total).context("write end overflow")?;
-        {
-            let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-            if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
-                let prior = std::mem::take(&mut st.open_extents);
-                for (id, bytes) in prior {
-                    st.sealed_pending.insert(id, bytes);
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            if self.read_only {
+                bail!("cell {} is read-only", self.cell);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                bail!("cell {} is closed", self.cell);
+            }
+            if self.is_fenced() {
+                return Err(anyhow!(Error::Fenced));
+            }
+            if self.is_failed() {
+                bail!("cell {} failed after ambiguous commit", self.cell);
+            }
+            if extent.cell != self.cell.id {
+                return Err(anyhow!(extent_device::OtherCell(extent)));
+            }
+            let total: usize = slices.iter().map(|s| s.len()).sum();
+            let start = usize::try_from(offset).context("write offset overflow")?;
+            let end = start.checked_add(total).context("write end overflow")?;
+            {
+                let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+                if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
+                    let prior = std::mem::take(&mut st.open_extents);
+                    for (id, bytes) in prior {
+                        st.sealed_pending.insert(id, bytes);
+                    }
+                }
+                if st.sealed_pending.contains_key(&extent) || st.state.extents.contains_key(&extent)
+                {
+                    bail!("extent {extent:?} is already sealed and cannot be rewritten");
+                }
+                let entry = st.open_extents.entry(extent).or_default();
+                if entry.len() < end {
+                    entry.resize(end, 0);
+                }
+                let mut at = start;
+                for slice in slices {
+                    entry[at..at + slice.len()].copy_from_slice(slice);
+                    at += slice.len();
                 }
             }
-            if st.sealed_pending.contains_key(&extent) || st.state.extents.contains_key(&extent) {
-                bail!("extent {extent:?} is already sealed and cannot be rewritten");
+            if write_opts.flags.contains(WriteFlags::POST_BARRIER) {
+                self.seal_and_upload(write_opts.root, write_opts.capacity, None)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
             }
-            let entry = st.open_extents.entry(extent).or_default();
-            if entry.len() < end {
-                entry.resize(end, 0);
-            }
-            let mut at = start;
-            for slice in slices {
-                entry[at..at + slice.len()].copy_from_slice(slice);
-                at += slice.len();
-            }
-        }
-        if write_opts.flags.contains(WriteFlags::POST_BARRIER) {
-            self.seal_and_upload(write_opts.root, write_opts.capacity, None)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn cell(&self) -> u64 {
         self.cell.id
     }
 
-    async fn next_sequence(&self) -> Result<u64, AnyError> {
-        let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(st.state.next_sequence)
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, AnyError>> {
+        Box::pin(async move {
+            let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(st.state.next_sequence)
+        })
     }
 
-    async fn sequence_floor(&self) -> Result<u64, AnyError> {
-        if let Some(writer) = self.writer.lock().await.as_ref() {
-            Ok(writer.held.head.epoch << EPOCH_SHIFT)
-        } else {
-            Ok(0)
-        }
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, AnyError>> {
+        Box::pin(async move {
+            if let Some(writer) = self.writer.lock().await.as_ref() {
+                Ok(writer.held.head.epoch << EPOCH_SHIFT)
+            } else {
+                Ok(0)
+            }
+        })
     }
 
-    async fn free(&self, extent: ExtentId) -> Result<(), AnyError> {
-        if self.read_only {
-            bail!("cell {} is read-only", self.cell);
-        }
-        if self.is_fenced() {
-            return Err(anyhow!(Error::Fenced));
-        }
-        if self.is_failed() {
-            bail!("cell {} failed after ambiguous commit", self.cell);
-        }
-        let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-        st.open_extents.remove(&extent);
-        st.pending_frees.push(extent);
-        Ok(())
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), AnyError>> {
+        Box::pin(async move {
+            if self.read_only {
+                bail!("cell {} is read-only", self.cell);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                bail!("cell {} is closed", self.cell);
+            }
+            if self.is_fenced() {
+                return Err(anyhow!(Error::Fenced));
+            }
+            if self.is_failed() {
+                bail!("cell {} failed after ambiguous commit", self.cell);
+            }
+            let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+            st.open_extents.remove(&extent);
+            st.pending_frees.push(extent);
+            Ok(())
+        })
     }
 
-    async fn root(&self) -> Result<Vec<u8>, AnyError> {
-        let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(st.state.root.clone().unwrap_or_default())
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, AnyError>> {
+        Box::pin(async move {
+            let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(st.state.root.clone().unwrap_or_default())
+        })
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), AnyError> {
-        self.seal_and_upload(Some(root), None, None).await.map_err(|e| anyhow!("{e}"))?;
-        Ok(())
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            self.seal_and_upload(Some(root), None, None).await.map_err(|e| anyhow!("{e}"))?;
+            Ok(())
+        })
     }
 
-    async fn commit_root_with_capacity(&self, root: &[u8], capacity: u64) -> Result<(), AnyError> {
-        self.seal_and_upload(Some(root), Some(capacity), None).await.map_err(|e| anyhow!("{e}"))?;
-        Ok(())
+    fn commit_root_with_capacity<'a>(
+        &'a self,
+        root: &'a [u8],
+        capacity: u64,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            self.seal_and_upload(Some(root), Some(capacity), None)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(())
+        })
     }
 
-    async fn close(&self) -> Result<(), AnyError> {
-        if !self.read_only && !self.is_fenced() {
-            self.seal_and_upload(None, None, None).await.map_err(|e| anyhow!("{e}"))?;
-        }
-        Ok(())
+    fn close(&self) -> DeviceFuture<'_, Result<(), AnyError>> {
+        Box::pin(async move {
+            let mut flush_result = Ok(());
+            if !self.closed.load(Ordering::Acquire) {
+                if !self.read_only && !self.is_fenced() && !self.is_failed() {
+                    flush_result = self
+                        .seal_and_upload(None, None, None)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| anyhow!("{e}"));
+                }
+                self.closed.store(true, Ordering::Release);
+                // Invalidate writer state on close so post-close mutators (e.g. `share_version`)
+                // can never publish another epoch state (review 1997 #7714).
+                let mut writer_guard = self.writer.lock().await;
+                writer_guard.take();
+                drop(writer_guard);
+                let mut pin_guard = self.reader_pin.lock().await;
+                if let Some(pin) = pin_guard.as_mut().and_then(|active| active.pin.take()) {
+                    // Best-effort release on close; collector reaps stale pins after PIN_STALE.
+                    let _ = pin.release(&*self.bucket).await;
+                }
+            }
+            flush_result
+        })
     }
 
-    async fn flush(&self) -> Result<(), AnyError> {
-        if !self.read_only {
-            self.seal_and_upload(None, None, None).await.map_err(|e| anyhow!("{e}"))?;
-        }
-        Ok(())
+    fn flush(&self) -> DeviceFuture<'_, Result<(), AnyError>> {
+        Box::pin(async move {
+            if !self.read_only {
+                self.seal_and_upload(None, None, None).await.map_err(|e| anyhow!("{e}"))?;
+            }
+            Ok(())
+        })
     }
 
     fn is_read_only(&self) -> bool {

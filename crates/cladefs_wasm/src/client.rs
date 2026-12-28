@@ -7,7 +7,7 @@
 
 use crate::cache::PartCache;
 use crate::device::{BLOCK_SIZE, BucketExtentDevice, MadeVersion, PrefetchPlan, PrefetchStats};
-use crate::gateway::HeadSummary;
+use crate::gateway::{HeadSummary, select_historical_checkpoint_key};
 use crate::kms::{
     KmsBridge, prepare_fork_keys, prepare_taking_keys, resolve_ring, resolve_ring_bounded,
 };
@@ -21,9 +21,10 @@ use bucket_cell::evidence::Unit;
 use bucket_cell::head::{self, Given, Taking};
 use bucket_cell::keys::{self, FIRST, Kek, wrap_dek};
 use bucket_cell::layout::{self, CellId, Head, Origin};
+use bucket_cell::reader_pin::ReaderPin;
 use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
-use extent_device::{Device as _, DeviceHolder};
+use extent_device::{Device as _, DeviceFuture, DeviceHolder};
 use extent_keys::Secret;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -267,6 +268,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             holder,
             token,
             prewrapped_keys,
+            true,
         )
         .await?;
         if size > 0 {
@@ -287,7 +289,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         holder: u64,
         token: u64,
     ) -> Result<Self, AnyError> {
-        Self::open_writable_inner(bucket, kms, cache, cell, kind, holder, token, None).await
+        Self::open_writable_inner(bucket, kms, cache, cell, kind, holder, token, None, false).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,6 +302,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         holder: u64,
         token: u64,
         mut prewrapped_keys: Option<Given>,
+        require_uncommitted: bool,
     ) -> Result<Self, AnyError> {
         let storage_version = bucket.ratchet().storage();
         ensure_writable_storage(storage_version)?;
@@ -358,6 +361,18 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         .await
         .map_err(|e| anyhow!("{e}"))?;
 
+        // For `create_and_open` retries, verify the frozen & recovered state AFTER taking the head
+        // so a concurrent or GET-acknowledged commit can never be truncated by a retry resize
+        // (hotbed review 1997 #7709).
+        if require_uncommitted
+            && (held.head.end > 0
+                || !held.head.versions.is_empty()
+                || recovered.state.root.is_some()
+                || !recovered.state.extents.is_empty())
+        {
+            bail!("cell {cell} already exists with committed data");
+        }
+
         let next_state_n = if opens_later {
             let open_state = layout::EpochState::of(&held.head, held.head.epoch, 0);
             bucket_cell::states::create(&*bucket, cell, &open_state)
@@ -366,6 +381,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             bucket_cell::states::count(&*bucket, cell, (held.head.epoch, held.head.holder))
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
+            held.head.state = Some((held.head.epoch, 0));
             1
         } else {
             0
@@ -395,8 +411,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     }
 
     /// Opens an existing cell (or a specific named `version_id` of it) strictly read-only without
-    /// taking its `Head` or writing anything to the bucket — ideal for booting shared OCI base
-    /// images or inspecting `Kind::Memory` snapshots.
+    /// taking its `Head`, acquiring an expiring [`ReaderPin`] over the trusted cut so lazy reads
+    /// stay protected from GC (hotbed review 1997 #7705).
     pub async fn open_read_only(
         bucket: Arc<B>,
         kms: &impl KmsBridge,
@@ -406,108 +422,217 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         evidence_tenant: Option<u64>,
     ) -> Result<Self, AnyError> {
         let storage_version = bucket.ratchet().storage();
-        let Some(head_val) = head::get(&*bucket, cell).await.map_err(|e| anyhow!("{e}"))? else {
+        let check_openable = |h: &Head| -> Result<(), AnyError> {
+            if h.deleted() {
+                return Err(anyhow!(Error::Deleted));
+            }
+            if h.shredded {
+                return Err(anyhow!(keys::shredded(cell)));
+            }
+            if h.forking().is_some() {
+                return Err(anyhow!(Error::NoCell));
+            }
+            if h.ephemeral_owner.is_some() {
+                bail!("cell {cell} is ephemeral and cannot be opened from the bucket");
+            }
+            Ok(())
+        };
+
+        let Some(head_val) = bucket_cell::states::trusted_waiting(&*bucket, cell)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+        else {
             return Err(anyhow!(Error::NoCell));
         };
-        if head_val.deleted() {
-            return Err(anyhow!(Error::Deleted));
-        }
-        if head_val.shredded {
-            return Err(anyhow!(keys::shredded(cell)));
-        }
-        if head_val.forking().is_some() {
-            return Err(anyhow!(Error::NoCell));
-        }
-        if head_val.ephemeral_owner.is_some() {
-            bail!("cell {cell} is ephemeral and cannot be opened from the bucket");
-        }
+        check_openable(&head_val)?;
         let resolved_kind = head_val.kind.unwrap_or(Kind::Disk);
 
-        let (ring, state, evidence_origin) = match version_id {
-            Some(vid) => {
-                let Some(ver) = head_val.version(vid).copied() else {
-                    return Err(anyhow!(Error::Lost(format!("version {} not found", Short(vid)))));
-                };
-                let ckpt_key = layout::checkpoint(cell, ver.at, ver.epoch);
-                let existing_ckpt =
-                    bucket::get(&*bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
-                let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
-                    // Best-effort DEK cap hint from checkpoint frame; full authenticated decode runs below.
-                    extent_frame::Frame::of(&obj.bytes)
-                        .ok()
-                        .map(|f| f.encryption.keyed().0.generation)
-                });
-                let ring = resolve_ring_bounded(&*bucket, kms, cell, &head_val, false, max_dek_gen)
-                    .await
-                    .map_err(|e| anyhow!("{e}"))?;
-                let state = if let Some(obj) = existing_ckpt {
-                    let decoded = checkpoint::decode_under(&obj.bytes, &ring.of(cell.id))
+        let mut active_pin: Option<(ReaderPin, u64)> = None;
+        let opened = async {
+            let (ring, state, evidence_origin) = match version_id {
+                Some(vid) => {
+                    let Some(ver) = head_val.version(vid).copied() else {
+                        return Err(anyhow!(Error::Lost(format!(
+                            "version {} not found",
+                            Short(vid)
+                        ))));
+                    };
+                    let pin_sent_ms = bucket.now();
+                    let pin = ReaderPin::acquire(&*bucket, cell, ver.at)
+                        .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    ensure!(
-                        decoded.through == Some(ver.at),
-                        "version checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
-                        decoded.through,
-                        ver.at
-                    );
-                    decoded
-                } else {
-                    recovery::recover_version(&*bucket, cell, ver.at, &ring)
+                    active_pin = Some((pin, pin_sent_ms));
+
+                    // Re-verify the exact version on a fresh trusted read after the pin is live
+                    // (matching native cladefs_core VersionReader; review 1997 #7705).
+                    let Some(rechecked) = bucket_cell::states::trusted_waiting(&*bucket, cell)
                         .await
                         .map_err(|e| anyhow!("{e}"))?
-                        .state
-                };
-                let origin = Origin { parent: cell, at: ver.at, epoch: ver.epoch };
-                (ring, state, Some((origin, evidence_tenant.unwrap_or(cell.tenant))))
-            }
-            None => {
-                let ring = resolve_ring(&*bucket, kms, cell, &head_val, false)
+                    else {
+                        return Err(anyhow!(Error::NoCell));
+                    };
+                    check_openable(&rechecked)?;
+                    let Some(confirmed_ver) = rechecked.version(vid).copied() else {
+                        return Err(anyhow!(Error::Lost(format!(
+                            "version {} not found",
+                            Short(vid)
+                        ))));
+                    };
+                    ensure!(
+                        confirmed_ver.at == ver.at && confirmed_ver.epoch == ver.epoch,
+                        "version {} changed while acquiring reader pin",
+                        Short(vid)
+                    );
+
+                    let ckpt_key = layout::checkpoint(cell, ver.at, ver.epoch);
+                    let existing_ckpt =
+                        bucket::get(&*bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
+                    let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
+                        // Best-effort DEK cap hint from checkpoint frame; full authenticated decode runs below.
+                        extent_frame::Frame::of(&obj.bytes)
+                            .ok()
+                            .map(|f| f.encryption.keyed().0.generation)
+                    });
+                    let ring = resolve_ring_bounded(
+                        &*bucket,
+                        kms,
+                        cell,
+                        &rechecked,
+                        false,
+                        max_dek_gen,
+                    )
                     .await
                     .map_err(|e| anyhow!("{e}"))?;
-                let origin = head_val.origin();
-                let recovered =
-                    recovery::recover_under_from(&*bucket, cell, origin, Some(head_val), &ring)
+                    let state = if let Some(obj) = existing_ckpt {
+                        let decoded = checkpoint::decode_under(&obj.bytes, &ring.of(cell.id))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        ensure!(
+                            decoded.cell == cell,
+                            "version checkpoint {ckpt_key} belongs to {}, not {cell}",
+                            decoded.cell
+                        );
+                        ensure!(
+                            decoded.through == Some(ver.at),
+                            "version checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
+                            decoded.through,
+                            ver.at
+                        );
+                        decoded
+                    } else {
+                        recovery::recover_version(&*bucket, cell, ver.at, &ring)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?
+                            .state
+                    };
+                    let origin = Origin { parent: cell, at: ver.at, epoch: ver.epoch };
+                    (ring, state, Some((origin, evidence_tenant.unwrap_or(cell.tenant))))
+                }
+                None => {
+                    let mut live_head = head_val;
+                    if live_head.end > 0 {
+                        let pin_sent_ms = bucket.now();
+                        let pin = ReaderPin::acquire(&*bucket, cell, live_head.end - 1)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
+                        active_pin = Some((pin, pin_sent_ms));
+                        let Some(rechecked) = bucket_cell::states::trusted_waiting(&*bucket, cell)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?
+                        else {
+                            return Err(anyhow!(Error::NoCell));
+                        };
+                        check_openable(&rechecked)?;
+                        live_head = rechecked;
+                    }
+                    let ring = resolve_ring(&*bucket, kms, cell, &live_head, false)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                let Some(ref walked) = recovered.head else {
-                    return Err(anyhow!(Error::NoCell));
-                };
-                if walked.deleted() {
-                    return Err(anyhow!(Error::Deleted));
-                }
-                if walked.shredded {
-                    return Err(anyhow!(keys::shredded(cell)));
-                }
-                if walked.forking().is_some() {
-                    return Err(anyhow!(Error::NoCell));
-                }
-                if walked.ephemeral_owner.is_some() {
-                    bail!("cell {cell} is ephemeral and cannot be opened from the bucket");
-                }
-                let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
-                (ring, recovered.state, ev)
-            }
-        };
+                    let origin = live_head.origin();
+                    let recovered =
+                        recovery::recover_under_from(&*bucket, cell, origin, Some(live_head), &ring)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
+                    let Some(ref walked) = recovered.head else {
+                        return Err(anyhow!(Error::NoCell));
+                    };
+                    check_openable(walked)?;
 
-        let device = Arc::new(BucketExtentDevice::new_read_only(
-            bucket,
-            cache,
-            cell,
-            state,
-            ring,
-            storage_version,
-            evidence_origin,
-        ));
-        let holder_dev = DeviceHolder::new(DeviceRef(Arc::clone(&device)));
-        let blocks = BlockDevice::open_read_only_async(holder_dev, Self::block_options()).await?;
-        Ok(Self {
-            device,
-            blocks,
-            kind: resolved_kind,
-            op_lock: futures::lock::Mutex::new(()),
-            staged_snapshot: Mutex::new(None),
-            mutation_gen: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
-        })
+                    // If recovery walked GET-acknowledged segments past the initial pin, pin the
+                    // exact recovered cut and re-verify the cell still holds it.
+                    if walked.end > 0 {
+                        let cut = walked.end - 1;
+                        if active_pin.as_ref().is_none_or(|(p, _)| p.at() < cut) {
+                            let pin_sent_ms = bucket.now();
+                            let new_pin = ReaderPin::acquire(&*bucket, cell, cut)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                            let old_pin = active_pin.replace((new_pin, pin_sent_ms));
+                            if let Some((old, _)) = old_pin {
+                                // Best-effort cleanup of superseded lower pin; collector reaps stale pins.
+                                let _ = old.release(&*bucket).await;
+                            }
+                            let Some(rechecked) =
+                                bucket_cell::states::view_to(&*bucket, cell, cut, &ring)
+                                    .await
+                                    .map_err(|e| anyhow!("{e}"))?
+                            else {
+                                return Err(anyhow!(Error::NoCell));
+                            };
+                            check_openable(&rechecked)?;
+                            if rechecked.end <= cut {
+                                return Err(anyhow!(Error::Lost(format!(
+                                    "cell {cell} no longer holds recovered segment {cut}"
+                                ))));
+                            }
+                        }
+                    }
+
+                    let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
+                    (ring, recovered.state, ev)
+                }
+            };
+
+            let pin = active_pin.take();
+            let device = Arc::new(BucketExtentDevice::new_read_only(
+                Arc::clone(&bucket),
+                cache,
+                cell,
+                state,
+                ring,
+                storage_version,
+                evidence_origin,
+                pin,
+            ));
+            let holder_dev = DeviceHolder::new(DeviceRef(Arc::clone(&device)));
+            let blocks = match BlockDevice::open_read_only_async(holder_dev, Self::block_options())
+                .await
+            {
+                Ok(blocks) => blocks,
+                Err(err) => {
+                    // Best-effort close to release any acquired reader pin on open error.
+                    let _ = device.close().await;
+                    return Err(err);
+                }
+            };
+            Ok(Self {
+                device,
+                blocks,
+                kind: resolved_kind,
+                op_lock: futures::lock::Mutex::new(()),
+                staged_snapshot: Mutex::new(None),
+                mutation_gen: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+            })
+        }
+        .await;
+
+        if opened.is_err()
+            && let Some((pin, _)) = active_pin.take()
+        {
+            // Best-effort cleanup of reader pin after failed open; collector reaps stale pins.
+            let _ = pin.release(&*bucket).await;
+        }
+        opened
     }
 
     /// Creates an O(1) writable fork `child` from `parent`'s named version `version_id` (ensuring
@@ -568,6 +693,11 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             let decoded = checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
                 .map_err(|e| anyhow!("{e}"))?;
             ensure!(
+                decoded.cell == parent,
+                "existing parent checkpoint {ckpt_key} belongs to {}, not {parent}",
+                decoded.cell
+            );
+            ensure!(
                 decoded.through == Some(ver.at),
                 "existing parent checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
                 decoded.through,
@@ -577,11 +707,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             let recovered = recovery::recover_version(&**bucket, parent, ver.at, &parent_ring)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let Some(encrypting) = parent_ring.encrypting_as(parent.id) else {
-                return Err(anyhow!(Error::Kms(format!(
-                    "missing DEK for parent {parent} to materialize fork checkpoint"
-                ))));
-            };
+            let encrypting =
+                select_historical_checkpoint_key(&**bucket, parent, &recovered.state, &parent_ring)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
             let format = ensure_writable_storage(bucket.ratchet().storage())?;
             let (ckpt_bytes, _) = checkpoint::encode_kept_as(&recovered.state, &encrypting, format);
             match bucket::create(&**bucket, &ckpt_key, ckpt_bytes)
@@ -593,6 +722,11 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                     let decoded =
                         checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
                             .map_err(|e| anyhow!("{e}"))?;
+                    ensure!(
+                        decoded.cell == parent,
+                        "existing parent checkpoint {ckpt_key} belongs to {}, not {parent}",
+                        decoded.cell
+                    );
                     ensure!(
                         decoded.through == Some(ver.at),
                         "existing parent checkpoint {ckpt_key} has mismatched through {:?}",
@@ -747,6 +881,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
 
     /// Marks version `version_id` as shared or unshared.
     pub async fn share_version(&self, version_id: u64, shared: bool) -> Result<(), AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("share_version")?;
         self.device.share_version(version_id, shared).await.map_err(|e| anyhow!("{e}"))
     }
 
@@ -1181,8 +1317,6 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
 /// [`BlockDevice`].
 struct DeviceRef<B: Bucket + 'static, C: PartCache + 'static>(Arc<BucketExtentDevice<B, C>>);
 
-#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
-#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
 impl<B: Bucket + 'static, C: PartCache + 'static> extent_device::Device for DeviceRef<B, C> {
     fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
         self.0.allocate_buffer(size)
@@ -1200,69 +1334,73 @@ impl<B: Bucket + 'static, C: PartCache + 'static> extent_device::Device for Devi
         self.0.storage_version()
     }
 
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: extent_device::ExtentId,
         offset: u64,
-        buffer: extent_device::buffer::MutableBufferRef<'_>,
-    ) -> Result<(), AnyError> {
-        self.0.read(extent, offset, buffer).await
+        buffer: extent_device::buffer::MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        self.0.read(extent, offset, buffer)
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: extent_device::ExtentId,
         offset: u64,
-        buffer: extent_device::buffer::BufferRef<'_>,
-        write_opts: extent_device::WriteOptions<'_>,
-    ) -> Result<(), AnyError> {
-        self.0.write_with_opts(extent, offset, buffer, write_opts).await
+        buffer: extent_device::buffer::BufferRef<'a>,
+        write_opts: extent_device::WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        self.0.write_with_opts(extent, offset, buffer, write_opts)
     }
 
-    async fn write_slices_with_opts(
-        &self,
+    fn write_slices_with_opts<'a>(
+        &'a self,
         extent: extent_device::ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: extent_device::WriteOptions<'_>,
-    ) -> Result<(), AnyError> {
-        self.0.write_slices_with_opts(extent, offset, slices, write_opts).await
+        slices: &'a [&'a [u8]],
+        write_opts: extent_device::WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        self.0.write_slices_with_opts(extent, offset, slices, write_opts)
     }
 
     fn cell(&self) -> u64 {
         self.0.cell()
     }
 
-    async fn next_sequence(&self) -> Result<u64, AnyError> {
-        self.0.next_sequence().await
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, AnyError>> {
+        self.0.next_sequence()
     }
 
-    async fn sequence_floor(&self) -> Result<u64, AnyError> {
-        self.0.sequence_floor().await
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, AnyError>> {
+        self.0.sequence_floor()
     }
 
-    async fn free(&self, extent: extent_device::ExtentId) -> Result<(), AnyError> {
-        self.0.free(extent).await
+    fn free(&self, extent: extent_device::ExtentId) -> DeviceFuture<'_, Result<(), AnyError>> {
+        self.0.free(extent)
     }
 
-    async fn root(&self) -> Result<Vec<u8>, AnyError> {
-        self.0.root().await
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, AnyError>> {
+        self.0.root()
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), AnyError> {
-        self.0.commit_root(root).await
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), AnyError>> {
+        self.0.commit_root(root)
     }
 
-    async fn commit_root_with_capacity(&self, root: &[u8], capacity: u64) -> Result<(), AnyError> {
-        self.0.commit_root_with_capacity(root, capacity).await
+    fn commit_root_with_capacity<'a>(
+        &'a self,
+        root: &'a [u8],
+        capacity: u64,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        self.0.commit_root_with_capacity(root, capacity)
     }
 
-    async fn close(&self) -> Result<(), AnyError> {
-        self.0.close().await
+    fn close(&self) -> DeviceFuture<'_, Result<(), AnyError>> {
+        self.0.close()
     }
 
-    async fn flush(&self) -> Result<(), AnyError> {
-        self.0.flush().await
+    fn flush(&self) -> DeviceFuture<'_, Result<(), AnyError>> {
+        self.0.flush()
     }
 
     fn is_read_only(&self) -> bool {

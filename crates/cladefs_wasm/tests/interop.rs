@@ -632,6 +632,12 @@ fn make_version_and_share_version_fail_and_latch_on_fenced_head_swap() {
         fn ratchet(&self) -> &formats::Ratchet {
             self.inner.ratchet()
         }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+        fn stopping(&self) -> impl Future<Output = ()> + Send {
+            self.inner.stopping()
+        }
     }
 
     // 1. Real two-writer fencing directly on `share_version` (writer1's head is stolen between
@@ -998,6 +1004,7 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
     let forking_prev_raw = encode(&forking_prev);
     let mut abandoned = forking_prev.clone();
     abandoned.epoch = Head::FINAL;
+    abandoned.swaps += 1;
     abandoned.deks.clear();
     abandoned.inherited.clear();
     assert!(
@@ -1023,15 +1030,30 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         "abandoning a Forking head must still refuse owner mutation"
     );
 
+    // Build a valid unopened birth fixture and confirm the unmodified control passes before
+    // testing key-generation mutations (review 1997 #7715).
+    let birth_base = || {
+        let mut h = prev.clone();
+        h.epoch = 0;
+        h.swaps = 0;
+        h.end = 0;
+        h.holder = 0;
+        h.token = 0;
+        h.opened = None;
+        h.runs.clear();
+        h.made = Made::Root;
+        h.inherited.clear();
+        h
+    };
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&birth_base()))
+            .is_ok(),
+        "valid unopened birth control must pass validate_head_transition"
+    );
+
     // 9. Review 652 #4078: duplicate KEK generation numbers must be refused on both head creation
     //    and head updates (even if the original KEK record is also retained).
-    let mut create_dup_kek = prev.clone();
-    create_dup_kek.epoch = 0;
-    create_dup_kek.swaps = 0;
-    create_dup_kek.end = 0;
-    create_dup_kek.runs.clear();
-    create_dup_kek.made = Made::Root;
-    create_dup_kek.inherited.clear();
+    let mut create_dup_kek = birth_base();
     let mut shadow_kek = create_dup_kek.keks[0].clone();
     shadow_kek.wrapped.0[0] ^= 0x55;
     create_dup_kek.keks.insert(0, shadow_kek.clone());
@@ -1120,13 +1142,7 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         .is_err(),
         "jumping DEK generation directly to u32::MAX must be refused"
     );
-    let mut create_max_dek = prev.clone();
-    create_max_dek.epoch = 0;
-    create_max_dek.swaps = 0;
-    create_max_dek.end = 0;
-    create_max_dek.runs.clear();
-    create_max_dek.made = Made::Root;
-    create_max_dek.inherited.clear();
+    let mut create_max_dek = birth_base();
     create_max_dek.deks[0].generation = u32::MAX;
     assert!(
         validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&create_max_dek),)
@@ -1186,13 +1202,7 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         .is_err(),
         "initial head creation starting KEK at u32::MAX - 1 must be refused"
     );
-    let mut gap_create = prev.clone();
-    gap_create.epoch = 0;
-    gap_create.swaps = 0;
-    gap_create.end = 0;
-    gap_create.runs.clear();
-    gap_create.made = Made::Root;
-    gap_create.inherited.clear();
+    let mut gap_create = birth_base();
     gap_create.deks.push(Dek {
         generation: 3,
         kek: gap_create.keks[0].generation,
@@ -1202,6 +1212,100 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&gap_create))
             .is_err(),
         "initial head creation skipping DEK generation 1 -> 3 must be refused"
+    );
+
+    // 13. Review 1997 #7703 & #7704: reject WAL-backed cells, unchanged swaps, rewritten `opened`,
+    //     and same-epoch `copy` drops.
+    let mut wal_prev = prev.clone();
+    wal_prev.level = Some(layout::Fsync::Wal);
+    let mut wal_next = wal_prev.clone();
+    wal_next.epoch += 1;
+    wal_next.swaps += 1;
+    wal_next.holder = 99;
+    wal_next.token += 1;
+    wal_next.level = None;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&encode(&wal_prev)),
+            &encode(&wal_next),
+        )
+        .is_err(),
+        "gateway must refuse taking over a WAL-backed cell"
+    );
+    let mut same_swaps = prev.clone();
+    same_swaps.holder = prev.holder;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&same_swaps),
+        )
+        .is_err(),
+        "record update without incrementing swaps must be refused"
+    );
+    let mut rewritten_opened = next_base();
+    rewritten_opened.opened = Some(rewritten_opened.epoch);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_opened),
+        )
+        .is_err(),
+        "takeover rewriting initial opened epoch must be refused"
+    );
+    let mut copy_prev = prev.clone();
+    copy_prev.copy = Some(77);
+    let mut same_epoch_drop_copy = copy_prev.clone();
+    same_epoch_drop_copy.swaps += 1;
+    same_epoch_drop_copy.copy = None;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&encode(&copy_prev)),
+            &encode(&same_epoch_drop_copy),
+        )
+        .is_err(),
+        "same-epoch update dropping local copy must be refused"
+    );
+
+    // 14. Review 1997 #7702: validate_epoch_state_transition enforces monotonic end, runs, epoch.
+    let state0 = layout::EpochState::of(&prev.clone().holding(prev.epoch, 2), prev.epoch, 0);
+    let (_, state0_bytes) = state0.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    assert!(
+        cladefs_wasm::validate_epoch_state_transition(
+            child_cell,
+            Some(&formats_bytes),
+            &prev_raw,
+            None,
+            prev.epoch,
+            0,
+            &state0_bytes,
+        )
+        .is_ok(),
+        "valid first epoch state must pass validate_epoch_state_transition"
+    );
+    let regressed_state =
+        layout::EpochState::of(&prev.clone().holding(prev.epoch, 1), prev.epoch, 1);
+    let (_, regressed_bytes) =
+        regressed_state.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    assert!(
+        cladefs_wasm::validate_epoch_state_transition(
+            child_cell,
+            Some(&formats_bytes),
+            &prev_raw,
+            Some((prev.epoch, 0, &state0_bytes)),
+            prev.epoch,
+            1,
+            &regressed_bytes,
+        )
+        .is_err(),
+        "regressing end in a newer epoch state must be refused"
     );
 }
 
@@ -1292,6 +1396,7 @@ fn read_only_open_walks_segments_acknowledged_by_get() {
     struct VanishOnFooterRead {
         inner: Arc<Direct>,
         cell: CellId,
+        committed_end: u64,
         vanished: std::sync::atomic::AtomicBool,
     }
     impl Bucket for VanishOnFooterRead {
@@ -1306,7 +1411,10 @@ fn read_only_open_walks_segments_acknowledged_by_get() {
             key: &str,
             range: bucket_cell::bucket::ByteRange,
         ) -> Result<Vec<u8>, bucket_cell::bucket::Error> {
-            if matches!(layout::kind(key), layout::Kind::Segment { .. })
+            // Trigger on a committed segment (`< committed_end`) inside `recover_under_named`
+            // rather than the optional post-end `states::walked` probe so `recover_under_from`
+            // actually restarts via `states::view` after `<C>head` disappears.
+            if matches!(layout::kind(key), layout::Kind::Segment { segment, .. } if segment < self.committed_end)
                 && !self.vanished.swap(true, std::sync::atomic::Ordering::AcqRel)
             {
                 self.inner.delete(&layout::head(self.cell)).await?;
@@ -1350,10 +1458,17 @@ fn read_only_open_walks_segments_acknowledged_by_get() {
         fn ratchet(&self) -> &formats::Ratchet {
             self.inner.ratchet()
         }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+        async fn stopping(&self) {
+            self.inner.stopping().await
+        }
     }
     let vanishing = Arc::new(VanishOnFooterRead {
         inner: bucket.clone(),
         cell,
+        committed_end: head_after.end,
         vanished: std::sync::atomic::AtomicBool::new(false),
     });
     let gw_kms_vanishing =

@@ -10,8 +10,9 @@
 use crate::cache::{MemoryPartCache, PartCache};
 use crate::client::{CladefsCell, KernelSnapshotInfo};
 use crate::gateway::{
-    GatewayBucketKms, classify_key, inspect_authenticated_checkpoint_scope, inspect_head,
-    materialize_shared_checkpoint, validate_head_transition, verify_head_kek,
+    GatewayBucketKms, classify_key, inspect_authenticated_checkpoint_scope, inspect_bucket_head,
+    inspect_head_with_state, materialize_shared_checkpoint, validate_epoch_state_transition,
+    validate_head_transition, verify_bucket_head_kek, verify_head_kek_with_state,
 };
 use crate::kms::KmsBridge;
 use bucket_cell::bucket::{
@@ -57,6 +58,10 @@ fn parse_js_u64(label: &str, value: f64) -> Result<u64, JsValue> {
         return Err(js_err(format!("invalid {label}: expected safe non-negative integer")));
     }
     Ok(value as u64)
+}
+
+fn parse_u64(raw: &str, label: &str) -> Result<u64, JsValue> {
+    raw.parse::<u64>().map_err(|err| js_err(format!("invalid {label} {raw:?}: {err}")))
 }
 
 fn parse_js_len(label: &str, value: f64) -> Result<usize, JsValue> {
@@ -941,27 +946,90 @@ pub async fn inspect_authenticated_checkpoint_scope_js(
     serde_json::to_string(&scope).map_err(js_err)
 }
 
-/// Decodes a cell's raw `head` bytes into a JSON [`crate::HeadSummary`].
+/// Decodes a cell's raw `head` record bytes (optionally joined with its newest `EpochState`
+/// bytes at `(state_epoch, state_seq)`) into a JSON [`crate::HeadSummary`].
 #[wasm_bindgen(js_name = "inspectHead")]
-pub fn inspect_head_js(cell_id: &str, bytes: &[u8]) -> Result<String, JsValue> {
+pub fn inspect_head_js(
+    cell_id: &str,
+    bytes: &[u8],
+    state_epoch: Option<String>,
+    state_seq: Option<String>,
+    state_bytes: Option<Vec<u8>>,
+) -> Result<String, JsValue> {
     let cell = parse_cell(cell_id)?;
-    let summary = inspect_head(cell, bytes).map_err(js_err)?;
+    let state = match (state_epoch, state_seq, state_bytes.as_deref()) {
+        (Some(ep), Some(seq), Some(raw)) => {
+            Some((parse_u64(&ep, "stateEpoch")?, parse_u64(&seq, "stateSeq")?, raw))
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(JsValue::from_str(
+                "stateEpoch, stateSeq, and stateBytes must either all be provided or all omitted",
+            ));
+        }
+    };
+    let summary = inspect_head_with_state(cell, bytes, state).map_err(js_err)?;
+    serde_json::to_string(&summary).map_err(js_err)
+}
+
+/// Resolves a cell's authoritative trusted joined `Head` directly from `bucket` into a JSON
+/// [`crate::HeadSummary`].
+#[wasm_bindgen(js_name = "inspectBucketHead")]
+pub async fn inspect_bucket_head_js(
+    bucket: BucketBridge,
+    cell_id: &str,
+) -> Result<String, JsValue> {
+    let bucket = JsBucket::load(bucket).await.map_err(js_err)?;
+    let cell = parse_cell(cell_id)?;
+    let summary = inspect_bucket_head(&*bucket, cell).await.map_err(js_err)?;
     serde_json::to_string(&summary).map_err(js_err)
 }
 
 /// Verifies whether `wrapped_bytes` belongs to `cell_id`'s live (non-deleted, non-shredded) `head`
-/// and (when `max_shared_dek_gen` is given) is bounded to DEKs up to that generation (review 514
-/// #3249, review 522 #3336).
+/// (optionally joined with its newest `EpochState`) and (when `max_shared_dek_gen` is given) is
+/// bounded to DEKs up to that generation (review 514 #3249, review 522 #3336, review 1997 #7701).
 #[wasm_bindgen(js_name = "verifyHeadKek")]
 pub fn verify_head_kek_js(
     cell_id: &str,
     head_bytes: &[u8],
     wrapped_bytes: &[u8],
     max_shared_dek_gen: Option<u32>,
+    state_epoch: Option<String>,
+    state_seq: Option<String>,
+    state_bytes: Option<Vec<u8>>,
 ) -> Result<String, JsValue> {
     let cell = parse_cell(cell_id)?;
+    let state = match (state_epoch, state_seq, state_bytes.as_deref()) {
+        (Some(ep), Some(seq), Some(raw)) => {
+            Some((parse_u64(&ep, "stateEpoch")?, parse_u64(&seq, "stateSeq")?, raw))
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(JsValue::from_str(
+                "stateEpoch, stateSeq, and stateBytes must either all be provided or all omitted",
+            ));
+        }
+    };
     let check =
-        verify_head_kek(cell, head_bytes, wrapped_bytes, max_shared_dek_gen).map_err(js_err)?;
+        verify_head_kek_with_state(cell, head_bytes, state, wrapped_bytes, max_shared_dek_gen)
+            .map_err(js_err)?;
+    serde_json::to_string(&check).map_err(js_err)
+}
+
+/// Resolves `cell_id`'s authoritative trusted joined `Head` directly from `bucket` and verifies
+/// `wrapped_bytes` against it (review 1997 #7701).
+#[wasm_bindgen(js_name = "verifyBucketHeadKek")]
+pub async fn verify_bucket_head_kek_js(
+    bucket: BucketBridge,
+    cell_id: &str,
+    wrapped_bytes: &[u8],
+    max_shared_dek_gen: Option<u32>,
+) -> Result<String, JsValue> {
+    let bucket = JsBucket::load(bucket).await.map_err(js_err)?;
+    let cell = parse_cell(cell_id)?;
+    let check = verify_bucket_head_kek(&*bucket, cell, wrapped_bytes, max_shared_dek_gen)
+        .await
+        .map_err(js_err)?;
     serde_json::to_string(&check).map_err(js_err)
 }
 
@@ -979,6 +1047,49 @@ pub fn validate_head_transition_js(
     let transition =
         validate_head_transition(cell, formats_bytes.as_deref(), prev_bytes.as_deref(), next_bytes)
             .map_err(js_err)?;
+    serde_json::to_string(&transition).map_err(js_err)
+}
+
+/// Validates a client-submitted per-epoch state write (`<C>e/<epoch>/s/<seq>`) against the
+/// bucket's `formats` ratchet, the live taking `Record`, and the prior `EpochState` if any
+/// (review 1997 #7702).
+#[wasm_bindgen(js_name = "validateEpochStateTransition")]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_epoch_state_transition_js(
+    cell_id: &str,
+    formats_bytes: Option<Vec<u8>>,
+    head_bytes: &[u8],
+    prev_state_epoch: Option<String>,
+    prev_state_seq: Option<String>,
+    prev_state_bytes: Option<Vec<u8>>,
+    epoch: &str,
+    seq: &str,
+    next_state_bytes: &[u8],
+) -> Result<String, JsValue> {
+    let cell = parse_cell(cell_id)?;
+    let prev = match (prev_state_epoch, prev_state_seq, prev_state_bytes.as_deref()) {
+        (Some(ep), Some(s), Some(raw)) => {
+            Some((parse_u64(&ep, "prevStateEpoch")?, parse_u64(&s, "prevStateSeq")?, raw))
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(JsValue::from_str(
+                "prevStateEpoch, prevStateSeq, and prevStateBytes must either all be provided or all omitted",
+            ));
+        }
+    };
+    let epoch_u64 = parse_u64(epoch, "epoch")?;
+    let seq_u64 = parse_u64(seq, "seq")?;
+    let transition = validate_epoch_state_transition(
+        cell,
+        formats_bytes.as_deref(),
+        head_bytes,
+        prev,
+        epoch_u64,
+        seq_u64,
+        next_state_bytes,
+    )
+    .map_err(js_err)?;
     serde_json::to_string(&transition).map_err(js_err)
 }
 

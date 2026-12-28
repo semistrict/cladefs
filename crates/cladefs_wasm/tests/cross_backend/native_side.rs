@@ -20,7 +20,7 @@ use bucket_cell::object;
 use bucket_cell::{Writer, checkpoint, head, lifecycle, recovery};
 use dir_bucket::DirBucket;
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use extent_device::{Device, DeviceHolder, ExtentId, WriteFlags, WriteOptions};
+use extent_device::{Device, DeviceFuture, DeviceHolder, ExtentId, WriteFlags, WriteOptions};
 use extent_frame::segment::{TAG_SHIFT, writer_of};
 use extent_keys::Secret;
 use extent_keys::kms::Kms as _;
@@ -97,7 +97,6 @@ impl NativeWriterDevice {
     }
 }
 
-#[async_trait::async_trait]
 impl Device for NativeWriterDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.allocator.allocate_buffer(size)
@@ -115,130 +114,144 @@ impl Device for NativeWriterDevice {
         Some(formats::gates::CURRENT_STORAGE)
     }
 
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), AnyError> {
-        let dst = buffer.as_mut_slice();
-        if dst.is_empty() {
-            return Ok(());
-        }
-        {
-            let p = self.pending.lock().unwrap();
-            if let Some(bytes) = p.extents.get(&extent) {
-                let start = offset as usize;
-                let end = start + dst.len();
-                dst.copy_from_slice(&bytes[start..end]);
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            let dst = buffer.as_mut_slice();
+            if dst.is_empty() {
                 return Ok(());
             }
-        }
-        let state = self.writer.state();
-        let loc = state
-            .extents
-            .get(&extent)
-            .cloned()
-            .ok_or_else(|| anyhow!(extent_device::NoExtent(extent)))?;
-        let obj = bucket::get(&*self.bucket, &loc.key)
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .ok_or_else(|| anyhow!("missing object {}", loc.key))?;
-        let owner = layout::owner(&loc.key).ok_or_else(|| anyhow!("no owner for {}", loc.key))?;
-        let tail = object::tail(&*self.bucket, &loc.key)
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .ok_or_else(|| anyhow!("missing object tail {}", loc.key))?;
-        let parts = tail.open(&self.writer.keys().of(owner.id)).map_err(|e| anyhow!("{e}"))?;
-        let abs_start = loc.offset + offset;
-        let abs_end = abs_start + dst.len() as u64;
-        let mut dst_pos = 0usize;
-        for part_index in parts.frame.parts_of(abs_start..abs_end) {
-            let part = parts.part(part_index).map_err(|e| anyhow!("{e}"))?;
-            let p_start = part.stored.offset as usize;
-            let p_end = (part.stored.offset + part.stored.len) as usize;
-            let unpacked = part.unpack(&obj.bytes[p_start..p_end]).map_err(|e| anyhow!("{e}"))?;
-            let part_base = part_index * PART;
-            let c_start = (abs_start.max(part_base) - part_base) as usize;
-            let c_end = (abs_end.min(part_base + unpacked.len() as u64) - part_base) as usize;
-            let n = c_end - c_start;
-            dst[dst_pos..dst_pos + n].copy_from_slice(&unpacked[c_start..c_end]);
-            dst_pos += n;
-        }
-        Ok(())
+            {
+                let p = self.pending.lock().unwrap();
+                if let Some(bytes) = p.extents.get(&extent) {
+                    let start = offset as usize;
+                    let end = start + dst.len();
+                    dst.copy_from_slice(&bytes[start..end]);
+                    return Ok(());
+                }
+            }
+            let state = self.writer.state();
+            let loc = state
+                .extents
+                .get(&extent)
+                .cloned()
+                .ok_or_else(|| anyhow!(extent_device::NoExtent(extent)))?;
+            let obj = bucket::get(&*self.bucket, &loc.key)
+                .await
+                .map_err(|e| anyhow!("{e}"))?
+                .ok_or_else(|| anyhow!("missing object {}", loc.key))?;
+            let owner =
+                layout::owner(&loc.key).ok_or_else(|| anyhow!("no owner for {}", loc.key))?;
+            let tail = object::tail(&*self.bucket, &loc.key)
+                .await
+                .map_err(|e| anyhow!("{e}"))?
+                .ok_or_else(|| anyhow!("missing object tail {}", loc.key))?;
+            let parts = tail.open(&self.writer.keys().of(owner.id)).map_err(|e| anyhow!("{e}"))?;
+            let abs_start = loc.offset + offset;
+            let abs_end = abs_start + dst.len() as u64;
+            let mut dst_pos = 0usize;
+            for part_index in parts.frame.parts_of(abs_start..abs_end) {
+                let part = parts.part(part_index).map_err(|e| anyhow!("{e}"))?;
+                let p_start = part.stored.offset as usize;
+                let p_end = (part.stored.offset + part.stored.len) as usize;
+                let unpacked =
+                    part.unpack(&obj.bytes[p_start..p_end]).map_err(|e| anyhow!("{e}"))?;
+                let part_base = part_index * PART;
+                let c_start = (abs_start.max(part_base) - part_base) as usize;
+                let c_end = (abs_end.min(part_base + unpacked.len() as u64) - part_base) as usize;
+                let n = c_end - c_start;
+                dst[dst_pos..dst_pos + n].copy_from_slice(&unpacked[c_start..c_end]);
+                dst_pos += n;
+            }
+            Ok(())
+        })
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), AnyError> {
-        self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        })
     }
 
-    async fn write_slices_with_opts(
-        &self,
+    fn write_slices_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), AnyError> {
-        let total: usize = slices.iter().map(|s| s.len()).sum();
-        let start = offset as usize;
-        let end = start + total;
-        {
-            let mut p = self.pending.lock().unwrap();
-            let entry = p.extents.entry(extent).or_default();
-            if entry.len() < end {
-                entry.resize(end, 0);
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move {
+            let total: usize = slices.iter().map(|s| s.len()).sum();
+            let start = offset as usize;
+            let end = start + total;
+            {
+                let mut p = self.pending.lock().unwrap();
+                let entry = p.extents.entry(extent).or_default();
+                if entry.len() < end {
+                    entry.resize(end, 0);
+                }
+                let mut at = start;
+                for slice in slices {
+                    entry[at..at + slice.len()].copy_from_slice(slice);
+                    at += slice.len();
+                }
             }
-            let mut at = start;
-            for slice in slices {
-                entry[at..at + slice.len()].copy_from_slice(slice);
-                at += slice.len();
+            if write_opts.flags.contains(WriteFlags::POST_BARRIER) {
+                self.flush_via_writer(write_opts.root, write_opts.capacity).await?;
             }
-        }
-        if write_opts.flags.contains(WriteFlags::POST_BARRIER) {
-            self.flush_via_writer(write_opts.root, write_opts.capacity).await?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn cell(&self) -> u64 {
         self.cell.id
     }
 
-    async fn next_sequence(&self) -> Result<u64, AnyError> {
-        Ok(self.writer.state().next_sequence)
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, AnyError>> {
+        Box::pin(async move { Ok(self.writer.state().next_sequence) })
     }
 
-    async fn free(&self, extent: ExtentId) -> Result<(), AnyError> {
-        let mut p = self.pending.lock().unwrap();
-        p.extents.remove(&extent);
-        p.frees.push(extent);
-        Ok(())
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), AnyError>> {
+        Box::pin(async move {
+            let mut p = self.pending.lock().unwrap();
+            p.extents.remove(&extent);
+            p.frees.push(extent);
+            Ok(())
+        })
     }
 
-    async fn root(&self) -> Result<Vec<u8>, AnyError> {
-        Ok(self.writer.state().root.unwrap_or_default())
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, AnyError>> {
+        Box::pin(async move { Ok(self.writer.state().root.unwrap_or_default()) })
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), AnyError> {
-        self.flush_via_writer(Some(root), None).await
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move { self.flush_via_writer(Some(root), None).await })
     }
 
-    async fn commit_root_with_capacity(&self, root: &[u8], capacity: u64) -> Result<(), AnyError> {
-        self.flush_via_writer(Some(root), Some(capacity)).await
+    fn commit_root_with_capacity<'a>(
+        &'a self,
+        root: &'a [u8],
+        capacity: u64,
+    ) -> DeviceFuture<'a, Result<(), AnyError>> {
+        Box::pin(async move { self.flush_via_writer(Some(root), Some(capacity)).await })
     }
 
-    async fn close(&self) -> Result<(), AnyError> {
-        self.flush_via_writer(None, None).await
+    fn close(&self) -> DeviceFuture<'_, Result<(), AnyError>> {
+        Box::pin(async move { self.flush_via_writer(None, None).await })
     }
 
-    async fn flush(&self) -> Result<(), AnyError> {
-        self.flush_via_writer(None, None).await
+    fn flush(&self) -> DeviceFuture<'_, Result<(), AnyError>> {
+        Box::pin(async move { self.flush_via_writer(None, None).await })
     }
 
     fn is_read_only(&self) -> bool {

@@ -209,32 +209,19 @@ pub async fn create_fork_head(
 
     let ref_key = layout::reference(origin.parent, origin.at, child);
     let mut ref_written = false;
-    let ref_err: Option<Error> = if rules().references {
-        match layout::format_for_storage(bucket.ratchet().storage()) {
-            Ok(format) => {
-                let bytes = layout::encode(&layout::Reference::of_format(owner, format));
-                match bucket::create(bucket, &ref_key, bytes).await {
-                    Ok(_) => {
-                        ref_written = true;
-                        None
-                    }
-                    Err(err) => Some(err.into()),
-                }
-            }
-            Err(err) => Some(Error::Gates(err)),
-        }
-    } else {
-        None
-    };
+    if rules().references {
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
+        let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+        bucket::create(bucket, &ref_key, bytes).await?;
+        ref_written = true;
+    }
 
-    let refused = match ref_err {
-        Some(err) => Some(err),
-        None => match crate::states::trusted_waiting(bucket, origin.parent).await {
-            Ok(parent) => check_parent(parent.as_ref()).err(),
-            Err(err) => Some(err),
-        },
-    };
-    if let Some(err) = refused {
+    // Transient errors (e.g. `Error::Raced` while waiting on a parent takeover, or bucket I/O
+    // outages) leave the pending `Made::Forking` head and reference resumable on retry. Only a
+    // definitive parent refusal (missing/deleted/shredded parent, missing version, or unshared
+    // cross-tenant version) terminally abandons the pending child head.
+    let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
+    if let Err(err) = check_parent(parent.as_ref()) {
         let abandoned = change(bucket, child, Start::Found(left), |found| match found {
             Some(h) if !h.deleted() && h.forking().is_some() => Ok(Step::Write(
                 Head { epoch: Head::FINAL, holder: 0, token: u64::MAX, versions: Vec::new(), ..h },

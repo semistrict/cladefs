@@ -113,6 +113,7 @@ cladefs_rust_binary(
         "//crates/bucket_cell:bucket_cell_wasm_client",
         "//crates/extent_frame:extent_frame_pure_crypto",
         "//crates/extent_keys:extent_keys_pure_crypto",
+        "//crates/formats",
         ":cladefs_wasm",
     ] + all_crate_deps(normal = True),
 )
@@ -132,6 +133,7 @@ cladefs_rust_binary(
         "//crates/extent_device",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
+        "//crates/formats",
         ":cladefs_wasm_full",
     ] + all_crate_deps(normal = True, normal_dev = True),
 )
