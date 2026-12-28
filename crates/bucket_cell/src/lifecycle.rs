@@ -724,10 +724,16 @@ mod full_ops {
     /// provided, starts from its read (avoiding an extra GET on a warm taking) and retries on ETag
     /// mismatch; returns `(held, same_holder)` where `same_holder` is `true` only when `hint` was
     /// provided and the resulting head still carries `hint`'s `(epoch, holder)`.
+    ///
+    /// When `copy` is supplied, `found.copy` is preserved only if the placement keeps our cached
+    /// taking (`same`) or names the same local directory (`found.copy == copy`); a foreign
+    /// placement fencing another host's directory clears `copy` so the old host stops treating its
+    /// directory as live.
     pub async fn place_token(
         bucket: &impl Bucket,
         cell: CellId,
         hint: Option<head::Held>,
+        copy: Option<u64>,
         token: u64,
     ) -> Result<(head::Held, bool), Error> {
         let expected = hint.as_ref().map(|h| (h.head.epoch, h.head.holder));
@@ -783,7 +789,8 @@ mod full_ops {
                         };
                         (next_epoch, next_holder)
                     };
-                    Ok(Step::Write(Head { epoch, token, holder, ..found }, Outcome::Done))
+                    let copy = if same || found.copy == copy { found.copy } else { None };
+                    Ok(Step::Write(Head { epoch, token, holder, copy, ..found }, Outcome::Done))
                 }
             })
             .await?;
@@ -1395,7 +1402,7 @@ mod tests {
         assert!(!ending(taken_back).await);
         // Placed, to be taken by another.
         let placed_later = created(6).await;
-        place_token(bucket, placed_later, None, 21).await.unwrap();
+        place_token(bucket, placed_later, None, None, 21).await.unwrap();
         assert!(!ending(placed_later).await);
 
         for (n, on, own) in [

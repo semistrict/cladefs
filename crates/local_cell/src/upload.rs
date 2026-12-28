@@ -3650,6 +3650,7 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
     cell: CellId,
     bucket_url: Option<&str>,
     hint: Option<(bucket_cell::head::Held, bool)>,
+    copy: Option<u64>,
     token: u64,
 ) -> Result<bucket_cell::layout::Head, Failure> {
     let (hint_held, reopenable) = match hint {
@@ -3657,7 +3658,7 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
         None => (None, false),
     };
     let (held, same_holder) =
-        bucket_cell::lifecycle::place_token(bucket, cell, hint_held, token).await?;
+        bucket_cell::lifecycle::place_token(bucket, cell, hint_held, copy, token).await?;
     let head = held.head.clone();
     if same_holder {
         host.takings.keep(
