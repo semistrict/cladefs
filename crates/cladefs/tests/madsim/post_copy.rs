@@ -6,21 +6,21 @@
 //! userfaultfd installer. Tickets, peer RPCs, retries, read scheduling,
 //! completion and bucket CAS operations are the daemon's own.
 
-use super::*;
+use super::{sim::cluster::dirs_of, wal::opened, *};
 use bucket_cell::{
     Error,
     cell::Kind,
     faults::Odds,
     head::{
-        self, Taking,
-        handover::{self, Member},
+        self, Held, Taking,
+        handover::{Offer, Target, Withdrawn, move_cell, withdraw},
     },
-    layout::{CellId, Decision, Fsync},
+    layout::{CellId, Fsync},
 };
 use cladefs::{
     cladefsd::{
         Daemon,
-        control::proto::{PeerEndpoint, SetScopedPeersRequest},
+        control::proto::{DeleteCellRequest, PeerEndpoint, SetScopedPeersRequest},
         post_copy::{Endpoint, Incoming, Progress},
     },
     memory_backend::GuestRegion,
@@ -49,7 +49,7 @@ fn regions(base: u64) -> Vec<GuestRegion> {
     ]
 }
 
-async fn serving() -> Arc<Daemon> {
+pub(super) async fn serving() -> Arc<Daemon> {
     for _ in 0..6000 {
         if let Some(d) = current_daemon().filter(|d| d.serving()) {
             return d;
@@ -276,9 +276,25 @@ async fn lost_source_cannot_complete_a_partial_copy() {
         .unwrap();
 }
 
-/// Use the same simulated store, network and host lifetime as the daemon
-/// workloads. The manager drives the bucket protocol directly until the
-/// daemon can stage a persistent VM's tails and make a local peer decision.
+/// A cell as its source closed and offered it, and whom it goes to.
+#[derive(Clone)]
+struct Member {
+    cell: CellId,
+    source: Held,
+    offer: Offer,
+    target: Target,
+}
+
+impl Member {
+    fn of(cell: CellId, source: Held) -> Self {
+        let offer = Offer::of(&source.head).unwrap();
+        let target = Target { holder: cell.id + 1000, token: 8, copy: cell.id + 2000 };
+        Self { cell, source, offer, target }
+    }
+}
+
+/// A cell of each kind, from `base` on, on the simulated store: the tests of their moves alone
+/// drive the bucket's protocol, with no daemon.
 async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
     let mut members = Vec::new();
     for (offset, kind) in
@@ -295,6 +311,7 @@ async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
             &Taking {
                 holder: id,
                 token: 7,
+                copy: Some(id + 500),
                 kind: Some(kind),
                 level: Some(if durable { Fsync::Wal } else { Fsync::Ordered }),
                 peer_wal_enabled: durable,
@@ -303,170 +320,131 @@ async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
         )
         .await
         .unwrap();
-        members.push(Member { cell, source, holder: id + 1000, token: 8 });
+        members.push(Member::of(cell, source));
     }
     members
 }
 
-async fn check_placement(
-    bucket: &ObjectBucket,
-    members: &[Member],
-    decision: Decision,
-    settled: bool,
-) {
-    for m in members {
-        let before = &m.source.head;
-        let h = head::get(bucket, m.cell).await.unwrap().unwrap();
-        let source =
-            bucket_cell::states::count(bucket, m.cell, (before.epoch, before.holder)).await;
-        let target = bucket_cell::states::count(bucket, m.cell, (before.epoch + 1, m.holder)).await;
-        let moved = decision == Decision::Accept && settled;
-        if decision == Decision::Accept {
-            assert!(matches!(source, Err(Error::Fenced)), "source can count {}", m.cell);
-        } else {
-            source.unwrap();
-        }
-        if moved {
-            target.unwrap();
-            assert!(matches!(
-                head::check_takeable(m.cell, &h, before.token, None),
-                Err(Error::Stale)
-            ));
-        } else {
-            assert!(matches!(target, Err(Error::Fenced)));
-        }
-        let expected = if moved {
-            (before.epoch + 1, m.holder, m.token)
-        } else {
-            (before.epoch, before.holder, before.token)
-        };
-        assert_eq!((h.epoch, h.holder, h.token), expected);
-        assert_eq!(h.transfer.is_none(), settled);
-        if !settled {
-            // Even a forced WAL take at a newer token must respect the reservation.
-            let forced = Taking {
-                holder: m.holder + 1,
-                token: 99,
-                force_drop_wal: true,
-                ..Taking::default()
-            };
-            assert!(matches!(
-                head::take(bucket, m.cell, head::read(bucket, m.cell).await.unwrap(), &forced)
-                    .await,
-                Err(Error::Stale)
-            ));
-        }
-    }
+/// Checks that the bucket has `m`'s cell on one host, the target's if it `moved`: that one alone
+/// writes it.
+async fn check_placement(bucket: &ObjectBucket, m: &Member, moved: bool) {
+    let before = &m.source.head;
+    let h = head::get(bucket, m.cell).await.unwrap().unwrap();
+    let source = bucket_cell::states::count(bucket, m.cell, (before.epoch, before.holder)).await;
+    let target =
+        bucket_cell::states::count(bucket, m.cell, (before.epoch + 1, m.target.holder)).await;
+    let expected = if moved {
+        assert!(matches!(source, Err(Error::Fenced)), "source can count {}", m.cell);
+        target.unwrap();
+        assert!(matches!(head::check_takeable(m.cell, &h, before.token, None), Err(Error::Stale)));
+        (before.epoch + 1, m.target.holder, m.target.token, Some(m.target.copy))
+    } else {
+        source.unwrap();
+        assert!(matches!(target, Err(Error::Fenced)), "target can count {}", m.cell);
+        (before.epoch, before.holder, before.token, before.copy)
+    };
+    assert_eq!((h.epoch, h.holder, h.token, h.copy), expected);
 }
 
+/// The target dies with its moves under way, some landed with their answers lost, and does them
+/// again once it is back, as the source, given up on it, takes the cells back: each is on the one
+/// host that both find it on, whichever was first.
 #[madsim::test]
-async fn a_crash_and_a_bucket_outage_cannot_change_the_group_decision() {
+async fn a_crash_and_a_bucket_outage_leave_every_cell_on_one_host() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let (nodes, _roots) = hosts(2, &bucket);
     for node in &nodes {
         node.spawn(async { drop(serving().await) }).await.unwrap();
     }
-    for (i, (wal, decision)) in [
-        (false, Decision::Accept),
-        (true, Decision::Abort),
-        (true, Decision::Accept),
-        (false, Decision::Abort),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let source = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
-        let members = group(&bucket, 100 + i as u64 * 10, wal).await;
-        let first = members[0].cell;
-        let id = [1 + i as u8; 16];
-        handover::prepare(&*bucket, id, &members).await.unwrap();
-        assert!(matches!(handover::recover(&*bucket, first, id).await, Err(Error::Stale)));
-        check_placement(&bucket, &members, Decision::Abort, false).await;
-        let store = bucket.clone();
-        source
-            .spawn(async move {
-                handover::publish(&*store, first, id, decision).await.unwrap();
-            })
-            .await
-            .unwrap();
-        check_placement(&bucket, &members, decision, false).await;
-        // Interrupt settlement while bucket operations are retrying. The
-        // survivor must read the outcome, even for an abort or lost reply.
-        gate.set(Odds { fail_before: 1.0, ..Odds::NONE });
-        let store = bucket.clone();
-        let recovering = source.spawn(async move { handover::recover(&*store, first, id).await });
-        madsim::time::sleep(Duration::from_millis(20)).await;
-        kill_down(nodes[0].id()).await;
-        assert!(!matches!(recovering.await, Ok(Ok(_))));
-        gate.set(ODDS);
-        let store = bucket.clone();
-        nodes[1]
-            .spawn(async move {
-                let other =
-                    if decision == Decision::Accept { Decision::Abort } else { Decision::Accept };
-                assert!(matches!(
-                    handover::publish(&*store, first, id, other).await,
-                    Err(Error::Stale)
-                ));
-                handover::publish(&*store, first, id, decision).await.unwrap();
-                assert_eq!(handover::recover(&*store, first, id).await.unwrap(), decision);
-            })
-            .await
-            .unwrap();
+    let (mut kept, mut left) = (0, 0);
+    for round in 0..4u64 {
         gate.set(Odds::NONE);
-        check_placement(&bucket, &members, decision, true).await;
-        node_local::start(nodes[0].id());
-        madsim::runtime::Handle::current()
-            .get_node(nodes[0].id())
-            .unwrap()
-            .spawn(async { drop(serving().await) })
-            .await
-            .unwrap();
-        check_placement(&bucket, &members, decision, true).await;
+        let members = group(&bucket, 100 + round * 10, round % 2 == 1).await;
+        gate.set(Odds { fail_before: 0.5, fail_after: 0.5, ..Odds::NONE });
+        let target = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+        let moving = target.spawn({
+            let (bucket, members) = (bucket.clone(), members.clone());
+            async move {
+                for m in members {
+                    move_cell(&*bucket, m.cell, &m.offer, m.target).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            }
+        });
+        madsim::time::sleep(Duration::from_millis(200)).await;
+        restart_host(nodes[1].id()).await;
+        assert!(moving.await.is_err());
+        gate.set(ODDS);
+        for (i, m) in members.into_iter().enumerate() {
+            // Those of either one first, then both at once.
+            let (moves_after, withdraws_after) = [(0, 300), (300, 0), (0, 0), (0, 0)][i];
+            let (moved, withdrawn) = futures::join!(
+                async {
+                    madsim::time::sleep(Duration::from_millis(moves_after)).await;
+                    move_cell(&*bucket, m.cell, &m.offer, m.target).await
+                },
+                async {
+                    madsim::time::sleep(Duration::from_millis(withdraws_after)).await;
+                    withdraw(&*bucket, m.cell, &m.offer).await.unwrap()
+                }
+            );
+            let moved = match moved {
+                Ok(held) => {
+                    assert_eq!(held.head.copy, Some(m.target.copy));
+                    left += 1;
+                    true
+                }
+                Err(Error::Stale) => {
+                    kept += 1;
+                    false
+                }
+                Err(err) => panic!("moving {}: {err}", m.cell),
+            };
+            assert_eq!(matches!(withdrawn, Withdrawn::Left(_)), moved, "{}", m.cell);
+            check_placement(&bucket, &m, moved).await;
+        }
     }
+    assert!(kept > 0 && left > 0, "one side alone was ever first: {kept} kept, {left} left");
 }
 
+/// Whatever writes a cell's record ends the offers made of it: one that comes late moves nothing,
+/// and a second move by the same offer moves nothing either.
 #[madsim::test]
-async fn interrupted_preparation_fences_late_requests_before_reuse() {
+async fn any_write_of_the_record_ends_an_offer() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts(1, &bucket);
-    nodes[0].spawn(async { drop(serving().await) }).await.unwrap();
-    for index in 1..4 {
-        let members = group(&bucket, 200 + index as u64 * 10, true).await;
-        let first = members[0].cell;
-        let id = [index as u8; 16];
-        // A competing CAS at each possible follower stops the real prepare
-        // partway. The untouched suffix still has its original ETags.
-        let stop = &members[index];
-        head::swap(&*bucket, stop.cell, &stop.source, stop.source.head.clone()).await.unwrap();
-        assert!(matches!(handover::prepare(&*bucket, id, &members).await, Err(Error::Fenced)));
-        assert!(matches!(
-            handover::publish(&*bucket, first, id, Decision::Accept).await,
-            Err(Error::Stale)
-        ));
-        handover::publish(&*bucket, first, id, Decision::Abort).await.unwrap();
-        assert_eq!(handover::recover(&*bucket, first, id).await.unwrap(), Decision::Abort);
-        check_placement(&bucket, &members, Decision::Abort, true).await;
-        let mut retry = Vec::new();
-        for m in members {
-            // Issue a real reservation with the pre-abort ETag. Repeating
-            // the barrier's identical bytes is an idempotent success, even
-            // on a stale ETag, and tests no outstanding transfer.
-            assert!(matches!(
-                handover::prepare(&*bucket, id, std::slice::from_ref(&m)).await,
-                Err(Error::Fenced)
-            ));
-            let source = head::read(&*bucket, m.cell).await.unwrap().into_held().unwrap().unwrap();
-            retry.push(Member { source, ..m });
-        }
-        let next = [index as u8 + 10; 16];
-        handover::prepare(&*bucket, next, &retry).await.unwrap();
-        assert!(matches!(handover::recover(&*bucket, first, id).await, Err(Error::Stale)));
-        handover::publish(&*bucket, first, next, Decision::Accept).await.unwrap();
-        handover::recover(&*bucket, first, next).await.unwrap();
-        check_placement(&bucket, &retry, Decision::Accept, true).await;
+    let members = group(&bucket, 200, true).await;
+    for (i, m) in members.into_iter().enumerate() {
+        let found = head::read(&*bucket, m.cell).await.unwrap();
+        let held = match i {
+            // Its writer's own, of what changes nothing a move needs.
+            0 => head::swap(&*bucket, m.cell, &m.source, m.source.head.clone()).await.unwrap(),
+            // Another writer's, even one that has the source's own directory.
+            1 => {
+                let taking =
+                    Taking { holder: 77, token: 9, copy: m.source.head.copy, ..Taking::default() };
+                head::take(&*bucket, m.cell, found, &taking).await.unwrap()
+            }
+            // The source's, before it opens the cell again.
+            2 => match withdraw(&*bucket, m.cell, &m.offer).await.unwrap() {
+                Withdrawn::Kept(held) => held,
+                Withdrawn::Left(head) => panic!("{} left: {head:?}", m.cell),
+            },
+            // The move by it.
+            _ => move_cell(&*bucket, m.cell, &m.offer, m.target).await.unwrap(),
+        };
+        let late = Target { copy: 9999, ..m.target };
+        assert!(matches!(move_cell(&*bucket, m.cell, &m.offer, late).await, Err(Error::Stale)));
+        // Ended before, it is withdrawn with no write.
+        withdraw(&*bucket, m.cell, &m.offer).await.unwrap();
+        let after = head::get(&*bucket, m.cell).await.unwrap().unwrap();
+        assert_eq!((after.swaps, after.copy), (held.head.swaps, held.head.copy));
+        // One made anew moves it.
+        let again = Member::of(m.cell, held);
+        let again = Member { target: Target { token: 10, copy: 8888, ..again.target }, ..again };
+        move_cell(&*bucket, m.cell, &again.offer, again.target).await.unwrap();
+        check_placement(&bucket, &again, true).await;
     }
 }
 
@@ -605,11 +583,169 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
 }
 
 use cladefs::cladefsd::control::proto::{
-    CellHandover, CellKind, FsyncLevel, HandoverCell, QuiesceCellHandoverRequest,
-    QuiesceCellHandoverResponse, StartCellHandoverRequest,
+    CellHandover, CellKind, DropCellRequest, FsyncLevel, HandoverCell, QuiesceCellHandoverRequest,
+    QuiesceCellHandoverResponse, ReceiveCellHandoverRequest, ReceiveCellHandoverResponse,
+    StartCellHandoverRequest,
 };
 
-async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
+/// Host 1 closes the cell of `plan` and offers it: what host 2 is asked for, to move it.
+async fn start(plan: CellHandover) -> ReceiveCellHandoverRequest {
+    start_at(1, plan).await
+}
+
+/// [`start`], of a cell on `host`.
+pub(super) async fn start_at(host: u8, plan: CellHandover) -> ReceiveCellHandoverRequest {
+    let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
+    let started = connect(host).await.start_cell_handover(start).await.unwrap().into_inner();
+    ReceiveCellHandoverRequest {
+        plan: Some(plan),
+        peer: peer(host).to_string(),
+        digests: started.digests,
+        offers: started.offers,
+    }
+}
+
+/// [`start_at`], from `mgr`.
+pub(super) async fn offering(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    host: u8,
+) -> ReceiveCellHandoverRequest {
+    mgr.spawn(start_at(host, plan.clone())).await.unwrap()
+}
+
+/// A plan, its secret of `secret`s, that moves cell `cell` of tenant 0 from `tokens.0` to `tokens.1`,
+/// its writer quiesced at `barrier`.
+pub(super) fn placing(
+    secret: u8,
+    cell: u64,
+    (source_token, target_token): (u64, u64),
+    barrier: &QuiesceCellHandoverResponse,
+) -> CellHandover {
+    let moved = HandoverCell {
+        cell,
+        source_token,
+        target_token,
+        committed: barrier.committed,
+        writer_epoch: barrier.writer_epoch,
+        ..Default::default()
+    };
+    CellHandover { tenant: 0, secret: vec![secret; 32], cells: vec![moved] }
+}
+
+/// The same, of a cell that was closed long since.
+fn placing_idle(secret: u8, cell: u64, tokens: (u64, u64)) -> CellHandover {
+    placing(secret, cell, tokens, &QuiesceCellHandoverResponse::default())
+}
+
+/// A plan, its secret of `secret`s, that moves ephemeral cell `cell` of tenant 0 from the host of
+/// incarnation `source` to that of `target`.
+pub(super) fn rehoming(secret: u8, cell: u64, (source, target): (u64, u64)) -> CellHandover {
+    let moved = HandoverCell {
+        cell,
+        source_incarnation: source,
+        target_incarnation: target,
+        ..Default::default()
+    };
+    CellHandover { tenant: 0, secret: vec![secret; 32], cells: vec![moved] }
+}
+
+/// What a host answered of the cell it received.
+#[derive(Debug)]
+pub(super) struct Received {
+    answer: ReceiveCellHandoverResponse,
+    /// It was asked once: of more, the last found the cell staged, and counts none of its bytes.
+    at_once: bool,
+}
+
+/// Has host 2 receive the cell of `offered`, asked again, as a manager does, while it fails by a
+/// moment's trouble with nothing moved.
+async fn receive_cell(offered: ReceiveCellHandoverRequest) -> Result<Received, tonic::Status> {
+    receive_cell_at(2, offered).await
+}
+
+/// [`receive_cell`], by `host`.
+async fn receive_cell_at(
+    host: u8,
+    offered: ReceiveCellHandoverRequest,
+) -> Result<Received, tonic::Status> {
+    let mut at_once = true;
+    loop {
+        match connect(host).await.receive_cell_handover(offered.clone()).await {
+            Err(status) if status.message().contains("buggify: failed") => at_once = false,
+            answered => {
+                return answered.map(|answer| Received { answer: answer.into_inner(), at_once });
+            }
+        }
+    }
+}
+
+/// [`receive_cell_at`], from `mgr`.
+pub(super) async fn received(
+    mgr: &madsim::runtime::NodeHandle,
+    offered: &ReceiveCellHandoverRequest,
+    host: u8,
+) -> Result<Received, tonic::Status> {
+    mgr.spawn(receive_cell_at(host, offered.clone())).await.unwrap()
+}
+
+/// What `host` answers the abort of `plan`.
+pub(super) async fn abort_of(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    host: u8,
+) -> Result<(), Option<cladefs::Errno>> {
+    use cladefs::cladefsd::control::{errno, proto::AbortCellHandoverRequest};
+    let request = AbortCellHandoverRequest { plan: Some(plan.clone()) };
+    let aborting = async move { connect(host).await.abort_cell_handover(request).await };
+    mgr.spawn(aborting).await.unwrap().map(drop).map_err(|status| errno(&status))
+}
+
+/// What `host` answers the finishing of `plan`, asked again while a seed has it fail with nothing
+/// removed, as a manager does.
+async fn finish_of(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    host: u8,
+) -> Result<(), Option<cladefs::Errno>> {
+    use cladefs::cladefsd::control::{errno, proto::FinishCellHandoverRequest};
+    let request = FinishCellHandoverRequest { plan: Some(plan.clone()) };
+    let finishing = async move {
+        loop {
+            match connect(host).await.finish_cell_handover(request.clone()).await {
+                Err(status) if status.message().contains("the hand-over isn't finished") => {}
+                answered => return answered,
+            }
+        }
+    };
+    mgr.spawn(finishing).await.unwrap().map(drop).map_err(|status| errno(&status))
+}
+
+/// Moves the closed cell of `plan` from host `source` to host `target`, whose source is not told.
+async fn moved_by(
+    mgr: &madsim::runtime::NodeHandle,
+    plan: &CellHandover,
+    (source, target): (u8, u8),
+) {
+    let offered = offering(mgr, plan, source).await;
+    received(mgr, &offered, target).await.unwrap();
+}
+
+pub(super) async fn made_cell(
+    mgr: &madsim::runtime::NodeHandle,
+    kind: CellKind,
+    level: FsyncLevel,
+) -> u64 {
+    made_uploading_every(mgr, kind, level, None).await
+}
+
+/// [`made_cell`], whose commits wait up to `interval` before they are uploaded, if it is said.
+async fn made_uploading_every(
+    mgr: &madsim::runtime::NodeHandle,
+    kind: CellKind,
+    level: FsyncLevel,
+    interval: Option<Duration>,
+) -> u64 {
     mgr.spawn(async move {
         let mut client = connect(1).await;
         let made = client
@@ -618,6 +754,7 @@ async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: Fsy
                 capacity: if kind == CellKind::Sqlite { sqlite::CAPACITY } else { 64 << 20 },
                 kind: kind as i32,
                 fsync: level as i32,
+                upload_interval_ms: interval.map(|every| every.as_millis() as u64),
                 ..Default::default()
             })
             .await
@@ -642,7 +779,7 @@ async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
     barrier
 }
 
-async fn paused_writer(
+pub(super) async fn paused_writer(
     source: &madsim::runtime::NodeHandle,
     cell: u64,
     durability: cladefs::Commit,
@@ -682,10 +819,11 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     let before = head::read(&*bucket, id).await.unwrap();
     assert!(before.head().unwrap().unwrap().wal_peer.is_some());
     assert_eq!(before.head().unwrap().unwrap().epoch, barrier.writer_epoch);
-    // The placement token alone cannot detect this takeover.
+    // Neither the placement's token nor the directory can tell of this takeover.
     let forced = Taking {
         holder: 41,
         token: 10,
+        copy: before.head().unwrap().unwrap().copy,
         force_drop_wal: true,
         peer_wal_enabled: true,
         ..Taking::default()
@@ -694,7 +832,6 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     assert_eq!(after.head.wal_peer, None);
     assert_ne!(after.head.epoch, barrier.writer_epoch);
     let plan = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![63; 32],
         cells: vec![HandoverCell {
@@ -708,16 +845,13 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     };
     mgr.spawn(async move {
         let mut client = connect(1).await;
-        let result = client
-            .start_cell_handover(StartCellHandoverRequest { plan: Some(plan), transfer: vec![] })
-            .await;
+        let result =
+            client.start_cell_handover(StartCellHandoverRequest { plan: Some(plan) }).await;
         assert!(result.unwrap_err().message().contains("ESTALE"));
     })
     .await
     .unwrap();
-    let now = head::get(&*bucket, id).await.unwrap().unwrap();
-    assert_eq!(now.swaps, after.head.swaps);
-    assert!(now.transfer.is_none());
+    assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
 // An Ordered writer with every commit uploaded has no WAL attachment to
@@ -732,7 +866,6 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
     let id = CellId { tenant: 0, id: cell };
     let plan = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![58; 32],
         cells: vec![HandoverCell {
@@ -749,7 +882,7 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     mgr.spawn(async move {
         let err = connect(1)
             .await
-            .start_cell_handover(StartCellHandoverRequest { plan: Some(short), transfer: vec![] })
+            .start_cell_handover(StartCellHandoverRequest { plan: Some(short) })
             .await
             .unwrap_err();
         assert!(err.message().contains("need quiesced commit"), "{err}");
@@ -758,13 +891,14 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     .unwrap();
     let before = head::read(&*bucket, id).await.unwrap();
     assert_eq!(before.head().unwrap().unwrap().epoch, barrier.writer_epoch);
-    let other = Taking { holder: 42, token: 10, ..Taking::default() };
+    let copy = before.head().unwrap().unwrap().copy;
+    let other = Taking { holder: 42, token: 10, copy, ..Taking::default() };
     let after = head::take(&*bucket, id, before, &other).await.unwrap();
     assert_ne!(after.head.epoch, barrier.writer_epoch);
     mgr.spawn(async move {
         let err = connect(1)
             .await
-            .start_cell_handover(StartCellHandoverRequest { plan: Some(plan), transfer: vec![] })
+            .start_cell_handover(StartCellHandoverRequest { plan: Some(plan) })
             .await
             .unwrap_err();
         assert!(err.message().contains("ESTALE"), "{err}");
@@ -774,14 +908,97 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
-// The manager owns the inventory. Three VMs share two migration slots.
-// The first two completions reuse one slot while the other VM is stalled.
+/// Exports the RAM of a paused VM on host `source`: the VM, and the ticket of its RAM.
+pub(super) async fn export_ram(
+    source: &madsim::runtime::NodeHandle,
+    memory: u64,
+) -> (Endpoint, Vec<u8>) {
+    let exporting = source.spawn(async move {
+        let bytes = image();
+        let read = move |addr: u64, out: &mut [u8]| {
+            let from = addr as usize;
+            out.copy_from_slice(&bytes[from..from + out.len()]);
+            Ok(())
+        };
+        let vm = Endpoint::new(CellId { tenant: 0, id: memory }, regions(0), read, None);
+        let ticket = serving().await.ram_exports().start(&vm).unwrap();
+        (vm, ticket)
+    });
+    exporting.await.unwrap()
+}
+
+/// Brings to host `target` all of the RAM that host `source` exports as `ticket`.
+pub(super) async fn receive_ram(
+    target: &madsim::runtime::NodeHandle,
+    source: u8,
+    memory: u64,
+    ticket: &[u8],
+) {
+    let key = ticket.to_vec();
+    let receiving = target.spawn(async move {
+        let source = (peer(source).to_string(), key.clone());
+        let daemon = serving().await;
+        let mut copy = Incoming::bind(&daemon, 0, regions(0), source).await.unwrap();
+        let of = CellId { tenant: 0, id: memory };
+        let endpoint = Endpoint::new(of, regions(0), |_, _| unreachable!(), Some(&copy));
+        let mut data = vec![0xff; RAM];
+        loop {
+            fill(&mut copy);
+            match copy.advance().unwrap() {
+                Progress::Ready { index, start, bytes } => {
+                    let offset = regions(0)[index].offset as usize + start as usize;
+                    data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                    copy.installed(index, start);
+                }
+                Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
+                Progress::Done => break,
+            }
+        }
+        assert!(data == image());
+        endpoint.wait(&key).await.unwrap();
+    });
+    receiving.await.unwrap();
+}
+
+/// Has host `from`, which is `source`, forget a VM whose cells, moved by `plans`, and whose RAM are
+/// all on another host. What a disk closed a moment ago left may be in use yet, for its upload: the
+/// manager asks again until it isn't.
+pub(super) async fn left(
+    (source, from): (&madsim::runtime::NodeHandle, u8),
+    mgr: &madsim::runtime::NodeHandle,
+    (vm, ticket): (Endpoint, Vec<u8>),
+    plans: impl Iterator<Item = &CellHandover>,
+) {
+    let ending = async move { serving().await.ram_exports().end(&vm, &ticket).unwrap() };
+    source.spawn(ending).await.unwrap();
+    for plan in plans {
+        let finishing = async {
+            loop {
+                match finish_of(mgr, plan, from).await {
+                    Err(Some(cladefs::Errno::EAGAIN)) => {
+                        madsim::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    finished => return finished,
+                }
+            }
+        };
+        let finished = madsim::time::timeout(Duration::from_secs(30), finishing).await;
+        finished.expect("what the cell left stays in use").unwrap();
+    }
+}
+
+/// Stops the daemon of `host` as `SIGTERM` does, which has to leave nothing undone, and the host.
+async fn drained_and_gone(host: &madsim::runtime::NodeHandle) {
+    let drained = async { serving().await.drain(Duration::from_secs(60)).await };
+    assert_eq!(host.spawn(drained).await.unwrap(), Ok(()));
+    kill_down(host.id()).await;
+}
+
+// Three VMs leave a host, each cell by a hand-over of its own, and the host drains with nothing left
+// though the bucket lacks what it had not uploaded of them. One VM is stalled while the others move.
 #[madsim::test]
-async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
-    use cladefs::cladefsd::control::proto::{
-        AbortCellHandoverRequest, FinishHostMigrationRequest, FinishVmMigrationRequest,
-        ReceiveCellHandoverRequest,
-    };
+async fn a_host_drains_once_its_vms_have_moved() {
+    use cladefs::cladefsd::migration::TargetFault;
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
@@ -792,47 +1009,24 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
     })
     .await
     .unwrap();
-    let mut roster = FinishHostMigrationRequest::default();
-    let mut completed = Vec::new();
     let mut disks = Vec::new();
     let mut history = None;
     let mut stalled = None;
     for n in 0..=3u8 {
         // Keep one export open without a receiver until the last turn.
-        let (memory, transfer) = if n == 3 {
+        let (memory, exported) = if n == 3 {
             stalled.take().unwrap()
         } else {
             let memory = u64::MAX - u64::from(n);
-            let transfer = nodes[0]
-                .spawn(async move {
-                    let bytes = image();
-                    let vm = Endpoint::new(
-                        CellId { tenant: 0, id: memory },
-                        regions(0),
-                        move |addr, out| {
-                            let from = addr as usize;
-                            out.copy_from_slice(&bytes[from..from + out.len()]);
-                            Ok(())
-                        },
-                        None,
-                    );
-                    serving().await.ram_exports().start(&vm).unwrap()
-                })
-                .await
-                .unwrap();
+            let exported = export_ram(&nodes[0], memory).await;
             if n == 0 {
-                stalled = Some((memory, transfer));
+                stalled = Some((memory, exported));
                 continue;
             }
-            (memory, transfer)
+            (memory, exported)
         };
-        let mut plan = CellHandover {
-            source_memory_cell: memory,
-            tenant: 0,
-            secret: vec![n; 32],
-            cells: Vec::new(),
-        };
-        for kind in [CellKind::Disk, CellKind::Sqlite] {
+        let mut plans = Vec::new();
+        for (kind, secret) in [(CellKind::Disk, 100 + n), (CellKind::Sqlite, 110 + n)] {
             let level = if n == 1 { FsyncLevel::Wal } else { FsyncLevel::Ordered };
             let cell = made_cell(&mgr, kind, level).await;
             let barrier = if kind == CellKind::Disk {
@@ -858,105 +1052,49 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                     .await
                     .unwrap()
             } else {
-                // The other VM also covers an idle, already closed member.
+                // The other VM also covers an idle, already closed cell.
                 QuiesceCellHandoverResponse::default()
             };
-            plan.cells.push(HandoverCell {
-                cell,
-                source_token: 10,
-                committed: barrier.committed,
-                writer_epoch: barrier.writer_epoch,
-                target_token: 12,
-                ..Default::default()
-            });
+            plans.push(placing(secret, cell, (10, 12), &barrier));
         }
-        plan.cells.sort_by_key(|c| c.cell);
-        // Abort a partially staged attempt. A lost abort reply must be
+        // Abort an attempt that failed. A lost abort reply must be
         // retryable, and neither the original token nor the tail may be lost.
-        let mut cancelled = plan.clone();
-        cancelled.secret.fill(n + 10);
-        cancelled.source_memory_cell = 0;
-        mgr.spawn(async move {
-            let mut source = connect(1).await;
-            let mut target = connect(2).await;
-            let plan = Some(cancelled);
-            let mut digests = source
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: plan.clone(),
-                    transfer: Vec::new(),
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests;
-            digests.last_mut().unwrap()[0] ^= 1;
-            assert!(
-                target
-                    .receive_cell_handover(ReceiveCellHandoverRequest {
-                        plan: plan.clone(),
-                        peer: peer(1).to_string(),
-                        digests,
-                    })
-                    .await
-                    .is_err()
-            );
-            let abort = AbortCellHandoverRequest { plan };
-            source.abort_cell_handover(abort.clone()).await.unwrap();
-            source.abort_cell_handover(abort.clone()).await.unwrap();
-            target.abort_cell_handover(abort).await.unwrap();
-        })
-        .await
-        .unwrap();
-        let start =
-            StartCellHandoverRequest { plan: Some(plan.clone()), transfer: transfer.clone() };
-        let digests = mgr
-            .spawn(async move {
-                let mut source = connect(1).await;
-                // Two simultaneous moves under one tenant must not let
-                // crossed RAM tickets reserve the other VM's disk group.
-                let mut crossed = start.clone();
-                crossed.plan.as_mut().unwrap().source_memory_cell ^= 1;
-                assert!(source.start_cell_handover(crossed).await.is_err());
-                let mut unbound = start.clone();
-                unbound.transfer.clear();
-                assert!(source.start_cell_handover(unbound).await.is_err());
-                let reply = source.start_cell_handover(start.clone()).await.unwrap().into_inner();
-                assert_eq!(reply, source.start_cell_handover(start).await.unwrap().into_inner());
-                reply.digests
-            })
-            .await
-            .unwrap();
+        for plan in &plans {
+            let secret = plan.secret.iter().map(|byte| byte + 100).collect();
+            let cancelled = CellHandover { secret, ..plan.clone() };
+            let mut receiving = offering(&mgr, &cancelled, 1).await;
+            receiving.digests[0][0] ^= 1;
+            assert!(received(&mgr, &receiving, 2).await.is_err());
+            for host in [1, 1, 2] {
+                assert_eq!(abort_of(&mgr, &cancelled, host).await, Ok(()));
+            }
+        }
+        let mut moves = Vec::new();
+        for plan in &plans {
+            let receiving = offering(&mgr, plan, 1).await;
+            assert_eq!(receiving, offering(&mgr, plan, 1).await);
+            moves.push(receiving);
+        }
         if n == 1 {
             let disk = CellId { tenant: 0, id: disks[0].0 };
             let head = head::get(&*bucket, disk).await.unwrap().unwrap();
             assert!(head.wal_peer.is_some(), "the test must hand over an attached source Peer WAL");
-            // Lose the destination after the durable decision but before
-            // the first install. Recovery may only use its own disk.
-            nodes[1]
-                .spawn(async {
-                    use cladefs::cladefsd::migration::{TargetFault, target_fault};
-                    target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
-                })
-                .await
-                .unwrap();
-            let req = ReceiveCellHandoverRequest {
-                plan: Some(plan.clone()),
-                peer: peer(1).to_string(),
-                digests: digests.clone(),
-            };
-            mgr.spawn(async move {
-                let mut target = connect(2).await;
-                let mut wrong = req.clone();
-                wrong.digests.last_mut().unwrap()[0] ^= 1;
-                assert!(target.receive_cell_handover(wrong).await.is_err());
-                let err = target.receive_cell_handover(req).await.unwrap_err();
-                assert!(err.message().contains("interrupted after acceptance"), "{err}");
-            })
-            .await
-            .unwrap();
-            let first = CellId { tenant: 0, id: plan.cells[0].cell };
-            let h = head::get(&*bucket, first).await.unwrap().unwrap();
-            assert_eq!(h.transfer.unwrap().decision(), Some(Decision::Accept));
+            // Lose the destination right after its moves landed, and their
+            // answers. From then on it may only use its own disk.
+            arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
+            for receiving in &moves {
+                let mut wrong = receiving.clone();
+                wrong.digests[0][0] ^= 1;
+                assert!(received(&mgr, &wrong, 2).await.is_err());
+                let err = received(&mgr, receiving, 2).await.unwrap_err();
+                assert!(err.message().contains("interrupted after its move"), "{err}");
+            }
+            for plan in &plans {
+                let moved = &plan.cells[0];
+                let id = CellId { tenant: 0, id: moved.cell };
+                let head = head::get(&*bucket, id).await.unwrap().unwrap();
+                assert_eq!(head.token, moved.target_token);
+            }
             restart_host(nodes[1].id()).await;
             nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
             nodes[1]
@@ -966,134 +1104,24 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 .await
                 .unwrap();
         }
-        let key = transfer.clone();
-        let (endpoint, receiver) = nodes[1]
-            .spawn(async move {
-                let d = serving().await;
-                let mut copy =
-                    Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
-                        .await
-                        .unwrap();
-                let endpoint = Endpoint::new(
-                    CellId { tenant: 0, id: memory },
-                    regions(0),
-                    |_, _| unreachable!(),
-                    Some(&copy),
-                );
-                let mut data = vec![0xff; RAM];
-                loop {
-                    fill(&mut copy);
-                    match copy.advance().unwrap() {
-                        Progress::Ready { index, start, bytes } => {
-                            let offset = regions(0)[index].offset as usize + start as usize;
-                            data[offset..offset + bytes.len()].copy_from_slice(&bytes);
-                            copy.installed(index, start);
-                        }
-                        Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
-                        Progress::Done => break,
-                    }
-                }
-                assert!(data == image());
-                let receiver = endpoint.clone().wait(&key).await.unwrap();
-                (endpoint, receiver)
-            })
-            .await
-            .unwrap();
-        roster.transfers.push(transfer.clone());
-        let mut vm = FinishVmMigrationRequest {
-            receipt: vec![],
-            transfer,
-            receiver,
-            plan: Some(plan.clone()),
-            peer: peer(2).to_string(),
-        };
-        let early = vm.clone();
-        let receipt = mgr
-            .spawn(async move {
-                let mut source = connect(1).await;
-                assert!(
-                    source.finish_vm_migration(early).await.is_err(),
-                    "RAM alone retired the source"
-                );
-                let mut target = connect(2).await;
-                let mut req = ReceiveCellHandoverRequest {
-                    plan: Some(plan.clone()),
-                    // The accepted WAL group must install without any
-                    // access to the source, including after restart.
-                    peer: if n == 1 { "10.0.0.99:7001".into() } else { peer(1).to_string() },
-                    digests,
-                };
-                req.digests[0][0] ^= 1;
-                assert!(target.receive_cell_handover(req.clone()).await.is_err());
-                req.digests[0][0] ^= 1;
-                let installed =
-                    target.receive_cell_handover(req.clone()).await.unwrap().into_inner();
-                let retry = target.receive_cell_handover(req).await.unwrap().into_inner();
-                assert_eq!(installed.receipt, retry.receipt);
-                assert_eq!((retry.transferred_bytes, retry.reused_bytes), (0, 0));
-                assert!(
-                    source
-                        .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan) })
-                        .await
-                        .is_err()
-                );
-                installed.receipt
-            })
-            .await
-            .unwrap();
-        vm.receipt = receipt;
-        let finish = vm.clone();
-        let partial = roster.clone();
-        mgr.spawn(async move {
-            let mut source = connect(1).await;
-            let mut wrong = finish.clone();
-            wrong.receipt[0] ^= 1;
-            assert!(source.finish_vm_migration(wrong).await.is_err());
-            let mut wrong = finish.clone();
-            wrong.plan.as_mut().unwrap().source_memory_cell ^= 1;
-            assert!(source.finish_vm_migration(wrong).await.is_err());
-            assert!(source.finish_host_migration(partial.clone()).await.is_err());
-            source.finish_vm_migration(finish).await.unwrap();
-            if n < 3 {
-                assert!(source.finish_host_migration(partial).await.is_err());
+        receive_ram(&nodes[1], 1, memory, &exported.1).await;
+        for (plan, receiving) in plans.iter().zip(&mut moves) {
+            if n == 1 {
+                // Moved already, before the restart: with no access to the source.
+                receiving.peer = "10.0.0.99:7001".into();
             }
-        })
-        .await
-        .unwrap();
-        // Once released, that VM can move again. Retry and host sealing
-        // cannot depend on its original receiver still being registered.
-        drop(endpoint);
-        completed.push(vm);
-    }
-    mgr.spawn(async move {
-        let mut source = connect(1).await;
-        let mut stale = completed[0].clone();
-        stale.receiver = completed[1].receiver.clone();
-        assert!(source.finish_vm_migration(stale).await.is_err());
-        for vm in completed {
-            source.finish_vm_migration(vm).await.unwrap();
+            let mut wrong = receiving.clone();
+            wrong.digests[0][0] ^= 1;
+            // A cell that moved is here, whatever is asked of it.
+            assert_eq!(received(&mgr, &wrong, 2).await.is_ok(), n == 1);
+            received(&mgr, receiving, 2).await.unwrap();
+            let retry = received(&mgr, receiving, 2).await.unwrap().answer;
+            assert_eq!((retry.transferred_bytes, retry.reused_bytes), (0, 0));
+            assert_eq!(abort_of(&mgr, plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
         }
-        let mut incomplete = roster.clone();
-        incomplete.transfers.pop();
-        assert!(source.finish_host_migration(incomplete).await.is_err());
-        let mut duplicate = roster.clone();
-        duplicate.transfers[0] = duplicate.transfers[1].clone();
-        assert!(source.finish_host_migration(duplicate).await.is_err());
-        let mut stale = roster.clone();
-        stale.transfers[0][0] ^= 1;
-        assert!(source.finish_host_migration(stale.clone()).await.is_err());
-        source.finish_host_migration(roster.clone()).await.unwrap();
-        roster.transfers.reverse();
-        source.finish_host_migration(roster).await.unwrap();
-        assert!(source.finish_host_migration(stale).await.is_err());
-    })
-    .await
-    .unwrap();
-    nodes[0]
-        .spawn(async { assert!(serving().await.ram_exports().start(&paused(false)).is_err()) })
-        .await
-        .unwrap();
-    kill_down(nodes[0].id()).await;
+        left((&nodes[0], 1), &mgr, exported, plans.iter()).await;
+    }
+    drained_and_gone(&nodes[0]).await;
     nodes[1]
         .spawn(async move {
             madsim::task::spawn_local(sqlite::check_migrated_database(history.unwrap()))
@@ -1119,7 +1147,6 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
 async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CancelCellPreCopyRequest, PreCopyCellHandoverRequest,
-        ReceiveCellHandoverRequest,
     };
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
@@ -1140,85 +1167,59 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                     .unwrap();
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
                 let sqlite = sqlite::seed_database(db_id).await;
-                let mut plan = CellHandover {
-                    source_memory_cell: 0,
-                    tenant: 0,
-                    secret: vec![81; 32],
-                    cells: [disk, db]
-                        .into_iter()
-                        .map(|cell| HandoverCell {
-                            cell,
-                            source_token: 10,
-                            target_token: 12,
-                            ..Default::default()
-                        })
-                        .collect(),
-                };
-                plan.cells.sort_by_key(|c| c.cell);
-                let mut source = connect(1).await;
-                let mut target = connect(2).await;
-                let req = PreCopyCellHandoverRequest {
-                    plan: Some(plan.clone()),
+                let mut plans = [placing_idle(81, disk, (10, 12)), placing_idle(82, db, (10, 12))];
+                let copies = plans.clone().map(|plan| PreCopyCellHandoverRequest {
+                    plan: Some(plan),
                     peer: peer(1).to_string(),
                     max_rounds: 2,
                     stop_below_bytes: 0,
-                };
-                assert!(target.pre_copy_cell_handover(req.clone()).await.is_err());
-                source
-                    .allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
-                    .await
-                    .unwrap();
-                let mut wrong = req.clone();
-                wrong.plan.as_mut().unwrap().secret = vec![55; 32];
-                assert!(target.pre_copy_cell_handover(wrong).await.is_err());
-                let once = PreCopyCellHandoverRequest { max_rounds: 1, ..req.clone() };
-                let initial = target.pre_copy_cell_handover(once).await.unwrap().into_inner();
-                assert!(initial.transferred_bytes > 0);
-                let cancel = CancelCellPreCopyRequest { plan: Some(plan.clone()) };
-                source.cancel_cell_pre_copy(cancel.clone()).await.unwrap();
-                target.cancel_cell_pre_copy(cancel).await.unwrap();
-                assert!(target.pre_copy_cell_handover(req.clone()).await.is_err());
+                });
+                let mut source = connect(1).await;
+                let mut target = connect(2).await;
+                for req in &copies {
+                    let allow = AllowCellPreCopyRequest { plan: req.plan.clone() };
+                    assert!(target.pre_copy_cell_handover(req.clone()).await.is_err());
+                    source.allow_cell_pre_copy(allow.clone()).await.unwrap();
+                    let mut wrong = req.clone();
+                    wrong.plan.as_mut().unwrap().secret = vec![55; 32];
+                    assert!(target.pre_copy_cell_handover(wrong).await.is_err());
+                    let once = PreCopyCellHandoverRequest { max_rounds: 1, ..req.clone() };
+                    let initial = target.pre_copy_cell_handover(once).await.unwrap().into_inner();
+                    assert!(initial.transferred_bytes > 0);
+                    let cancel = CancelCellPreCopyRequest { plan: req.plan.clone() };
+                    source.cancel_cell_pre_copy(cancel.clone()).await.unwrap();
+                    target.cancel_cell_pre_copy(cancel).await.unwrap();
+                    assert!(target.pre_copy_cell_handover(req.clone()).await.is_err());
+                    source.allow_cell_pre_copy(allow).await.unwrap();
+                }
                 sqlite::migration_marker(&sqlite, db_id, true).await;
-                source
-                    .allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
-                    .await
-                    .unwrap();
-                let warm = target.pre_copy_cell_handover(req.clone()).await.unwrap().into_inner();
-                assert_eq!(warm.rounds, 2);
-                assert!(warm.transferred_bytes > 0 && warm.reused_bytes > 0, "{warm:?}");
+                for req in &copies {
+                    let warm = target.pre_copy_cell_handover(req.clone()).await.unwrap();
+                    let warm = warm.into_inner();
+                    assert_eq!(warm.rounds, 2);
+                    assert!(warm.transferred_bytes > 0 && warm.reused_bytes > 0, "{warm:?}");
+                }
                 sqlite::migration_marker(&sqlite, db_id, false).await;
                 let last = g.next_sequence().await.unwrap();
                 g.write(cladefs::ExtentId { cell: disk, sequence: last }, 0, &block_of(77, last))
                     .await
                     .unwrap();
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
-                for c in &mut plan.cells {
+                for c in plans.iter_mut().flat_map(|plan| &mut plan.cells) {
                     let barrier = quiesce(c.cell).await;
                     c.writer_epoch = barrier.writer_epoch;
                     c.committed = barrier.committed;
                 }
                 g.close();
                 Arc::into_inner(sqlite).unwrap().close();
-                let digests = source
-                    .start_cell_handover(StartCellHandoverRequest {
-                        plan: Some(plan.clone()),
-                        transfer: vec![],
-                    })
-                    .await
-                    .unwrap()
-                    .into_inner()
-                    .digests;
-                let installed = target
-                    .receive_cell_handover(ReceiveCellHandoverRequest {
-                        plan: Some(plan),
-                        peer: peer(1).to_string(),
-                        digests,
-                    })
-                    .await
-                    .unwrap()
-                    .into_inner();
-                assert!(installed.reused_bytes > 0 && installed.transferred_bytes > 0);
-                assert!(target.pre_copy_cell_handover(req).await.is_err());
+                for (plan, req) in plans.into_iter().zip(copies) {
+                    let Received { answer: installed, at_once } =
+                        receive_cell(start(plan).await).await.unwrap();
+                    assert!(
+                        !at_once || (installed.reused_bytes > 0 && installed.transferred_bytes > 0)
+                    );
+                    assert!(target.pre_copy_cell_handover(req).await.is_err());
+                }
                 (first, last)
             })
             .await
@@ -1244,36 +1245,25 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
         .unwrap();
 }
 
-// Crash between live rounds, then corrupt a reused chunk on the second
-// member. The first may be staged but the group must still be undecided.
+// Crash between live rounds, then corrupt a reused chunk of one cell, and leave a file of an earlier
+// round with another. Neither may reach the cell that moves, nor one move with it.
 #[madsim::test]
-async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
-    use cladefs::cladefsd::control::proto::{
-        AllowCellPreCopyRequest, PreCopyCellHandoverRequest, ReceiveCellHandoverRequest,
-    };
+async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
+    use cladefs::cladefsd::control::proto::{AllowCellPreCopyRequest, PreCopyCellHandoverRequest};
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let mut plan =
-        CellHandover { source_memory_cell: 0, tenant: 0, secret: vec![91; 32], cells: Vec::new() };
-    for kind in [CellKind::Disk, CellKind::Sqlite] {
-        let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
-        plan.cells.push(HandoverCell {
-            cell,
-            source_token: 10,
-            target_token: 12,
-            ..Default::default()
-        });
+    let mut plans = Vec::new();
+    for (kind, secret) in [(CellKind::Disk, 91), (CellKind::Sqlite, 92)] {
+        let plan = placing_idle(secret, made_cell(&mgr, kind, FsyncLevel::Ordered).await, (10, 12));
+        let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
+        mgr.spawn(async move { connect(1).await.allow_cell_pre_copy(grant).await.unwrap() })
+            .await
+            .unwrap();
+        plans.push(plan);
     }
-    plan.cells.sort_by_key(|c| c.cell);
-    let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
-    mgr.spawn(async move {
-        connect(1).await.allow_cell_pre_copy(grant).await.unwrap();
-    })
-    .await
-    .unwrap();
-    let mut cold = None;
+    let mut cold = [None; 2];
     for attempt in 0..2 {
         if attempt == 1 {
             restart_host(nodes[1].id()).await;
@@ -1285,35 +1275,31 @@ async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
                 .await
                 .unwrap();
         }
-        let copy = PreCopyCellHandoverRequest {
-            plan: Some(plan.clone()),
-            peer: peer(1).to_string(),
-            max_rounds: 16,
-            stop_below_bytes: u64::MAX,
-        };
-        let stats = mgr
-            .spawn(async move {
-                connect(2).await.pre_copy_cell_handover(copy).await.unwrap().into_inner()
-            })
-            .await
-            .unwrap();
-        assert_eq!((stats.rounds, stats.reused_bytes), (1, 0));
-        assert!(stats.transferred_bytes > 0);
-        assert_eq!(*cold.get_or_insert(stats.transferred_bytes), stats.transferred_bytes);
+        for (plan, cold) in plans.iter().zip(&mut cold) {
+            let copy = PreCopyCellHandoverRequest {
+                plan: Some(plan.clone()),
+                peer: peer(1).to_string(),
+                max_rounds: 16,
+                stop_below_bytes: u64::MAX,
+            };
+            let copied =
+                mgr.spawn(async move { connect(2).await.pre_copy_cell_handover(copy).await });
+            let stats = copied.await.unwrap().unwrap().into_inner();
+            assert_eq!((stats.rounds, stats.reused_bytes), (1, 0));
+            assert!(stats.transferred_bytes > 0);
+            assert_eq!(*cold.get_or_insert(stats.transferred_bytes), stats.transferred_bytes);
+        }
     }
-    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
-    let bad = plan.cells[1].cell;
+    let bad = plans[1].cells[0].cell;
+    // Those the restart left, of the rounds before it, are swept or not yet.
+    let staged = cell_dirs(&nodes[1], &roots[1]).await;
+    let cells: std::collections::BTreeSet<_> = staged.iter().map(|&(cell, _)| cell).collect();
+    assert_eq!(cells, plans.iter().map(|plan| plan.cells[0].cell).collect());
     nodes[1]
         .spawn(async move {
             host_fs::may_block(|| {
-                let stages: Vec<_> = host_fs::read_dir(&tenant)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-"))
-                    .collect();
-                assert_eq!(stages.len(), 2, "live files from before restart survived");
-                for stage in stages {
-                    if local_cell::host_cell(&stage).unwrap().id == bad {
+                for (cell, stage) in staged {
+                    if cell == bad {
                         let store = stage.join(local_cell::DESCRIPTION);
                         let mut bytes = host_fs::read(&store).unwrap();
                         bytes[0] ^= 1;
@@ -1327,40 +1313,32 @@ async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
         })
         .await
         .unwrap();
-    let first = CellId { tenant: 0, id: plan.cells[0].cell };
-    let request = mgr
-        .spawn(async move {
-            let digests = connect(1)
-                .await
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan.clone()),
-                    transfer: vec![],
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests;
-            let req =
-                ReceiveCellHandoverRequest { plan: Some(plan), digests, peer: peer(1).to_string() };
-            let err = connect(2).await.receive_cell_handover(req.clone()).await.unwrap_err();
+    for (plan, cold) in plans.iter().zip(cold) {
+        let offered = offering(&mgr, plan, 1).await;
+        let id = CellId { tenant: 0, id: plan.cells[0].cell };
+        if id.id == bad {
+            let err = received(&mgr, &offered, 2).await.unwrap_err();
             assert!(err.message().contains("staged cell differs from source"), "{err}");
-            req
-        })
-        .await
-        .unwrap();
-    let h = head::get(&*bucket, first).await.unwrap().unwrap();
-    assert_eq!(h.transfer.unwrap().decision(), None);
-    let installed = mgr
-        .spawn(async move {
-            connect(2).await.receive_cell_handover(request).await.unwrap().into_inner()
-        })
-        .await
-        .unwrap();
-    assert!(installed.transferred_bytes > 0 && installed.transferred_bytes < cold.unwrap());
-    for id in [first.id, bad] {
-        let h = head::get(&*bucket, CellId { tenant: 0, id }).await.unwrap().unwrap();
-        assert_eq!(h.token, 12);
-        assert!(h.transfer.is_none());
+            assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().token, 10);
+            received(&mgr, &offered, 2).await.unwrap();
+        } else {
+            let Received { answer: installed, at_once } =
+                received(&mgr, &offered, 2).await.unwrap();
+            assert!(
+                !at_once
+                    || (installed.reused_bytes > 0 && installed.transferred_bytes < cold.unwrap())
+            );
+        }
+        let head = head::get(&*bucket, id).await.unwrap().unwrap();
+        assert_eq!(head.token, 12);
+        let here = cell_dirs(&nodes[1], &roots[1]).await;
+        let named = |(cell, path): &(u64, PathBuf)| {
+            *cell == id.id && head.copy == Some(cladefs_core::copies::at(path))
+        };
+        let (_, path) = here.into_iter().find(named).expect("the cell is where its head says");
+        let obsolete = path.join("obsolete");
+        let left = nodes[1].spawn(async move { host_fs::aio::exists(&obsolete).await.unwrap() });
+        assert!(!left.await.unwrap(), "a file of an earlier round moved with the cell");
     }
 }
 
@@ -1370,7 +1348,7 @@ async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
 async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, DiskPlacementMode, PreCopyCellHandoverRequest,
-        ReceiveCellHandoverRequest, SetDiskGovernanceRequest,
+        SetDiskGovernanceRequest,
     };
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
@@ -1378,7 +1356,6 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let plan = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![72; 32],
         cells: vec![HandoverCell {
@@ -1404,30 +1381,18 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
                 })
                 .await
                 .unwrap();
-            let digests = src
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan.clone()),
-                    transfer: vec![],
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests;
-            ReceiveCellHandoverRequest { plan: Some(plan), digests, peer: peer(1).to_string() }
+            start(plan).await
         })
         .await
         .unwrap();
-    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
+    let staged = cell_dirs(&nodes[1], &roots[1]).await;
+    let [(_, stage)] = &staged[..] else { panic!("one live copy expected: {staged:?}") };
+    let stage = stage.clone();
     nodes[1]
         .spawn(async move {
             host_fs::may_block(|| {
-                let stage = host_fs::read_dir(&tenant)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-"))
-                    .unwrap();
                 let bytes = host_fs::read(stage.join(local_cell::DESCRIPTION)).unwrap();
-                host_fs::write(stage.join("store.deleted"), &bytes).unwrap();
+                host_fs::write(stage.join(local_cell::DELETED), &bytes).unwrap();
             });
         })
         .await
@@ -1436,7 +1401,7 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
         .spawn(async move {
             let mut dst = connect(2).await;
             for placement in
-                [DiskPlacementMode::DiskPlacementDrain, DiskPlacementMode::DiskPlacementReadWrite]
+                [DiskPlacementMode::DiskPlacementReadWrite, DiskPlacementMode::DiskPlacementDrain]
             {
                 dst.set_disk_governance(SetDiskGovernanceRequest {
                     id: "disk-0".into(),
@@ -1445,21 +1410,28 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
                 })
                 .await
                 .unwrap();
-                let err = dst.receive_cell_handover(req.clone()).await.unwrap_err();
+                let err = receive_cell(req.clone()).await.unwrap_err();
                 if placement == DiskPlacementMode::DiskPlacementReadWrite {
                     assert!(err.message().contains("reserved control file"), "{err}");
                 } else {
                     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
                 }
             }
+            dst.set_disk_governance(SetDiskGovernanceRequest {
+                id: "disk-0".into(),
+                placement: Some(DiskPlacementMode::DiskPlacementReadWrite as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
             req
         })
         .await
         .unwrap();
     let h = head::get(&*bucket, CellId { tenant: 0, id: cell }).await.unwrap().unwrap();
-    assert_eq!(h.transfer.unwrap().decision(), None);
+    assert_eq!(h.token, 10, "moved with neither its disk nor its files as they must be");
     mgr.spawn(async move {
-        connect(2).await.receive_cell_handover(request).await.unwrap();
+        receive_cell(request).await.unwrap();
     })
     .await
     .unwrap();
@@ -1477,38 +1449,26 @@ async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retrie
     gate.set(Odds::NONE);
     let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let mut plan =
-        CellHandover { source_memory_cell: 0, tenant: 0, secret: vec![31; 32], cells: vec![] };
-    for kind in [CellKind::Disk, CellKind::Sqlite] {
-        let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
-        plan.cells.push(HandoverCell {
-            cell,
-            source_token: 10,
-            target_token: 12,
-            ..Default::default()
-        });
-    }
-    plan.cells.sort_by_key(|c| c.cell);
-    let live = plan.clone();
-    mgr.spawn(async move {
-        connect(1)
-            .await
-            .allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(live.clone()) })
-            .await
-            .unwrap();
-        connect(2)
-            .await
-            .pre_copy_cell_handover(PreCopyCellHandoverRequest {
-                plan: Some(live),
+    let mut plans = Vec::new();
+    for (kind, secret) in [(CellKind::Disk, 31), (CellKind::Sqlite, 32)] {
+        let plan = placing_idle(secret, made_cell(&mgr, kind, FsyncLevel::Ordered).await, (10, 12));
+        plans.push(plan.clone());
+        mgr.spawn(async move {
+            let plan = Some(plan);
+            let allow = AllowCellPreCopyRequest { plan: plan.clone() };
+            connect(1).await.allow_cell_pre_copy(allow).await.unwrap();
+            let copy = PreCopyCellHandoverRequest {
+                plan,
                 peer: peer(1).to_string(),
                 max_rounds: 1,
                 stop_below_bytes: 0,
-            })
-            .await
-            .unwrap();
-    })
-    .await
-    .unwrap();
+            };
+            connect(2).await.pre_copy_cell_handover(copy).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    let plan = plans.swap_remove(0);
     nodes[0]
         .spawn(async move {
             let d = serving().await;
@@ -1532,19 +1492,8 @@ async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retrie
         })
         .await
         .unwrap();
-    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
-    let stages = nodes[1]
-        .spawn(async move {
-            host_fs::may_block(|| {
-                host_fs::read_dir(&tenant)
-                    .unwrap()
-                    .map(|e| e.unwrap().path())
-                    .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-"))
-                    .collect::<Vec<_>>()
-            })
-        })
-        .await
-        .unwrap();
+    let stages: Vec<_> =
+        cell_dirs(&nodes[1], &roots[1]).await.into_iter().map(|(_, path)| path).collect();
     assert_eq!(stages.len(), 2);
     let failed = stages[0].clone();
     let healthy = stages[1].clone();
@@ -1567,7 +1516,7 @@ async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retrie
 enum Copying {
     /// Live, at the host that pulls it.
     LiveIn,
-    /// Of the closed cell, at the host that pulls it, the hand-over undecided.
+    /// Of the closed cell, at the host that pulls it, the cell not moved yet.
     ClosingIn,
     /// Live, at the host that sends it.
     LiveOut,
@@ -1580,7 +1529,6 @@ async fn a_drain_leaves_a_copy(copying: Copying) {
     use cladefs::cladefsd::{
         control::proto::{
             AbortCellHandoverRequest, AllowCellPreCopyRequest, PreCopyCellHandoverRequest,
-            ReceiveCellHandoverRequest,
         },
         migration::stalled_pre_copy,
     };
@@ -1590,7 +1538,6 @@ async fn a_drain_leaves_a_copy(copying: Copying) {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let plan = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![74; 32],
         cells: vec![HandoverCell {
@@ -1601,17 +1548,15 @@ async fn a_drain_leaves_a_copy(copying: Copying) {
         }],
     };
     let allowed = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
-    let closing = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: vec![] };
-    let digests = mgr
+    let closing = plan.clone();
+    let offered = mgr
         .spawn(async move {
             connect(2).await;
-            let mut source = connect(1).await;
             if copying == Copying::ClosingIn {
-                source.start_cell_handover(closing).await.unwrap().into_inner().digests
-            } else {
-                source.allow_cell_pre_copy(allowed).await.unwrap();
-                vec![]
+                return Some(start(closing).await);
             }
+            connect(1).await.allow_cell_pre_copy(allowed).await.unwrap();
+            None
         })
         .await
         .unwrap();
@@ -1633,17 +1578,16 @@ async fn a_drain_leaves_a_copy(copying: Copying) {
             connect(2).await.pre_copy_cell_handover(copy).await.map(drop)
         })),
         Copying::ClosingIn => Some(mgr.spawn(async move {
-            let receive =
-                ReceiveCellHandoverRequest { plan: Some(live), digests, peer: peer(1).to_string() };
-            connect(2).await.receive_cell_handover(receive).await.map(drop)
+            connect(2).await.receive_cell_handover(offered.unwrap()).await.map(drop)
         })),
     };
     let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
+    let copies_of = format!("{}.", base32_id::Padded(cell));
     let staged = move || {
         host_fs::may_block(|| match host_fs::read_dir(&tenant) {
             Ok(entries) => entries
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with(".staging-"))
+                .filter(|name| name.starts_with(&copies_of))
                 .count(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
             Err(err) => panic!("listing the target's cells: {err}"),
@@ -1690,7 +1634,7 @@ async fn a_drain_leaves_a_copy(copying: Copying) {
     let id = CellId { tenant: 0, id: cell };
     if copying == Copying::ClosingIn {
         let h = head::get(&*bucket, id).await.unwrap().unwrap();
-        assert_eq!(h.transfer.unwrap().decision(), None, "a cut-off copy decided the hand-over");
+        assert_eq!(h.token, 10, "a cut-off copy moved the cell");
         mgr.spawn(async move {
             let abort = AbortCellHandoverRequest { plan: Some(abort) };
             connect(1).await.abort_cell_handover(abort).await.unwrap();
@@ -1699,7 +1643,7 @@ async fn a_drain_leaves_a_copy(copying: Copying) {
         .unwrap();
     }
     let h = head::get(&*bucket, id).await.unwrap().unwrap();
-    assert!(h.transfer.is_none());
+    assert_eq!(h.token, 10, "the cell left its source");
 }
 
 #[madsim::test]
@@ -1730,7 +1674,6 @@ async fn cancel_during_destination_setup_prevents_the_next_round() {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let plan = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![73; 32],
         cells: vec![HandoverCell {
@@ -1782,7 +1725,7 @@ async fn cancel_during_destination_setup_prevents_the_next_round() {
 
 // Review #1509 finding #6406: a late, retried, or destination-side abort after
 // the source has reopened must not bump the bucket head under the live writer,
-// while a source abort before reopen still fences any in-flight prepare.
+// while the source's first abort ends its offer by a write, before any reopen.
 #[madsim::test]
 async fn late_abort_does_not_fence_a_reopened_source_writer() {
     use cladefs::cladefsd::control::proto::{
@@ -1804,7 +1747,6 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let id_a = CellId { tenant: 0, id: cell_a };
     let (_, barrier) = paused_writer(&nodes[0], cell_a, cladefs::Commit::Ordered).await;
     let plan_a = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![81; 32],
         cells: vec![HandoverCell {
@@ -1831,49 +1773,29 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         })
         .await
         .unwrap();
-        src.start_cell_handover(StartCellHandoverRequest {
-            plan: Some(plan_a_prep.clone()),
-            transfer: vec![],
-        })
-        .await
-        .unwrap();
-        src.abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_a_prep) })
-            .await
-            .unwrap();
+        start(plan_a_prep).await;
     })
     .await
     .unwrap();
 
-    // Before reopen, a source abort on an unreserved head still fences an
-    // in-flight prepare by advancing swaps; a destination abort does not.
-    let swaps_closed = head::get(&*bucket, id_a).await.unwrap().unwrap().swaps;
-    let plan_a_fence = plan_a.clone();
-    mgr.spawn(async move {
-        connect(1)
-            .await
-            .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_a_fence) })
-            .await
-            .unwrap();
-    })
-    .await
-    .unwrap();
-    let swaps_fenced = head::get(&*bucket, id_a).await.unwrap().unwrap().swaps;
-    assert!(swaps_fenced > swaps_closed, "pre-reopen source abort must fence in-flight prepare");
-    let plan_a_dst = plan_a.clone();
-    mgr.spawn(async move {
-        connect(2)
-            .await
-            .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_a_dst) })
-            .await
-            .unwrap();
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        head::get(&*bucket, id_a).await.unwrap().unwrap().swaps,
-        swaps_fenced,
-        "destination abort must not swap an unreserved head"
-    );
+    // The source's abort ends the offer: any move by it, however late, finds the head written
+    // since. Another abort has nothing to end, nor has the destination's at any time.
+    let swaps = || async { head::get(&*bucket, id_a).await.unwrap().unwrap().swaps };
+    let abort = |host| {
+        let request = AbortCellHandoverRequest { plan: Some(plan_a.clone()) };
+        let abort = async move { connect(host).await.abort_cell_handover(request).await.unwrap() };
+        mgr.spawn(async move { drop(abort.await) })
+    };
+    let swaps_offered = swaps().await;
+    abort(2).await.unwrap();
+    assert_eq!(swaps().await, swaps_offered, "a destination's abort wrote the head");
+    abort(1).await.unwrap();
+    let swaps_aborted = swaps().await;
+    assert!(swaps_aborted > swaps_offered, "the source's abort left its offer standing");
+    for host in [1, 2] {
+        abort(host).await.unwrap();
+        assert_eq!(swaps().await, swaps_aborted, "host {host}'s late abort wrote the head");
+    }
 
     // Reopen on the source and hold the writer live across late aborts from
     // both hosts.
@@ -1881,7 +1803,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_a = nodes[0].spawn(async move {
         let g = guest().await;
-        g.open_cell(id_a).await.unwrap();
+        opened(|| g.open_cell(id_a)).await;
         let s1 = g.next_sequence().await.unwrap();
         g.write(cladefs::ExtentId { cell: cell_a, sequence: s1 }, 0, &block_of(11, s1))
             .await
@@ -1954,7 +1876,6 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let cell_b = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
     let id_b = CellId { tenant: 0, id: cell_b };
     let plan_b = CellHandover {
-        source_memory_cell: 0,
         tenant: 0,
         secret: vec![82; 32],
         cells: vec![HandoverCell {
@@ -1966,13 +1887,8 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     };
     let plan_b_prep = plan_b.clone();
     mgr.spawn(async move {
+        start(plan_b_prep.clone()).await;
         let mut src = connect(1).await;
-        src.start_cell_handover(StartCellHandoverRequest {
-            plan: Some(plan_b_prep.clone()),
-            transfer: vec![],
-        })
-        .await
-        .unwrap();
         src.abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_b_prep) })
             .await
             .unwrap();
@@ -2077,7 +1993,7 @@ async fn verify_ephemeral_cell(
     .unwrap();
 }
 
-async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
+pub(super) async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
     node.spawn(async {
         let d = serving().await;
         cladefs::ephemeral_host::host_on(d.host()).unwrap().incarnation()
@@ -2086,871 +2002,1031 @@ async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
     .unwrap()
 }
 
-fn handover_stage_path(
-    disk_root: &std::path::Path,
-    group: [u8; 16],
-    cell: u64,
-) -> std::path::PathBuf {
-    disk_root.join("cells").join(base32_id::Padded(0).to_string()).join(format!(
-        ".handover-{:032x}-{:016x}",
-        u128::from_le_bytes(group),
-        cell
-    ))
+/// A cell of a plan, as it was last written on its source, for [`check_moved`].
+#[derive(Clone, Copy)]
+enum Written {
+    /// By [`paused_writer`]: its block's sequence.
+    Persistent { cell: u64, sequence: u64 },
+    /// By [`write_ephemeral_cell`], with the tag.
+    Ephemeral { parent: u64, cell: u64, tag: u64 },
 }
 
-fn final_cell_path(disk_root: &std::path::Path, cell: u64) -> std::path::PathBuf {
-    disk_root
-        .join("cells")
-        .join(base32_id::Padded(0).to_string())
-        .join(base32_id::Padded(cell).to_string())
-}
+impl Written {
+    fn id(self) -> CellId {
+        let (Self::Persistent { cell, .. } | Self::Ephemeral { cell, .. }) = self;
+        CellId { tenant: 0, id: cell }
+    }
 
-// Board 19193: multi-member handover [persistent coordinator, ephemeral follower] interrupted after
-// `Decision::Accept` and followed by a destination restart must preserve and install the ephemeral
-// follower on boot, defer bucket settlement while the persistent coordinator is still staged, and
-// allow retry to succeed without source access.
-#[madsim::test]
-async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_restart() {
-    use cladefs::cladefsd::{
-        control::proto::ReceiveCellHandoverRequest,
-        migration::{TargetFault, target_fault},
-    };
-    let (bucket, gate) = world();
-    gate.set(Odds::NONE);
-    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
-    let mgr = manager();
-    let source_inc = host_incarnation(&nodes[0]).await;
-    let target_inc = host_incarnation(&nodes[1]).await;
+    /// Opens it at `host`, and reads what it is to have.
+    async fn check(self, host: &madsim::runtime::NodeHandle) {
+        self.check_backed_up(host, false).await;
+    }
 
-    let persistent = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
-    let (p_seq, barrier) = paused_writer(&nodes[0], persistent, cladefs::Commit::Ordered).await;
-    let (e_parent, ephemeral) = write_ephemeral_cell(&nodes[0], &mgr, 42).await;
-    assert!(
-        persistent < ephemeral,
-        "persistent cell ({persistent}) must be coordinator ahead of ephemeral follower ({ephemeral})"
-    );
-
-    let plan = CellHandover {
-        source_memory_cell: 0,
-        tenant: 0,
-        secret: vec![0x61; 32],
-        cells: vec![
-            HandoverCell {
-                cell: persistent,
-                source_token: 10,
-                committed: barrier.committed,
-                writer_epoch: barrier.writer_epoch,
-                target_token: 12,
-                ..Default::default()
-            },
-            HandoverCell {
-                cell: ephemeral,
-                source_incarnation: source_inc,
-                target_incarnation: target_inc,
-                ..Default::default()
-            },
-        ],
-    };
-
-    let plan_start = plan.clone();
-    let digests = mgr
-        .spawn(async move {
-            connect(1)
-                .await
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan_start),
-                    transfer: vec![],
+    /// The same, its backup on another host if it is `elsewhere`, which may not be reached at once.
+    async fn check_backed_up(self, host: &madsim::runtime::NodeHandle, elsewhere: bool) {
+        match self {
+            Self::Persistent { cell, sequence } => host
+                .spawn(async move {
+                    let g = guest().await;
+                    let opening = || g.open_cell(CellId { tenant: 0, id: cell });
+                    match elsewhere {
+                        true => opened(opening).await,
+                        false => opening().await.unwrap(),
+                    };
+                    let extent = cladefs::ExtentId { cell, sequence };
+                    assert!(g.read(extent, 0, 4096).await.unwrap() == block_of(77, sequence));
+                    g.close();
                 })
                 .await
-                .unwrap()
-                .into_inner()
-                .digests
-        })
-        .await
-        .unwrap();
-
-    nodes[1]
-        .spawn(async {
-            target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
-        })
-        .await
-        .unwrap();
-    let req = ReceiveCellHandoverRequest {
-        plan: Some(plan.clone()),
-        peer: peer(1).to_string(),
-        digests: digests.clone(),
-    };
-    mgr.spawn(async move {
-        let err = connect(2).await.receive_cell_handover(req).await.unwrap_err();
-        assert!(err.message().contains("interrupted after acceptance"), "{err}");
-    })
-    .await
-    .unwrap();
-
-    let p_id = CellId { tenant: 0, id: persistent };
-    let e_id = CellId { tenant: 0, id: ephemeral };
-    let p_head = head::get(&*bucket, p_id).await.unwrap().unwrap();
-    let e_head = head::get(&*bucket, e_id).await.unwrap().unwrap();
-    let group_id = p_head.transfer.as_ref().unwrap().group();
-    assert_eq!(p_head.transfer.as_ref().unwrap().decision(), Some(Decision::Accept));
-    assert_eq!(e_head.transfer.as_ref().unwrap().decision(), None);
-    assert_eq!(e_head.transfer.as_ref().unwrap().target_incarnation(), target_inc);
-
-    kill_down(nodes[0].id()).await;
-    restart_host(nodes[1].id()).await;
-    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
-    let dst_disk = roots[1].clone();
-    let e_stage = handover_stage_path(&dst_disk, group_id, ephemeral);
-    let e_final = final_cell_path(&dst_disk, ephemeral);
-    let p_stage = handover_stage_path(&dst_disk, group_id, persistent);
-    nodes[1]
-        .spawn(async move {
-            serving().await;
-            assert!(
-                !host_fs::aio::exists(&e_stage).await.unwrap(),
-                "ephemeral stage still present"
-            );
-            assert!(
-                host_fs::aio::exists(&e_final).await.unwrap(),
-                "ephemeral follower lost during boot recovery"
-            );
-            assert!(
-                host_fs::aio::exists(&p_stage).await.unwrap(),
-                "persistent coordinator stage must remain for retry install"
-            );
-        })
-        .await
-        .unwrap();
-
-    // Persistent coordinator is still staged, so boot must NOT settle the group prematurely.
-    let p_after_boot = head::get(&*bucket, p_id).await.unwrap().unwrap();
-    assert_eq!(p_after_boot.transfer.as_ref().unwrap().decision(), Some(Decision::Accept));
-
-    // Retry must succeed using only the destination's local disk (source is dead & unreachable).
-    let retry_req =
-        ReceiveCellHandoverRequest { plan: Some(plan), peer: "10.0.0.99:7001".into(), digests };
-    mgr.spawn(async move {
-        let mut target = connect(2).await;
-        let first = target.receive_cell_handover(retry_req.clone()).await.unwrap().into_inner();
-        let second = target.receive_cell_handover(retry_req).await.unwrap().into_inner();
-        assert_eq!(first.receipt, second.receipt);
-        assert_eq!((second.transferred_bytes, second.reused_bytes), (0, 0));
-    })
-    .await
-    .unwrap();
-
-    let p_settled = head::get(&*bucket, p_id).await.unwrap().unwrap();
-    assert!(p_settled.transfer.is_none());
-    assert_eq!(p_settled.token, 12);
-    let e_settled = head::get(&*bucket, e_id).await.unwrap().unwrap();
-    assert!(e_settled.transfer.is_none());
-    assert_eq!(e_settled.ephemeral_owner, Some(target_inc));
-
-    nodes[1]
-        .spawn(async move {
-            let g = guest().await;
-            g.open_cell(p_id).await.unwrap();
-            assert!(
-                g.read(cladefs::ExtentId { cell: persistent, sequence: p_seq }, 0, 4096)
-                    .await
-                    .unwrap()
-                    == block_of(77, p_seq)
-            );
-            g.close();
-        })
-        .await
-        .unwrap();
-    verify_ephemeral_cell(&nodes[1], e_parent, ephemeral, 42).await;
+                .unwrap(),
+            Self::Ephemeral { parent, cell, tag } => {
+                verify_ephemeral_cell(host, parent, cell, tag).await;
+            }
+        }
+    }
 }
 
-// Board 19193: both `[ephemeral coordinator, ephemeral follower]` and
-// `[ephemeral coordinator, persistent follower]` survive `TargetFault::AfterAccept` + destination
-// restart intact regardless of directory scan order.
-#[madsim::test]
-async fn multi_member_ephemeral_group_survives_after_accept_restart() {
-    use cladefs::cladefsd::{
-        control::proto::ReceiveCellHandoverRequest,
-        migration::{TargetFault, target_fault},
+/// Makes a cell on host 1, persistent or `ephemeral`, written and closed: a plan of it to host 2, its
+/// secret one of its own. A persistent one is of `level`: not `Wal` where host 2, its backup peer,
+/// restarts while the cell stays on host 1, or once it moved (board 19672).
+async fn written_plan(
+    nodes: &[madsim::runtime::NodeHandle],
+    mgr: &madsim::runtime::NodeHandle,
+    ephemeral: bool,
+    level: FsyncLevel,
+) -> (CellHandover, Written) {
+    let (mut plan, written) = if ephemeral {
+        let hosts = (host_incarnation(&nodes[0]).await, host_incarnation(&nodes[1]).await);
+        let tag = 30 + madsim::rand::random::<u64>() % 40;
+        let (parent, cell) = write_ephemeral_cell(&nodes[0], mgr, tag).await;
+        (rehoming(0x61, cell, hosts), Written::Ephemeral { parent, cell, tag })
+    } else {
+        let cell = made_cell(mgr, CellKind::Disk, level).await;
+        let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+        (placing(0x61, cell, (10, 12), &barrier), Written::Persistent { cell, sequence })
     };
+    plan.secret[..8].copy_from_slice(&written.id().id.to_le_bytes());
+    (plan, written)
+}
+
+/// Arms `fault` on the host `node`, or takes off the one there.
+pub(super) async fn arm(
+    node: &madsim::runtime::NodeHandle,
+    fault: Option<cladefs::cladefsd::migration::TargetFault>,
+) {
+    node.spawn(async move {
+        cladefs::cladefsd::migration::target_fault(serving().await.as_ref(), fault);
+    })
+    .await
+    .unwrap();
+}
+
+/// Waits until the fault armed on the host `node` holds `calls` calls.
+async fn held(node: &madsim::runtime::NodeHandle, calls: usize) {
+    let holds = node.spawn(async move {
+        let daemon = serving().await;
+        while cladefs::cladefsd::migration::fault_holds(&daemon) < calls {
+            madsim::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    madsim::time::timeout(Duration::from_secs(60), holds)
+        .await
+        .unwrap_or_else(|_| panic!("the fault never held {calls} calls"))
+        .unwrap();
+}
+
+/// The target is cut short right after its move landed, its answer lost and the source gone with it:
+/// the cell is its own, persistent or ephemeral, with nothing to finish, once it is back, or running
+/// on (boards 19193, 19223). Asked again, it says so, and has no use for the source.
+#[madsim::test]
+async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
+    use cladefs::cladefsd::migration::TargetFault;
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (mut nodes, roots) =
+    let (mut nodes, _roots) =
         hosts_keeping(2, &bucket, Kept { extra_rw_disks: 1, ..Kept::ephemeral(2) });
     let mgr = manager();
-    let source_inc = host_incarnation(&nodes[0]).await;
-    let target_inc = host_incarnation(&nodes[1]).await;
-    let dst_disk0 = roots[1].join("disk0");
-    let dst_disk1 = roots[1].join("disk1");
-
-    // Part A: [ephemeral coordinator, ephemeral follower].
-    let (p1, e1) = write_ephemeral_cell(&nodes[0], &mgr, 31).await;
-    let (p2, e2) = write_ephemeral_cell(&nodes[0], &mgr, 32).await;
-    assert!(e1 < e2);
-    let plan_ee = CellHandover {
-        source_memory_cell: 0,
-        tenant: 0,
-        secret: vec![0x62; 32],
-        cells: vec![
-            HandoverCell {
-                cell: e1,
-                source_incarnation: source_inc,
-                target_incarnation: target_inc,
-                ..Default::default()
-            },
-            HandoverCell {
-                cell: e2,
-                source_incarnation: source_inc,
-                target_incarnation: target_inc,
-                ..Default::default()
-            },
-        ],
-    };
-    let plan_ee_start = plan_ee.clone();
-    let digests_ee = mgr
-        .spawn(async move {
-            connect(1)
-                .await
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan_ee_start),
-                    transfer: vec![],
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests
-        })
-        .await
-        .unwrap();
-    nodes[1]
-        .spawn(async {
-            target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
-        })
-        .await
-        .unwrap();
-    let req_ee = ReceiveCellHandoverRequest {
-        plan: Some(plan_ee.clone()),
-        peer: peer(1).to_string(),
-        digests: digests_ee.clone(),
-    };
-    mgr.spawn(async move {
-        let err = connect(2).await.receive_cell_handover(req_ee).await.unwrap_err();
-        assert!(err.message().contains("interrupted after acceptance"), "{err}");
-    })
-    .await
-    .unwrap();
-    let id1 = CellId { tenant: 0, id: e1 };
-    let id2 = CellId { tenant: 0, id: e2 };
-    let h1 = head::get(&*bucket, id1).await.unwrap().unwrap();
-    let h2 = head::get(&*bucket, id2).await.unwrap().unwrap();
-    let group_ee = h1.transfer.as_ref().unwrap().group();
-    assert_eq!(h1.transfer.as_ref().unwrap().decision(), Some(Decision::Accept));
-    assert_eq!(h2.transfer.as_ref().unwrap().decision(), None);
-
-    // Place follower `e2` on disk-0 and coordinator `e1` on disk-1 so `recover_all_boot_staging`
-    // deterministically visits the follower BEFORE the coordinator on every seed.
-    {
-        let (d0, d1) = (dst_disk0.clone(), dst_disk1.clone());
-        nodes[1]
-            .spawn(async move {
-                for (cell, want_disk, other_disk) in [(e2, &d0, &d1), (e1, &d1, &d0)] {
-                    let want = handover_stage_path(want_disk, group_ee, cell);
-                    let other = handover_stage_path(other_disk, group_ee, cell);
-                    if !host_fs::aio::exists(&want).await.unwrap() {
-                        assert!(host_fs::aio::exists(&other).await.unwrap());
-                        host_fs::aio::create_dir_all_durably(want.parent().unwrap()).await.unwrap();
-                        host_fs::aio::rename(&other, &want).await.unwrap();
-                        host_fs::aio::sync_dir(want.parent().unwrap()).await.unwrap();
-                    }
+    let mut all = Vec::new();
+    // Whether the cell is ephemeral, whether its target restarts, and whether the cell is opened
+    // before the target is asked again. The restarts first, which would end what the others find.
+    for (ephemeral, restarts, opened_first) in [
+        (false, true, true),
+        (true, true, true),
+        (true, true, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Wal).await;
+        arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
+        let offered = offering(&mgr, &plan, 1).await;
+        let err = received(&mgr, &offered, 2).await.unwrap_err();
+        assert!(err.message().contains("interrupted after its move"), "{err}");
+        let again = ReceiveCellHandoverRequest { peer: "10.0.0.99:7001".into(), ..offered };
+        if restarts {
+            restart_host(nodes[1].id()).await;
+            nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+            if opened_first {
+                written.check(&nodes[1]).await;
+                // Uploaded whole: it needs neither host's backup of it from here on.
+                let request = SyncCellRequest { tenant: 0, cell: written.id().id };
+                while head::get(&*bucket, written.id()).await.unwrap().unwrap().wal_peer.is_some() {
+                    let syncing =
+                        mgr.spawn(async move { connect(2).await.sync_cell(request).await });
+                    syncing.await.unwrap().unwrap();
+                    madsim::time::sleep(Duration::from_millis(20)).await;
                 }
-            })
-            .await
-            .unwrap();
+            }
+        }
+        all.push((again, written, opened_first));
     }
-
-    restart_host(nodes[1].id()).await;
-    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
-    let s1 = handover_stage_path(&dst_disk1, group_ee, e1);
-    let s2 = handover_stage_path(&dst_disk0, group_ee, e2);
-    let f1 = final_cell_path(&dst_disk1, e1);
-    let f2 = final_cell_path(&dst_disk0, e2);
-    nodes[1]
-        .spawn(async move {
-            serving().await;
-            assert!(!host_fs::aio::exists(&s1).await.unwrap());
-            assert!(!host_fs::aio::exists(&s2).await.unwrap());
-            assert!(host_fs::aio::exists(&f1).await.unwrap(), "ephemeral coordinator missing");
-            assert!(host_fs::aio::exists(&f2).await.unwrap(), "ephemeral follower missing");
-        })
-        .await
-        .unwrap();
-
-    // All members are ephemeral and installed on boot, so boot recovery settles the group once.
-    for id in [id1, id2] {
-        let settled = head::get(&*bucket, id).await.unwrap().unwrap();
-        assert!(settled.transfer.is_none(), "expected {id} transfer settled on boot");
-        assert_eq!(settled.ephemeral_owner, Some(target_inc));
-    }
-    let retry_ee = ReceiveCellHandoverRequest {
-        plan: Some(plan_ee),
-        peer: "10.0.0.99:7001".into(),
-        digests: digests_ee,
-    };
-    mgr.spawn(async move {
-        connect(2).await.receive_cell_handover(retry_ee).await.unwrap();
-    })
-    .await
-    .unwrap();
-    verify_ephemeral_cell(&nodes[1], p1, e1, 31).await;
-    verify_ephemeral_cell(&nodes[1], p2, e2, 32).await;
-
-    // Part B: [ephemeral coordinator, persistent follower].
-    let (p3_parent, e3) = write_ephemeral_cell(&nodes[0], &mgr, 33).await;
-    let p3 = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
-    let (p3_seq, p3_barrier) = paused_writer(&nodes[0], p3, cladefs::Commit::Ordered).await;
-    assert!(e3 < p3, "ephemeral cell ({e3}) must be coordinator ahead of persistent ({p3})");
-    let plan_ep = CellHandover {
-        source_memory_cell: 0,
-        tenant: 0,
-        secret: vec![0x63; 32],
-        cells: vec![
-            HandoverCell {
-                cell: e3,
-                source_incarnation: source_inc,
-                target_incarnation: target_inc,
-                ..Default::default()
-            },
-            HandoverCell {
-                cell: p3,
-                source_token: 10,
-                committed: p3_barrier.committed,
-                writer_epoch: p3_barrier.writer_epoch,
-                target_token: 12,
-                ..Default::default()
-            },
-        ],
-    };
-    let plan_ep_start = plan_ep.clone();
-    let digests_ep = mgr
-        .spawn(async move {
-            connect(1)
-                .await
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan_ep_start),
-                    transfer: vec![],
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests
-        })
-        .await
-        .unwrap();
-    nodes[1]
-        .spawn(async {
-            target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
-        })
-        .await
-        .unwrap();
-    let req_ep = ReceiveCellHandoverRequest {
-        plan: Some(plan_ep.clone()),
-        peer: peer(1).to_string(),
-        digests: digests_ep.clone(),
-    };
-    mgr.spawn(async move {
-        let err = connect(2).await.receive_cell_handover(req_ep).await.unwrap_err();
-        assert!(err.message().contains("interrupted after acceptance"), "{err}");
-    })
-    .await
-    .unwrap();
-    let id_e3 = CellId { tenant: 0, id: e3 };
-    let id_p3 = CellId { tenant: 0, id: p3 };
-    let group_ep = head::get(&*bucket, id_e3).await.unwrap().unwrap().transfer.unwrap().group();
-
     kill_down(nodes[0].id()).await;
-    restart_host(nodes[1].id()).await;
-    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
-    let (d0, d1) = (dst_disk0.clone(), dst_disk1.clone());
-    nodes[1]
-        .spawn(async move {
-            serving().await;
-            let e3_exists = host_fs::aio::exists(&final_cell_path(&d0, e3)).await.unwrap()
-                || host_fs::aio::exists(&final_cell_path(&d1, e3)).await.unwrap();
-            let p3_stage_exists =
-                host_fs::aio::exists(&handover_stage_path(&d0, group_ep, p3)).await.unwrap()
-                    || host_fs::aio::exists(&handover_stage_path(&d1, group_ep, p3)).await.unwrap();
-            assert!(e3_exists, "ephemeral coordinator missing after boot");
-            assert!(p3_stage_exists, "persistent follower stage missing after boot");
-        })
-        .await
-        .unwrap();
-    // Persistent follower `p3` is still staged, so boot must NOT settle `e3` early.
-    assert_eq!(
-        head::get(&*bucket, id_e3).await.unwrap().unwrap().transfer.unwrap().decision(),
-        Some(Decision::Accept)
-    );
-    let retry_ep = ReceiveCellHandoverRequest {
-        plan: Some(plan_ep),
-        peer: "10.0.0.99:7001".into(),
-        digests: digests_ep,
-    };
-    mgr.spawn(async move {
-        connect(2).await.receive_cell_handover(retry_ep).await.unwrap();
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        head::get(&*bucket, id_e3).await.unwrap().unwrap().ephemeral_owner,
-        Some(target_inc)
-    );
-    assert_eq!(head::get(&*bucket, id_p3).await.unwrap().unwrap().token, 12);
-    verify_ephemeral_cell(&nodes[1], p3_parent, e3, 33).await;
-    nodes[1]
-        .spawn(async move {
-            let g = guest().await;
-            g.open_cell(id_p3).await.unwrap();
-            assert!(
-                g.read(cladefs::ExtentId { cell: p3, sequence: p3_seq }, 0, 4096).await.unwrap()
-                    == block_of(77, p3_seq)
-            );
-            g.close();
-        })
-        .await
-        .unwrap();
+    let target_incarnation = host_incarnation(&nodes[1]).await;
+    for (again, cell, opened_first) in all {
+        if opened_first {
+            cell.check(&nodes[1]).await;
+        }
+        let first = received(&mgr, &again, 2).await.unwrap().answer;
+        let second = received(&mgr, &again, 2).await.unwrap().answer;
+        for answer in [first, second] {
+            assert_eq!((answer.transferred_bytes, answer.reused_bytes), (0, 0));
+        }
+        let head = head::get(&*bucket, cell.id()).await.unwrap().unwrap();
+        match cell {
+            Written::Persistent { .. } => assert_eq!(head.token, 12),
+            Written::Ephemeral { .. } => {
+                assert_eq!(head.ephemeral_owner, Some(target_incarnation));
+            }
+        }
+        cell.check(&nodes[1]).await;
+    }
 }
 
-// Board 19193: boot recovery preserves undecided (`decision == None`) ephemeral `.handover-*`
-// staging directories (both coordinator and follower) and drops explicitly aborted
-// (`Decision::Abort`) ones (both coordinator and follower).
+/// A target cut short right after its move landed, asked to take the cell by its ID and the token it
+/// has it by, doesn't take it from the bucket over what it brought: what the source had not uploaded
+/// would be lost.
 #[madsim::test]
-async fn boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups() {
-    use cladefs::cladefsd::control::proto::ReceiveCellHandoverRequest;
+async fn a_cell_that_moved_is_not_made_anew_from_the_bucket() {
+    use cladefs::cladefsd::{control::errno, migration::TargetFault};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let (plan, written) = written_plan(&nodes, &mgr, false, FsyncLevel::Wal).await;
+    arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
+    let offered = offering(&mgr, &plan, 1).await;
+    received(&mgr, &offered, 2).await.unwrap_err();
+    kill_down(nodes[0].id()).await;
+    let making = CreateCellRequest {
+        tenant: 0,
+        cell: written.id().id,
+        token: Some(12),
+        capacity: 64 << 20,
+        kind: CellKind::Disk as i32,
+        fsync: FsyncLevel::Wal as i32,
+        force_drop_wal: true,
+        ..Default::default()
+    };
+    let made = mgr.spawn(async move { connect(2).await.create_cell(making).await });
+    let refused = made.await.unwrap().unwrap_err();
+    assert_eq!(errno(&refused), Some(cladefs::Errno::EEXIST), "{refused}");
+    written.check(&nodes[1]).await;
+}
+
+/// The target dies with cells staged, none moved: each waits, across its restart and its sweeps, for
+/// its plan to be asked for again. Once the source took one back instead, with the target down, what
+/// was staged of it goes.
+#[madsim::test]
+async fn staged_cells_wait_for_their_offer_and_no_longer() {
+    use cladefs::cladefsd::migration::TargetFault;
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
-    let source_inc = host_incarnation(&nodes[0]).await;
-    let target_inc = host_incarnation(&nodes[1]).await;
-
-    // 1. Undecided 3-cell ephemeral group: corrupting the 3rd digest leaves cells 0 (coordinator)
-    //    and 1 (follower) staged as `.handover-*` with `decision == None`.
-    let (up0, u0) = write_ephemeral_cell(&nodes[0], &mgr, 51).await;
-    let (up1, u1) = write_ephemeral_cell(&nodes[0], &mgr, 52).await;
-    let (up2, u2) = write_ephemeral_cell(&nodes[0], &mgr, 53).await;
-    assert!(u0 < u1 && u1 < u2);
-    let plan_u = CellHandover {
-        source_memory_cell: 0,
-        tenant: 0,
-        secret: vec![0x64; 32],
-        cells: [u0, u1, u2]
-            .into_iter()
-            .map(|cell| HandoverCell {
-                cell,
-                source_incarnation: source_inc,
-                target_incarnation: target_inc,
-                ..Default::default()
-            })
-            .collect(),
+    arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
+    let mut moves = Vec::new();
+    for (ephemeral, waits) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let offered = offering(&mgr, &plan, 1).await;
+        moves.push((offered, written, waits));
+    }
+    let receiving: Vec<_> =
+        moves.iter().map(|(offered, ..)| mgr.spawn(receive_cell(offered.clone()))).collect();
+    held(&nodes[1], receiving.len()).await;
+    let here = async |node: &madsim::runtime::NodeHandle| {
+        let found = cell_dirs(node, &roots[1]).await;
+        found.into_iter().map(|(cell, _)| cell).collect::<std::collections::BTreeSet<_>>()
     };
-    let plan_u_start = plan_u.clone();
-    let digests_u = mgr
-        .spawn(async move {
-            connect(1)
-                .await
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan_u_start),
-                    transfer: vec![],
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests
-        })
-        .await
-        .unwrap();
-    let mut bad_u = digests_u.clone();
-    bad_u[2][0] ^= 1;
-    let plan_u_bad = plan_u.clone();
-    mgr.spawn(async move {
-        let err = connect(2)
-            .await
-            .receive_cell_handover(ReceiveCellHandoverRequest {
-                plan: Some(plan_u_bad),
-                peer: peer(1).to_string(),
-                digests: bad_u,
-            })
-            .await
-            .unwrap_err();
-        assert!(err.message().contains("digest mismatch"), "{err}");
-    })
-    .await
-    .unwrap();
-    let u0_head = head::get(&*bucket, CellId { tenant: 0, id: u0 }).await.unwrap().unwrap();
-    let group_u = u0_head.transfer.as_ref().unwrap().group();
-    assert_eq!(u0_head.transfer.as_ref().unwrap().decision(), None);
-    let u0_stage = handover_stage_path(&roots[1], group_u, u0);
-    let u1_stage = handover_stage_path(&roots[1], group_u, u1);
-    let (u0_s, u1_s) = (u0_stage.clone(), u1_stage.clone());
-    nodes[1]
-        .spawn(async move {
-            assert!(host_fs::aio::exists(&u0_s).await.unwrap());
-            assert!(host_fs::aio::exists(&u1_s).await.unwrap());
-        })
-        .await
-        .unwrap();
-
-    // 2. Explicitly aborted 3-cell ephemeral group: stage cells 0 & 1, then publish Abort on the
-    //    coordinator (before `handover::recover` runs).
-    let (ap0, a0) = write_ephemeral_cell(&nodes[0], &mgr, 61).await;
-    let (ap1, a1) = write_ephemeral_cell(&nodes[0], &mgr, 62).await;
-    let (_, a2) = write_ephemeral_cell(&nodes[0], &mgr, 63).await;
-    assert!(a0 < a1 && a1 < a2);
-    let plan_a = CellHandover {
-        source_memory_cell: 0,
-        tenant: 0,
-        secret: vec![0x65; 32],
-        cells: [a0, a1, a2]
-            .into_iter()
-            .map(|cell| HandoverCell {
-                cell,
-                source_incarnation: source_inc,
-                target_incarnation: target_inc,
-                ..Default::default()
-            })
-            .collect(),
+    let cells = |of: &[bool]| {
+        let named = moves.iter().filter(|(.., waits)| of.contains(waits));
+        named.map(|(_, written, _)| written.id().id).collect::<std::collections::BTreeSet<_>>()
     };
-    let plan_a_start = plan_a.clone();
-    let mut bad_a = mgr
-        .spawn(async move {
-            connect(1)
-                .await
-                .start_cell_handover(StartCellHandoverRequest {
-                    plan: Some(plan_a_start),
-                    transfer: vec![],
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .digests
-        })
-        .await
-        .unwrap();
-    bad_a[2][0] ^= 1;
-    let plan_a_bad = plan_a.clone();
-    mgr.spawn(async move {
-        let err = connect(2)
-            .await
-            .receive_cell_handover(ReceiveCellHandoverRequest {
-                plan: Some(plan_a_bad),
-                peer: peer(1).to_string(),
-                digests: bad_a,
-            })
-            .await
-            .unwrap_err();
-        assert!(err.message().contains("digest mismatch"), "{err}");
-    })
-    .await
-    .unwrap();
-    let a0_id = CellId { tenant: 0, id: a0 };
-    let a1_id = CellId { tenant: 0, id: a1 };
-    let group_a = head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().group();
-    let a0_stage = handover_stage_path(&roots[1], group_a, a0);
-    let a1_stage = handover_stage_path(&roots[1], group_a, a1);
-    let (a0_s, a1_s) = (a0_stage.clone(), a1_stage.clone());
-    nodes[1]
-        .spawn(async move {
-            assert!(host_fs::aio::exists(&a0_s).await.unwrap());
-            assert!(host_fs::aio::exists(&a1_s).await.unwrap());
-        })
-        .await
-        .unwrap();
+    assert_eq!(here(&nodes[1]).await, cells(&[true, false]));
 
-    // Crash destination BEFORE publishing Abort so its live background reaper cannot drop
-    // `a0_stage`/`a1_stage` ahead of boot recovery (board 19223).
     kill_down(nodes[1].id()).await;
-    handover::publish(&*bucket, a0_id, group_a, Decision::Abort).await.unwrap();
-    assert_eq!(
-        head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().decision(),
-        Some(Decision::Abort)
-    );
-    assert_eq!(
-        head::get(&*bucket, a1_id).await.unwrap().unwrap().transfer.unwrap().decision(),
-        None
-    );
-
-    // Boot destination: undecided staging dirs survive, aborted staging dirs are dropped.
+    for call in receiving {
+        call.abort();
+    }
+    for (offered, _, waits) in &moves {
+        if !waits {
+            assert_eq!(abort_of(&mgr, offered.plan.as_ref().unwrap(), 1).await, Ok(()));
+        }
+    }
     node_local::start(nodes[1].id());
     nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
-    let (u0_after_reap, u1_after_reap) = (u0_stage.clone(), u1_stage.clone());
-    nodes[1]
-        .spawn(async move {
-            serving().await;
-            assert!(
-                host_fs::aio::exists(&u0_stage).await.unwrap(),
-                "undecided coordinator staging dropped prematurely on boot"
-            );
-            assert!(
-                host_fs::aio::exists(&u1_stage).await.unwrap(),
-                "undecided follower staging dropped prematurely on boot"
-            );
-            assert!(
-                !host_fs::aio::exists(&a0_stage).await.unwrap(),
-                "aborted coordinator staging not dropped on boot"
-            );
-            assert!(
-                !host_fs::aio::exists(&a1_stage).await.unwrap(),
-                "aborted follower staging not dropped on boot"
-            );
-        })
-        .await
-        .unwrap();
-
-    // Live idle reaping (> 75s tick) must also preserve the undecided multi-member staging dirs.
+    nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
+    // Past the target's sweeps of what hand-overs left.
     madsim::time::sleep(Duration::from_secs(100)).await;
-    nodes[1]
-        .spawn(async move {
-            assert!(
-                host_fs::aio::exists(&u0_after_reap).await.unwrap(),
-                "undecided coordinator staging dropped prematurely by live reaper"
-            );
-            assert!(
-                host_fs::aio::exists(&u1_after_reap).await.unwrap(),
-                "undecided follower staging dropped prematurely by live reaper"
-            );
-        })
-        .await
-        .unwrap();
+    assert_eq!(here(&nodes[1]).await, cells(&[true]));
 
-    // Undecided group can still complete cleanly on retry.
-    mgr.spawn(async move {
-        connect(2)
-            .await
-            .receive_cell_handover(ReceiveCellHandoverRequest {
-                plan: Some(plan_u),
-                peer: peer(1).to_string(),
-                digests: digests_u,
-            })
-            .await
-            .unwrap();
-    })
-    .await
-    .unwrap();
-    verify_ephemeral_cell(&nodes[1], up0, u0, 51).await;
-    verify_ephemeral_cell(&nodes[1], up1, u1, 52).await;
-    verify_ephemeral_cell(&nodes[1], up2, u2, 53).await;
-
-    // Aborted group settles back to source and remains readable there.
-    assert_eq!(handover::recover(&*bucket, a0_id, group_a).await.unwrap(), Decision::Abort);
-    verify_ephemeral_cell(&nodes[0], ap0, a0, 61).await;
-    verify_ephemeral_cell(&nodes[0], ap1, a1, 62).await;
+    for (offered, written, waits) in moves {
+        let answer = received(&mgr, &offered, 2).await;
+        if waits {
+            answer.unwrap();
+            written.check(&nodes[1]).await;
+        } else {
+            let late = answer.unwrap_err();
+            assert!(
+                late.message().contains("ended before its move"),
+                "an offer taken back was good still: {late}"
+            );
+            written.check(&nodes[0]).await;
+        }
+    }
 }
 
-/// Board 19194: `FinishVmMigration` (`handover::confirmed` -> `handover::check`) must accept
-/// ephemeral placements (`token == 0`, `host_ephemeral == true`, `host_token == None`) alongside
-/// persistent placements in a mixed VM handover plan, allowing source VM retirement and
-/// `FinishHostMigration`.
+/// What a target staged for an offer that ended is never the cell, whatever becomes of the next one:
+/// it moves with the older copy still beside it on the same disk, and the target is cut short once that
+/// landed. Asked to abort, it says that the cell moved (board 20351).
 #[madsim::test]
-async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
-    use cladefs::cladefsd::control::proto::{
-        FinishHostMigrationRequest, FinishVmMigrationRequest, ReceiveCellHandoverRequest,
+async fn a_target_opens_the_copy_that_moved() {
+    opens_the_copy_that_moved(false, false).await;
+}
+
+#[madsim::test]
+async fn a_restarted_target_opens_the_copy_that_moved() {
+    opens_the_copy_that_moved(false, true).await;
+}
+
+/// The older copy is on a disk that is out as the cell moves, and back since.
+#[madsim::test]
+async fn a_restarted_target_opens_the_copy_that_moved_not_one_on_a_disk_come_back() {
+    opens_the_copy_that_moved(true, true).await;
+}
+
+async fn opens_the_copy_that_moved(disk_out: bool, restarts: bool) {
+    use cladefs::{Errno, cladefsd::migration::TargetFault};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let kept = Kept { extra_rw_disks: u8::from(disk_out), ..Kept::ephemeral(2) };
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, kept);
+    let mgr = manager();
+    let target = nodes[1].id();
+    let (older, written) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let id = written.id();
+    let disks = match disk_out {
+        true => vec![roots[1].join("disk0"), roots[1].join("disk1")],
+        false => vec![roots[1].clone()],
+    };
+    let tenants: Vec<_> = disks
+        .iter()
+        .map(|disk| disk.join("cells").join(base32_id::Padded(0).to_string()))
+        .collect();
+    // The target's directories of the cell, on each disk.
+    let copies = async |node: &madsim::runtime::NodeHandle| {
+        let tenants = tenants.clone();
+        let listing = node.spawn(async move {
+            host_fs::may_block(|| {
+                let count = |tenant: &PathBuf| {
+                    let found = match host_fs::read_dir(tenant) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+                        found => found.unwrap(),
+                    };
+                    let names =
+                        found.map(|entry| entry.unwrap().file_name().to_str().unwrap().to_owned());
+                    names
+                        .filter_map(|name| cladefs_core::copies::parse(&name))
+                        .filter(|&(cell, _)| cell == id.id)
+                        .count()
+                };
+                tenants.iter().map(count).collect::<Vec<_>>()
+            })
+        });
+        listing.await.unwrap()
     };
 
+    arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
+    let offered = offering(&mgr, &older, 1).await;
+    let receiving = mgr.spawn(receive_cell(offered));
+    held(&nodes[1], 1).await;
+    let staged = copies(&nodes[1]).await;
+    assert_eq!(staged.iter().sum::<usize>(), 1, "{staged:?}");
+    // The whole disk goes, which the target's boot then leaves out: one whose cells alone can't be
+    // read is picked for the next copy too, and refuses it (board 20528).
+    let holding = &disks[staged.iter().position(|&copies| copies == 1).unwrap()];
+    kill_down(target).await;
+    receiving.abort();
+    if disk_out {
+        host_fs::faults::kill_disk(target, holding);
+    }
+    node_local::start(target);
+    nodes[1] = madsim::runtime::Handle::current().get_node(target).unwrap();
+    nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
+    // Its offer ends only now that the target's boot is past its sweep.
+    assert_eq!(abort_of(&mgr, &older, 1).await, Ok(()));
+
+    let extent = cladefs::ExtentId { cell: id.id, sequence: 2 };
+    let writing = nodes[0].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id).await.unwrap();
+        g.write(extent, 0, &block_of(51, 2)).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        g.close();
+    });
+    writing.await.unwrap();
+    let mut newer = older.clone();
+    newer.secret[31] ^= 1;
+    arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
+    let offered = offering(&mgr, &newer, 1).await;
+    let err = received(&mgr, &offered, 2).await.unwrap_err();
+    assert!(err.message().contains("interrupted after its move"), "{err}");
+    if disk_out {
+        host_fs::faults::revive_disk(target, holding);
+    }
+    assert_eq!(copies(&nodes[1]).await.iter().sum::<usize>(), 2, "no older copy to tell apart");
+    if restarts {
+        restart_host(target).await;
+        nodes[1] = madsim::runtime::Handle::current().get_node(target).unwrap();
+        nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
+    }
+    assert_eq!(abort_of(&mgr, &newer, 2).await, Err(Some(Errno::EEXIST)));
+    assert_eq!(copies(&nodes[1]).await.iter().sum::<usize>(), 1, "the older copy stays");
+    written.check(&nodes[1]).await;
+    let reading = nodes[1].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id).await.unwrap();
+        assert!(g.read(extent, 0, 4096).await.unwrap() == block_of(51, 2));
+        g.close();
+    });
+    reading.await.unwrap();
+}
+
+/// The target loses its disk with a plan's cell offered to it, and comes back at the address the plan
+/// names as another host. It doesn't take the cell: its source would drop the only copy, for a host
+/// that is no more (board 19633). Aborted, the plan leaves the cell on its source. Nor does it copy
+/// live another's cell, which its source lets it read, for a hand-over it would refuse.
+#[madsim::test]
+async fn a_host_in_its_targets_place_takes_no_cell() {
+    use cladefs::{
+        Errno,
+        cladefsd::control::{
+            errno,
+            proto::{AllowCellPreCopyRequest, PreCopyCellHandoverRequest},
+        },
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (plan, planned) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let (live, _copied) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let named = host_incarnation(&nodes[1]).await;
+    let offered = offering(&mgr, &plan, 1).await;
+
+    kill_down(nodes[1].id()).await;
+    host_fs::lose(nodes[1].id());
+    node_local::start(nodes[1].id());
+    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+    assert_ne!(host_incarnation(&nodes[1]).await, named);
+
+    let copying = mgr.spawn(async move {
+        let allowed = AllowCellPreCopyRequest { plan: Some(live.clone()) };
+        connect(1).await.allow_cell_pre_copy(allowed).await.expect("its source lets it be copied");
+        let live = PreCopyCellHandoverRequest {
+            plan: Some(live),
+            peer: peer(1).to_string(),
+            max_rounds: 1,
+            stop_below_bytes: 0,
+        };
+        connect(2).await.pre_copy_cell_handover(live).await.map(drop)
+    });
+    let copied = copying.await.unwrap();
+    let took = received(&mgr, &offered, 2).await.map(drop);
+    assert_eq!(abort_of(&mgr, &plan, 1).await, Ok(()), "its source doesn't take it back");
+    for (did, answer) in [("copied", copied), ("took", took)] {
+        let refused = answer.expect_err(&format!("it {did} a cell planned for another host"));
+        assert_eq!(errno(&refused), Some(Errno::ESTALE), "it {did}: {refused:?}");
+        let why = "moves its cell to another host";
+        assert!(refused.message().contains(why), "it {did}: {refused:?}");
+    }
+    planned.check(&nodes[0]).await;
+}
+
+/// A plan of several cells, as builds before took, offers none of them.
+#[madsim::test]
+async fn a_plan_of_two_cells_is_refused() {
+    use cladefs::cladefsd::control::errno;
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
+    let (mut plan, first) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let (other, second) = written_plan(&nodes, &mgr, false, FsyncLevel::Ordered).await;
+    plan.cells.extend(other.cells);
+    plan.cells.sort_by_key(|moved| moved.cell);
+    let starting = StartCellHandoverRequest { plan: Some(plan) };
+    let started = mgr.spawn(async move { connect(1).await.start_cell_handover(starting).await });
+    let refused = started.await.unwrap().unwrap_err();
+    assert_eq!(errno(&refused), Some(cladefs::Errno::EINVAL));
+    assert!(refused.message().contains("a plan of its own"), "{refused}");
+    for written in [first, second] {
+        let before = head::get(&*bucket, written.id()).await.unwrap().unwrap().swaps;
+        let (moved, _) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+        moved_by(&mgr, &moved, (1, 2)).await;
+        let after = head::get(&*bucket, written.id()).await.unwrap().unwrap().swaps;
+        assert_eq!(after, before);
+        written.check(&nodes[0]).await;
+    }
+}
 
-    let inc1 = nodes[0]
-        .spawn(async {
-            let d = serving().await;
-            cladefs_core::ephemeral_host::incarnation_on(d.host())
-        })
-        .await
-        .unwrap();
-    let inc2 = nodes[1]
-        .spawn(async {
-            let d = serving().await;
-            cladefs_core::ephemeral_host::incarnation_on(d.host())
-        })
-        .await
-        .unwrap();
+/// A start that the abort of its plan overtook offers the cell, whose source has it for a guest still:
+/// opening it there ends the offer, and no move by it lands after.
+#[madsim::test]
+async fn a_start_after_its_abort_keeps_the_cell_from_no_guest() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for ephemeral in [false, true] {
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        assert_eq!(abort_of(&mgr, &plan, 1).await, Ok(()));
+        let offered = offering(&mgr, &plan, 1).await;
+        written.check(&nodes[0]).await;
+        let late = received(&mgr, &offered, 2).await.unwrap_err();
+        assert!(late.message().contains("ended before its move"), "{late}");
+        written.check(&nodes[0]).await;
+    }
+}
 
-    let persistent = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
-    let (pers_seq, pers_barrier) =
-        paused_writer(&nodes[0], persistent, cladefs::Commit::Ordered).await;
-
-    let (parent, ephemeral) = fork_ephemeral(&nodes[0], &mgr).await.unwrap();
-    let eph_id = CellId { tenant: 0, id: ephemeral };
-    nodes[0]
-        .spawn(async move {
+/// A persistent cell taken on its target by its ID, at the token that its plan would move it to, as its
+/// move is asked for late: the target has none of what the source alone had, so it says that the plan
+/// didn't move the cell, whether a guest opened it there or not. One moved by its plan says so still.
+#[madsim::test]
+async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
+    use cladefs::cladefsd::control::errno;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let level = FsyncLevel::Ordered;
+    // What the target has of the block that the source wrote last.
+    let read_on_target = |cell: u64, sequence: u64| {
+        nodes[1].spawn(async move {
             let g = guest().await;
-            assert_eq!(g.open_cell(eph_id).await.unwrap(), ephemeral);
-            g.write(cladefs::ExtentId { cell: ephemeral, sequence: 1 }, 0, &block_of(19, 1))
-                .await
-                .unwrap();
-            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+            let read = g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await;
             g.close();
+            read
         })
-        .await
-        .unwrap();
-
-    let memory = u64::MAX - 19;
-    let transfer = nodes[0]
-        .spawn(async move {
-            let bytes = image();
-            let vm = Endpoint::new(
-                CellId { tenant: 0, id: memory },
-                regions(0),
-                move |addr, out| {
-                    let from = addr as usize;
-                    out.copy_from_slice(&bytes[from..from + out.len()]);
-                    Ok(())
-                },
-                None,
-            );
-            serving().await.ram_exports().start(&vm).unwrap()
-        })
-        .await
-        .unwrap();
-
-    let mut plan = CellHandover {
-        source_memory_cell: memory,
-        tenant: 0,
-        secret: vec![0x42; 32],
-        cells: vec![
-            HandoverCell {
-                cell: persistent,
-                source_token: 10,
-                committed: pers_barrier.committed,
-                writer_epoch: pers_barrier.writer_epoch,
-                target_token: 12,
-                ..Default::default()
-            },
-            HandoverCell {
-                cell: ephemeral,
-                source_incarnation: inc1,
-                target_incarnation: inc2,
-                ..Default::default()
-            },
-        ],
     };
-    plan.cells.sort_by_key(|c| c.cell);
 
-    let digests = mgr
-        .spawn({
-            let plan = plan.clone();
-            let transfer = transfer.clone();
-            async move {
-                connect(1)
-                    .await
-                    .start_cell_handover(StartCellHandoverRequest { plan: Some(plan), transfer })
-                    .await
-                    .unwrap()
-                    .into_inner()
-                    .digests
-            }
-        })
-        .await
-        .unwrap();
-
-    let key = transfer.clone();
-    let (_endpoint, receiver) = nodes[1]
-        .spawn(async move {
-            let d = serving().await;
-            let mut copy = Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
-                .await
-                .unwrap();
-            let endpoint = Endpoint::new(
-                CellId { tenant: 0, id: memory },
-                regions(0),
-                |_, _| unreachable!(),
-                Some(&copy),
-            );
-            let mut data = vec![0xff; RAM];
-            loop {
-                fill(&mut copy);
-                match copy.advance().unwrap() {
-                    Progress::Ready { index, start, bytes } => {
-                        let offset = regions(0)[index].offset as usize + start as usize;
-                        data[offset..offset + bytes.len()].copy_from_slice(&bytes);
-                        copy.installed(index, start);
-                    }
-                    Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
-                    Progress::Done => break,
-                }
-            }
-            assert!(data == image());
-            let receiver = endpoint.clone().wait(&key).await.unwrap();
-            (endpoint, receiver)
-        })
-        .await
-        .unwrap();
-
-    let receipt = mgr
-        .spawn({
-            let plan = plan.clone();
-            async move {
-                connect(2)
-                    .await
-                    .receive_cell_handover(ReceiveCellHandoverRequest {
-                        plan: Some(plan),
-                        peer: peer(1).to_string(),
-                        digests,
-                    })
-                    .await
-                    .unwrap()
-                    .into_inner()
-                    .receipt
-            }
-        })
-        .await
-        .unwrap();
-
-    mgr.spawn({
-        let plan = plan.clone();
-        let transfer = transfer.clone();
-        async move {
-            let mut source = connect(1).await;
-            source
-                .finish_vm_migration(FinishVmMigrationRequest {
-                    receipt,
-                    transfer: transfer.clone(),
-                    receiver,
-                    plan: Some(plan),
-                    peer: peer(2).to_string(),
-                })
-                .await
-                .unwrap();
-            source
-                .finish_host_migration(FinishHostMigrationRequest { transfers: vec![transfer] })
-                .await
-                .unwrap();
+    // Its last commit stays the source's alone until the target takes the cell: its upload's interval
+    // is an hour, and no BUGGIFY site closes its segment, or ends that interval, before then.
+    bucket_cell::buggify::disable();
+    let hour = Some(Duration::from_secs(3600));
+    let cell = made_uploading_every(&mgr, CellKind::Disk, level, hour).await;
+    let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+    let plan = placing(0x62, cell, (10, 12), &barrier);
+    let offered = offering(&mgr, &plan, 1).await;
+    bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
+    let taking = CreateCellRequest {
+        tenant: 0,
+        cell,
+        token: Some(12),
+        capacity: 64 << 20,
+        kind: CellKind::Disk as i32,
+        fsync: level as i32,
+        ..Default::default()
+    };
+    mgr.spawn(async move { connect(2).await.create_cell(taking).await }).await.unwrap().unwrap();
+    for opened in [false, true] {
+        if opened {
+            let last = read_on_target(cell, sequence).await.unwrap();
+            assert_eq!(last, Err(cladefs::Errno::ENOENT), "the source alone had it");
         }
+        let late = received(&mgr, &offered, 2).await.unwrap_err();
+        assert_eq!(errno(&late), Some(cladefs::Errno::ESTALE), "opened: {opened}: {late}");
+        assert!(late.message().contains("not by this plan's move"), "opened: {opened}: {late}");
+    }
+    assert_eq!(abort_of(&mgr, &plan, 1).await, Err(Some(cladefs::Errno::EEXIST)));
+
+    let (plan, written) = written_plan(&nodes, &mgr, false, level).await;
+    let Written::Persistent { cell, sequence } = written else { unreachable!("asked for one") };
+    let offered = offering(&mgr, &plan, 1).await;
+    received(&mgr, &offered, 2).await.unwrap();
+    let last = read_on_target(cell, sequence).await.unwrap();
+    assert!(last.unwrap() == block_of(77, sequence));
+    let again = received(&mgr, &offered, 2).await.unwrap().answer;
+    assert_eq!((again.transferred_bytes, again.reused_bytes), (0, 0));
+    written.check(&nodes[1]).await;
+}
+
+/// The abort of a plan whose cell was deleted says that there is no cell, on either host, offered
+/// before or not: its caller has nothing to open.
+#[madsim::test]
+async fn an_abort_says_that_a_cell_was_deleted() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for (ephemeral, offers) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        if offers {
+            offering(&mgr, &plan, 1).await;
+        }
+        let request = DeleteCellRequest { tenant: 0, cell: written.id().id };
+        let deleting = mgr.spawn(async move { connect(1).await.delete_cell(request).await });
+        deleting.await.unwrap().unwrap();
+        for host in [1, 2] {
+            let answer = abort_of(&mgr, &plan, host).await;
+            let told = format!("host {host}, ephemeral: {ephemeral}, offered: {offers}");
+            assert_eq!(answer, Err(Some(cladefs::Errno::ENOENT)), "{told}");
+        }
+    }
+}
+
+/// A persistent cell moved, and moved on: the abort of its first move, answered late, says still that
+/// it left, however often it is asked.
+#[madsim::test]
+async fn an_abort_says_that_a_cell_that_moved_on_left() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (_nodes, _roots) = hosts_keeping(3, &bucket, Kept::peers(3));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let first = placing_idle(0x71, cell, (10, 12));
+    moved_by(&mgr, &first, (1, 2)).await;
+    assert_eq!(abort_of(&mgr, &first, 1).await, Err(Some(cladefs::Errno::EEXIST)));
+    moved_by(&mgr, &placing_idle(0x72, cell, (12, 14)), (2, 3)).await;
+    for asked in ["first", "again"] {
+        let answer = abort_of(&mgr, &first, 1).await;
+        assert_eq!(answer, Err(Some(cladefs::Errno::EEXIST)), "asked {asked}");
+        assert_eq!(finish_of(&mgr, &first, 1).await, Ok(()), "asked {asked}");
+    }
+}
+
+/// Finishing a move removes the directory that the move left at its source, of either kind of cell,
+/// and no other: not the cell itself, its move not landed yet; nor the target's; nor, asked late, the
+/// one that the cell came back in.
+#[madsim::test]
+async fn finishing_a_move_removes_only_the_copy_it_left() {
+    use cladefs::Errno;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (here, there) = (host_incarnation(&nodes[0]).await, host_incarnation(&nodes[1]).await);
+    for ephemeral in [false, true] {
+        let (away, cell) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let id = cell.id();
+        let there_are = |source: usize, target: usize, when: &str| {
+            let found = [0, 1].map(|host| dirs_of(nodes[host].id(), id).len());
+            assert_eq!(found, [source, target], "{id}, {when}");
+        };
+        let offered = offering(&mgr, &away, 1).await;
+        assert_eq!(finish_of(&mgr, &away, 1).await, Err(Some(Errno::EBUSY)), "{id}");
+        there_are(1, 0, "finished too soon");
+        received(&mgr, &offered, 2).await.unwrap();
+        for asked in ["first", "again"] {
+            assert_eq!(finish_of(&mgr, &away, 2).await, Err(Some(Errno::ESTALE)), "{asked}: {id}");
+            assert_eq!(finish_of(&mgr, &away, 1).await, Ok(()), "{asked}: {id}");
+            there_are(0, 1, asked);
+        }
+        cell.check(&nodes[1]).await;
+
+        let placed = |secret: u8, tokens: (u64, u64), hosts: (u64, u64)| match ephemeral {
+            true => rehoming(secret, id.id, hosts),
+            false => placing_idle(secret, id.id, tokens),
+        };
+        moved_by(&mgr, &placed(0x72, (12, 14), (there, here)), (2, 1)).await;
+        assert_eq!(finish_of(&mgr, &away, 1).await, Err(Some(Errno::ESTALE)), "{id}, back");
+        there_are(1, 1, "finished once it came back");
+        cell.check(&nodes[0]).await;
+
+        // Away and back once more, neither move finished: a persistent cell's two old directories
+        // wait for that, and an ephemeral one's are the daemon's to sweep.
+        let again = placed(0x73, (14, 16), (here, there));
+        moved_by(&mgr, &again, (1, 2)).await;
+        moved_by(&mgr, &placed(0x74, (16, 18), (there, here)), (2, 1)).await;
+        let expected = if ephemeral { Err(Some(Errno::ESTALE)) } else { Ok(()) };
+        assert_eq!(finish_of(&mgr, &again, 1).await, expected, "{id}, back again");
+        assert_eq!(dirs_of(nodes[0].id(), id).len(), 1, "{id}, back again");
+        cell.check(&nodes[0]).await;
+    }
+}
+
+/// A move is finished only once the source's copy is gone for good: asked again after a sync of the
+/// directory it was in failed, which finds no copy, the source answers only once a power loss brings
+/// none back, either kind of cell's.
+#[madsim::test]
+async fn a_move_is_finished_once_no_power_loss_brings_its_copy_back() {
+    use cladefs::Errno;
+    use host_fs::{faults, may_outlive_a_crash};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let source = nodes[0].id();
+    for ephemeral in [false, true] {
+        let (plan, cell) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let id = cell.id();
+        moved_by(&mgr, &plan, (1, 2)).await;
+        let copies = dirs_of(source, id);
+        let [copy] = copies.as_slice() else { panic!("{id} left {copies:?}") };
+        let tenant = copy.parent().unwrap();
+        faults::fail_syncs(source, tenant);
+        for asked in ["first", "again"] {
+            let answer = finish_of(&mgr, &plan, 1).await;
+            assert_eq!(answer, Err(Some(Errno::EIO)), "{id}, asked {asked}");
+            assert!(may_outlive_a_crash(source, copy), "{id}: its removal was synced");
+        }
+        faults::heal_syncs(source, tenant);
+        assert_eq!(finish_of(&mgr, &plan, 1).await, Ok(()), "{id}");
+        assert!(!may_outlive_a_crash(source, copy), "{id}: a power loss brings the copy back");
+        cell.check(&nodes[1]).await;
+    }
+}
+
+/// The host that got an ephemeral cell was decommissioned, its disk taken for lost: the source keeps
+/// what may be all there is of the cell, however its move is finished.
+#[madsim::test]
+async fn a_copy_outlives_the_decommissioned_host_that_got_its_cell() {
+    use cladefs::cladefsd::control::proto::DecommissionHostRequest;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let target = host_incarnation(&nodes[1]).await;
+    let (plan, cell) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    moved_by(&mgr, &plan, (1, 2)).await;
+    kill_down(nodes[1].id()).await;
+    let request = DecommissionHostRequest { incarnation: target, none_ok: false };
+    let ending = mgr.spawn(async move { connect(1).await.decommission_host(request).await });
+    ending.await.unwrap().unwrap();
+    for asked in ["first", "again"] {
+        let answer = finish_of(&mgr, &plan, 1).await;
+        assert_eq!(answer, Err(Some(cladefs::Errno::ESTALE)), "asked {asked}");
+        assert_eq!(dirs_of(nodes[0].id(), cell.id()).len(), 1, "asked {asked}");
+    }
+}
+
+/// A persistent cell's abort asked of a host whose copy of it an earlier move left writes nothing of
+/// its head, which the cell's writer, on the plan's source, would be fenced by.
+#[madsim::test]
+async fn an_abort_asked_where_an_old_copy_is_fences_no_writer() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peers(3));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let id = CellId { tenant: 0, id: cell };
+    moved_by(&mgr, &placing_idle(0x73, cell, (10, 12)), (1, 2)).await;
+
+    let commit = move |guest: cladefs::cladefsd::guest::Guest| async move {
+        let sequence = guest.next_sequence().await.unwrap();
+        let extent = cladefs::ExtentId { cell, sequence };
+        guest.write(extent, 0, &block_of(31, sequence)).await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        guest
+    };
+    let opening = async move {
+        let guest = guest().await;
+        guest.open_cell(id).await.unwrap();
+        commit(guest).await
+    };
+    let writer = nodes[1].spawn(opening).await.unwrap();
+    let before = head::get(&*bucket, id).await.unwrap().unwrap().swaps;
+    let next = placing_idle(0x74, cell, (12, 14));
+    assert_eq!(abort_of(&mgr, &next, 1).await, Ok(()));
+    let after = head::get(&*bucket, id).await.unwrap().unwrap().swaps;
+    assert_eq!(after, before, "an abort asked elsewhere wrote the head of an open cell");
+    nodes[1].spawn(async move { commit(writer).await.close() }).await.unwrap();
+}
+
+/// A target whose disk fails as it gives up a copy it had marked staged may keep all of it but its
+/// description, the marker too (board 19979). Asked again for the same offer once the disk is back,
+/// it moves the cell to a whole copy: that one, if it could not even take the description away.
+#[madsim::test]
+async fn a_staged_copy_removed_in_part_becomes_no_cell() {
+    use cladefs::cladefsd::migration::TargetFault;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for ephemeral in [true, false, true, false] {
+        let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let offered = mgr.spawn(start(plan)).await.unwrap();
+        loop {
+            arm(&nodes[1], Some(TargetFault::MarkedStaged)).await;
+            let asked = offered.clone();
+            let mut receiving =
+                mgr.spawn(async move { connect(2).await.receive_cell_handover(asked).await });
+            // It is held once it staged a copy, or moves the cell to one staged before.
+            tokio::select! {
+                biased;
+                () = held(&nodes[1], 1) => {}
+                moved = &mut receiving => match moved.unwrap() {
+                    Ok(_) => break,
+                    Err(failed) => {
+                        assert!(failed.message().contains("buggify: failed"), "{failed}");
+                        continue;
+                    }
+                },
+            }
+            host_fs::faults::set(host_fs::faults::Odds { fail: 0.5, reads: 0.0 });
+            arm(&nodes[1], None).await;
+            let failed = receiving.await.unwrap().unwrap_err();
+            host_fs::faults::set(host_fs::faults::Odds::NONE);
+            assert!(failed.message().contains("interrupted as it marked"), "{failed}");
+        }
+        arm(&nodes[1], None).await;
+        written.check(&nodes[1]).await;
+    }
+}
+
+/// A host that made a version of a cell still opens it once the cell was handed over and what it
+/// left there was dropped: it looks for nothing in the directory that is gone (board 19968).
+#[madsim::test]
+async fn a_version_opens_where_its_cell_was_dropped() {
+    use cladefs::cladefsd::control::proto::SyncCellRequest;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let id = CellId { tenant: 0, id: cell };
+    let making = nodes[0].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id).await.unwrap();
+        g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &block_of(99, 1)).await.unwrap();
+        g.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let version = g.make_version().await.unwrap();
+        g.close();
+        version
+    });
+    let version = making.await.unwrap();
+    let request = SyncCellRequest { tenant: 0, cell };
+    let syncing = mgr.spawn(async move { connect(1).await.sync_cell(request).await });
+    syncing.await.unwrap().unwrap();
+    let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+    let moving = HandoverCell {
+        cell,
+        source_token: 10,
+        committed: barrier.committed,
+        writer_epoch: barrier.writer_epoch,
+        target_token: 12,
+        ..Default::default()
+    };
+    let secret = vec![0x61; 32];
+    let plan = CellHandover { tenant: 0, secret, cells: vec![moving] };
+    mgr.spawn(async move {
+        receive_cell(start(plan).await).await.unwrap();
+        connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell }).await.unwrap();
     })
     .await
     .unwrap();
+    // Until the cell is opened where it is now, no host reads a version of it (board 20000).
+    Written::Persistent { cell, sequence }.check(&nodes[1]).await;
+    for node in &nodes {
+        node.spawn(
+            async move { drop(serving().await.open_version_reader(id, version).await.unwrap()) },
+        )
+        .await
+        .unwrap();
+    }
+}
 
+/// A source whose disk can't be read as its daemon starts knows of no offer it made: an abort says
+/// so, rather than that the cells are its own, which a late move may take yet. Once the disk is
+/// back, with no restart, the abort ends the offers, and the late move lands no more.
+#[madsim::test]
+async fn an_abort_waits_for_the_disk_that_has_the_offer() {
+    use cladefs::cladefsd::control::proto::AbortCellHandoverRequest;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (plan, written) = written_plan(&nodes, &mgr, false, FsyncLevel::Ordered).await;
+    let offered = mgr.spawn(start(plan.clone())).await.unwrap();
+    let cells = roots[0].join("cells").join(base32_id::Padded(0).to_string());
     kill_down(nodes[0].id()).await;
-    nodes[1]
-        .spawn(async move {
-            let g = guest().await;
-            g.open_cell(CellId { tenant: 0, id: persistent }).await.unwrap();
-            let got = g
-                .read(cladefs::ExtentId { cell: persistent, sequence: pers_seq }, 0, 4096)
-                .await
-                .unwrap();
-            assert!(got == block_of(77, pers_seq), "persistent disk mismatch after handover");
-            g.close();
+    host_fs::faults::kill_disk(nodes[0].id(), &cells);
+    node_local::start(nodes[0].id());
+    nodes[0] = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
+    let request = AbortCellHandoverRequest { plan: Some(plan) };
+    let abort = || {
+        let request = request.clone();
+        let aborting = async move { connect(1).await.abort_cell_handover(request).await };
+        mgr.spawn(aborting)
+    };
+    let blind = abort().await.unwrap().unwrap_err();
+    assert_eq!(blind.code(), tonic::Code::Internal, "{blind}");
+    host_fs::faults::revive_disk(nodes[0].id(), &cells);
+    abort().await.unwrap().unwrap();
+    let late = mgr.spawn(async move { receive_cell(offered).await });
+    let late = late.await.unwrap().unwrap_err();
+    assert!(
+        late.message().contains("ended before its move"),
+        "an offer taken back was good still: {late}"
+    );
+    written.check(&nodes[0]).await;
+}
 
-            let g = guest().await;
-            assert_eq!(g.open_cell(eph_id).await.unwrap(), ephemeral);
-            let inherited =
-                g.read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, 4096).await.unwrap();
-            assert!(inherited == block_of(99, 1), "ephemeral parent block mismatch");
-            let own =
-                g.read(cladefs::ExtentId { cell: ephemeral, sequence: 1 }, 0, 4096).await.unwrap();
-            assert!(own == block_of(19, 1), "ephemeral own block mismatch");
-            g.close();
+/// The disk with the offer comes back while an abort is under way that didn't find it, and another
+/// call lists the disk: the abort says that it ended nothing, and asked again, it does.
+#[madsim::test]
+async fn an_abort_misses_no_offer_of_a_disk_that_comes_back_beside_it() {
+    use cladefs::cladefsd::{control::proto::AbortCellHandoverRequest, migration::TargetFault};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let cells = roots[0].join("cells").join(base32_id::Padded(0).to_string());
+    let abort = |plan: &CellHandover| {
+        let request = AbortCellHandoverRequest { plan: Some(plan.clone()) };
+        mgr.spawn(async move { connect(1).await.abort_cell_handover(request).await })
+    };
+    let (other, _) = written_plan(&nodes, &mgr, false, FsyncLevel::Ordered).await;
+    let (plan, written) = written_plan(&nodes, &mgr, false, FsyncLevel::Ordered).await;
+    let offered = mgr.spawn(start(plan.clone())).await.unwrap();
+    kill_down(nodes[0].id()).await;
+    host_fs::faults::kill_disk(nodes[0].id(), &cells);
+    node_local::start(nodes[0].id());
+    nodes[0] = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
+    arm(&nodes[0], Some(TargetFault::AbortLooked)).await;
+    let blind = abort(&plan);
+    held(&nodes[0], 1).await;
+    host_fs::faults::revive_disk(nodes[0].id(), &cells);
+    let lists = abort(&other);
+    held(&nodes[0], 2).await;
+    arm(&nodes[0], None).await;
+    lists.await.unwrap().unwrap();
+    let blind = blind.await.unwrap().unwrap_err();
+    assert_eq!(blind.code(), tonic::Code::Internal, "{blind}");
+    abort(&plan).await.unwrap().unwrap();
+    let late = mgr.spawn(async move { receive_cell(offered).await });
+    let late = late.await.unwrap().unwrap_err();
+    assert!(
+        late.message().contains("ended before its move"),
+        "an offer taken back was good still: {late}"
+    );
+    written.check(&nodes[0]).await;
+}
+
+/// A cell that came back to the host it left, which has the directory of its first offer still. That
+/// spent offer hides nothing from an abort: the late one of its own plan says that the cell is here,
+/// and one of the plan that offered it anew finds the offer that stands, and ends it.
+#[madsim::test]
+async fn a_spent_offer_hides_neither_the_cell_nor_its_next_offer() {
+    use cladefs::cladefsd::control::proto::AbortCellHandoverRequest;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for offered_again in [false, true] {
+        let (there, written) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+        let mut back = there.clone();
+        back.secret[0] ^= 1;
+        let HandoverCell { source_incarnation, target_incarnation, .. } = &mut back.cells[0];
+        std::mem::swap(source_incarnation, target_incarnation);
+        let mut again = there.clone();
+        again.secret[0] ^= 2;
+        mgr.spawn(async move {
+            let offered = start(there.clone()).await;
+            receive_cell(offered).await.unwrap();
+            let offered = start_at(2, back).await;
+            receive_cell_at(1, offered).await.unwrap();
+            if offered_again {
+                let offered = start(again.clone()).await;
+                let request = AbortCellHandoverRequest { plan: Some(again) };
+                connect(1).await.abort_cell_handover(request).await.expect("not taken back");
+                let late = receive_cell(offered).await.unwrap_err();
+                assert!(late.message().contains("ended before its move"), "{late}");
+            } else {
+                let request = AbortCellHandoverRequest { plan: Some(there) };
+                let late = connect(1).await.abort_cell_handover(request).await;
+                late.expect("the cell is on its source, and was said to have left");
+            }
         })
         .await
         .unwrap();
+        written.check(&nodes[0]).await;
+    }
+}
+
+/// The cells of a VM move at the same time, a plan each: something else writes one's head with all of
+/// them staged, and it stays while the others move. The abort of each says whether it moved, at every
+/// asking, and each is open to a guest where it is. While its offer stands, the source drops none,
+/// which may be all there is of its last commits. Its manager then has the VM whole on its source,
+/// each that moved brought back by a plan of its own (`docs/operating.md`).
+#[madsim::test]
+async fn cells_that_moved_and_one_that_did_not_are_told_apart() {
+    use cladefs::{Errno, cladefsd::migration::TargetFault};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (here, there) = (host_incarnation(&nodes[0]).await, host_incarnation(&nodes[1]).await);
+    for stays in 0..3 {
+        let mut cells = Vec::new();
+        for ephemeral in [true, false, true] {
+            cells.push(written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Wal).await);
+        }
+        arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
+        let receiving = cells.iter().map(|(plan, _)| {
+            let (plan, mgr) = (plan.clone(), &mgr);
+            async move { received(mgr, &offering(mgr, &plan, 1).await, 2).await }
+        });
+        let meddling = async {
+            held(&nodes[1], cells.len()).await;
+            for (_, cell) in &cells {
+                if matches!(cell, Written::Persistent { .. }) {
+                    let request = DropCellRequest { tenant: 0, cell: cell.id().id };
+                    let dropped =
+                        mgr.spawn(async move { connect(1).await.drop_cell(request).await });
+                    let refused = dropped.await.unwrap().unwrap_err();
+                    assert!(refused.message().contains("EBUSY"), "{refused}");
+                }
+            }
+            let kept = cells[stays].1.id();
+            let found = head::read(&*bucket, kept).await.unwrap().into_held().unwrap().unwrap();
+            head::swap(&*bucket, kept, &found, found.head.clone()).await.unwrap();
+            arm(&nodes[1], None).await;
+        };
+        let (answers, ()) = futures::join!(futures::future::join_all(receiving), meddling);
+        for (i, ((plan, cell), answer)) in cells.iter().zip(answers).enumerate() {
+            let expected = if i == stays {
+                let err = answer.unwrap_err();
+                assert!(err.message().contains("ended before its move"), "{err}");
+                Ok(())
+            } else {
+                answer.unwrap();
+                Err(Some(Errno::EEXIST))
+            };
+            for _ in 0..2 {
+                assert_eq!(abort_of(&mgr, plan, 1).await, expected, "{}", cell.id());
+            }
+            // Host 2 has the backup of what was written on host 1.
+            cell.check_backed_up(&nodes[usize::from(i != stays)], i == stays).await;
+            if i != stays {
+                // Or left, the old directory is beside the one that the cell comes back in.
+                if madsim::rand::random() {
+                    finish_of(&mgr, plan, 1).await.unwrap();
+                }
+                let id = cell.id().id;
+                let back = match cell {
+                    Written::Persistent { .. } => placing_idle(0x67, id, (12, 14)),
+                    Written::Ephemeral { .. } => rehoming(0x66, id, (there, here)),
+                };
+                moved_by(&mgr, &back, (2, 1)).await;
+                cell.check_backed_up(&nodes[0], true).await;
+            }
+        }
+    }
+}
+
+// A VM with a cell of each kind moves, its RAM too, and the host it left drains with nothing left:
+// the persistent cell's last commits, which only that host had, are the target's to upload. So it
+// does if the offer of a cell ended before its move, and the same plan offered it again.
+#[madsim::test]
+async fn a_host_drains_once_a_vm_with_cells_of_both_kinds_has_moved() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (persistent, disk) = written_plan(&nodes, &mgr, false, FsyncLevel::Ordered).await;
+    let (ephemeral, fork) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let memory = u64::MAX - 19;
+    let exported = export_ram(&nodes[0], memory).await;
+    // At the same time, as a manager does.
+    let (first, second) =
+        futures::join!(offering(&mgr, &persistent, 1), offering(&mgr, &ephemeral, 1));
+
+    let found = head::read(&*bucket, disk.id()).await.unwrap().into_held().unwrap().unwrap();
+    head::swap(&*bucket, disk.id(), &found, found.head.clone()).await.unwrap();
+    let ended = received(&mgr, &first, 2).await.unwrap_err();
+    assert!(ended.message().contains("ended before its move"), "{ended}");
+    let first = offering(&mgr, &persistent, 1).await;
+
+    let (first, second, ()) = futures::join!(
+        received(&mgr, &first, 2),
+        received(&mgr, &second, 2),
+        receive_ram(&nodes[1], 1, memory, &exported.1)
+    );
+    first.unwrap();
+    second.unwrap();
+    left((&nodes[0], 1), &mgr, exported, [&persistent, &ephemeral].into_iter()).await;
+    drained_and_gone(&nodes[0]).await;
+    disk.check(&nodes[1]).await;
+    fork.check(&nodes[1]).await;
 }

@@ -85,9 +85,14 @@ const FITRIM: libc::Ioctl = 0xc018_5879_u32 as libc::Ioctl;
 /// Discards all the free space of the filesystem mounted on `mount` (`FITRIM`): the bytes it
 /// discarded.
 pub(crate) fn trim(mount: &str) -> std::io::Result<u64> {
+    trim_range(mount, 0..u64::MAX)
+}
+
+/// As [`trim`], of the free space within `range` of the filesystem's bytes.
+pub(crate) fn trim_range(mount: &str, range: std::ops::Range<u64>) -> std::io::Result<u64> {
     let mnt = fs::File::open(mount)?;
     // struct fstrim_range: start, len, minlen.
-    let mut range = [0u64, u64::MAX, 0];
+    let mut range = [range.start, range.end - range.start, 0];
     // SAFETY: FITRIM of a struct fstrim_range, alive for the call.
     let ret = unsafe { libc::ioctl(mnt.as_raw_fd(), FITRIM, range.as_mut_ptr()) };
     if ret == 0 { Ok(range[1]) } else { Err(std::io::Error::last_os_error()) }
@@ -98,8 +103,8 @@ const FIFREEZE: libc::Ioctl = 0xc004_5877_u32 as libc::Ioctl;
 const FITHAW: libc::Ioctl = 0xc004_5878_u32 as libc::Ioctl;
 
 /// Freezes and thaws the filesystem mounted on `mount`, so that it has freed what it was freeing:
-/// `sync` alone leaves XFS's background inactivation of unlinked inodes (inodegc) queued and ext4's
-/// freed blocks waiting on its journal's commit callback, and a trim skips blocks not yet free.
+/// `sync` alone leaves freed blocks waiting on ext4's journal's commit callback, and a trim skips
+/// blocks not yet free.
 fn quiesce(mount: &str) {
     let mnt = fs::File::open(mount).unwrap();
     for (request, name) in [(FIFREEZE, "FIFREEZE"), (FITHAW, "FITHAW")] {
@@ -251,23 +256,11 @@ impl DaxOracleClient {
     /// discard tells the host the block is free: it maps zeros there, so the oracle checks the
     /// blocks in use alone (board 17482).
     pub fn verify_settled(&mut self, label: &str, mounts: &[&str]) {
-        self.settle_and_verify(label, mounts, true);
-    }
-
-    /// [`Self::verify_settled`] of a filesystem that has freed no block since the disk was new, so
-    /// that none holds such stores: its free space isn't discarded.
-    pub fn verify_nothing_freed(&mut self, label: &str, mount: &str) {
-        self.settle_and_verify(label, &[mount], false);
-    }
-
-    fn settle_and_verify(&mut self, label: &str, mounts: &[&str], discard: bool) {
         // SAFETY: a plain system call.
         unsafe { libc::sync() };
         for mount in mounts {
             quiesce(mount);
-            if discard {
-                trim(mount).unwrap_or_else(|err| panic!("FITRIM {mount}: {err}"));
-            }
+            trim(mount).unwrap_or_else(|err| panic!("FITRIM {mount}: {err}"));
             let target = CString::new(*mount).unwrap();
             // SAFETY: a NUL-terminated C string alive for the call.
             let ret = unsafe { libc::umount(target.as_ptr()) };

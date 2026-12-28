@@ -8,7 +8,7 @@
 //! which never migrates, can't drift between them.
 //!
 //! In disk mode (`VIRTIO_EXTENT_F_DISK`), the guest Linux `virtio_extent` driver presents the
-//! cell's `BlockDevice` as a DAX-capable block device (`/dev/vextN`) for XFS or ext4, reading
+//! cell's `BlockDevice` as a DAX-capable block device (`/dev/vextN`) for ext4, reading
 //! shared sealed extents straight from the DAX window and flushing dirty runs via `COMMIT_DIRTY`.
 //! cladefs's extent daemon, which the device connects to, keeps the cell's extents in a local
 //! extent store backed by object storage and maps sealed pages from its extent cache, shared across

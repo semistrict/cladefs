@@ -12,6 +12,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 pub(crate) fn isolated_test_dir() -> tempfile::TempDir {
@@ -38,9 +39,23 @@ pub(crate) fn host() {
 
 /// A daemon serving one connection, on a thread, and its client, of the cell at `path`.
 fn connect(path: &Path, capacity: u64) -> (CellClient, JoinHandle<()>) {
+    try_connect(path, capacity).unwrap()
+}
+
+/// [`connect`], or why the daemon didn't open the cell.
+fn try_connect(
+    path: &Path,
+    capacity: u64,
+) -> Result<(CellClient, JoinHandle<()>), cladefs_core::Error> {
     let (stream, server) = UnixStream::pair().unwrap();
     let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
-    (CellClient::over(stream, path, Opening::Create(capacity, Kind::Disk)).unwrap(), served)
+    match CellClient::over(stream, path, Opening::Create(capacity, Kind::Disk)) {
+        Ok(client) => Ok((client, served)),
+        Err(err) => {
+            served.join().unwrap();
+            Err(err.into())
+        }
+    }
 }
 
 /// A commit can arrive partway through a turn or after many idle turns. Drive the
@@ -265,6 +280,55 @@ fn unclaimed_memory_listener_releases_its_cell() {
     });
 }
 
+/// Board 20058. A call about the versions of a cell that a VM has open does nothing once its caller
+/// gave up, though it has nothing left to wait for: the caller asked for other things since, and was
+/// told they were done.
+#[test]
+fn a_version_call_whose_caller_gave_up_changes_nothing() {
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let path = host_fs::canonicalize(dir.path()).unwrap().join("cell");
+    let (client, served) = connect(&path, 1 << 24);
+    let extent = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, extent, 0, &pattern(3, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    let told = control(crate::cells::make_version(daemon, path.clone(), None)).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let given_up = |call: futures::future::BoxFuture<'static, Result<(), Errno>>| {
+        let done = runtime.block_on(async {
+            let (gone, begin) = tokio::sync::oneshot::channel();
+            let (done, ended) = tokio::sync::oneshot::channel();
+            drop(cladefs_core::caller::detached(async move {
+                begin.await.unwrap();
+                done.send(call.await).unwrap();
+            }));
+            gone.send(()).unwrap();
+            ended.await.unwrap()
+        });
+        assert_eq!(done, Err(Errno::ECONNABORTED));
+        let versions = control(crate::cells::versions(daemon, path.clone())).unwrap();
+        let versions: Vec<_> = versions.iter().map(|v| (v.id, v.shared)).collect();
+        assert_eq!(versions, [(told, false)]);
+    };
+    let of = path.clone();
+    given_up(Box::pin(async move {
+        let made = crate::cells::make_version(daemon, of, Some(1)).await;
+        made.map(drop).map_err(|err| err.errno)
+    }));
+    let of = path.clone();
+    given_up(Box::pin(async move {
+        crate::cells::share_version(daemon, of, told, true).await.map_err(|err| err.errno)
+    }));
+    let of = path.clone();
+    given_up(Box::pin(async move {
+        crate::cells::drop_versions(daemon, of, [told].into()).await.map_err(|err| err.errno)
+    }));
+    drop(client);
+    served.join().unwrap();
+}
+
 /// Board 17167. Disconnect after sizing fails and another request has
 /// claimed the child. Even a rollback that must wait has to finish.
 #[test]
@@ -282,10 +346,16 @@ fn disconnected_failed_local_fork_retires_child() {
     served.join().unwrap();
     let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
     control(crate::cells::sync(daemon, base)).unwrap();
-    // After its parent's cell, which is on none of its disks.
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let children = control(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
+    // Only now: a daemon that has one opens no cell by a path of its client's, as `base` was.
+    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
+        daemon.host.bucket_host(),
+        &[root.join("disk")],
+    ))
+    .unwrap();
+    let disk = pool.pick_disk().unwrap();
+    let children =
+        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
+    assert!(daemon.disk_pool.set(Arc::new(pool)).is_ok(), "a pool that this test didn't make");
     let (retiring, started) = std::sync::mpsc::channel();
     fail::cfg_callback("cladefsd::clearing_untold", move || {
         retiring.send(()).unwrap();
@@ -1032,6 +1102,10 @@ mod stream;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod f_disk;
 
+/// A VM's memory saved again and again, as a snapshot or a live move does.
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod persist;
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 
@@ -1333,7 +1407,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
 /// Board 17375: an export that fails by itself (its helper exits, its guest stops answering) is
 /// torn down at once, with no `Serve*` or `Stop*` asked for: its slot goes, from the count as
 /// from `List*Exports`, and its VM socket and version pin are released. The next `Serve*` starts
-/// it afresh.
+/// it afresh. One that fails only as a drain stops it fails the drain.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_export_releases_its_slot_socket_and_version() {
@@ -1395,7 +1469,17 @@ fn a_failed_export_releases_its_slot_socket_and_version() {
         assert!(listed());
         export::stop(daemon, key, false).await.unwrap();
         assert!(!daemon.exports.holds(key));
+
+        // One whose teardown fails as the daemon drains, its disk's last commit perhaps with it,
+        // fails the drain, though nothing of it is left by then.
+        export::serve(daemon, key, true, listen()).await.unwrap();
+        backend.unclean.store(true, Ordering::Release);
     });
+    let within = std::time::Duration::from_secs(60);
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, within));
+    assert_eq!(export::count(daemon), 0);
+    let left = crate::drain::Left { exports: 1, ..Default::default() };
+    assert_eq!(drained, Err(left));
 }
 
 #[test]

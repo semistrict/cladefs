@@ -64,13 +64,19 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    A taker reads on from where S3's log ends, and refuses a gap.
    So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
    Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
-7. `B1` holds no more of a cell than any taker reads off it, the **recovery limit** (256 MiB of `B1`'s files, `MAX_RECOVERY_BYTES`), or a host might not be able to take the cell, and what `B1` acknowledged would be lost with `W` (`bounded_backlog`).
-   Only takers of a build before 2026-12-25 have such a limit, as they held all they read in memory; later ones read any amount (section 5).
-   So the limit can be raised once no host of those builds may take a cell, to what `B1`'s disk and the time a takeover may take allow.
+7. `B1` holds no more of a cell than the **recovery limit** (`RecoveryLimit`), in bytes of `B1`'s files: 1 GiB once the bucket is at storage 14, 256 MiB before (`bounded_backlog`).
+   Takers of a build before 2026-12-25 refuse more than 256 MiB, as they held all they read in memory, and what `B1` acknowledged would be lost with `W`.
+   None of those builds reads storage 14, so none may take a cell of a bucket at it, and later ones read any amount (section 5).
+   What is left to bound is what one cell takes of `B1`'s disk, which `B1`'s own cells share, and how long a takeover takes.
+   Each end goes by the storage version it last read of the bucket, and `B1` may be behind: a record that `W` sends past what `B1` still allows is refused, and `W` falls back to S3 (section 4).
    `W` counts each record against it from before it is sent until the `Trim` of its segment is on the stream, after which `B1` drops the segment before it reads anything sent later.
    A record past the limit waits, its upload and that of all before it urged, until a `Trim` makes room for it or S3 has it.
-   So a cell committing faster than its bucket takes segments slows to the bucket's speed once 256 MiB ahead of it, and a commit larger than the limit is S3's alone.
+   So a cell committing faster than its bucket takes segments slows to the bucket's speed once that far ahead of it, and a commit larger than the limit is S3's alone.
    `B1` refuses a record past the limit too, for a writer of an older build, which counts nothing and then falls back to S3 (section 4).
+   However little `W` is ahead, `B1` also refuses a record that would leave its disk less than its `headroom`, and a new replica on a disk within a quarter more of it.
+   That much is `B1`'s own cells' to slow down in as their disk fills: were it a neighbour's backlog, their guests' writes would fail with `ENOSPC`, where `W` can wait for S3.
+   And `B1` refuses a record while the part cache, evicted to make way for the records, is still more than an eighth of the `headroom` past the room left for it: a cell's own write is refused from a quarter on, and so has the rest, however slow the eviction.
+   Refused, `W` falls back to S3 (section 4), which frees what `B1` held for it, and then attaches a peer that has room, if there is one.
 8. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
 
 ### 2. Controlled Backup Shutdown (Zero-Pause Make-Before-Break Handoff)
@@ -131,10 +137,12 @@ A take whose `B1` is there but can't give what it holds is refused with what `B1
 A `W` whose record `B1` refused isn't dead: `B1` answers nothing more on its stream, but reads on, its `Trim`s and `Drop` included, and takes `W` for lost only once the stream itself ends.
 `W` may have opened another stream to `B1` in the same epoch by then: the last one opened alone appends to the replica, trims it, drops it or leaves it lost, whatever the earlier ones still say.
 If `W` dies and no host takes the cell, `B1` holds the only copy of its tail.
-So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough that it doesn't fence a live `W` paused for a live migration or reopening (2 s once `B1` is itself draining), then checks `<C>head`:
+So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough that it doesn't fence a live `W` paused for a live migration or reopening (2 s once `B1` is itself draining), then checks `<C>head`.
+It knows its own replica there by the epoch and the incarnation alone, never by the address: `W` dialled `B1` by the name its peer list gave, which needn't be the one `B1` is configured with.
 - If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files, unless `W` opened another stream to it meanwhile.
+  It does so for a fenced replica too (`sweep_fenced`): the `T` that fenced it sends its `Drop` once, which is lost if `T` dies first or `B1` is out of reach.
 - If it does, but `head.epoch` is past `E` or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
-  `B1` keeps the replica and leaves the head alone.
+  `B1` keeps the replica (`sweep_checks_head`), leaves the head alone, and looks again.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
   Its take is conditional on the head still naming `(E, B1, I1)` at epoch `E`, so that it never fences a writer that took the cell since.
 

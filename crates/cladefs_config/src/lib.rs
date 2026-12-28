@@ -226,7 +226,7 @@ pub struct BucketConfig {
     #[serde(default)]
     pub url: Option<String>,
     /// Maximum bytes of in-flight upload buffers across all open cells (by default a 32nd of the
-    /// host's memory, 512 MiB to 4 GiB).
+    /// memory the daemon may have, 512 MiB to 4 GiB, but no more than that memory).
     #[serde(default)]
     pub upload_memory: Option<ByteSize>,
     /// Optional default upload interval in seconds for durable commits.
@@ -323,18 +323,20 @@ pub struct KmsConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryConfig {
-    /// Fixed memory limit in bytes; when omitted, the memory governor sizes dynamically.
+    /// The most the daemon's caches may hold, whatever memory the host has free, in whole MiB: the
+    /// memory governor gives them less as the host runs short (default: all of the host's memory).
     #[serde(default)]
     pub bytes: Option<ByteSize>,
     /// Free memory headroom left for VMs and host (`default: max(host/16, 1GiB)`).
     #[serde(default)]
     pub headroom: Option<ByteSize>,
     /// Minimum memory floor kept by the governor before declaring the host full (default:
-    /// `limit / 8`).
+    /// an eighth of what the host and the daemon's cgroups let it have, or `bytes` if less).
     #[serde(default)]
     pub floor: Option<ByteSize>,
-    /// Allow proactive VM `memory.reclaim` without `CAP_DAC_OVERRIDE` when VM cgroups are
-    /// delegated to `cladefsd`'s user.
+    /// Whether the lowest cgroup over the daemon and its VMs, and each VM's, is delegated to
+    /// `cladefsd`'s user, who may then write their `memory.reclaim`, as shared reclaim does, without
+    /// `CAP_DAC_OVERRIDE`.
     #[serde(default)]
     pub vm_cgroup_delegated: Option<bool>,
     /// Per-VM clean private DAX page target (bytes) when reclaiming under host or VM-cgroup memory

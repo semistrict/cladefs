@@ -158,8 +158,8 @@ impl Config {
         self
     }
 
-    /// The memory the daemon's pages and caches may hold, all told: its one budget. Unset, the
-    /// daemon's governor sizes it from the host's memory as that changes.
+    /// The most memory the daemon's pages and caches may hold, all told, in whole MiB: its governor
+    /// gives them less as the host runs short. Unset, all of the host's memory.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.inner.memory.bytes = Some(cladefs_config::ByteSize(bytes));
         self
@@ -343,8 +343,7 @@ impl Daemon {
     }
 
     /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
-    /// managed `F_DISK` `block_device::BlockDevice` cell formatted as `options.fs` (XFS, ext4, or
-    /// raw).
+    /// managed `F_DISK` `block_device::BlockDevice` cell formatted as `options.fs` (ext4 or raw).
     pub async fn import_disk(
         &self,
         tenant: u64,

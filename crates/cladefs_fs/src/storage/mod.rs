@@ -15,7 +15,7 @@ pub use cladefs_core::collect;
 mod device;
 
 use cladefs_core::error::{Error, Result};
-use cladefs_core::host_cell::{self, Opened};
+use cladefs_core::host_cell::{self, CellOf, Opened};
 use cladefs_core::open_cell::{OpenCell, Opening, release};
 pub use device::{OpenCellDevice, VersionDevice};
 use extent_device::DeviceHolder;
@@ -142,7 +142,7 @@ impl Storage {
         Self::make_on(
             host,
             path.as_ref(),
-            (size, host_cell::CellOf::New(0)),
+            (size, CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT)),
             bucket_cell::cell::Kind::Sqlite,
             true,
             keeping,
@@ -155,16 +155,17 @@ impl Storage {
     pub async fn create_disk(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
         let host = cladefs_core::Host::process();
         let keeping = Self::keeping_on(host)?;
-        let new = (size, host_cell::CellOf::New(0));
-        Self::make_on(host, path.as_ref(), new, bucket_cell::cell::Kind::Disk, true, keeping).await
+        let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
+        let kind = bucket_cell::cell::Kind::Disk;
+        Self::make_on(host, path.as_ref(), (size, of), kind, true, keeping).await
     }
 
-    /// cladefs: a new unmade cell of `kind` at `path` on `host` of `size` bytes, the new cell
-    /// `of` says, kept as `keeping` says (board 11222).
+    /// cladefs: a new unmade cell of `kind` at `path` on `host` of `size` bytes, the new cell `of`
+    /// says, kept as `keeping` says (board 11222).
     pub async fn create_unmade_kind_keeping_on(
         host: &Arc<cladefs_core::Host>,
         path: impl AsRef<Path>,
-        (size, of): (u64, host_cell::CellOf),
+        (size, of): (u64, CellOf),
         kind: bucket_cell::cell::Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<Self, Error> {
@@ -172,11 +173,11 @@ impl Storage {
     }
 
     /// cladefs: a new unmade standalone (parentless) host-local ephemeral cell of `kind` at `path`
-    /// on `host` of `size` bytes, the new cell `of` says, writing nothing to the bucket.
+    /// on `host` of `size` bytes, the new cell `of` says, uploading nothing to the bucket.
     pub async fn create_unmade_ephemeral_kind_keeping_on(
         host: &Arc<cladefs_core::Host>,
         path: impl AsRef<Path>,
-        (size, of): (u64, host_cell::CellOf),
+        (size, of): (u64, CellOf),
         kind: bucket_cell::cell::Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<Self, Error> {
@@ -231,11 +232,12 @@ impl Storage {
         Self::is_unmade_on(cladefs_core::Host::process(), path)
     }
 
-    /// A new image at `path` on `host`, the new cell `of` says, of `kind`, whole if `whole`.
+    /// A new image at `path` on `host`, the new cell `of` says, of `kind`, whole if
+    /// `whole`.
     pub(super) async fn make_on(
         host: &Arc<cladefs_core::Host>,
         path: &Path,
-        (size, of): (u64, host_cell::CellOf),
+        (size, of): (u64, CellOf),
         kind: bucket_cell::cell::Kind,
         whole: bool,
         keeping: local_cell::upload::Options,

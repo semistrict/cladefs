@@ -56,12 +56,14 @@ cladefs_rust_test(
 _SPECS = [
     "placed-parts",
     "fdisk-reclaim",
-    "host-migration",
+    "cell-handover",
     "part-slabs",
     "dax-revocation",
     "peer-wal",
     "reader-pins",
     "ephemeral",
+    "handover",
+    "vm-move",
     "bucket",
 ]
 
@@ -76,9 +78,9 @@ _SPECS = [
         },
         local = True,
         tags = ["manual", "spec_models"] + (
-            ["exclusive"] if spec in ["bucket", "ephemeral", "part-slabs", "reader-pins"] else []
+            ["exclusive"] if spec in ["bucket", "ephemeral", "handover", "part-slabs", "reader-pins"] else []
         ),
-        timeout = "eternal" if spec == "bucket" else ("long" if spec in ["ephemeral", "part-slabs"] else "moderate"),
+        timeout = "eternal" if spec == "bucket" else ("long" if spec in ["ephemeral", "handover", "part-slabs"] else "moderate"),
     )
     for spec in _SPECS
 ]

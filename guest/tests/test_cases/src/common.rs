@@ -47,18 +47,6 @@ pub fn cladefs_guest_should_run() -> ShouldRun {
     ShouldRun::Yes
 }
 
-/// cladefs: whether a test of Fxfs under the guest kernel's fault injection runs: on the debug
-/// kernel alone, CLADEFS_GUEST_KERNEL_BUILD=debug, whose fault injection it uses (failslab,
-/// fail_page_alloc), and where [`cladefs_guest_should_run`]'s do.
-pub fn fault_injection_should_run() -> ShouldRun {
-    if std::env::var("CLADEFS_GUEST_KERNEL_BUILD").as_deref() != Ok("debug") {
-        return ShouldRun::No(
-            "fault injection is the debug kernel's: CLADEFS_GUEST_KERNEL_BUILD=debug",
-        );
-    }
-    cladefs_guest_should_run()
-}
-
 /// cladefs: how many times slower than a release one the guest kernel is, by its kind,
 /// CLADEFS_GUEST_KERNEL_BUILD's (a release one if
 /// unset): what a test's time limits scale by (TASK-168). The debug kernel's measured: its checks
@@ -68,11 +56,11 @@ pub fn fault_injection_should_run() -> ShouldRun {
 pub fn guest_kernel_slowness() -> anyhow::Result<f64> {
     match std::env::var("CLADEFS_GUEST_KERNEL_BUILD").unwrap_or_default().as_str() {
         "" | "release" => Ok(1.0),
-        "debug" | "rust-checks" | "coverage" | "xfs-debug" | "ext4-debug" => Ok(1.5),
+        "debug" | "rust-checks" | "coverage" | "ext4-debug" => Ok(1.5),
         "kasan" => Ok(4.0),
         kind => anyhow::bail!(
-            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, ext4-debug, coverage or \
-             rust-checks, not {kind:?}"
+            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, ext4-debug, coverage or rust-checks, \
+             not {kind:?}"
         ),
     }
 }
@@ -99,9 +87,17 @@ pub fn say_daemon_stats(test_setup: &TestSetup, name: &str) {
 /// cladefs: the `daemon:` line of a daemon's stats file at `path`, its fields by name: what
 /// fxfs-guest-shared-disk and fxfs-guest-sandboxes report and check of their daemons' writes.
 pub fn daemon_stats(path: &Path) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+    stats_line(path, "daemon")
+}
+
+/// cladefs: the line of a daemon's stats file at `path` that `about:` begins, its fields by name.
+pub fn stats_line(
+    path: &Path,
+    about: &str,
+) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
     let kept = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let line = kept.lines().find_map(|line| line.strip_prefix("daemon: "));
-    Ok((line.context("no daemon line")?.split(' '))
+    let line = kept.lines().find_map(|line| line.strip_prefix(about)?.strip_prefix(": "));
+    Ok((line.with_context(|| format!("{}: no {about} line", path.display()))?.split(' '))
         .filter_map(|field| {
             let (name, value) = field.split_once('=')?;
             Some((name.to_owned(), value.parse().ok()?))
@@ -450,12 +446,11 @@ fn mem_total(meminfo: &str) -> anyhow::Result<u64> {
 
 /// An extent daemon of the test's own, CLADEFSD_BIN, serving at `socket`, and its control API
 /// beside it ([`control`]), once this returns, with `env` in its environment. Its memory is
-/// `memory` bytes, fixed, if given: a case that tests the daemon at a known size passes one, and
-/// says why. Otherwise it is CLADEFSD_MEMORY's, `env`'s or this process's, if set (an A/B's fixed
-/// side, scripts/test-e2e.sh); otherwise governed, as production's daemon is (no MEMORY_BYTES:
-/// `cladefsd::governor`, board 14529), and on a host that can't run governed the daemon refuses
-/// to start, saying why (`cladefsd --doctor`), and so does the case: no case quietly tests another
-/// mode than production's. It logs to `<name>.log` in the test's directory.
+/// governed, as production's daemon's is (`cladefsd::governor`, board 14529), and at most `memory`
+/// bytes if given: a case that tests the daemon at a known size passes one, and says why. Otherwise
+/// at most CLADEFSD_MEMORY's, `env`'s or this process's, if set (an A/B's sides alike,
+/// scripts/test-e2e.sh). On a host that can't run its governor the daemon refuses to start, saying
+/// why (`cladefsd --doctor`), and so does the case. It logs to `<name>.log` in the test's directory.
 /// cladefs: it keeps what its cells read from their bucket in a part cache of its own,
 /// `<name>-cache` in the test's directory, as production's daemon keeps it on the host's disk
 /// (`CLADEFSD_PART_CACHE`, doc-7), unless `env` or this process says otherwise, empty for none: one
@@ -470,7 +465,7 @@ pub fn spawn_daemon(
     env: &[(&str, &std::ffi::OsStr)],
     memory: Option<u64>,
 ) -> anyhow::Result<std::process::Child> {
-    spawn(test_setup, socket, name, env, memory.map_or(Memory::Production, Memory::Fixed))
+    spawn(test_setup, socket, name, env, memory.map_or(Memory::Production, Memory::AtMost))
 }
 
 /// cladefs: as [`spawn_daemon`], a daemon standing for one host of several a case runs on one
@@ -478,8 +473,8 @@ pub fn spawn_daemon(
 /// of its own of that `memory.max` ([`crate::cgroups`]), as a production host's daemon governed
 /// under its service's `MemoryMax` sizes itself to it (`governor::limit`), rather than take the
 /// machine's free memory as its own, as each of several would (board 14529). CLADEFSD_MEMORY, if
-/// set, fixes it as it fixes every daemon of a run (an A/B's fixed side). On macOS, which has no
-/// cgroups, its memory is the host's, fixed: no Mac host stands for a production one.
+/// set, caps it as it caps every daemon of a run. On macOS, which has no cgroups, the host's memory
+/// is the most it may hold: no Mac host stands for a production one.
 pub fn spawn_host_daemon(
     test_setup: &TestSetup,
     socket: &Path,
@@ -488,6 +483,19 @@ pub fn spawn_host_daemon(
     host_memory: u64,
 ) -> anyhow::Result<std::process::Child> {
     spawn(test_setup, socket, name, env, Memory::Host(host_memory))
+}
+
+/// cladefs: as [`spawn_daemon`], governed whatever the run's others are, in the cgroup `cgroup`: for
+/// a case about the governor.
+#[cfg(target_os = "linux")]
+pub fn spawn_governed_daemon(
+    test_setup: &TestSetup,
+    socket: &Path,
+    name: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+    cgroup: crate::cgroups::Cgroup,
+) -> anyhow::Result<std::process::Child> {
+    spawn(test_setup, socket, name, env, Memory::Governed(cgroup))
 }
 
 /// cladefs: a daemon a case spawned ([`spawn_daemon`]), which the case stops: killed, reaped and
@@ -540,11 +548,14 @@ impl Drop for ManagedDaemon<'_> {
 
 /// What a test's daemon's memory is ([`spawn_daemon`]).
 enum Memory {
-    /// As production's: governed, unless CLADEFSD_MEMORY fixes it.
+    /// Governed, in this cgroup, whatever CLADEFSD_MEMORY says.
+    #[cfg(target_os = "linux")]
+    Governed(crate::cgroups::Cgroup),
+    /// As production's, or at most CLADEFSD_MEMORY, if set.
     Production,
-    /// Fixed, at so many bytes, whatever CLADEFSD_MEMORY says.
-    Fixed(u64),
-    /// Governed within a host's memory of so many bytes, unless CLADEFSD_MEMORY fixes it.
+    /// At most so many bytes, whatever CLADEFSD_MEMORY says.
+    AtMost(u64),
+    /// Within a host's memory of so many bytes, and at most CLADEFSD_MEMORY, if set.
     Host(u64),
 }
 
@@ -735,9 +746,11 @@ fn spawn(
     }
 
     let mut command = std::process::Command::new(bin);
-    let fixed_by_run = || lookup_nonempty("CLADEFSD_MEMORY");
-    match (memory, fixed_by_run()) {
-        (Memory::Fixed(bytes), _) => {
+    let most_of_run = || lookup_nonempty("CLADEFSD_MEMORY");
+    match (memory, most_of_run()) {
+        #[cfg(target_os = "linux")]
+        (Memory::Governed(cgroup), _) => cgroup.enter_on_exec(&mut command),
+        (Memory::AtMost(bytes), _) => {
             cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }
         (Memory::Production, Some(raw)) => {
@@ -749,7 +762,7 @@ fn spawn(
         }
         (Memory::Production, None) => {}
         // On Linux, always apply the simulated host's cgroup memory cap for `Memory::Host(bytes)`,
-        // even when `CLADEFSD_MEMORY` fixes the daemon's slab cache size (review 884 #5196).
+        // even when `CLADEFSD_MEMORY` caps the daemon's memory (review 884 #5196).
         #[cfg(target_os = "linux")]
         (Memory::Host(bytes), maybe_raw) => {
             if let Some(raw) = maybe_raw {
@@ -886,22 +899,6 @@ pub fn control(socket: &Path) -> Result<cladefs::testing::Control, cladefs::Erro
 /// The managed disk root [`spawn_daemon`] creates for daemon `name` under `dir`.
 pub fn disk_root_for(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}-disk0"))
-}
-
-/// The first managed disk root configured for the run's shared extent daemon (`CLADEFSD_ROOTS`).
-pub fn shared_disk_root() -> anyhow::Result<PathBuf> {
-    let raw = std::env::var_os("CLADEFSD_ROOTS").context("CLADEFSD_ROOTS not set")?;
-    std::env::split_paths(&raw)
-        .find(|p| !p.as_os_str().is_empty())
-        .context("CLADEFSD_ROOTS is empty")
-}
-
-/// The canonical on-disk directory a managed disk rooted at `disk_root` holds for `cell`.
-pub fn cell_disk_path(disk_root: &Path, cell: cladefs::CellId) -> PathBuf {
-    disk_root
-        .join("cells")
-        .join(base32_id::Padded(cell.tenant).to_string())
-        .join(base32_id::Padded(cell.id).to_string())
 }
 
 /// cladefs: what a VM's memory backend persisted (board 14698): the memory cell, and the version
@@ -1129,43 +1126,6 @@ pub fn create_ephemeral_disk_cell(
     Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
 }
 
-/// Creates a new disk cell of `capacity` bytes on the shared `CLADEFSD` daemon, saves its cell ID
-/// under `dir/<name>.cell`, and returns `(cell_id, canonical_on_disk_path)`.
-pub fn create_shared_cell(
-    dir: &Path,
-    name: &str,
-    capacity: u64,
-) -> anyhow::Result<(cladefs::CellId, PathBuf)> {
-    let cladefsd = PathBuf::from(std::env::var_os("CLADEFSD").context("CLADEFSD not set")?);
-    let cell = create_cell(&cladefsd, capacity)?;
-    save_cell_id(dir, name, cell)?;
-    let path = cell_disk_path(&shared_disk_root()?, cell);
-    Ok((cell, path))
-}
-
-/// Persists `cell` under `dir/<name>.cell` so `Test::check` can locate the cell on disk.
-pub fn save_cell_id(dir: &Path, name: &str, cell: cladefs::CellId) -> anyhow::Result<()> {
-    fs::write(dir.join(format!("{name}.cell")), cell.to_string())
-        .with_context(|| format!("writing {name}.cell"))
-}
-
-/// Reads a cell ID previously persisted by [`save_cell_id`].
-pub fn load_cell_id(dir: &Path, name: &str) -> anyhow::Result<cladefs::CellId> {
-    let path = dir.join(format!("{name}.cell"));
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    text.trim().parse().map_err(|err: String| anyhow::anyhow!("{}: {err}", path.display()))
-}
-
-/// Locates the canonical on-disk path for a cell previously persisted via [`save_cell_id`] on the
-/// run's shared `CLADEFSD` daemon, once the daemon has closed it ([`wait_closed`]): for a check to
-/// read it, its VM process gone.
-pub fn shared_cell_path(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let cell = load_cell_id(dir, name)?;
-    let cladefsd = PathBuf::from(std::env::var_os("CLADEFSD").context("CLADEFSD not set")?);
-    wait_closed(&cladefsd, cell)?;
-    Ok(cell_disk_path(&shared_disk_root()?, cell))
-}
-
 /// cladefs: waits for the daemon at `cladefsd` to have closed `cell`, which a VM process had open,
 /// as StatCell says: a cell its VM process let go of closes on the daemon's time, its commits,
 /// returned to the guest once ordered, made durable as it closes, which takes seconds on a slow
@@ -1187,36 +1147,6 @@ pub fn wait_closed(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()>
         anyhow::ensure!(Instant::now() < deadline, "the daemon still has cell {cell} open");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// Copies the extent store at `from` to `to`, as [`copy_dir`] does, its directory taken in this
-/// process: once no other process has it open, which the caller waits for ([`shared_cell_path`]).
-/// Copied while the daemon held it, an upload's marker's `.new` file was renamed away between
-/// listing it and copying it (TASK-129).
-pub fn copy_cell_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
-    use local_cell::Dir;
-    let dir =
-        local_cell::HostDir::new(from).with_context(|| format!("opening {}", from.display()))?;
-    dir.take().with_context(|| format!("taking {}", from.display()))?;
-    let copied = copy_dir(from, to);
-    dir.let_go();
-    copied
-}
-
-/// Copies the directory `from` to `to`, which must not exist, with everything in it.
-pub fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
-    create_dir(to).with_context(|| format!("creating {}", to.display()))?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target)
-                .with_context(|| format!("copying {}", entry.path().display()))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

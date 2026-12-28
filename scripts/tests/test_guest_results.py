@@ -46,7 +46,7 @@ def outcome(case, repeat, outcome_, failed_checks=(), reason=None, kernel_report
     return {"case": case, "repeat": repeat, "repeats": 3, "outcome": outcome_, "reason": reason,
             "failed_checks": list(failed_checks), "kernel_reports": list(kernel_reports),
             "took_secs": 1.5, "limit_secs": 15, "commit": "abc123",
-            "replay": f"CLADEFS_E2E_TEST={case} scripts/test-host.sh", "knobs": KNOBS}
+            "replay": f"scripts/test-e2e.sh {case}", "knobs": KNOBS}
 
 
 class GuestResults(unittest.TestCase):
@@ -93,12 +93,12 @@ class GuestResults(unittest.TestCase):
         self.assertEqual(summary["cases"][1], {
             "case": "fxfs-guest-checks-dax", "outcome": "fail", "repeat": 2, "repeats_passed": 1,
             "failed_checks": ["sparse", "acls"], "reason": "seed 7: …",
-            "replay": "CLADEFS_E2E_TEST=fxfs-guest-checks-dax scripts/test-host.sh",
+            "replay": "scripts/test-e2e.sh fxfs-guest-checks-dax",
             "kernel_reports": [KASAN], "daemons": []})
         self.assertEqual(guest_results.report(summary), [
             "fxfs-guest-dax: passed 3 repeats",
             "fxfs-guest-checks-dax: failed in repeat 2 of 3, checks sparse, acls",
-            "  replay: CLADEFS_E2E_TEST=fxfs-guest-checks-dax scripts/test-host.sh",
+            "  replay: scripts/test-e2e.sh fxfs-guest-checks-dax",
             "  console.txt: BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2",
             "fxfs-guest-crash-dax: stopped after repeat 1 of 3, which passed",
             "extent-guest: not run",

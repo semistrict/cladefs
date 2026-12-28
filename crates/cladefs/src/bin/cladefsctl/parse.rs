@@ -174,7 +174,7 @@ fn usage() -> anyhow::Error {
      CAPACITY TENANT/CELL [TOKEN] | \
      cladefsctl place TENANT/CELL TOKEN | \
      cladefsctl sync TENANT/CELL | \
-     cladefsctl import [--fs ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
+     cladefsctl import [--fs ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
      cladefsctl fork [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
      cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
@@ -211,6 +211,7 @@ fn usage() -> anyhow::Error {
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl ratchet URL [--storage N] | \
+     cladefsctl sweep-storage URL [--dry-run] [--json] | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl --version; \
      without a daemon, bucket administration and mounts alone; \
      global flags: [--config PATH] [--socket PATH] [--timeout SECONDS]"
@@ -465,6 +466,13 @@ pub(super) enum Command {
         url: String,
         storage: u32,
     },
+    /// cladefs: converts a bucket from the storage version before this build's, which no host of
+    /// this build opens (doc-28).
+    SweepStorage {
+        url: String,
+        dry_run: bool,
+        json: bool,
+    },
     DeclareWalLost {
         url: String,
         id: [u8; 16],
@@ -579,11 +587,8 @@ impl Command {
                         ["--fs", given, ref tail @ ..] => {
                             filesystem = match given {
                                 "ext4" => ImportFilesystem::Ext4,
-                                "xfs" => ImportFilesystem::Xfs,
                                 "raw" => ImportFilesystem::Raw,
-                                _ => {
-                                    bail!("unknown --fs {given:?} (expected ext4, xfs, or raw)")
-                                }
+                                _ => bail!("unknown --fs {given:?} (expected ext4 or raw)"),
                             };
                             tail
                         }
@@ -797,6 +802,17 @@ impl Command {
                     .parse()
                     .with_context(|| format!("--storage takes a version, not {storage:?}"))?,
             },
+            ["sweep-storage", url, ref flags @ ..] => {
+                let (mut dry_run, mut json) = (false, false);
+                for &flag in flags {
+                    match flag {
+                        "--dry-run" => dry_run = true,
+                        "--json" => json = true,
+                        _ => bail!(usage()),
+                    }
+                }
+                Self::SweepStorage { url: url.to_owned(), dry_run, json }
+            }
             _ => bail!(usage()),
         })
     }

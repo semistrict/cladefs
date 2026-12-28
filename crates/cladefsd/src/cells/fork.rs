@@ -249,7 +249,7 @@ pub(crate) async fn fork_version_with_fsync(
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     (token, capacity): (Option<u64>, u64),
     fsync: bucket_cell::layout::Fsync,
-) -> Result<(CellId, PathBuf), CellError> {
+) -> Result<CellId, CellError> {
     if tenant.unwrap_or(cell.tenant) != child_tenant {
         return Err(Errno::EACCES.into());
     }
@@ -266,7 +266,7 @@ pub(crate) async fn fork_version_with_fsync(
     making_managed_cell(daemon, disk, (child_tenant, token), async move |path, child| {
         let of = ((cell, version), reader, source_capacity);
         fork_made(daemon, of, (&path, child), (token, capacity), fsync).await?;
-        Ok((child, path))
+        Ok(child)
     })
     .await
 }
@@ -325,7 +325,7 @@ async fn fork_made(
     if capacity == 0 && fsync != bucket_cell::layout::Fsync::Wal {
         drop(held);
         if let Some(token) = token {
-            place(daemon, path.to_owned(), token, None).await?;
+            place(daemon, path.to_owned(), token, Placing::NewFork).await?;
         }
         return Ok(());
     }
@@ -378,16 +378,6 @@ pub(crate) async fn warm_version(
     Ok(reader.warm_base())
 }
 
-/// Moves a per-cell upload-interval override from `from` to `to` after a staged cell directory is
-/// renamed into its canonical `DiskPool` path.
-pub(crate) fn move_upload_interval(daemon: &Daemon, from: &Path, to: &Path) {
-    let mut intervals =
-        daemon.upload_intervals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(interval) = intervals.remove(&cell_dir_key(from)) {
-        intervals.insert(cell_dir_key(to), interval);
-    }
-}
-
 /// Removes any per-cell upload interval override recorded under `path` (e.g. when a staged cell
 /// creation is discarded on error, review 342 #2049).
 pub(crate) fn remove_upload_interval(daemon: &Daemon, path: &Path) {
@@ -398,21 +388,21 @@ pub(crate) fn remove_upload_interval(daemon: &Daemon, path: &Path) {
         .remove(&cell_dir_key(path));
 }
 
-/// cladefs: forks the version `version` of `cell` on `daemon` to a new managed cell on `disk`, an
-/// ephemeral one, kept on this host alone (doc-25, TASK-698.3; `ForkCell`'s `ephemeral`): its ID
-/// and its path.
+/// cladefs: forks the version `version` of `cell` on `daemon` to a new ephemeral cell in a directory
+/// of its own on `disk` (doc-25, TASK-698.3; `ForkCell`'s `ephemeral`), and returns its ID, given
+/// once the fork is found allowed.
 pub(crate) async fn fork_ephemeral_of_version_on(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     disk: &Arc<crate::disks::ManagedDisk>,
     tenant: Option<u64>,
-) -> Result<(CellId, PathBuf), CellError> {
+) -> Result<CellId, CellError> {
     let child_tenant = tenant.unwrap_or(cell.tenant);
     // The version first: refused, nothing is minted.
     let forking = |reader: Arc<VersionReader>| {
         making_managed_cell(daemon, disk, (child_tenant, None), async move |path, child| {
             fork_ephemeral_to(daemon, &reader, (cell, child), &path).await?;
-            Ok::<_, CellError>((child, path))
+            Ok::<_, CellError>(child)
         })
     };
     daemon.versions.with_live(daemon, (cell, version), tenant, forking).await
@@ -595,6 +585,10 @@ pub(super) async fn held_at_version(
 /// 14314). Waits for a going connection's close upload/checkpoint via [`CLOSE_WAIT`] (aborting
 /// promptly on caller disconnect via `until_gone`, board 16427) and uses any live non-going writer
 /// directly.
+///
+/// `work` is not begun for a caller that gave up meanwhile (`ECONNABORTED`, board 20058): it would
+/// come after what that caller asked next and was told done, dropping the version it was told made
+/// (`keep_last`), or sharing again one it was told is shared no more.
 pub(super) async fn with_cell_detailed<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -603,6 +597,9 @@ pub(super) async fn with_cell_detailed<T>(
     // Opened by its VM, or here for one yet to come, which hasn't gone on without what it lost.
     let work = async |open_cell: &OpenCell| {
         open_cell.check_gone_on()?;
+        if cladefs_core::caller::is_gone() {
+            return Err(Errno::ECONNABORTED.into());
+        }
         work(open_cell).await
     };
     if let Some((writer, open_cell)) = writer_by_connection(daemon, path) {

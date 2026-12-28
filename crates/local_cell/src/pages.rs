@@ -122,6 +122,17 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// The default bounds, no more of a process that may have `memory` than its share: a fifth of it
+    /// dirty at most (8 MiB at least), as [`PageCache::size_to`] says, written back from a quarter
+    /// of that, and all of it held (board 17698).
+    pub fn within(memory: u64) -> Self {
+        let default = Self::default();
+        let hard = (memory / 5).clamp(8 << 20, default.hard);
+        Self { background: hard / 4, hard, most: memory.min(default.most), ..default }
+    }
+}
+
 /// What a [`PageCache`] holds, by state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -442,6 +453,12 @@ impl PageCache {
         }
     }
 
+    /// The bytes free in its frames' slabs, which hold its pages ([`Usage::held`]) besides: its
+    /// process's memory still, for the next pages.
+    pub fn spare_bytes(&self) -> u64 {
+        self.frames.bytes().saturating_sub(self.held.load(Ordering::Relaxed))
+    }
+
     /// Whether its flusher died, a panic unwinding it, as one can only where a panic on it does not
     /// abort the process ([`FLUSHER`]): nothing writes back what its writers leave dirty since.
     pub fn flusher_died(&self) -> bool {
@@ -473,7 +490,7 @@ impl PageCache {
     }
 
     /// cladefs: bounds it as `options` say from now on, its dirty bounds' floors among them, as a
-    /// cache made with them would be (a daemon given its memory, board 17698): its expiry stays
+    /// cache made with them would be (a daemon scaling it to its memory, board 17698): its expiry stays
     /// what it was made with.
     pub fn bound(&self, options: Options) {
         self.floor_background.store(options.background, Ordering::Relaxed);

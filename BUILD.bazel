@@ -5,7 +5,9 @@
 load("@gazelle//:def.bzl", "gazelle")
 
 exports_files([
+    ".bazelrc",
     ".config/nextest.toml",
+    "BUILD.bazel",
     "Cargo.toml",
     "Cargo.lock",
     "MODULE.bazel",
@@ -14,6 +16,10 @@ exports_files([
     "rustfmt.toml",
     "deny.toml",
     "rust-toolchain.toml",
+    "docs/architecture.md",
+    "docs/cladefs.example.toml",
+    "docs/examples/cladefsd.service",
+    "docs/operating.md",
 ])
 
 # What GitHub's and hotbed's CI run, for the tests that read it.

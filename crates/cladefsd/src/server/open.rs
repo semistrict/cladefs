@@ -5,6 +5,7 @@
 //! Opening a cell for a VM process.
 
 use super::*;
+use cladefs_core::CellOf;
 
 /// Where a connection is in its life ([`Connection::phase`]): one `OPEN` at a time, and one cell
 /// ([`Connection::cell`]), which it writes, holding its path (TASK-150.5, TASK-160.8).
@@ -331,8 +332,7 @@ impl Connection {
                 .await?;
             }
             if req_cell.id != 0 {
-                crate::migration::handover::finish_pending_install(self.daemon(), req_cell).await?;
-                let path = cells::managed_cell_dir(pool, req_cell).await?;
+                let path = cells::managed_cell_dir(self.daemon(), req_cell).await?;
                 Target { path, how, named_cell: None, drainer_cell: Some(req_cell), read_only }
             } else {
                 let daemon = self.daemon();
@@ -355,8 +355,7 @@ impl Connection {
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
-                        // directly at `<disk>/cells/<TENANT>/<CELL>` under `defer_durability_on`
-                        // (board 7420), with no staging directory or eager syncs.
+                        // directly in its directory under `defer_durability_on` (board 7420).
                         // `0/0` on the default tenant's socket: of the version's tenant.
                         let child_tenant = match req_cell.tenant {
                             0 => tenant,
@@ -411,8 +410,7 @@ impl Connection {
         target: Target,
         build: &str,
     ) -> Result<(cladefs_core::CellId, bool, u64), Errno> {
-        let Target { path: resolved, how: effective_how, named_cell, drainer_cell, read_only } =
-            target;
+        let Target { path: resolved, how, named_cell, drainer_cell, read_only } = target;
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
         let (hold, kept) =
             cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
@@ -430,7 +428,7 @@ impl Connection {
                 .map(|c| c.tenant)
                 .or_else(|| self.tenant.granted())
                 .unwrap_or(cladefs_core::host_cell::DEFAULT_TENANT);
-            if matches!(effective_how, codec::Opening::Existing) && !read_only {
+            if matches!(how, codec::Opening::Existing) && !read_only {
                 match kept.try_adopt(adopt_tenant, Some(self.arena())) {
                     Ok(open_cell) => {
                         if let Err(err) = hold.open(&open_cell) {
@@ -456,7 +454,7 @@ impl Connection {
         // Closed before its hold lets its path go, if it fails here.
         let open_cell = match adopted {
             Some(open_cell) => open_cell,
-            None => self.open_held(scope, &effective_how).await?,
+            None => self.open_held(scope, &how).await?,
         };
         let capacity = match open_cell.info() {
             Ok(info) => info.capacity,
@@ -465,11 +463,6 @@ impl Connection {
                 return Err(err);
             }
         };
-        if let Some(pool) = self.daemon().disk_pool()
-            && let Some(cell) = named_cell
-        {
-            pool.register_cell(cell, resolved.clone());
-        }
         let flushed = open_cell.clone();
         let flushing_daemon = Arc::clone(self.daemon());
         self.start_behind(move |stopped| flush_behind(flushing_daemon, flushed, stopped));
@@ -601,8 +594,9 @@ impl Connection {
                 let new = (!read_only).then_some(cells::New {
                     capacity: *capacity,
                     kind: *kind,
-                    tenant: self.tenant.id,
-                    cell: named_cell,
+                    // cladefs: a cell named here is one its bucket's allocator just gave
+                    // ([`cells::making_managed_cell`]): no head of it anywhere (board 16305).
+                    of: named_cell.map_or(CellOf::New(self.tenant.id), CellOf::Minted),
                     ephemeral: false,
                 });
                 let open_cell = Arc::new(open_cell_at(daemon, path, new, arena).await?);
@@ -623,8 +617,7 @@ impl Connection {
                 let new = cells::New {
                     capacity: *capacity,
                     kind: *kind,
-                    tenant: self.tenant.id,
-                    cell: named_cell,
+                    of: named_cell.map_or(CellOf::New(self.tenant.id), CellOf::Minted),
                     ephemeral: true,
                 };
                 let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), arena).await?);

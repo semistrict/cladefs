@@ -53,12 +53,15 @@ impl TestDaxDisk {
 
     #[cfg(feature = "host")]
     fn uses_oracle(&self) -> bool {
-        matches!(self, Self::Ext4 | Self::LargeExt4)
+        cfg!(target_os = "linux") && matches!(self, Self::Ext4 | Self::LargeExt4)
     }
 }
 
 /// AF_VSOCK port for host-side Untracked DAX Mutation Oracle barriers.
 const ORACLE_PORT: u32 = 5081;
+/// Set to `0` on non-Linux hosts where the Linux-only `VerifyDiskDax` oracle is unavailable
+/// (board 20499).
+const ORACLE_ENV: &str = "CLADEFS_DAX_DISK_ORACLE";
 
 /// What the guest is: `write`, the first VM, or `read`, the second.
 const ROLE: &str = "CLADEFS_DAX_DISK_ROLE";
@@ -126,6 +129,13 @@ RUN apk add --no-cache e2fsprogs util-linux
                 vm.vsock(&uds);
                 Some((uds, listener))
             } else {
+                if role == "read" && matches!(self, Self::Ext4 | Self::LargeExt4) {
+                    eprintln!(
+                        "dax-disk: skipping VerifyDiskDax oracle barrier on non-Linux host \
+                         (requires Linux PAGEMAP_SCAN + process_vm_readv)"
+                    );
+                    vm.env(&CString::new(format!("{ORACLE_ENV}=0"))?);
+                }
                 None
             };
             let firecracker =
@@ -166,6 +176,9 @@ RUN apk add --no-cache e2fsprogs util-linux
                 // 66,536 requests one by one: under nested KVM, two minutes of them, and six with
                 // two more such guests beside it.
                 Self::Discards => 900,
+                // Two trims of 10 TiB, of 81,920 requests each: 15 s each on a machine of its own, and
+                // over two minutes under nested KVM.
+                Self::LargeExt4 => 900,
                 _ => 180,
             }
         }
@@ -367,9 +380,6 @@ mod guest {
                 TestDaxDisk::Profile(window) => return sparse::profile(DEVICE, window, &role),
                 TestDaxDisk::Ext4 | TestDaxDisk::LargeExt4 => {}
             }
-            // Trimming an ext4 of 10 TiB takes minutes (board 20178): that one frees no block, and
-            // isn't trimmed.
-            let trims = matches!(*self, TestDaxDisk::Ext4);
             fs::create_dir_all(MNT).unwrap();
             let mount_dax = || {
                 mount(c"ext4", "dax");
@@ -401,9 +411,7 @@ mod guest {
                         disk_window(self.window()).made > 0,
                         "no DAX fault on a shared mapping"
                     );
-                    if trims {
-                        write_and_trim_ext4();
-                    }
+                    write_and_trim_ext4();
                     fs::File::open(MNT).unwrap().sync_all().unwrap();
                     crate::guest_init::say_out("WRITTEN");
                     crate::guest_init::crash();
@@ -417,14 +425,15 @@ mod guest {
                     assert_eq!(fs::read(MAPPED).unwrap(), pattern(0xa5), "{MAPPED}");
                     assert!(is_dax(WRITTEN) && is_dax(MAPPED), "the files, mounted again, DAX");
                     assert_eq!(disk_window(self.window()).made, 0, "reads built struct pages");
-                    let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
-                    if trims {
+                    if std::env::var(ORACLE_ENV).as_deref() == Ok("0") {
+                        verify_ext4();
+                        umount();
+                    } else {
+                        let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
                         verify_ext4();
                         oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
-                    } else {
-                        oracle.verify_nothing_freed("dax-disk-read-umounted", MNT);
+                        oracle.finish();
                     }
-                    oracle.finish();
                     println!("OK");
                 }
                 role => panic!("no role {role:?}"),

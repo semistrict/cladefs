@@ -26,7 +26,7 @@ use fault_injection::syscalls::{Failed, Injector, Rule, Threads};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -500,6 +500,162 @@ impl Rig {
         });
         eprintln!("F_DISK recovered within {:?}", began.elapsed());
     }
+}
+
+/// Board 19855: a VM goes, however it `goes`, as its disk refuses `Ordered` commits it was answered
+/// for. What its cell doesn't have is dropped, as in a crash, without waiting for the disk to work,
+/// so that the cell closes, or says it can't for now, for the commits it has. Who opens it next, once
+/// the disk works, reads a state the guest committed, no older than its last upload.
+fn f_disk_in_trouble_as_its_vm_goes(rule: Rule, trouble: Errno, goes: fn(Disk) -> OpensNext) {
+    let rig = Rig::new(&[&rule], fault_injection::seed());
+    // A write failing at some odds fails a batch in the middle.
+    for odds in [1.0, 0.5] {
+        let (_dir, mut disk) = rig.disk();
+        let next = super::isolated_test_dir();
+        disk.write(1, 2);
+        disk.write(2, 3);
+        disk.uploaded().unwrap();
+        disk.write(1, 12);
+        disk.write(2, 13);
+        let path = disk.path.clone();
+        let rule = rule.clone().threads(the_daemons()).under(&path).odds(odds);
+        let window = rig.injector.fault(rule);
+        // Both answered within the blip, one of them queued behind the batch refused.
+        disk.ordered(1).unwrap();
+        disk.ordered(2).unwrap();
+        until("F_DISK write", &window, &rig.injector, || window.failed().total() > 0);
+        let injector = rig.injector.clone();
+        let going = std::thread::spawn(move || {
+            injector.exempt();
+            goes(disk)
+        });
+        let (gone, closes) = closes_within(going, &path, trouble);
+        let failed = window.end();
+        eprintln!("odds {odds}: {failed:?}");
+        assert!(closes, "a VM's disk not let go of until it works");
+        let opens_next = super::within(ANSWERED_WITHIN, move || gone.join().unwrap())
+            .expect("the cell never closed");
+        exempt_within(&rig.injector, HEALED_WITHIN, move || {
+            let disk = opens_next(next.path(), trouble);
+            disk.check(0, 1);
+            let has = [(1, 2), (2, 3)].map(|(slot, before)| {
+                let is_new = disk.holds(slot, before + 10);
+                if !is_new {
+                    disk.check(slot, before);
+                }
+                is_new
+            });
+            eprintln!("odds {odds}: has the commits {has:?}");
+            assert_ne!(has, [false, true], "a commit without the one before it");
+            disk.finish();
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// Whether the cell at `path` closes as its VM is `going`, or is closing and has whoever opens it
+/// told of its disk's `trouble`: the queue in front of it is done with it then.
+fn closes_within<T>(
+    going: std::thread::JoinHandle<T>,
+    path: &Path,
+    trouble: Errno,
+) -> (std::thread::JoinHandle<T>, bool) {
+    let deadline = Instant::now() + ANSWERED_WITHIN;
+    while Instant::now() < deadline {
+        let path = path.to_owned();
+        let told = || super::within(ANSWERED_WITHIN, move || super::f_disk::opening_fails(&path));
+        if going.is_finished() || told() == Ok(Some(trouble)) {
+            return (going, true);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (going, false)
+}
+
+/// Opens the disk of a VM that went in the trouble given, by one in the directory given if need be.
+type OpensNext = Box<dyn FnOnce(&Path, Errno) -> Disk + Send>;
+
+fn its_cell_is_hung_up(disk: Disk) -> OpensNext {
+    let hung_up = disk.hang_up();
+    Box::new(|_, trouble| hung_up.attach_after(trouble))
+}
+
+fn the_vm_is_killed(disk: Disk) -> OpensNext {
+    let path = disk.path.clone();
+    disk.vanish();
+    Box::new(|next, trouble| Disk::of_a_killed_vm(next, path, 64 << 20, trouble))
+}
+
+#[test]
+fn f_disk_hung_up_as_its_disk_fails_is_let_go_of() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::failing_disk(), Errno::EIO, its_cell_is_hung_up);
+}
+
+#[test]
+fn f_disk_hung_up_as_its_disk_is_full_is_let_go_of() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::no_space(), Errno::ENOSPC, its_cell_is_hung_up);
+}
+
+#[test]
+fn f_disk_of_a_vm_killed_as_its_disk_fails_is_let_go_of() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::failing_disk(), Errno::EIO, the_vm_is_killed);
+}
+
+#[test]
+fn f_disk_of_a_vm_killed_as_its_disk_is_full_is_let_go_of() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::no_space(), Errno::ENOSPC, the_vm_is_killed);
+}
+
+/// A VM hangs up two disks one after the other, as it shuts down, the first in trouble with commits
+/// answered for, and the second's queued behind them: those of the first are dropped, and the
+/// second, whose own disk works, is let go of meanwhile, with all of its own.
+#[test]
+fn f_disk_hung_up_behind_one_in_trouble_keeps_its_commits() {
+    let rule = Rule::failing_disk();
+    let rig = Rig::new(&[&rule], fault_injection::seed());
+    let ((_dir, mut disk), beside_dir) = (rig.disk(), super::isolated_test_dir());
+    let mut beside = disk.beside(beside_dir.path().join("image"));
+    for slot in 0..2 {
+        beside.write(slot, slot as u64 + 11);
+    }
+    beside.ordered(0).unwrap();
+    disk.write(1, 2);
+    disk.write(2, 3);
+    let beside_path = beside.path.clone();
+    let window = rig.injector.fault(rule.threads(the_daemons()).under(&disk.path));
+    // The first's cell may take one, whose flush its disk refuses, and none after it: the next is
+    // answered within the blip, and the other's, queued behind it.
+    disk.ordered(1).unwrap();
+    until("F_DISK write", &window, &rig.injector, || window.failed().total() > 0);
+    disk.ordered(2).unwrap();
+    beside.ordered(1).unwrap();
+    // Its cell waits for its disk, with what it has.
+    let injector = rig.injector.clone();
+    let hanging_up = std::thread::spawn(move || {
+        injector.exempt();
+        disk.hang_up()
+    });
+    exempt_within(&rig.injector, ANSWERED_WITHIN, move || {
+        beside.hang_up();
+        Ok(())
+    })
+    .expect("a disk that works not let go of until another does");
+    window.end();
+    let hung_up = super::within(ANSWERED_WITHIN, move || hanging_up.join().unwrap())
+        .expect("the first disk's cell never closed");
+    exempt_within(&rig.injector, HEALED_WITHIN, move || {
+        let disk = hung_up.attach_after(Errno::EIO);
+        let beside = disk.beside(beside_path);
+        disk.check(0, 1);
+        for slot in 0..2 {
+            beside.check(slot, slot as u64 + 11);
+        }
+        beside.hang_up();
+        disk.finish();
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -1222,22 +1378,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
     let bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
-    let disk_root = dir.path().join("disk0");
-    let control_sock = dir.path().join("control.sock");
-    let grants_dir = dir.path().join("grants");
-    std::fs::create_dir(&grants_dir).unwrap();
-
-    let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
-    let listener = UnixListener::bind(&control_sock).unwrap();
-    let daemon_serve = Arc::clone(daemon);
-    let grants_serve = grants_dir.clone();
-    std::thread::spawn(move || {
-        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-    });
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(connect_control(&control_sock));
+    let (daemon, runtime, mut client) = controlled(dir.path());
 
     // Create a cell, drop it locally, then stall the S3 proxy so TakeCell waits on object storage.
     let created = runtime
@@ -1355,6 +1496,70 @@ fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
     assert_eq!(host.unuploaded(), []);
 }
 
+/// The process's daemon, its cells and its control API's socket in `dir`; a runtime for a client's
+/// calls, and the client.
+fn controlled(
+    dir: &std::path::Path,
+) -> (
+    &'static Arc<crate::Daemon>,
+    tokio::runtime::Runtime,
+    crate::control::proto::cladefsd_client::CladefsdClient<tonic::transport::Channel>,
+) {
+    let control_sock = dir.join("control.sock");
+    let grants_dir = dir.join("grants");
+    std::fs::create_dir(&grants_dir).unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.join("disk0")]).unwrap();
+    let listener = UnixListener::bind(&control_sock).unwrap();
+    std::thread::spawn(move || {
+        // It serves until the process ends.
+        let _ = crate::control::serve_control_on(daemon, listener, grants_dir);
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let client = runtime.block_on(connect_control(&control_sock));
+    (daemon, runtime, client)
+}
+
+/// A DropCell takes the cell's description out first. While its directory's sync fails, asked again
+/// or not, it removes nothing else: a power loss could bring the description back, and with it a
+/// cell whose files are gone (board 19979). Once the disk works again, the drop ends.
+#[test]
+fn a_drop_removes_nothing_before_the_description_is_surely_gone() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
+    let syncs = fault_injection::syscalls::sync_calls().into_iter();
+    let rule = Rule::new(syncs.map(|call| (call, vec![libc::EIO]))).threads(the_daemons());
+    let injector = Injector::install([&rule], fault_injection::seed());
+    injector.exempt();
+    let _bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+    let making =
+        CreateCellRequest { capacity: 4 << 20, kind: CellKind::Disk as i32, ..Default::default() };
+    let made = runtime.block_on(client.create_cell(making)).unwrap().into_inner();
+    let dropping = DropCellRequest { tenant: made.tenant, cell: made.cell };
+    let cell = cladefs_core::CellId { tenant: made.tenant, id: made.cell };
+    let path = daemon.cell_path(cell).expect("a cell made is in the pool");
+    let files = || {
+        let entries = std::fs::read_dir(&path).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>()
+    };
+    // Its opening closes behind CreateCell's answer.
+    eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.cleanup_work.count() == 0);
+
+    let failing = injector.fault(rule.under(&path));
+    runtime.block_on(client.drop_cell(dropping)).unwrap_err();
+    let left = files();
+    assert!(left.contains(std::ffi::OsStr::new(local_cell::DELETED)), "{left:?}");
+    assert!(left.len() > 1, "{left:?}");
+    for _ in 0..3 {
+        runtime.block_on(client.drop_cell(dropping)).unwrap_err();
+        assert_eq!(files(), left);
+    }
+    assert!(failing.end().total() > 0);
+    runtime.block_on(client.drop_cell(dropping)).unwrap();
+    assert!(!path.exists());
+}
+
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
 /// a concurrent `CreateCell` for the same cell must receive `FailedPrecondition` (`Errno::EBUSY`),
 /// never `AlreadyExists` (`Errno::EEXIST`), because `DropCell` only sees published on-disk cells
@@ -1365,22 +1570,7 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
     use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
     let bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
-    let disk_root = dir.path().join("disk0");
-    let control_sock = dir.path().join("control.sock");
-    let grants_dir = dir.path().join("grants");
-    std::fs::create_dir(&grants_dir).unwrap();
-
-    let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
-    let listener = UnixListener::bind(&control_sock).unwrap();
-    let daemon_serve = Arc::clone(daemon);
-    let grants_serve = grants_dir.clone();
-    std::thread::spawn(move || {
-        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-    });
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(connect_control(&control_sock));
+    let (daemon, runtime, mut client) = controlled(dir.path());
 
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
@@ -1477,22 +1667,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     injector.exempt();
     let _bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
-    let disk_root = dir.path().join("disk0");
-    let control_sock = dir.path().join("control.sock");
-    let grants_dir = dir.path().join("grants");
-    std::fs::create_dir(&grants_dir).unwrap();
-
-    let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
-    let listener = UnixListener::bind(&control_sock).unwrap();
-    let daemon_serve = Arc::clone(daemon);
-    let grants_serve = grants_dir.clone();
-    std::thread::spawn(move || {
-        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-    });
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(connect_control(&control_sock));
+    let (daemon, runtime, mut client) = controlled(dir.path());
 
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {

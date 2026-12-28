@@ -88,7 +88,7 @@ A machine with nested virtualization (`MachineConfig::nested_virtualization`, Ap
 
 ## The test guest
 
-`crates/libmachine/scripts/arm64-guest.sh` builds cladefs's arm64 kernel and the test initramfs on an arm64 Linux node of hotbed's, and fetches them into `target/arm64-guest`, with `rootfs.img`, an XFS of the initramfs's files.
+`crates/libmachine/scripts/arm64-guest.sh` builds cladefs's arm64 kernel and the test initramfs on an arm64 Linux node of hotbed's, and fetches them into `target/arm64-guest`, with `rootfs.img`, an ext4 of the initramfs's files.
 The initramfs's `init` (`guest/init.c`) prints a marker and powers off; by the kernel command line it also does one of `libmachine_action=`: `reboot`, `hang` (idle forever), `sh` (run the shell script `libmachine_sh`, then power off) or `agent` (run the guest agent); `libmachine_cat=PATH,...` has it print those files (or list those directories) from /proc or /sys first.
 Tests that need the guest skip themselves, saying so, when it is missing; `scripts/test.sh`'s `hvf` part fails on any such note.
 

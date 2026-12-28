@@ -121,6 +121,7 @@ daemon_surfaces! {
 
 mod boot;
 pub mod cells;
+mod copies;
 pub(crate) mod peer_wal;
 mod versions;
 /// cladefs: what a simulated daemon's node says as it dies where a daemon's process exits for good
@@ -164,6 +165,7 @@ pub mod logging;
 pub mod memory;
 pub mod metrics;
 pub mod migration;
+mod old_xfs;
 pub mod otel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod peer_cred;
@@ -175,6 +177,7 @@ pub(crate) mod post_copy;
 pub mod process;
 mod quota;
 mod reads;
+mod refused;
 pub mod rewind_faults;
 mod run;
 mod stats;

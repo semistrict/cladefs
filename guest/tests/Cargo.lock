@@ -895,6 +895,7 @@ dependencies = [
  "cladefs_fs",
  "cladefs_wire",
  "cladefsd",
+ "ext4_layout",
  "extent_frame",
  "extent_keys",
  "fail",
@@ -3940,7 +3941,6 @@ name = "test_cases"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base32_id",
  "bucket_cell",
  "cladefs",
  "ext4_layout",

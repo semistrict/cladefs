@@ -4,7 +4,7 @@
 
 //! Deterministic clean-`umount` + cold-reboot matrix guarding `F_DISK` guest-tracked DAX dirty
 //! flushes (`0016-dax-ops-flush-hook.patch`, `0017-dax-flush-dirty-entries-before-layout-break-delete.patch`,
-//! and future Linux kernel bumps) on both XFS (`dax=always`) and ext4 (`dax`).
+//! and future Linux kernel bumps) on ext4 (`dax`).
 //!
 //! Exercises every `fs/dax.c` teardown, zeroing, and layout-break path after `MAP_SHARED` writes
 //! (without `msync` or prior `fsync`), including `>2 MiB` files crossing 2 MiB PMD boundaries on
@@ -17,36 +17,17 @@
 //! - `echo 3 > /proc/sys/vm/drop_caches` + unlinked-inode eviction (`dax_break_layout_final`).
 //! - Exact Go-linker pattern (`fallocate` -> `MAP_SHARED` `>2 MiB` -> `ftruncate` grow ->
 //!   `MAP_SHARED` tail -> `pwrite` at `0xf5c`).
-//! - XFS `FICLONE` reflink + `MAP_SHARED` CoW + `fallocate` punch-hole (XFS case).
 //!
 //! Each scenario ends with `fsync(fd)`, then settles the filesystem (`sync()`, `FITRIM`, clean
 //! `umount()`: `DaxOracleClient::verify_settled`), immediately triggering the host-side Untracked
 //! DAX Mutation Oracle while vCPUs are paused, followed by a cold reboot into a fresh reader VM that
-//! runs `xfs_repair -n` / `e2fsck -f -n` and verifies every file byte-for-byte.
+//! runs `e2fsck -f -n` and verifies every file byte-for-byte.
 
 use macros::{guest, host};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirtyTrackFs {
-    Xfs,
-    Ext4,
-}
-
-impl DirtyTrackFs {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Xfs => "xfs",
-            Self::Ext4 => "ext4",
-        }
-    }
-}
-
-pub struct TestDaxDirtyTracking {
-    pub fs: DirtyTrackFs,
-}
+pub struct TestDaxDirtyTracking;
 
 const ROLE: &str = "CLADEFS_DAX_DIRTY_ROLE";
-#[cfg(feature = "host")]
 const WINDOW: u64 = 512 << 20;
 #[cfg(feature = "host")]
 const CAPACITY: u64 = 2 * WINDOW;
@@ -66,7 +47,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
+RUN apk add --no-cache e2fsprogs util-linux
 ";
 
     impl TestDaxDirtyTracking {
@@ -108,6 +89,11 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
 
     impl Test for TestDaxDirtyTracking {
         fn should_run(&self) -> ShouldRun {
+            if !cfg!(target_os = "linux") {
+                return ShouldRun::No(
+                    "VerifyDiskDax oracle requires a Linux host (PAGEMAP_SCAN + process_vm_readv)",
+                );
+            }
             cladefs_guest_should_run()
         }
 
@@ -124,17 +110,13 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
             let cell = create_disk_cell(&cladefsd, CAPACITY)?;
-            let write_barriers = match self.fs {
-                DirtyTrackFs::Xfs => 12,
-                DirtyTrackFs::Ext4 => 11,
-            };
-            self.boot(&test_setup, &root, "write", cell, &cladefsd, write_barriers)?;
+            self.boot(&test_setup, &root, "write", cell, &cladefsd, 11)?;
             self.boot(&test_setup, &root, "read", cell, &cladefsd, 1)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            let expected = format!("WRITTEN {}\nOK {}\n", self.fs.tag(), self.fs.tag());
+            let expected = "WRITTEN\nOK\n";
             if output == expected {
                 TestOutcome::Pass
             } else {
@@ -148,17 +130,15 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{DaxOracleClient, SharedMapping, is_dax, run, trim};
+    use crate::crash_harness::guest::{MNT, fsck, mkfs, mount_dax, wait_for_disk};
+    use crate::guest_dax::{DaxOracleClient, SharedMapping, is_dax, trim};
     use nix::libc;
-    use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
     use std::path::Path;
 
-    const DEVICE: &str = "/dev/vext0";
-    const MNT: &str = "/mnt/disk";
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
 
@@ -172,8 +152,6 @@ mod guest {
     // `FS_IOC_FIEMAP` (`_IOWR('f', 11, struct fiemap)`).
     const FS_IOC_FIEMAP: libc::Ioctl = 0xc020_660b_u32 as libc::Ioctl;
     const FIEMAP_FLAG_SYNC: u32 = 1;
-    // `FICLONE` (`_IOW(0x94, 9, int)`).
-    const FICLONE: libc::Ioctl = 0x4004_9409_u32 as libc::Ioctl;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -207,21 +185,6 @@ mod guest {
 
     fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
         (0..len).map(|i| pattern_byte(i, seed)).collect()
-    }
-
-    fn mount_dax(fs_kind: DirtyTrackFs) {
-        let source = CString::new(DEVICE).unwrap();
-        let target = CString::new(MNT).unwrap();
-        let (fstype, opts) = match fs_kind {
-            DirtyTrackFs::Xfs => (c"xfs", "dax=always"),
-            DirtyTrackFs::Ext4 => (c"ext4", "dax"),
-        };
-        let data = CString::new(opts).unwrap();
-        // SAFETY: plain NUL-terminated C strings alive for the call.
-        let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, data.as_ptr().cast())
-        };
-        assert_eq!(ret, 0, "mount {fstype:?} -o {opts}: {}", std::io::Error::last_os_error());
     }
 
     fn fallocate(file: &File, mode: libc::c_int, offset: usize, len: usize) {
@@ -263,10 +226,11 @@ mod guest {
     }
 
     /// Allocates and writes `len` bytes of sentinel `0x0f`, then flushes with `fsync` + `sync` so
-    /// every extent is already written (`XFS_EXT_NORM`) and `vd->dirty_pages` is drained to 0.
+    /// every extent is already written (not `EXT4_EXT_UNWRITTEN`) and `vd->dirty_pages` is drained to 0.
     /// Any subsequent `MAP_SHARED` overwrite (without `msync`) relies exclusively on
     /// `PAGECACHE_TAG_DIRTY` -> `dax_flush()`, so a missing `dax_flush()` before
-    /// `dax_delete_mapping_range` cannot be masked by stale `xfs_zero_extent` dirty bits.
+    /// `dax_delete_mapping_range` cannot be masked by the dirty bits of blocks zeroed as they were
+    /// allocated.
     fn prepare_clean_written_file(name: &str, len: usize) -> (String, File) {
         let (path, mut file) = open_rw_create(name);
         let chunk = vec![0x0fu8; 256 * KIB];
@@ -299,15 +263,10 @@ mod guest {
         // Deliberately do NOT call `mapping.sync()` (msync) before drop!
     }
 
-    fn settle_verify(
-        fs_kind: DirtyTrackFs,
-        oracle: &mut DaxOracleClient,
-        scenario: &str,
-        remount: bool,
-    ) {
-        oracle.verify_settled(&format!("{}-{scenario}", fs_kind.tag()), &[MNT]);
+    fn settle_verify(oracle: &mut DaxOracleClient, scenario: &str, remount: bool) {
+        oracle.verify_settled(scenario, &[MNT]);
         if remount {
-            mount_dax(fs_kind);
+            mount_dax();
         }
     }
 
@@ -336,7 +295,7 @@ mod guest {
     }
 
     // Deterministic expected byte builders shared by both `write` and cold-reboot `read` VMs.
-    fn expected_files(fs_kind: DirtyTrackFs) -> Vec<(&'static str, Vec<u8>)> {
+    fn expected_files() -> Vec<(&'static str, Vec<u8>)> {
         let mut files: Vec<(&'static str, Vec<u8>)> = Vec::new();
 
         // 0. oracle-selftest
@@ -405,29 +364,12 @@ mod guest {
         s10[0xf5c..0xf5c + 83].fill(0x5c);
         files.push(("go-linker-repro", s10));
 
-        // 11. XFS reflink CoW + fallocate punch-hole
-        if fs_kind == DirtyTrackFs::Xfs {
-            let src = pattern_bytes(3 * MIB + 8 * KIB, 0xb1);
-            let mut dst = src.clone();
-            dst[MIB..].copy_from_slice(&pattern_bytes(2 * MIB + 8 * KIB, 0xb2));
-            dst[2 * MIB - 4 * KIB..2 * MIB + 4 * KIB].fill(0);
-            files.push(("reflink-src", src));
-            files.push(("reflink-dst", dst));
-        }
-
         files
     }
 
-    fn run_write_matrix(fs_kind: DirtyTrackFs) {
-        match fs_kind {
-            DirtyTrackFs::Xfs => {
-                run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]);
-            }
-            DirtyTrackFs::Ext4 => {
-                crate::guest_dax::make_ext4(DEVICE, None);
-            }
-        }
-        mount_dax(fs_kind);
+    fn run_write_matrix() {
+        mkfs();
+        mount_dax();
 
         let mut oracle = DaxOracleClient::connect(ORACLE_PORT);
 
@@ -448,7 +390,7 @@ mod guest {
             drop(mapping);
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "oracle-selftest-after-sync", true);
+            settle_verify(&mut oracle, "oracle-selftest-after-sync", true);
         }
 
         // Non-2-MiB-aligned spacer so subsequent files start at unaligned physical disk offsets.
@@ -475,7 +417,7 @@ mod guest {
             mmap_write_no_msync(&file, len1, &pattern_bytes(grow, 0x12));
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "fallocate-grow", true);
+            settle_verify(&mut oracle, "fallocate-grow", true);
         }
 
         // 2. fallocate(FALLOC_FL_KEEP_SIZE) past EOF and overlapping dirty PMD region (no msync).
@@ -487,7 +429,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_KEEP_SIZE, MIB, 2 * MIB);
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "fallocate-keep-size", true);
+            settle_verify(&mut oracle, "fallocate-keep-size", true);
         }
 
         // 3. fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE): sub-page, PMD-straddling, >2 MiB.
@@ -501,7 +443,7 @@ mod guest {
             fallocate(&file, mode, 3 * MIB, 2 * MIB + 4 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "fallocate-punch-hole", true);
+            settle_verify(&mut oracle, "fallocate-punch-hole", true);
         }
 
         // 4. fallocate(FALLOC_FL_ZERO_RANGE) with & without KEEP_SIZE (unaligned + PMD + extend).
@@ -519,7 +461,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_ZERO_RANGE, 4 * MIB + 8 * KIB, 32 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "fallocate-zero-range", true);
+            settle_verify(&mut oracle, "fallocate-zero-range", true);
         }
 
         // 5. fallocate(FALLOC_FL_COLLAPSE_RANGE) crossing 2 MiB PMD boundary (no msync).
@@ -530,7 +472,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_COLLAPSE_RANGE, MIB, MIB + 4 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "fallocate-collapse-range", true);
+            settle_verify(&mut oracle, "fallocate-collapse-range", true);
         }
 
         // 6. fallocate(FALLOC_FL_INSERT_RANGE) crossing 2 MiB PMD boundary (no msync).
@@ -541,7 +483,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_INSERT_RANGE, MIB, MIB + 4 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "fallocate-insert-range", true);
+            settle_verify(&mut oracle, "fallocate-insert-range", true);
         }
 
         // 7. ftruncate shrink (unaligned tail page + PMD teardown) and regrow (no msync).
@@ -553,7 +495,7 @@ mod guest {
             file.set_len((3 * MIB + 4 * KIB) as u64).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "ftruncate-shrink-regrow", true);
+            settle_verify(&mut oracle, "ftruncate-shrink-regrow", true);
         }
 
         // 8. ftruncate grow from dirty MAP_SHARED file + tail pwrite (no msync).
@@ -565,7 +507,7 @@ mod guest {
             file.write_all_at(&pattern_bytes(4 * KIB, 0x82), (4 * MIB + 12 * KIB) as u64).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "ftruncate-grow-dirty", true);
+            settle_verify(&mut oracle, "ftruncate-grow-dirty", true);
         }
 
         // 9. drop_caches + unlinked-inode eviction (`dax_break_layout_final`).
@@ -595,11 +537,11 @@ mod guest {
             // SAFETY: a plain system call.
             unsafe { libc::sync() };
             oracle.expect_dirty("drop-caches-evict-unflushed", evict_phys, 0x92, 0x0f);
-            settle_verify(fs_kind, &mut oracle, "drop-caches-eviction", true);
+            settle_verify(&mut oracle, "drop-caches-eviction", true);
         }
 
         // 10. Exact Go-linker pattern (board 17386 / #17419): fallocate -> PMD-fault
-        //     `xfs_zero_extent(2 MiB)` -> concurrent flush draining `vd->dirty_pages` ->
+        //     zeroed 2 MiB of blocks -> concurrent flush draining `vd->dirty_pages` ->
         //     MAP_SHARED >2 MiB stores -> second fallocate + ftruncate grow -> MAP_SHARED tail ->
         //     pwrite buildid at 0xf5c.
         {
@@ -607,16 +549,16 @@ mod guest {
             let len_init = 5 * MIB + 12345;
             let len_final = 6 * MIB + 54321;
             fallocate(&file, 0, 0, len_init);
-            // Fault page 0 of each 2 MiB chunk so XFS converts unwritten extents via
-            // `xfs_zero_extent(2 MiB)`, then drain `vd->dirty_pages` with sync(2) to match a
-            // concurrent XFS CIL push before the linker stores into the rest of the mapping.
+            // Fault page 0 of each 2 MiB chunk so that ext4 zeroes the unwritten blocks under the
+            // fault, then drain `vd->dirty_pages` with sync(2) to match a journal commit of
+            // another's before the linker stores into the rest of the mapping.
             {
                 let mut m = SharedMapping::new(&file, 0, len_init);
                 for chunk in (0..len_init).step_by(2 * MIB) {
                     m.write(chunk, &[0u8]);
                 }
             }
-            // SAFETY: plain sync(2) draining the `xfs_zero_extent` dirty bitmap bits.
+            // SAFETY: plain sync(2) draining the zeroed blocks' dirty bits.
             unsafe { libc::sync() };
             mmap_write_no_msync(&file, 0, &pattern_bytes(len_init, 0xa1));
             fallocate(&file, 0, 0, len_final);
@@ -625,38 +567,17 @@ mod guest {
             file.write_all_at(&[0x5cu8; 83], 0xf5c).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(fs_kind, &mut oracle, "go-linker-repro", fs_kind == DirtyTrackFs::Xfs);
-        }
-
-        // 11. XFS reflink (FICLONE) + MAP_SHARED CoW + punch-hole.
-        if fs_kind == DirtyTrackFs::Xfs {
-            let (_src_path, mut src) = open_rw_create("reflink-src");
-            let len = 3 * MIB + 8 * KIB;
-            src.write_all(&pattern_bytes(len, 0xb1)).unwrap();
-            src.sync_all().unwrap();
-            let (_dst_path, dst) = open_rw_create("reflink-dst");
-            // SAFETY: valid open XFS file descriptors for FICLONE.
-            let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
-            assert_eq!(ret, 0, "FICLONE: {}", std::io::Error::last_os_error());
-            drop(src);
-            mmap_write_no_msync(&dst, MIB, &pattern_bytes(2 * MIB + 8 * KIB, 0xb2));
-            fallocate(&dst, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * MIB - 4 * KIB, 8 * KIB);
-            dst.sync_all().unwrap();
-            drop(dst);
-            settle_verify(fs_kind, &mut oracle, "xfs-reflink-cow-fallocate", false);
+            settle_verify(&mut oracle, "go-linker-repro", false);
         }
 
         oracle.finish();
-        println!("WRITTEN {}", fs_kind.tag());
+        println!("WRITTEN");
     }
 
-    fn run_read_verify(fs_kind: DirtyTrackFs) {
-        match fs_kind {
-            DirtyTrackFs::Xfs => run("xfs_repair", &["-n", DEVICE]),
-            DirtyTrackFs::Ext4 => run("e2fsck", &["-f", "-n", DEVICE]),
-        }
-        mount_dax(fs_kind);
-        for (name, expected) in expected_files(fs_kind) {
+    fn run_read_verify() {
+        fsck();
+        mount_dax();
+        for (name, expected) in expected_files() {
             assert_file_matches(name, &expected);
         }
         assert!(
@@ -664,22 +585,17 @@ mod guest {
             "unlinked drop-caches-evict must not reappear"
         );
         let mut oracle = DaxOracleClient::connect(ORACLE_PORT);
-        settle_verify(fs_kind, &mut oracle, "cold-read-umounted", false);
+        settle_verify(&mut oracle, "cold-read-umounted", false);
         oracle.finish();
-        println!("OK {}", fs_kind.tag());
+        println!("OK");
     }
 
     impl Test for TestDaxDirtyTracking {
         fn in_guest(self: Box<Self>) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !Path::new("/sys/block/vext0").exists() {
-                assert!(std::time::Instant::now() < deadline, "no disk 30 s after boot");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            fs::create_dir_all(MNT).unwrap();
+            wait_for_disk(WINDOW);
             match std::env::var(ROLE).expect("CLADEFS_DAX_DIRTY_ROLE").as_str() {
-                "write" => run_write_matrix(self.fs),
-                "read" => run_read_verify(self.fs),
+                "write" => run_write_matrix(),
+                "read" => run_read_verify(),
                 other => panic!("unexpected role {other:?}"),
             }
         }

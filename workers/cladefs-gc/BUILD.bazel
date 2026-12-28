@@ -20,6 +20,7 @@ exports_files([
     "package.json",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
+    "scripts/wasm.sh",
     "tsconfig.json",
     "vite.config.ts",
     "vitest.config.ts",

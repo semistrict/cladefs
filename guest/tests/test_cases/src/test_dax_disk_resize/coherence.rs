@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Two writers race flushes on the same file, on XFS a reflink. Their ranges are disjoint
-//! so replaying their operations after reboot gives one exact byte oracle.
+//! Two writers race flushes on the same file. Their ranges are disjoint, so replaying their
+//! operations after reboot gives one exact byte oracle.
 
 use super::{FIRST_LEN, MIB, SOURCE_SEED, chunk_pattern};
 use crate::guest_dax::SharedMapping;
@@ -21,7 +21,7 @@ struct Patch {
 }
 
 fn patches(seed: u64) -> impl Iterator<Item = Patch> {
-    // Keep the original unaligned positional CoW, then cross page and PMD
+    // Keep an unaligned positional write, then cross page and PMD
     // boundaries in both directions, including the last byte of the file.
     let edges = [0, PAGE - 1, 64 * PAGE - 1, (2 << 20) - 1, LANE - 1];
     let mut state = seed;
@@ -60,8 +60,7 @@ pub(super) fn exercise(file: &File) {
                 for (step, patch) in patches(seed).enumerate() {
                     let pos = (base + patch.at) as u64;
                     let mut seen = vec![0; patch.data.len()];
-                    // Pre-fault the old bytes. The next access must see the update
-                    // even when XFS had to break a shared extent for it.
+                    // Pre-fault the old bytes. The next access must see the update.
                     let range = patch.at..patch.at + patch.data.len();
                     view.read(patch.at, &mut seen);
                     check(&seen, &expected[range.clone()], base + patch.at, "before write");
@@ -98,6 +97,6 @@ pub(super) fn verify(file: &File) {
             expected[patch.at..patch.at + patch.data.len()].copy_from_slice(&patch.data);
         }
         file.read_exact_at(&mut seen, base as u64).unwrap();
-        check(&seen, &expected, base, "replayed clone");
+        check(&seen, &expected, base, "replayed copy");
     }
 }

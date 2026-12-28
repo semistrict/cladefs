@@ -1,6 +1,6 @@
 # cladefs
 
-Linux XFS or ext4 on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable extents its host keeps for it and maps straight from the host's memory (DAX), one copy shared by every VM of a clade.
+Linux ext4 on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable extents its host keeps for it and maps straight from the host's memory (DAX), one copy shared by every VM of a clade.
 This is the project's glossary: the words to use, and the ones to avoid.
 
 ## Language
@@ -9,7 +9,7 @@ This is the project's glossary: the words to use, and the ones to avoid.
 
 **Clade**: A base and every fork grown from it, at any depth.
 
-**Guest**: The VM's Linux kernel and what runs on it, including its `virtio_extent` driver and XFS/ext4 mounts.
+**Guest**: The VM's Linux kernel and what runs on it, including its `virtio_extent` driver and ext4 mounts.
 _Avoid_: VM (when the kernel is meant), client
 
 **Host**: The machine that runs the VMs, their VM processes and one extent daemon.
@@ -149,12 +149,21 @@ _Avoid_: chunk, frame
 
 **Relief**: Eviction of cached pages for an arena starved at its cap.
 
+**Shared reclaim**: The kernel swapping cold memory out to zram at the governor's request, the daemon's or its VMs', whichever is the coldest (`governor::reclaim`).
+_Avoid_: TMO, VM reclaim (it takes the cache's pages too)
+
+**Harvest**: The governor's eviction for good of the extent cache's parts the kernel swapped at least half of out as cold.
+
 **Quarantine**: Where a freed slab waits until no VM process may still map it: until each VM process it was staged to acknowledged what took it away, or died.
 
 **Wedged** (a VM process): One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterruptible sleep or a frozen cgroup (board 8535): what the quarantine holds for it comes back only once it exits, if ever, so shrinks and relief count it held, not on its way.
 
 **Governor**: What bounds the daemon's one memory budget, which every cache of its holds under; and, the disk governor, what bounds each host disk's: the open cells first, the part cache what they leave.
-A daemon given its memory (`[memory].bytes`) is governed as within an allowance that never changes, its work's bounds (uploads, dirty pages) scaled to it: its fixed budget (`FixedBudget`).
+Every daemon's memory is governed; nothing turns it off.
+
+**Ceiling** (of the governor's): The most a daemon's caches may hold however much memory its host has free (`[memory].bytes`; without it, all of the host's memory).
+The governor allows less as the host runs short, down to the floor, and the bounds of the daemon's work (uploads, dirty pages) are scaled to it.
+_Avoid_: fixed budget, fixed mode, governed mode (there is no other)
 
 **Host disk**: A filesystem the daemon keeps cell directories or the part cache on, one however many of its directories are opened: what its cell directories and part cache hold, counted, and what the disk governor allows them.
 _Avoid_: volume, device (but for its `MAJOR:MINOR` label)
@@ -214,7 +223,7 @@ _Avoid_: local bucket
 **Formatting** (a bucket): Preparing an empty bucket to hold cells (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial `metadata.json`.
 
 **Storage version**: The one number for every stored format of a build (`formats::gates`, doc-28), raised by one with any change of one.
-A build reads from its oldest to its current, and writes its current and the one before.
+A build reads from its oldest to its current, and writes its current and the one before, if it reads that.
 _Avoid_: format version for it (a family's own, a **Format**'s)
 
 **Ratchet**: The storage version a bucket's hosts write (`storage` in its `metadata.json`), which only rises; and, on a host, its copy, which every writer asks (`formats::Ratchet`).
@@ -223,7 +232,7 @@ _Avoid_: gate, format gate (the text object `formats`, retired)
 
 **Bucket metadata** (`metadata.json`): A bucket's JSON root object (`bucket_cell::metadata`): its **ratchet** (`storage`) and `storage_versions`, every storage version it may hold objects of.
 Readers keep fields they don't know, so a field is added with no version bump.
-A bucket listing versions this build doesn't read opens with a warning, and its old cells are refused as they are read.
+A bucket at a version this build doesn't read is refused; one past it that lists such versions opens with a warning, and its old cells are refused as they are read.
 
 **Bucket's clock**: The time by the bucket's backend, which dates its objects, as a host reads it: from the dates of the backend's responses, never the host's own clock (a bucket of files or memory dates by the host's, its own).
 Never ahead of the backend's, so that a window measured from an object's date closes late, never early; every collector lease and grace period is by it.
@@ -234,7 +243,7 @@ A cell has a root, a capacity and a bucket-assigned ID.
 Its kind is a disk (`Kind::Disk`), a database (`Kind::Sqlite`) or a VM memory image (`Kind::Memory`).
 _Avoid_: volume, disk, store
 
-**Cell directory**: The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`).
+**Cell directory**: The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>.<COPY>`), of one **copy** of the cell.
 Control RPCs identify it by tenant and cell ID.
 _Avoid_: store, store directory
 
@@ -242,7 +251,7 @@ _Avoid_: store, store directory
 _Avoid_: store
 
 **Block device**: A cell's contents as an array of logical blocks backed by extents (`block_device::BlockDevice`).
-A disk cell can hold XFS, ext4 or a raw image.
+A disk cell can hold an ext4 or a raw image; one made before 2026-12-26 may hold an XFS, which still opens, with a warning.
 SQLite and VM memory cells use the block device directly.
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
@@ -300,21 +309,34 @@ _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), s
 To **promote** an ephemeral cell was to turn it into a persistent one under the same ID; no build does it any more (`dead-ends/in-place-promotion-of-ephemeral-cells.md`).
 Its record says `promoting`: it is ephemeral while no state of it holds a segment, and persistent once one does.
 
-**Hand over**: Moving a cell's writing between hosts during live migration.
-An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
-A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token.
-The first cell in the group records one decision for all members.
+**Hand over**: Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike.
+The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy.
+Until the move the cell is the source's, after it the target's.
+After it the source **finishes** the hand-over (`FinishCellHandover`), removing the copy it left; before it, a hand-over can be **aborted** (`AbortCellHandover`), which leaves the cell at its source.
+A hand-over is of one cell; a VM's cells move at the same time, by one each: some may move and others not, which the VM manager puts right.
 _Avoid_: take (a bucket cell's, by its head), failover
+
+**Copy** (of a cell): One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good.
+The ID of one that a hand-over's target makes says which plan it was made for, by a digest in its lower half.
+The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover`, the **sweep of copies** or `DropCell`.
+_Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
+
+**Offer** (of a cell): What a hand-over's source says of the cell it closed, good for one move: its copy and how many writes its record has had (`swaps`).
+Any write of the record ends it, the move itself, an abort's and an opening's on the source among them.
+The source's directory holds it as the record `offered`, the target's as `staged`.
+_Avoid_: reservation, ticket (post-copy's), grant (pre-copy's)
+
+**Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).
+It removes a hand-over's leftovers at boot and from time to time, whether or not anyone finishes the hand-over; but a persistent cell's old copy stays for `FinishCellHandover` or `DropCell`.
+_Avoid_: collection (a bucket's), reap
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.
 The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches.
 The VM manager waits for completion before retiring the source.
 
 **Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
-It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM.
-Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
+It is the VM manager's alone: cladefs moves each cell by a hand-over of its own, and each VM's RAM by post-copy, and knows neither which are one VM's nor which VMs are to leave.
+The manager fences scheduling, limits how many VMs move at once, and stops the source daemon once the last has left.
 Decommissioning the host is a separate step.
 
 **Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
@@ -405,8 +427,9 @@ _Avoid_: packing, sealing
 
 **Part**: A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 
-**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB): past it, an `Fsync::Wal` commit waits for the bucket.
-It is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
+**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::RecoveryLimit`): 1 GiB, or 256 MiB until its bucket is at storage 14.
+Past it, an `Fsync::Wal` commit waits for the bucket.
+256 MiB is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
 _Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever its peer holds)
 
 **Upload**: Putting a write-ahead log's segment into the bucket.
@@ -593,7 +616,7 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
   **Generation** is keys' alone.
 - **Fxfs** / **cladefs** in the guest: Fxfs is Fuchsia's filesystem, from which cladefs's first guest was ported, since retired.
   The guest driver is `virtio_extent`.
-  Name the filesystem mounted on `/dev/vextN` (XFS or ext4).
+  Name the filesystem mounted on `/dev/vextN` (ext4).
 - **mutation**: in testing, say **mutant** or **spec mutation**.
 - **stage**: the second stage alone.
   A segment's life is its **phase**; a commit's durability, its **level**.

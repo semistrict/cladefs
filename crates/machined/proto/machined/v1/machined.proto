@@ -97,10 +97,10 @@ message MachineSpec {
   Boot boot = 3;
   // Its network: none (no network card at all) if absent.
   Network network = 4;
-  // The `Kind::Disk` cell holding its XFS root filesystem, a cell of machined's embedded cladefs
+  // The `Kind::Disk` cell holding its ext4 root filesystem, a cell of machined's embedded cladefs
   // daemon (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and
   // ForkCell make one), attached as the machine's `F_DISK` extent store device tagged "root": its
-  // kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always
+  // kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=ext4 rootflags=dax=always
   // rw rootwait`, put before `boot.command_line`). Required: every machine boots from a cell. One
   // machine at a time has a cell open: a second start of one on it fails.
   Cell root = 5;
@@ -112,7 +112,7 @@ message MachineSpec {
   // and value at most 256 bytes.
   map<string, string> labels = 7;
   // The size of its root's DAX window, a multiple of 2 MiB subject to the combined Linux limit
-  // in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` XFS root
+  // in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` ext4 root
   // block device (`/dev/vext0`) from the daemon's extent cache, shared by every machine on the
   // host: 0 infers the window from the root cell's capacity on Linux and selects the default
   // 64 GiB sparse window reservation on macOS; any non-zero value must be at least the root disk's
@@ -157,6 +157,13 @@ message MachineSpec {
   // Each cell must belong to the same tenant as `root` and must not duplicate `root` or another
   // extra disk.
   repeated ExtraDisk extra_disks = 13;
+  // Stops the host's KVM from exiting at the machine's PAUSEs (Linux x86_64 only, and only with
+  // `nested_virtualization`). On AMD, KVM before Linux 7.1 otherwise tunes how many PAUSEs pass
+  // without an exit in a guest of the machine's too, whose own hypervisor may have asked for an
+  // exit at each: a nested guest that counts them, as a deterministic simulator does, needs this.
+  // The cost falls on a machine of several vCPUs on a busy host: KVM no longer runs another vCPU
+  // where one spins on a lock whose holder is not running.
+  bool disable_pause_exits = 14;
 }
 
 // A secondary `Kind::Disk` cell attached to a machine alongside `MachineSpec.root` (`/dev/vext0`).

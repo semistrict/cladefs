@@ -139,19 +139,35 @@ service Cladefsd {
   // With the guest paused, make its last commit local and skip the upload
   // wait on release. Release and reopen even when cancelling the move.
   rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
-  // Reserve closed persistent cells on the source. No SyncCell is required.
+  // Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
+  // an offer is good for one move, until the cell is next opened here or anything else writes its
+  // head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
   rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
-  // On the destination, pull the local logs, sync, accept and install.
-  // Retry the same request after a restart or a lost reply.
+  // On the destination, pull the cell whole and sync it, then move it with one write of its head.
+  // Retry the same request after an error, a restart or a lost reply; or abort on the source,
+  // which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
+  // it has, end the move with FinishCellHandover on the source.
   rpc ReceiveCellHandover(ReceiveCellHandoverRequest) returns (ReceiveCellHandoverResponse);
-  // Resume the source only on success. Acceptance is irreversible.
+  // On the source, once the destination received the cell: removes the copy that the plan moved it
+  // from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+  // once that copy is gone for good, and again when retried. However late, it removes no other copy
+  // of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
+  // host, so that success says only that the host asked has no copy that this plan left, not where
+  // the cell is: it may have come back since. If a CreateCell took the cell, not the plan's move
+  // (ReceiveCellHandover, asked again, fails with ESTALE), commits that neither the bucket nor a
+  // Peer WAL backup had are in that copy alone, and go with it.
+  // FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
+  // use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
+  // cell itself, as the destination does; or if the host that got an ephemeral cell was
+  // decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
+  // as of a disk (EIO): ask again.
+  rpc FinishCellHandover(FinishCellHandoverRequest) returns (FinishCellHandoverResponse);
+  // Cancel a move that hasn't happened: end one that has with FinishCellHandover.
+  // Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
+  // if it left the source: it stays where it is. NOT_FOUND (ENOENT) if it was deleted. INTERNAL
+  // (EIO) while a disk of this host's that may have it can't be read: ask again. Resume the cell on
+  // the source only on success.
   rpc AbortCellHandover(AbortCellHandoverRequest) returns (AbortCellHandoverResponse);
-  // Confirm one VM's RAM and persistent cells and revoke just its export.
-  // Once this succeeds, stop this source VM. Retry the same request on reply loss.
-  rpc FinishVmMigration(FinishVmMigrationRequest) returns (FinishVmMigrationResponse);
-  // After all source VMs exit, check the completed tickets and permanently
-  // close admission. No destination contact or cell data is needed here.
-  rpc FinishHostMigration(FinishHostMigrationRequest) returns (FinishHostMigrationResponse);
   // Revoke source access after completion or before resuming an aborted source.
   // On abort, stop the target first. Never resume both VMs.
   rpc EndMemoryPostCopy(EndMemoryPostCopyRequest) returns (EndMemoryPostCopyResponse);
@@ -163,7 +179,8 @@ service Cladefsd {
   // daemon's bucket, which stays, with what else holds it. A cell whose
   // forks live here keeps its directory, which no longer opens, and takes no CreateCell until the
   // last of them goes. What its commits hold that the bucket doesn't goes with it: SyncCell first,
-  // to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open.
+  // to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open, or while it is offered
+  // to another host: AbortCellHandover first.
   rpc DropCell(DropCellRequest) returns (DropCellResponse);
   // Sets a cell's capacity, the size of the disk its guest sees: a cell a VM has open grows at
   // once, the guest seeing it mounted, and shrinks if its guest's filesystem agrees, no lower than
@@ -171,7 +188,8 @@ service Cladefsd {
   rpc ResizeCell(ResizeCellRequest) returns (ResizeCellResponse);
   // Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
   // its branch in object storage with that token from then on, which a later placement's exceeds,
-  // so that a placement cut off takes no branch back from the one after it.
+  // so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
+  // changed, if this host has the cell by a later placement.
   rpc PlaceCell(PlaceCellRequest) returns (PlaceCellResponse);
   // Makes a cell a public base, and the branches it inherited from: their pages are cached once,
   // in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -709,7 +727,7 @@ enum CellKind {
   CELL_KIND_SQLITE = 1;
   // A VM's memory: a block_device whose contents are its image (TASK-456).
   CELL_KIND_MEMORY = 2;
-  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. XFS or ext4).
+  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. an ext4).
   CELL_KIND_DISK = 3;
 }
 
@@ -728,10 +746,9 @@ enum ImportFilesystem {
   // A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
   // `-o dax=always` and online grow via `resize2fs`).
   IMPORT_FILESYSTEM_EXT4 = 1;
-  // A sparse XFS filesystem inside a block-device cell (for `F_DISK` /
-  // `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
+  // XFS, which cladefs no longer makes; refused with FAILED_PRECONDITION (`ENOTSUP`).
   IMPORT_FILESYSTEM_XFS = 2;
-  // A caller-built raw sparse disk image file (e.g. XFS or ext4) streamed directly into a
+  // A caller-built raw sparse disk image file (e.g. an ext4) streamed directly into a
   // block-device cell via `SEEK_DATA`/`SEEK_HOLE` without host `mkfs` or mount (minimum 1 host
   // page; `image` must be a regular file whose size is a non-zero page multiple `<= capacity`,
   // and `reference` must be empty).
@@ -741,11 +758,11 @@ enum ImportFilesystem {
 // Makes a cell of a container image, host directory, or raw disk image. The daemon chooses the
 // managed JBOD disk automatically.
 message ImportImageRequest {
-  // The most bytes it holds (for EXT4/XFS/RAW disk cells: the exact page-aligned disk image size).
+  // The most bytes it holds (for EXT4/RAW disk cells: the exact page-aligned disk image size).
   uint64 capacity = 2;
   // The image, on the daemon's host: an OCI image layout (as `skopeo copy` makes, or
   // `docker save`'s tarball extracted), a tar archive of one layer, gzipped or not (as
-  // `docker export` makes), a plain host directory tree (for EXT4/XFS), or a raw sparse disk
+  // `docker export` makes), a plain host directory tree (for EXT4), or a raw sparse disk
   // image file (for RAW).
   string image = 3;
   // The image in the layout to import, by its reference; empty for its only image (or for a
@@ -759,7 +776,7 @@ message ImportImageRequest {
   bool make_version = 7;
   // Whether to import into a standalone host-local ephemeral cell (doc-25): kept on host SSD
   // alone with zero bucket uploads. Cannot be combined with `make_version` (INVALID_ARGUMENT).
-  // Supported for EXT4, XFS, and RAW block-device cells.
+  // Supported for EXT4 and RAW block-device cells.
   bool ephemeral = 8;
 }
 
@@ -1639,20 +1656,21 @@ message WaitMemoryPostCopyRequest {
   bytes transfer = 3;
 }
 
+// Answered once all of the RAM has been installed.
 message WaitMemoryPostCopyResponse {
-  // Only released after all RAM has been installed. Private to the manager.
-  bytes receiver = 1;
+  reserved 1;
+  reserved "receiver";
 }
 
 // Persist this exact plan in the VM manager before issuing the first call.
 // Use a fresh random secret per attempt, even on retry after an abort.
+// It moves one cell. Move a VM's at the same time, by a plan each.
 message CellHandover {
   bytes secret = 1; // 32 random bytes, never log
   uint64 tenant = 2;
-  repeated HandoverCell cells = 3; // 1..64, strictly increasing IDs
-  // One VM's source memory cell, in this tenant. Its RAM ticket must
-  // match at StartCellHandover. Zero only for a storage-only hand-over.
-  uint64 source_memory_cell = 4;
+  repeated HandoverCell cells = 3; // exactly one (EINVAL otherwise)
+  reserved 4;
+  reserved "source_memory_cell";
 }
 
 // A persistent cell moves from one placement's token to a later one's, an ephemeral one from one
@@ -1704,43 +1722,39 @@ message QuiesceCellHandoverResponse {
 }
 message StartCellHandoverRequest {
   CellHandover plan = 1;
-  bytes transfer = 2; // Bind to this VM's StartMemoryPostCopy ticket for host retirement.
+  reserved 2;
+  reserved "transfer";
+}
+// A cell as its source closed it, for one move of it. Any write of the cell's head since
+// ends it: its move, an abort, or the cell's next opening at the source.
+message CellOffer {
+  uint64 copy = 1; // the source's directory of the cell
+  uint64 swaps = 2; // the writes of the cell's head so far
 }
 message StartCellHandoverResponse {
-  repeated bytes digests = 1; // SHA-256 in plan order, forward over the control plane
+  repeated bytes digests = 1; // the cell's SHA-256 alone, forward over the control plane
+  repeated CellOffer offers = 2; // the cell's alone, forward with its digest
 }
 message ReceiveCellHandoverRequest {
   CellHandover plan = 1;
   string peer = 2; // source
   repeated bytes digests = 3;
+  repeated CellOffer offers = 4; // StartCellHandover's
 }
 message ReceiveCellHandoverResponse {
-  // Binds completion to the plan and the exact file digests.
-  bytes receipt = 1;
+  reserved 1;
+  reserved "receipt";
   uint64 transferred_bytes = 2; // payload pulled by this call
   uint64 reused_bytes = 3; // payload supplied by pre-copy during this call
 }
+message FinishCellHandoverRequest {
+  CellHandover plan = 1;
+}
+message FinishCellHandoverResponse {}
 message AbortCellHandoverRequest {
   CellHandover plan = 1;
 }
 message AbortCellHandoverResponse {}
-
-// One VM in a host drain. The manager inventories its writable disk and
-// SQLite cells in plan, under the same tenant as the source memory cell.
-// Fence scheduling and finish any separate hand-overs of ephemeral cells first.
-message FinishVmMigrationRequest {
-  bytes transfer = 1;
-  bytes receiver = 2;
-  CellHandover plan = 3;
-  string peer = 4; // destination
-  bytes receipt = 5; // from ReceiveCellHandover
-}
-message FinishVmMigrationResponse {}
-message FinishHostMigrationRequest {
-  // Exactly one StartMemoryPostCopy ticket per completed VM, in any order.
-  repeated bytes transfers = 2;
-}
-message FinishHostMigrationResponse {}
 
 message EndMemoryPostCopyRequest {
   // The source memory cell and the transfer to revoke.

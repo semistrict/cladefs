@@ -44,9 +44,11 @@ impl DiskCache {
     }
 }
 
-/// Optional cgroup v2 memory limits applied to a spawned Firecracker process on Linux.
-#[derive(Clone, Copy, Debug, Default)]
+/// The cgroup v2 cgroup of a spawned Firecracker process on Linux: its memory limits, if any, and
+/// the one it is made under, the run's if none.
+#[derive(Clone, Debug, Default)]
 struct CgroupMemory {
+    within: Option<PathBuf>,
     high: Option<u64>,
     max: Option<u64>,
     disable_swap: bool,
@@ -181,7 +183,14 @@ impl Vm {
 
     /// Caps this VM's Firecracker cgroup to `bytes` of RAM (with swap disabled) on Linux.
     pub fn cgroup_memory_max(&mut self, bytes: u64) -> &mut Self {
-        self.cgroup_memory = CgroupMemory { high: None, max: Some(bytes), disable_swap: true };
+        self.cgroup_memory.max = Some(bytes);
+        self.cgroup_memory.disable_swap = true;
+        self
+    }
+
+    /// Makes this VM's Firecracker cgroup under the one at `parent` on Linux, a case's own.
+    pub fn cgroup_within(&mut self, parent: &Path) -> &mut Self {
+        self.cgroup_memory.within = Some(parent.to_owned());
         self
     }
 
@@ -189,8 +198,8 @@ impl Vm {
     /// this VM's Firecracker cgroup on Linux without disabling host swap, driving both kernel
     /// direct reclaim and `cladefsd`'s `pid_cgroup_pressured` background `F_DISK` reclaim.
     pub fn cgroup_memory_pressure(&mut self, high: u64, max: u64) -> &mut Self {
-        self.cgroup_memory =
-            CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
+        self.cgroup_memory.high = Some(high);
+        self.cgroup_memory.max = Some(max);
         self
     }
 
@@ -532,7 +541,7 @@ impl Vm {
     pub fn enter(mut self, root: &Path, test_case: &str) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let cgroup_memory = self.cgroup_memory;
+        let cgroup_memory = self.cgroup_memory.clone();
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
@@ -562,11 +571,16 @@ impl Vm {
         }
     }
 
-    /// A unique path for the API socket of the VM `name` of this process: in the temporary
-    /// directory, as a socket's path is short (SUN_LEN), and qualified by PID, per-process run
-    /// token, and monotonic call sequence so PID reuse across runs or repeated spawns in one test
-    /// never collide with a stale socket (board 14649).
+    /// A unique path for the API socket of the VM `name` of this process ([`Self::own_socket`]).
     pub fn api_socket(name: &str) -> PathBuf {
+        Self::own_socket(&format!("{name}.api"))
+    }
+
+    /// A unique path for a socket of this process, `name` its end: in the temporary directory, as a
+    /// socket's path is short (SUN_LEN), and qualified by PID, per-process run token, and monotonic
+    /// call sequence so PID reuse across runs or repeated spawns in one test never collide with a
+    /// stale socket (board 14649).
+    pub(crate) fn own_socket(name: &str) -> PathBuf {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU32, Ordering};
         static RUN: OnceLock<u32> = OnceLock::new();
@@ -577,8 +591,7 @@ impl Vm {
             (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id().rotate_left(13)
         });
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir()
-            .join(format!("cladefs-{}-{run:08x}-{seq}-{name}.api", std::process::id()))
+        std::env::temp_dir().join(format!("cladefs-{}-{run:08x}-{seq}-{name}", std::process::id()))
     }
 
     /// Boots the guest as [`Vm::enter`] does, but in a Firecracker the test drives through its
@@ -592,7 +605,7 @@ impl Vm {
     ) -> anyhow::Result<Firecracker> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let cgroup_memory = self.cgroup_memory;
+        let cgroup_memory = self.cgroup_memory.clone();
         let loops = std::mem::take(&mut self.loops);
         let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
@@ -700,13 +713,8 @@ impl Vm {
     /// vsock device, given one if it has none, connects them to `<uds_path>_<port>`, where the
     /// device binds the listener the extent daemon accepts them on.
     fn stream_extents(&mut self) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static STREAMED: AtomicUsize = AtomicUsize::new(0);
         if !self.config["vsock"].is_object() {
-            let n = STREAMED.fetch_add(1, Ordering::Relaxed);
-            let uds =
-                std::env::temp_dir().join(format!("cladefs-{}-{n}.vsock", std::process::id()));
-            self.vsock(&uds);
+            self.vsock(&Self::own_socket("streams.vsock"));
         }
         let uds = self.config["vsock"]["uds_path"].as_str().expect("a path").to_owned();
         let devices = self.config["cladefs"].as_array_mut().expect("an array");
@@ -951,7 +959,11 @@ impl Firecracker {
             api,
             config,
             cpus,
-            CgroupMemory { high: None, max: memory_max, disable_swap: memory_max.is_some() },
+            CgroupMemory {
+                max: memory_max,
+                disable_swap: memory_max.is_some(),
+                ..Default::default()
+            },
         )
     }
 
@@ -1228,6 +1240,32 @@ impl Firecracker {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the VM exits within `within`, waiting for it no longer than that. Not waited for yet
+    /// if it did: [`Self::wait`] says how it ended.
+    pub fn exits_within(&mut self, within: std::time::Duration) -> anyhow::Result<bool> {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        let Some(exit) = exit_watch(self.child.id())? else { return Ok(true) };
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let mut polled =
+                libc::pollfd { fd: exit.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // Rounded up, so as not to spin on a last part of a millisecond.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let ms = left.as_nanos().div_ceil(1_000_000).min(libc::c_int::MAX as u128);
+            // SAFETY: Polls one descriptor, which outlives the call.
+            match unsafe { libc::poll(&mut polled, 1, ms as libc::c_int) } {
+                0 if ms == 0 => return Ok(false),
+                0 => {}
+                ready if ready > 0 => return Ok(true),
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    ensure!(err.kind() == std::io::ErrorKind::Interrupted, "polling: {err}");
+                }
+            }
         }
     }
 
@@ -1509,7 +1547,10 @@ fn spawn(
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
     {
-        let cg = crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?;
+        let cg = match &cgroup_memory.within {
+            Some(parent) => crate::cgroups::Cgroup::within(parent, "vm", cgroup_memory.max)?,
+            None => crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?,
+        };
         if let Some(high) = cgroup_memory.high {
             cg.set_memory_high(high)?;
         }
@@ -1875,11 +1916,7 @@ pub fn verify_clean_console(
             saw_ok = true;
         }
     }
-    ensure!(
-        !saw_failed,
-        "phase {phase} guest agent failed or panicked: see {}",
-        console.display()
-    );
+    ensure!(!saw_failed, "phase {phase} guest agent failed or panicked: see {}", console.display());
     ensure!(
         saw_ok,
         "phase {phase} guest exited without completing ({}): see {}",
@@ -1902,9 +1939,8 @@ pub fn verify_crash_console(phase: &str, console: &Path) -> anyhow::Result<()> {
         console.display()
     );
     let stderr = without_kernel_lines(&guest_stderr(&raw));
-    if let Some(line) = stderr
-        .lines()
-        .find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
+    if let Some(line) =
+        stderr.lines().find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
     {
         anyhow::bail!(
             "phase {phase} guest panicked before SIGKILL (see {}): {}",
@@ -2134,7 +2170,7 @@ mod tests {
 
     // A sibling test can fork between bind and close. Shut down the shared socket so even
     // a child that hasn't reached exec yet can't keep it listening (boards 15814, 17143).
-    fn leave_stale_socket(listener: UnixListener) {
+    fn leave_stale_socket(listener: UnixListener, path: &Path) {
         use nix::sys::socket::{Shutdown, shutdown};
         use std::os::fd::AsRawFd;
 
@@ -2145,6 +2181,21 @@ mod tests {
             Err(nix::errno::Errno::ENOTCONN) => {}
             Err(err) => panic!("shutting down test API listener: {err}"),
         }
+        drop(listener);
+        // Board 20503: on macOS, `shutdown` on a listening socket returns `ENOTCONN`, so a child
+        // forked by a sibling test between `bind` and `drop` may briefly hold an inherited copy
+        // until its `exec`. Wait for that listener to close before probing the stale socket.
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while api_socket_has_live_listener(path).unwrap_or(false)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
     }
 
     /// Board 14649: `Vm::api_socket` produces distinct paths per call that fit `SUN_LEN`,
@@ -2171,7 +2222,7 @@ mod tests {
         );
         assert!(live_path.exists(), "live socket must not be unlinked");
 
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &live_path);
         assert!(live_path.exists());
         clean_stale_api_socket(&live_path).unwrap();
         assert!(!live_path.exists(), "stale socket must be removed before spawning Firecracker");
@@ -2189,7 +2240,7 @@ mod tests {
         let listener = UnixListener::bind(&drop_api).unwrap();
         #[cfg(target_os = "linux")]
         let _inherited_drop = listener.try_clone().unwrap();
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &drop_api);
         dropped.api = drop_api.clone();
         dropped.api_inode = socket_inode(&drop_api).unwrap();
         assert!(drop_api.exists());
@@ -2202,7 +2253,7 @@ mod tests {
         let listener = UnixListener::bind(&wait_api).unwrap();
         #[cfg(target_os = "linux")]
         let _inherited_wait = listener.try_clone().unwrap();
-        leave_stale_socket(listener);
+        leave_stale_socket(listener, &wait_api);
         waited.api = wait_api.clone();
         waited.api_inode = socket_inode(&wait_api).unwrap();
         let (status, _) = waited.wait().unwrap();
@@ -2215,11 +2266,11 @@ mod tests {
         // over `replaced_api` so Linux ext4/tmpfs cannot recycle the freed inode.
         let mut replaced = firecracker(dir.path(), &["true"]);
         let replaced_api = dir.path().join("replaced.api");
-        leave_stale_socket(UnixListener::bind(&replaced_api).unwrap());
+        leave_stale_socket(UnixListener::bind(&replaced_api).unwrap(), &replaced_api);
         replaced.api = replaced_api.clone();
         replaced.api_inode = socket_inode(&replaced_api).unwrap();
         let replacement_stage = dir.path().join("replaced.api.new");
-        leave_stale_socket(UnixListener::bind(&replacement_stage).unwrap());
+        leave_stale_socket(UnixListener::bind(&replacement_stage).unwrap(), &replacement_stage);
         let replacement_inode = socket_inode(&replacement_stage).unwrap();
         assert_ne!(
             replacement_inode, replaced.api_inode,
@@ -2238,7 +2289,7 @@ mod tests {
         // after child exit must NOT unlink the active replacement listener.
         let mut recycled = firecracker(dir.path(), &["true"]);
         let recycled_api = dir.path().join("recycled.api");
-        leave_stale_socket(UnixListener::bind(&recycled_api).unwrap());
+        leave_stale_socket(UnixListener::bind(&recycled_api).unwrap(), &recycled_api);
         recycled.api = recycled_api.clone();
         recycled.api_inode = socket_inode(&recycled_api).unwrap();
         std::fs::remove_file(&recycled_api).unwrap();
@@ -2269,7 +2320,9 @@ mod tests {
     /// Rust panics, silent early reboots, and kernel warnings even when Firecracker exits 0.
     #[test]
     fn wait_clean_rejects_panics_and_early_reboots_on_exit_zero() {
-        use crate::{AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+        use crate::{
+            AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START,
+        };
 
         let dir = tempfile::Builder::new().prefix("wait-clean").tempdir().unwrap();
 
@@ -2290,7 +2343,8 @@ mod tests {
         assert_eq!(guest_stdout(&std::fs::read(&console).unwrap()), "FSX_PHASE_OK tight\n");
 
         // 2. Kernel soft-lockup panic with reboot=k (exit status 0) fails naming the complaint.
-        let softlockup = b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
+        let softlockup =
+            b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
                            [   53.507191] Kernel panic - not syncing: softlockup: hung tasks\r\n";
         let err = spawn_with_console("softlockup", &["true"], softlockup)
             .wait_clean("tight")
@@ -2309,7 +2363,10 @@ mod tests {
             .wait_clean("verify")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("phase verify guest agent failed or panicked"), "unexpected err: {err}");
+        assert!(
+            err.contains("phase verify guest agent failed or panicked"),
+            "unexpected err: {err}"
+        );
 
         // 4. Kernel panic without BUG:/Oops: line (e.g. init death) still fails naming Kernel panic.
         let init_panic = b"[    1.234567] Kernel panic - not syncing: Attempted to kill init!\r\n";
@@ -2327,9 +2384,8 @@ mod tests {
         assert!(err.contains("exited without completing"), "unexpected err: {err}");
 
         // 6. Kernel warning even when guest reached AGENT_EXIT_OK fails immediately.
-        let warn_ok = format!(
-            "[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n"
-        );
+        let warn_ok =
+            format!("[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n");
         let err = spawn_with_console("warn", &["true"], warn_ok.as_bytes())
             .wait_clean("tight")
             .unwrap_err()

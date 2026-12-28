@@ -1671,7 +1671,7 @@ mod tests {
     /// `state_table[pfn]` from `2` back to `1`) and `DaemonBlock::truncate` must move arena-backed
     /// host pages out of `SqliteStage::inner.backed` into `inner.private` before mutating
     /// `WindowMem`, so a subsequent `STAGE_REMAP(Private::Keep, [Anew::Map])` (as sent by
-    /// `reclaim_dying_safely`) never overwrites written or zeroed bytes with stale arena pages.
+    /// `remap_dying`) never overwrites written or zeroed bytes with stale arena pages.
     #[test]
     fn stage_remap_keep_preserves_written_and_truncated_pages() {
         let sock_dir = tempfile::tempdir().unwrap();

@@ -24,12 +24,20 @@
 //! and says the host is full while the room for the daemon is under it ([`full`]): the daemon then
 //! refuses to make cells (`CreateCell`, `ForkCell`), so that the VM manager places no VM more here,
 //! and what more the guests already running take comes out of the host's own headroom. And a
-//! page-in finding no page waits for one rather than fails (`crate::cache`, `slabs::room_may_come`).
+//! page-in finding no page waits for one rather than fails (`crate::cache`,
+//! `HostSlabs::room_may_come`).
 //!
-//! A daemon given its memory's size (`[memory].bytes`) looks at no host's memory: its memory is
-//! that, all it holds, as a test's daemon's may be, and the governor holds it to it as to an
-//! allowance that never changes, its caches to what its work leaves them ([`FixedBudget`],
-//! board 17698).
+//! cladefs: which memory is cold, of the cache and of the VMs' own RAM, the kernel says, the only
+//! one to see both used: as the host runs short, the governor asks it for the coldest, of them all
+//! together and of each VM ([`reclaim`]), which goes to swap, in zram alone ([`swap`]); and a part
+//! of the cache half swapped out it evicts for good, as its bytes are kept elsewhere
+//! (`spawn_cold_harvest`).
+//!
+//! cladefs: `[memory].bytes` is a ceiling, never a way around the governor (hotbed board 20029): the
+//! daemon may hold that much at most, and less as the host runs short, as without it. Only what a
+//! page-in finding no page does differs: at the ceiling it fails, as nothing it could wait for
+//! comes; below it, it waits for the host's memory ([`memory`]). The bounds of the daemon's work
+//! are scaled to what it may have, whatever set that ([`MemoryBounds::memory`], board 17698).
 //!
 //! cladefs: the host's disk, governed alike (backlog doc-22, TASK-539.9): each filesystem the
 //! daemon keeps cells or its part cache on, a disk (`bucket_cell::host_disk`), is the daemon's but
@@ -39,9 +47,14 @@
 //! urged, and past it their guests' writes refused. The policy is here, its look at the disks in
 //! `super::disk`.
 
+pub mod cgroup;
+pub mod reclaim;
+pub mod swap;
+
 use crate::Daemon;
 use crate::memory;
 use cladefs_core::slabs::SLAB;
+use reclaim::HostSwap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,18 +63,20 @@ use std::time::Duration;
 /// How often the governor looks at the host's memory.
 pub const INTERVAL: Duration = Duration::from_millis(100);
 
-/// What the governor leaves free of the memory available to the daemon:
-/// `[memory].headroom` bytes, or a sixteenth of the memory the daemon may have, `limit`
-/// ([`limit`]), 1 GiB at least and half of `limit` at most: room for VMs' memory to grow into
-/// between looks, and for the host's own (board 8357).
-/// Typed memory governor configuration from TOML `[memory]` (board 15645).
+/// The memory governor's settings, TOML's `[memory]` (board 15645).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryGovernorConfig {
-    /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at `limit / 2`).
+    /// The most the daemon's caches may hold, whatever the host has free, in whole slabs (`None` =
+    /// all of the host's memory).
+    pub ceiling: Option<u64>,
+    /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at
+    /// `limit / 2`).
     pub headroom: Option<u64>,
-    /// Minimum working-set floor kept before declaring the host full (`None` = `limit / 8`).
+    /// Minimum working-set floor kept before declaring the host full (`None` = an eighth of what
+    /// the host and the daemon's cgroups let it have, or the ceiling if less).
     pub floor: Option<u64>,
-    /// Whether VM cgroups are delegated to `cladefsd`'s user instead of holding `CAP_DAC_OVERRIDE`.
+    /// Whether the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s
+    /// user, who may then write their `memory.reclaim` without `CAP_DAC_OVERRIDE` ([`reclaim`]).
     pub vm_cgroup_delegated: bool,
 }
 
@@ -69,6 +84,7 @@ impl MemoryGovernorConfig {
     /// Builds a [`MemoryGovernorConfig`] from the TOML `[memory]` section.
     pub fn from_toml(cfg: &cladefs_config::MemoryConfig) -> Self {
         Self {
+            ceiling: cfg.bytes.map(cladefs_config::ByteSize::bytes),
             headroom: cfg.headroom.map(cladefs_config::ByteSize::bytes),
             floor: cfg.floor.map(cladefs_config::ByteSize::bytes),
             vm_cgroup_delegated: cfg.vm_cgroup_delegated.unwrap_or(false),
@@ -76,7 +92,79 @@ impl MemoryGovernorConfig {
     }
 }
 
-/// Computes the headroom left free of the memory available to the daemon for `limit`.
+/// What the governor holds a daemon to on its host, for the daemon's life: worked out once, from
+/// [`MemoryGovernorConfig`] and the host's memory, for the boot, the doctor and `--setup-host`
+/// alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBounds {
+    /// The most the daemon's caches may hold, whatever the host has free: `[memory].bytes`, or all
+    /// of the host's memory, if less or if that is unset; in whole slabs.
+    pub ceiling: u64,
+    /// The memory the daemon may have: the least of the ceiling, the host's memory and the
+    /// daemon's cgroups' limits ([`limit`]), in whole slabs. The bounds of its work beside its caches, its uploads'
+    /// memory and its cells' dirty pages, are scaled to it as it boots
+    /// (`local_cell::upload::default_upload_memory_for`, `local_cell::pages::Options::within`,
+    /// board 17698); the rest of its work keeps its own, as the headroom takes them
+    /// (`crate::process::AnonBudget`).
+    pub memory: u64,
+    /// What it leaves free of the memory available to it, for VMs' memory to grow into between
+    /// looks and for the host's own ([`headroom_for`], board 8357): of the host's memory, whatever
+    /// the ceiling, as it is the host's.
+    pub headroom: u64,
+    /// The least it leaves the daemon ([`floor_for`]), within [`Self::memory`]; and so how early it
+    /// finds the host full and reclaims cold memory ([`allowance`], [`reclaim::watermark`]): by
+    /// default as early with a ceiling as without, unless the ceiling is under it.
+    pub floor: u64,
+}
+
+impl MemoryBounds {
+    /// The bounds `cfg` gives on this host.
+    #[cfg(not(madsim))]
+    pub fn on_this_host(cfg: MemoryGovernorConfig) -> Result<Self, String> {
+        let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
+        Self::of(cfg, host.total, limit(host.total))
+    }
+
+    /// The bounds `cfg` gives on a simulated host, whose memory goes by the ceiling ([`simulated`]).
+    #[cfg(madsim)]
+    pub fn on_this_host(cfg: MemoryGovernorConfig) -> Result<Self, String> {
+        let ceiling = cfg.ceiling.ok_or("a simulated host is given its memory ([memory].bytes)")?;
+        let total = simulated::total(ceiling);
+        Self::of(cfg, total, total)
+    }
+
+    /// The bounds `cfg` gives on a host of `total` bytes of memory, of which the daemon's cgroups
+    /// let it have `limit`; refused if they contradict each other.
+    pub fn of(cfg: MemoryGovernorConfig, total: u64, limit: u64) -> Result<Self, String> {
+        let whole = total / SLAB * SLAB;
+        let ceiling = match cfg.ceiling {
+            Some(bytes) if bytes < SLAB || !bytes.is_multiple_of(SLAB) => {
+                return Err(format!("[memory].bytes is whole slabs of {SLAB} bytes, not {bytes}"));
+            }
+            Some(bytes) => bytes.min(whole),
+            None => whole,
+        };
+        let memory = ceiling.min(limit) / SLAB * SLAB;
+        let floor = match cfg.floor {
+            Some(_) => floor_for(memory, cfg.floor),
+            // The host's: what its VMs share of the cache goes by the host, not by the ceiling. By
+            // the ceiling, a host of 6 GiB with one of 1.5 found itself full, and began to reclaim,
+            // 0.7 GiB later than without: the next VMs' start ran it out of memory (2026-12-27).
+            None => floor_for(limit, None).min(memory).max(SLAB),
+        };
+        if floor > memory {
+            return Err(format!(
+                "[memory].floor, {floor} bytes, is over the memory the daemon may have, {memory} \
+                 bytes (the least of [memory].bytes, the host's memory and its cgroups' memory.max)"
+            ));
+        }
+        Ok(Self { ceiling, memory, headroom: headroom_for(limit, cfg.headroom), floor })
+    }
+}
+
+/// What the governor leaves free of the memory available to the daemon: `[memory].headroom` bytes,
+/// `set`, or a sixteenth of the memory its host and cgroups let it have, `limit` ([`limit`]), 1 GiB
+/// at least and half of `limit` at most.
 pub fn headroom_for(limit: u64, set: Option<u64>) -> u64 {
     set.unwrap_or_else(|| (limit / 16).max(1 << 30).min(limit / 2))
 }
@@ -111,8 +199,8 @@ pub fn floor_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
     Ok(floor_for(limit, bytes))
 }
 
-/// cladefs: the memory the daemon may have: the host's, `total`, or, if less, the least limit of
-/// its cgroups (memory.max, its own and each ancestor's).
+/// The memory the host and the daemon's cgroups let it have: the host's, `total`, or, if less, the
+/// least limit of its cgroups (memory.max, its own and each ancestor's).
 #[cfg(target_os = "linux")]
 pub fn limit(total: u64) -> u64 {
     // Reading Linux procfs/cgroup memory limits runs outside the simulation.
@@ -135,55 +223,31 @@ pub fn limit(total: u64) -> u64 {
     }
 }
 
-/// cladefs: the memory the daemon may have: the host's (macOS has no cgroups).
+/// The memory the host lets the daemon have: all of it (macOS has no cgroups).
 #[cfg(target_os = "macos")]
 pub fn limit(total: u64) -> u64 {
     total
 }
 
-/// Per-cgroup exponential backoff state for proactive VM `memory.reclaim` when a cgroup yields
-/// zero reclaimed bytes or returns an error.
-#[cfg(all(target_os = "linux", not(madsim)))]
-struct VmReclaimBackoff {
-    next_try: std::time::Instant,
-    delay_secs: u64,
-}
-
 /// cladefs: the memory governor's state, owned by [`Daemon`].
 #[derive(Default)]
 pub(super) struct State {
-    /// cladefs: the budget of a daemon given its memory, which governs it ([`start_fixed_on`]).
-    fixed: std::sync::OnceLock<FixedBudget>,
+    /// What the governor holds the daemon to, once it started ([`start_on`]).
+    bounds: std::sync::OnceLock<MemoryBounds>,
     sustained: std::sync::Mutex<Sustained>,
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
     disk_reclaim_pressured: AtomicBool,
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
-    host_pressure_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
     fulls: AtomicU64,
-    floor: AtomicU64,
     target: AtomicU64,
     refaults_per_sec: AtomicU64,
     psi_some_avg10_bps: AtomicU64,
     psi_full_avg10_bps: AtomicU64,
     kernel_cold_harvested_bytes: AtomicU64,
-    vm_reclaim_bytes: AtomicU64,
-    vm_reclaim_attempts: AtomicU64,
-    vm_reclaim_errors: AtomicU64,
     #[cfg(all(target_os = "linux", not(madsim)))]
     cold_harvest_busy: AtomicBool,
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    vm_reclaim_busy: AtomicBool,
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    vm_reclaim_denied_logged: AtomicBool,
-    /// `0` = `swappiness=max`, `1` = `swappiness=200`, `2` = plain byte count.
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    vm_reclaim_swappiness_mode: std::sync::atomic::AtomicU8,
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    vm_reclaim_backoff: std::sync::Mutex<std::collections::HashMap<String, VmReclaimBackoff>>,
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    vm_reclaim_hold_until: std::sync::Mutex<Option<std::time::Instant>>,
+    reclaim: reclaim::SharedReclaim,
 }
 
 /// cladefs: whether `daemon`'s host is full: the room the governor last found for the daemon's
@@ -192,9 +256,10 @@ pub(super) fn full_on(daemon: &Daemon) -> bool {
     daemon.governor.full.load(Ordering::Relaxed)
 }
 
-/// cladefs: the budget of `daemon`, given its memory, if it was ([`FixedBudget`]).
-pub(super) fn fixed_on(daemon: &Daemon) -> Option<FixedBudget> {
-    daemon.governor.fixed.get().copied()
+/// The most `daemon`'s governor ever allows it ([`MemoryBounds::ceiling`]): no bound before it
+/// starts.
+pub(super) fn ceiling_on(daemon: &Daemon) -> u64 {
+    daemon.governor.bounds.get().map_or(u64::MAX, |bounds| bounds.ceiling)
 }
 
 /// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
@@ -217,53 +282,13 @@ pub(crate) fn disk_reclaim_watermark(limit: u64) -> u64 {
     (limit / 8).max(256 << 20).min(limit / 2)
 }
 
-/// Whether the host or daemon governor is currently under memory pressure warranting `F_DISK`
-/// private-page reclaim (board 15816, board 16619).
-///
-/// - When governed (`floor > 0`), reads `governor.disk_reclaim_pressured` updated every 100 ms
-///   by [`decide`] from raw host `MemAvailable` against [`governed_disk_reclaim_watermarks`] and
-///   host-wide fullness (ignoring soft `ReclaimMode::IdleOnly` cache dips and `cladefsd`'s own
-///   cgroup cap on a spacious host).
-/// - When ungoverned (fixed `[memory].bytes` cap), honors `disk_reclaim_pressured` (e.g. tests)
-///   and otherwise caches a lightweight `/proc/meminfo` check for 250 ms, triggering when raw host
-///   `MemAvailable` falls below [`disk_reclaim_watermark`].
+/// Whether the governor last found the host short enough of memory to reclaim `F_DISK` private pages
+/// (board 15816, board 16619): by the host's raw `MemAvailable` against
+/// [`governed_disk_reclaim_watermarks`] and host-wide fullness, ignoring soft
+/// `ReclaimMode::IdleOnly` cache dips and `cladefsd`'s own cgroup cap on a spacious host.
 #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
 pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
-    let g = &daemon.governor;
-    if g.disk_reclaim_pressured.load(Ordering::Relaxed) {
-        return true;
-    }
-    if g.floor.load(Ordering::Relaxed) > 0 {
-        return false;
-    }
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    {
-        const CACHE_TTL: Duration = Duration::from_millis(250);
-        let now = std::time::Instant::now();
-        {
-            let guard =
-                g.host_pressure_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((at, pressured)) = *guard
-                && now.saturating_duration_since(at) < CACHE_TTL
-            {
-                return pressured;
-            }
-        }
-        // Fail safe on `/proc/meminfo` read error: treat as pressured so reclaim still protects
-        // the host from OOM (procfs runs outside the simulation).
-        let pressured = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|raw| meminfo_of(&raw))
-            .is_none_or(|(total, avail)| avail < disk_reclaim_watermark(total));
-        let mut guard =
-            g.host_pressure_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some((now, pressured));
-        pressured
-    }
-    #[cfg(not(all(target_os = "linux", not(madsim))))]
-    {
-        false
-    }
+    daemon.governor.disk_reclaim_pressured.load(Ordering::Relaxed)
 }
 
 /// Whether the VM process `pid` resides in a cgroup v2 hierarchy with a finite `memory.max` whose
@@ -278,19 +303,14 @@ pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
     let Ok(cgroups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
         return false;
     };
-    let Some(mut dir) = cgroup_v2_dir_of(&cgroups) else {
+    let Some(path) = cgroup::path_of(&cgroups) else {
         return false;
     };
-    loop {
-        if let Ok(Some((max, room))) = cgroup_max_and_room(&dir)
-            && room < disk_reclaim_watermark(max)
-        {
-            return true;
-        }
-        if !dir.pop() || dir == std::path::Path::new("/sys/fs") {
-            return false;
-        }
-    }
+    cgroup::up_from(path).any(|dir| {
+        let limited = cgroup::max_and_room(&dir);
+        limited
+            .is_ok_and(|limit| limit.is_some_and(|(max, room)| room < disk_reclaim_watermark(max)))
+    })
 }
 
 #[cfg(all(target_os = "linux", madsim))]
@@ -308,7 +328,7 @@ pub fn full() -> bool {
 /// cladefs: what the governor last found and did, for the daemon's metrics and `GetStats`
 /// (board 8565): whether the host is full ([`full`]); whether the daemon is under memory pressure;
 /// whether its extent cache is actively refault-thrashing; how often the host became full; the
-/// floor it keeps and the raw headroom-adjusted target allowance (0 for a daemon not governed);
+/// floor it keeps and the raw headroom-adjusted target allowance (0 until the governor starts);
 /// the current 1-second DAX part refault rate; and the last observed memory PSI averages in basis
 /// points (hundredths of a percent).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -323,9 +343,9 @@ pub struct Governed {
     pub thrashing: bool,
     /// How often the host became full.
     pub fulls: u64,
-    /// The floor the governor keeps the daemon's memory at, 0 for a daemon not governed.
+    /// The floor the governor keeps the daemon's memory at, 0 until it starts.
     pub floor: u64,
-    /// The governor's headroom-adjusted target allowance, 0 for a daemon not governed.
+    /// The governor's headroom-adjusted target allowance, 0 until it starts.
     pub target: u64,
     /// Current 1-second sliding-window DAX part refault rate (parts/sec).
     pub refaults_per_sec: u64,
@@ -333,14 +353,15 @@ pub struct Governed {
     pub psi_some_avg10_bps: u64,
     /// Last observed memory PSI `full avg10` in basis points (`0..=10_000`, 0 if unavailable).
     pub psi_full_avg10_bps: u64,
-    /// Total bytes of cold DAX extent parts harvested via `cachestat(2)` after MGLRU paged them
-    /// out to swap.
+    /// Total bytes of the cache's parts evicted once the kernel had swapped half of them out as
+    /// cold.
     pub kernel_cold_harvested_bytes: u64,
-    /// Total bytes requested for proactive reclaim across low-PSI connected VM cgroups.
+    /// Total bytes of cold memory, the daemon's and its VMs', the kernel took as asked
+    /// ([`reclaim`]).
     pub vm_reclaim_bytes: u64,
-    /// Total proactive `memory.reclaim` writes issued against connected VM cgroups.
+    /// Total requests for it (`memory.reclaim` writes).
     pub vm_reclaim_attempts: u64,
-    /// Total proactive `memory.reclaim` writes that failed with an error other than `EAGAIN`.
+    /// Total of those the kernel refused, rather than met in part.
     pub vm_reclaim_errors: u64,
 }
 
@@ -351,7 +372,7 @@ pub(super) fn governed_on(daemon: &Daemon) -> Governed {
         pressured: daemon.governor.pressured.load(Ordering::Relaxed),
         thrashing: daemon.governor.thrashing.load(Ordering::Relaxed),
         fulls: daemon.governor.fulls.load(Ordering::Relaxed),
-        floor: daemon.governor.floor.load(Ordering::Relaxed),
+        floor: daemon.governor.bounds.get().map_or(0, |bounds| bounds.floor),
         target: daemon.governor.target.load(Ordering::Relaxed),
         refaults_per_sec: daemon.governor.refaults_per_sec.load(Ordering::Relaxed),
         psi_some_avg10_bps: daemon.governor.psi_some_avg10_bps.load(Ordering::Relaxed),
@@ -360,9 +381,9 @@ pub(super) fn governed_on(daemon: &Daemon) -> Governed {
             .governor
             .kernel_cold_harvested_bytes
             .load(Ordering::Relaxed),
-        vm_reclaim_bytes: daemon.governor.vm_reclaim_bytes.load(Ordering::Relaxed),
-        vm_reclaim_attempts: daemon.governor.vm_reclaim_attempts.load(Ordering::Relaxed),
-        vm_reclaim_errors: daemon.governor.vm_reclaim_errors.load(Ordering::Relaxed),
+        vm_reclaim_bytes: daemon.governor.reclaim.bytes.load(Ordering::Relaxed),
+        vm_reclaim_attempts: daemon.governor.reclaim.attempts.load(Ordering::Relaxed),
+        vm_reclaim_errors: daemon.governor.reclaim.errors.load(Ordering::Relaxed),
     }
 }
 
@@ -402,7 +423,7 @@ pub struct MemorySample {
     /// Host total and effective available memory (`min(MemAvailable, cgroup_available)`).
     pub host: HostMemory,
     /// Raw host-wide `/proc/meminfo` `MemAvailable` in bytes (without clamping to `cladefsd`'s
-    /// own cgroup `memory.max`). Proactive VM reclaim triggers only from raw host shortage, never
+    /// own cgroup `memory.max`). Shared reclaim triggers only from raw host shortage, never
     /// because `cladefsd`'s own cgroup limit is tight.
     pub host_available: u64,
     /// Room remaining inside the daemon's own limited cgroup(s) (`memory.max - memory.current +
@@ -416,10 +437,8 @@ pub struct MemorySample {
     /// `cladefsd` itself without sibling VM cgroups' `memory.high` throttling propagating into
     /// `/proc/pressure/memory`.
     pub cgroup_psi: Option<MemoryPressure>,
-    /// Free host swap (zram or disk swap) from `/proc/meminfo` (`SwapFree:`), in bytes.
-    pub host_swap_free: u64,
-    /// Total host swap (zram or disk swap) from `/proc/meminfo` (`SwapTotal:`), in bytes.
-    pub host_swap_total: u64,
+    /// The host's swap.
+    pub swap: HostSwap,
 }
 
 /// The host's memory now (Linux: /proc/meminfo, and the daemon's cgroups').
@@ -439,25 +458,19 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
             "/proc/meminfo: no MemTotal, MemAvailable",
         )
     })?;
-    let host_swap_free = swap_free_of(&meminfo);
-    let host_swap_total = swap_total_of(&meminfo);
+    let swap = HostSwap::of(&meminfo);
     // Reading Linux /proc/self/cgroup runs outside the simulation.
     let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
     let mut cgroup_available: Option<u64> = None;
     let mut cgroup_psi: Option<MemoryPressure> = None;
-    if let Some(path) = cgroup_v2_path_of(&cgroups) {
-        let trimmed = path.trim_matches('/');
-        if !trimmed.is_empty() {
-            let leaf = std::path::Path::new("/sys/fs/cgroup").join(trimmed);
-            cgroup_psi = read_psi(&leaf.join("memory.pressure"));
+    if let Some(path) = cgroup::path_of(&cgroups) {
+        // The root's is the whole host's.
+        if !path.is_empty() {
+            cgroup_psi = read_psi(&cgroup::dir(path).join("memory.pressure"));
         }
-        let mut dir = std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-        loop {
-            if let Some(room) = cgroup_room(&dir)? {
+        for dir in cgroup::up_from(path) {
+            if let Some(room) = cgroup::room(&dir)? {
                 cgroup_available = Some(cgroup_available.map_or(room, |best| best.min(room)));
-            }
-            if !dir.pop() || dir == std::path::Path::new("/sys/fs") {
-                break;
             }
         }
     }
@@ -469,8 +482,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
         cgroup_available,
         host_psi,
         cgroup_psi,
-        host_swap_free,
-        host_swap_total,
+        swap,
     })
 }
 
@@ -506,8 +518,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
         cgroup_available: None,
         host_psi: None,
         cgroup_psi: None,
-        host_swap_free: 0,
-        host_swap_total: 0,
+        swap: HostSwap::default(),
     })
 }
 
@@ -633,7 +644,7 @@ pub fn mglru_enabled_of(raw: &str) -> bool {
 }
 
 /// Whether `/proc/self/status` `CapEff:` includes `CAP_DAC_OVERRIDE` (bit 1), required to write
-/// proactive `memory.reclaim` to connected VM cgroups owned by other users/systemd slices.
+/// the `memory.reclaim` of a cgroup another user owns ([`reclaim`]).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn has_cap_dac_override(proc_status: &str) -> bool {
     const CAP_DAC_OVERRIDE_BIT: u64 = 1 << 1;
@@ -644,207 +655,19 @@ pub fn has_cap_dac_override(proc_status: &str) -> bool {
     u64::from_str_radix(hex.trim(), 16).ok().is_some_and(|mask| mask & CAP_DAC_OVERRIDE_BIT != 0)
 }
 
-/// Extracts the unified cgroup v2 relative path (`0::<path>`) from `/proc/<pid>/cgroup`.
-/// Rejects relative traversal (`..`) and returns `None` for the root cgroup (`/`).
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn cgroup_v2_path_of(proc_cgroup: &str) -> Option<&str> {
-    let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() || trimmed.split('/').any(|part| part.is_empty() || part == "..") {
-        return None;
-    }
-    Some(trimmed)
-}
-
-/// Resolves the unified cgroup v2 directory under `/sys/fs/cgroup` from `/proc/<pid>/cgroup`,
-/// mapping `0::/` to `/sys/fs/cgroup` so containers inside a private cgroup namespace with a
-/// finite root `memory.max` are inspected (review 461 #2934), while rejecting traversal (`..`) or
-/// malformed empty segments.
-#[cfg(all(target_os = "linux", not(madsim)))]
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn cgroup_v2_dir_of(proc_cgroup: &str) -> Option<std::path::PathBuf> {
-    let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
-    if !path.starts_with('/') {
-        return None;
-    }
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
-        return Some(std::path::PathBuf::from("/sys/fs/cgroup"));
-    }
-    if trimmed.split('/').any(|part| part.is_empty() || part == "..") {
-        return None;
-    }
-    Some(std::path::Path::new("/sys/fs/cgroup").join(trimmed))
-}
-
-/// Per-VM cgroup memory observation used by the TMO proactive reclaim policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VmCgroupStats {
-    /// Current resident memory (`memory.current`), in bytes.
-    pub current_bytes: u64,
-    /// Current swap usage (`memory.swap.current`), in bytes.
-    pub swap_current_bytes: u64,
-    /// Finite swap cap (`memory.swap.max`), or `None` for `max` (unlimited).
-    pub swap_max_bytes: Option<u64>,
-    /// Cgroup memory PSI (`memory.pressure`), if available.
-    pub psi: Option<MemoryPressure>,
-}
-
-/// Maximum VM cgroup PSI `some avg10` (1.00%) below which proactive `memory.reclaim` will nudge
-/// cold anonymous guest RAM into swap/zram. Above this, the VM's working set is active.
-pub const VM_RECLAIM_PSI_LIMIT_BPS: u32 = 100;
-
-/// Minimum host free swap (`SwapFree`) reserved for emergency kernel reclaim (256 MiB floor).
-pub const VM_RECLAIM_MIN_SWAP_FREE: u64 = 256 << 20;
-
-/// Maximum total bytes requested across all VM cgroups in one 1-second proactive reclaim pass
-/// (512 MiB/s), further bounded by the current host watermark deficit (`watermark - available`).
-/// Sized so rapid multi-VM spawn bursts compress cold guest pages into zram before `allowance()`
-/// trips `host full`.
-pub const VM_RECLAIM_PASS_MAX: u64 = 512 << 20;
-
-/// Maximum bytes requested per VM cgroup per proactive reclaim pass (64 MiB/s).
-pub const VM_RECLAIM_STEP_MAX: u64 = 64 << 20;
-
-/// Minimum non-zero reclaim step worth writing to `memory.reclaim` (4 MiB).
-pub const VM_RECLAIM_STEP_MIN: u64 = 4 << 20;
-
-/// Resident memory floor per VM cgroup below which proactive TMO reclaim stops (32 MiB): leaves
-/// the active guest kernel + agent hot working set uncompressed in RAM and avoids continuous
-/// re-reclaim CPU churn once cold pages have already moved to zram.
-pub const VM_RECLAIM_MIN_RESIDENT: u64 = 32 << 20;
-
-/// Minimum interval between budgeted background `cachestat(2)` cold-part harvesting scans.
+/// Minimum interval between harvests of the cache's parts the kernel swapped out.
 #[cfg(all(target_os = "linux", not(madsim)))]
 const COLD_HARVEST_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Maximum cached extents inspected per background `cachestat(2)` cold-part scan (round-robin).
+/// The most parts a harvest looks at, going on where the last left off: a `cachestat(2)` each, of
+/// some 9 µs (measured on ubu1, 2026-12-24), so a third of a second for a cache of 32 GiB.
 #[cfg(all(target_os = "linux", not(madsim)))]
-const COLD_HARVEST_SCAN_BUDGET: usize = 64;
+const COLD_HARVEST_PARTS: usize = 32 << 10;
 
-/// Maximum cold MGLRU-swapped DAX bytes harvested per background `cachestat(2)` scan.
+/// The most bytes a harvest evicts, each part unmapped from every VM process that maps it: the rest
+/// stays in zram for the next.
 #[cfg(all(target_os = "linux", not(madsim)))]
-const COLD_HARVEST_MAX_BYTES: u64 = 64 << 20;
-
-/// Minimum interval between proactive VM `memory.reclaim` passes.
-#[cfg(all(target_os = "linux", not(madsim)))]
-const VM_RECLAIM_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Initial and maximum per-cgroup exponential backoff (seconds) when a `memory.reclaim` write
-/// makes zero progress or returns an error.
-#[cfg(all(target_os = "linux", not(madsim)))]
-const VM_RECLAIM_BACKOFF_MIN_SECS: u64 = 2;
-#[cfg(all(target_os = "linux", not(madsim)))]
-const VM_RECLAIM_BACKOFF_MAX_SECS: u64 = 32;
-
-/// How long `cladefsd` holds its own cache growth after proactive VM reclaim makes progress so
-/// the daemon does not immediately expand into the host RAM just reclaimed from VMs.
-#[cfg(all(target_os = "linux", not(madsim)))]
-const VM_RECLAIM_HOLD_DURATION: Duration = Duration::from_secs(5);
-
-/// Host swap reserve kept free for emergency kernel reclaim: one eighth of `SwapTotal`, at least
-/// [`VM_RECLAIM_MIN_SWAP_FREE`] (256 MiB).
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn vm_reclaim_swap_reserve(host_swap_total: u64) -> u64 {
-    (host_swap_total / 8).max(VM_RECLAIM_MIN_SWAP_FREE)
-}
-
-/// Host `MemAvailable` watermark below which proactive TMO VM `memory.reclaim` nudges cold guest
-/// pages into swap/zram: equals `headroom` when `cladefsd` already holds at least
-/// `floor + floor / 4`, and rises by the remaining `floor` exit-band deficit when `held` is
-/// smaller (such as high-density shared-DAX hosts where many VMs share one rootfs) so cold VM
-/// pages are compressed into zram before `allowance()` trips `host full`.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn vm_reclaim_watermark(headroom: u64, floor: u64, held: u64) -> u64 {
-    let floor_exit_band = floor.saturating_add(floor / 4);
-    headroom.saturating_add(floor_exit_band.saturating_sub(held))
-}
-
-/// Total bytes proactive VM reclaim may request in one 1-second pass: bounded by the current
-/// watermark deficit (`watermark - host_available`) and [`VM_RECLAIM_PASS_MAX`].
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn vm_reclaim_pass_budget(headroom: u64, host_available: u64) -> u64 {
-    let deficit = headroom.saturating_sub(host_available).min(VM_RECLAIM_PASS_MAX);
-    let aligned = (deficit / SLAB).saturating_mul(SLAB);
-    if aligned < VM_RECLAIM_STEP_MIN { 0 } else { aligned }
-}
-
-/// Computes how many bytes to request from a connected VM cgroup's `memory.reclaim` on one
-/// proactive pass (Meta TMO pattern): reclaims cold anonymous RAM only from VMs with observable
-/// low PSI when both the host and the VM's cgroup have swap headroom above reserve.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn vm_reclaim_target(
-    vm: VmCgroupStats,
-    host_swap_free: u64,
-    host_swap_total: u64,
-    max_step: u64,
-) -> u64 {
-    let reserve = vm_reclaim_swap_reserve(host_swap_total);
-    if host_swap_free <= reserve || max_step < VM_RECLAIM_STEP_MIN {
-        return 0;
-    }
-    // Require observable cgroup PSI before proactively reclaiming a VM; without PSI we cannot
-    // tell whether the guest's working set is actively faulting.
-    let Some(psi) = vm.psi else {
-        return 0;
-    };
-    if psi.some_avg10_bps >= VM_RECLAIM_PSI_LIMIT_BPS || psi.full_avg10_bps > 0 {
-        return 0;
-    }
-    let host_room = host_swap_free.saturating_sub(reserve);
-    let cgroup_swap_room = match vm.swap_max_bytes {
-        Some(max) => max.saturating_sub(vm.swap_current_bytes),
-        None => u64::MAX,
-    };
-    let above_floor = vm.current_bytes.saturating_sub(VM_RECLAIM_MIN_RESIDENT);
-    let vm_share = (vm.current_bytes / 8).min(above_floor);
-    let raw = max_step.min(host_room).min(cgroup_swap_room).min(vm_share);
-    let aligned = (raw / SLAB).saturating_mul(SLAB);
-    if aligned < VM_RECLAIM_STEP_MIN { 0 } else { aligned }
-}
-
-/// What the cgroup at `dir` leaves room for, if it is limited: its limit (memory.max) less what it
-/// holds (memory.current), of which its inactive files' pages (memory.stat's inactive_file) are
-/// reclaimable.
-#[cfg(target_os = "linux")]
-fn cgroup_room(dir: &std::path::Path) -> std::io::Result<Option<u64>> {
-    Ok(cgroup_max_and_room(dir)?.map(|(_, room)| room))
-}
-
-#[cfg(target_os = "linux")]
-fn cgroup_max_and_room(dir: &std::path::Path) -> std::io::Result<Option<(u64, u64)>> {
-    // Reading Linux cgroupfs memory limits runs outside the simulation.
-    let read = |file: &str| match std::fs::read_to_string(dir.join(file)) {
-        Ok(text) => Ok(Some(text)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    };
-    let (Some(max_raw), Some(current), Some(stat)) =
-        (read("memory.max")?, read("memory.current")?, read("memory.stat")?)
-    else {
-        return Ok(None);
-    };
-    // Reject an invalid limit in the else branch.
-    let Some(max) = max_raw.trim().parse::<u64>().ok() else {
-        return Ok(None);
-    };
-    Ok(room_of(&max_raw, &current, &stat).map(|room| (max, room)))
-}
-
-/// A cgroup's room, of its memory.max, memory.current and memory.stat: none if unlimited.
-pub fn room_of(max: &str, current: &str, stat: &str) -> Option<u64> {
-    // max, unlimited, is no number: no room said.
-    let max: u64 = max.trim().parse().ok()?;
-    // Not a number: no room said, as for a cgroup unlimited.
-    let current: u64 = current.trim().parse().ok()?;
-    // Not a number: none inactive, as a kernel without the field has none.
-    let inactive: u64 = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("inactive_file "))
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    Some((max + inactive).saturating_sub(current))
-}
+const COLD_HARVEST_MAX_BYTES: u64 = 512 << 20;
 
 /// What the daemon may hold: its `bytes`, and whether the host is `full`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -855,17 +678,24 @@ pub struct Allowance {
     pub full: bool,
 }
 
-/// What the daemon may hold, holding `held`, of `host`, leaving `headroom`, and `floor` at least
-/// ([`floor`]): whole slabs, one at least. cladefs: and whether the host is full, the room under
-/// the floor, `was` it as the last look found it: entered under the floor, left only past it and a
-/// quarter more, so that a host at its edge doesn't refuse and take cells by turns (board 5662).
-pub fn allowance(held: u64, host: HostMemory, headroom: u64, floor: u64, was: bool) -> Allowance {
-    let room = (held + host.available).saturating_sub(headroom);
+/// The room for the daemon under which a host found full, its room under `floor`, is so still: a
+/// quarter more, so that one at its edge doesn't refuse and take cells by turns (board 5662).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn full_until(floor: u64) -> u64 {
+    floor.saturating_add(floor / 4)
+}
+
+/// What the daemon may hold, holding `held`, of `host`, within `bounds`: what leaves the headroom,
+/// the floor at least and the ceiling at most, in whole slabs. cladefs: and whether the host is
+/// full, the room under the floor, whatever the ceiling, `was` it as the last look found it
+/// ([`full_until`]).
+pub fn allowance(held: u64, host: HostMemory, bounds: &MemoryBounds, was: bool) -> Allowance {
+    let room = (held + host.available).saturating_sub(bounds.headroom);
     let full = match was {
-        true => room < floor + floor / 4,
-        false => room < floor,
+        true => room < full_until(bounds.floor),
+        false => room < bounds.floor,
     };
-    Allowance { bytes: (room.max(floor) / SLAB * SLAB).max(SLAB), full }
+    Allowance { bytes: room.max(bounds.floor).min(bounds.ceiling) / SLAB * SLAB, full }
 }
 
 /// Each tenant's share of `target` bytes by its weight, of `tenants`' (ID, weight): what it keeps
@@ -890,19 +720,17 @@ pub fn shares(target: u64, tenants: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// configuration.
 /// cladefs: a supervised service on the daemon's runtime ([`super::run::service`]), as its shrinks
 /// wait for the pages they evict holding no thread (board 2946).
-pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Result<(), String> {
-    let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
-    let limit = limit(host.total);
-    let (headroom, floor) = (headroom_for(limit, cfg.headroom), floor_for(limit, cfg.floor));
-    // cladefs: its host's support checked by the doctor before the daemon started (board 14217).
-    daemon.governor.floor.store(floor, Ordering::Relaxed);
+pub(super) fn start_on(daemon: &Arc<Daemon>, bounds: MemoryBounds) -> Result<(), String> {
+    daemon.governor.bounds.set(bounds).map_err(|_| "the memory governor started already")?;
+    // Its first look comes only once its thread runs: within the memory it may have till then.
+    memory::apply_initial_limits(daemon, bounds.memory);
     // Unify periodic memory governance with reactive slab relief onto one OS eviction thread
     // outside madsim/Shuttle (board 11703), avoiding a second eviction loop competing with relief.
     #[cfg(not(madsim))]
     {
         daemon.host.cache().relieve_pressure();
         let weak = Arc::downgrade(daemon);
-        let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), headroom, floor);
+        let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), bounds);
         let mut started = false;
         if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
             if !started {
@@ -915,21 +743,22 @@ pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Resul
             let Some(daemon) = weak.upgrade() else { return };
             if let Some((allowance, mode)) = tick.sample_and_decide(&daemon) {
                 memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
+                record_pass(&daemon);
             }
         }) {
             return Ok(());
         }
     }
     let governing = Arc::clone(daemon);
-    crate::run::service(daemon, "memory governor", move || govern_every(governing, headroom, floor))
+    crate::run::service(daemon, "memory governor", move || govern_every(governing, bounds))
         .map_err(|err| format!("starting the memory governor: {err}"))
 }
 
-/// The host's support for governed mode on Linux (board 14217's doctor runs these, every one, before
+/// The host's support for the governor on Linux (board 14217's doctor runs these, every one, before
 /// the daemon starts, refusing if any fails): `cachestat(2)`; MGLRU enabled; host swap
-/// (`SwapTotal >= floor`); and cgroup v2 reclaim permissions, a writable cgroup2 `/sys/fs/cgroup`
-/// plus either `CAP_DAC_OVERRIDE` or explicit `[memory].vm_cgroup_delegated = true` when VM cgroups
-/// are delegated to the daemon's user. Each check's name, and what it found, or what is wrong.
+/// (`SwapTotal >= floor`), on zram alone ([`swap`]); and what shared reclaim needs ([`reclaim`]), a
+/// writable cgroup2 `/sys/fs/cgroup` plus either `CAP_DAC_OVERRIDE` or explicit
+/// `[memory].vm_cgroup_delegated = true`. Each check's name, and what it found, or what is wrong.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn governed_checks(
     floor: u64,
@@ -941,8 +770,8 @@ pub fn governed_checks(
     // Host kernel sysfs/procfs checks run outside the simulation.
     let mglru = match std::fs::read_to_string("/sys/kernel/mm/lru_gen/enabled") {
         Err(err) => Err(format!(
-            "reading /sys/kernel/mm/lru_gen/enabled: {err} (Linux MGLRU is required for unified \
-             memory governance)"
+            "reading /sys/kernel/mm/lru_gen/enabled: {err} (Linux MGLRU is required, by which the \
+             kernel tells cold memory from hot)"
         )),
         Ok(raw) if mglru_enabled_of(&raw) => Ok(format!("enabled ({})", raw.trim())),
         Ok(_) => Err("MGLRU is disabled (/sys/kernel/mm/lru_gen/enabled=0); run `cladefsd \
@@ -950,41 +779,43 @@ pub fn governed_checks(
             .into()),
     };
     // Host procfs swap check runs outside the simulation.
-    let swap = std::fs::read_to_string("/proc/meminfo")
+    let swap_size = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("reading /proc/meminfo: {err}"))
         .and_then(|meminfo| match swap_total_of(&meminfo) {
             total if total >= floor => Ok(format!("{total} bytes, the floor {floor}")),
             total => Err(format!(
                 "{total} bytes of swap (SwapTotal), below the governed floor {floor} bytes; run \
-                 `cladefsd --setup-host` to provision zram or configure swap"
+                 `cladefsd --setup-host` to provision zram"
             )),
         });
     let reclaim = match vm_cgroup_delegated {
-        true => Ok("VM cgroups delegated ([memory].vm_cgroup_delegated)".to_owned()),
+        // Which cgroup that is, only its VMs say, once connected (`cladefsd --doctor --vm`).
+        true => Ok("delegated, as [memory].vm_cgroup_delegated says".to_owned()),
         // Host procfs capability check runs outside the simulation.
         false => std::fs::read_to_string("/proc/self/status")
             .map_err(|err| format!("reading /proc/self/status: {err}"))
             .and_then(|status| match has_cap_dac_override(&status) {
                 true => Ok("CAP_DAC_OVERRIDE held".to_owned()),
-                false => Err("missing CAP_DAC_OVERRIDE for proactive VM memory.reclaim (set \
-                     AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE, or \
-                     delegate VM cgroups to the daemon user and set \
-                     [memory].vm_cgroup_delegated = true)"
+                false => Err("missing CAP_DAC_OVERRIDE to write the memory.reclaim of the cgroup \
+                     over the daemon and its VMs, and of each VM's (set \
+                     AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE, or give \
+                     the daemon's user those files and set [memory].vm_cgroup_delegated = true)"
                     .to_owned()),
             }),
     };
     vec![
         ("cachestat", cachestat),
         ("MGLRU", mglru),
-        ("swap", swap),
+        ("swap", swap_size),
+        ("swap on zram alone", swap::on_zram_alone()),
         ("cgroup2 at /sys/fs/cgroup", cgroup2_writable()),
-        ("VM memory reclaim", reclaim),
+        ("shared memory reclaim", reclaim),
     ]
 }
 
-/// Whether `/sys/fs/cgroup` is cgroup v2, mounted writable: VM reclaim finds VM cgroups by their
-/// cgroup v2 paths alone (`cgroup_v2_path_of`), so that a v1 or hybrid mount, which passed before,
-/// left it reclaiming nothing (board 14217).
+/// Whether `/sys/fs/cgroup` is cgroup v2, mounted writable: shared reclaim finds the cgroups of the
+/// daemon and its VMs by their cgroup v2 paths alone ([`cgroup::path_of`]), so that a v1 or hybrid
+/// mount, which passed before, left it reclaiming nothing (board 14217).
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn cgroup2_writable() -> Result<String, String> {
     // SAFETY: `libc::statfs` is a plain C struct where an all-zero bit pattern is valid.
@@ -1014,7 +845,7 @@ fn cgroup2_writable() -> Result<String, String> {
     Ok("cgroup v2, writable".into())
 }
 
-/// Governed mode's prerequisites, as [`governed_checks`] finds them: the first failing.
+/// The governor's prerequisites, as [`governed_checks`] finds them: the first failing.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(), String> {
     match governed_checks(floor, vm_cgroup_delegated).into_iter().find(|(_, found)| found.is_err())
@@ -1025,12 +856,12 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 }
 
 /// Idempotent root pre-start host setup (`cladefsd --setup-host`, e.g. systemd
-/// `ExecStartPre=+/usr/local/bin/cladefsd --setup-host`): verifies `cachestat(2)`, enables MGLRU
-/// and sets `min_ttl_ms` if zero, and provisions a zstd zram swap device sized to `MemTotal`
-/// (zero physical RAM used until pages compress into it at ~4–5×) if host swap is below the
-/// governed floor.
+/// `ExecStartPre=+/usr/local/bin/cladefsd --setup-host`): verifies `cachestat(2)` and that no swap
+/// is on a disk ([`swap`]), which it leaves for the operator to turn off, enables MGLRU and sets
+/// `min_ttl_ms` if zero, and provisions a zstd zram swap device sized to `MemTotal` (zero physical
+/// RAM used until pages compress into it at ~4–5×) if host swap is below the governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
+pub fn setup_host(cfg: MemoryGovernorConfig) -> Result<(), String> {
     use confine::spawn::Spawn;
 
     struct ZramCleanup(Option<u32>);
@@ -1046,6 +877,7 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     }
 
     cladefs_core::slabs::require_cachestat().map_err(|err| format!("setup-host: {err}"))?;
+    swap::on_zram_alone().map_err(|err| format!("setup-host: {err}"))?;
 
     // Host sysfs MGLRU configuration runs outside the simulation.
     let lru_path = std::path::Path::new("/sys/kernel/mm/lru_gen/enabled");
@@ -1075,7 +907,9 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
         .ok_or_else(|| "setup-host: /proc/meminfo missing MemTotal/MemAvailable".to_owned())?;
-    let required = floor_for(limit(total), floor);
+    let required = MemoryBounds::of(cfg, total, limit(total))
+        .map_err(|err| format!("setup-host: {err}"))?
+        .floor;
     let swap_total = swap_total_of(&meminfo);
     if swap_total >= required {
         log::info!(
@@ -1149,12 +983,6 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     cleanup.0 = None;
     log::info!("cladefsd --setup-host: provisioned {dev_path} ({disksize} bytes, priority 100)");
     Ok(())
-}
-
-/// Starts the process's default daemon's memory governor.
-#[cfg(not(madsim))]
-pub fn start() -> Result<(), String> {
-    start_on(Daemon::process(), MemoryGovernorConfig::default())
 }
 
 /// Part refaults/sec at or above which the governor considers the extent cache actively thrashing
@@ -1252,13 +1080,14 @@ pub enum ReclaimMode {
     /// (`>= floor`) so `cladefsd` stops growing without surrendering hot mapped DAX extents in a
     /// ratchet loop.
     IdleOnly,
-    /// Genuine memory pressure (own cgroup `memory.max` tight/emergency, own cgroup PSI active,
-    /// or host low with active kernel memory pressure or emergency headroom): reclaim derived
-    /// caches and idle extents immediately, and shrink mapped DAX extents by at most
-    /// `max_shrink_bytes` toward `allowance` (never below `floor`).
+    /// Past the ceiling, or genuine memory pressure (own cgroup `memory.max` tight/emergency, own
+    /// cgroup PSI active, or host low with active kernel memory pressure or emergency headroom):
+    /// reclaim derived caches and idle extents immediately, and shrink mapped DAX extents by at
+    /// most `max_shrink_bytes` toward `allowance` (never below `floor`).
     Mapped {
-        /// Maximum mapped DAX bytes to evict in this tick (`u64::MAX` when own `memory.max` is
-        /// below the emergency watermark `headroom / 4` to prevent cgroup OOM kills).
+        /// Maximum mapped DAX bytes to evict in this tick (`u64::MAX` past the ceiling, and when
+        /// own `memory.max` is below the emergency watermark `headroom / 4` to prevent cgroup OOM
+        /// kills).
         max_shrink_bytes: u64,
     },
 }
@@ -1341,18 +1170,18 @@ fn psi_delta_us(psi: Option<MemoryPressure>, prev: &mut Option<u64>) -> u64 {
 }
 
 /// Computes the governor's reclaim and backpressure decision for one tick from the daemon's
-/// governed bytes, host/cgroup memory and PSI sample, headroom, floor, 1-second refault rate, and
-/// elapsed time since the previous tick.
+/// governed bytes, host/cgroup memory and PSI sample, bounds, 1-second refault rate, and elapsed time
+/// since the previous tick.
 pub fn decide(
     held: u64,
     sample: MemorySample,
-    headroom: u64,
-    floor: u64,
+    bounds: &MemoryBounds,
     refaults_per_sec: u64,
     elapsed: Duration,
     state: &mut PolicyState,
 ) -> Decision {
-    let base = allowance(held, sample.host, headroom, floor, state.full);
+    let MemoryBounds { ceiling, headroom, floor, .. } = *bounds;
+    let base = allowance(held, sample.host, bounds, state.full);
     let thrashing = match state.thrashing {
         true => refaults_per_sec > REFAULT_THRASH_EXIT,
         false => refaults_per_sec >= REFAULT_THRASH_ENTER,
@@ -1393,9 +1222,10 @@ pub fn decide(
     let rate_limited = (excess / 4).clamp(MAPPED_SHRINK_MIN, MAPPED_SHRINK_MAX);
     let mode = if held <= base.bytes {
         ReclaimMode::None
-    } else if cgroup_emergency {
-        // Own cgroup `memory.max` critically low (< headroom / 4): shrink promptly to avoid
-        // cgroup OOM kill, even while refaulting.
+    } else if held > ceiling || cgroup_emergency {
+        // Past its ceiling, or own cgroup `memory.max` critically low (< headroom / 4): shrink
+        // promptly, to hold no more than it was given, or to avoid cgroup OOM kill, even while
+        // refaulting.
         ReclaimMode::Mapped { max_shrink_bytes: u64::MAX }
     } else if host_emergency {
         // Host `MemAvailable` critically low (< headroom / 4): never let `thrashing` veto host
@@ -1418,7 +1248,7 @@ pub fn decide(
     // hysteresis band independent of `cladefsd`'s cgroup fullness (board 16619, review 842 #4941).
     let host_room = held.saturating_add(sample.host_available).saturating_sub(headroom);
     let host_full = match state.host_full {
-        true => host_room < floor.saturating_add(floor / 4),
+        true => host_room < full_until(floor),
         false => host_room < floor,
     };
     let disk_reclaim_pressured = match state.disk_reclaim_pressured {
@@ -1443,36 +1273,42 @@ pub fn decide(
 }
 
 struct GovernorLoop {
-    headroom: u64,
-    floor: u64,
+    bounds: MemoryBounds,
+    #[cfg(madsim)]
+    others: simulated::Others,
     policy: PolicyState,
     refaults: RefaultWindow,
     last_tick: std::time::Instant,
     #[cfg(all(target_os = "linux", not(madsim)))]
     last_cold_harvest: std::time::Instant,
     #[cfg(all(target_os = "linux", not(madsim)))]
-    last_vm_reclaim: std::time::Instant,
+    last_reclaim: std::time::Instant,
 }
 
 impl GovernorLoop {
-    fn new(initial_refaults: u64, headroom: u64, floor: u64) -> Self {
+    fn new(initial_refaults: u64, bounds: MemoryBounds) -> Self {
         let now = std::time::Instant::now();
         Self {
-            headroom,
-            floor,
+            bounds,
+            #[cfg(madsim)]
+            others: simulated::Others::default(),
             policy: PolicyState::default(),
             refaults: RefaultWindow::new(initial_refaults),
             last_tick: now,
             #[cfg(all(target_os = "linux", not(madsim)))]
             last_cold_harvest: now,
             #[cfg(all(target_os = "linux", not(madsim)))]
-            last_vm_reclaim: now,
+            last_reclaim: now,
         }
     }
 
     fn sample_and_decide(&mut self, daemon: &Arc<Daemon>) -> Option<(u64, ReclaimMode)> {
         let now = std::time::Instant::now();
         let elapsed = now.saturating_duration_since(self.last_tick).max(Duration::from_millis(1));
+        let held = memory::governed_bytes_on(daemon);
+        #[cfg(madsim)]
+        let sample = self.others.sample(self.bounds.ceiling, held);
+        #[cfg(not(madsim))]
         let sample = match memory_sample() {
             Ok(sample) => sample,
             Err(err) => {
@@ -1487,16 +1323,8 @@ impl GovernorLoop {
         let was_full = daemon.governor.full.load(Ordering::Relaxed);
         let was_thrashing = daemon.governor.thrashing.load(Ordering::Relaxed);
         self.policy.full = was_full;
-        let held = memory::governed_bytes_on(daemon);
-        let decision = decide(
-            held,
-            sample,
-            self.headroom,
-            self.floor,
-            refaults_per_sec,
-            elapsed,
-            &mut self.policy,
-        );
+        let decision =
+            decide(held, sample, &self.bounds, refaults_per_sec, elapsed, &mut self.policy);
         let reported_psi = sample.cgroup_psi.or(sample.host_psi).unwrap_or_default();
         daemon.governor.pressured.store(decision.pressured, Ordering::Relaxed);
         daemon.governor.thrashing.store(decision.thrashing, Ordering::Relaxed);
@@ -1522,7 +1350,7 @@ impl GovernorLoop {
                 "cladefsd: the host's memory is {}: {} bytes available, the floor {}",
                 if decision.full { "full, making no cell more" } else { "no longer full" },
                 sample.host.available,
-                self.floor
+                self.bounds.floor
             );
         }
         if decision.thrashing != was_thrashing {
@@ -1532,7 +1360,7 @@ impl GovernorLoop {
                 if decision.thrashing { "detected, holding mapped extents" } else { "cleared" },
                 sample.host.available,
                 decision.allowance,
-                self.floor
+                self.bounds.floor
             );
         }
         daemon.governor.full.store(decision.full, Ordering::Relaxed);
@@ -1543,38 +1371,30 @@ impl GovernorLoop {
                 self.last_cold_harvest = now;
                 if !decision.thrashing
                     && (decision.pressured
-                        || sample.host.available < self.headroom.saturating_mul(2))
+                        || sample.host.available < self.bounds.headroom.saturating_mul(2))
                 {
                     spawn_cold_harvest(daemon);
                 }
             }
-            if now.saturating_duration_since(self.last_vm_reclaim) >= VM_RECLAIM_INTERVAL {
-                self.last_vm_reclaim = now;
-                // Budget proactive VM reclaim strictly from raw host `MemAvailable`,
-                // never `cladefsd`'s own cgroup limit (swapping sibling VMs cannot free
-                // room inside `cladefsd`'s cgroup). Raise the watermark when `held < floor`
-                // so cold VM pages compress into zram before `allowance()` trips `host full`.
-                let watermark = vm_reclaim_watermark(self.headroom, self.floor, held);
-                let pass_budget = vm_reclaim_pass_budget(watermark, sample.host_available);
-                if pass_budget > 0
-                    && sample.host_swap_free > vm_reclaim_swap_reserve(sample.host_swap_total)
+            if now.saturating_duration_since(self.last_reclaim) >= reclaim::INTERVAL {
+                self.last_reclaim = now;
+                // By the host's own `MemAvailable`, never the room in the daemon's cgroup, if
+                // limited: what is swapped out elsewhere makes none there.
+                let watermark = reclaim::watermark(self.bounds.headroom, self.bounds.floor, held);
+                let target = reclaim::target(watermark);
+                if sample.host_available < watermark
+                    && reclaim::pass_budget(target, sample.host_available, sample.swap) > 0
                 {
-                    spawn_vm_reclaim(
-                        daemon,
-                        sample.host_swap_free,
-                        sample.host_swap_total,
-                        pass_budget,
-                    );
+                    reclaim::spawn(daemon, target);
                 }
             }
         }
 
-        // While proactive VM reclaim is actively running or recently reclaimed guest RAM,
-        // cap `cladefsd`'s growth at its current resident size so it does not ratchet
-        // guest RAM into swap only to consume the freed RAM itself.
+        // While memory is reclaimed, and just after, the daemon grows no further than it is, so
+        // that it doesn't push the VMs' memory out only to take the room itself.
         #[cfg(all(target_os = "linux", not(madsim)))]
-        let effective_allowance = if is_vm_reclaim_holding(daemon, now) {
-            let held_aligned = held.div_ceil(SLAB).saturating_mul(SLAB).max(self.floor);
+        let effective_allowance = if reclaim::holds_growth(daemon, now) {
+            let held_aligned = held.div_ceil(SLAB).saturating_mul(SLAB).max(self.bounds.floor);
             decision.allowance.min(held_aligned)
         } else {
             decision.allowance
@@ -1586,70 +1406,60 @@ impl GovernorLoop {
     }
 }
 
-/// cladefs: governs `daemon`'s memory now and every [`INTERVAL`] after, leaving `headroom` free
-/// and keeping `floor` ([`start_on`]), used when no OS eviction thread runs (madsim / Shuttle).
-async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
-    let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), headroom, floor);
+/// cladefs: governs `daemon`'s memory now and every [`INTERVAL`] after, within `bounds`
+/// ([`start_on`]), used when no OS eviction thread runs (madsim / Shuttle).
+async fn govern_every(daemon: Arc<Daemon>, bounds: MemoryBounds) {
+    let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), bounds);
     loop {
         if let Some((effective_allowance, mode)) = tick.sample_and_decide(&daemon) {
             memory::govern_with_on(&daemon, effective_allowance, mode).await;
+            record_pass(&daemon);
         }
         tokio::time::sleep(INTERVAL).await;
     }
 }
 
-/// cladefs: the memory of a daemon given its memory (`[memory].bytes`, board 17698, hotbed
-/// question 733): its caches', what a governed daemon's governor allows it, constant here, the
-/// extent cache and every cache the governor trims within its allowance
-/// ([`super::memory::govern_with_on`]: the cells' page cache, the parts held for framings, the
-/// recent parts and tails, the framings' spare buffers, the decoded maps kept), and its
-/// tenants' bytes in flight within a quarter of it; and the bounds of its work that went by a
-/// governed host's defaults, scaled to it: its uploads' memory and its cells' dirty pages. The
-/// rest of its work keeps its own bounds, as a governed daemon's headroom takes them
-/// (`crate::process::AnonBudget`). Before, the governor ran not at all for such a daemon, and its
-/// page cache and uploads went by their defaults (256 MiB, 512 MiB), so that a daemon given 64
-/// MiB held 183 MiB a cold restart after: the RewindVM's full_chaos suite saw a guest's kernel kill
-/// it so.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FixedBudget {
-    /// Its caches' memory, `[memory].bytes`: the governor's allowance.
-    pub caches: u64,
-    /// The upload memory: `[bucket].upload_memory`, or the caches' memory, no less than the
-    /// largest object an upload holds whole, an extent's, and no more than a small governed host's
-    /// ([`local_cell::upload::UPLOAD_BYTES`]).
-    pub uploads: u64,
-    /// The dirty bytes past which the cells' writers wait for write-back, which the page cache
-    /// holds past its caches' share: a fifth of the caches, as the governor sizes the page cache's
-    /// own bound (`local_cell::pages::PageCache::size_to`), 8 MiB at least.
-    pub dirty: u64,
-}
+/// A simulated host's memory, which the governor governs its daemon by as by a real host's: the
+/// process's `/proc` is the test host's, which every simulated host would share.
+#[cfg(madsim)]
+mod simulated {
+    use super::{HostMemory, HostSwap, MemorySample};
 
-impl FixedBudget {
-    /// The budget of a daemon given `caches`, its uploads' memory `uploads` if set.
-    pub fn of(caches: u64, uploads: Option<u64>) -> Self {
-        let uploads = uploads.unwrap_or_else(|| Self::default_uploads(caches));
-        Self { caches, uploads, dirty: (caches / 5).max(8 << 20) }
+    /// All the memory of a host whose daemon may hold `ceiling`: twice that, so that, the headroom
+    /// (half of so small a host) left, the daemon may hold its ceiling while nothing else takes any.
+    pub(super) fn total(ceiling: u64) -> u64 {
+        ceiling.saturating_mul(2)
     }
 
-    /// The upload memory of a daemon given `caches`, unless set: as much, an extent's at least,
-    /// and no more than a small governed host's.
-    pub fn default_uploads(caches: u64) -> u64 {
-        caches.clamp(cladefs_core::OpenCell::MAX_EXTENT, local_cell::upload::UPLOAD_BYTES)
+    /// What else on the host, its VMs, holds of its memory.
+    #[derive(Default)]
+    pub(super) struct Others {
+        bytes: u64,
     }
 
-    /// The options of the page cache of a daemon of this budget: dirty within [`Self::dirty`],
-    /// written back from a quarter of it, clean within the caches', which the governor sizes it to.
-    pub fn pages(&self) -> local_cell::pages::Options {
-        local_cell::pages::Options {
-            background: self.dirty / 4,
-            hard: self.dirty,
-            most: self.caches,
-            ..local_cell::pages::Options::default()
+    impl Others {
+        /// The host's memory as a daemon of `ceiling` holding `held` finds it, others taking some of
+        /// it and giving it back as the run says: a quarter of the ceiling at most, which leaves the
+        /// daemon three quarters, so never full, as a run's cells are to be made.
+        pub(super) fn sample(&mut self, ceiling: u64, held: u64) -> MemorySample {
+            if bucket_cell::buggify!(0.1) {
+                self.bytes = bucket_cell::buggify::below(ceiling / 4 + 1);
+            }
+            let total = total(ceiling);
+            let available = total.saturating_sub(held).saturating_sub(self.bytes);
+            MemorySample {
+                host: HostMemory { total, available },
+                host_available: available,
+                cgroup_available: None,
+                host_psi: None,
+                cgroup_psi: None,
+                swap: HostSwap::default(),
+            }
         }
     }
 }
 
-/// Highest cache total held for three consecutive fixed-budget passes. A stats poll
+/// Highest cache total held for three consecutive passes. A stats poll
 /// can miss a trim entirely or see one between-pass spike for several reads (board 18868).
 #[derive(Default)]
 struct Sustained {
@@ -1669,7 +1479,7 @@ impl Sustained {
     }
 }
 
-fn record_fixed_pass(daemon: &Daemon) {
+fn record_pass(daemon: &Daemon) {
     if daemon.stats_file.get().is_some_and(Option::is_some) {
         let now = memory::Held::on(daemon);
         daemon.governor.sustained.lock().unwrap().record(now);
@@ -1699,38 +1509,6 @@ fn sustained_cache_peak_requires_three_consecutive_passes() {
     }
 }
 
-/// cladefs: governs `daemon`'s memory within `budget` now and every [`INTERVAL`] after, as
-/// [`start_on`] does a governed daemon's, but for its allowance, the budget's caches' share
-/// whatever the host's memory: a supervised service on the daemon's runtime under madsim, else
-/// a tick of the eviction thread.
-pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Result<(), String> {
-    daemon.governor.fixed.set(budget).map_err(|_| "the memory governor started already")?;
-    let allowance = budget.caches;
-    memory::apply_initial_fixed_limits(daemon, allowance);
-    let mode = ReclaimMode::Mapped { max_shrink_bytes: u64::MAX };
-    #[cfg(not(madsim))]
-    {
-        daemon.host.cache().relieve_pressure();
-        let weak = Arc::downgrade(daemon);
-        if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
-            let Some(daemon) = weak.upgrade() else { return };
-            memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
-            record_fixed_pass(&daemon);
-        }) {
-            return Ok(());
-        }
-    }
-    let governing = Arc::clone(daemon);
-    crate::run::service(daemon, "memory governor", move || async move {
-        loop {
-            memory::govern_with_on(&governing, allowance, mode).await;
-            record_fixed_pass(&governing);
-            tokio::time::sleep(INTERVAL).await;
-        }
-    })
-    .map_err(|err| format!("starting the memory governor: {err}"))
-}
-
 /// Runs one non-overlapping background blocking task guarded by an `AtomicBool` on `daemon`,
 /// ensuring concurrent triggers skip rather than pile up and the flag always clears on exit/panic.
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -1757,18 +1535,16 @@ fn spawn_non_overlapping(
     });
 }
 
-/// Runs one non-overlapping budgeted `cachestat(2)` cold-part harvest pass on a blocking worker
-/// thread so syscalls never stall the eviction thread.
+/// Evicts the cache's parts the kernel swapped half of out as cold ([`reclaim`]), which would else
+/// hold zram for what is kept elsewhere: on a blocking worker, never the thread that evicts.
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn spawn_cold_harvest(daemon: &Arc<Daemon>) {
     spawn_non_overlapping(
         daemon,
         |d| &d.governor.cold_harvest_busy,
         |daemon| {
-            let harvested = daemon
-                .host
-                .cache()
-                .evict_kernel_cold(COLD_HARVEST_SCAN_BUDGET, COLD_HARVEST_MAX_BYTES);
+            let harvested =
+                daemon.host.cache().evict_kernel_cold(COLD_HARVEST_PARTS, COLD_HARVEST_MAX_BYTES);
             if harvested > 0 {
                 daemon.governor.kernel_cold_harvested_bytes.fetch_add(harvested, Ordering::Relaxed);
             }
@@ -1776,270 +1552,9 @@ fn spawn_cold_harvest(daemon: &Arc<Daemon>) {
     );
 }
 
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn is_vm_reclaim_holding(daemon: &Daemon, now: std::time::Instant) -> bool {
-    if daemon.governor.vm_reclaim_busy.load(Ordering::Acquire) {
-        return true;
-    }
-    let hold_until = *daemon.governor.vm_reclaim_hold_until.lock().unwrap();
-    hold_until.is_some_and(|until| now < until)
-}
-
-/// Runs one non-overlapping TMO proactive `memory.reclaim` pass across connected external VM
-/// processes' cgroups on a blocking worker thread so synchronous kernel reclaim never stalls the
-/// eviction thread. Completely orchestrator-agnostic: discovers each VM's cgroup from its
-/// authenticated `SO_PEERPIDFD`.
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn spawn_vm_reclaim(
-    daemon: &Arc<Daemon>,
-    host_swap_free: u64,
-    host_swap_total: u64,
-    pass_budget: u64,
-) {
-    spawn_non_overlapping(
-        daemon,
-        |d| &d.governor.vm_reclaim_busy,
-        move |daemon| {
-            reclaim_connected_vms(daemon, host_swap_free, host_swap_total, pass_budget);
-        },
-    );
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
-    // Missing cgroup file (process exited or memory controller absent): skip this cgroup
-    // (cgroupfs runs outside the simulation).
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn read_cgroup_limit(path: &std::path::Path) -> Option<Option<u64>> {
-    // Missing cgroup file (process exited or swap controller absent): skip this cgroup
-    // (cgroupfs runs outside the simulation).
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed == "max" {
-        return Some(None);
-    }
-    // Unparseable numeric limit: ignore this cgroup rather than guessing.
-    Some(Some(trimmed.parse().ok()?))
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> {
-    let mut dir = leaf.to_path_buf();
-    let mut tightest: Option<u64> = None;
-    loop {
-        if let Some(Some(max)) = read_cgroup_limit(&dir.join("memory.swap.max")) {
-            let cur = read_cgroup_u64(&dir.join("memory.swap.current")).unwrap_or(0);
-            let room = max.saturating_sub(cur);
-            tightest = Some(tightest.map_or(room, |best| best.min(room)));
-        }
-        if !dir.pop()
-            || dir == std::path::Path::new("/sys/fs/cgroup")
-            || dir == std::path::Path::new("/sys/fs")
-        {
-            return tightest;
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn write_memory_reclaim(path: &std::path::Path, cmd: &[u8]) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // Open write-only without O_CREAT so a vanishing cgroup fails ENOENT cleanly (cgroupfs runs
-    // outside the simulation).
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    // Issue a single raw write(2) without std::io::Write's EINTR retry loop: Linux stops
-    // memory.reclaim early on signal rather than expecting silent retries.
-    // SAFETY: `file` is a valid open fd and `cmd` points to `cmd.len()` readable bytes.
-    let rc = unsafe { libc::write(file.as_raw_fd(), cmd.as_ptr().cast(), cmd.len()) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn record_vm_reclaim_backoff(daemon: &Daemon, rel: &str, now: std::time::Instant) {
-    let mut map = daemon.governor.vm_reclaim_backoff.lock().unwrap();
-    let entry = map
-        .entry(rel.to_owned())
-        .and_modify(|b| {
-            b.delay_secs = b.delay_secs.saturating_mul(2).min(VM_RECLAIM_BACKOFF_MAX_SECS);
-            b.next_try = now + Duration::from_secs(b.delay_secs);
-        })
-        .or_insert(VmReclaimBackoff {
-            next_try: now + Duration::from_secs(VM_RECLAIM_BACKOFF_MIN_SECS),
-            delay_secs: VM_RECLAIM_BACKOFF_MIN_SECS,
-        });
-    let _ = entry;
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn reclaim_connected_vms(
-    daemon: &Daemon,
-    mut host_swap_free: u64,
-    host_swap_total: u64,
-    pass_budget: u64,
-) {
-    let cgroups = crate::server::connected_vm_cgroups(daemon);
-    if cgroups.is_empty() || pass_budget < VM_RECLAIM_STEP_MIN {
-        return;
-    }
-    // Unreadable own cgroup (unusual procfs): proceed with empty own path so we only skip root
-    // (procfs runs outside the simulation).
-    let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|s| cgroup_v2_path_of(&s).map(str::to_owned));
-
-    let now = std::time::Instant::now();
-    // Prune backoff entries for VMs that are no longer connected so the map stays bounded.
-    {
-        let live: std::collections::HashSet<&str> = cgroups.iter().map(String::as_str).collect();
-        let mut map = daemon.governor.vm_reclaim_backoff.lock().unwrap();
-        map.retain(|k, _| live.contains(k.as_str()));
-    }
-
-    let mut eligible = Vec::new();
-    for rel in &cgroups {
-        // Never reclaim cladefsd's own cgroup or an ancestor containing cladefsd.
-        if let Some(own) = &own_cgroup
-            && (own == rel || own.starts_with(&format!("{rel}/")))
-        {
-            continue;
-        }
-        {
-            let map = daemon.governor.vm_reclaim_backoff.lock().unwrap();
-            if map.get(rel.as_str()).is_some_and(|b| now < b.next_try) {
-                continue;
-            }
-        }
-        let dir = std::path::Path::new("/sys/fs/cgroup").join(rel);
-        let Some(current_bytes) = read_cgroup_u64(&dir.join("memory.current")) else { continue };
-        let swap_room = effective_cgroup_swap_room(&dir);
-        let psi = read_psi(&dir.join("memory.pressure"));
-        let stats =
-            VmCgroupStats { current_bytes, swap_current_bytes: 0, swap_max_bytes: swap_room, psi };
-        if vm_reclaim_target(stats, host_swap_free, host_swap_total, VM_RECLAIM_STEP_MAX) > 0 {
-            eligible.push((rel.as_str(), dir, stats));
-        }
-    }
-    if eligible.is_empty() {
-        return;
-    }
-    // Reclaim the largest resident cold VMs first so every pass trims the biggest
-    // un-reclaimed working sets rather than repeatedly hitting only the first few peers.
-    eligible.sort_unstable_by(|a, b| {
-        b.2.current_bytes.cmp(&a.2.current_bytes).then_with(|| a.0.cmp(b.0))
-    });
-
-    let per_vm_cap =
-        (pass_budget / eligible.len() as u64).clamp(VM_RECLAIM_STEP_MIN, VM_RECLAIM_STEP_MAX);
-    let mut remaining_budget = pass_budget;
-    let mut any_progress = false;
-
-    for (rel, dir, stats) in eligible {
-        if remaining_budget < VM_RECLAIM_STEP_MIN {
-            break;
-        }
-        let step_cap = per_vm_cap.min(remaining_budget);
-        let target = vm_reclaim_target(stats, host_swap_free, host_swap_total, step_cap);
-        if target == 0 {
-            continue;
-        }
-        let swap_path = dir.join("memory.swap.current");
-        let cur_path = dir.join("memory.current");
-        let reclaim_path = dir.join("memory.reclaim");
-        let swap_before = read_cgroup_u64(&swap_path).unwrap_or(0);
-        let cur_before = read_cgroup_u64(&cur_path).unwrap_or(stats.current_bytes);
-
-        let mut mode = daemon.governor.vm_reclaim_swappiness_mode.load(Ordering::Relaxed);
-        let res = loop {
-            let cmd = match mode {
-                0 => format!("{target} swappiness=max\n"),
-                1 => format!("{target} swappiness=200\n"),
-                _ => format!("{target}\n"),
-            };
-            let attempt = write_memory_reclaim(&reclaim_path, cmd.as_bytes());
-            if mode < 2
-                && attempt.as_ref().is_err_and(|err| err.raw_os_error() == Some(libc::EINVAL))
-            {
-                mode += 1;
-                daemon.governor.vm_reclaim_swappiness_mode.store(mode, Ordering::Relaxed);
-                continue;
-            }
-            break attempt;
-        };
-
-        daemon.governor.vm_reclaim_attempts.fetch_add(1, Ordering::Relaxed);
-        let swap_after = read_cgroup_u64(&swap_path).unwrap_or(swap_before);
-        let cur_after = read_cgroup_u64(&cur_path).unwrap_or(cur_before);
-        let actual_reclaimed =
-            swap_after.saturating_sub(swap_before).max(cur_before.saturating_sub(cur_after));
-
-        match res {
-            // Linux `memory.reclaim` returns 0 only when the kernel reclaimed at least `target`
-            // bytes (`user_proactive_reclaim`); concurrent guest allocations or clean-page reclaim
-            // can mask the `memory.swap.current` delta, so charge `actual_reclaimed.max(target)`.
-            Ok(()) => {
-                let reclaimed = actual_reclaimed.max(target);
-                daemon.governor.vm_reclaim_bytes.fetch_add(reclaimed, Ordering::Relaxed);
-                remaining_budget = remaining_budget.saturating_sub(reclaimed);
-                host_swap_free = host_swap_free.saturating_sub(reclaimed);
-                any_progress = true;
-                if actual_reclaimed >= target / 2 {
-                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
-                } else {
-                    // Low net resident/swap delta (VM actively allocating/refaulting): apply a
-                    // brief cooldown so we don't churn zram every second on an active VM.
-                    record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
-                }
-            }
-            // Linux memory.reclaim returns EAGAIN when reclaim stopped short of the full target
-            // (including 0 bytes reclaimed) and EINTR if interrupted by a signal. Count only
-            // measured progress and back off exponentially on 0-byte or low-yield passes so we
-            // never spin.
-            Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
-                if actual_reclaimed > 0 {
-                    daemon.governor.vm_reclaim_bytes.fetch_add(actual_reclaimed, Ordering::Relaxed);
-                    remaining_budget = remaining_budget.saturating_sub(actual_reclaimed);
-                    host_swap_free = host_swap_free.saturating_sub(actual_reclaimed);
-                    any_progress = true;
-                }
-                if actual_reclaimed < target / 2 {
-                    record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
-                } else {
-                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
-                }
-            }
-            Err(err) => {
-                daemon.governor.vm_reclaim_errors.fetch_add(1, Ordering::Relaxed);
-                record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
-                if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) {
-                    if !daemon.governor.vm_reclaim_denied_logged.swap(true, Ordering::Relaxed) {
-                        log::warn!(
-                            "cladefsd: proactive VM memory.reclaim denied for {}: {err} \
-                             (grant CAP_DAC_OVERRIDE and writable /sys/fs/cgroup, or delegate VM \
-                             cgroups to the daemon user)",
-                            reclaim_path.display()
-                        );
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    if any_progress {
-        *daemon.governor.vm_reclaim_hold_until.lock().unwrap() =
-            Some(std::time::Instant::now() + VM_RECLAIM_HOLD_DURATION);
-    }
-}
-
 /// cladefs: what the disk governor leaves free of a filesystem, as `[disk].headroom` or
 /// `[[disks]].headroom` says.
-pub use bucket_cell::host_disk::DiskHeadroom;
+pub use bucket_cell::host_disk::{DiskHeadroom, pressure_threshold};
 
 /// cladefs: the headroom `value` gives, if any: bytes, or `N%` of each filesystem; refused
 /// otherwise.
@@ -2071,21 +1586,7 @@ pub fn disk_allowance(held: u64, free: u64, in_flight: u64, headroom: u64) -> u6
 }
 
 /// cladefs: whether a disk whose cells leave `spare` of its allowance is under pressure, `was` it
-/// as the last look found it: entered under `headroom`, left only past it and a quarter more, so
-/// that a disk at its edge doesn't urge its uploaders on and off at every look.
+/// as the last look found it ([`pressure_threshold`]).
 pub fn pressured(was: bool, spare: u64, headroom: u64) -> bool {
     spare < pressure_threshold(was, headroom)
-}
-
-/// Use the same threshold to apportion upload lag as to decide pressure
-/// so a disk recovering in the hysteresis band still throttles its writers.
-pub(super) fn pressure_threshold(was: bool, headroom: u64) -> u64 {
-    if was { headroom.saturating_add(headroom / 4) } else { headroom }
-}
-
-/// The size of physical memory for a governed daemon: all of the host's, in whole slabs. The
-/// host's limit on mappings bounds none of it, as the daemon maps none of it (doc-26).
-pub fn memory_bytes() -> Result<u64, String> {
-    let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
-    Ok(host.total / SLAB * SLAB)
 }

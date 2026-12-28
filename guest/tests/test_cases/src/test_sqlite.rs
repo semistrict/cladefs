@@ -314,15 +314,14 @@ RUN apk add --no-cache e2fsprogs
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::crash_harness::FsKind;
     use crate::crash_harness::guest::{MNT, mkfs, mount_dax, umount, wait_for_disk};
     use crate::guest_dax::is_dax;
 
     impl Test for TestSqlite {
         fn in_guest(self: Box<Self>) {
             wait_for_disk(WINDOW);
-            mkfs(FsKind::Ext4);
-            mount_dax(FsKind::Ext4);
+            mkfs();
+            mount_dax();
             for &(config, pragmas) in IN_VM {
                 let dir = format!("{MNT}/{config}");
                 std::fs::create_dir_all(&dir).unwrap();

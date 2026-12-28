@@ -364,8 +364,8 @@ static DISK: DiskMetrics = DiskMetrics {
 static UFFD_FAULT_QUEUE: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS));
 
 /// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
-/// Prometheus metrics (board 15485).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+/// Prometheus metrics (boards 15485, 20101).
+#[cfg_attr(any(not(any(target_os = "linux", target_os = "macos")), madsim), allow(dead_code))]
 pub(crate) fn record_disk_commit(
     committed_bytes: u64,
     wp_ns: u64,
@@ -395,8 +395,8 @@ pub(crate) fn record_disk_reclaim(nodes: u64, bytes: u64, reclaim_ns: u64) {
     DISK.reclaim_ns.fetch_add(reclaim_ns, Ordering::Relaxed);
 }
 
-/// Records a `BlockDevice::flush` phase delta into live Prometheus metrics (board 15485).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+/// Records a `BlockDevice::flush` phase delta into live Prometheus metrics (boards 15485, 20101).
+#[cfg_attr(any(not(any(target_os = "linux", target_os = "macos")), madsim), allow(dead_code))]
 pub(crate) fn record_disk_flush(delta: block_device::FlushStats) {
     if delta.flushes == 0 {
         return;
@@ -1604,28 +1604,28 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         out,
         "cladefsd_memory_kernel_cold_harvested_bytes_total",
         "counter",
-        "Cached extent bytes harvested via cachestat(2) after MGLRU paged them out to swap.",
+        "Cached extent bytes evicted once the kernel had swapped half of their part out as cold.",
         governed.kernel_cold_harvested_bytes,
     );
     single(
         out,
         "cladefsd_vm_reclaim_bytes_total",
         "counter",
-        "Bytes proactively reclaimed from low-PSI connected VM cgroups via memory.reclaim.",
+        "Cold memory of the daemon and its VMs together the kernel took as the governor asked, bytes.",
         governed.vm_reclaim_bytes,
     );
     single(
         out,
         "cladefsd_vm_reclaim_attempts_total",
         "counter",
-        "Proactive memory.reclaim writes issued against connected VM cgroups.",
+        "Requests the governor made for cold memory (memory.reclaim writes).",
         governed.vm_reclaim_attempts,
     );
     single(
         out,
         "cladefsd_vm_reclaim_errors_total",
         "counter",
-        "Proactive memory.reclaim writes that failed with an error other than EAGAIN.",
+        "Requests for cold memory the kernel refused, rather than met in part.",
         governed.vm_reclaim_errors,
     );
 
@@ -1894,16 +1894,8 @@ pub(super) fn gauges_on(daemon: &Daemon) -> Vec<(&'static str, &'static str, u64
              faulting back in rapidly).",
             u64::from(governed.thrashing),
         ),
-        (
-            "memory_floor_bytes",
-            "The least memory the governor leaves the daemon, 0 for a daemon not governed.",
-            governed.floor,
-        ),
-        (
-            "memory_target_bytes",
-            "The governor's headroom-adjusted memory target, 0 for a daemon not governed.",
-            governed.target,
-        ),
+        ("memory_floor_bytes", "The least memory the governor leaves the daemon.", governed.floor),
+        ("memory_target_bytes", "The governor's headroom-adjusted memory target.", governed.target),
         (
             "memory_refaults_per_second",
             "Extent cache part refaults over the last second.",

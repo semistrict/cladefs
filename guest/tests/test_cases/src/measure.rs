@@ -70,10 +70,15 @@ mod host {
 
     /// The daemon's metrics reported, by their names less `cladefsd_`: besides them, any gauge
     /// of private pages.
-    const REPORTED: [&str; 12] = [
+    const REPORTED: [&str; 15] = [
         "memory_bytes",
-        // cladefs: what its governor reclaimed of its VMs' cgroups (board 14533).
+        // cladefs: what its governor had the kernel reclaim of its and its VMs' cold memory, what it
+        // evicted of its cache for that, and what was read into it, again if evicted in use (board
+        // 14533, board 14532).
         "vm_reclaim_bytes_total",
+        "memory_kernel_cold_harvested_bytes_total",
+        "page_in_bytes_total",
+        "fetched_bytes_total",
         // cladefs: what a page-in finding no pages had to go on (board 5662).
         "memory_limit_bytes",
         "memory_capacity_bytes",
@@ -254,9 +259,8 @@ mod host {
         Ok(metrics)
     }
 
-    /// The daemon's metrics at `address`, its unlabelled whole-numbered ones, each by its name,
-    /// `cladefsd_NAME`.
-    pub fn counters(address: SocketAddr) -> anyhow::Result<BTreeMap<String, u64>> {
+    /// The daemon's metrics at `address`, as it renders them.
+    fn scrape(address: SocketAddr) -> anyhow::Result<String> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to the daemon's metrics at {address}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -268,7 +272,25 @@ mod host {
             .with_context(|| format!("the daemon's metrics at {address}, read within 10 s"))?;
         let (head, body) = response.split_once("\r\n\r\n").context("the metrics' response")?;
         anyhow::ensure!(head.starts_with("HTTP/1.1 200"), "the daemon's metrics: {head}");
-        Ok((body.lines())
+        Ok(body.to_owned())
+    }
+
+    /// How many requests of `kind` the daemon at `address` has answered its VMs, and the seconds
+    /// they took it in all.
+    pub fn requests(address: SocketAddr, kind: &str) -> anyhow::Result<(u64, f64)> {
+        let body = scrape(address)?;
+        let value = |part: &str| {
+            let name = format!("cladefsd_request_duration_seconds_{part}{{kind=\"{kind}\"}} ");
+            (body.lines().find_map(|line| line.strip_prefix(&name)))
+                .with_context(|| format!("no metric {name}"))
+        };
+        Ok((value("count")?.trim().parse()?, value("sum")?.trim().parse()?))
+    }
+
+    /// The daemon's metrics at `address`, its unlabelled whole-numbered ones, each by its name,
+    /// `cladefsd_NAME`.
+    pub fn counters(address: SocketAddr) -> anyhow::Result<BTreeMap<String, u64>> {
+        Ok((scrape(address)?.lines())
             .filter_map(|line| {
                 let (name, value) = line.split_once(' ')?;
                 if !name.starts_with("cladefsd_") || name.contains('{') {
@@ -306,7 +328,7 @@ mod host {
         /// The path of the vsock's Unix socket of the VM `name`, as [`Requests::new`] makes it:
         /// that of its port P is this with `_P` after it.
         pub fn uds_of(name: &str) -> PathBuf {
-            std::env::temp_dir().join(format!("cladefs-{}-{name}.vsock", std::process::id()))
+            crate::vm::Vm::own_socket(&format!("{name}.vsock"))
         }
 
         /// The path of the vsock's Unix socket, Firecracker's `uds_path`.

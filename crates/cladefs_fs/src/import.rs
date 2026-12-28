@@ -38,6 +38,7 @@ pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_keeping_on};
 use crate::storage::Storage;
 use anyhow::{Context as _, bail, ensure};
 use cladefs_core::error::{Errno, Error};
+use cladefs_core::host_cell::CellOf;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -80,7 +81,7 @@ pub async fn import_memory(
 ) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
-    let of = cladefs_core::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
+    let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
     import_memory_keeping_on(host, path.as_ref(), file, of, make_version, false, keeping).await
 }
 
@@ -148,7 +149,7 @@ pub async fn import_memory_keeping_on(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
     file: &Path,
-    of: cladefs_core::CellOf,
+    of: CellOf,
     make_version: bool,
     ephemeral: bool,
     keeping: local_cell::upload::Options,
@@ -248,6 +249,7 @@ pub async fn import_memory_keeping_on(
         unfinished.delete().await;
         return Err(Error::new(errno));
     }
+    fail::fail_point!("cladefsd::publishing_import");
     if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
         unfinished.delete().await;
         return Err(err);

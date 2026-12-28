@@ -152,7 +152,7 @@ impl VersionReader {
         let fetcher =
             crate::bucket::HostFetcher::new_on(&host, bucket, cache).map_err(failure_err)?;
         let public = match crate::host_cell::version_made_of_on(&host, cell, version) {
-            Some(path) => crate::cell_dir::public_cells_async(&path).await?,
+            Some(path) => crate::cell_dir::public_cells_if_there(&path).await?,
             None => Default::default(),
         };
         let state = source.state().clone();
@@ -343,13 +343,29 @@ impl VersionReader {
         }
     }
 
-    /// Forks the version to `cell`, a new ID, an ephemeral cell at `path`.
+    /// Forks the version to a new ephemeral cell of `tenant`'s, made at `path`.
+    pub async fn fork_ephemeral(
+        &self,
+        path: &std::path::Path,
+        tenant: u64,
+    ) -> Result<CellId, Error> {
+        self.check_live()?;
+        let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
+        self.fork_ephemeral_into(path, cell).await?;
+        Ok(cell)
+    }
+
+    /// Forks the version to the ephemeral cell `cell`, a new one, made at `path`.
     pub async fn fork_ephemeral_into(
         &self,
         path: &std::path::Path,
         cell: CellId,
     ) -> Result<(), Error> {
         self.check_live()?;
+        self.ephemeral_to(path, cell).await
+    }
+
+    async fn ephemeral_to(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
         crate::host_cell::fork_ephemeral_from(
             &self.host,
             self.base(path)?,

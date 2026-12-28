@@ -11,12 +11,30 @@
 pub mod daemon;
 pub mod process;
 
-/// The directory of `cell` on the disk at `root`, which the daemon owning it keeps it in: a
-/// daemon owning disks opens cells by their IDs alone, not by paths (board 14305).
+/// The directories of `cell` on the disk at `root`, each named by the cell and a copy of its own,
+/// which its daemon draws: tests read a cell's files there, as a daemon opens cells by their IDs
+/// alone (board 14305).
+pub fn cell_dirs(root: &std::path::Path, cell: cladefs::CellId) -> Vec<std::path::PathBuf> {
+    let tenant = root.join("cells").join(base32_id::Padded(cell.tenant).to_string());
+    let entries = match std::fs::read_dir(&tenant) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => panic!("listing {}: {err}", tenant.display()),
+    };
+    let paths = entries.map(|entry| entry.unwrap().path());
+    let of = |path: &std::path::PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        cladefs_core::copies::parse(name).is_some_and(|(id, _)| id == cell.id)
+    };
+    paths.filter(of).collect()
+}
+
+/// The one directory of `cell` on the disk at `root`.
 pub fn cell_dir(root: &std::path::Path, cell: cladefs::CellId) -> std::path::PathBuf {
-    root.join("cells")
-        .join(base32_id::Padded(cell.tenant).to_string())
-        .join(base32_id::Padded(cell.id).to_string())
+    match <[_; 1]>::try_from(cell_dirs(root, cell)) {
+        Ok([dir]) => dir,
+        Err(dirs) => panic!("one directory of {cell} on {}, not {dirs:?}", root.display()),
+    }
 }
 
 /// The cell `client` has open.

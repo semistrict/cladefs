@@ -18,6 +18,8 @@
 //! - **Extents** hold 512 blocks at most (2 MiB and their owners, below `local_cell`'s 4 MiB own
 //!   extents), so that bulk writes stay in segments; one at least an eighth live is kept whole, as
 //!   disks overwrite random blocks in mixed extents (board 15418).
+//! - **An old disk may be an XFS**, as cladefs made them until 2026-12-26: it is served as any
+//!   other, with a warning in the log ([`crate::old_xfs`]).
 //!
 //! I/O to the cell blocks the calling thread ([`BlockDevice`]'s rule): a caller on the daemon's
 //! runtime opens it on a blocking thread.

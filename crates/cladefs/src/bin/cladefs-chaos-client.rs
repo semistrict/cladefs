@@ -1919,7 +1919,8 @@ mod linux_main {
 
     /// A step of the move of an ephemeral cell, each asked of the host it is for: `incarnation` of
     /// the target, `plan` of the source, `pre-copy` of the target, `start` of the source, `receive`
-    /// of the target, and `abort` of the source, which says whether the cell has moved.
+    /// of the target; then, of the source, `abort`, which says whether the cell has moved, and
+    /// `finish`, if it has.
     async fn op_migrate_cell(state: &AgentState, req: &Value) -> Value {
         let tenant = req_u64(req, "tenant", 0);
         let cell = req_u64(req, "cell", 0);
@@ -1940,9 +1941,9 @@ mod linux_main {
                 ("plan", _) => {
                     let source = cell_move::incarnation(client).await?.into_inner();
                     let peer = req_str(req, "peer").unwrap_or_default();
-                    let cells = [cladefs::CellId { tenant, id: cell }];
+                    let moved = cladefs::CellId { tenant, id: cell };
                     let target = req_u64(req, "incarnation", 0);
-                    let moving = CellMove::new(&cells, (source, peer), target);
+                    let moving = CellMove::new(moved, (source, peer), target);
                     moving.allow(client).await?;
                     Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
                 }
@@ -1954,6 +1955,7 @@ mod linux_main {
                     Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
                 }
                 ("receive", Some(moving)) => moving.receive(client).await.map(|_| done),
+                ("finish", Some(moving)) => moving.finish(client).await.map(|_| done),
                 ("abort", Some(moving)) => match moving.abort(client).await {
                     Ok(_) => Ok(json!({ "ok": true, "phase": phase, "moved": false })),
                     Err(status) if control::errno(&status) == Some(Errno::EEXIST) => {
@@ -5052,8 +5054,8 @@ mod linux_main {
                 let source = cell_move::incarnation(&mut client).await;
                 // Of no daemon's incarnation, the offer is refused, which is an answer too.
                 let source = source.map_or(0, |source| source.into_inner());
-                let cells = [cladefs::CellId { tenant, id: cell.max(1) }];
-                let mut moving = CellMove::new(&cells, (source, &peer), source ^ 1);
+                let offered = cladefs::CellId { tenant, id: cell.max(1) };
+                let mut moving = CellMove::new(offered, (source, &peer), source ^ 1);
                 let started = tokio::select! {
                     r = moving.start(&mut client) => Some(r.map(|_| ())),
                     () = &mut sleep => None,
@@ -6690,6 +6692,8 @@ mod linux_main {
                     let settled = move_step(ctx, clients, src, &eph, "abort", plan).await;
                     match settled.map(|said| req_bool(&said, "moved", false)) {
                         Some(true) => {
+                            // Left there, the source's copy is replaced as the cell comes back.
+                            let _ = move_step(ctx, clients, src, &eph, "finish", plan).await;
                             ctx.probes.inc_migrations();
                             (None, dst)
                         }

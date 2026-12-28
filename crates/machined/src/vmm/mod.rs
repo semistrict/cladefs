@@ -7,8 +7,8 @@
 //! `reopen_cells`, `restore`). Nothing else of machined touches a VM.
 //!
 //! - On Linux: [`firecracker`] spawns Firecracker directly (`--api-sock`, `--enable-pci`), places
-//!   each VM in a per-VM cgroup v2 leaf for `cladefsd`'s TMO+zram governor, configures `F_DISK`
-//!   XFS-DAX (`cladefs` + backend-served `pmem` + `Mappings` memory backend), optional
+//!   each VM in a per-VM cgroup v2 leaf for `cladefsd`'s memory governor, configures `F_DISK`
+//!   ext4-DAX (`cladefs` + backend-served `pmem` + `Mappings` memory backend), optional
 //!   `virtio-balloon` (`free_page_reporting: true`), and optional TAP + userspace egress-policy
 //!   networking (`machine_net`).
 //! - On arm64 macOS: [`hvf`] spawns `machined-vm` (board 13460) running `libmachine` on
@@ -128,8 +128,6 @@ pub(crate) struct StartContext {
     pub(crate) cladefs: Option<crate::cladefs::CladefsBackend>,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup_base: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    pub(crate) allow_ungoverned_cgroup: bool,
     #[cfg(target_os = "linux")]
     pub(crate) uid_pool: std::sync::Arc<jail::UidPool>,
     /// Keeps shutdown waiting for deferred allocation and deletion work.

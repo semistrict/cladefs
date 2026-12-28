@@ -131,7 +131,7 @@ cd /work
         let boot = LinuxBoot {
             kernel,
             initrd: None,
-            cmdline: "root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait \
+            cmdline: "root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rw rootwait \
                       init=/sbin/libmachine-init libmachine_action=agent"
                 .into(),
         };

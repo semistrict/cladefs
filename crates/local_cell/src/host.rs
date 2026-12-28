@@ -333,7 +333,7 @@ impl Host {
         self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Bounds this host's page cache as `options` say (a daemon given its memory, board 17698):
+    /// Bounds this host's page cache as `options` say (a daemon scaling it to its memory, board 17698):
     /// made with them if it isn't yet, bounded anew if it is, as a host a daemon boots on again
     /// has it ([`crate::pages::PageCache::bound`]).
     pub fn configure_pages(&self, options: crate::pages::Options) {
@@ -382,14 +382,6 @@ impl Host {
     /// directories here still, and not gone on from since.
     pub fn all_lost_commits(&self) -> Vec<crate::LostCommits> {
         self.lost.all()
-    }
-
-    /// cladefs: the directory of a cell at `from` was renamed to `to`, its cell closed: what this
-    /// host keeps by its path, whether its commits are uploaded, and which were lost, goes along.
-    pub fn moved_dir(&self, from: &Path, to: &Path) {
-        let (from, to) = (crate::deferral::key(from), crate::deferral::key(to));
-        self.unuploaded.moved(&from, &to);
-        self.lost.moved(&from, &to);
     }
 
     /// How long this host's cells' commits waited to be made durable.
@@ -1008,8 +1000,21 @@ pub fn place_host_local_with_hint_on(
     Ok((meta, hint))
 }
 
+/// cladefs: the error of placing a cell at a placement before the one it is at ([`place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the cell is placed at token {placed}, later than {token}")]
+pub struct PlacedLater {
+    /// The token of the placement the cell is at.
+    pub placed: u64,
+    /// The token it was to be placed at.
+    pub token: u64,
+}
+
 /// cladefs: places the cell in `dir` at the placement whose fencing token is `token`, its takings
 /// forced if `force`, as [`place_host_on`] places a host's cell: its description rewritten, durably.
+/// [`PlacedLater`], and nothing changed, if a later placement has it: a control plane's late call is
+/// not to have the cell's own copy taken for an older one, which opens nowhere, and which the
+/// hand-over away from that placement removes (board 20470).
 pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     place_meta(dir, token, force).map(|_| ())
 }
@@ -1019,6 +1024,9 @@ pub(crate) fn place_meta<D: Dir>(dir: &D, token: u64, force: bool) -> Result<Liv
     let mut text = vec![0; file.size()? as usize];
     file.read_at(&mut text, 0).context("reading the description")?;
     let mut described = CellFile::parse(std::str::from_utf8(&text)?)?;
+    if let Some(placed) = described.token.filter(|placed| *placed > token) {
+        return Err(PlacedLater { placed, token }.into());
+    }
     // A forced taking's report stays its placement's, which placing again at its token is.
     if described.token != Some(token) {
         described.forced_after = None;
@@ -1295,7 +1303,7 @@ async fn delete_host_inner(
 
 /// The name a cell's description goes by as its directory goes ([`remove_cell_dir_on`]): its
 /// [`DESCRIPTION`]'s, `.deleted` after it.
-pub(crate) const DELETED: &str = "store.deleted";
+pub const DELETED: &str = "store.deleted";
 
 /// Forgets what `host` keeps by the path of the cell directory at `cell_dir`, which is gone: what a
 /// failed making left there, and that its cell's commits are not uploaded, or were lost as it closed,
@@ -1354,6 +1362,15 @@ pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
 /// that removing it again finishes it (TASK-79.77, TASK-539.3).
 pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     removing_dir_on(host, cell_dir, || remove_cell(cell_dir))
+}
+
+/// Removes the directory at `path` on `host`, which a hand-over left and no head names, unless it
+/// went already: its description first of all, durably, so that a removal cut short leaves nothing
+/// that reads as a cell, and that removing it again finishes.
+pub fn remove_left_dir_on(host: &Host, path: &Path) -> std::io::Result<()> {
+    remove_description(path)?;
+    remove(remove_dir_all_on(host, path))?;
+    host_fs::sync_dir(parent(path))
 }
 
 /// Removes a local-only `unmade` cell directory (such as an interrupted `Taken` attach) WITHOUT
@@ -1437,10 +1454,7 @@ fn remove_verified_unmade_dir_unix(
     let mut local_removed = false;
     let removed: Result<(), Error> = (|| {
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
-        // SAFETY: `dir_fd` is a valid open directory descriptor.
-        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        sync_dir_fd(dir_fd.as_raw_fd())?;
         remove_entries_at(dir_fd.as_raw_fd(), c"unmade", &|| Ok(()))?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
             if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
@@ -1576,10 +1590,7 @@ fn discard_created_unmade_dir_unix(
     let mut local_removed = false;
     let removed: Result<(), Error> = (|| {
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
-        // SAFETY: `dir_fd` is a valid open directory descriptor.
-        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        sync_dir_fd(dir_fd.as_raw_fd())?;
         remove_entries_at(dir_fd.as_raw_fd(), c"unmade", &|| Ok(()))?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
             if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
@@ -1828,18 +1839,6 @@ pub fn commit_delete_host(cell_dir: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
-        Err(err) => Err(err),
-    }
-}
-
-/// cladefs: removes `local-checkpoint` from `cell_dir` (ignoring `NotFound`) and syncs `cell_dir`
-/// once an ephemeral fork's parent bucket reference has been retired, before unlinking the journal
-/// entry so subsequent retries can distinguish completed retirement from pending retirement even
-/// without the original journal (review 339 #2021).
-pub fn remove_local_checkpoint_host(cell_dir: &Path) -> std::io::Result<()> {
-    match host_fs::remove_file(cell_dir.join(crate::layout::LOCAL_CHECKPOINT)) {
-        Ok(()) => host_fs::sync_dir(cell_dir),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -2234,6 +2233,9 @@ impl TombstonedDir {
             crate::deferral::forget_on(host, &self.path);
             let mut local_removed = false;
             let removed = crate::footprint::removing_on(host, &self.path, || {
+                // The description went before this, by a removal that may have been killed before
+                // its sync or met its failure, as [`remove_description`] says.
+                sync_dir_fd(fd)?;
                 // Re-verify path identity before every batch and preserve `store.deleted` while
                 // wiping sibling entries, unlinking `store.deleted` right before `rmdir` (hotbed
                 // review 407 #2490).
@@ -2706,6 +2708,16 @@ fn read_bounded_description_at(
     .and_then(|bytes| Ok(Some(String::from_utf8(bytes).context("decoding a description")?)))
 }
 
+/// Makes the entries of the open directory `fd` durable, as they are now.
+#[cfg(all(unix, not(madsim)))]
+fn sync_dir_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fsync` takes a descriptor by value, and refuses one that is not open.
+    if unsafe { libc::fsync(fd) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(all(unix, not(madsim)))]
 fn unlinkat_ignore_enoent(
     dir_fd: std::os::fd::RawFd,
@@ -2889,16 +2901,23 @@ fn remove_dir_entries_at(
     Ok(())
 }
 
+/// Removes the description of the cell directory at `cell_dir`, durably, before anything else of it
+/// goes. One gone already is made sure of too: whoever removed it may have been killed before the
+/// sync, or met its failure, and a power loss could bring it back once the files it describes are
+/// gone (board 19979).
+fn remove_description(cell_dir: &Path) -> std::io::Result<()> {
+    remove(removals::remove_file(&cell_dir.join(DESCRIPTION)))?;
+    remove(removals::sync_dir(cell_dir))
+}
+
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir_on`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let deleted = cell_dir.join(DELETED);
     let removing = || -> Result<(), Error> {
-        match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
-            Ok(()) => removals::sync_dir(cell_dir)?,
-            // Going already, or no cell: a deletion that stopped, or a making that did.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        // Gone already if a deletion stopped, or a making did: durably only once synced, as
+        // [`remove_description`] says.
+        remove(removals::rename(&cell_dir.join(DESCRIPTION), &deleted))?;
+        remove(removals::sync_dir(cell_dir))?;
         // A making that stopped before its description is told by its own marker alone.
         let marker = if host_fs::exists(&deleted)? { DELETED } else { UNMADE };
         remove_entries(cell_dir, marker)?;
@@ -2967,11 +2986,7 @@ fn write_unmade_marker_at(
             return Err(std::io::Error::last_os_error());
         }
     }
-    // SAFETY: `dir_fd` is a valid open directory fd.
-    if unsafe { libc::fsync(dir_fd) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    sync_dir_fd(dir_fd)
 }
 
 /// Removes a local-only unmade directory without creating `store.deleted`, unlinking `store`
@@ -2990,13 +3005,7 @@ fn remove_unmade_local_only(cell_dir: &Path, allow_owned: bool) -> Result<(), Er
         }
         // Unlink `DESCRIPTION` directly rather than renaming to `DELETED` so interruption never
         // leaves a bucket-deletion tombstone naming a live production cell.
-        if has_store {
-            match removals::remove_file(&cell_dir.join(DESCRIPTION)) {
-                Ok(()) => removals::sync_dir(cell_dir)?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        remove_description(cell_dir)?;
         remove_entries(cell_dir, UNMADE)?;
         remove(removals::remove_dir(cell_dir))?;
         removals::sync_dir(parent(cell_dir)).map_err(|err| Error::new(RemovedAfterSyncError(err)))
@@ -3035,10 +3044,7 @@ fn remove_entries_at(
     ensure_still_at_path: &impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     remove_dir_entries_at(dir_fd, &[marker], ensure_still_at_path)?;
-    // SAFETY: `dir_fd` is a valid open directory descriptor.
-    if unsafe { libc::fsync(dir_fd) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    sync_dir_fd(dir_fd)?;
     ensure_still_at_path()?;
     unlinkat_ignore_enoent(dir_fd, marker, 0)
 }
