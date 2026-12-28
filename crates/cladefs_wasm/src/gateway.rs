@@ -890,12 +890,16 @@ pub fn validate_head_transition(
             if next.token < prev.token {
                 return Err(Error::Stale);
             }
-            // Every conditional record write must strictly increment `swaps` (matching
-            // `head::write`; review 1997 #7704).
-            if next.swaps <= prev.swaps {
+            // Every conditional record write must increment `swaps` by exactly 1 (matching
+            // `head::write`; preventing swaps exhaustion near `u64::MAX`, review 2000 #7760).
+            let expected_swaps = prev
+                .swaps
+                .checked_add(1)
+                .ok_or_else(|| Error::Corrupt("head swaps exhausted".into()))?;
+            if next.swaps != expected_swaps {
                 return Err(Error::Corrupt(format!(
-                    "head update must strictly increment swaps ({} <= {})",
-                    next.swaps, prev.swaps
+                    "head update must increment swaps by exactly 1 (got {}, expected {expected_swaps})",
+                    next.swaps
                 )));
             }
             let (is_fork_finalize, fork_check) = match (&prev.made, &next.made) {
@@ -921,15 +925,38 @@ pub fn validate_head_transition(
                 return Err(Error::OtherKind(pk.name()));
             }
             let is_takeover = next.epoch > prev.epoch && !next.deleted();
-            if !is_takeover
-                && !next.deleted()
+            if is_takeover {
+                // Match native `Head::writable()` / `head::check_takeable`: a pending
+                // `Made::Forking` child cannot be taken over before parent authorization
+                // (review 2000 #7763).
+                if prev.forking().is_some() {
+                    return Err(Error::NoCell);
+                }
+                // Match native `head::take_cancellable`: takeovers increment `epoch` by exactly 1
+                // and cannot jump near `Head::FINAL` or overflow `epoch << EPOCH_SHIFT`
+                // (review 2000 #7760).
+                let expected_epoch = prev
+                    .epoch
+                    .checked_add(1)
+                    .filter(|&e| {
+                        e < Head::FINAL
+                            && (e << bucket_cell::EPOCH_SHIFT) >> bucket_cell::EPOCH_SHIFT == e
+                    })
+                    .ok_or_else(|| Error::Corrupt("head epoch exhausted".into()))?;
+                if next.epoch != expected_epoch {
+                    return Err(Error::Corrupt(format!(
+                        "head takeover must increment epoch by exactly 1 (got {}, expected {expected_epoch})",
+                        next.epoch
+                    )));
+                }
+                if next.holder == 0 {
+                    return Err(Error::Corrupt("head takeover must set a non-zero holder".into()));
+                }
+            } else if !next.deleted()
                 && !is_fork_finalize
                 && (next.holder != prev.holder || next.token != prev.token)
             {
                 return Err(Error::Stale);
-            }
-            if is_takeover && next.holder == 0 {
-                return Err(Error::Corrupt("head takeover must set a non-zero holder".into()));
             }
             // Preserve the first opened epoch across all subsequent takes and updates, and
             // require the first takeover of an unopened cell to open at `next.epoch` (matching

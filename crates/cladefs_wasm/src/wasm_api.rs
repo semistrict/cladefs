@@ -644,6 +644,11 @@ impl BrowserCellHandle {
         self.cell.share_version(vid, shared).await.map_err(js_err)
     }
 
+    #[wasm_bindgen(js_name = "refreshReaderPin")]
+    pub async fn refresh_reader_pin(&self) -> Result<(), JsValue> {
+        self.cell.refresh_reader_pin().await.map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = "planBootPrefetch")]
     pub async fn plan_boot_prefetch(
         &self,

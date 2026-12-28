@@ -361,18 +361,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         .await
         .map_err(|e| anyhow!("{e}"))?;
 
-        // For `create_and_open` retries, verify the frozen & recovered state AFTER taking the head
-        // so a concurrent or GET-acknowledged commit can never be truncated by a retry resize
-        // (hotbed review 1997 #7709).
-        if require_uncommitted
-            && (held.head.end > 0
-                || !held.head.versions.is_empty()
-                || recovered.state.root.is_some()
-                || !recovered.state.extents.is_empty())
-        {
-            bail!("cell {cell} already exists with committed data");
-        }
-
+        // Publish and count the opening state BEFORE checking `require_uncommitted` so a refused
+        // create retry never leaves the cell stuck mid-take for subsequent readers/forks
+        // (review 2000 #7758).
         let next_state_n = if opens_later {
             let open_state = layout::EpochState::of(&held.head, held.head.epoch, 0);
             bucket_cell::states::create(&*bucket, cell, &open_state)
@@ -386,6 +377,18 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         } else {
             0
         };
+
+        // For `create_and_open` retries, verify the frozen & recovered state AFTER taking the head
+        // so a concurrent or GET-acknowledged commit can never be truncated by a retry resize
+        // (hotbed review 1997 #7709).
+        if require_uncommitted
+            && (held.head.end > 0
+                || !held.head.versions.is_empty()
+                || recovered.state.root.is_some()
+                || !recovered.state.extents.is_empty())
+        {
+            bail!("cell {cell} already exists with committed data");
+        }
 
         let device = Arc::new(BucketExtentDevice::new_writable(
             bucket,
@@ -447,7 +450,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         check_openable(&head_val)?;
         let resolved_kind = head_val.kind.unwrap_or(Kind::Disk);
 
-        let mut active_pin: Option<(ReaderPin, u64)> = None;
+        let mut active_pin: Option<(ReaderPin, u64, Option<(u64, u64, u64)>)> = None;
         let opened = async {
             let (ring, state, evidence_origin) = match version_id {
                 Some(vid) => {
@@ -461,7 +464,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                     let pin = ReaderPin::acquire(&*bucket, cell, ver.at)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    active_pin = Some((pin, pin_sent_ms));
+                    active_pin = Some((pin, pin_sent_ms, Some((vid, ver.at, ver.epoch))));
 
                     // Re-verify the exact version on a fresh trusted read after the pin is live
                     // (matching native cladefs_core VersionReader; review 1997 #7705).
@@ -528,67 +531,78 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                     (ring, state, Some((origin, evidence_tenant.unwrap_or(cell.tenant))))
                 }
                 None => {
-                    let mut live_head = head_val;
-                    if live_head.end > 0 {
-                        let pin_sent_ms = bucket.now();
-                        let pin = ReaderPin::acquire(&*bucket, cell, live_head.end - 1)
+                    // Recover and pin the exact current cut, retrying if a concurrent writer
+                    // advances past `cut` before the pin lands (so inline cleanup cannot reclaim
+                    // dead segments of `cut` before our pin protects them; review 2000 #7759).
+                    const MAX_PIN_ATTEMPTS: usize = 8;
+                    let mut initial_head = Some(head_val);
+                    let mut settled = None;
+                    for _ in 0..MAX_PIN_ATTEMPTS {
+                        let live_head = match initial_head.take() {
+                            Some(h) => h,
+                            None => {
+                                let Some(h) = bucket_cell::states::trusted_waiting(&*bucket, cell)
+                                    .await
+                                    .map_err(|e| anyhow!("{e}"))?
+                                else {
+                                    return Err(anyhow!(Error::NoCell));
+                                };
+                                check_openable(&h)?;
+                                h
+                            }
+                        };
+                        let ring = resolve_ring(&*bucket, kms, cell, &live_head, false)
                             .await
                             .map_err(|e| anyhow!("{e}"))?;
-                        active_pin = Some((pin, pin_sent_ms));
-                        let Some(rechecked) = bucket_cell::states::trusted_waiting(&*bucket, cell)
+                        let origin = live_head.origin();
+                        let recovered = recovery::recover_under_from(
+                            &*bucket,
+                            cell,
+                            origin,
+                            Some(live_head),
+                            &ring,
+                        )
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                        let Some(ref walked) = recovered.head else {
+                            return Err(anyhow!(Error::NoCell));
+                        };
+                        check_openable(walked)?;
+
+                        if walked.end == 0 {
+                            let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
+                            settled = Some((ring, recovered.state, ev));
+                            break;
+                        }
+
+                        let cut = walked.end - 1;
+                        let pin_sent_ms = bucket.now();
+                        let new_pin = ReaderPin::acquire(&*bucket, cell, cut)
                             .await
-                            .map_err(|e| anyhow!("{e}"))?
+                            .map_err(|e| anyhow!("{e}"))?;
+                        active_pin = Some((new_pin, pin_sent_ms, None));
+
+                        let Some(rechecked) =
+                            bucket_cell::states::view_to(&*bucket, cell, walked.end, &ring)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?
                         else {
                             return Err(anyhow!(Error::NoCell));
                         };
                         check_openable(&rechecked)?;
-                        live_head = rechecked;
-                    }
-                    let ring = resolve_ring(&*bucket, kms, cell, &live_head, false)
-                        .await
-                        .map_err(|e| anyhow!("{e}"))?;
-                    let origin = live_head.origin();
-                    let recovered =
-                        recovery::recover_under_from(&*bucket, cell, origin, Some(live_head), &ring)
-                            .await
-                            .map_err(|e| anyhow!("{e}"))?;
-                    let Some(ref walked) = recovered.head else {
-                        return Err(anyhow!(Error::NoCell));
-                    };
-                    check_openable(walked)?;
-
-                    // If recovery walked GET-acknowledged segments past the initial pin, pin the
-                    // exact recovered cut and re-verify the cell still holds it.
-                    if walked.end > 0 {
-                        let cut = walked.end - 1;
-                        if active_pin.as_ref().is_none_or(|(p, _)| p.at() < cut) {
-                            let pin_sent_ms = bucket.now();
-                            let new_pin = ReaderPin::acquire(&*bucket, cell, cut)
-                                .await
-                                .map_err(|e| anyhow!("{e}"))?;
-                            let old_pin = active_pin.replace((new_pin, pin_sent_ms));
-                            if let Some((old, _)) = old_pin {
-                                // Best-effort cleanup of superseded lower pin; collector reaps stale pins.
-                                let _ = old.release(&*bucket).await;
-                            }
-                            let Some(rechecked) =
-                                bucket_cell::states::view_to(&*bucket, cell, cut, &ring)
-                                    .await
-                                    .map_err(|e| anyhow!("{e}"))?
-                            else {
-                                return Err(anyhow!(Error::NoCell));
-                            };
-                            check_openable(&rechecked)?;
-                            if rechecked.end <= cut {
-                                return Err(anyhow!(Error::Lost(format!(
-                                    "cell {cell} no longer holds recovered segment {cut}"
-                                ))));
-                            }
+                        if rechecked.end == walked.end {
+                            let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
+                            settled = Some((ring, recovered.state, ev));
+                            break;
+                        }
+                        // Writer advanced past `cut` before our pin landed; release this stale
+                        // pin and retry recovery at the newer cut.
+                        if let Some((stale_pin, _, _)) = active_pin.take() {
+                            // Best-effort cleanup of superseded pin before retrying.
+                            let _ = stale_pin.release(&*bucket).await;
                         }
                     }
-
-                    let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
-                    (ring, recovered.state, ev)
+                    settled.ok_or_else(|| anyhow!(Error::Raced))?
                 }
             };
 
@@ -627,7 +641,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         .await;
 
         if opened.is_err()
-            && let Some((pin, _)) = active_pin.take()
+            && let Some((pin, _, _)) = active_pin.take()
         {
             // Best-effort cleanup of reader pin after failed open; collector reaps stale pins.
             let _ = pin.release(&*bucket).await;
@@ -884,6 +898,14 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("share_version")?;
         self.device.share_version(version_id, shared).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Explicitly refreshes this read-only cell's GC pin keepalive (no-op on writable cells;
+    /// review 2000 #7756).
+    pub async fn refresh_reader_pin(&self) -> Result<(), AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("refresh_reader_pin")?;
+        self.device.refresh_reader_pin().await.map_err(|e| anyhow!("{e}"))
     }
 
     /// Plans a boot-order prefetch from `cladefs` read evidence.
@@ -1307,6 +1329,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             self.blocks.flush_async().await?;
         }
         self.blocks.close_async().await?;
+        // `BlockDevice::close_async` returns early for read-only devices without calling
+        // `Device::close`, so call `self.device.close()` explicitly to release any `ReaderPin`
+        // (review 2000 #7755).
+        if self.is_read_only() {
+            self.device.close().await?;
+        }
         self.closed.store(true, Ordering::Release);
         Ok(())
     }

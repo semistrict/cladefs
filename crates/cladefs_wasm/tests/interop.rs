@@ -1214,8 +1214,48 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         "initial head creation skipping DEK generation 1 -> 3 must be refused"
     );
 
-    // 13. Review 1997 #7703 & #7704: reject WAL-backed cells, unchanged swaps, rewritten `opened`,
-    //     and same-epoch `copy` drops.
+    // 13. Review 1997 #7703 & #7704, Review 2000 #7760 & #7763: reject WAL-backed cells,
+    //     non-+1 swaps/epoch jumps, pending Made::Forking takeovers, rewritten `opened`, and
+    //     same-epoch `copy` drops.
+    let mut epoch_jump = next_base();
+    epoch_jump.epoch = prev.epoch + 2;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&epoch_jump),
+        )
+        .is_err(),
+        "takeover jumping epoch by more than 1 must be refused"
+    );
+    let mut swaps_jump = next_base();
+    swaps_jump.swaps = prev.swaps + 2;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&swaps_jump),
+        )
+        .is_err(),
+        "record update jumping swaps by more than 1 must be refused"
+    );
+    let mut forking_takeover = forking_prev.clone();
+    forking_takeover.epoch += 1;
+    forking_takeover.swaps += 1;
+    forking_takeover.holder = 99;
+    forking_takeover.token += 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&forking_prev_raw),
+            &encode(&forking_takeover),
+        )
+        .is_err(),
+        "taking over a pending Made::Forking child must be refused"
+    );
     let mut wal_prev = prev.clone();
     wal_prev.level = Some(layout::Fsync::Wal);
     let mut wal_next = wal_prev.clone();
@@ -1389,6 +1429,27 @@ fn read_only_open_walks_segments_acknowledged_by_get() {
     let mut got = block_on(ro.device().allocate_buffer(4096));
     block_on(ro.device().read(new_ext, 0, got.as_mut())).unwrap();
     assert_eq!(got.as_slice(), payload.as_slice());
+
+    // Review 2000 #7755: read-only open holds a ReaderPin while open and releases it on close().
+    let pins_while_open: Vec<_> = block_on(bucket.list(&cell.prefix()))
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), layout::Kind::ReaderPin { .. }))
+        .collect();
+    assert!(
+        !pins_while_open.is_empty(),
+        "read-only open must hold an active ReaderPin in the bucket"
+    );
+    block_on(ro.close()).unwrap();
+    let pins_after_close: Vec<_> = block_on(bucket.list(&cell.prefix()))
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), layout::Kind::ReaderPin { .. }))
+        .collect();
+    assert!(
+        pins_after_close.is_empty(),
+        "closing a read-only cell must release its ReaderPin, found: {pins_after_close:?}"
+    );
 
     // 4. If a segment disappears mid-recovery and the cell's record is removed before
     //    `recover_under_from` restarts via `states::view`, `open_read_only` must fail with

@@ -181,7 +181,39 @@ impl Drop for PublishGuard<'_> {
 struct ActiveReaderPin {
     pin: Option<ReaderPin>,
     confirmed_ms: u64,
+    last_bucket_ms: u64,
+    #[cfg(not(target_family = "wasm"))]
+    confirmed_instant: std::time::Instant,
+    /// If opened at a named version `(version_id, at, epoch)`, an expired idle pin can be
+    /// re-acquired after re-verifying that the exact version still stands on a trusted read
+    /// (review 2000 #7756).
+    pinned_version: Option<(u64, u64, u64)>,
     expired: bool,
+}
+
+impl ActiveReaderPin {
+    fn new(pin: ReaderPin, confirmed_ms: u64, pinned_version: Option<(u64, u64, u64)>) -> Self {
+        Self {
+            pin: Some(pin),
+            confirmed_ms,
+            last_bucket_ms: confirmed_ms,
+            #[cfg(not(target_family = "wasm"))]
+            confirmed_instant: std::time::Instant::now(),
+            pinned_version,
+            expired: false,
+        }
+    }
+
+    fn elapsed_since_confirmed_ms(&mut self, raw_bucket_ms: u64) -> (u64, u64) {
+        let now_ms = raw_bucket_ms.max(self.last_bucket_ms);
+        self.last_bucket_ms = now_ms;
+        let bucket_elapsed = now_ms.saturating_sub(self.confirmed_ms);
+        #[cfg(not(target_family = "wasm"))]
+        let elapsed = bucket_elapsed.max(self.confirmed_instant.elapsed().as_millis() as u64);
+        #[cfg(target_family = "wasm")]
+        let elapsed = bucket_elapsed;
+        (now_ms, elapsed)
+    }
 }
 
 /// `extent_device::Device` backed directly by `bucket_cell::Bucket` + `PartCache`.
@@ -214,7 +246,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         ring: Arc<Ring>,
         storage_version: u32,
         evidence_origin: Option<(Origin, u64)>,
-        reader_pin: Option<(ReaderPin, u64)>,
+        reader_pin: Option<(ReaderPin, u64, Option<(u64, u64, u64)>)>,
     ) -> Self {
         let evidence = evidence_origin.map(|(origin, tenant)| {
             let origin_extents: BTreeSet<ExtentId> = state.extents.keys().copied().collect();
@@ -246,33 +278,99 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 evidence,
             }),
             writer: futures::lock::Mutex::new(None),
-            reader_pin: futures::lock::Mutex::new(reader_pin.map(|(pin, confirmed_ms)| {
-                ActiveReaderPin { pin: Some(pin), confirmed_ms, expired: false }
-            })),
+            reader_pin: futures::lock::Mutex::new(reader_pin.map(
+                |(pin, confirmed_ms, pinned_version)| {
+                    ActiveReaderPin::new(pin, confirmed_ms, pinned_version)
+                },
+            )),
         }
     }
 
     /// Ensures any active read-only GC pin is still within [`PIN_LIVE_MS`], refreshing it once
-    /// [`PIN_REFRESH`] has elapsed (hotbed review 1997 #7705).
-    async fn ensure_reader_pin_fresh(&self) -> Result<(), Error> {
+    /// [`PIN_REFRESH`] has elapsed (or unconditionally when `force_refresh` is true). Refuses a
+    /// refresh that finishes after the previous lease already expired (matching native
+    /// `PinLease::confirm_refresh`; review 2000 #7756, #7762). For a named-version handle whose
+    /// pin expired while idle, re-acquires a fresh pin and re-verifies the exact version on a
+    /// trusted read so idle handles recover cleanly instead of staying permanently stale.
+    async fn refresh_reader_pin_inner(&self, force_refresh: bool) -> Result<(), Error> {
         let mut guard = self.reader_pin.lock().await;
         let Some(active) = guard.as_mut() else {
             return Ok(());
         };
-        if active.expired {
-            return Err(Error::Stale);
-        }
-        let now = self.bucket.now();
-        let elapsed = now.saturating_sub(active.confirmed_ms);
-        if elapsed >= PIN_LIVE_MS {
+        let (now_ms, elapsed) = active.elapsed_since_confirmed_ms(self.bucket.now());
+        if active.expired || elapsed >= PIN_LIVE_MS {
             active.expired = true;
+            // Named-version handles can recover cleanly from an idle timeout by acquiring a fresh
+            // pin and re-verifying the exact version on a trusted read.
+            if let Some((vid, at, epoch)) = active.pinned_version {
+                let sent_ms = self.bucket.now().max(active.last_bucket_ms);
+                #[cfg(not(target_family = "wasm"))]
+                let sent_instant = std::time::Instant::now();
+                let new_pin = ReaderPin::acquire(&*self.bucket, self.cell, at).await?;
+                let check = async {
+                    let Some(rechecked) =
+                        bucket_cell::states::trusted_waiting(&*self.bucket, self.cell).await?
+                    else {
+                        return Err(Error::NoCell);
+                    };
+                    if rechecked.deleted()
+                        || rechecked.shredded
+                        || rechecked.forking().is_some()
+                        || rechecked.ephemeral_owner.is_some()
+                    {
+                        return Err(Error::Stale);
+                    }
+                    let Some(ver) = rechecked.version(vid).copied() else {
+                        return Err(Error::Stale);
+                    };
+                    if ver.at != at || ver.epoch != epoch {
+                        return Err(Error::Stale);
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = check {
+                    // Best-effort cleanup of unverified re-acquired pin; collector reaps stale pins.
+                    let _ = new_pin.release(&*self.bucket).await;
+                    return Err(err);
+                }
+                if let Some(old) = active.pin.replace(new_pin) {
+                    // Best-effort cleanup of superseded expired pin.
+                    let _ = old.release(&*self.bucket).await;
+                }
+                active.confirmed_ms = sent_ms;
+                active.last_bucket_ms = sent_ms;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    active.confirmed_instant = sent_instant;
+                }
+                active.expired = false;
+                return Ok(());
+            }
             return Err(Error::Stale);
         }
-        if elapsed >= PIN_REFRESH.as_millis() as u64 {
-            let sent_ms = now;
+        if force_refresh || elapsed >= PIN_REFRESH.as_millis() as u64 {
+            let sent_ms = now_ms;
+            #[cfg(not(target_family = "wasm"))]
+            let sent_instant = std::time::Instant::now();
             if let Some(pin) = active.pin.as_mut() {
                 match pin.refresh(&*self.bucket).await {
-                    Ok(true) => active.confirmed_ms = sent_ms,
+                    Ok(true) => {
+                        // Confirm the refresh completed within the PREVIOUS lease window so a
+                        // stalled refresh can never resurrect a pin the collector decided to reap
+                        // (review 2000 #7762).
+                        let (_, finish_elapsed) =
+                            active.elapsed_since_confirmed_ms(self.bucket.now());
+                        if finish_elapsed >= PIN_LIVE_MS {
+                            active.expired = true;
+                            return Err(Error::Stale);
+                        }
+                        active.confirmed_ms = sent_ms;
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            active.confirmed_instant = sent_instant;
+                        }
+                    }
                     Ok(false) => {
                         active.expired = true;
                         active.pin = None;
@@ -283,6 +381,19 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             }
         }
         Ok(())
+    }
+
+    async fn ensure_reader_pin_fresh(&self) -> Result<(), Error> {
+        self.refresh_reader_pin_inner(false).await
+    }
+
+    /// Explicitly refreshes this read-only device's GC pin keepalive (no-op on writable devices;
+    /// review 2000 #7756).
+    pub async fn refresh_reader_pin(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Read("cell is closed".into()));
+        }
+        self.refresh_reader_pin_inner(true).await
     }
 
     /// Creates a writable device holding `held` (after `head::take`) over recovered `state`.
@@ -736,46 +847,54 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
     ///   `failed = true` so the device refuses further mutations.
     /// - Returns `(footer, committed_state_snapshot)` captured under the same `writer` lock so
     ///   `make_version` checkpoints capture the exact segment state (review 514 #3276).
-    async fn upload_and_publish_prepared(
+    /// Uploads and publishes `writer.in_flight_seal` while keeping it stored in
+    /// `writer.in_flight_seal` across every awaited own-extent and segment upload so future
+    /// cancellation or upload refusal never loses the exact prepared ciphertext (review 522 #3349,
+    /// review 2000 #7761).
+    async fn upload_and_publish_in_flight(
         &self,
         writer: &mut WriterState,
-        prepared: PreparedSeal,
     ) -> Result<(Footer, State), Error> {
         let epoch = writer.held.head.epoch;
 
         // Upload own extents first (required by cladefs recovery invariant: segment footer may
         // only reference own-extent objects that already exist in the bucket). Refuse any
-        // immutable key collision whose bytes differ (review 514 #3256), and keep `prepared`
-        // intact in `writer.in_flight_seal` on pre-publish error so retries upload identical bytes
-        // (review 522 #3349).
-        for (own_key, own_bytes) in &prepared.own_uploads {
-            match bucket::create(&*self.bucket, own_key, own_bytes.to_vec()).await {
-                Ok(Created::Created(_)) => {}
-                Ok(Created::Exists(existing)) if existing.bytes == own_bytes.as_ref() => {}
-                Ok(Created::Exists(_)) => {
-                    let err_msg = format!("immutable own-extent collision at {own_key}");
-                    writer.in_flight_seal = Some(prepared);
-                    return Err(Error::Corrupt(err_msg));
-                }
-                Err(err) => {
-                    writer.in_flight_seal = Some(prepared);
-                    return Err(err.into());
+        // immutable key collision whose bytes differ (review 514 #3256). Keeping `in_flight_seal`
+        // stored in `writer` across all upload awaits preserves cancellation safety (#7761).
+        let (own_count, seg_key, seg_bytes) = {
+            let prepared = writer
+                .in_flight_seal
+                .as_ref()
+                .expect("in_flight_seal must be populated before upload");
+            (prepared.own_uploads.len(), prepared.seg_key.clone(), prepared.seg_bytes.clone())
+        };
+        for idx in 0..own_count {
+            let (own_key, own_bytes) = {
+                let prepared = writer.in_flight_seal.as_ref().unwrap();
+                prepared.own_uploads[idx].clone()
+            };
+            match bucket::create(&*self.bucket, &own_key, own_bytes.to_vec()).await? {
+                Created::Created(_) => {}
+                Created::Exists(existing) if existing.bytes == own_bytes.as_ref() => {}
+                Created::Exists(_) => {
+                    return Err(Error::Corrupt(format!(
+                        "immutable own-extent collision at {own_key}"
+                    )));
                 }
             }
         }
-        match bucket::create(&*self.bucket, &prepared.seg_key, prepared.seg_bytes.to_vec()).await {
-            Ok(Created::Created(_)) => {}
-            Ok(Created::Exists(existing)) if existing.bytes == prepared.seg_bytes.as_ref() => {}
-            Ok(Created::Exists(_)) => {
-                let key = prepared.seg_key.clone();
-                writer.in_flight_seal = Some(prepared);
-                return Err(Error::Corrupt(format!("immutable segment collision at {key}")));
-            }
-            Err(err) => {
-                writer.in_flight_seal = Some(prepared);
-                return Err(err.into());
+        match bucket::create(&*self.bucket, &seg_key, seg_bytes.to_vec()).await? {
+            Created::Created(_) => {}
+            Created::Exists(existing) if existing.bytes == seg_bytes.as_ref() => {}
+            Created::Exists(_) => {
+                return Err(Error::Corrupt(format!("immutable segment collision at {seg_key}")));
             }
         }
+
+        // All immutable segment/extent objects have landed; take `prepared` right as
+        // `PublishGuard` arms so cancellation during publication latches `failed = true`.
+        let mut publish_guard = PublishGuard::arm(&self.failed);
+        let prepared = writer.in_flight_seal.take().unwrap();
 
         let mut next_head = writer.held.head.clone().holding(epoch, prepared.footer.segment + 1);
         if let Some(cut) = prepared.version_cut.as_ref() {
@@ -786,7 +905,6 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         writer.next_state_n = state_n.saturating_add(1);
         let epoch_state = layout::EpochState::of(&next_head, epoch, state_n);
         let holder = writer.held.head.holder;
-        let mut publish_guard = PublishGuard::arm(&self.failed);
         let published = async {
             bucket_cell::states::create(&*self.bucket, self.cell, &epoch_state).await?;
             bucket_cell::states::count(&*self.bucket, self.cell, (epoch, holder)).await
@@ -909,21 +1027,16 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let mut remaining_version_cut = version_cut;
         let mut last_committed: Option<(Footer, State)> = None;
 
-        // If a previous seal attempt failed before state publication, finish uploading that exact
-        // prepared ciphertext first so retries never regenerate fresh random salts and collide
-        // with their own earlier partial upload (review 522 #3349). Then continue below to seal any
-        // newly accepted writes/frees or remaining barrier metadata (review 1997 #7710).
+        // If a previous seal attempt failed before state publication, ALWAYS finish uploading that
+        // exact prepared ciphertext first (even if it carried a version cut) so a refused upload
+        // never wedges the writer and retries never collide on fresh salts (review 522 #3349,
+        // review 1997 #7710, review 2000 #7757). Then continue below to seal any newly accepted
+        // writes/frees or remaining barrier metadata.
         if let Some(prep) = writer.in_flight_seal.as_ref() {
-            if prep.version_cut.is_some() && prep.version_cut != version_cut {
-                return Err(Error::Read(
-                    "previous version upload failed; retry make_version or reopen the cell".into(),
-                ));
-            }
-            let prep = writer.in_flight_seal.take().unwrap();
             let matched = prep.footer.contents.root.as_deref() == remaining_root
                 && prep.footer.contents.capacity == remaining_capacity
                 && prep.version_cut == remaining_version_cut;
-            let res = self.upload_and_publish_prepared(writer, prep).await?;
+            let res = self.upload_and_publish_in_flight(writer).await?;
             last_committed = Some(res);
             if matched {
                 remaining_root = None;
@@ -954,6 +1067,21 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             && remaining_version_cut.is_none()
         {
             return Ok(last_committed);
+        }
+
+        // Re-check MAX_VERSIONS if an in-flight version cut just landed and another cut is still
+        // requested.
+        if let Some(cut) = remaining_version_cut {
+            let most = layout::MAX_VERSIONS;
+            if !cut.keep_last.is_some_and(|keep| (keep as usize) <= most)
+                && writer.held.head.versions.len() >= most
+            {
+                return Err(Error::Read(format!(
+                    "cell {} already has {} versions (max {most})",
+                    self.cell,
+                    writer.held.head.versions.len()
+                )));
+            }
         }
 
         let encrypting = self.ring.try_encrypting()?;
@@ -1006,7 +1134,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let seg_key = layout::segment(self.cell, footer.segment, epoch);
         let data_len = data.len() as u64;
 
-        let prepared = PreparedSeal {
+        writer.in_flight_seal = Some(PreparedSeal {
             batch_extents,
             batch_free_count,
             data_len,
@@ -1017,8 +1145,8 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             next_chain,
             commit_epoch,
             version_cut: remaining_version_cut,
-        };
-        let res = self.upload_and_publish_prepared(writer, prepared).await?;
+        });
+        let res = self.upload_and_publish_in_flight(writer).await?;
         Ok(Some(res))
     }
 
@@ -1026,10 +1154,18 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
     /// in `head.versions`, and writes a checkpoint at that segment so forks (on browser tabs OR
     /// Linux `cladefsd` hosts) open in O(1) without replaying every prior segment.
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<MadeVersion, Error> {
-        let mut id = self.bucket.random_u64();
-        if id == 0 {
-            id = 1;
-        }
+        // Reuse the pending cut's ID if retrying a previously refused version upload with the same
+        // `keep_last` window so retries complete that exact version (review 2000 #7757).
+        let pending_id = {
+            let guard = self.writer.lock().await;
+            guard
+                .as_ref()
+                .and_then(|w| w.in_flight_seal.as_ref())
+                .and_then(|prep| prep.version_cut)
+                .filter(|cut| cut.keep_last == keep_last)
+                .map(|cut| cut.id)
+        };
+        let id = pending_id.unwrap_or_else(|| self.bucket.random_u64().max(1));
         let cut = NewVersion { id, keep_last };
         let Some((footer, state)) = self.seal_and_upload(None, None, Some(cut)).await? else {
             return Err(Error::Read("version cut produced no segment".into()));
