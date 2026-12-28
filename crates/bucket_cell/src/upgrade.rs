@@ -605,6 +605,7 @@ async fn reframing<'a>(
     framed_keys: impl IntoIterator<Item = &'a str>,
     records: &HashMap<CellId, Record>,
     from: formats::Format,
+    online: bool,
     options: Options,
     report: &mut Report,
 ) -> Result<BTreeMap<CellId, Reframing<'a>>, Error> {
@@ -627,7 +628,18 @@ async fn reframing<'a>(
         count(report, key, outcome);
     }
     drop(looking);
-    if old.is_empty() || !report.failed.is_empty() {
+    // Avoid resolving KMS keys via `named()` when identity/registry itself already failed
+    // validation, or in offline all-or-nothing mode when any prior blocker/failure exists
+    // (review #2037 #7961).
+    let identity_broken = report
+        .blocked
+        .iter()
+        .chain(report.failed.iter())
+        .any(|left| left.key == layout::IDENTITY || left.key == layout::BUCKETS);
+    if old.is_empty()
+        || identity_broken
+        || (!online && (!report.blocked.is_empty() || !report.failed.is_empty()))
+    {
         return Ok(BTreeMap::new());
     }
 
@@ -651,10 +663,10 @@ async fn reframing<'a>(
                          have the collector of the build before delete them"
                     ),
                 };
-                if matches!(err, Error::Read(_)) {
-                    report.failed.push(left);
-                } else {
+                if is_permanent_blocker(err) {
                     report.blocked.push(left);
+                } else {
+                    report.failed.push(left);
                 }
             }
             _ => report.blocked.extend(lacking.map(|&(key, _)| Left {
@@ -669,11 +681,23 @@ async fn reframing<'a>(
     Ok(found)
 }
 
+/// Whether `err` is a permanent data/format/key blocker rather than a bucket I/O, request-refusal,
+/// or concurrency failure (review #2036 #7956, review #2037 #7960).
+fn is_permanent_blocker(err: &Error) -> bool {
+    match err {
+        Error::Read(_) | Error::Raced => false,
+        Error::Refused(refused) => {
+            matches!(refused.refusal, bucket::Refusal::Unreadable | bucket::Refusal::Gated(_))
+        }
+        _ => true,
+    }
+}
+
 /// Counts `outcome`, that of `key`'s conversion, in `report`.
 ///
-/// Transient bucket I/O errors (`Error::Read`) go to `report.failed`; permanent validation errors
-/// (`Corrupt`, `BucketFormat`, `Kms`, `Gates`, `Metadata`, `Refused`, etc.) go to `report.blocked`
-/// so callers can distinguish corruption from retryable S3 glitches (review #2036 #7956).
+/// Transient bucket I/O, request-refusal, and race errors go to `report.failed`; permanent
+/// validation/format/key errors go to `report.blocked` so callers can distinguish corruption from
+/// retryable or write-refused failures.
 fn count(report: &mut Report, key: &str, outcome: Result<Outcome, Error>) {
     match outcome {
         Ok(Outcome::Converted) => {
@@ -685,10 +709,12 @@ fn count(report: &mut Report, key: &str, outcome: Result<Outcome, Error>) {
             key: key.to_owned(),
             why: "changed concurrently during online sweep".to_owned(),
         }),
-        Err(err @ Error::Read(_)) => {
+        Err(err) if is_permanent_blocker(&err) => {
+            report.blocked.push(Left { key: key.to_owned(), why: err.to_string() });
+        }
+        Err(err) => {
             report.failed.push(Left { key: key.to_owned(), why: err.to_string() });
         }
-        Err(err) => report.blocked.push(Left { key: key.to_owned(), why: err.to_string() }),
     }
 }
 
@@ -820,8 +846,9 @@ async fn convert_offline_13(
     convert_all_plain(bucket, of(Form::Plain), FROM_13, false, false, options, &mut would).await;
     let kms = async || kms(named(bucket, FROM_13).await?).await;
     let framed =
-        reframing(bucket, kms, of(Form::Framed), &records, FROM_13, options, &mut would).await?;
-    if would.blocked.is_empty() {
+        reframing(bucket, kms, of(Form::Framed), &records, FROM_13, false, options, &mut would)
+            .await?;
+    if would.blocked.is_empty() && would.failed.is_empty() {
         convert_all_framed(bucket, &framed, FROM_13, false, false, options, &mut would).await;
     }
     let mut blocked = std::mem::take(&mut would.blocked);
@@ -851,8 +878,9 @@ async fn convert_offline_13(
     let old: usize = framed.values().map(|of| of.objects.len()).sum();
     report.already += of(Form::Framed).count().saturating_sub(old) as u64;
     convert_all_framed(bucket, &framed, FROM_13, true, false, options, &mut report).await;
+    report.blocked.sort_by(|a, b| a.key.cmp(&b.key));
     report.failed.sort_by(|a, b| a.key.cmp(&b.key));
-    if !report.failed.is_empty() {
+    if !report.failed.is_empty() || !report.blocked.is_empty() {
         return Ok(report);
     }
 
@@ -864,7 +892,7 @@ async fn convert_offline_13(
             report.failed.push(Left { key: meta.key, why });
         }
     }
-    if !report.failed.is_empty() {
+    if !report.failed.is_empty() || !report.blocked.is_empty() {
         return Ok(report);
     }
     let converted = Metadata {
@@ -1201,10 +1229,10 @@ where
                 // and protect transitive ancestors since we could not rule out an in-flight take.
                 unverified_cells.insert(cell);
                 let left = Left { key: snap.key.clone(), why: err.to_string() };
-                if matches!(err, Error::Read(_)) {
-                    head_failed.push(left);
-                } else {
+                if is_permanent_blocker(&err) {
                     head_blocked.push(left);
+                } else {
+                    head_failed.push(left);
                 }
             }
             Ok(states::Newest::Found(newest)) => {
@@ -1337,7 +1365,7 @@ where
                 }
             }
         };
-    let framed_plan = {
+    let mut framed_plan = {
         let kms_fn = async || get_kms(&mut kms_init, &mut kms_cached).await;
         reframing(
             bucket,
@@ -1345,14 +1373,20 @@ where
             candidate_framed.clone(),
             &all_records,
             FROM_14,
+            true,
             options,
             &mut would,
         )
         .await?
     };
-    if would.blocked.is_empty() {
-        convert_all_framed(bucket, &framed_plan, FROM_14, false, true, options, &mut would).await;
-    }
+    let already_bad: BTreeSet<CellId> = would
+        .blocked
+        .iter()
+        .chain(would.failed.iter())
+        .filter_map(|left| layout::owner(&left.key))
+        .collect();
+    framed_plan.retain(|cell, _| !already_bad.contains(cell));
+    convert_all_framed(bucket, &framed_plan, FROM_14, false, true, options, &mut would).await;
 
     // Any cell with a corrupt/unreadable object, missing key, or transient dry-run read error
     // is left untouched while healthy closed cells still proceed; keep transient `failed` items
@@ -1487,10 +1521,10 @@ where
                         key: snap.key.clone(),
                         why: format!("cannot unwrap cell keys to freeze cell: {err}"),
                     };
-                    if matches!(err, Error::Read(_)) {
-                        report.failed.push(left);
-                    } else {
+                    if is_permanent_blocker(&err) {
                         report.blocked.push(left);
+                    } else {
+                        report.failed.push(left);
                     }
                     raced_cells.insert(cell);
                     continue;
@@ -1977,6 +2011,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Regression test (review #2037 #7960): when dry-run GETs succeed but a conditional PUT of
+    /// one layout-45 segment is refused during the offline write phase, `convert()` must NOT
+    /// publish `storage_versions = [15]` or return `done = true`.
+    #[tokio::test]
+    async fn offline_sweep_refused_segment_put_does_not_mark_done() {
+        struct RefuseOnePut {
+            inner: ObjectBucket,
+            refuse_key: String,
+        }
+        impl Bucket for RefuseOnePut {
+            fn get(
+                &self,
+                key: &str,
+            ) -> impl Future<Output = Result<bucket::Object, bucket::Error>> + Send {
+                self.inner.get(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                range: bucket::ByteRange,
+            ) -> impl Future<Output = Result<Vec<u8>, bucket::Error>> + Send {
+                self.inner.get_range(key, range)
+            }
+            fn head(&self, key: &str) -> impl Future<Output = Result<Meta, bucket::Error>> + Send {
+                self.inner.head(key)
+            }
+            fn list(
+                &self,
+                prefix: &str,
+            ) -> impl Future<Output = Result<Vec<Meta>, bucket::Error>> + Send {
+                self.inner.list(prefix)
+            }
+            fn list_delimited(
+                &self,
+                prefix: &str,
+                page: bucket::Page<'_>,
+            ) -> impl Future<Output = Result<bucket::Listing, bucket::Error>> + Send {
+                self.inner.list_delimited(prefix, page)
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: bytes::Bytes,
+                mode: bucket::PutMode,
+            ) -> impl Future<Output = Result<Version, bucket::Error>> + Send {
+                let refused = key == self.refuse_key && matches!(mode, bucket::PutMode::Update(_));
+                let inner = &self.inner;
+                async move {
+                    if refused {
+                        return Err(bucket::Error::Refused(bucket::Refusal::Denied));
+                    }
+                    inner.put(key, bytes, mode).await
+                }
+            }
+            fn delete(&self, key: &str) -> impl Future<Output = Result<(), bucket::Error>> + Send {
+                self.inner.delete(key)
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn stopping(&self) -> impl Future<Output = ()> + Send {
+                self.inner.stopping()
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+                self.inner.ratchet_shared()
+            }
+        }
+
+        let inner = ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "");
+        let master = Arc::new(extent_keys::testing::MemoryKms::new());
+        let kms = CachingKms::new(master.clone());
+        let dek = Secret::from_bytes(&[7u8; 32]);
+        let key_id = KeyId { cell: CELL.id, generation: FIRST };
+        let (kek, wrapped) = kms.new_kek(CELL).await.unwrap();
+        let own = keys::wrap_dek((&kek, FIRST), CELL, FIRST, &dek);
+        let head = Head {
+            keks: vec![Kek { generation: FIRST, wrapped }],
+            deks: vec![own],
+            ..Head::default()
+        };
+        let seg_key = layout::segment(CELL, 1, 1);
+        let footer = layout::Footer {
+            cell: CELL,
+            segment: 1,
+            epoch: 1,
+            contents: layout::Contents::default(),
+        };
+        let footer = layout::encode_segment_footer(&footer);
+        let framed = extent_frame::framed(b"data", &footer, (&dek, key_id));
+        bucket::create(&inner, layout::METADATA, Metadata::at(CURRENT_STORAGE).encode().unwrap())
+            .await
+            .unwrap();
+        bucket::create(&inner, &layout::head(CELL), Record::of(&head).encode().unwrap())
+            .await
+            .unwrap();
+        bucket::create(&inner, &seg_key, framed).await.unwrap();
+        testing::turn_back(&inner, &kms).await;
+
+        let bucket = RefuseOnePut { inner, refuse_key: seg_key.clone() };
+        let kms_fn = async |_| Ok(CachingKms::new(master.clone()));
+        let report = convert(&bucket, kms_fn, Options::default()).await.unwrap();
+        assert!(!report.done, "must not mark done when segment PUT was refused: {report:?}");
+        assert!(
+            report.failed.iter().any(|l| l.key == seg_key),
+            "refused segment PUT must be recorded in report.failed: {report:?}"
+        );
+        let meta = Metadata::decode(
+            &bucket::get(&bucket.inner, layout::METADATA).await.unwrap().unwrap().bytes,
+        )
+        .unwrap();
+        assert_eq!(meta.storage, CONVERTED_STORAGE, "metadata must stay at storage 13");
     }
 
     /// Online sweep on a ratcheted storage-15 bucket (`storage_versions: [14, 15]`):

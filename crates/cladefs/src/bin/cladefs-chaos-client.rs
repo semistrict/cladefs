@@ -8097,7 +8097,7 @@ mod linux_main {
                         ),
                     )
                     .await;
-                    return Some(report);
+                    return None;
                 }
                 if report.done {
                     let meta = tokio::task::spawn_blocking(|| {
@@ -8119,6 +8119,7 @@ mod linux_main {
                                     ),
                                 )
                                 .await;
+                                return None;
                             }
                         }
                         Ok(Ok(None)) => {
@@ -8127,16 +8128,23 @@ mod linux_main {
                                 format!("{label}: report.done=true but metadata.json is missing"),
                             )
                             .await;
+                            return None;
                         }
                         Ok(Err(err)) => {
                             let msg = format!("{err:#}");
-                            if is_fatal_message(&msg) {
+                            if msg.contains("metadata.json:")
+                                || msg.contains("no bucket of cladefs's")
+                                || is_fatal_message(&msg)
+                            {
                                 ctx.record_fatal(
                                     "online_sweep_bad_metadata",
                                     format!("{label}: metadata read failed after done: {msg}"),
                                 )
                                 .await;
                             }
+                            // Never accept `done = true` without a confirmed metadata reread
+                            // (review #2037 #7963).
+                            return None;
                         }
                         Err(err) => {
                             ctx.record_fatal(
@@ -8144,6 +8152,7 @@ mod linux_main {
                                 format!("{label}: metadata check task panicked: {err}"),
                             )
                             .await;
+                            return None;
                         }
                     }
                 }
@@ -8397,12 +8406,14 @@ mod linux_main {
             lease_poll: Duration::from_millis(100),
             ratchet_settle: Duration::ZERO,
         };
+        let mut converged = false;
         for _ in 0..3 {
             if ctx.fatal_flag.load(Ordering::Acquire) {
                 return;
             }
             if let Some(report) = run_one_online_sweep(ctx, final_opts, "final_sweep").await {
                 if report.done {
+                    converged = true;
                     bucket_cell::buggify::probe("online_sweep_final_done");
                     break;
                 }
@@ -8411,23 +8422,57 @@ mod linux_main {
         }
 
         if !ctx.fatal_flag.load(Ordering::Acquire) {
-            // Re-attach every dropped persistent cell from the converted bucket with a fresh
-            // placement token before verifying so `final_verification_pass` actually opens and
-            // reads back the converted layout-47 heads, segments, and checkpoints instead of
-            // silently skipping ENOENT on dropped local directories (review #2036 #7957).
+            // Re-attach and verify EVERY live tracked persistent cell from the converted bucket
+            // with a fresh placement token so `online_sweep_post_verified` only fires when this
+            // exact branch confirmed `storage_versions == [15]` AND successfully reattached and
+            // verified every live persistent cell (review #2036 #7957, review #2037 #7962/#7963).
             let mut up = [false; 2];
+            for _ in 0..15 {
+                for h in 0..2 {
+                    if let Some(resp) = clients
+                        .call(ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
+                        .await
+                    {
+                        up[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                    }
+                }
+                if ctx.fatal_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if up[0] && up[1] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
             for h in 0..2 {
-                if let Some(resp) = clients
-                    .call(ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
-                    .await
-                {
-                    up[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                if !up[h] {
+                    continue;
+                }
+                for disk_id in ["disk-0", "disk-1"] {
+                    // Best-effort governance cap relaxation before post-sweep reattach/verify.
+                    let _ = clients
+                        .call(
+                            ctx,
+                            h,
+                            &json!({
+                                "op": "SetDiskGovernance",
+                                "disk_id": disk_id,
+                                "clear_cap": true,
+                                "cache_cap_bytes": 8 * 1024 * 1024,
+                                "clear_dirty_budget": true,
+                                "clear_headroom": true,
+                            }),
+                            Duration::from_secs(1),
+                        )
+                        .await;
                 }
             }
             let reattach_slots: Vec<(usize, TrackedCell)> = {
                 let m = ctx.model.lock().await;
                 m.cells.iter().cloned().enumerate().collect()
             };
+            let mut live_cells = 0usize;
+            let mut all_verified = true;
             for (idx, slot) in reattach_slots {
                 if ctx.fatal_flag.load(Ordering::Acquire) {
                     return;
@@ -8438,11 +8483,13 @@ mod linux_main {
                 let Some((tenant, cell)) = slot.cladefs_id else {
                     continue;
                 };
+                live_cells += 1;
                 let dst = if up[slot.owner_host_idx] {
                     slot.owner_host_idx
                 } else if up[1 - slot.owner_host_idx] {
                     1 - slot.owner_host_idx
                 } else {
+                    all_verified = false;
                     continue;
                 };
                 let tok = ctx.model.lock().await.alloc_token() + 100;
@@ -8467,17 +8514,62 @@ mod linux_main {
                         Duration::from_secs(3),
                     )
                     .await;
-                if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true)
+                if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) != Some(true)
+                {
+                    all_verified = false;
+                    continue;
+                }
                 {
                     let mut m = ctx.model.lock().await;
                     m.cells[idx].owner_host_idx = dst;
                     m.cells[idx].token = tok;
                 }
+                let verify_req = match slot.mode {
+                    CellMode::Extent => json!({
+                        "op": "VerifyExtents",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "expected_min_commits": slot.expected_min_commits,
+                        "expected_min_size": slot.expected_min_size,
+                        "strict_min": true,
+                        "max_extents": 32,
+                        "keep_open": false,
+                    }),
+                    CellMode::Fdisk => json!({
+                        "op": "BlockDiscardAndResize",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "expected_min_size": slot.expected_min_size,
+                        "strict_min": true,
+                        "verify_only": true,
+                        "expected_seed": slot.last_fdisk_seed,
+                        "expected_discard_page": slot.last_fdisk_discard_page,
+                        "expected_tail_page": slot.last_fdisk_tail.map(|(p, _)| p),
+                        "expected_tail_seed": slot.last_fdisk_tail.map(|(_, s)| s),
+                    }),
+                };
+                if let Some(resp) =
+                    clients.call(ctx, dst, &verify_req, Duration::from_secs(4)).await
+                    && resp.get("ok").and_then(Value::as_bool) == Some(true)
+                {
+                    ctx.probes.inc_verifies();
+                } else {
+                    all_verified = false;
+                }
             }
-            let verifies_before = ctx.probes.verifies.load(Ordering::Relaxed);
-            final_verification_pass(ctx, clients).await;
-            let verifies_after = ctx.probes.verifies.load(Ordering::Relaxed);
-            if verifies_after > verifies_before && !ctx.fatal_flag.load(Ordering::Acquire) {
+            for h in 0..2 {
+                if up[h] {
+                    // Best-effort handle cleanup after post-sweep verification.
+                    let _ = clients
+                        .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
+                        .await;
+                }
+            }
+            if converged
+                && live_cells > 0
+                && all_verified
+                && !ctx.fatal_flag.load(Ordering::Acquire)
+            {
                 bucket_cell::buggify::probe("online_sweep_post_verified");
             }
         }
