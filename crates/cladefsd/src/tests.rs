@@ -1102,6 +1102,10 @@ mod stream;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod f_disk;
 
+/// A VM's memory saved again and again, as a snapshot or a live move does.
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod persist;
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 

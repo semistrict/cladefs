@@ -686,9 +686,7 @@ impl Connection {
                     if *quiescent && !self.is_read_only() {
                         let _resizing = self.disk_resizing.lock().await;
                         self.disk_commit(open_cell.clone()).await?;
-                        if !open_cell.is_quiescent()? {
-                            open_cell.commit_ordered(None).await?;
-                        }
+                        open_cell.commit_image_frees().await?;
                         if !open_cell.is_quiescent()? {
                             return Err(Errno::EBUSY);
                         }
@@ -707,9 +705,7 @@ impl Connection {
                 if *quiescent {
                     if let Some(image) = self.block_image() {
                         image.drain().await?;
-                        if !open_cell.is_quiescent()? {
-                            open_cell.commit_ordered(None).await?;
-                        }
+                        open_cell.commit_image_frees().await?;
                     }
                     if !open_cell.is_quiescent()? {
                         return Err(Errno::EBUSY);
@@ -762,9 +758,7 @@ impl Connection {
                 let _disk_guard = if self.is_disk() && !self.is_read_only() {
                     let guard = self.disk_resizing.lock().await;
                     self.disk_commit(open_cell.clone()).await?;
-                    if !open_cell.is_quiescent()? {
-                        open_cell.commit_ordered(None).await?;
-                    }
+                    open_cell.commit_image_frees().await?;
                     Some(guard)
                 } else {
                     None
@@ -773,9 +767,7 @@ impl Connection {
                     && !self.is_read_only()
                 {
                     image.drain().await?;
-                    if !open_cell.is_quiescent()? {
-                        open_cell.commit_ordered(None).await?;
-                    }
+                    open_cell.commit_image_frees().await?;
                 }
                 // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
                 // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window
