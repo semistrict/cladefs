@@ -2260,7 +2260,8 @@ async fn removals_cut_short_are_finished() {
         let leaving = move || {
             let tenant = base32_id::Padded(0).to_string();
             let cells = Path::new("/sim-hosts/host1/cells").join(tenant);
-            let dir = |cell: CellId| cladefs_core::copies::path(&cells, cell, 1);
+            let copy = cladefs_core::copies::draw();
+            let dir = |cell: CellId| cladefs_core::copies::path(&cells, cell, copy);
             for cell in [tombstoned, emptied] {
                 host_fs::create_dir_all_durably(dir(cell)).unwrap();
             }
