@@ -65,12 +65,15 @@ fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> 
         .collect()
 }
 
-/// What makings and hand-overs that failed left on the disks of the host of `node`, for nobody.
+/// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
+/// nobody.
 pub async fn left_over(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
     let disk = host_fs::walk_disk(node.id());
     let brought = staged(&disk).into_iter().map(|dir| format!("/{}, staged", dir.display()));
-    let brought: Vec<String> = brought.collect();
-    Ok(unmade_for_nobody(node).await?.into_iter().chain(brought).collect())
+    let half = super::cluster::cells_half_removed(node.id())
+        .into_iter()
+        .map(|cell| format!("cell {cell}: half removed"));
+    Ok(unmade_for_nobody(node).await?.into_iter().chain(brought).chain(half).collect())
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
@@ -230,14 +233,17 @@ async fn unmade_for_nobody(node: &madsim::runtime::NodeHandle) -> Result<Vec<Str
     reading.await.map_err(|err| format!("reading unmade cells: {err}"))
 }
 
-/// Those of [`unmade_for_nobody`] that `shadow`'s boot doesn't clear in good time (board 19787).
+/// Those of [`unmade_for_nobody`] and half-removed directories that `shadow`'s boot doesn't clear
+/// in good time (boards 19787, 19989).
 async fn kept_for_nobody(shadow: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
     let looking = madsim::time::Instant::now();
     loop {
         let kept = unmade_for_nobody(shadow).await?;
-        if kept.is_empty() || looking.elapsed() > SHADOW_WITHIN {
+        let removed = super::cluster::cells_half_removed(shadow.id());
+        if (kept.is_empty() && removed.is_empty()) || looking.elapsed() > SHADOW_WITHIN {
             let said = |dir| format!("{dir}: for nobody, and kept by a fresh daemon");
-            return Ok(kept.into_iter().map(said).collect());
+            let half = |cell| format!("cell {cell}: half removed, and kept so by a fresh daemon");
+            return Ok(kept.into_iter().map(said).chain(removed.into_iter().map(half)).collect());
         }
         madsim::time::sleep(Duration::from_secs(1)).await;
     }

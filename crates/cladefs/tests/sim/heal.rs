@@ -9,7 +9,7 @@
 //! not open, a take, a sync or a sweep that fails is a finding, and each cell the model can't
 //! decide ends in a milestone (`final_cell_*`) that says why.
 
-use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
+use super::cluster::{Cluster, STARTED_WITHIN, cells_marked, cells_on};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{
@@ -27,7 +27,8 @@ use cladefs::cladefsd::control::proto::{
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
 use fuzz_engine::StateTrace;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 /// How long anything may take once every fault is healed: well past a take's wait for a lease of a
@@ -107,6 +108,67 @@ pub async fn cut_short_settled(cluster: &Cluster, told: &BTreeSet<CellId>) -> Cu
         }
     }
     settled
+}
+
+/// The cells that `cluster`'s bucket, healed, has a head of, live or ended.
+pub async fn headed(cluster: &Cluster) -> BTreeSet<CellId> {
+    use bucket_cell::Bucket as _;
+    let listed = cluster.bucket.list("tenants/").await.unwrap();
+    let headed = listed.iter().filter_map(|listed| match bucket_cell::layout::kind(&listed.key) {
+        bucket_cell::layout::Kind::Head { cell } => Some(cell),
+        _ => None,
+    });
+    headed.collect()
+}
+
+/// The cells but those `told` to a caller that `cluster`'s bucket, healed, has a live head of.
+pub async fn untold_headed(cluster: &Cluster, told: &BTreeSet<CellId>) -> BTreeSet<CellId> {
+    let mut live = BTreeSet::new();
+    for cell in &headed(cluster).await - told {
+        if head_healed(cluster, cell).await.is_some_and(|head| !head.deleted()) {
+            live.insert(cell);
+        }
+    }
+    live
+}
+
+/// Waits for `host` of `cluster`, healed, to clear every new cell whose making failed: it keeps the
+/// directory of no cell but those `told` to a caller, and the bucket no live head of any other
+/// (board 19989).
+pub async fn untold_cleared(cluster: &Cluster, host: u8, told: &BTreeSet<CellId>) {
+    let healing = madsim::time::Instant::now();
+    let node = cluster.host_node(host);
+    loop {
+        let kept = &cells_on(node) - told;
+        let headed = untold_headed(cluster, told).await;
+        if kept.is_empty() && headed.is_empty() {
+            return;
+        }
+        let kept = files_of(node, &kept);
+        assert!(
+            healing.elapsed() < LEFT_WITHIN,
+            "host {host}, healed, told nobody of the cells it keeps ({kept:?}), nor of those the \
+             bucket has a live head of ({headed:?})"
+        );
+        madsim::time::sleep(AGAIN_AFTER).await;
+    }
+}
+
+/// The files in the directories of `cells` on `node`'s disk, by cell.
+fn files_of(
+    node: madsim::task::NodeId,
+    cells: &BTreeSet<CellId>,
+) -> BTreeMap<CellId, Vec<std::path::PathBuf>> {
+    let mut files: BTreeMap<_, _> = cells.iter().map(|&cell| (cell, Vec::new())).collect();
+    for (path, stat) in host_fs::walk_disk(node) {
+        let of = path.ancestors().find_map(super::cluster::cell_named);
+        if let Some(files) = of.and_then(|cell| files.get_mut(&cell))
+            && !stat.dir
+        {
+            files.push(path);
+        }
+    }
+    files
 }
 
 impl ExecCtx {

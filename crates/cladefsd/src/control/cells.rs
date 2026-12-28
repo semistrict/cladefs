@@ -251,11 +251,29 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
-    room_for_a_cell(daemon)?;
-    let made = cells::make_new(daemon, tenant, async |path, of| {
+    importing_managed_cell(daemon, tenant, async |path, of| {
         cells::import_disk(daemon, path, capacity, image, reference, of, options).await
-    });
-    made.await.map_err(cell_status)
+    })
+    .await
+}
+
+/// A new managed cell of `tenant`'s, as `importing` imports it into its directory: its ID, minted
+/// before anything is imported, so that whatever fails, what was made of it is cleared
+/// ([`cells::making_managed_cell`]), and its version, if one was made.
+async fn importing_managed_cell(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    importing: impl AsyncFnOnce(
+        PathBuf,
+        cladefs_core::CellOf,
+    ) -> Result<(cladefs_core::CellId, Option<u64>), cells::CellError>,
+) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
+    room_for_a_cell(daemon)?;
+    let disk = super::disks_stats::disk_pool_of(daemon)?.pick_disk().map_err(status)?;
+    let making = async |path: PathBuf, minted: cladefs_core::CellId| {
+        importing(path, cladefs_core::CellOf::Minted(minted)).await
+    };
+    cells::making_managed_cell(daemon, &disk, (tenant, None), making).await.map_err(cell_status)
 }
 
 impl Daemon {
@@ -305,11 +323,10 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let work = async move {
             room_for_a_cell(&daemon).map_err(|s| errno(&s).unwrap_or(Errno::ENOMEM))?;
-            let making = (None, Kind::Memory, None, true);
-            let made = cells::make_new(&daemon, tenant, async |path, of| {
-                cells::create(&daemon, path, capacity, of, making).await
-            });
-            made.await.map_err(|err| err.errno)
+            let disk = daemon.disk_pool().ok_or(Errno::ENOTSUP)?.pick_disk()?;
+            cells::create_managed_ephemeral(&daemon, &disk, tenant, capacity, Kind::Memory)
+                .await
+                .map_err(|err| err.errno)
         };
         #[cfg(not(madsim))]
         let detached = cladefs_core::caller::detached_on(self.runtime().handle(), work);
@@ -565,24 +582,23 @@ impl Control {
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
         if !ephemeral {
-            // cladefs: a new cell, its ID its bucket's allocator's, made in its canonical
-            // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
-            // the bucket path"): the call waits for no bucket at the Ordered level.
+            // cladefs: a new cell, its ID its bucket's allocator's, made in its directory on the
+            // host, its head created behind (board 16305, doc-33 "Cells made off the bucket path"):
+            // the call waits for no bucket at the Ordered level.
             let disk = pool.pick_disk().map_err(status)?;
-            let minted = cells::new_cell(&self.daemon, tenant).await.map_err(status)?;
             let asked = (token, kind, upload_interval);
-            let made = cells::make_in_new_dir(&self.daemon, &disk, minted, async |path| {
+            let making = async |path: PathBuf, minted| {
                 cells::create_minted_with_fsync(&self.daemon, path, capacity, minted, asked, fsync)
                     .await
-            });
-            let made = made.await.map_err(cell_status)?;
+            };
+            let made =
+                cells::making_managed_cell(&self.daemon, &disk, (tenant, token), making).await;
+            let made = made.map_err(cell_status)?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
-        let made = cells::make_new(&self.daemon, tenant, async |path, of| {
-            let making = (token, kind, upload_interval, ephemeral);
-            cells::create_with_wal(&self.daemon, path, capacity, of, making, fsync, false).await
-        });
-        let made = made.await.map_err(cell_status)?;
+        let disk = pool.pick_disk().map_err(status)?;
+        let making = cells::create_managed_ephemeral(&self.daemon, &disk, tenant, capacity, kind);
+        let made = making.await.map_err(cell_status)?;
         Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }))
     }
 
@@ -622,11 +638,11 @@ impl Control {
         if ephemeral && make_version {
             return Err(status(Errno::EINVAL));
         }
-        room_for_a_cell(&self.daemon)?;
-        let made = cells::make_new(&self.daemon, tenant, async |path, of| {
-            cells::import_memory(&self.daemon, path, file, of, make_version, ephemeral).await
-        });
-        let (made, version) = made.await.map_err(cell_status)?;
+        let daemon = &self.daemon;
+        let importing = async |path, of| {
+            cells::import_memory(daemon, path, file, of, make_version, ephemeral).await
+        };
+        let (made, version) = importing_managed_cell(daemon, tenant, importing).await?;
         Ok(Response::new(ImportMemoryResponse {
             tenant: made.tenant,
             cell: made.id,

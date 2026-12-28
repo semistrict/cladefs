@@ -607,6 +607,26 @@ pub fn raise_open_files_limit() -> std::io::Result<()> {
     Ok(())
 }
 
+/// cladefs: how many files the process may have open (`RLIMIT_NOFILE`): none, if it is unlimited.
+#[cfg(not(madsim))]
+pub(crate) fn open_files_limit() -> std::io::Result<Option<usize>> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: Reads the process's limit into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let limited = limit.rlim_cur != libc::RLIM_INFINITY;
+    Ok(limited.then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX)))
+}
+
+/// cladefs: how many files a simulated host's daemon may have open: the same whichever machine runs
+/// the simulation, whose own limit had a seed pass on one and fail on another (board 19989). A
+/// common hard limit, low enough that a test which leaves its connections open runs out of them.
+#[cfg(madsim)]
+pub(crate) fn open_files_limit() -> std::io::Result<Option<usize>> {
+    Ok(Some(65_536))
+}
+
 /// cladefs: the most open files a process may set its limit to, given its hard limit `hard`:
 /// that, on Linux; on macOS, whose hard limit is often unlimited, at most the kernel's most a
 /// process (`kern.maxfilesperproc`), past which `setrlimit` refuses (board 13065).
