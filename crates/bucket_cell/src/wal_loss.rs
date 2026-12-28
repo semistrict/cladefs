@@ -81,7 +81,13 @@ pub async fn declare(root: &impl Bucket, id: [u8; 16], reason: &str) -> Result<(
     let mut failures = 0;
     loop {
         match root.put(&name, bytes.clone(), PutMode::Create).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                crate::trace_peer_wal!(
+                    None,
+                    crate::spec_trace::PeerWalEventKind::DeclarePeerLoss { backup_inc: id }
+                );
+                return Ok(());
+            }
             Err(bucket::Error::AlreadyExists) => {
                 // A lost reply can mean our own declaration is already present.
                 if declared(root, id).await? {

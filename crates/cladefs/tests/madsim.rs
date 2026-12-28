@@ -43,6 +43,8 @@ mod sqlite;
 mod unopened;
 #[path = "madsim/wal.rs"]
 mod wal;
+#[path = "madsim/wal_trace.rs"]
+mod wal_trace;
 
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::control::cell_move::{CellMove, incarnation};

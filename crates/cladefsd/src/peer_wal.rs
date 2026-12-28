@@ -950,7 +950,7 @@ async fn drain_one_orphan(
         // writer opened another stream to it while the head was read, which names it next. One a
         // taker fenced too, whose `Drop` never came: the taker lets go of the head only once the
         // bucket has all the replica holds.
-        store.drop_session(orphan).await;
+        store.sweep_session(orphan).await;
         return;
     };
     if head.epoch != self_peer.epoch {

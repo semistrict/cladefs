@@ -1032,13 +1032,17 @@ impl Model for PeerWalModel {
                                 | WriterPhase::Recovering { epoch, .. }
                         ) if epoch == state.head_epoch
                     );
-                    if already_current || state.draining[idx(h)] {
+                    if already_current {
                         continue;
                     }
-                    // Normal take (any host when no current writer, or takeover racing a zombie).
-                    actions.push(Action::Take { h, as_orphan_drain: false });
+                    // Normal take (any non-draining host when no current writer, or takeover
+                    // racing a zombie).
+                    if !state.draining[idx(h)] {
+                        actions.push(Action::Take { h, as_orphan_drain: false });
+                    }
                     // Orphan self-drain: backup peer `h` takes when `head_peer` points to `h` and
-                    // no live writer at `head_epoch` exists.
+                    // no live writer at `head_epoch` exists — including while `h` is draining
+                    // (`SIGTERM` controlled shutdown in `crates/cladefsd/src/peer_wal.rs`).
                     if self.allow_orphan_drain {
                         if let Some(p) = state.head_peer {
                             if p.host == h
@@ -1616,6 +1620,9 @@ impl Model for PeerWalModel {
                 }
                 if last.lost_peer.is_some() {
                     s.forced = true;
+                    // Operator-authorized double-loss recovery rolls the cell back to `last.cold`,
+                    // so subsequent commits on the new epoch are acknowledged from `last.cold`.
+                    s.acked = last.cold;
                     if self.track_witnesses {
                         s.w_double_loss_declared = true;
                     }

@@ -1042,6 +1042,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "serde_json",
+ "spec_models",
  "sqlite_cladefs",
  "tar",
  "tempfile",

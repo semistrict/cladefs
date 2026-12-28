@@ -112,6 +112,7 @@ pub mod host_disk;
 pub mod metadata;
 pub mod reader_pin;
 pub mod refs;
+pub mod spec_trace;
 pub mod states;
 #[cfg(feature = "full")]
 pub mod upgrade;

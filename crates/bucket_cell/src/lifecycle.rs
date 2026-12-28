@@ -156,11 +156,23 @@ pub async fn create_taken(
     cell: CellId,
     head: Head,
 ) -> Result<head::Held, Error> {
-    head::birth(bucket, cell, head).await.map_err(|unwritten| match unwritten {
+    let held = head::birth(bucket, cell, head).await.map_err(|unwritten| match unwritten {
         head::Unwritten::Changed => Error::IdTaken(cell),
         head::Unwritten::Refused(refused) => refused.into(),
         head::Unwritten::Invalid(err) => err,
-    })
+    })?;
+    if held.head.level == Some(layout::Fsync::Wal) {
+        crate::trace_peer_wal!(
+            Some(cell),
+            crate::spec_trace::PeerWalEventKind::Take {
+                head_epoch: held.head.epoch,
+                head_peer: held.head.wal_peer.as_ref().map(Into::into),
+                as_orphan_drain: false,
+                forced_lost: false,
+            }
+        );
+    }
+    Ok(held)
 }
 
 /// cladefs: writes the reference of the fork of `origin` to `child`, whose owner is `owner`, under

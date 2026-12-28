@@ -13,6 +13,7 @@ use std::time::Instant;
 use stateright::{Checker, Model, Property, Representative};
 
 fn trace_enabled() -> bool {
+    // Process-wide env flag for model-checker timing logs, outside the simulation.
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("SPEC_MODELS_TRACE").is_some())
 }

@@ -773,8 +773,13 @@ impl PeerWalStore {
                 .await
                 .with_context(|| format!("creating peer-wal dir {}", dir.display()))?;
         }
+        let incarnation = new_wal_uuid_v7();
+        bucket_cell::trace_peer_wal!(
+            None,
+            bucket_cell::spec_trace::PeerWalEventKind::RegisterHost { incarnation }
+        );
         Ok(Arc::new(Self {
-            incarnation: new_wal_uuid_v7(),
+            incarnation,
             recovery_limit: recovery_limit.into(),
             disks,
             draining: AtomicBool::new(false),
@@ -980,6 +985,20 @@ impl PeerWalStore {
             seg.offset = seg.offset.saturating_add(write_len);
         }
         active.end_commit = active.end_commit.max(record.commit_seq);
+        if record.completes_commit {
+            let replica_end = active.end_commit;
+            let backup_inc = self.incarnation;
+            bucket_cell::trace_peer_wal!(
+                Some(cell),
+                bucket_cell::spec_trace::PeerWalEventKind::PeerAppend {
+                    backup_host: bucket_cell::spec_trace::current_host_id(),
+                    backup_inc,
+                    writer_epoch,
+                    seq: record.commit_seq,
+                    replica_end,
+                }
+            );
+        }
         Ok(())
     }
 
@@ -1026,6 +1045,19 @@ impl PeerWalStore {
         let entry = cells.entry(cell).or_default();
         // Rule `fence_before_read`: raise promise BEFORE reading any bytes.
         entry.promised_epoch = entry.promised_epoch.max(new_epoch);
+        let promised_epoch = entry.promised_epoch;
+        let replica_end = entry.active.as_ref().map_or(0, |a| a.end_commit);
+        let backup_inc = self.incarnation;
+        bucket_cell::trace_peer_wal!(
+            Some(cell),
+            bucket_cell::spec_trace::PeerWalEventKind::FenceAndRead {
+                backup_host: bucket_cell::spec_trace::current_host_id(),
+                backup_inc,
+                writer_epoch: new_epoch,
+                promised_epoch,
+                replica_end,
+            }
+        );
         let segments = entry.active.iter().flat_map(|active| active.segments.values());
         let files: VecDeque<Reading> = segments
             .map(|segment| Reading { file: Arc::clone(&segment.file), at: 0, len: segment.offset })
@@ -1051,16 +1083,21 @@ impl PeerWalStore {
         if expected_inc != self.incarnation {
             return Err(PeerWalError::WrongIncarnation);
         }
-        self.drop_if(cell, |active| active.writer_epoch == writer_epoch).await;
+        self.drop_if(cell, false, |active| active.writer_epoch == writer_epoch).await;
         Ok(())
     }
 
     /// Drops the replica of `session` ([`Self::drop_replica`]), unless it is dropped or another's.
     pub async fn drop_session(&self, session: &ReplicaSession) {
-        self.drop_if(session.cell, |active| active.session == session.id).await;
+        self.drop_if(session.cell, false, |active| active.session == session.id).await;
     }
 
-    async fn drop_if(&self, cell: CellId, which: impl Fn(&ActiveReplica) -> bool) {
+    /// Drops an orphaned replica of `session` during background sweep.
+    pub async fn sweep_session(&self, session: &ReplicaSession) {
+        self.drop_if(session.cell, true, |active| active.session == session.id).await;
+    }
+
+    async fn drop_if(&self, cell: CellId, is_sweep: bool, which: impl Fn(&ActiveReplica) -> bool) {
         let Some(io_lock) = self.lock_cells().get(&cell).map(|entry| Arc::clone(&entry.io_lock))
         else {
             return;
@@ -1072,7 +1109,17 @@ impl PeerWalStore {
             self.notify_if_empty(&cells);
             active
         };
-        if let Some(ActiveReplica { dir, segments, .. }) = removed {
+        if let Some(ActiveReplica { dir, segments, writer_epoch, .. }) = removed {
+            let backup_inc = self.incarnation;
+            bucket_cell::trace_peer_wal!(
+                Some(cell),
+                bucket_cell::spec_trace::PeerWalEventKind::DropReplica {
+                    backup_host: bucket_cell::spec_trace::current_host_id(),
+                    backup_inc,
+                    writer_epoch,
+                    is_sweep,
+                }
+            );
             host_fs::blocking_async(move || {
                 segments.values().for_each(|segment| segment.file.remove());
                 // Empty by now, or what is left counts; wiped again on next boot.
@@ -1100,6 +1147,14 @@ impl PeerWalStore {
     /// perform a zero-pause `B1 -> B2` handoff.
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
+        let backup_inc = self.incarnation;
+        bucket_cell::trace_peer_wal!(
+            None,
+            bucket_cell::spec_trace::PeerWalEventKind::StartBackupDrain {
+                backup_host: bucket_cell::spec_trace::current_host_id(),
+                backup_inc,
+            }
+        );
         let cells = self.lock_cells();
         for entry in cells.values() {
             if let Some(active) = &entry.active {

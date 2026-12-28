@@ -2992,10 +2992,23 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if target_recovered > cold_acked {
                     // Rule `upload_before_clear`: keep `<C>head.wal_peer = Some(peer)` until S3
                     // acknowledges all recovered commits, then CAS clear and drop `peer`.
-                    replicator.start_recovery_cleanup(peer, target_recovered);
+                    replicator.start_recovery_cleanup(
+                        peer,
+                        target_recovered,
+                        matches!(self.options.still, head::Still::Peer(_)),
+                    );
                 } else {
                     // Nothing past `cold_acked` on `peer`: clear head and drop immediately.
                     if writer.swap_wal_peer(Some(&peer), None).await.is_ok() {
+                        bucket_cell::trace_peer_wal!(
+                            Some(writer.cell()),
+                            bucket_cell::spec_trace::PeerWalEventKind::FinishRecovery {
+                                writer_epoch: writer.epoch(),
+                                old_peer: (&peer).into(),
+                                orphan_drain: matches!(self.options.still, head::Still::Peer(_)),
+                                cold: cold_acked,
+                            }
+                        );
                         // Best-effort drop on old backup peer after `<C>head.wal_peer` cleared.
                         let _ = client.drop_replica(writer.cell(), &peer).await;
                     }
