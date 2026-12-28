@@ -97,7 +97,10 @@ When backup `B1` receives `SIGTERM`:
    - `W` may give a handoff up only before the CAS is issued (`abort_only_before_cas`): after, which peer the head names is not known until the CAS answers.
    - With no `B2` to be had, `W` stops sending to `B1`, waits for S3 to have every commit, clears `wal_peer`, and drops `B1`.
      Its stream to `B1` stays open meanwhile: closed, `B1` would take the cell for an orphan (section 6) and fence `W`.
-3. Once every replica is dropped (typically 150–400 ms), `B1` exits cleanly.
+3. Beside all this, `B1` closes and uploads the cells it is itself the writer of.
+   Neither waits for the other: a replica that never goes takes no time from `B1`'s own cells, whose last commits may be on no other disk.
+   `B1` refuses every other peer call as its drain begins, but answers Peer WAL calls until its last replica is dropped: a writer cut off before would be taken for lost, and its cell taken from it.
+4. Once every replica is dropped (typically 150–400 ms) and its own cells are uploaded, `B1` exits cleanly.
    Past the drain's deadline it exits all the same, and the writers left fall back as for a lost backup.
 
 ### 3. Controlled Writer Shutdown
