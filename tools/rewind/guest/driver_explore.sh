@@ -17,6 +17,16 @@ export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
 # `/dev/falsim-cov` probes active on driver-side harness tools.
 export CLADEFS_REWIND_NO_SANCOV=1
+export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-cladefstest}"
+export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-cladefstestsecret}"
+export AWS_REGION="${AWS_REGION:-us-east-1}"
+export AWS_DEFAULT_REGION="$AWS_REGION"
+export AWS_ENDPOINT="${AWS_ENDPOINT:-http://10.0.0.1:9000}"
+export AWS_ALLOW_HTTP="${AWS_ALLOW_HTTP:-true}"
+export CLADEFS_MASTER_KEY="${CLADEFS_MASTER_KEY:-0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20}"
+if [ -f /tmp/ca.pem ]; then
+    export SSL_CERT_FILE="/tmp/ca.pem"
+fi
 CHAOS_OPS="${CHAOS_OPS:-24}"
 CHAOS_SUITE="${CHAOS_SUITE:-mixed}"
 CHAOS_BUDGET_MS="${CHAOS_BUDGET_MS:-3000}"

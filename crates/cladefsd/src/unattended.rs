@@ -60,8 +60,10 @@ const AT_ONCE: usize = 16;
 /// [`RETRY_MOST`].
 const RETRY: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(30);
-/// [`RETRY_MOST`] while the daemon drains, which has not long.
-const RETRY_DRAINING: Duration = Duration::from_secs(5);
+/// Retry backoff while the daemon drains, which has not long: starts short and caps at 1 s so
+/// transient object-storage errors during shutdown recover quickly instead of stalling drain.
+const RETRY_DRAINING_FIRST: Duration = Duration::from_millis(200);
+const RETRY_DRAINING: Duration = Duration::from_secs(1);
 
 /// How long a simulated upload may be held up before it claims its cell.
 const CLAIM_HOLD: Duration = Duration::from_secs(3);
@@ -215,7 +217,8 @@ impl Turns {
             None => self.forget(&path),
             Some(left) if known.is_some_and(|turn| turn.left == left) => {}
             Some(left) => {
-                let turn = Turn { left, at: Some(self.first(left)), retry: RETRY };
+                let retry = if self.draining { RETRY_DRAINING_FIRST } else { RETRY };
+                let turn = Turn { left, at: Some(self.first(left)), retry };
                 self.set(path, turn);
             }
         }
@@ -224,7 +227,13 @@ impl Turns {
     /// The daemon drains, or is further with it: what waits for a guest, a hand-over or its next try
     /// waits as long as it does now.
     fn drains(&mut self, draining: bool, ending: Ending) {
+        let entering = draining && !self.draining;
         (self.draining, self.ending) = (draining, ending);
+        if entering {
+            for turn in self.of.values_mut() {
+                turn.retry = turn.retry.min(RETRY_DRAINING_FIRST);
+            }
+        }
         for (at, path) in std::mem::take(&mut self.due) {
             if let Some(turn) = self.of.remove(&path) {
                 let at = at.min(self.first(turn.left));
@@ -357,7 +366,9 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
 /// anything, or strikes it off the host's record. `Ok` too if somebody else has the cell by now, or
 /// wants it: it is theirs to upload, and if they leave it undone, on the record still.
 async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), CellError> {
-    if bucket_cell::buggify!() {
+    // Only inject the 3 s pre-claim hold while serving guests; during drain no guest can open
+    // the cell, and sleeping for 3 s stalls shutdown past `--check-drain-ms`.
+    if !d.drain_phase.reached(Phase::Draining) && bucket_cell::buggify!() {
         bucket_cell::buggify::hold(CLAIM_HOLD).await;
     }
     let cell = left.cell;
@@ -394,6 +405,13 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
     let open = match opened {
         Ok(Some(open)) => open,
         Ok(None) | Err(CellError { errno: Errno::ECONNABORTED, .. }) => return Ok(()),
+        // Permanently superseded by a later placement (`ESTALE`, e.g. `PlaceCell` raised the
+        // head's token while preserving `copy`) or deleted/removed (`ENOENT`): this copy can
+        // never upload again, so strike it off `host.unuploaded` just as `Shared::account` does.
+        Err(CellError { errno: Errno::ESTALE | Errno::ENOENT, .. }) => {
+            d.host.local().strike_closed(path);
+            return Ok(());
+        }
         Err(err) => return Err(err),
     };
     if let Err(err) = hold.open(&open) {

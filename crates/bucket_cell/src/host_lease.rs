@@ -395,6 +395,7 @@ pub async fn reap_stale(
     let mut reaped = 0u64;
     for (host, (ping_meta, pong_meta)) in by_host {
         if active_open_hosts.contains(&host) {
+            crate::buggify::probe("host_lease_reap_skipped_active");
             continue;
         }
         // Only reap when every existing object for this host is stale in the listing.
@@ -430,7 +431,10 @@ pub async fn reap_stale(
         }
         for key in verified_keys {
             match bucket.delete(&key).await {
-                Ok(()) | Err(bucket::Error::NotFound) => reaped += 1,
+                Ok(()) | Err(bucket::Error::NotFound) => {
+                    crate::buggify::probe("host_lease_reaped");
+                    reaped += 1;
+                }
                 Err(bucket::Error::Refused(refusal)) => {
                     return Err(bucket::Refused::of(&key, refusal).into());
                 }
@@ -553,6 +557,7 @@ pub async fn wait_for_pong(
                 let pong = LeasePong::decode(&bytes)?;
                 seen_version = Some(meta.version);
                 if pong.generation == challenge.generation && pong.seq >= challenge.seq {
+                    crate::buggify::probe("host_lease_check_alive");
                     return Ok(HostStatus::Alive(pong));
                 }
                 Ok(())
@@ -596,6 +601,7 @@ pub async fn wait_for_pong(
                     "{ping_key}: host lease ping generation changed during check"
                 )));
             }
+            crate::buggify::probe("host_lease_check_timed_out");
             Ok(HostStatus::TimedOut)
         }
         Ok(Ok(BoundedRead::Missing)) => Err(Error::Read(format!(
@@ -690,6 +696,7 @@ impl Poller {
         let pong_key = layout::host_lease_pong(self.host);
         match bucket.put(&pong_key, bytes.into(), bucket::PutMode::Overwrite).await {
             Ok(_) => {
+                crate::buggify::probe("host_lease_pong_sent");
                 self.last_acked = Some(Challenge { generation: ping.generation, seq: ping.seq });
                 self.ping_version = Some(meta.version);
                 Ok(true)

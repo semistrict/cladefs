@@ -50,6 +50,7 @@ CHAOS_CLIENT_SUITES = frozenset({
     "full_chaos",
     "multi_vm_density",
     "pressure_reclaim_gc",
+    "online_sweep",
 })
 
 # The rewind driver's suites (cladefs-rewind-driver chaos-oracle), one operation at a time.
@@ -139,15 +140,16 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
         raise ValueError(f"--warm-ms: {args.suite}'s branches fork once its disk is formatted, at a signal")
     if args.no_buggify:
         raise ValueError(f"--no-buggify: {args.suite} draws its steps and its kills through BUGGIFY")
+    max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else 20_000
     print(
         f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={args.vm_steps}, "
-        f"max_virtual_ms={args.max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
+        f"max_virtual_ms={max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
     )
     c = Cluster(
         f"cladefs-explore-{args.suite}",
         mem_mib=args.vm_host_mem_mib,
         stop_when="driver",
-        max_virtual_ms=args.max_virtual_ms,
+        max_virtual_ms=max_virtual_ms,
         epoch=EPOCH_NOV_2026,
         # Falsim's own CPU model has 39 physical address bits, and Firecracker puts the DAX window
         # past them, at 512 GiB. The host's CPU has enough, but a branch then replays only on a
@@ -203,11 +205,13 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     driver_script = guest_script("driver_explore.sh")
 
     chaos_client_suite = args.suite in CHAOS_CLIENT_SUITES
+    online_sweep = args.suite == "online_sweep"
     s3_faults = not args.no_s3_faults
     fast_driver = chaos_client_suite if args.fast_driver is None else args.fast_driver
     run_audit = chaos_client_suite if args.audit is None else args.audit
-    budget_ms = args.budget_ms if args.budget_ms is not None else (4000 if fast_driver else 3000)
+    budget_ms = args.budget_ms if args.budget_ms is not None else (5000 if online_sweep else 4000 if fast_driver else 3000)
     warm_ms = args.warm_ms if args.warm_ms is not None else (600 if args.suite == "stream_block" else 2500)
+    max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (28_000 if online_sweep else 20_000)
     workers = args.workers if args.workers is not None else 6
 
     bucket_mem_mib = args.bucket_mem_mib
@@ -219,7 +223,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     cluster_name = f"cladefs-explore-{args.suite}"
     print(
         f"=== {cluster_name} (rootfs={rootfs.name}, ops={args.ops}, warm_ms={warm_ms}, "
-        f"max_virtual_ms={args.max_virtual_ms}, s3_faults={s3_faults}, fast_driver={fast_driver}, "
+        f"max_virtual_ms={max_virtual_ms}, s3_faults={s3_faults}, fast_driver={fast_driver}, "
         f"colocate_driver={args.colocate_driver}, workers={workers}, budget_ms={budget_ms}, "
         f"mem_mib=host:{args.host_mem_mib}/bucket:{bucket_mem_mib}/driver:{driver_mem_mib}, "
         f"disk_mib=host:{args.host_disk_mib}/bucket:{bucket_disk_mib}, audit={run_audit}) ==="
@@ -231,12 +235,14 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
         jitter_us=300,
         mem_mib=256,
         stop_when="driver",
-        max_virtual_ms=args.max_virtual_ms,
+        max_virtual_ms=max_virtual_ms,
         epoch=EPOCH_NOV_2026,
         nemesis=nemesis,
         **cluster_kwargs,
     )
     bucket_env: dict[str, str] = {"S3_FAULTS": "1" if s3_faults else "0"}
+    if online_sweep:
+        bucket_env["BUCKET_STORAGE"] = "14"
     if args.multi_bucket:
         bucket_env["EXTRA_BUCKETS"] = "cladefs-extra"
     if args.bucket_agent:
@@ -291,8 +297,10 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
         }
         if args.nofile:
             env_map["CLADEFSD_NOFILE"] = str(args.nofile)
-        if args.live_gc or pressure:
+        if args.live_gc or pressure or online_sweep:
             env_map["CLADEFS_LIVE_GC"] = "1"
+        if online_sweep:
+            env_map["CLADEFSD_EVENTS_POLL_MS"] = "200"
         if args.toml_jbod or pressure:
             env_map["CLADEFSD_USE_TOML"] = "1"
         if pressure:
@@ -369,7 +377,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             role="driver",
             root=str(rootfs),
             mem_mib=driver_mem_mib,
-            files={"/tmp/driver_explore.sh": driver_script},
+            files={"/tmp/driver_explore.sh": driver_script, "/tmp/ca.pem": ca_pem},
             env=driver_env,
         )
     return c, {"warm_ms": warm_ms}
@@ -553,7 +561,10 @@ async def run_once(args: argparse.Namespace) -> int:
         began = time.monotonic()
         print(f"=== started: {json.dumps(await c.start())}", flush=True)
         print(f"=== boot took {time.monotonic() - began:.1f}s of wall time", flush=True)
-        for second in range(1, args.max_virtual_ms // 1000 + 1):
+        max_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (
+            28_000 if args.suite == "online_sweep" else 20_000
+        )
+        for second in range(1, max_ms // 1000 + 1):
             stepped = time.monotonic()
             state = await c.advance(until_ms=second * 1000)
             nodes = " ".join(
@@ -665,7 +676,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--branches", type=int, default=500)
     p.add_argument("--time-budget-s", type=int, default=90)
     p.add_argument("--warm-ms", type=int, default=None)
-    p.add_argument("--max-virtual-ms", type=int, default=20_000)
+    p.add_argument("--max-virtual-ms", type=int, default=None)
     p.add_argument("--sample-ms", type=int, default=50)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--jobs", type=int, default=4)

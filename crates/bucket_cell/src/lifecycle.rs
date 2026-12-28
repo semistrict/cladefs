@@ -905,8 +905,8 @@ mod full_ops {
                     // any late state written by the fenced writer until the next claim opens its
                     // epoch (review 866 finding 5090).
                     let same = expected == Some((found.epoch, found.holder));
-                    let (epoch, holder) = if same || found.epoch == 0 {
-                        (found.epoch, found.holder)
+                    let (epoch, holder, open_host) = if same || found.epoch == 0 {
+                        (found.epoch, found.holder, found.open_host)
                     } else {
                         if found.opened_epoch().is_none() {
                             if record_only {
@@ -931,9 +931,12 @@ mod full_ops {
                         } else {
                             next_holder
                         };
-                        (next_epoch, next_holder)
+                        (next_epoch, next_holder, None)
                     };
-                    Ok(Step::Write(Head { epoch, token, holder, ..found }, Outcome::Done))
+                    Ok(Step::Write(
+                        Head { epoch, token, holder, open_host, ..found },
+                        Outcome::Done,
+                    ))
                 }
             })
             .await?;

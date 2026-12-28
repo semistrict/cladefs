@@ -61,7 +61,7 @@ FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
 
-EXPLORE_SUITES="${EXPLORE_SUITES:-full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash}"
+EXPLORE_SUITES="${EXPLORE_SUITES:-online_sweep full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash}"
 read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXPLORE_BUDGET_S="${EXPLORE_BUDGET_S:-600}"
 EXPLORE_BRANCHES="${EXPLORE_BRANCHES:-2000}"

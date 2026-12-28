@@ -643,13 +643,20 @@ async fn reframing<'a>(
     for (cell, Reframing { objects, keys }) in &found {
         let mut lacking = objects.iter().filter(|(_, id)| keys.dek(*id).is_none()).peekable();
         match &keys.failed {
-            Some(err) if lacking.peek().is_some() => report.blocked.push(Left {
-                key: layout::head(*cell),
-                why: format!(
-                    "the keys of its objects can't be had: {err}. If its tenant was shredded, have \
-                     the collector of the build before delete them"
-                ),
-            }),
+            Some(err) if lacking.peek().is_some() => {
+                let left = Left {
+                    key: layout::head(*cell),
+                    why: format!(
+                        "the keys of its objects can't be had: {err}. If its tenant was shredded, \
+                         have the collector of the build before delete them"
+                    ),
+                };
+                if matches!(err, Error::Read(_)) {
+                    report.failed.push(left);
+                } else {
+                    report.blocked.push(left);
+                }
+            }
             _ => report.blocked.extend(lacking.map(|&(key, _)| Left {
                 key: key.to_owned(),
                 why: format!(
@@ -1171,6 +1178,8 @@ where
     .collect()
     .await;
     let mut active_checkpoints: HashMap<CellId, (u64, u64)> = HashMap::new();
+    let mut head_failed: Vec<Left> = Vec::new();
+    let mut unverified_cells: BTreeSet<CellId> = BTreeSet::new();
     for (cell, res) in newest_results {
         let snap = &snaps[&cell];
         match res {
@@ -1181,7 +1190,15 @@ where
                 );
             }
             Err(err) => {
-                head_blocked.push(Left { key: snap.key.clone(), why: err.to_string() });
+                // Keep transient bucket read errors in `failed` rather than permanent `blocked`,
+                // and protect transitive ancestors since we could not rule out an in-flight take.
+                unverified_cells.insert(cell);
+                let left = Left { key: snap.key.clone(), why: err.to_string() };
+                if matches!(err, Error::Read(_)) {
+                    head_failed.push(left);
+                } else {
+                    head_blocked.push(left);
+                }
             }
             Ok(states::Newest::Found(newest)) => {
                 if let Some(ckpt) = newest.as_ref().and_then(|s| s.checkpoint) {
@@ -1205,11 +1222,14 @@ where
         }
     }
     head_blocked.sort_by(|a, b| a.key.cmp(&b.key));
+    head_failed.sort_by(|a, b| a.key.cmp(&b.key));
 
-    // Transitive ancestor protection (`spec_models::host_lease` rule `skip_ancestors_of_open`).
+    // Transitive ancestor protection (`spec_models::host_lease` rule `skip_ancestors_of_open`):
+    // also protect ancestors of cells whose `states::newest` could not be inspected.
     let open_seeds: Vec<CellId> = states
         .iter()
         .filter_map(|(&cell, st)| matches!(st, CellState::SkipOpen(_)).then_some(cell))
+        .chain(unverified_cells.iter().copied())
         .collect();
     for seed in open_seeds {
         let mut cursor = seed;
@@ -1239,11 +1259,17 @@ where
             .map(str::to_owned)
             .collect(),
         blocked: head_blocked,
+        failed: head_failed,
         ..Report::default()
     };
     for (&cell, st) in &states {
         match st {
-            CellState::SkipOpen(why) | CellState::SkipAncestor(why) => {
+            CellState::SkipOpen(why) => {
+                crate::buggify::probe("sweep_online_skip_open");
+                report.skipped.push(Left { key: layout::head(cell), why: why.clone() });
+            }
+            CellState::SkipAncestor(why) => {
+                crate::buggify::probe("sweep_online_skip_ancestor");
                 report.skipped.push(Left { key: layout::head(cell), why: why.clone() });
             }
             _ => {}
@@ -1255,9 +1281,13 @@ where
     let all_records: HashMap<CellId, Record> =
         snaps.iter().map(|(&c, s)| (c, s.record.clone())).collect();
 
-    // Candidate keys: exclude any object owned by a skipped cell or a head-blocked cell.
-    let blocked_head_cells: BTreeSet<CellId> =
-        report.blocked.iter().filter_map(|left| layout::owner(&left.key)).collect();
+    // Candidate keys: exclude any object owned by a skipped cell or a head-blocked/failed cell.
+    let blocked_head_cells: BTreeSet<CellId> = report
+        .blocked
+        .iter()
+        .chain(report.failed.iter())
+        .filter_map(|left| layout::owner(&left.key))
+        .collect();
     let eligible = |key: &str| {
         layout::owner(key).is_none_or(|cell| {
             !skipped_cells.contains(&cell) && !blocked_head_cells.contains(&cell)
@@ -1317,16 +1347,24 @@ where
         convert_all_framed(bucket, &framed_plan, FROM_14, false, true, options, &mut would).await;
     }
 
-    // Any cell with a corrupt/unreadable object or missing key is moved into `report.blocked`
-    // and left untouched; healthy closed cells still proceed.
+    // Any cell with a corrupt/unreadable object, missing key, or transient dry-run read error
+    // is left untouched while healthy closed cells still proceed; keep transient `failed` items
+    // separate from permanent `blocked` items.
     let mut bad_cells: BTreeSet<CellId> = BTreeSet::new();
-    for left in would.blocked.drain(..).chain(would.failed.drain(..)) {
+    for left in would.blocked.drain(..) {
         if let Some(cell) = layout::owner(&left.key) {
             bad_cells.insert(cell);
         }
         report.blocked.push(left);
     }
+    for left in would.failed.drain(..) {
+        if let Some(cell) = layout::owner(&left.key) {
+            bad_cells.insert(cell);
+        }
+        report.failed.push(left);
+    }
     report.blocked.sort_by(|a, b| a.key.cmp(&b.key));
+    report.failed.sort_by(|a, b| a.key.cmp(&b.key));
 
     // Active layout-46 checkpoints that must be migrated to a brand-new key under a bumped epoch
     // rather than overwritten in place (review #2006 #7772).
@@ -1438,10 +1476,15 @@ where
             let ring = match cell_ring(bucket, &kms, cell, &snap.record).await {
                 Ok(r) => r,
                 Err(err) => {
-                    report.blocked.push(Left {
+                    let left = Left {
                         key: snap.key.clone(),
                         why: format!("cannot unwrap cell keys to freeze cell: {err}"),
-                    });
+                    };
+                    if matches!(err, Error::Read(_)) {
+                        report.failed.push(left);
+                    } else {
+                        report.blocked.push(left);
+                    }
                     raced_cells.insert(cell);
                     continue;
                 }
@@ -1469,6 +1512,7 @@ where
             };
             match bucket::update(bucket, &snap.key, bytes, &snap.version).await? {
                 Updated::Changed => {
+                    crate::buggify::probe("sweep_online_conflict_skipped");
                     raced_cells.insert(cell);
                     report.skipped.push(Left {
                         key: snap.key.clone(),
@@ -1498,6 +1542,10 @@ where
                     .await?
                     {
                         FreezeOutcome::Done => {
+                            if matches!(st, CellState::TimedOut) {
+                                crate::buggify::probe("sweep_online_freeze_timed_out");
+                            }
+                            crate::buggify::probe("sweep_online_cell_converted");
                             *report.converted.entry("head").or_default() += 1;
                         }
                         FreezeOutcome::Raced | FreezeOutcome::Failed => {
@@ -1523,9 +1571,11 @@ where
             };
             match bucket::update(bucket, &snap.key, bytes, &snap.version).await? {
                 Updated::Updated(_) => {
+                    crate::buggify::probe("sweep_online_cell_converted");
                     *report.converted.entry("head").or_default() += 1;
                 }
                 Updated::Changed => {
+                    crate::buggify::probe("sweep_online_conflict_skipped");
                     raced_cells.insert(cell);
                     report.skipped.push(Left {
                         key: snap.key.clone(),
@@ -1639,6 +1689,7 @@ where
             Updated::Changed => continue,
         }
     }
+    crate::buggify::probe("sweep_online_done");
     report.done = true;
     Ok(report)
 }
