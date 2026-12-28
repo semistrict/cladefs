@@ -43,6 +43,18 @@ pub struct Held {
     pub part_cache_opened: Option<bucket_cell::cache::Holdings>,
     /// The cells' KEKs its KMS keeps, by cell and generation, in order: each its cell's head's.
     pub keks: Vec<(CellId, u32, Arc<Secret>)>,
+    /// The cells this host's KMS already knows are shredded.
+    pub shredded_cells: BTreeSet<CellId>,
+}
+
+/// What a cell's head in the bucket says of a KEK generation ([`Daemon::head_kek`]).
+pub enum HeadKek {
+    /// The KEK unwrapped from the cell's head.
+    Key(Arc<Secret>),
+    /// No head in the bucket, or only a never-born tombstone.
+    Absent,
+    /// The head is marked shredded, its KEKs stripped.
+    Shredded,
 }
 
 /// What a daemon holds of a cell open ([`Held::cells`]).
@@ -83,11 +95,13 @@ impl Daemon {
         let cache = crate::storage::opened_cache(self);
         let part_cache = cache.as_ref().map(|cache| cache.holdings());
         let part_cache_opened = cache.as_ref().map(|cache| cache.opened_holdings().clone());
-        let mut keks =
-            cladefs_core::bucket::made_kms_on(&self.host).map_or_else(Vec::new, |kms| kms.keks());
+        let (mut keks, shredded_cells) = match cladefs_core::bucket::made_kms_on(&self.host) {
+            Some(kms) => (kms.keks(), kms.shredded_cells()),
+            None => (Vec::new(), BTreeSet::new()),
+        };
         // In order, as a test reads them: the simulation's runs the same, whatever a map's hasher.
         keks.sort_by_key(|&(cell, generation, _)| (cell, generation));
-        Held { cells, failed, open, part_cache, part_cache_opened, keks }
+        Held { cells, failed, open, part_cache, part_cache_opened, keks, shredded_cells }
     }
 
     /// What it holds of `open`, the cell at `path`: why not, if the cell failed.
@@ -110,29 +124,31 @@ impl Daemon {
 
     /// cladefs: KEK generation `generation` of `cell`, unwrapped afresh from its head in the
     /// daemon's bucket, as a host that never held it unwraps it: what a KEK another host keeps of
-    /// it must be ([`Held::keks`]). None if the bucket holds no head of the cell or only a
-    /// never-born tombstone (a cell deleted or a fork given up before its head ever landed,
-    /// board 16816).
+    /// it must be ([`Held::keks`]). [`HeadKek::Absent`] if the bucket holds no head of the cell or
+    /// only a never-born tombstone (a cell deleted or a fork given up before its head ever landed,
+    /// board 16816); [`HeadKek::Shredded`] if the head is marked shredded.
     pub async fn head_kek(
         self: &Arc<Self>,
         cell: CellId,
         generation: u32,
-    ) -> Result<Option<Arc<Secret>>, String> {
+    ) -> Result<HeadKek, String> {
         let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
         let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
-        let Some(head) = head else { return Ok(None) };
-        if !head.shredded
-            && head.deleted()
+        let Some(head) = head else { return Ok(HeadKek::Absent) };
+        if head.shredded {
+            return Ok(HeadKek::Shredded);
+        }
+        if head.deleted()
             && head.keks.is_empty()
             && head.end == 0
             && head.checkpoint.is_none()
             && head.versions.is_empty()
         {
-            return Ok(None);
+            return Ok(HeadKek::Absent);
         }
         let kms = cladefs_core::bucket::kms_on(&self.host).map_err(|err| format!("{err:?}"))?;
         let keys = bucket_cell::keys::CellKeys::fresh(cell, &head, kms);
-        keys.kek(generation).await.map(Some).map_err(|err| err.to_string())
+        keys.kek(generation).await.map(HeadKek::Key).map_err(|err| err.to_string())
     }
 
     /// cladefs: whether `cell`'s head in the daemon's bucket is explicitly ended (`Head::FINAL`,

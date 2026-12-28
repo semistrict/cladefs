@@ -16,7 +16,7 @@ use super::observer::Outcome;
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
-use cladefs::cladefsd::held::{Cell, Held};
+use cladefs::cladefsd::held::{Cell, HeadKek, Held};
 use cladefs_core::{CellId, Errno, ExtentId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -514,6 +514,11 @@ fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
         };
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
+            // Objects currently being adopted, created, forgotten, or unlinked on `live` may
+            // already or still be on disk when the crash-copy is taken mid-syscall (board 20072).
+            if here.busy_objects.contains(&(disk, key.clone())) {
+                continue;
+            }
             let (kept, fresh) = (on_disk.get(key), there.get(key));
             let (kept_parts, fresh_parts): (Option<BTreeSet<u64>>, Option<BTreeSet<u64>>) =
                 match (kept, fresh) {
@@ -521,9 +526,12 @@ fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
                         let kept_set: BTreeSet<u64> = kept.keys().copied().collect();
                         let mut fresh_set: BTreeSet<u64> = BTreeSet::new();
                         for (&part, range) in fresh {
-                            // Left by a write cut off: excused while board 19888 is open.
+                            // Left by a write cut off (board 19888), or currently being written or
+                            // punched on `live` (board 20072).
                             let left = here.left.contains(&(disk, key.clone(), part));
-                            if !kept.contains_key(&part) && (left || shares_fs_blocks(kept, range))
+                            let busy_part = here.busy_parts.contains(&(disk, key.clone(), part));
+                            if !kept.contains_key(&part)
+                                && (left || busy_part || shares_fs_blocks(kept, range))
                             {
                                 shared_block_bytes += range.end - range.start;
                             } else {
@@ -596,12 +604,23 @@ async fn compare_keks(
         let (daemon, cell, generation) = (shadow.clone(), *cell, *generation);
         let unwrapped = node.spawn(async move { daemon.head_kek(cell, generation).await }).await;
         match unwrapped {
-            Ok(Ok(Some(head))) if head.expose() == kek.expose() => {}
-            Ok(Ok(Some(_))) => found.push(format!(
+            Ok(Ok(HeadKek::Key(head))) if head.expose() == kek.expose() => {}
+            Ok(Ok(HeadKek::Key(_))) => found.push(format!(
                 "cell {cell}'s KEK of generation {generation} kept here is not its head's"
             )),
             // A cell whose head never landed: nothing to hold its KEK against.
-            Ok(Ok(None)) => {}
+            Ok(Ok(HeadKek::Absent)) => {}
+            // Shredded on another host: `CellShredded` propagates asynchronously via `events`
+            // polling, so a host that has not yet observed it legitimately holds the KEK until its
+            // next poll. Keeping a KEK after this host already forgot the shredded cell is a bug.
+            Ok(Ok(HeadKek::Shredded)) => {
+                if live.shredded_cells.contains(&cell) {
+                    found.push(format!(
+                        "cell {cell}'s KEK of generation {generation} still kept here after this \
+                         host forgot it as shredded"
+                    ));
+                }
+            }
             Ok(Err(err)) => found.push(format!(
                 "cell {cell}'s KEK of generation {generation}, kept here, unwraps not from its \
                  head on a fresh daemon: {err}"

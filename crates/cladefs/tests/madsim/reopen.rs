@@ -131,6 +131,7 @@ async fn head_kek_treats_never_born_tombstone_as_absent_but_rejects_corrupt_live
     let node = handle.get_node(host).unwrap();
     let check_bucket = bucket.clone();
     node.spawn(async move {
+        use cladefs::cladefsd::held::HeadKek;
         let unborn = CellId { tenant: 1, id: 100 };
         assert!(
             bucket_cell::lifecycle::delete_fork(&*check_bucket, unborn, 0x42, (1, 0))
@@ -139,23 +140,31 @@ async fn head_kek_treats_never_born_tombstone_as_absent_but_rejects_corrupt_live
             "delete_fork on absent head writes a never-born tombstone"
         );
         assert!(
-            daemon.head_kek(unborn, 1).await.unwrap().is_none(),
+            matches!(daemon.head_kek(unborn, 1).await.unwrap(), HeadKek::Absent),
             "never-born tombstone must be treated as absent"
         );
 
         let deleted_unborn = CellId { tenant: 1, id: 101 };
         bucket_cell::lifecycle::delete(&*check_bucket, deleted_unborn, 1, 0).await.unwrap();
         assert!(
-            daemon.head_kek(deleted_unborn, 1).await.unwrap().is_none(),
+            matches!(daemon.head_kek(deleted_unborn, 1).await.unwrap(), HeadKek::Absent),
             "deleted never-born tombstone must be treated as absent"
+        );
+
+        let shredded = CellId { tenant: 1, id: 103 };
+        bucket_cell::lifecycle::create(&*check_bucket, shredded, 1).await.unwrap();
+        bucket_cell::keys::shred(&*check_bucket, shredded).await.unwrap();
+        assert!(
+            matches!(daemon.head_kek(shredded, 1).await.unwrap(), HeadKek::Shredded),
+            "shredded head must be reported as HeadKek::Shredded"
         );
 
         let live_without_kek = CellId { tenant: 1, id: 102 };
         bucket_cell::lifecycle::create(&*check_bucket, live_without_kek, 1).await.unwrap();
-        let err = daemon
-            .head_kek(live_without_kek, 1)
-            .await
-            .expect_err("live head missing KEK generation 1 must still error");
+        let err = match daemon.head_kek(live_without_kek, 1).await {
+            Err(err) => err,
+            Ok(_) => panic!("live head missing KEK generation 1 must still error"),
+        };
         assert!(err.contains("has no KEK of generation 1"), "unexpected error: {err}");
     })
     .await

@@ -242,3 +242,51 @@ fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
     let looked = Looked { copies, whole: true, spent: false };
     assert_eq!(looked.left(&p, &head, HERE), Some(true));
 }
+
+/// A persistent cell moved to its target and then shredded or reopened at a newer token, still
+/// in its directory on that target: a late abort asked of the target must say that it left its
+/// source (`Some(true)`), never mistaking the target's copy for the source's.
+#[test]
+fn a_late_abort_on_a_persistent_target_says_the_cell_left_when_shredded_or_reopened() {
+    const TARGET: u64 = 8;
+    let cell = CellId { tenant: 0, id: 9 };
+    let mode = Mode::Persistent { source_token: 10, target_token: 12 };
+    let p = plan(cell, mode);
+    let target_copy = p.copy_of(70 << 32);
+    let path = cladefs_core::copies::path(Path::new("/cells"), cell, target_copy);
+    let copies = vec![CellCopy { path, state: CopyState::Cell }];
+    let looked = Looked { copies, whole: true, spent: false };
+
+    let shredded_at_target =
+        Head { copy: Some(target_copy), token: 12, shredded: true, ..Head::default() };
+    assert_eq!(looked.left(&p, &shredded_at_target, TARGET), Some(true));
+
+    let reopened_at_target = Head { copy: Some(target_copy), token: 15, ..Head::default() };
+    assert_eq!(looked.left(&p, &reopened_at_target, TARGET), Some(true));
+
+    // Still on the source's own directory (not drawn for `p`), even at an intervening token:
+    // asking the host that still holds that copy says it did not leave.
+    let source_path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
+    let on_source = Looked {
+        copies: vec![CellCopy { path: source_path, state: CopyState::Cell }],
+        whole: true,
+        spent: false,
+    };
+    let taken_on_source = Head { copy: Some(70), token: 11, ..Head::default() };
+    assert_eq!(on_source.left(&p, &taken_on_source, TARGET), Some(false));
+
+    let shredded_at_source =
+        Head { copy: Some(70), token: 10, shredded: true, ..Head::default() };
+    assert_eq!(on_source.left(&p, &shredded_at_source, TARGET), Some(false));
+
+    // Also on an ephemeral cell shredded while still owned by its source.
+    let eph = plan(cell, Mode::Ephemeral { source_inc: 5, target_inc: TARGET });
+    let eph_shredded_at_source = Head {
+        copy: Some(70),
+        ephemeral_owner: Some(5),
+        shredded: true,
+        ..Head::default()
+    };
+    let elsewhere = Looked { copies: Vec::new(), whole: true, spent: false };
+    assert_eq!(elsewhere.left(&eph, &eph_shredded_at_source, TARGET), Some(false));
+}

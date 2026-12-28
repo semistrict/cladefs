@@ -1279,6 +1279,8 @@ impl Cache {
     pub fn holdings(&self) -> Holdings {
         let mut busy = false;
         let mut left = std::collections::BTreeSet::new();
+        let mut busy_objects = std::collections::BTreeSet::new();
+        let mut busy_parts = std::collections::BTreeSet::new();
         let initialized: Vec<bool> = self.shards.iter().map(Shard::is_initialized).collect();
         let budgets: Vec<u64> =
             self.shards.iter().map(|shard| shard.budget.load(Ordering::Relaxed)).collect();
@@ -1292,13 +1294,16 @@ impl Cache {
                 let kept = {
                     let index = shard.kept.lock().unwrap();
                     busy |= !index.removing.is_empty();
+                    busy_objects.extend(index.removing.iter().map(|key| (at, key.clone())));
                     let mut out = BTreeMap::new();
                     for (key, object) in &index.objects {
                         busy |= object.forgotten || !object.busy.is_empty();
                         left.extend(object.left.iter().map(|&part| (at, key.clone(), part)));
                         if object.forgotten || index.removing.contains(key) || !object.readable() {
+                            busy_objects.insert((at, key.clone()));
                             continue;
                         }
+                        busy_parts.extend(object.busy.keys().map(|&part| (at, key.clone(), part)));
                         let parts = object
                             .kept
                             .keys()
@@ -1310,12 +1315,20 @@ impl Cache {
                     }
                     out
                 };
-                busy |= !shard.pending_forgets.lock().unwrap().is_empty();
+                {
+                    let pending = shard.pending_forgets.lock().unwrap();
+                    if !pending.is_empty() {
+                        busy = true;
+                        busy_objects.extend(pending.queued.iter().map(|key| (at, key.clone())));
+                        busy_objects
+                            .extend(pending.in_flight.keys().map(|key| (at, key.clone())));
+                    }
+                }
                 Some(kept)
             })
             .collect();
         let bytes = (!busy).then(|| self.bytes());
-        Holdings { shards, initialized, budgets, bytes, left }
+        Holdings { shards, initialized, budgets, bytes, left, busy_objects, busy_parts }
     }
 
     /// cladefs: what it kept as it opened ([`Cache::holdings`]): what it found on its disks, those
@@ -1343,4 +1356,11 @@ pub struct Holdings {
     /// The parts, by shard and object, a write that failed or was cancelled may have left on the
     /// disk, which it doesn't count (board 19888).
     pub left: std::collections::BTreeSet<(usize, String, u64)>,
+    /// Objects on each shard whose on-disk file is mid-transition (`removing`, `pending_forgets`,
+    /// `forgotten`, or tail being written so `!readable()`), which a crash-copy taken mid-syscall
+    /// may already or still find on disk (board 20072).
+    pub busy_objects: std::collections::BTreeSet<(usize, String)>,
+    /// Parts on each shard currently being written or punched (`object.busy`), which a crash-copy
+    /// taken mid-syscall may already or still find on disk (board 20072).
+    pub busy_parts: std::collections::BTreeSet<(usize, String, u64)>,
 }

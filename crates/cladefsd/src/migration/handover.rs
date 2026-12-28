@@ -580,7 +580,15 @@ impl Looked {
     /// `here`, may have it.
     fn left(&self, p: &Plan, head: &Head, here: u64) -> Option<bool> {
         let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
-        if p.at_target(head) {
+        let at_target_token = matches!(
+            p.mode,
+            Mode::Persistent { target_token, .. }
+                if head.ephemeral_owner.is_none() && head.token == target_token
+        );
+        if p.at_target(head)
+            || at_target_token
+            || head.copy.is_some_and(|copy| p.is_copy(copy))
+        {
             return Some(true);
         }
         if self.copies.iter().any(named) {
@@ -592,7 +600,13 @@ impl Looked {
             (true, _) if !p.may_be_from(here) => Some(false),
             // Its source opened it again since, which ended the offer.
             (false, _) if p.at_source_token(head) => Some(false),
-            (false, Some(_)) => Some(true),
+            (false, Some(owner)) => {
+                let still_at_source = matches!(
+                    p.mode,
+                    Mode::Ephemeral { source_inc, .. } if owner == source_inc
+                );
+                Some(!still_at_source)
+            }
             // The directory that the head names was not looked at. Its move may land yet, whatever
             // another says: the cell may have come back, and the same plan been asked again.
             (true, _) => self.whole.then_some(false),
