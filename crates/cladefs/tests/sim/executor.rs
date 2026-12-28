@@ -2300,9 +2300,7 @@ impl ExecCtx {
             };
             match self.ask(cli.shred_cell(ShredCellRequest { tenant, cell: cell_id })).await {
                 Ok(_) => {
-                    self.model.cells[idx].deleted = true;
-                    self.model.cells[idx].shredded = true;
-                    self.model.cells[idx].shredded_by = Some(h);
+                    self.on_shred_acknowledged(idx, h);
                     self.forget_shredded(cell_id).await;
                     self.observer().milestone("cell_shredded");
                     Outcome::Done
@@ -2311,11 +2309,9 @@ impl ExecCtx {
                 Err(Some(st)) if errno(&st) == Some(Errno::EBUSY) => Outcome::refused(&st),
                 Err(refused) => {
                     let cell = &mut self.model.cells[idx];
+                    cell.shred_unsure = true;
                     match &refused {
-                        Some(_) => {
-                            cell.deletion_unsure();
-                            cell.shred_unsure = true;
-                        }
+                        Some(_) => cell.deletion_unsure(),
                         None => cell.ending_unanswered(Ending::Shred),
                     }
                     self.forget_shredded(cell_id).await;
@@ -2323,6 +2319,30 @@ impl ExecCtx {
                 }
             }
         })
+    }
+
+    /// Records an acknowledged `ShredCell` on `host` and immediately asserts that `host` forgot
+    /// the cell's KEK synchronously before replying (not relying on a later `events` poll).
+    pub(super) fn on_shred_acknowledged(&mut self, idx: usize, host: u8) {
+        let cell = &mut self.model.cells[idx];
+        let id = cladefs_core::CellId { tenant: cell.tenant, id: cell.cell };
+        cell.deleted = true;
+        cell.shredded = true;
+        cell.shredded_by = Some(host);
+        if let Some(daemon) = self.cluster.state.daemon(host).filter(|d| d.serving()) {
+            let held = daemon.held();
+            assert!(
+                held.shredded_cells.contains(&id),
+                "host {host} acknowledged ShredCell for {id} without recording it shredded locally"
+            );
+            let kept: Vec<u32> =
+                held.keks.iter().filter(|(c, _, _)| *c == id).map(|(_, g, _)| *g).collect();
+            assert!(
+                kept.is_empty(),
+                "host {host} acknowledged ShredCell for {id} while still keeping KEK generations \
+                 {kept:?}"
+            );
+        }
     }
 
     /// Takes from the model what `cell_id`'s shredding, told or maybe done, makes unreadable.

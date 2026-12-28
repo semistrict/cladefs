@@ -333,11 +333,16 @@ impl Shard {
     }
 
     pub(super) fn queue_pending_forget(&self, key: &str) {
-        self.pending_forgets.lock().unwrap().insert(key.to_owned(), false);
+        self.pending_forgets.lock().unwrap().insert(key.to_owned(), false, false);
     }
 
-    pub(super) fn queue_pending_forget_inner(&self, key: &str, superseded_by_peer: bool) {
-        self.pending_forgets.lock().unwrap().insert(key.to_owned(), superseded_by_peer);
+    pub(super) fn queue_pending_forget_inner(
+        &self,
+        key: &str,
+        superseded_by_peer: bool,
+        peer_marked: bool,
+    ) {
+        self.pending_forgets.lock().unwrap().insert(key.to_owned(), superseded_by_peer, peer_marked);
     }
 
     /// Drops every currently indexed key on this shard and unlinks its file (queuing into
@@ -361,14 +366,21 @@ impl Shard {
     /// done), stays `removing` and pending until a drain ([`Shard::drain_superseded`]). Returns
     /// whether nothing of it is left to do.
     pub(super) async fn drop_superseded(&self, key: &str, defer: bool) -> bool {
-        self.drop_superseded_inner(key, defer, false).await
+        self.drop_superseded_inner(key, defer, false, false).await
+    }
+
+    /// Drops its copy of the object at `key` during durable superseding-marker reconciliation
+    /// (`Cache::drop_superseded_found_including_with_hook`), tagging deferred/pending forgets with
+    /// `peer_marked` without marking this shard's own marker obsolete.
+    pub(super) async fn drop_superseded_for_marker(&self, key: &str, defer: bool) -> bool {
+        self.drop_superseded_inner(key, defer, false, true).await
     }
 
     /// Drops its copy of the object at `key` because a peer shard just completed a newer
     /// [`Cache::adopt`], tagging any deferred/pending forget with `superseded_by_peer` so
     /// recovery knows this shard's own superseding marker is obsolete (review 357 #2107).
     pub(super) async fn drop_superseded_by_peer(&self, key: &str, defer: bool) -> bool {
-        self.drop_superseded_inner(key, defer, true).await
+        self.drop_superseded_inner(key, defer, true, true).await
     }
 
     pub(super) async fn drop_superseded_inner(
@@ -376,9 +388,10 @@ impl Shard {
         key: &str,
         defer: bool,
         by_peer: bool,
+        peer_marked: bool,
     ) -> bool {
         if !self.is_initialized() {
-            self.queue_pending_forget_inner(key, by_peer);
+            self.queue_pending_forget_inner(key, by_peer, peer_marked);
             // Re-check `initialized` after queuing in case `Shard::initialize` raced and finished
             // scanning `pending_forgets` before our push (board 15150).
             if !self.is_initialized() {
@@ -394,7 +407,7 @@ impl Shard {
             // queue a durable drain so the peer's marker stays until durable unlink finishes
             // (review 354 #2083).
             let in_flight_remove = !unlink && !busy && kept.removing.contains(key);
-            if in_flight_remove {
+            if in_flight_remove || (peer_marked && unlink) {
                 kept.superseded.insert(key.to_owned());
             }
             (unlink, busy, in_flight_remove)
@@ -404,16 +417,22 @@ impl Shard {
                 shard: &'a Shard,
                 key: &'a str,
                 by_peer: bool,
+                peer_marked: bool,
                 armed: bool,
             }
             impl Drop for CancelGuard<'_> {
                 fn drop(&mut self) {
                     if self.armed {
-                        self.shard.queue_pending_forget_inner(self.key, self.by_peer);
+                        self.shard.queue_pending_forget_inner(
+                            self.key,
+                            self.by_peer,
+                            self.peer_marked,
+                        );
                     }
                 }
             }
-            let mut guard = CancelGuard { shard: self, key, by_peer, armed: true };
+            let mut guard =
+                CancelGuard { shard: self, key, by_peer, peer_marked, armed: true };
             match self.files.remove_durably(key).await {
                 Err(err) => {
                     guard.armed = false;
@@ -431,7 +450,7 @@ impl Shard {
         } else if !unlink && !busy && !in_flight_remove {
             return true;
         }
-        self.queue_pending_forget_inner(key, by_peer);
+        self.queue_pending_forget_inner(key, by_peer, peer_marked);
         false
     }
 
@@ -511,6 +530,8 @@ impl Shard {
                     decrement_refcount(&mut pending.in_flight, &key);
                     if !pending.contains(&key) {
                         pending.superseded_by_peer.remove(&key);
+                        #[cfg(madsim)]
+                        pending.peer_marked.remove(&key);
                     }
                     gone.push(key);
                 }

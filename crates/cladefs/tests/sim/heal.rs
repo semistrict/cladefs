@@ -386,12 +386,13 @@ impl ExecCtx {
             );
             madsim::time::sleep(AGAIN_AFTER).await;
         }
-        self.model.cells[idx].deleted = true;
         match ending {
-            Ending::Delete => self.observer().milestone("final_deletion_settled"),
+            Ending::Delete => {
+                self.model.cells[idx].deleted = true;
+                self.observer().milestone("final_deletion_settled");
+            }
             Ending::Shred => {
-                self.model.cells[idx].shredded = true;
-                self.model.cells[idx].shredded_by = Some(cell.owner);
+                self.on_shred_acknowledged(idx, cell.owner);
                 // What was written, or forked from it, since it was first asked.
                 self.forget_shredded(cell.cell).await;
                 self.observer().milestone("final_shredding_settled");
