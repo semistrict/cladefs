@@ -34,11 +34,41 @@ _EXAMPLE_DEPS = [
     "//crates/extent_device",
 ] + all_crate_deps(normal = True, normal_dev = True)
 
+_PROD_EXAMPLE_DEPS = [
+    ":cladefs_examples",
+    "//crates/base32_id",
+    "//crates/block_device",
+    "//crates/bucket_cell",
+    "//crates/cladefs_core",
+    "//crates/cladefs_fs",
+    "//crates/extent_device",
+    "//crates/extent_frame",
+    "//crates/extent_keys",
+    "//crates/host_fs",
+    "//crates/local_cell",
+] + all_crate_deps(normal = True, normal_dev = True)
+
 _EXAMPLE_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro_dev = True)
 
 _PORTABLE_EXAMPLES = [
     "cell-bench",
 ]
+
+# Storage-layer stress test harness (S3 ops, write/read/space amplification, framing, relocation, GC).
+cladefs_rust_binary(
+    name = "storage-stress",
+    srcs = [
+        "examples/storage-stress.rs",
+    ] + glob(["examples/storage_stress/**/*.rs"]),
+    crate_root = "examples/storage-stress.rs",
+    aliases = MADSIM_TOKIO_ALIAS,
+    proc_macro_deps = _EXAMPLE_PROC_MACRO_DEPS,
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = _PROD_EXAMPLE_DEPS,
+)
 
 # Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and storage subsystems).
 cladefs_rust_binary(
