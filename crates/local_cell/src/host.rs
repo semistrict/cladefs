@@ -272,6 +272,55 @@ pub struct Host {
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
     pub(crate) framing: crate::framing::FramingBudget,
+    /// Currently open, taking, or closing-dirty persistent cells on this host, reported in
+    /// `LeasePong` when challenged (`spec_models::host_lease`).
+    lease_open: Mutex<LeaseOpen>,
+}
+
+#[derive(Default)]
+struct LeaseOpen {
+    next_id: u64,
+    /// `(bucket_url, OpenCellEntry, wake)` scoped to the bucket URL (matching `Takings`'s
+    /// `Option<String>` key so a `LeasePong` on bucket A never exposes or matches cells open on
+    /// bucket B; review #2006 #7775), with a weak uploader waker so ratchet raises wake idle
+    /// pre-ratchet writers immediately (review #2006 #7768).
+    entries: HashMap<
+        u64,
+        (
+            Option<String>,
+            bucket_cell::host_lease::OpenCellEntry,
+            std::sync::Weak<tokio::sync::Notify>,
+        ),
+    >,
+}
+
+/// RAII guard keeping a taking/open/closing persistent cell registered in [`Host::lease_open`]
+/// from before `head::take` until after all durable commits upload and clean close finishes
+/// (`spec_models::host_lease` rules `register_before_take` and `keep_open_until_uploaded`).
+pub(crate) struct LeaseGuard {
+    host: Arc<Host>,
+    id: u64,
+}
+
+impl LeaseGuard {
+    pub(crate) fn set_epoch(&self, epoch: u64) {
+        if epoch == 0 {
+            return;
+        }
+        let mut state =
+            self.host.lease_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, entry, _)) = state.entries.get_mut(&self.id) {
+            entry.epoch = epoch;
+        }
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        let mut state =
+            self.host.lease_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.remove(&self.id);
+    }
 }
 
 impl Host {
@@ -303,7 +352,83 @@ impl Host {
             whole: crate::whole::WholeLogs::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
+            lease_open: Mutex::new(LeaseOpen::default()),
         })
+    }
+
+    /// This host process's unified odd non-zero per-boot ID (`bucket_cell::Host::boot_id`).
+    pub fn boot_id(&self) -> u64 {
+        self.bucket.boot_id()
+    }
+
+    /// Registers `cell` in `bucket` at `epoch` as active on this host before `head::take` /
+    /// `create_taken`.
+    pub(crate) fn register_lease(
+        self: &Arc<Self>,
+        cell: CellId,
+        bucket: Option<&str>,
+        epoch: u64,
+        wake: std::sync::Weak<tokio::sync::Notify>,
+    ) -> LeaseGuard {
+        let mut state = self.lease_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state.entries.insert(
+            id,
+            (
+                bucket.map(str::to_owned),
+                bucket_cell::host_lease::OpenCellEntry { cell, epoch: epoch.max(1) },
+                wake,
+            ),
+        );
+        LeaseGuard { host: Arc::clone(self), id }
+    }
+
+    /// Wakes every live uploader registered on `bucket` (or all buckets if `bucket.is_none()`) so
+    /// idle pre-ratchet writers observe a storage ratchet raise and stamp `open_host` promptly
+    /// (review #2006 #7768).
+    pub fn notify_ratchet(&self, bucket: Option<&str>) {
+        let wakers: Vec<Arc<tokio::sync::Notify>> = {
+            let state = self.lease_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .entries
+                .values()
+                .filter(|(entry_bucket, _, _)| {
+                    bucket.is_none() || entry_bucket.as_deref() == bucket
+                })
+                .filter_map(|(_, _, wake)| wake.upgrade())
+                .collect()
+        };
+        for wake in wakers {
+            wake.notify_one();
+        }
+    }
+
+    /// Snapshot of every persistent cell currently taking, open, closing-dirty, or still holding
+    /// un-uploaded local commits (including handover-closed and unattended cells) on this host in
+    /// `bucket`, returned in `LeasePong` when challenged on that bucket (review #2016 #7812).
+    pub fn open_cells_for_lease(
+        &self,
+        bucket: Option<&str>,
+    ) -> Vec<bucket_cell::host_lease::OpenCellEntry> {
+        let mut entries: Vec<bucket_cell::host_lease::OpenCellEntry> = {
+            let state = self.lease_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .entries
+                .values()
+                .filter(|(entry_bucket, _, _)| entry_bucket.as_deref() == bucket)
+                .map(|(_, entry, _)| *entry)
+                .collect()
+        };
+        // Also report every cell still on `self.unuploaded` (handover-closed, cut-short, or
+        // boot-time unattended directories with acknowledged local commits not yet in the bucket;
+        // `spec_models::host_lease` rule `keep_open_until_uploaded`, review #2016 #7812).
+        for cell in self.unuploaded.all() {
+            if !entries.iter().any(|e| e.cell == cell) {
+                entries.push(bucket_cell::host_lease::OpenCellEntry { cell, epoch: 1 });
+            }
+        }
+        entries
     }
 
     /// The process's default `local_cell` host context outside `madsim`.

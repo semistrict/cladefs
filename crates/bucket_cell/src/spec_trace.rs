@@ -12,7 +12,7 @@
 //! [`emit_peer_wal`] is an `#[inline(always)]` no-op so LLVM eliminates event construction with
 //! zero runtime cost.
 
-use crate::layout::{CellId, WalPeer};
+use crate::layout::{CellId, WalId, WalPeer};
 
 /// Emits a [`PeerWalEvent`] when a [`PeerWalRecorder`] is active in a `testing` build;
 /// `emit_peer_wal` is an `#[inline(always)]` no-op in production builds.
@@ -38,7 +38,7 @@ macro_rules! trace_peer_wal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerSnap {
     pub epoch: u64,
-    pub incarnation: [u8; 16],
+    pub incarnation: WalId,
     pub addr: String,
 }
 
@@ -63,13 +63,13 @@ pub struct PeerWalEvent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerWalEventKind {
     /// A `PeerWalStore` booted on `host` with process-scoped `incarnation`.
-    RegisterHost { incarnation: [u8; 16] },
+    RegisterHost { incarnation: WalId },
     /// `<C>head` conditional take succeeded on `host`.
     Take { head_epoch: u64, head_peer: Option<PeerSnap>, as_orphan_drain: bool, forced_lost: bool },
     /// Backup host fenced `cell` at `writer_epoch` and snapshotted its replica tail.
     FenceAndRead {
         backup_host: u64,
-        backup_inc: [u8; 16],
+        backup_inc: WalId,
         writer_epoch: u64,
         promised_epoch: u64,
         replica_end: u64,
@@ -95,7 +95,7 @@ pub enum PeerWalEventKind {
     /// Backup host durably wrote commit `seq` (`completes_commit == true`) to its replica.
     PeerAppend {
         backup_host: u64,
-        backup_inc: [u8; 16],
+        backup_inc: WalId,
         writer_epoch: u64,
         seq: u64,
         replica_end: u64,
@@ -107,7 +107,7 @@ pub enum PeerWalEventKind {
     /// Writer acknowledged commit `seq` via object storage (`cold >= seq`).
     AckViaS3 { writer_epoch: u64, seq: u64, cold: u64, acked: u64 },
     /// Backup host entered controlled shutdown (`SIGTERM` drain).
-    StartBackupDrain { backup_host: u64, backup_inc: [u8; 16] },
+    StartBackupDrain { backup_host: u64, backup_inc: WalId },
     /// Writer entered zero-pause `Ctrl::Handoff { old -> new_peer }`.
     StartHandoff {
         writer_epoch: u64,
@@ -135,11 +135,11 @@ pub enum PeerWalEventKind {
     /// Clean writer shutdown cleared `<C>head.wal_peer = None`.
     FinishDetach { writer_epoch: u64, cold: u64, head_peer: Option<PeerSnap> },
     /// Backup host dropped its replica for `(cell, writer_epoch)`.
-    DropReplica { backup_host: u64, backup_inc: [u8; 16], writer_epoch: u64, is_sweep: bool },
+    DropReplica { backup_host: u64, backup_inc: WalId, writer_epoch: u64, is_sweep: bool },
     /// Simulated host crashed and lost process-scoped NVMe state.
     CrashHost { crashed_host: u64 },
-    /// Operator declared `backup_inc` permanently lost (`lost-wal-volumes/<uuid>`).
-    DeclarePeerLoss { backup_inc: [u8; 16] },
+    /// Operator declared `backup_inc` permanently lost (`lost-wal-volumes/<id>`).
+    DeclarePeerLoss { backup_inc: WalId },
 }
 
 /// Returns the numeric host identity for the current execution context.

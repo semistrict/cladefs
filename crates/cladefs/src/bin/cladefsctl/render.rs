@@ -72,7 +72,9 @@ pub(super) fn formats_lines(metadata: &bucket_cell::metadata::Metadata) -> Strin
 pub(super) fn sweep_storage_lines(report: &bucket_cell::upgrade::Report) -> String {
     let mut lines = format!("done {}\nalready {}\n", u8::from(report.done), report.already);
     lines.extend(report.converted.iter().map(|(kind, n)| format!("converted {kind} {n}\n")));
-    for (what, left) in [("blocked", &report.blocked), ("failed", &report.failed)] {
+    for (what, left) in
+        [("skipped", &report.skipped), ("blocked", &report.blocked), ("failed", &report.failed)]
+    {
         lines.extend(left.iter().map(|left| format!("{what} {} {}\n", left.key, left.why)));
     }
     lines.extend(report.unknown.iter().map(|key| format!("unknown {key}\n")));
@@ -177,6 +179,8 @@ pub(super) fn stats_json(
             // cladefs: in base 32, as `decommission-host` takes it (board 8521).
             "incarnation": (stats.incarnation != 0)
                 .then(|| base32_id::Short(stats.incarnation).to_string()),
+            "boot_id": (stats.boot_id != 0)
+                .then(|| base32_id::Short(stats.boot_id).to_string()),
             "wal_id": nonempty(&stats.wal_id),
             "wal_ids": (!stats.wal_ids.is_empty()).then_some(&stats.wal_ids),
         },

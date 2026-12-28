@@ -17,15 +17,29 @@ pub struct Host {
     pub(crate) disks: Disks,
     parts: Arc<PartMemory>,
     ratchet: Arc<formats::Ratchet>,
+    /// Unified odd non-zero per-boot ID shared across host leases (`Record::open_host`,
+    /// `hosts/<boot_id>/{ping,pong}`), Peer WAL (`WalPeer::incarnation`), and ephemeral cells
+    /// (`Record::ephemeral_owner`, `ephemeral/<bucket>/<boot_id>.decommissioned`). Never persisted
+    /// across restarts.
+    boot_id: u64,
+}
+
+fn new_boot_id() -> u64 {
+    node_local::sim_boot_id().unwrap_or_else(|| {
+        let mut bytes = [0u8; 8];
+        extent_keys::random::fill(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }) | 1
 }
 
 impl Host {
-    /// Creates a fresh, isolated `bucket_cell` host context.
+    /// Creates a fresh, isolated `bucket_cell` host context with a fresh odd non-zero `boot_id`.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             disks: Disks::new(),
             parts: PartMemory::new(RECENT),
             ratchet: Arc::new(formats::Ratchet::unread()),
+            boot_id: new_boot_id(),
         })
     }
 
@@ -35,6 +49,11 @@ impl Host {
         // Outside the simulation: single default host context for standalone CLIs and tests.
         static PROCESS: OnceLock<Arc<Host>> = OnceLock::new();
         PROCESS.get_or_init(Self::new)
+    }
+
+    /// This host process's unified odd non-zero per-boot ID.
+    pub fn boot_id(&self) -> u64 {
+        self.boot_id
     }
 
     /// This host's unified recent/unpacked part cache (`PartMemory`).

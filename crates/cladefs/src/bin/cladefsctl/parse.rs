@@ -211,7 +211,7 @@ fn usage() -> anyhow::Error {
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl ratchet URL [--storage N] | \
-     cladefsctl sweep-storage URL [--dry-run] [--json] | \
+     cladefsctl sweep-storage URL [--dry-run] [--json] [--lease-wait SECONDS] | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl --version; \
      without a daemon, bucket administration and mounts alone; \
      global flags: [--config PATH] [--socket PATH] [--timeout SECONDS]"
@@ -472,10 +472,12 @@ pub(super) enum Command {
         url: String,
         dry_run: bool,
         json: bool,
+        lease_wait: Option<std::time::Duration>,
+        ratchet_settle: Option<std::time::Duration>,
     },
     DeclareWalLost {
         url: String,
-        id: [u8; 16],
+        id: bucket_cell::layout::WalId,
         reason: String,
     },
 }
@@ -783,9 +785,9 @@ impl Command {
                 Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
             }
             ["buckets", url] => Self::Buckets { url: url.to_owned() },
-            ["declare-wal-lost", url, uuid, ref rest @ ..] if rest.len() <= 1 => {
-                let id = bucket_cell::layout::parse_wal_uuid(uuid)
-                    .context("expected a volume UUIDv7")?;
+            ["declare-wal-lost", url, raw_id, ref rest @ ..] if rest.len() <= 1 => {
+                let id = bucket_cell::layout::WalId::parse(raw_id)
+                    .context("expected a base32 boot ID or legacy volume UUIDv7")?;
                 Self::DeclareWalLost {
                     url: url.to_owned(),
                     id,
@@ -803,15 +805,50 @@ impl Command {
                     .with_context(|| format!("--storage takes a version, not {storage:?}"))?,
             },
             ["sweep-storage", url, ref flags @ ..] => {
-                let (mut dry_run, mut json) = (false, false);
-                for &flag in flags {
+                let (mut dry_run, mut json, mut lease_wait, mut ratchet_settle) =
+                    (false, false, None, None);
+                let mut iter = flags.iter();
+                while let Some(&flag) = iter.next() {
                     match flag {
                         "--dry-run" => dry_run = true,
                         "--json" => json = true,
+                        "--lease-wait" => {
+                            let raw =
+                                iter.next().context("--lease-wait takes a duration in seconds")?;
+                            let secs: f64 = raw.parse().with_context(|| {
+                                format!("--lease-wait takes finite seconds, not {raw:?}")
+                            })?;
+                            let min_secs = bucket_cell::host_lease::MIN_LEASE_WAIT.as_secs_f64();
+                            if !secs.is_finite() || secs < min_secs || secs > 86_400.0 {
+                                bail!(
+                                    "--lease-wait must be between {min_secs} and 86400 seconds \
+                                     (at least 3x the daemon's 5s lease poll interval)"
+                                );
+                            }
+                            lease_wait = Some(std::time::Duration::from_secs_f64(secs));
+                        }
+                        "--ratchet-settle" => {
+                            let raw = iter
+                                .next()
+                                .context("--ratchet-settle takes a duration in seconds")?;
+                            let secs: f64 = raw.parse().with_context(|| {
+                                format!("--ratchet-settle takes finite seconds, not {raw:?}")
+                            })?;
+                            if !secs.is_finite() || !(0.0..=86_400.0).contains(&secs) {
+                                bail!("--ratchet-settle must be between 0 and 86400 seconds");
+                            }
+                            ratchet_settle = Some(std::time::Duration::from_secs_f64(secs));
+                        }
                         _ => bail!(usage()),
                     }
                 }
-                Self::SweepStorage { url: url.to_owned(), dry_run, json }
+                Self::SweepStorage {
+                    url: url.to_owned(),
+                    dry_run,
+                    json,
+                    lease_wait,
+                    ratchet_settle,
+                }
             }
             _ => bail!(usage()),
         })

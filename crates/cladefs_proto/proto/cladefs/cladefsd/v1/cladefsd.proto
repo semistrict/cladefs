@@ -1235,14 +1235,16 @@ message GetStatsResponse {
   map<string, uint64> gauges = 4;
   // Its VM processes that opened a cell, in the order they connected.
   repeated VmStats vms = 5;
-  // The incarnation of its ephemeral cells' directory ([disk].ephemeral_journal), which their
-  // references name and DecommissionHost takes (board 8521): 0 if it keeps none.
+  // The boot ID of its ephemeral cells' host ([disk].ephemeral_journal), which their references
+  // name and DecommissionHost takes (board 8521): 0 if it keeps none.
   uint64 incarnation = 6;
-  // This daemon's Peer WAL incarnation, a hyphenated RFC 9562 UUIDv7 made anew at each start, or
-  // empty if it has no Peer WAL.
+  // This daemon's Peer WAL boot ID (base32), or empty if it has no Peer WAL.
   string wal_id = 7;
   // `wal_id` alone, or nothing if it is empty.
   repeated string wal_ids = 8;
+  // This daemon's unified odd non-zero per-boot ID shared across host leases, Peer WAL, and
+  // ephemeral cells.
+  uint64 boot_id = 9;
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.

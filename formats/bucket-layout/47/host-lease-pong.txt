@@ -1,0 +1,15 @@
+LeasePong {
+    format: 47,
+    generation: 1,
+    seq: 7,
+    open: [
+        OpenCellEntry {
+            cell: CellId {
+                tenant: 47,
+                id: 844424930131975,
+            },
+            epoch: 4,
+        },
+    ],
+    truncated: false,
+}

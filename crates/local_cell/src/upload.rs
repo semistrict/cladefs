@@ -309,6 +309,10 @@ pub struct Options {
     pub force_drop_wal: bool,
     /// What the cell's head has to say still for this uploader to take it.
     pub still: head::Still,
+    /// When `true` (used by `CreateCell` when creating an empty cell that closes immediately
+    /// without ever exposing an open handle to a guest), create `<C>head` with `open_host = None`
+    /// so creation takes a single `<C>head` PUT instead of create + immediate clear-on-close.
+    pub create_closed: bool,
 }
 
 /// cladefs: the budget of a host's fetchers' GETs and the memory they keep tails and parts in
@@ -345,6 +349,7 @@ impl Default for Options {
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
             still: head::Still::Anything,
+            create_closed: false,
         }
     }
 }
@@ -422,7 +427,7 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = ObjectBucket> {
     /// (TASK-43.6).
     changed: Arc<Event>,
     /// Wakes the uploader: a commit waits, or it is to stop.
-    wake: tokio::sync::Notify,
+    wake: Arc<tokio::sync::Notify>,
     /// Wakes the uploader when a closed segment finishes writing its framed file, without closing
     /// the open segment or resetting the open-segment `interval` timer.
     segment_ready: Arc<tokio::sync::Notify>,
@@ -458,6 +463,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = ObjectBucket> {
     /// True once this cell has been opened in `Fsync::Wal` mode (from either `options.fsync` or
     /// the persisted `head.level == Some(Fsync::Wal)`).
     wal_active: std::sync::atomic::AtomicBool,
+    /// RAII guard keeping this persistent cell registered in `host.lease_open` from before
+    /// `head::take` until after clean close uploads finish (`spec_models::host_lease`).
+    lease_guard: Mutex<Option<crate::host::LeaseGuard>>,
 }
 
 /// Refcounted teardown guard for an uploader and its child tasks: decrements `host.uploaders` and
@@ -764,8 +772,8 @@ pub struct UploadStatus {
     /// Effective fsync durability level for guest commits on this cell (`Fsync::Ordered` or
     /// `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
-    /// Peer WAL backup incarnation UUIDv7 currently recorded in `<C>head.wal_peer`, if any.
-    pub wal: Option<[u8; 16]>,
+    /// Peer WAL backup boot ID (or legacy UUIDv7) currently recorded in `<C>head.wal_peer`, if any.
+    pub wal: Option<bucket_cell::layout::WalId>,
 }
 
 impl Progress {
@@ -1500,7 +1508,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             version_hold: Mutex::default(),
             progress: Mutex::new(Progress::default()),
             changed: Arc::new(Event::new()),
-            wake: tokio::sync::Notify::new(),
+            wake: Arc::new(tokio::sync::Notify::new()),
             segment_ready: Arc::new(tokio::sync::Notify::new()),
             options,
             uploads,
@@ -1515,7 +1523,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             peer_wal_replicator: std::sync::OnceLock::new(),
             peer_wal_send_lock: tokio::sync::Mutex::new(()),
             wal_active: std::sync::atomic::AtomicBool::new(false),
+            lease_guard: Mutex::default(),
         })
+    }
+
+    fn host_boot_id(&self) -> Option<u64> {
+        self.host.as_ref().map(|host| host.boot_id())
+    }
+
+    fn register_lease(&self, cell: CellId, bucket: Option<&str>, epoch: u64) {
+        if let Some(host) = &self.host {
+            let guard = host.register_lease(cell, bucket, epoch, Arc::downgrade(&self.wake));
+            *self.lease_guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(guard);
+        }
+    }
+
+    fn update_lease_epoch(&self, epoch: u64) {
+        if let Some(guard) =
+            self.lease_guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+        {
+            guard.set_epoch(epoch);
+        }
     }
 
     /// cladefs: holds `ring`, the cell's keys, among the host's, which its fetchers read under,
@@ -1853,6 +1882,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Some(hold) = hold {
             hold.release().await;
         }
+        // Release host-lease registration only after all uploads, checkpoints, and close CAS
+        // steps have finished (`spec_models::host_lease` rule `keep_open_until_uploaded`).
+        let _ = self.lease_guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     }
 
     /// cladefs: stops uploading, `what` having panicked, its task or its keeper's, with `panic`
@@ -1889,11 +1921,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// it anew.
     fn account(&self) {
         let Some((host, dir)) = self.on_host() else { return };
+        // Note: `Error::Fenced` is intentionally excluded here because an online storage sweep's
+        // synthetic freeze bumps `epoch` while preserving `copy`: leaving the directory on
+        // `host.unuploaded` lets `cladefsd::unattended` re-read `<C>head` via `copies::naming`,
+        // upload any un-uploaded commits if `copy` still names this directory, or strike it off
+        // immediately if another host took it (review #2017 #7818).
         let gone = matches!(
             self.failed(),
             Some(Failure::Bucket(
-                bucket_cell::Error::Fenced
-                    | bucket_cell::Error::Stale
+                bucket_cell::Error::Stale
                     | bucket_cell::Error::Deleted
                     | bucket_cell::Error::NoCell
             ))
@@ -1973,6 +2009,34 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // Cut short (TASK-216): stop immediately without waiting on object storage.
             if stop && cut {
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
+            }
+            // If this cell opened under storage 14 (`open_host == None`) and the bucket has since
+            // ratcheted to storage 15+, stamp `open_host` once so online `sweep-storage` sees this
+            // live writer in `<C>head` (review #2006 #7768).
+            if !stop
+                && !self.options.create_closed
+                && writer.expected_open_host().is_none()
+                && let Some(boot_id) = self.host_boot_id()
+                && bucket_cell::layout::format_for_storage(bucket.ratchet().storage())
+                    .is_ok_and(|f| f >= bucket_cell::host_lease::MIN_FORMAT)
+            {
+                match writer.ensure_open_host(boot_id).await {
+                    Ok(_) => {}
+                    Err(err @ (bucket_cell::Error::Fenced | bucket_cell::Error::Deleted)) => {
+                        return self.fail(&writer, Failure::from(err));
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs: stamping open_host after ratchet for cell {}: {err}",
+                            writer.cell()
+                        );
+                        // Schedule a prompt retry instead of waiting for the next upload interval
+                        // (review #2016 #7816).
+                        if state.gather_retry_wait.is_none() {
+                            state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                        }
+                    }
+                }
             }
             match self.gather_step(&writer, &mut state, stop).await {
                 GatherStep::Proceed => {}
@@ -2411,24 +2475,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         checkpointed: u64,
         freed: Option<u64>,
     ) {
-        // Clean shutdown: all durable local commits are now cold-acknowledged, so
-        // clear `Record::wal_peer = None` via CAS and drop the backup peer before
-        // running the optional close checkpoint. Otherwise a slow close checkpoint
-        // holds the backup peer's NVMe replica and `<C>head.wal_peer` open across
-        // two unrelated bucket writes (`ckpt` + `state`), and cutting the checkpoint
-        // short (`cut_short`) skips detach altogether, leaking `<C>head.wal_peer`
-        // (board 19609). Race detach against `progress.cut` so a bucket outage
-        // during detach cannot stall a foreground reopen (review #1651 #6781).
-        if self.detach_wal_unless_cut(writer).await.is_err() {
-            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
-        }
-        // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
-        // `checkpoint_min_on_close` once the cell already has a checkpoint and the
-        // head's checkpoint covers every segment that freed extents and every named
-        // version (hotbed question 535, board 11995, board 13938, hotbed question
-        // 584). Checking each by its segment against `head.checkpoint` covers those
-        // in flight during a periodic checkpoint, or past a failed one; versions,
-        // named in the head, also those persisted across an unclean stop.
+        // Decide whether a close checkpoint will run so that when no checkpoint follows, Peer WAL
+        // detach clears both `wal_peer` and `open_host` in a single `<C>head` CAS.
         let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
         let head = writer.head();
         let checkpoint_at = head.checkpoint.map(|(at, _)| at);
@@ -2440,6 +2488,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             || (uncheckpointed > 0 && no_checkpoint_yet)
             || uncheckpointed_free
             || uncheckpointed_version;
+
+        // Clean shutdown: all durable local commits are now cold-acknowledged, so
+        // clear `Record::wal_peer = None` via CAS (and `open_host = None` if no close
+        // checkpoint follows) and drop the backup peer before running the optional close
+        // checkpoint. Otherwise a slow close checkpoint holds the backup peer's NVMe
+        // replica and `<C>head.wal_peer` open across two unrelated bucket writes (`ckpt`
+        // + `state`), and cutting the checkpoint short (`cut_short`) skips detach
+        // altogether, leaking `<C>head.wal_peer` (board 19609). Race detach against
+        // `progress.cut` so a bucket outage during detach cannot stall a foreground
+        // reopen (review #1651 #6781).
+        if self.detach_wal_unless_cut(writer, !checkpointing).await.is_err() {
+            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
+        }
         let checkpoint_handoff_safe = if checkpointing {
             match self.checkpoint_unless_cut(writer).await {
                 Ok(completed) => completed,
@@ -2449,6 +2510,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         } else {
             true
+        };
+        // Clear `Record::open_host = None` on clean close after all durable commits and any
+        // close checkpoint have been uploaded (0-PUT no-op if already cleared by Peer WAL detach
+        // or on storage 14). Only cache the taking in `host.takings` when `open_host` is
+        // confirmed `None` so a failed clear never leaves a stale `Some(host)` taking reusable
+        // (review #2006 #7766).
+        let open_host_cleared = match self.clear_open_host_unless_cut(writer).await {
+            Ok(cleared) => cleared,
+            Err(()) => {
+                return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
+            }
         };
         // cladefs: having uploaded nothing, nor run a periodic checkpoint (nor relocated,
         // which follows one), its taking is the next opening's here to go on from
@@ -2460,7 +2532,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // preserves `take_leftovers` across `CreateCell(take)` -> `open_cell` after an
         // uncheckpointed free or version (board 18874).
         let reopenable = segments == 0 && checkpointed == 0 && checkpoint_handoff_safe;
-        if let Some(host) = &self.host
+        if open_host_cleared
+            && let Some(host) = &self.host
             && let Some(&token) = self.token.get()
             && let Some(held) = writer.held_for_handoff().await
         {
@@ -2747,6 +2820,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // upgrading an `Ordered` head to `Fsync::Wal` (which must persist `head.level = Some(Wal)`
         // via `head::take`, review 916 #5357); nor of another directory of the cell's, which the
         // head would go on naming.
+        let expected_open_host =
+            if bucket_cell::layout::format_for_storage(bucket.ratchet().storage())
+                .is_ok_and(|f| f >= bucket_cell::host_lease::MIN_FORMAT)
+            {
+                self.host_boot_id()
+            } else {
+                None
+            };
         let kept = (!matches!(self.options.still, head::Still::Peer(_)))
             .then(|| {
                 self.host.as_ref().and_then(|host| {
@@ -2760,24 +2841,45 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     && (self.options.fsync != bucket_cell::layout::Fsync::Wal
                         || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal))
             });
-        let (held, cell_keys) = match kept {
+        let resumed: Result<head::Held, head::Read> = match kept {
             Some(Kept { held, .. }) => {
+                // Register in `host.lease_open` BEFORE re-setting `open_host` via same-epoch CAS
+                // (`spec_models::host_lease` rule `register_before_take`). If `<C>head` changed
+                // concurrently (`Error::Fenced`), fall through to a fresh `head::take`.
+                self.register_lease(cell, recovering.bucket(), held.head.epoch);
+                match head::set_open_host(&**bucket, cell, &held, expected_open_host).await {
+                    Ok(held) => Ok(held),
+                    Err(bucket_cell::Error::Fenced) => Err(head::read(&**bucket, cell).await?),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            None => Err(read),
+        };
+        let (held, cell_keys) = match resumed {
+            Ok(held) => {
                 self.holders.lock().unwrap().0 = held.head.holder;
                 let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
                 (held, cell_keys)
             }
-            None => {
+            Err(read) => {
                 // Keep pre-write KMS/key preparation inside `keys::taking_cancellable` cancellable
                 // up to the moment `head::take`'s conditional head PUT starts; once the head
                 // takeover begins, do not cancel and discard the replacement directory after
                 // fencing the prior writer (board 5599, review 261 #1430, review 267 #1469).
                 cancel.check()?;
+                // Register in `host.lease_open` BEFORE the `<C>head` CAS goes to object storage
+                // so a concurrent `LeasePong` never reports an in-flight take as closed
+                // (`spec_models::host_lease` rule `register_before_take`).
+                let expected_epoch =
+                    read.head().ok().flatten().map_or(1, |h| h.epoch.saturating_add(1));
+                self.register_lease(cell, recovering.bucket(), expected_epoch);
                 if let Some(host) = &self.host {
                     host.makings.taking(cell, read.head()?.as_ref(), holder);
                 }
                 let taking =
                     keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take());
                 let (held, cell_keys) = taking.await?.ok_or(Failure::Cancelled)?;
+                self.update_lease_epoch(held.head.epoch);
                 fail::fail_point!("upload::after_take");
                 (held, cell_keys)
             }
@@ -2816,6 +2918,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             force_drop_wal: self.options.force_drop_wal,
             peer_wal_enabled: self.options.peer_wal.is_some(),
             still: self.options.still.clone(),
+            open_host: self.host_boot_id(),
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
                 .then_some(bucket_cell::layout::Fsync::Wal),
         }
@@ -2842,6 +2945,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let level = is_wal.then_some(bucket_cell::layout::Fsync::Wal);
         // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
         // that a taker going on from it walks what its maker uploaded before any state of its.
+        let open_host = (!self.options.create_closed).then(|| self.host_boot_id()).flatten();
         let planned = Head {
             epoch: 1,
             holder,
@@ -2850,11 +2954,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             opened: Some(1),
             level,
             copy: self.options.copy,
+            open_host,
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
         let kms = &self.keys.kms;
         let (head, cell_keys) = cancel.run(keys::root_taken(kms, cell, planned)).await?;
         cancel.check()?;
+        // Register in `host.lease_open` BEFORE `create_taken` publishes `open_host` to S3.
+        if open_host.is_some() {
+            self.register_lease(cell, recovering.bucket(), 1);
+        }
         if let Some(host) = &self.host {
             host.makings.taking(cell, None, holder);
         }
@@ -3078,12 +3187,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// outage never blocks a foreground VM waiting to reopen the cell (review #1651 #6781).
     /// Unlike [`Self::checkpoint_unless_cut`], `CloseRequest::Delete` (`skip_close_checkpoint`)
     /// still finishes detaching.
-    async fn detach_wal_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
+    async fn detach_wal_unless_cut(
+        &self,
+        writer: &Writer<B>,
+        clear_open_host: bool,
+    ) -> Result<(), ()> {
         let Some(replicator) = self.peer_wal_replicator.get() else {
             return Ok(());
         };
         let cold_acked = self.progress().head_acknowledged;
-        let mut detaching = std::pin::pin!(replicator.detach_and_close(cold_acked));
+        let mut detaching =
+            std::pin::pin!(replicator.detach_and_close_with(cold_acked, clear_open_host));
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
@@ -3100,6 +3214,34 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     return Ok(());
                 }
+                futures::future::Either::Right(_) => continue,
+            }
+        }
+    }
+
+    /// Clears `Record::open_host = None` on clean close after all durable commits and any close
+    /// checkpoint have uploaded, unless cut short ([`Uploader::cut_short`]).
+    /// Returns `Ok(true)` if `open_host` is confirmed `None`, `Ok(false)` if clearing failed or
+    /// was fenced, or `Err(())` if cut short.
+    async fn clear_open_host_unless_cut(&self, writer: &Writer<B>) -> Result<bool, ()> {
+        let mut clearing = std::pin::pin!(writer.clear_open_host());
+        loop {
+            let mut woken = std::pin::pin!(self.wake.notified());
+            woken.as_mut().enable();
+            if self.progress().cut {
+                return Err(());
+            }
+            match futures::future::select(clearing.as_mut(), woken).await {
+                futures::future::Either::Left((done, _)) => match done {
+                    Ok(cleared) => return Ok(cleared),
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs: clearing open_host on close for cell {}: {err}",
+                            writer.cell()
+                        );
+                        return Ok(false);
+                    }
+                },
                 futures::future::Either::Right(_) => continue,
             }
         }

@@ -357,8 +357,8 @@ pub struct InspectedDurability {
     pub pending_bytes: u64,
     /// Fsync durability level recorded in the cell's bucket head (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
-    /// Peer WAL backup incarnation UUIDv7 currently recorded in `<C>head.wal_peer`, if any.
-    pub wal: Option<[u8; 16]>,
+    /// Peer WAL backup boot ID (or legacy UUIDv7) currently recorded in `<C>head.wal_peer`, if any.
+    pub wal: Option<bucket_cell::layout::WalId>,
 }
 
 impl InspectedDurability {

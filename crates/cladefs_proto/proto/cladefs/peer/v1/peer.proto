@@ -216,9 +216,12 @@ message PeerWalServerMsg {
 }
 
 message PeerWalOpened {
-  // Backup daemon's 16-byte RFC 9562 UUIDv7 process incarnation.
+  // Backup daemon's 16-byte wire UUIDv7 (deterministic encoding of `boot_id` for storage-14
+  // rolling-upgrade interop).
   bytes incarnation = 1;
   string site = 2;
+  // Backup daemon's unified odd non-zero `u64` boot ID (storage 15).
+  uint64 boot_id = 3;
 }
 
 message PeerWalAck {
@@ -237,6 +240,7 @@ message PeerWalCheckRequest {
   uint64 tenant = 5;
   uint64 cell = 6;
   bytes expected_incarnation = 7;
+  uint64 expected_boot_id = 8;
 }
 
 message PeerWalCheckResponse {
@@ -252,6 +256,7 @@ message PeerWalFenceAndReadRequest {
   uint64 cell = 6;
   uint64 new_epoch = 7;
   bytes expected_incarnation = 8;
+  uint64 expected_boot_id = 9;
 }
 
 message PeerWalRecordChunk {
@@ -271,6 +276,7 @@ message PeerWalDropRequest {
   uint64 cell = 6;
   uint64 writer_epoch = 7;
   bytes expected_incarnation = 8;
+  uint64 expected_boot_id = 9;
 }
 
 message PeerWalDropResponse {}

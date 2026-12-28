@@ -329,7 +329,11 @@ impl SqliteEnv {
         let root = dir.path().to_path_buf();
         let host_disk = bucket_cell::host_disk::HostDisk::of(&root).unwrap();
         let store = rt
-            .block_on(PeerWalStore::open(vec![PeerWalDisk { root, host_disk }], MAX_RECOVERY_BYTES))
+            .block_on(PeerWalStore::open(
+                host.boot_id(),
+                vec![PeerWalDisk { root, host_disk }],
+                MAX_RECOVERY_BYTES,
+            ))
             .unwrap();
         let peer_wal: Arc<dyn PeerWalClient> = InProcessPeerWalClient::new("in-process:1", store);
         Self { host, mem, bucket, upload, peer_wal, dir }

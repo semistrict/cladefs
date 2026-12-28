@@ -22,7 +22,7 @@ const HOSTS: u8 = 2;
 ///
 /// Allocates the lowest unused in-process slot under `std::env::temp_dir()` via atomic `mkdir`
 /// alone so `MADSIM_TEST_CHECK_DETERMINISM=1` never diverges on `tempfile`'s RNG draws.
-struct KmsDirs {
+pub(super) struct KmsDirs {
     path: PathBuf,
     slot: usize,
 }
@@ -35,7 +35,7 @@ impl KmsDirs {
         ACTIVE.get_or_init(Default::default)
     }
 
-    fn create() -> Self {
+    pub(super) fn create() -> Self {
         let slot = {
             let mut active = Self::active().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let slot = (0usize..).find(|slot| !active.contains(slot)).unwrap();
@@ -64,7 +64,7 @@ impl KmsDirs {
         unreachable!()
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }

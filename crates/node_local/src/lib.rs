@@ -234,6 +234,7 @@ fn node_of(id: madsim::task::NodeId) -> Node {
 struct NodeState {
     generation: u64,
     starts: u64,
+    boot_ids: u64,
     /// Set before `Handle::kill` so paused runnables dropped synchronously inside madsim's
     /// `node.paused.clear()` (while `TaskHandle.nodes` is locked) observe `is_gone() == true`
     /// without re-entering `TaskHandle.nodes` (review 698 #4339).
@@ -259,6 +260,7 @@ impl NodeState {
         Self {
             generation: 0,
             starts: 0,
+            boot_ids: 0,
             killing: false,
             paused: false,
             supervisor: None,
@@ -317,6 +319,7 @@ fn reset(node: Node) {
     env::clear(node);
     with_state_mut(node, |state| {
         state.generation += 1;
+        state.boot_ids = 0;
         state.killing = false;
         state.paused = false;
         state.sync_reset_gen = None;
@@ -367,6 +370,7 @@ fn sync_restart(node: Node) {
     with_state_mut(node, |state| {
         state.starts += 1;
         state.generation += 1;
+        state.boot_ids = 0;
         state.killing = false;
         state.paused = false;
         state.sync_reset_gen = Some(state.generation);
@@ -471,6 +475,41 @@ pub fn sim_random_u64() -> Option<u64> {
     #[cfg(madsim)]
     if madsim::runtime::Handle::try_current().is_ok() {
         return Some(madsim::rand::random());
+    }
+    None
+}
+
+/// Derives a deterministic, odd, non-zero per-boot 64-bit ID under `--cfg madsim` from the
+/// simulator's seed, current node ID, incarnation generation, and a per-boot counter (so every
+/// host, every restart, and even multiple `Host::new()` instances on one node get a fresh distinct
+/// ID without consuming draws from `madsim::rand::thread_rng()`). Returns `None` outside madsim so
+/// callers draw from OS CSPRNG.
+pub fn sim_boot_id() -> Option<u64> {
+    #[cfg(madsim)]
+    if let Ok(handle) = madsim::runtime::Handle::try_current() {
+        let inc = Incarnation::now();
+        let node = madsim::plugin::node();
+        let seq = current_node().map_or(0, |key| {
+            with_state_mut(key, |state| {
+                let s = state.boot_ids;
+                state.boot_ids = state.boot_ids.wrapping_add(1);
+                s
+            })
+        });
+        let mut h = handle.seed() ^ 0x9e37_79b9_7f4a_7c15;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^= h >> 27;
+            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^= h >> 31;
+        };
+        for b in format!("{node}").bytes() {
+            mix(u64::from(b));
+        }
+        mix(inc.generation);
+        mix(seq);
+        return Some(h | 1);
     }
     None
 }

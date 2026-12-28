@@ -300,12 +300,30 @@ pub fn still_taken(record: &Record, (epoch, holder): (u64, u64)) -> bool {
     record.epoch == epoch && record.holder == holder && !record.deleted() && !record.shredded
 }
 
+/// [`still_taken`], additionally requiring `record.open_host == Some(expected)` when the writer
+/// opened at storage >= 15 with `open_host` set (`spec_models::host_lease` rule
+/// `check_open_host_on_count`).
+pub fn still_taken_by(record: &Record, taking: (u64, u64), open_host: Option<u64>) -> bool {
+    still_taken(record, taking)
+        && open_host.is_none_or(|expected| record.open_host == Some(expected))
+}
+
 /// Counts what the writer of `epoch`, `holder`, of `cell`, wrote before this was called, every
 /// write of it returned: one GET of the record, which must find it still that writer's taking
 /// ([`still_taken`]); else [`Error::Fenced`], the writer taken over, its cell deleted or shredded,
 /// or removed (rule `head_swap`: a write counts only by a GET after it; without it, whatever the
 /// record says).
 pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Result<(), Error> {
+    count_by(bucket, cell, taking, None).await
+}
+
+/// [`count`], verifying [`still_taken_by`] against `open_host`.
+pub async fn count_by(
+    bucket: &impl Bucket,
+    cell: CellId,
+    taking: (u64, u64),
+    open_host: Option<u64>,
+) -> Result<(), Error> {
     if !rules().head_swap {
         return Ok(());
     }
@@ -313,7 +331,7 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
         return Err(Error::Fenced);
     };
     let record = Record::decode(cell, &object.bytes)?;
-    match still_taken(&record, taking) {
+    match still_taken_by(&record, taking, open_host) {
         true => Ok(()),
         false => {
             #[cfg(feature = "full")]

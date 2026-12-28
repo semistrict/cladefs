@@ -23,6 +23,7 @@ Its cases of layout 45 are in `crates/bucket_cell/testdata/layout-45`.
 The converter goes with the next storage version.
 
 Each family's `oldest` is its version of that day, and the oldest storage version is 14.
+Storage version 15 (bucket layout 47) adds `Record::open_host` on persistent cell heads (cleared on clean close) and challenger-writes host leases (`hosts/<id>/{ping,pong}`) so `cladefsctl sweep-storage` can sweep storage-14 objects online while skipping open cells and their ancestors.
 An object of a dropped version is refused by name, as one of a newer build is.
 That a format is young, or that nothing uses it yet, is no reason to drop another.
 

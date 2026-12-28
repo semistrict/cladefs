@@ -329,8 +329,8 @@ pub(super) async fn boot_embedded_with_vars(
         }
     }
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
-    // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
-    // incarnation on every startup.
+    // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and binds to this daemon's unified
+    // per-boot `boot_id`.
     let peer_wal_store = if !pool.disks().is_empty() {
         let disks: Vec<local_cell::peer_wal::PeerWalDisk> = pool
             .disks()
@@ -340,12 +340,16 @@ pub(super) async fn boot_embedded_with_vars(
                 local_cell::peer_wal::PeerWalDisk { root, host_disk: Arc::clone(&disk.host_disk) }
             })
             .collect();
-        let store = local_cell::peer_wal::PeerWalStore::open(disks, daemon.recovery_limit())
-            .await
-            .context("initializing process-scoped Peer WAL scratch store")?;
+        let store = local_cell::peer_wal::PeerWalStore::open(
+            daemon.boot_id(),
+            disks,
+            daemon.recovery_limit(),
+        )
+        .await
+        .context("initializing process-scoped Peer WAL scratch store")?;
         log::info!(
-            "cladefsd: initialized process-scoped Peer WAL store (incarnation {})",
-            bucket_cell::layout::format_wal_uuid(store.incarnation()),
+            "cladefsd: initialized process-scoped Peer WAL store (boot_id {})",
+            store.incarnation(),
         );
         daemon.set_peer_wal_store(Arc::clone(&store));
         Some(store)
@@ -480,6 +484,7 @@ pub(super) async fn boot_embedded_with_vars(
         let polled = config.daemon.events_poll_ms.map(Duration::from_millis);
         crate::events::start_on(daemon, polled)?;
         crate::gates::start_on(daemon, polled)?;
+        crate::host_lease::start_on(daemon, polled)?;
 
         if let Some(store) = peer_wal_store {
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);

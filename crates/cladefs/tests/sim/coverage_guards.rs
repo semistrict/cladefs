@@ -218,7 +218,8 @@ pub const fn classify_drain_mode(mode: DrainMode) -> u8 {
 /// The storage versions a simulated bucket starts at, beside a fresh one's
 /// (`ClusterConfig::initial_storage`): every one this build writes, as in a rolling upgrade. It
 /// ratchets none from before.
-pub const INITIAL_STORAGE_VERSIONS: [u32; 1] = [formats::gates::OLDEST_WRITABLE_STORAGE];
+pub const INITIAL_STORAGE_VERSIONS: [u32; 2] =
+    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE];
 
 const _: () = {
     let versions = formats::gates::CURRENT_STORAGE - formats::gates::OLDEST_WRITABLE_STORAGE + 1;

@@ -374,6 +374,9 @@ impl ExecCtx {
             let head = bucket_cell::head::get(bucket, id).await.expect("a copied bucket reads");
             if elsewhere {
                 self.observer().milestone("reopen_left_out_unsure_owner");
+            } else if head.as_ref().is_some_and(|head| head.ephemeral_owner.is_some()) {
+                // Ephemeral cells are bound to the live daemon's per-boot ID and do not reopen on
+                // a fresh shadow daemon with a new boot ID.
             } else if head.is_some_and(|head| head.wal_peer.is_some()) {
                 self.observer().milestone("reopen_left_out_peer_wal");
             } else {

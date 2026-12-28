@@ -1641,6 +1641,34 @@ This build neither reads nor writes 13, so there is **no rolling upgrade** from 
 There is **no way back** to a build of storage version 13 once a conversion has begun writing.
 Copy the bucket first if you may need one.
 
+### Sweeping a bucket online (storage 14 to 15)
+
+Storage version 15 (bucket layout 47, WAL loss v3) unifies per-process host identity onto a single odd non-zero 64-bit **boot ID** (`bucket_cell::Host::boot_id`, fresh on every daemon startup and never persisted across restarts) shared across host leases, Peer WAL backups, and ephemeral cells.
+Persistent cells record the opening extent daemon's boot ID in `Record::open_host`, clear it to `None` on clean close after all durable commits upload, and answer challenger-writes host leases (`hosts/<id>/{ping,pong}`) so an operator can sweep old storage-14 objects out of a bucket while hosts remain online.
+
+1. **Upgrade all hosts and `cladefs-gc`** to a storage-15 build while the bucket stays at storage 14 (`[bucket] ratchet = "manual"`).
+2. **Ratchet the bucket to storage 15:**
+
+   ```sh
+   cladefsctl ratchet s3://ROOT
+   ```
+
+   Wait until every online daemon has observed storage 15 (new openings write layout 47 with `open_host` set, live pre-ratchet writers wake on the ratchet raise to stamp `open_host`, and `cladefsd` runs an independent per-bucket `HEAD hosts/<id>/ping` loop with zero steady-state PUTs).
+3. **Run the online sweeper** (repeat until it exits `0` with `done 1`):
+
+   ```sh
+   cladefsctl sweep-storage s3://ROOT --lease-wait 45
+   ```
+
+   For each cell whose `<C>head` has `open_host` set, the sweeper sends one challenge to `hosts/<id>/ping` and waits up to `--lease-wait` seconds (default 45, minimum 15) for `hosts/<id>/pong`.
+   To protect live pre-ratchet daemons that have not yet observed storage 15 and stamped `open_host`, the sweeper also skips layout-46 heads with `open_host = None` until `metadata.json` is older than `--ratchet-settle` seconds (default 60; set `--ratchet-settle 0` only after confirming every daemon has observed storage 15 or restarted).
+   Browser/Worker `cladefs_wasm` clients do not run a background lease poller, so a `cladefs_wasm` writer holding a legacy layout-46 cell during a sweep will be cleanly fenced on its next commit and must reopen at layout 47 (in-flight `cladefs_wasm` opens are skipped).
+   Cells confirmed open by a live daemon (including cells with un-uploaded local commits), together with all of their fork ancestors (and cells with active `ReaderPin`s, `wal_peer`, `ephemeral_owner`, or an in-flight take/handover), are skipped without fencing any live writer.
+   Cells whose host timed out (crashed) are reclaimed by bumping their epoch, freezing the crashed epoch (preserving `copy` so a restarted daemon in the same pod can still upload local commits), and clearing `open_host`.
+   Closed layout-46 cells and cells with active layout-46 checkpoints convert under a conditional CAS on their snapshotted head ETag (fencing delayed pre-ratchet writes and migrating active checkpoints to new immutable keys).
+   While any cell is skipped, blocked, or failed, `sweep-storage` leaves `storage_versions` unchanged (`[14, 15]`) and exits non-zero; once all cells close and zero layout-46 objects remain, it shrinks `storage_versions` to `[15]` and exits `0`.
+   `cladefs-gc` skips hosts still named in any cell's `open_host` and reaps unmodified `hosts/<id>/{ping,pong}` objects older than 24 hours once every lease object for that host is stale.
+
 ### Running two builds side by side
 
 Under `"manual"`, before the ratchet, old and new hosts work together over `[peers]` (ensure matching mTLS CA or matching `insecure_disable_mtls` on all hosts):

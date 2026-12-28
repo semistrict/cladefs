@@ -295,13 +295,25 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
 
-    let inc2 = mgr
+    let (boot2, inc2) = mgr
         .spawn(async {
             let _ = connect(1).await;
-            let resp = connect(2).await.get_stats(GetStatsRequest::default()).await.unwrap();
-            let id = resp.into_inner().wal_id;
-            assert!(!id.is_empty(), "peer WAL incarnation must be reported in GetStats");
-            id
+            let resp =
+                connect(2).await.get_stats(GetStatsRequest::default()).await.unwrap().into_inner();
+            assert_ne!(resp.boot_id, 0, "daemon must report a non-zero boot_id");
+            let expected_uuid = bucket_cell::layout::format_wal_uuid(
+                bucket_cell::layout::wal_uuid_of_boot_id(resp.boot_id),
+            );
+            assert_eq!(
+                resp.wal_id, expected_uuid,
+                "legacy wal_id must preserve hyphenated UUIDv7 wire contract"
+            );
+            assert_eq!(
+                bucket_cell::layout::WalId::parse(&resp.wal_id),
+                Some(bucket_cell::layout::WalId::Boot(resp.boot_id)),
+                "wal_id UUID must parse back to WalId::Boot(boot_id)"
+            );
+            (resp.boot_id, resp.wal_id)
         })
         .await
         .unwrap();
@@ -339,7 +351,8 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
     expected.insert(s1, b1);
     let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     assert_eq!(attached.addr, peer(2).to_string());
-    assert_eq!(bucket_cell::layout::format_wal_uuid(attached.incarnation), inc2);
+    assert_eq!(attached.incarnation, bucket_cell::layout::WalId::Boot(boot2));
+    assert_eq!(bucket_cell::layout::format_wal_uuid(attached.incarnation.to_wire_uuid()), inc2);
 
     // StatCell reports Fsync::Wal and the backup peer's incarnation UUID.
     let stat_inc = mgr
@@ -1500,7 +1513,7 @@ async fn peer_wal_double_node_loss_requires_declare_wal_lost() {
         .await
         .unwrap();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
-    let inc_str = bucket_cell::layout::format_wal_uuid(backup.incarnation);
+    let inc_str = backup.incarnation.to_string();
     assert!(
         err.message().contains(&inc_str),
         "refusal must name lost incarnation {inc_str}: {err}"

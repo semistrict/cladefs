@@ -26,7 +26,7 @@ pub use replicator::{PeerWalReplicator, UrgeUpload, WalPeerHead};
 use anyhow::{Context as _, Error, ensure};
 use bucket_cell::direct::{self, DIRECT_BLOCK};
 use bucket_cell::host_disk::HostDisk;
-use bucket_cell::layout::{CellId, WalPeer, format_wal_uuid, new_wal_uuid_v7};
+use bucket_cell::layout::{CellId, WalId, WalPeer};
 use event_listener::Event;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
@@ -729,7 +729,7 @@ impl From<u64> for RecoveryLimit {
 
 /// Process-scoped NVMe backup store owned by a `cladefsd` instance.
 pub struct PeerWalStore {
-    incarnation: [u8; 16],
+    boot_id: u64,
     recovery_limit: RecoveryLimit,
     disks: Vec<PeerWalDisk>,
     draining: AtomicBool,
@@ -743,7 +743,7 @@ pub struct PeerWalStore {
 impl std::fmt::Debug for PeerWalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PeerWalStore")
-            .field("incarnation", &format_wal_uuid(self.incarnation))
+            .field("boot_id", &base32_id::Short(self.boot_id))
             .field("disks", &self.disks.len())
             .field("draining", &self.draining.load(Ordering::Acquire))
             .finish()
@@ -751,13 +751,15 @@ impl std::fmt::Debug for PeerWalStore {
 }
 
 impl PeerWalStore {
-    /// Initializes a process-scoped Peer WAL store across `disks`, minting a fresh random UUIDv7
-    /// `incarnation` and wiping any stale `<disk>/peer-wal/` scratch directories left by a prior
-    /// process. It holds up to `recovery_limit` of a cell.
+    /// Initializes a process-scoped Peer WAL store across `disks`, binding to the daemon's
+    /// unified per-boot `boot_id` and wiping any stale `<disk>/peer-wal/` scratch directories left
+    /// by a prior process. It holds up to `recovery_limit` of a cell.
     pub async fn open(
+        boot_id: u64,
         disks: Vec<PeerWalDisk>,
         recovery_limit: impl Into<RecoveryLimit>,
     ) -> Result<Arc<Self>, Error> {
+        ensure!(boot_id != 0, "PeerWalStore requires a non-zero boot_id");
         ensure!(!disks.is_empty(), "PeerWalStore requires at least one managed disk");
         for disk in &disks {
             let dir = disk.root.join(PEER_WAL_SUBDIR);
@@ -773,13 +775,13 @@ impl PeerWalStore {
                 .await
                 .with_context(|| format!("creating peer-wal dir {}", dir.display()))?;
         }
-        let incarnation = new_wal_uuid_v7();
+        let incarnation = WalId::Boot(boot_id);
         bucket_cell::trace_peer_wal!(
             None,
             bucket_cell::spec_trace::PeerWalEventKind::RegisterHost { incarnation }
         );
         Ok(Arc::new(Self {
-            incarnation,
+            boot_id,
             recovery_limit: recovery_limit.into(),
             disks,
             draining: AtomicBool::new(false),
@@ -790,9 +792,14 @@ impl PeerWalStore {
         }))
     }
 
-    /// This daemon process's random UUIDv7 incarnation.
-    pub fn incarnation(&self) -> [u8; 16] {
-        self.incarnation
+    /// This daemon process's unified odd non-zero per-boot ID.
+    pub fn boot_id(&self) -> u64 {
+        self.boot_id
+    }
+
+    /// This daemon process's backup peer identity (`WalId::Boot(self.boot_id)`).
+    pub fn incarnation(&self) -> WalId {
+        WalId::Boot(self.boot_id)
     }
 
     /// The most bytes of a cell it holds now.
@@ -806,9 +813,9 @@ impl PeerWalStore {
     }
 
     /// Lightweight preflight (`PeerWalCheck`, rule `check_peer_before_take`): returns `true` iff
-    /// `expected_inc` matches this process's live incarnation.
-    pub fn check_incarnation(&self, expected_inc: [u8; 16]) -> bool {
-        expected_inc == self.incarnation
+    /// `expected_inc` matches this process's live boot ID.
+    pub fn check_incarnation(&self, expected_inc: WalId) -> bool {
+        expected_inc == self.incarnation()
     }
 
     /// Opens a backup session for `(cell, writer_epoch)` starting after `base_commit`, which any
@@ -987,7 +994,7 @@ impl PeerWalStore {
         active.end_commit = active.end_commit.max(record.commit_seq);
         if record.completes_commit {
             let replica_end = active.end_commit;
-            let backup_inc = self.incarnation;
+            let backup_inc = self.incarnation();
             bucket_cell::trace_peer_wal!(
                 Some(cell),
                 bucket_cell::spec_trace::PeerWalEventKind::PeerAppend {
@@ -1030,9 +1037,9 @@ impl PeerWalStore {
         &self,
         cell: CellId,
         new_epoch: u64,
-        expected_inc: [u8; 16],
+        expected_inc: WalId,
     ) -> Result<ReplicaRecords, PeerWalError> {
-        if expected_inc != self.incarnation {
+        if expected_inc != self.incarnation() {
             return Err(PeerWalError::WrongIncarnation);
         }
         let io_lock = {
@@ -1047,7 +1054,7 @@ impl PeerWalStore {
         entry.promised_epoch = entry.promised_epoch.max(new_epoch);
         let promised_epoch = entry.promised_epoch;
         let replica_end = entry.active.as_ref().map_or(0, |a| a.end_commit);
-        let backup_inc = self.incarnation;
+        let backup_inc = self.incarnation();
         bucket_cell::trace_peer_wal!(
             Some(cell),
             bucket_cell::spec_trace::PeerWalEventKind::FenceAndRead {
@@ -1077,10 +1084,10 @@ impl PeerWalStore {
     pub async fn drop_replica(
         &self,
         cell: CellId,
-        expected_inc: [u8; 16],
+        expected_inc: WalId,
         writer_epoch: u64,
     ) -> Result<(), PeerWalError> {
-        if expected_inc != self.incarnation {
+        if expected_inc != self.incarnation() {
             return Err(PeerWalError::WrongIncarnation);
         }
         self.drop_if(cell, false, |active| active.writer_epoch == writer_epoch).await;
@@ -1110,7 +1117,7 @@ impl PeerWalStore {
             active
         };
         if let Some(ActiveReplica { dir, segments, writer_epoch, .. }) = removed {
-            let backup_inc = self.incarnation;
+            let backup_inc = self.incarnation();
             bucket_cell::trace_peer_wal!(
                 Some(cell),
                 bucket_cell::spec_trace::PeerWalEventKind::DropReplica {
@@ -1147,7 +1154,7 @@ impl PeerWalStore {
     /// perform a zero-pause `B1 -> B2` handoff.
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
-        let backup_inc = self.incarnation;
+        let backup_inc = self.incarnation();
         bucket_cell::trace_peer_wal!(
             None,
             bucket_cell::spec_trace::PeerWalEventKind::StartBackupDrain {
@@ -1534,7 +1541,8 @@ mod tests {
             let path = tmp.path().to_path_buf();
             let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
             let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk: host_disk.clone() };
-            let store = PeerWalStore::open(vec![disk.clone()], MAX_RECOVERY_BYTES).await.unwrap();
+            let store =
+                PeerWalStore::open(0x1001, vec![disk.clone()], MAX_RECOVERY_BYTES).await.unwrap();
             let inc1 = store.incarnation();
             let cell = CellId { tenant: 1, id: 42 };
 
@@ -1552,9 +1560,8 @@ mod tests {
                 store.open_replica(cell, 1, 0).await.unwrap_err(),
                 PeerWalError::Fenced { writer_epoch: 1, promised_epoch: 2 }
             );
-            // Wrong incarnation refused.
-            let mut wrong_inc = inc1;
-            wrong_inc[15] ^= 1;
+            // Wrong boot ID refused.
+            let wrong_inc = WalId::Boot(0x1003);
             assert_eq!(
                 store.drop_replica(cell, wrong_inc, 2).await.unwrap_err(),
                 PeerWalError::WrongIncarnation
@@ -1592,9 +1599,9 @@ mod tests {
             assert_eq!(host_disk.wal.get(), 0);
             assert_eq!(store.active_count(), 0);
 
-            // Process restart wipes peer-wal and mints a fresh incarnation.
+            // Process restart wipes peer-wal and uses a new boot ID.
             drop(store);
-            let store2 = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
+            let store2 = PeerWalStore::open(0x1005, vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             assert_ne!(store2.incarnation(), inc1);
             assert!(!store2.check_incarnation(inc1));
         });
@@ -1609,7 +1616,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let host_disk = HostDisk::in_memory(Default::default);
         let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk: host_disk.clone() };
-        let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
+        let store = PeerWalStore::open(0x2001, vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
         let cell = CellId { tenant: 1, id: 42 };
         let [first, second] = [sample_record(1, 0), sample_record(2, 1)];
         let bytes = first.frame_bytes().unwrap();
@@ -1704,7 +1711,7 @@ mod tests {
             host_fs::blocking_async(move || HostDisk::of(&root)).await.unwrap()
         };
         let disks = vec![PeerWalDisk { root: root.clone(), host_disk: host_disk.clone() }];
-        let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
+        let store = PeerWalStore::open(0x3001, disks, MAX_RECOVERY_BYTES).await.unwrap();
         let cell = CellId { tenant: 1, id: 42 };
         let session = store.open_replica(cell, 2, 0).await.unwrap();
         let dir = replica_dir(&root, cell, 2);
@@ -1751,7 +1758,7 @@ mod tests {
             let path = tmp.path().to_path_buf();
             let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
             let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk };
-            let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
+            let store = PeerWalStore::open(0x2001, vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
 
             for trial in 0..16u64 {
                 let cell = CellId { tenant: 2, id: 100 + trial };
@@ -1784,7 +1791,7 @@ mod tests {
             let path = tmp.path().to_path_buf();
             let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
             let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk };
-            let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
+            let store = PeerWalStore::open(0x2001, vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             let cell = CellId { tenant: 3, id: 77 };
 
             let session = store.open_replica(cell, 1, 0).await.unwrap();
@@ -1815,7 +1822,7 @@ mod tests {
         let path = root.clone();
         let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
         let disks = vec![PeerWalDisk { root, host_disk }];
-        let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
+        let store = PeerWalStore::open(0x3001, disks, MAX_RECOVERY_BYTES).await.unwrap();
         let inc = store.incarnation();
         for dropped in [false, true] {
             let cell = CellId { tenant: 4, id: u64::from(dropped) };
@@ -1858,6 +1865,7 @@ mod tests {
         hd0.set_cap(Some(2 << 30));
         hd1.set_cap(Some(1 << 30));
         let store = PeerWalStore::open(
+            0x5001,
             vec![
                 PeerWalDisk { root: tmp0.path().to_path_buf(), host_disk: Arc::clone(&hd0) },
                 PeerWalDisk { root: tmp1.path().to_path_buf(), host_disk: Arc::clone(&hd1) },

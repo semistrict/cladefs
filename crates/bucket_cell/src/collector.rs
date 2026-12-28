@@ -932,6 +932,7 @@ async fn survey(
         head.token = u64::MAX;
         head.versions.clear();
         head.wal_peer = None;
+        head.open_host = None;
     }
     let mut live = Live::default();
     let mut reapable_reader_pins = BTreeSet::new();
@@ -1348,7 +1349,9 @@ async fn abandon(
     }
     let abandoned = match writes {
         Writes::Some => lifecycle::abandon(bucket, cell).await?,
-        Writes::None => Head { epoch: Head::FINAL, copy: None, wal_peer: None, ..head.clone() },
+        Writes::None => {
+            Head { epoch: Head::FINAL, copy: None, wal_peer: None, open_host: None, ..head.clone() }
+        }
     };
     *record = Some(abandoned);
     Ok(())

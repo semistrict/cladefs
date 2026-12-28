@@ -53,18 +53,30 @@ pub struct Child {
 /// 46: a record names the cell's local directory ([`Record::copy`]), and no pending hand-over: one
 /// is a single write ([`crate::head::handover`]). None before it is read (the user, 2026-12-24,
 /// hotbed question 744).
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 46, 46);
+///
+/// 47: unifies per-process host identity onto one odd non-zero `u64` boot ID (`WalId::Boot` in
+/// [`WalPeer`]), records the open host boot ID on persistent cells ([`Record::open_host`]), cleared
+/// on clean close once durable commits are uploaded, and adds `hosts/<id>/{ping,pong}`
+/// challenger-writes leases to confirm liveness of unclosed hosts without steady-state PUTs.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 46, 47);
 
 /// The version of [`FORMAT`] written to a bucket at `storage` (doc-28), if this build writes that.
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::GateError> {
     use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE, check_writable_storage};
     const _: () = assert!(
-        OLDEST_WRITABLE_STORAGE == 14 && CURRENT_STORAGE == 14 && FORMAT.current == 46,
+        OLDEST_WRITABLE_STORAGE == 14
+            && CURRENT_STORAGE == 15
+            && FORMAT.oldest == 46
+            && FORMAT.current == 47,
         "the storage versions written changed, or this format did: say which version of it each \
          writes, and drop the encoder of the one no longer written"
     );
     check_writable_storage(storage)?;
-    Ok(FORMAT.current)
+    Ok(match storage {
+        14 => 46,
+        15 => 47,
+        _ => unreachable!("checked writable storage range"),
+    })
 }
 
 /// What the objects of a segment, and its extents stored on their own, are framed as: one of
@@ -90,11 +102,150 @@ impl Framing {
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub const fn is_valid_wal_uuid(uuid: [u8; 16]) -> bool {
-    (uuid[6] >> 4) == 0x7 && (uuid[8] >> 6) == 0b10
+    let [_, _, _, _, _, _, b6, _, b8, _, _, _, _, _, _, _] = uuid;
+    (b6 >> 4) == 0x7 && (b8 >> 6) == 0b10
+}
+
+/// Fixed 6-byte prefix marking a `u64` boot ID encoded as a deterministic RFC 9562 UUIDv7 for
+/// storage-14 (`v46::WalPeer`, `wal loss` v2, and legacy `peer.proto`) rolling-upgrade interop.
+const BOOT_UUID_MAGIC: [u8; 6] = *b"clboot";
+
+/// Encodes a `u64` boot ID into a deterministic valid RFC 9562 UUIDv7 for storage-14
+/// (`v46::WalPeer`, `wal loss` v2, and legacy `peer.proto`) rolling-upgrade interop.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub const fn wal_uuid_of_boot_id(boot_id: u64) -> [u8; 16] {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = boot_id.to_be_bytes();
+    let [m0, m1, m2, m3, m4, m5] = BOOT_UUID_MAGIC;
+    [m0, m1, m2, m3, m4, m5, 0x70, b0 >> 6, 0x80 | (b0 & 0x3f), b1, b2, b3, b4, b5, b6, b7]
+}
+
+/// Extracts the non-zero `u64` boot ID from a wire UUIDv7 produced by [`wal_uuid_of_boot_id`], or
+/// `None` for a legacy random UUIDv7 or zero boot ID.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub const fn boot_id_from_wal_uuid(uuid: [u8; 16]) -> Option<u64> {
+    let [m0, m1, m2, m3, m4, m5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = uuid;
+    let [e0, e1, e2, e3, e4, e5] = BOOT_UUID_MAGIC;
+    if m0 == e0
+        && m1 == e1
+        && m2 == e2
+        && m3 == e3
+        && m4 == e4
+        && m5 == e5
+        && b6 == 0x70
+        && (b7 & !0x03) == 0
+        && (b8 >> 6) == 0b10
+    {
+        let top = (b7 << 6) | (b8 & 0x3f);
+        let id = u64::from_be_bytes([top, b9, b10, b11, b12, b13, b14, b15]);
+        if id != 0 {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Identifies a backup peer's daemon boot in [`WalPeer`] and [`crate::wal_loss`].
+///
+/// - [`WalId::Boot`]: unified odd non-zero `u64` boot ID (`storage` 15 / `bucket layout` 47 /
+///   `wal loss` v3).
+/// - [`WalId::LegacyUuid`]: RFC 9562 UUIDv7 written by a `storage` 14 (`bucket layout` 46 /
+///   `wal loss` v2) build, preserved for rolling upgrades and pre-upgrade recovery.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TypeFingerprint,
+)]
+pub enum WalId {
+    Boot(u64),
+    LegacyUuid([u8; 16]),
+}
+
+impl Default for WalId {
+    fn default() -> Self {
+        Self::Boot(0)
+    }
+}
+
+impl std::fmt::Display for WalId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Boot(id) => write!(f, "{}", base32_id::Short(id)),
+            Self::LegacyUuid(uuid) => f.write_str(&format_wal_uuid(uuid)),
+        }
+    }
+}
+
+impl WalId {
+    /// Returns the unified `u64` boot ID if this is [`WalId::Boot`].
+    pub const fn boot_id(self) -> Option<u64> {
+        match self {
+            Self::Boot(id) => Some(id),
+            Self::LegacyUuid(_) => None,
+        }
+    }
+
+    /// Validates this ID at the untrusted decode boundary.
+    pub fn check(self) -> Result<(), String> {
+        match self {
+            Self::Boot(0) => Err("invalid wal_peer boot_id 0".into()),
+            Self::Boot(_) => Ok(()),
+            Self::LegacyUuid(uuid) => {
+                if !is_valid_wal_uuid(uuid) {
+                    return Err(format!(
+                        "invalid wal_peer incarnation UUIDv7 {}",
+                        format_wal_uuid(uuid)
+                    ));
+                }
+                if boot_id_from_wal_uuid(uuid).is_some() {
+                    return Err(format!(
+                        "non-canonical legacy UUID encoding boot_id {}",
+                        format_wal_uuid(uuid)
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Encodes this ID as a valid 16-byte RFC 9562 UUIDv7 for storage-14 (`v46::WalPeer`,
+    /// `wal loss` v2, and legacy `peer.proto`) rolling-upgrade interop.
+    pub const fn to_wire_uuid(self) -> [u8; 16] {
+        match self {
+            Self::Boot(id) => wal_uuid_of_boot_id(id),
+            Self::LegacyUuid(uuid) => uuid,
+        }
+    }
+
+    /// Decodes a 16-byte wire UUIDv7 into [`WalId::Boot`] if it carries the [`wal_uuid_of_boot_id`]
+    /// encoding, or [`WalId::LegacyUuid`] otherwise.
+    pub const fn from_wire_uuid(uuid: [u8; 16]) -> Self {
+        match boot_id_from_wal_uuid(uuid) {
+            Some(id) => Self::Boot(id),
+            None => Self::LegacyUuid(uuid),
+        }
+    }
+
+    /// Parses either a base32 `u64` boot ID (trimmed or padded, non-zero) or a canonical 36-char
+    /// RFC 9562 hyphenated UUIDv7 string.
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some(uuid) = parse_wal_uuid(s) {
+            return Some(Self::from_wire_uuid(uuid));
+        }
+        let id = base32_id::parse(s)?;
+        (id != 0).then_some(Self::Boot(id))
+    }
 }
 
 /// Generates a fresh RFC 9562 UUIDv7 (`48-bit unix_ts_ms | 0x7 | 12-bit rand_a | 0b10 | 62-bit rand_b`)
-/// identifying a backup peer's process ([`WalPeer::incarnation`]).
+/// for legacy v46/v2 compatibility tests.
 #[cfg(feature = "full")]
 pub fn new_wal_uuid_v7() -> [u8; 16] {
     #[cfg(madsim)]
@@ -314,16 +465,21 @@ pub struct Head {
     pub ephemeral_owner: Option<u64>,
     /// The backup peer that may hold the cell's commits not uploaded yet ([`Record::wal_peer`]).
     pub wal_peer: Option<WalPeer>,
+    /// The per-process boot ID of the extent daemon currently holding this persistent cell open
+    /// ([`Record::open_host`]); `None` when cleanly closed, deleted, shredded, or ephemeral.
+    pub open_host: Option<u64>,
 }
 
 /// Process-scoped backup peer holding un-uploaded `Fsync::Wal` commits (`storage` v12 / `bucket
-/// layout` v44, `docs/design/peer-wal.md`).
+/// layout` v44, unified onto `WalId::Boot(u64)` in `storage` 15 / `bucket layout` 47;
+/// `docs/design/peer-wal.md`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct WalPeer {
     /// Writer epoch that attached this backup peer.
     pub epoch: u64,
-    /// Backup daemon's per-process random RFC 9562 UUIDv7 incarnation.
-    pub incarnation: [u8; 16],
+    /// Backup daemon's per-boot ID ([`WalId::Boot`]) or legacy storage-14 UUIDv7
+    /// ([`WalId::LegacyUuid`]).
+    pub incarnation: WalId,
     /// Peer gRPC endpoint (`host:port`) for direct recovery contact.
     pub addr: String,
 }
@@ -335,7 +491,7 @@ impl WalPeer {
     /// Whether this names the replica that the backup process `incarnation` holds for the writer of
     /// `epoch`. Never by [`Self::addr`]: the writer dialled the host by a name of its choosing,
     /// which needn't be the one the host has for itself.
-    pub fn names(&self, epoch: u64, incarnation: [u8; 16]) -> bool {
+    pub fn names(&self, epoch: u64, incarnation: WalId) -> bool {
         self.epoch == epoch && self.incarnation == incarnation
     }
 
@@ -344,12 +500,7 @@ impl WalPeer {
         if self.epoch == 0 || self.epoch > record_epoch {
             return Err(format!("wal_peer epoch {} outside 1..={record_epoch}", self.epoch));
         }
-        if !is_valid_wal_uuid(self.incarnation) {
-            return Err(format!(
-                "invalid wal_peer incarnation UUIDv7 {}",
-                format_wal_uuid(self.incarnation)
-            ));
-        }
+        self.incarnation.check()?;
         if self.addr.is_empty()
             || self.addr.len() > MAX_WAL_PEER_ADDR_LEN
             || self.addr.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -423,6 +574,120 @@ pub struct Record {
     /// (`docs/design/peer-wal.md`). Mutually exclusive with `ephemeral_owner`, `promoting`,
     /// deleted, shredded, and unclaimed (`epoch == 0`) records.
     pub wal_peer: Option<WalPeer>,
+    /// Per-process lease ID of the extent daemon currently holding this persistent cell open
+    /// (storage 15, bucket layout 47). Set on take, cleared to `None` on clean close after all
+    /// durable commits are uploaded, and checked via `hosts/<id>/{ping,pong}` if left behind by a
+    /// crash. Mutually exclusive with `ephemeral_owner`, `promoting`, deleted, shredded, and
+    /// unclaimed (`epoch == 0`) records.
+    pub open_host: Option<u64>,
+}
+
+/// Frozen taking record for bucket layout 46 (storage 14), preserved for reading v46 buckets and
+/// writing under the storage-14 ratchet. Named `Record` and `WalPeer` inside their own module so
+/// their `{:#?}` output and `TypeFingerprint` match the frozen golden corpus
+/// (`formats/bucket-layout/46/head-*.txt`).
+pub(crate) mod v46 {
+    use super::*;
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct WalPeer {
+        pub epoch: u64,
+        pub incarnation: [u8; 16],
+        pub addr: String,
+    }
+
+    impl From<WalPeer> for super::WalPeer {
+        fn from(old: WalPeer) -> Self {
+            Self {
+                epoch: old.epoch,
+                incarnation: WalId::from_wire_uuid(old.incarnation),
+                addr: old.addr,
+            }
+        }
+    }
+
+    impl WalPeer {
+        pub(crate) fn from_peer(peer: &super::WalPeer) -> Self {
+            Self {
+                epoch: peer.epoch,
+                incarnation: peer.incarnation.to_wire_uuid(),
+                addr: peer.addr.clone(),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Record {
+        pub format: u32,
+        pub owner: u64,
+        pub made: crate::record::Made,
+        pub kind: Option<crate::cell::Kind>,
+        pub keks: Vec<crate::keys::Kek>,
+        pub shredded: bool,
+        pub deks: Vec<crate::keys::Dek>,
+        pub inherited: Vec<crate::keys::InheritedDek>,
+        pub epoch: u64,
+        pub holder: u64,
+        pub token: u64,
+        pub swaps: u64,
+        pub promoting: Option<u64>,
+        pub opened: Option<u64>,
+        pub level: Option<Fsync>,
+        pub copy: Option<u64>,
+        pub ephemeral_owner: Option<u64>,
+        pub wal_peer: Option<WalPeer>,
+    }
+
+    impl From<Record> for super::Record {
+        fn from(old: Record) -> Self {
+            Self {
+                format: old.format,
+                owner: old.owner,
+                made: old.made,
+                kind: old.kind,
+                keks: old.keks,
+                shredded: old.shredded,
+                deks: old.deks,
+                inherited: old.inherited,
+                epoch: old.epoch,
+                holder: old.holder,
+                token: old.token,
+                swaps: old.swaps,
+                promoting: old.promoting,
+                opened: old.opened,
+                level: old.level,
+                copy: old.copy,
+                ephemeral_owner: old.ephemeral_owner,
+                wal_peer: old.wal_peer.map(Into::into),
+                open_host: None,
+            }
+        }
+    }
+
+    impl Record {
+        pub(crate) fn from_record(record: &super::Record) -> Self {
+            Self {
+                format: 46,
+                owner: record.owner,
+                made: record.made,
+                kind: record.kind,
+                keks: record.keks.clone(),
+                shredded: record.shredded,
+                deks: record.deks.clone(),
+                inherited: record.inherited.clone(),
+                epoch: record.epoch,
+                holder: record.holder,
+                token: record.token,
+                swaps: record.swaps,
+                promoting: record.promoting,
+                opened: record.opened,
+                level: record.level,
+                copy: record.copy,
+                ephemeral_owner: record.ephemeral_owner,
+                wal_peer: record.wal_peer.as_ref().map(WalPeer::from_peer),
+            }
+        }
+    }
 }
 
 /// cladefs: what a cell's writer of `epoch` acknowledged, as of its `n`th state
@@ -478,6 +743,7 @@ impl Record {
             copy: head.copy,
             ephemeral_owner,
             wal_peer: head.wal_peer.clone(),
+            open_host: head.open_host,
         }
     }
 
@@ -491,7 +757,11 @@ impl Record {
     pub fn decode(cell: CellId, bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
-        let record: Self = decode(bytes)?;
+        let record: Self = match format {
+            46 => decode::<v46::Record>(bytes)?.into(),
+            47 => decode(bytes)?,
+            _ => return Err(crate::Error::Format { cell, format }),
+        };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
         if record.epoch == Head::FINAL.saturating_sub(1) {
             return corrupt(format!("live epoch {} exhausted (adjacent to FINAL)", record.epoch));
@@ -584,6 +854,21 @@ impl Record {
             }
             peer.check(self.epoch)?;
         }
+        // Open host process lease ID: an active persistent cell's alone.
+        if let Some(open_host) = self.open_host
+            && (open_host == 0
+                || self.deleted()
+                || self.shredded
+                || self.epoch == 0
+                || self.ephemeral_owner.is_some()
+                || self.promoting.is_some())
+        {
+            return Err(format!(
+                "invalid open_host {open_host} (epoch {}, shredded {}, ephemeral_owner {:?}, \
+                 promoting {:?})",
+                self.epoch, self.shredded, self.ephemeral_owner, self.promoting
+            ));
+        }
         Ok(())
     }
 
@@ -593,7 +878,12 @@ impl Record {
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         let format = format_for_storage(storage)?;
         self.check_owned().map_err(crate::Error::Corrupt)?;
-        Ok((format, encode(&Self { format, ..self.clone() })))
+        let bytes = match format {
+            46 => encode(&v46::Record::from_record(self)),
+            47 => encode(&Self { format, ..self.clone() }),
+            _ => unreachable!("format_for_storage returns 46 or 47"),
+        };
+        Ok((format, bytes))
     }
 
     /// [`Record::encode_for_storage`] at this build's current storage version.
@@ -814,6 +1104,7 @@ impl Head {
             copy,
             ephemeral_owner,
             wal_peer: record.wal_peer,
+            open_host: record.open_host,
         }))
     }
 

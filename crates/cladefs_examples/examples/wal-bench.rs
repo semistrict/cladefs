@@ -107,9 +107,11 @@ impl BenchEnv {
         })
         .await
         .unwrap();
-        let store = PeerWalStore::open(vec![PeerWalDisk { root, host_disk }], MAX_RECOVERY_BYTES)
-            .await
-            .unwrap();
+        let boot_id = bucket_cell::Host::new().boot_id();
+        let store =
+            PeerWalStore::open(boot_id, vec![PeerWalDisk { root, host_disk }], MAX_RECOVERY_BYTES)
+                .await
+                .unwrap();
         let peer_wal: Arc<dyn PeerWalClient> = InProcessPeerWalClient::new("in-process:1", store);
         Self { mem, bucket, upload, peer_wal, _dir: dir }
     }

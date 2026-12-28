@@ -2,39 +2,43 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: host incarnation identity for ephemeral cells (`[disk].ephemeral_journal`).
+//! cladefs: host boot identity for ephemeral cells (`[disk].ephemeral_journal`).
 //!
 //! Ephemeral cell ownership and live migration are fenced in the bucket via
-//! `<C>head` (`Record::ephemeral_owner`). The local
-//! directory persists the host's `incarnation` ID.
+//! `<C>head` (`Record::ephemeral_owner`), naming this daemon's unified odd non-zero per-boot ID
+//! (`crate::Host::boot_id`). Ephemeral cells do not survive a daemon crash-restart: every boot
+//! mints a fresh `boot_id` in memory rather than reusing a persisted incarnation across restarts.
+//!
+//! [`FORMAT`] (`"ephemeral host"`, v2) and [`decode`] stay frozen so pre-existing on-disk files
+//! remain readable by diagnostics (`cladefs-cluster-audit`) and golden-corpus tests.
 
-use anyhow::{Context as _, Error, bail};
+use anyhow::{Context as _, Error};
 use host_fs::aio;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// The host's ephemeral identity directory holding its persisted `incarnation` number.
+/// The host's ephemeral identity bound to this boot's unified `boot_id`.
 pub struct Host {
     incarnation: u64,
 }
 
-/// Per-host state holding the opened ephemeral identity directory (board 10962) and a lazy
-/// fallback incarnation for standalone ephemeral cells on hosts without one configured.
+/// Per-host state holding whether ephemeral cells (`[disk].ephemeral_journal`) are enabled on
+/// this host (board 10962).
 pub struct State {
     host: Mutex<Option<Arc<Host>>>,
-    standalone: AtomicU64,
 }
 
 impl State {
     pub fn new() -> Self {
-        Self { host: Mutex::new(None), standalone: AtomicU64::new(0) }
+        Self { host: Mutex::new(None) }
     }
 }
 
-/// The frozen family of ephemeral host files (doc-28), whose first line is [`HEADER`] and the version.
+/// The frozen family of ephemeral host files (doc-28), whose first line is [`HEADER`] and the
+/// version. Kept readable for diagnostics and golden-corpus checks; new boots use
+/// `crate::Host::boot_id()` directly instead of persisting an incarnation across restarts.
 pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2, 2);
 
 /// What each file's first line says before its version.
@@ -49,36 +53,31 @@ pub struct Format {
     pub found: String,
 }
 
-/// Opens the host's ephemeral identity directory at `dir` on `host_ctx`, persisting a new odd
-/// non-zero incarnation if not yet present.
+/// Enables ephemeral cells at `dir` on `host_ctx`, binding them to `host_ctx.boot_id()`.
+///
+/// Any legacy persisted `incarnation` or staged `incarnation.new*` files left in `dir` by an older
+/// build are removed so stale incarnations are never reused across crash-restarts.
 pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
     aio::create_dir_all_durably(dir).await.with_context(|| format!("making {}", dir.display()))?;
-    let path = dir.join(INCARNATION);
-    let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES).await? {
-        Some(incarnation) => incarnation,
-        None => {
-            let incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
-            write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?).await?;
-            incarnation
-        }
-    };
     let mut root_dir = aio::read_dir(dir).await?;
     while let Some(found) = root_dir.next_entry().await? {
         let entry_path = found.path();
-        if is_staged_incarnation(&entry_path)
+        if (entry_path.file_name().and_then(|n| n.to_str()) == Some(INCARNATION)
+            || is_staged_incarnation(&entry_path))
             && let Err(err) = aio::remove_file(&entry_path).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
             return Err(err.into());
         }
     }
+    let incarnation = host_ctx.boot_id();
     let host = Arc::new(Host { incarnation });
     *host_ctx.ephemeral.host.lock().unwrap() = Some(host.clone());
     log::info!("{}", opened(dir, incarnation));
     Ok(host)
 }
 
-/// Opens the host's ephemeral identity directory on the process-default host context.
+/// Enables ephemeral cells on the process-default host context.
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub async fn open(dir: &Path) -> Result<Arc<Host>, Error> {
     open_on(crate::Host::process(), dir).await
@@ -86,10 +85,10 @@ pub async fn open(dir: &Path) -> Result<Arc<Host>, Error> {
 
 /// What the daemon logs as it opens the host's ephemeral directory at `dir` of `incarnation`.
 pub fn opened(dir: &Path, incarnation: u64) -> String {
-    format!("cladefsd: ephemeral cells at {}, incarnation {}", dir.display(), said(incarnation))
+    format!("cladefsd: ephemeral cells at {}, boot_id {}", dir.display(), said(incarnation))
 }
 
-/// An incarnation printed in base 32 (board 8521, hotbed question 480).
+/// A boot ID printed in base 32 (board 8521, hotbed question 480).
 pub fn said(incarnation: u64) -> base32_id::Short {
     base32_id::Short(incarnation)
 }
@@ -99,128 +98,25 @@ pub fn host_on(host_ctx: &crate::Host) -> Result<Arc<Host>, crate::Errno> {
     host_ctx.ephemeral.host.lock().unwrap().clone().ok_or(crate::Errno::ENOTSUP)
 }
 
-/// Returns a guaranteed non-zero odd incarnation for `host_ctx`: the persisted incarnation if
-/// [`open_on`] was called, or a lazily generated per-`Host` incarnation for standalone ephemeral
-/// cells running without an explicit `[disk].ephemeral_journal`.
+/// Returns this host process's unified odd non-zero boot ID (`host_ctx.boot_id()`).
 pub fn incarnation_on(host_ctx: &crate::Host) -> u64 {
-    if let Ok(host) = host_on(host_ctx) {
-        return host.incarnation();
-    }
-    let existing = host_ctx.ephemeral.standalone.load(Ordering::Acquire);
-    if existing != 0 {
-        return existing;
-    }
-    let fresh = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
-    match host_ctx.ephemeral.standalone.compare_exchange(
-        0,
-        fresh,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => fresh,
-        Err(other) => other,
-    }
+    host_ctx.boot_id()
 }
 
 impl Host {
-    /// Its incarnation, which its ephemeral cells' heads name.
+    /// Its boot ID, which its ephemeral cells' heads name.
     pub fn incarnation(&self) -> u64 {
         self.incarnation
     }
 }
 
 const INCARNATION: &str = "incarnation";
-const MAX_FIXED_RECORD_BYTES: u64 = 64 << 10;
-const MAX_HEADER_LINE_BYTES: u64 = 128;
 
 /// Encodes `value` with the frozen [`FORMAT`] header line followed by JSON.
 pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     let mut bytes = format!("{HEADER}{}\n", FORMAT.current).into_bytes();
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes)
-}
-
-fn encode_bounded(value: &impl Serialize, max_bytes: u64) -> Result<Vec<u8>, Error> {
-    let bytes = encode(value)?;
-    if bytes.len() as u64 > max_bytes {
-        bail!(
-            "encoded ephemeral host record of {} bytes exceeds {max_bytes} byte limit",
-            bytes.len()
-        );
-    }
-    Ok(bytes)
-}
-
-async fn read_bounded<T: DeserializeOwned>(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<Option<T>, Error> {
-    let meta = match aio::symlink_metadata(path).await {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(Error::new(err).context(format!("reading {}", path.display()))),
-    };
-    if !meta.is_file() {
-        bail!("reading {}: not a regular file", path.display());
-    }
-    if meta.len() > max_bytes {
-        bail!("reading {}: {} bytes exceeds {max_bytes} byte limit", path.display(), meta.len());
-    }
-    let mut opts = aio::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = match opts.open(path).await {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(Error::new(err).context(format!("reading {}", path.display()))),
-    };
-    let fd_meta = file.metadata().await.with_context(|| format!("reading {}", path.display()))?;
-    if !fd_meta.is_file() {
-        bail!("reading {}: not a regular file", path.display());
-    }
-    if fd_meta.len() > max_bytes {
-        bail!("reading {}: {} bytes exceeds {max_bytes} byte limit", path.display(), fd_meta.len());
-    }
-    let first_limit = MAX_HEADER_LINE_BYTES.min(max_bytes.saturating_add(1));
-    let mut buf = Vec::with_capacity(fd_meta.len().min(first_limit) as usize);
-    let n = file
-        .read_to_end_bounded(&mut buf, first_limit)
-        .await
-        .with_context(|| format!("reading {}", path.display()))?;
-    if n == 0 {
-        return Err(Error::new(Format { found: String::new() })
-            .context(format!("reading {}", path.display())));
-    }
-    let newline_pos = buf.iter().position(|&b| b == b'\n');
-    let line = match newline_pos {
-        Some(pos) => &buf[..pos],
-        None => &buf[..],
-    };
-    let version =
-        parse_header_version(line).with_context(|| format!("reading {}", path.display()))?;
-    FORMAT.check(version).with_context(|| format!("reading {}", path.display()))?;
-    let Some(pos) = newline_pos else {
-        bail!("reading {}: truncated after header", path.display());
-    };
-    let header_end = pos + 1;
-    if (n as u64) == first_limit && (buf.len() as u64) <= max_bytes {
-        let remaining_limit = max_bytes.saturating_sub(buf.len() as u64);
-        let more_cap = fd_meta.len().saturating_sub(buf.len() as u64).min(remaining_limit) as usize;
-        buf.reserve(more_cap);
-        file.read_to_end_bounded(&mut buf, remaining_limit.saturating_add(1))
-            .await
-            .with_context(|| format!("reading {}", path.display()))?;
-    }
-    if buf.len() as u64 > max_bytes {
-        bail!("reading {}: grew past {max_bytes} byte limit", path.display());
-    }
-    Ok(Some(
-        serde_json::from_slice(&buf[header_end..])
-            .with_context(|| format!("reading {}", path.display()))?,
-    ))
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -257,43 +153,6 @@ fn is_staged_incarnation(path: &Path) -> bool {
     name.strip_prefix("incarnation.new.").is_some_and(|hex| {
         hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
-}
-
-fn staged_path(path: &Path) -> Result<PathBuf, Error> {
-    let mut name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("{} has no filename", path.display()))?
-        .to_os_string();
-    name.push(format!(".new.{:016x}", node_local::sim_random_u64().unwrap_or_else(rand::random)));
-    Ok(path.with_file_name(name))
-}
-
-async fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    use aio::WriteStep;
-    let staged = staged_path(path)?;
-    let res = aio::write_durably(
-        &staged,
-        path,
-        bytes,
-        aio::Staging::Sequential,
-        || path.parent().ok_or_else(|| anyhow::anyhow!("{} has no directory", path.display())),
-        |step, err| {
-            let context = match step {
-                WriteStep::Create => format!("creating staged file {}", staged.display()),
-                WriteStep::Write => format!("writing staged file {}", staged.display()),
-                WriteStep::SyncFile => format!("syncing staged file {}", staged.display()),
-                WriteStep::Rename => format!("renaming {} to {}", staged.display(), path.display()),
-                WriteStep::SyncDir(dir) => format!("syncing directory {}", dir.display()),
-            };
-            Error::new(err).context(context)
-        },
-    )
-    .await;
-    if res.is_err() {
-        // Best-effort cleanup of an uncommitted temp file on error.
-        let _ = aio::remove_file(&staged).await;
-    }
-    res
 }
 
 #[cfg(test)]
@@ -341,17 +200,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hosts_keep_incarnation_and_refuse_corrupt_or_other_version_files() {
+    async fn hosts_use_fresh_boot_id_and_decode_refuses_other_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let incarnation = open(dir.path()).await.unwrap().incarnation();
-        assert_ne!(incarnation, 0);
-        assert_eq!(incarnation & 1, 1);
-        assert_eq!(open(dir.path()).await.unwrap().incarnation(), incarnation);
-
+        let host_a = crate::Host::new();
+        let host_b = crate::Host::new();
         let stale_inc = dir.path().join("incarnation.new.0000000000000003");
+        let legacy_inc = dir.path().join(INCARNATION);
         aio::write(&stale_inc, b"stale").await.unwrap();
-        let _reopened = open(dir.path()).await.unwrap();
+        aio::write(&legacy_inc, &encode(&12345u64).unwrap()).await.unwrap();
+
+        let inc_a = open_on(&host_a, dir.path()).await.unwrap().incarnation();
+        assert_eq!(inc_a, host_a.boot_id());
+        assert_ne!(inc_a, 0);
+        assert_eq!(inc_a & 1, 1);
         assert!(!aio::exists(&stale_inc).await.unwrap());
+        assert!(!aio::exists(&legacy_inc).await.unwrap());
+
+        // A restarted host (new `Host`) gets a fresh boot ID and never reuses the prior one.
+        let inc_b = open_on(&host_b, dir.path()).await.unwrap().incarnation();
+        assert_eq!(inc_b, host_b.boot_id());
+        assert_ne!(inc_b, inc_a);
 
         for bad in [
             format!("{HEADER}{}\n1\n", FORMAT.oldest - 1),
@@ -360,10 +228,5 @@ mod tests {
             let err = decode::<u64>(bad.as_bytes()).unwrap_err();
             assert!(err.downcast_ref::<formats::Refused>().is_some(), "{err:#}");
         }
-
-        let file = dir.path().join(INCARNATION);
-        aio::write(&file, b"12345").await.unwrap();
-        assert!(open(dir.path()).await.is_err());
-        assert_eq!(aio::read(&file).await.unwrap(), b"12345");
     }
 }

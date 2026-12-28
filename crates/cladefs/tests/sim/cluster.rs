@@ -284,7 +284,7 @@ impl ClusterState {
     }
 
     pub fn forget(&self, host: u8) {
-        self.incarnation(host);
+        self.incarnations.lock().unwrap().remove(&host);
         self.daemons.lock().unwrap().remove(&host);
     }
 
@@ -630,12 +630,13 @@ impl Cluster {
         Err(format!("host {host}'s daemon never became serving"))
     }
 
-    /// Kills host `host`, optionally wiping its ephemeral local NVMe disk (`host_fs::lose`), and
-    /// optionally restarts it immediately.
+    /// Kills host `host`, optionally wiping its local NVMe disk (`host_fs::lose`), and optionally
+    /// restarts it immediately. Its per-boot ID ends on any crash.
     pub async fn crash_host(&mut self, host: u8, lose_disk: bool, restart_now: bool) {
         let node = self.host_node(host);
-        // Capture ephemeral incarnation before wipe if the host was running ephemeral cells.
-        if lose_disk && let Some(incarnation) = self.state.incarnation(host) {
+        // Capture the dying boot's ephemeral incarnation before killing it so it can be
+        // decommissioned later (ephemeral cells do not survive a crash-restart).
+        if let Some(incarnation) = self.state.incarnation(host) {
             self.lost_ephemeral_incarnations.insert(incarnation);
         }
         if !restart_now {
@@ -725,6 +726,11 @@ impl Cluster {
         if let Some(collecting) = self.collecting.take() {
             collecting.abort();
         }
+    }
+
+    /// Whether a background collector task is currently running.
+    pub fn is_collecting(&self) -> bool {
+        self.collecting.is_some()
     }
 
     /// Arms mid-syscall crash cuts ([`host_fs::faults::CrashCut`]) on every host, or disarms them.

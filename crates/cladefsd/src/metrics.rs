@@ -592,14 +592,10 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         let name = "cladefsd_peer_wal_info";
         let _ = writeln!(
             out,
-            "# HELP {name} The daemon's process-scoped Peer WAL backup store incarnation (RFC 9562 UUIDv7)."
+            "# HELP {name} The daemon's process-scoped Peer WAL backup store boot ID (base32)."
         );
         let _ = writeln!(out, "# TYPE {name} gauge");
-        let _ = writeln!(
-            out,
-            "{name}{{incarnation=\"{}\"}} 1",
-            bucket_cell::layout::format_wal_uuid(store.incarnation())
-        );
+        let _ = writeln!(out, "{name}{{incarnation=\"{}\"}} 1", store.incarnation());
         let active = "cladefsd_peer_wal_active_replicas";
         family(
             &mut out,

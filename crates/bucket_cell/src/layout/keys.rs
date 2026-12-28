@@ -31,6 +31,13 @@ pub(super) const MIRROR_HOLDS: &str = "mirror-holds/";
 pub(super) const EPHEMERAL: &str = "ephemeral";
 /// cladefs: the last word of an incarnation's tombstone ([`decommissioned`], board 8519).
 pub(super) const DECOMMISSIONED: &str = "decommissioned";
+/// cladefs: at the bucket's root, the prefix of per-process challenger-writes host leases
+/// (`hosts/<process_id>/{ping,pong}`, storage 15, bucket layout 47).
+pub(super) const HOSTS: &str = "hosts/";
+/// cladefs: the challenge object under [`HOSTS`], polled by the host via `If-None-Match`.
+pub(super) const LEASE_PING: &str = "ping";
+/// cladefs: the response object under [`HOSTS`], written by the host only when challenged.
+pub(super) const LEASE_PONG: &str = "pong";
 /// cladefs: under a cell's prefix, the read evidence of its versions ([`evidence`], TASK-702.2).
 pub(super) const READS: &str = "reads/";
 /// cladefs: under an epoch's path, its states ([`state`], doc-33).
@@ -224,6 +231,21 @@ pub fn ephemeral_hosts(bucket: u16) -> String {
 /// 8519): there once its decommissioning began, for good.
 pub fn decommissioned(bucket: u16, incarnation: u64) -> String {
     format!("{}{}.{DECOMMISSIONED}", ephemeral_hosts(bucket), Padded(incarnation))
+}
+
+/// cladefs: the `/`-terminated prefix of every per-process host lease object (`hosts/`).
+pub fn host_leases() -> &'static str {
+    HOSTS
+}
+
+/// cladefs: the challenger-writes lease ping key for host process `host` (`hosts/<host>/ping`).
+pub fn host_lease_ping(host: u64) -> String {
+    format!("{HOSTS}{}/{LEASE_PING}", Padded(host))
+}
+
+/// cladefs: the challenger-writes lease pong key for host process `host` (`hosts/<host>/pong`).
+pub fn host_lease_pong(host: u64) -> String {
+    format!("{HOSTS}{}/{LEASE_PONG}", Padded(host))
 }
 
 /// cladefs: of a key or a prefix under [`ephemeral_hosts`], the bucket it names and the
@@ -462,6 +484,16 @@ pub enum Kind {
     Decommissioned {
         incarnation: u64,
     },
+    /// cladefs: challenger-writes lease ping for host process `host` (`hosts/<host>/ping`,
+    /// storage 15, bucket layout 47).
+    HostLeasePing {
+        host: u64,
+    },
+    /// cladefs: challenger-writes lease pong for host process `host` (`hosts/<host>/pong`,
+    /// storage 15, bucket layout 47).
+    HostLeasePong {
+        host: u64,
+    },
     /// cladefs: a recording of what a fork of `parent`'s version at `at`, of `tenant`'s, read of
     /// it ([`evidence`], TASK-702.2): no pass's candidate, nor in its listing's digest; the pass
     /// over `parent` trims it ([`crate::evidence::doomed`]).
@@ -573,7 +605,9 @@ impl Kind {
             | Self::Identity
             | Self::Buckets
             | Self::Kek { .. }
-            | Self::Decommissioned { .. } => Role::External,
+            | Self::Decommissioned { .. }
+            | Self::HostLeasePing { .. }
+            | Self::HostLeasePong { .. } => Role::External,
             Self::Unknown => Role::Unknown,
         }
     }
@@ -597,6 +631,8 @@ impl Kind {
             Self::Hold { .. } => "hold",
             Self::Mirror { .. } => "mirror",
             Self::Decommissioned { .. } => "decommissioned",
+            Self::HostLeasePing { .. } => "host-lease-ping",
+            Self::HostLeasePong { .. } => "host-lease-pong",
             Self::Evidence { .. } => "evidence",
             Self::State { .. } => "state",
             Self::Unknown => "unknown",
@@ -624,6 +660,8 @@ pub fn owner(key: &str) -> Option<CellId> {
         Kind::CollectorLease { cell } => Some(cell),
         Kind::ObjectIds { .. }
         | Kind::Decommissioned { .. }
+        | Kind::HostLeasePing { .. }
+        | Kind::HostLeasePong { .. }
         | Kind::Identity
         | Kind::Buckets
         | Kind::Kek { .. }
@@ -649,6 +687,15 @@ pub fn kind(key: &str) -> Kind {
         }
         if let Some((_, incarnation)) = decommissioned_of(key) {
             return Some(Kind::Decommissioned { incarnation });
+        }
+        if let Some(rest) = key.strip_prefix(HOSTS) {
+            let (host, leaf) = rest.split_once('/')?;
+            let host = number(host)?;
+            return match leaf {
+                LEASE_PING => Some(Kind::HostLeasePing { host }),
+                LEASE_PONG => Some(Kind::HostLeasePong { host }),
+                _ => None,
+            };
         }
         if let Some(tenant) =
             (key.strip_prefix(TENANTS)).and_then(|rest| rest.strip_suffix(KEK)?.strip_suffix('/'))

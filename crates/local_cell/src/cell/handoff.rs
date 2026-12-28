@@ -87,6 +87,10 @@ impl<D: Dir> LocalCell<D> {
                                 .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
                         }
                     };
+                    let keys = self.keys.clone();
+                    let bucket_format =
+                        bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
+                    let cell_id = self.cell.id;
                     let mut own = Vec::with_capacity(footer.contents.own.len());
                     for (extent, location) in footer.own() {
                         let path = extent_path(extent);
@@ -95,18 +99,22 @@ impl<D: Dir> LocalCell<D> {
                             None => state.own_files.file(&*self.dir, extent)?.size(),
                         };
                         let dir = self.dir.clone();
+                        let own_keys = Arc::clone(&keys);
                         own.push(crate::uploads::ClosedOwn::new(
                             location.key.to_string(),
                             size,
                             move || {
                                 let file = dir.open(&path, true)?;
-                                crate::framed::read_object_exact(&file, size)
+                                let object = crate::framed::read_object_exact(&file, size)?;
+                                crate::uploads::restamp_own_if_older(
+                                    object,
+                                    &own_keys,
+                                    cell_id,
+                                    bucket_format,
+                                )
                             },
                         ));
                     }
-                    let keys = self.keys.clone();
-                    let bucket_format =
-                        bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
                     let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
                     Ok(Closed {
                         number,
@@ -226,6 +234,10 @@ impl<D: Dir> LocalCell<D> {
                                 .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
                         }
                     };
+                    let keys = self.keys.clone();
+                    let bucket_format =
+                        bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
+                    let cell_id = self.cell.id;
                     let mut own = Vec::with_capacity(footer.contents.own.len());
                     for (extent, location) in footer.own() {
                         let path = extent_path(extent);
@@ -234,18 +246,22 @@ impl<D: Dir> LocalCell<D> {
                             None => state.own_files.file(&*self.dir, extent)?.size(),
                         };
                         let dir = self.dir.clone();
+                        let own_keys = Arc::clone(&keys);
                         own.push(crate::uploads::ClosedOwn::new(
                             location.key.to_string(),
                             size,
                             move || {
                                 let file = dir.open(&path, true)?;
-                                crate::framed::read_object_exact(&file, size)
+                                let object = crate::framed::read_object_exact(&file, size)?;
+                                crate::uploads::restamp_own_if_older(
+                                    object,
+                                    &own_keys,
+                                    cell_id,
+                                    bucket_format,
+                                )
                             },
                         ));
                     }
-                    let keys = self.keys.clone();
-                    let bucket_format =
-                        bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
                     let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
                     closed.push(Closed {
                         number,

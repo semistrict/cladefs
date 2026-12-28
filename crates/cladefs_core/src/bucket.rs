@@ -288,9 +288,14 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     })
 }
 
-/// Authorize abandoning the unuploaded tail of all cells naming this volume.
+/// Authorize abandoning the unuploaded tail of all cells naming this backup peer boot ID (or
+/// legacy UUIDv7).
 #[cfg(not(madsim))]
-pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
+pub fn declare_wal_lost(
+    url: &str,
+    id: bucket_cell::layout::WalId,
+    reason: &str,
+) -> Result<(), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async {
         bucket_cell::gates::load_for_writer(&*bucket).await?;
@@ -2282,7 +2287,7 @@ mod tests {
                 Box::pin(async {})
             }
         }
-        struct StubPeerWalClient([u8; 16]);
+        struct StubPeerWalClient(bucket_cell::layout::WalId);
         impl PeerWalClient for StubPeerWalClient {
             fn recovery_limit(&self) -> u64 {
                 local_cell::peer_wal::MAX_RECOVERY_BYTES
@@ -2336,7 +2341,9 @@ mod tests {
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag"));
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
-            peer_wal: Some(Arc::new(StubPeerWalClient(bucket_cell::layout::new_wal_uuid_v7()))),
+            peer_wal: Some(Arc::new(StubPeerWalClient(bucket_cell::layout::WalId::Boot(
+                0xdead_beef_0001,
+            )))),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };

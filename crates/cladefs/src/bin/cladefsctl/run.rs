@@ -573,8 +573,8 @@ impl Command {
             Self::DeclareWalLost { url, id, reason } => {
                 cladefs::bucket::declare_wal_lost(&url, id, &reason).map_err(printable)?;
                 eprintln!(
-                    "WARNING: WAL volume {} permanently declared lost. All cells referencing it may lose unuploaded commits.",
-                    bucket_cell::layout::format_wal_uuid(id)
+                    "WARNING: WAL volume {id} permanently declared lost. All cells referencing it \
+                     may lose unuploaded commits."
                 );
             }
             Self::Formats { url } => {
@@ -589,8 +589,14 @@ impl Command {
                     .with_context(|| format!("ratcheting {url}"))?;
                 println!("storage_from {}\nstorage {}", ratcheted.from, ratcheted.to);
             }
-            Self::SweepStorage { url, dry_run, json } => {
-                let options = bucket_cell::upgrade::Options { dry_run, ..Default::default() };
+            Self::SweepStorage { url, dry_run, json, lease_wait, ratchet_settle } => {
+                let mut options = bucket_cell::upgrade::Options { dry_run, ..Default::default() };
+                if let Some(wait) = lease_wait {
+                    options.lease_wait = wait;
+                }
+                if let Some(settle) = ratchet_settle {
+                    options.ratchet_settle = settle;
+                }
                 let report = cladefs::bucket::sweep_storage(&url, options)
                     .map_err(printable)
                     .with_context(|| format!("converting {url}"))?;
@@ -598,10 +604,12 @@ impl Command {
                     true => println!("{}", serde_json::to_string_pretty(&report)?),
                     false => print!("{}", sweep_storage_lines(&report)),
                 }
-                let (blocked, failed) = (report.blocked.len(), report.failed.len());
-                if blocked + failed > 0 {
+                let (skipped, blocked, failed) =
+                    (report.skipped.len(), report.blocked.len(), report.failed.len());
+                if blocked + failed > 0 || (!dry_run && !report.done) {
                     bail!(
-                        "{url} is not converted: {blocked} cells or objects block it, {failed} objects failed"
+                        "{url} is not converted: {skipped} skipped, {blocked} cells or objects \
+                         block it, {failed} objects failed"
                     );
                 }
             }

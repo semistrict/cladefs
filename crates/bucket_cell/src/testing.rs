@@ -915,8 +915,10 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             | Kind::Buckets
             | Kind::Kek { .. }
             | Kind::Retired { .. } => true,
-            // cladefs: a host's tombstone, for good (board 8519).
-            Kind::Decommissioned { .. } => true,
+            // cladefs: a host's tombstone, for good (board 8519), and active host lease objects.
+            Kind::Decommissioned { .. }
+            | Kind::HostLeasePing { .. }
+            | Kind::HostLeasePong { .. } => true,
             // cladefs: as its mirror's copy says ([`uncollected_copies`]).
             Kind::Hold { .. } => true,
             Kind::Reference { .. } => !retirable.contains(key) && !unnamed.contains(key),

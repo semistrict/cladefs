@@ -27,8 +27,8 @@ impl Cladefsctl {
         Self { daemon: Some(daemon(dir, env, std::process::Stdio::inherit())), env: Vec::new() }
     }
 
-    /// Runs cladefsctl with `args`: what it prints, or, if it fails, what it says.
-    fn run(&self, args: &[&Path]) -> Result<String, String> {
+    /// Runs cladefsctl with `args`: `(succeeded, stdout, stderr)`.
+    fn run_raw(&self, args: &[&Path]) -> (bool, String, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsctl"));
         for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
             command.env_remove(name);
@@ -45,9 +45,19 @@ impl Cladefsctl {
         }
         command.args(args);
         let output = command.output().expect("running cladefsctl failed");
-        match output.status.success() {
-            true => Ok(String::from_utf8(output.stdout).unwrap()),
-            false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// Runs cladefsctl with `args`: what it prints, or, if it fails, what it says.
+    fn run(&self, args: &[&Path]) -> Result<String, String> {
+        let (ok, stdout, stderr) = self.run_raw(args);
+        match ok {
+            true => Ok(stdout),
+            false => Err(stderr),
         }
     }
 }
@@ -197,13 +207,31 @@ fn declare_wal_lost_writes_declaration_for_peer_incarnation() {
     let master = "ab".repeat(32);
     let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master)] };
     ctl.run(&[Path::new("format-bucket"), Path::new(&url)]).unwrap();
+
+    // Unified storage-15 boot ID (v3): base32 short input writes `lost-wal-volumes/<Padded>`.
+    let boot_id = 0xfeed_face_cafe_0001u64;
+    let boot_str = base32_id::Short(boot_id).to_string();
+    let boot_key = base32_id::Padded(boot_id).to_string();
+    ctl.run(&[
+        Path::new("declare-wal-lost"),
+        Path::new(&url),
+        Path::new(&boot_str),
+        Path::new("double node loss"),
+    ])
+    .unwrap();
+    assert!(
+        root.join("lost-wal-volumes").join(&boot_key).exists(),
+        "declare-wal-lost must write lost-wal-volumes/{boot_key}"
+    );
+
+    // Legacy storage-14 UUIDv7 (v2) remains accepted and writes `lost-wal-volumes/<uuid>`.
     let inc = bucket_cell::layout::new_wal_uuid_v7();
     let id = bucket_cell::layout::format_wal_uuid(inc);
     ctl.run(&[
         Path::new("declare-wal-lost"),
         Path::new(&url),
         Path::new(&id),
-        Path::new("double node loss"),
+        Path::new("legacy double node loss"),
     ])
     .unwrap();
     assert!(
@@ -259,7 +287,7 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
 fn a_bucket_of_the_storage_version_before_is_converted_then_served() {
     use bucket_cell::{keys::CachingKms, layout, metadata::Metadata, object_bucket::ObjectBucket};
     use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
-    use formats::gates::{CONVERTED_STORAGE, CURRENT_STORAGE};
+    use formats::gates::{CONVERTED_STORAGE, CURRENT_STORAGE, OLDEST_STORAGE};
     use std::sync::Arc;
 
     let dir = tempfile::tempdir().unwrap();
@@ -381,7 +409,7 @@ fn a_bucket_of_the_storage_version_before_is_converted_then_served() {
     let metadata = Metadata::decode(&metadata).unwrap();
     assert_eq!(metadata.storage, CURRENT_STORAGE);
     assert_eq!(metadata.storage_versions, [CURRENT_STORAGE].into());
-    assert_eq!(CONVERTED_STORAGE + 1, CURRENT_STORAGE);
+    assert_eq!(CONVERTED_STORAGE + 1, OLDEST_STORAGE);
 
     // 6. Another host takes the cells: they read as written, and take more.
     let ctl = Cladefsctl::through_daemon(&newer_host, &env);
@@ -487,4 +515,179 @@ fn foreign_and_corrupt_metadata_buckets_are_refused() {
         .run(&[Path::new("formats"), Path::new(&bad_url)])
         .expect_err("cladefsctl formats must refuse unsupported metadata format");
     assert!(err.contains(&format!("bucket metadata version {bad_format}")), "{err}");
+}
+
+/// Online `cladefsctl sweep-storage` on a bucket ratcheted from storage 14 to 15 skips open cells
+/// (confirmed live via challenger-writes `hosts/<id>/{ping,pong}` answered by the online daemon)
+/// and their ancestors, exits non-zero while skipped cells remain, converts closed cells, and
+/// completes (exit 0, `done: true`, `storage_versions = [15]`) once open cells close cleanly.
+#[test]
+fn online_sweep_storage_skips_open_cells_and_completes_once_closed() {
+    use bucket_cell::{layout, metadata::Metadata, object_bucket::ObjectBucket};
+    use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
+    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (root, host_dir) = (dir.path().join("bucket"), dir.path().join("host"));
+    for made in [&root, &host_dir] {
+        std::fs::create_dir(made).unwrap();
+    }
+    let url = format!("file://{}/", root.display());
+    let master = "cd".repeat(32);
+
+    // Format bucket at storage 14 (`OLDEST_WRITABLE_STORAGE`) so cells created before ratchet are
+    // written in bucket layout 46.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let bucket = ObjectBucket::from_url(&url).unwrap();
+        let meta = Metadata::at(OLDEST_WRITABLE_STORAGE);
+        bucket_cell::bucket::create(&bucket, layout::METADATA, meta.encode().unwrap())
+            .await
+            .unwrap();
+    });
+
+    let env = [("CLADEFSD_BUCKET", url.as_str()), ("CLADEFS_MASTER_KEY", master.as_str())];
+    let ctl = Cladefsctl::through_daemon(&host_dir, &env);
+    let offline = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    fn run(ctl: &Cladefsctl, args: &[&str]) -> Result<String, String> {
+        ctl.run(&args.iter().map(Path::new).collect::<Vec<_>>())
+    }
+    let block = |sequence: u64| vec![0x60 + sequence as u8; 64 << 10];
+    let extent = |cell: CellId, sequence| ExtentId { cell: cell.id, sequence };
+    let vms = host_dir.join("vms.sock");
+    let sync = |cell: CellId| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Err(err) = run(&ctl, &["sync", &cell.to_string()]) {
+            assert!(err.contains("EBUSY") && std::time::Instant::now() < deadline, "{err}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    // 1. Create `closed_cell` and `parent_cell` while bucket is at storage 14 (layout 46).
+    let closed_cell: CellId = run(&ctl, &["create", "16777216"]).unwrap().trim().parse().unwrap();
+    let parent_cell: CellId = run(&ctl, &["create", "16777216"]).unwrap().trim().parse().unwrap();
+    {
+        let c = CellClient::connect_cell(&vms, closed_cell).unwrap();
+        c.write(extent(closed_cell, 1), 0, &[VolatileSlice::from(&block(1)[..])]).unwrap();
+        c.commit(Some(b"closed-1")).unwrap();
+    }
+    {
+        let p = CellClient::connect_cell(&vms, parent_cell).unwrap();
+        p.write(extent(parent_cell, 1), 0, &[VolatileSlice::from(&block(2)[..])]).unwrap();
+        p.commit(Some(b"parent-1")).unwrap();
+    }
+    sync(closed_cell);
+    sync(parent_cell);
+    let version = run(&ctl, &["version", &parent_cell.to_string()]).unwrap().trim().to_owned();
+    sync(parent_cell);
+    drop(ctl);
+
+    // 2. Ratchet the bucket to storage 15 and start an online daemon on the ratcheted bucket.
+    // Fork `open_child` from layout-46 `parent_cell` and keep it open via `CellClient`.
+    run(&offline, &["ratchet", &url]).unwrap();
+    let host_dir2 = dir.path().join("host2");
+    std::fs::create_dir(&host_dir2).unwrap();
+    let ctl = Cladefsctl::through_daemon(&host_dir2, &env);
+    let vms = host_dir2.join("vms.sock");
+    let sync = |cell: CellId| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Err(err) = run(&ctl, &["sync", &cell.to_string()]) {
+            assert!(err.contains("EBUSY") && std::time::Instant::now() < deadline, "{err}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let open_child = run(&ctl, &["fork", &parent_cell.to_string(), &version]).unwrap();
+    let open_child: CellId = open_child.split_whitespace().next().unwrap().parse().unwrap();
+    let open_client = CellClient::connect_cell(&vms, open_child).unwrap();
+    open_client.write(extent(open_child, 1), 0, &[VolatileSlice::from(&block(3)[..])]).unwrap();
+    open_client.commit(Some(b"child-open")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let rec = runtime.block_on(async {
+            let bucket = ObjectBucket::from_url(&url).unwrap();
+            bucket_cell::bucket::get(&bucket, &layout::head(open_child))
+                .await
+                .unwrap()
+                .map(|obj| layout::Record::decode(open_child, &obj.bytes).unwrap())
+        });
+        if rec.is_some_and(|r| r.format == 47 && r.open_host.is_some()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "open_child head never persisted at layout 47 with open_host"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // 3. Run online `sweep-storage` while `open_child` is held open by the daemon:
+    // must exit non-zero (`done: false`), skip `open_child` and its ancestor `parent_cell`,
+    // and convert `closed_cell`.
+    let (ok1, stdout1, stderr1) = offline.run_raw(&[
+        Path::new("sweep-storage"),
+        Path::new(&url),
+        Path::new("--lease-wait"),
+        Path::new("15"),
+        Path::new("--ratchet-settle"),
+        Path::new("0"),
+        Path::new("--json"),
+    ]);
+    assert!(!ok1, "sweep-storage must exit non-zero while open cells are skipped: {stdout1}");
+    assert!(stderr1.contains("skipped"), "{stderr1}");
+    let report1: serde_json::Value = serde_json::from_str(&stdout1).unwrap();
+    assert_eq!(report1["done"], false, "{report1}");
+    let skipped: Vec<&str> = report1["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap())
+        .collect();
+    assert!(skipped.contains(&layout::head(open_child).as_str()), "{report1}");
+    assert!(skipped.contains(&layout::head(parent_cell).as_str()), "{report1}");
+
+    // `open_child` stays completely healthy and accepts another commit while online sweep ran.
+    open_client.write(extent(open_child, 2), 0, &[VolatileSlice::from(&block(4)[..])]).unwrap();
+    open_client.commit(Some(b"child-after-sweep")).unwrap();
+    drop(open_client);
+    sync(open_child);
+
+    // Wait for daemon's clean close to clear `open_host = None` on `open_child`.
+    let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let open_host = runtime.block_on(async {
+            let bucket = ObjectBucket::from_url(&url).unwrap();
+            bucket_cell::bucket::get(&bucket, &layout::head(open_child))
+                .await
+                .unwrap()
+                .and_then(|obj| layout::Record::decode(open_child, &obj.bytes).unwrap().open_host)
+        });
+        if open_host.is_none() {
+            break;
+        }
+        assert!(std::time::Instant::now() < close_deadline, "open_host not cleared on clean close");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // 4. Re-run `sweep-storage`: now exits 0 with `done: true` and `storage_versions = [15]`.
+    let out2 = run(
+        &offline,
+        &["sweep-storage", &url, "--lease-wait", "15", "--ratchet-settle", "0", "--json"],
+    )
+    .unwrap();
+    let report2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["done"], true, "{report2}");
+    let meta = Metadata::decode(&std::fs::read(root.join(layout::METADATA)).unwrap()).unwrap();
+    assert_eq!(meta.storage, CURRENT_STORAGE);
+    assert_eq!(meta.storage_versions, [CURRENT_STORAGE].into());
+
+    // 5. All data in `closed_cell`, `parent_cell`, and `open_child` reads back intact.
+    let c = CellClient::connect_cell(&vms, open_child).unwrap();
+    assert_eq!(c.root().unwrap(), b"child-after-sweep");
+    for (ext, seq) in
+        [(extent(parent_cell, 1), 2), (extent(open_child, 1), 3), (extent(open_child, 2), 4)]
+    {
+        let mut buf = vec![0u8; 64 << 10];
+        c.read(ext, 0, &mut [VolatileSliceMut::from(&mut buf[..])]).unwrap();
+        assert_eq!(buf, block(seq), "{ext:?} corrupted");
+    }
 }

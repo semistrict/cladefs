@@ -64,6 +64,18 @@ impl Held {
     pub(crate) fn version(&self) -> &Version {
         &self.version
     }
+
+    /// Reconstructs a `Held` from a head written directly (for example, by the online storage
+    /// upgrade sweeper after conditionally rewriting `<C>head` to bump its epoch and freeze it).
+    #[cfg(feature = "full")]
+    pub(crate) fn from_written(head: Head, version: Version) -> Self {
+        Self {
+            head,
+            version,
+            opens_later: false,
+            take_leftovers: std::collections::BTreeSet::new(),
+        }
+    }
 }
 
 /// `cell`'s head as a read, or a write, found it: its object's version, if there is one, which a
@@ -313,6 +325,11 @@ pub struct Taking {
     pub peer_wal_enabled: bool,
     /// What the head has to say still: [`Error::Fenced`] otherwise.
     pub still: Still,
+    /// Per-process lease ID of the extent daemon opening this persistent cell
+    /// (`layout::Record::open_host`, storage 15 / bucket layout 47). Cleared to `None` on clean
+    /// close once all durable commits are uploaded; omitted when writing layout 46 under the
+    /// storage-14 ratchet.
+    pub open_host: Option<u64>,
 }
 
 /// cladefs: what a cell's head has to say still for a taking to go on, asked of every head its
@@ -357,6 +374,7 @@ impl std::fmt::Debug for Taking {
             .field("level", &self.level)
             .field("peer_wal_enabled", &self.peer_wal_enabled)
             .field("still", &self.still)
+            .field("open_host", &self.open_host)
             .finish()
     }
 }
@@ -490,7 +508,7 @@ pub(crate) async fn take_cancellable(
                     "cladefs: force-dropping peer WAL {} ({}) from cell {cell} on takeover \
                      (epoch {} -> {epoch})",
                     dropped.addr,
-                    layout::format_wal_uuid(dropped.incarnation),
+                    dropped.incarnation,
                     head.epoch
                 );
             }
@@ -516,6 +534,7 @@ pub(crate) async fn take_cancellable(
             copy,
             kind,
             wal_peer: next_wal_peer,
+            open_host: taking.open_host,
             level,
             ..head.clone()
         };
@@ -559,7 +578,7 @@ pub(crate) async fn take_cancellable(
                 if lost && let Some(peer) = &head.wal_peer {
                     log::warn!(
                         "cladefs: cell {cell} recovered from bucket after declared loss of WAL backup peer {} (epoch {epoch}), unuploaded commits lost",
-                        layout::format_wal_uuid(peer.incarnation)
+                        peer.incarnation
                     );
                 }
                 #[cfg(feature = "full")]
@@ -599,6 +618,36 @@ pub async fn swap(
     next: Head,
 ) -> Result<Held, Error> {
     write(bucket, cell, &held.read(), next).await.map_err(swap_error)
+}
+
+/// Conditionally updates `Head::open_host` on `held` in place without bumping the epoch (for
+/// same-host reopen from `Host::takings` after a clean close cleared `open_host = None`).
+/// Preserves `take_leftovers` across the swap. When `target_open_host.is_some()`, always performs
+/// a conditional swap advancing `swaps` and the object ETag so a reopen invalidates any earlier
+/// pre-reopen snapshot or empty lease pong (even if a prior close left `open_host` populated).
+/// Returns `Error::Fenced` if `<C>head` changed concurrently since `held` was written.
+#[cfg(feature = "full")]
+pub async fn set_open_host(
+    bucket: &impl Bucket,
+    cell: CellId,
+    held: &Held,
+    open_host: Option<u64>,
+) -> Result<Held, Error> {
+    let storage = bucket.ratchet().storage();
+    let target_open_host = if layout::format_for_storage(storage)? >= crate::host_lease::MIN_FORMAT
+    {
+        open_host
+    } else {
+        None
+    };
+    if target_open_host.is_none() && held.head.open_host.is_none() {
+        return Ok(held.clone());
+    }
+    let mut next = held.head.clone();
+    next.open_host = target_open_host;
+    let mut swapped = swap(bucket, cell, held, next).await?;
+    swapped.take_leftovers = held.take_leftovers.clone();
+    Ok(swapped)
 }
 
 fn swap_error(unwritten: Unwritten) -> Error {
@@ -668,6 +717,9 @@ pub(crate) async fn write(
     let (format, bytes) = (Record::of(&next).encode_for_storage(bucket.ratchet().storage()))
         .map_err(Unwritten::Invalid)?;
     next.format = format;
+    if format < crate::host_lease::MIN_FORMAT {
+        next.open_host = None;
+    }
     let key = layout::head(cell);
     let version = match rules().head_swap {
         true => {
@@ -717,6 +769,9 @@ pub(crate) async fn birth(
     let (format, bytes) = (Record::of(&head).encode_for_storage(bucket.ratchet().storage()))
         .map_err(Unwritten::Invalid)?;
     head.format = format;
+    if format < crate::host_lease::MIN_FORMAT {
+        head.open_host = None;
+    }
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,
@@ -797,7 +852,7 @@ mod tests {
 
     /// A backup peer of a WAL attached by the writer of `epoch`.
     fn peer(epoch: u64) -> layout::WalPeer {
-        let incarnation = layout::new_wal_uuid_v7();
+        let incarnation = layout::WalId::Boot(0xdead_beef_0001);
         layout::WalPeer { epoch, incarnation, addr: "127.0.0.1:7070".into() }
     }
 

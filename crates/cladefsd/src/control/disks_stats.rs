@@ -66,13 +66,14 @@ fn stats_response(
             .map_or(0, |host| host.incarnation()),
         wal_id: daemon
             .peer_wal_incarnation()
-            .map(bucket_cell::layout::format_wal_uuid)
+            .map(|id| bucket_cell::layout::format_wal_uuid(id.to_wire_uuid()))
             .unwrap_or_default(),
         wal_ids: daemon
             .peer_wal_incarnation()
             .into_iter()
-            .map(bucket_cell::layout::format_wal_uuid)
+            .map(|id| bucket_cell::layout::format_wal_uuid(id.to_wire_uuid()))
             .collect(),
+        boot_id: daemon.boot_id(),
     }
 }
 
@@ -226,7 +227,7 @@ impl Control {
                 let (wal_id, wal_used_bytes, wal_max_bytes) = (
                     daemon
                         .peer_wal_incarnation()
-                        .map(bucket_cell::layout::format_wal_uuid)
+                        .map(|id| bucket_cell::layout::format_wal_uuid(id.to_wire_uuid()))
                         .unwrap_or_default(),
                     hd.wal.get(),
                     0,

@@ -52,6 +52,8 @@ hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/wal_loss.rs only_a
   wal_loss.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal_trace.rs peer_wal_trace_steady_state_and_clean_detach
   spec_trace.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/host_lease.rs online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_close
+  host_lease.rs
 
 crate cladefs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -187,6 +189,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_boot_take
   unattended.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/host_lease.rs online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_close
+  host_lease.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/tests.rs a_plan_decodes_to_what_it_says_or_is_refused
   migration/handover/tests.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
@@ -371,6 +375,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal_trace.rs peer_wal_t
   peer_wal_trace.rs
 e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models.rs cli_dispatches_placed_parts_spec
   bin/spec_models.rs
+e2e //crates/spec_models:host_lease_spec_test spec_models/src/host_lease.rs host_lease_model_mutations_and_liveness_hold
+  host_lease.rs
 
 crate sqlite_cladefs production
 e2e //crates/sqlite_cladefs_ext:control_test sqlite_cladefs_ext/tests/control.rs a_cell_moves_between_hosts_through_the_extensions_control

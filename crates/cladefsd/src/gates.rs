@@ -24,9 +24,12 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most buckets asked at once.
 const POLLS: usize = 16;
 
-/// Starts following the buckets of `daemon`'s host, asking each every `interval`.
+/// Starts following the buckets of `daemon`'s host, asking each every `interval` (clamped to
+/// [`crate::events::DEFAULT_POLL`] so `events_poll_ms` cannot delay observing a storage ratchet
+/// past `sweep-storage`'s `--ratchet-settle` grace window; review #2017 #7818).
 pub(super) fn start_on(daemon: &Arc<Daemon>, interval: Option<Duration>) -> anyhow::Result<()> {
-    let interval = interval.unwrap_or(crate::events::DEFAULT_POLL);
+    let interval =
+        interval.map_or(crate::events::DEFAULT_POLL, |d| d.min(crate::events::DEFAULT_POLL));
     let host = Arc::clone(&daemon.host);
     crate::run::service(daemon, "cladefsd gates", move || async move {
         let mut followed = Followed::default();
@@ -38,19 +41,20 @@ pub(super) fn start_on(daemon: &Arc<Daemon>, interval: Option<Duration>) -> anyh
     Ok(())
 }
 
-/// What was last read of each bucket, by its URL.
+/// What was last read of each bucket, by its URL, plus the highest storage version already
+/// broadcast to open uploaders on this host (review #2016 #7816).
 #[derive(Default)]
-struct Followed(BTreeMap<String, Poller>);
+struct Followed(BTreeMap<String, (Poller, u32)>);
 
 impl Followed {
     /// Asks every bucket `host` opened for its storage version, if it changed.
     async fn poll(&mut self, host: &cladefs_core::Host) {
         let buckets = cladefs_core::host_cell::buckets_on(host);
         let polls = buckets.into_iter().map(|(url, bucket)| {
-            let mut poller = self.0.remove(&url).unwrap_or_default();
+            let (mut poller, mut notified) = self.0.remove(&url).unwrap_or_default();
             async move {
-                follow(&url, &bucket, &mut poller).await;
-                (url, poller)
+                follow(&url, &bucket, &mut poller, &mut notified, host).await;
+                (url, (poller, notified))
             }
         });
         self.0 = futures::stream::iter(polls.collect::<Vec<_>>())
@@ -63,18 +67,45 @@ impl Followed {
 /// Raises `bucket`'s ratchet to the storage version it is at, if that changed. One that can't be
 /// read, or that was ratcheted past this build, is said and written as before: a newer build reads
 /// what this one writes.
-async fn follow(url: &str, bucket: &ObjectBucket, poller: &mut Poller) {
+async fn follow(
+    url: &str,
+    bucket: &ObjectBucket,
+    poller: &mut Poller,
+    notified: &mut u32,
+    host: &cladefs_core::Host,
+) {
     let polled = tokio::time::timeout(POLL_TIMEOUT, poller.poll_once(bucket)).await;
     let raised = match polled {
         Ok(Ok(Some(storage))) => bucket.ratchet().raise(storage),
-        Ok(Ok(None)) => return,
+        Ok(Ok(None)) => {
+            // Even when `metadata.json` did not change since our last poll, another caller on
+            // the same handle (e.g. `load_for_writer`) may have raised the ratchet first: wake
+            // any idle pre-ratchet writers once per new storage version (review #2016 #7816).
+            let current = bucket.ratchet().storage();
+            if current > *notified {
+                *notified = current;
+                host.local().notify_ratchet(None);
+            }
+            return;
+        }
         Ok(Err(err)) => return log::warn!("cladefsd: the storage version of {url}: {err}"),
         // Out of time: written at the version it was at until it answers a later poll.
         Err(_) => return log::warn!("cladefsd: the storage version of {url}: timed out"),
     };
     match raised {
-        Ok(true) => log::info!("cladefsd: {url} is at storage {}", bucket.ratchet().storage()),
-        Ok(false) => {}
+        Ok(true) => {
+            let current = bucket.ratchet().storage();
+            log::info!("cladefsd: {url} is at storage {current}");
+            *notified = current;
+            host.local().notify_ratchet(None);
+        }
+        Ok(false) => {
+            let current = bucket.ratchet().storage();
+            if current > *notified {
+                *notified = current;
+                host.local().notify_ratchet(None);
+            }
+        }
         Err(err) => log::error!("cladefsd: {url}: {err}: upgrade this host"),
     }
 }

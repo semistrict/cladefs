@@ -691,6 +691,37 @@ mod full_ops {
         Ok(deleted)
     }
 
+    /// Retires an ephemeral cell `<child>head` whose creation was cut short on this disk before
+    /// anyone was told its ID: matches the directory's unique `copy` ID rather than the current
+    /// boot's `boot_id`, because a daemon restarted after a crash mints a fresh `boot_id` while
+    /// still owning the unmade local directory on disk. Any handover changes `head.copy` to a
+    /// freshly drawn ID, so a matching `head.copy == Some(copy)` with `ephemeral_owner.is_some()`
+    /// and `end == 0` can only be this unmade directory's abandoned head.
+    pub async fn delete_unmade_ephemeral(
+        bucket: &impl Bucket,
+        child: CellId,
+        copy: u64,
+        holder: u64,
+    ) -> Result<bool, Error> {
+        let deleted = change(bucket, child, Start::Read, |found| match found {
+            None => Ok(Step::Stop(false)),
+            Some(found) if found.deleted() => Ok(Step::Stop(true)),
+            Some(found)
+                if found.ephemeral_owner.is_some()
+                    && found.copy == Some(copy)
+                    && found.end == 0 =>
+            {
+                Ok(Step::Write(ended(found, holder), true))
+            }
+            Some(_) => Err(Error::Stale),
+        })
+        .await?;
+        if deleted {
+            failpoint!("lifecycle::head_ended");
+        }
+        Ok(deleted)
+    }
+
     /// cladefs: the numbers of the buckets whose tombstones tell of an ephemeral cell's host
     /// ([`layout::ephemeral_bucket`]): this bucket's own identity number (if formatted) and
     /// [`crate::identity::NAMED`].
@@ -1149,8 +1180,9 @@ mod full_ops {
 #[cfg(feature = "full")]
 pub use full_ops::{
     CheckpointHint, OnHost, create_ephemeral, decommission, decommissioned_hosts, delete_ephemeral,
-    ephemeral_buckets, ephemeral_hosts, fork_ephemeral, fork_ephemeral_with, fork_version,
-    fork_version_keyed, fork_version_keyed_with, incarnation_decommissioned, place_token,
+    delete_unmade_ephemeral, ephemeral_buckets, ephemeral_hosts, fork_ephemeral,
+    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    incarnation_decommissioned, place_token,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1219,6 +1251,7 @@ fn ended(mut head: Head, holder: u64) -> Head {
         ephemeral_owner: None,
         copy: None,
         wal_peer: None,
+        open_host: None,
         ..head
     }
 }

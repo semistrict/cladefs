@@ -178,15 +178,29 @@ async fn moved(
         .await;
     }
     let starting = plans.iter().map(|plan| offering(manager, plan, from));
-    let offered = join_all(starting).await;
+    let mut offered = join_all(starting).await;
     if madsim::rand::thread_rng().gen_bool(0.5) {
-        // Cut short, each, or done and its reply lost: asked again either way.
+        // Cut short persistent receives (which survive target crash-restart and retry), then
+        // restart the target and re-target ephemeral plans to its fresh per-boot ID.
         let after = madsim::rand::thread_rng().gen_range(0..200_000);
-        let asking = offered.iter().map(|offered| received(manager, offered, to));
+        let asking = disks
+            .iter()
+            .zip(&offered)
+            .filter(|(disk, _)| !disk.ephemeral)
+            .map(|(_, offered)| received(manager, offered, to));
         let _ = madsim::time::timeout(Duration::from_micros(after), join_all(asking)).await;
         restart_host(target.id()).await;
         // Its old handle spawns on the incarnation that is gone.
         *target = madsim::runtime::Handle::current().get_node(target.id()).unwrap();
+        let new_target_inc = host_incarnation(target).await;
+        for ((disk, plan), off) in disks.iter().zip(&mut plans).zip(&mut offered) {
+            if disk.ephemeral {
+                abort_of(manager, plan, from).await.unwrap();
+                plan.cells[0].target_incarnation = new_target_inc;
+                plan.secret = vec![from + 200; 32];
+                *off = offering(manager, plan, from).await;
+            }
+        }
     }
     let arriving = plans.iter().zip(offered);
     let arriving = arriving.map(|(plan, offered)| arrived(manager, (from, to), plan, offered));
