@@ -148,11 +148,12 @@ else
         fi
         sudo mkdir -p /nix/var/nix /nix/store
         sudo chown -R "$(id -u):$(id -g)" /nix
-        # No binary cache but Nix's own, whatever the host's nix.conf names: the guest kernel is
-        # compiled here, from the pinned source.
+        # Use Nix's cache and Falsim's public Cachix cache (where Falsim CI pushes main's
+        # prebuilt guest kernel and initramfs) so cold runs download instead of compiling Linux.
         export NIX_CONFIG='extra-experimental-features = nix-command flakes
 sandbox = false
-substituters = https://cache.nixos.org'
+substituters = https://cache.nixos.org https://falsim.cachix.org
+extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs='
         echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
         mkdir -p "$GUEST_DIR"
         (
