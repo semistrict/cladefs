@@ -127,6 +127,7 @@ pub(crate) async fn place(
             meta.cell,
             meta.bucket.as_deref(),
             hint,
+            Some(cladefs_core::copies::at(&path)),
             token,
         )
         .await
@@ -271,6 +272,13 @@ pub(super) fn placement_token_on(daemon: &Daemon, path: &Path) -> Result<u64, Er
         cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
     })?;
     placed.map_or_else(|| daemon_token_on(daemon), Ok)
+}
+
+/// Asynchronous version of [`placement_token_on`] for callers on the Tokio runtime.
+pub(crate) async fn placement_token(daemon: &Arc<Daemon>, path: &Path) -> Result<u64, Errno> {
+    let daemon = Arc::clone(daemon);
+    let path = path.to_owned();
+    blocking(move || placement_token_on(&daemon, &path)).await
 }
 
 /// The fencing token of `daemon`'s placement: `EINVAL` if it names none, logged.

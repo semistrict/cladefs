@@ -1015,3 +1015,103 @@ async fn a_move_waits_for_no_upload() {
 async fn a_guest_waits_for_no_upload() {
     nobody_waits_for_an_upload(Wants::Guest).await;
 }
+
+/// Board 17949 / nightly `drain_wedge`: another host calls `PlaceCell` at a higher token while
+/// this host holds the previous placement's closed directory with unuploaded commits. `place_token`
+/// clears the old directory from `head.copy`, and unattended upload strikes any permanently fenced
+/// directory instead of looping on `ESTALE` until the drain bound expires.
+#[madsim::test]
+async fn a_foreign_placement_holds_up_no_drain() {
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let id = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
+    let mut cell = Written { cell: id, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
+    // Give host 2 its own local directory for `cell`, then return the cell to `SOURCE` at a higher
+    // token and commit locally with the bucket out of reach before crashing `SOURCE`.
+    let create_on_2 = CreateCellRequest {
+        cell: cell.cell,
+        token: Some(MADE + 1),
+        capacity: 64 << 20,
+        kind: CellKind::Disk as i32,
+        fsync: FsyncLevel::Ordered as i32,
+        ..CreateCellRequest::default()
+    };
+    scene
+        .manager
+        .spawn(async move { connect(2).await.create_cell(create_on_2).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let place_on_src = PlaceCellRequest { cell: cell.cell, token: MADE + 2, ..Default::default() };
+    scene
+        .manager
+        .spawn(async move { connect(SOURCE).await.place_cell(place_on_src).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let gate = scene.gate.clone();
+    let bucket = scene.bucket.clone();
+    let (cell, guest, source_copy) = scene
+        .node(SOURCE)
+        .spawn(async move {
+            let guest = guest().await;
+            guest.open_cell(cell.id()).await.unwrap();
+            write(&guest, &mut cell, 1).await;
+            guest.commit(Commit::Uploaded).await.unwrap();
+            let source_copy = head::get(&*bucket, cell.id()).await.unwrap().unwrap().copy;
+            gate.set(OUT);
+            write(&guest, &mut cell, 2).await;
+            (cell, guest, source_copy)
+        })
+        .await
+        .unwrap();
+    assert!(source_copy.is_some());
+    kill_down(scene.node(SOURCE).id()).await;
+    drop(guest);
+
+    // Host 2 fences `SOURCE` with `PlaceCell` at a higher token without opening the cell.
+    scene.gate.set(Odds::NONE);
+    let place_on_2 = PlaceCellRequest { cell: cell.cell, token: MADE + 5, ..Default::default() };
+    scene
+        .manager
+        .spawn(async move { connect(2).await.place_cell(place_on_2).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = scene.head(&cell).await;
+    assert_eq!(fenced.token, MADE + 5);
+    assert_ne!(fenced.copy, source_copy, "foreign PlaceCell must not keep the fenced host's copy");
+
+    // `SOURCE` restarts and drains cleanly within 3 s without retrying `ESTALE` or touching `head`.
+    node_local::start(scene.node(SOURCE).id());
+    scene.serves(SOURCE).await;
+    scene
+        .drained(SOURCE, Duration::from_secs(3))
+        .await
+        .unwrap_or_else(|left| panic!("fenced source wedged drain: {left}"));
+    let after = scene.head(&cell).await;
+    assert_eq!((after.epoch, after.copy, after.token), (fenced.epoch, fenced.copy, fenced.token));
+}
+
+/// Placing the same restarted host's directory at a higher token keeps its `head.copy` so its
+/// drain still uploads the unuploaded commits that directory holds.
+#[madsim::test]
+async fn a_same_host_placement_still_uploads_on_drain() {
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let cell = lost_its_power(&scene, FsyncLevel::Ordered).await;
+    scene.gate.set(Odds::NONE);
+    let before_copy = scene.head(&cell).await.copy;
+    node_local::start(scene.node(SOURCE).id());
+    scene.serves(SOURCE).await;
+    let place_same = PlaceCellRequest { cell: cell.cell, token: MADE + 5, ..Default::default() };
+    scene
+        .manager
+        .spawn(async move { connect(SOURCE).await.place_cell(place_same).await })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scene.head(&cell).await.copy, before_copy);
+    scene.retired(SOURCE).await;
+    scene.found_by(2, &cell).await;
+}
