@@ -275,18 +275,13 @@ fn a_late_abort_on_a_persistent_target_says_the_cell_left_when_shredded_or_reope
     let taken_on_source = Head { copy: Some(70), token: 11, ..Head::default() };
     assert_eq!(on_source.left(&p, &taken_on_source, TARGET), Some(false));
 
-    let shredded_at_source =
-        Head { copy: Some(70), token: 10, shredded: true, ..Head::default() };
+    let shredded_at_source = Head { copy: Some(70), token: 10, shredded: true, ..Head::default() };
     assert_eq!(on_source.left(&p, &shredded_at_source, TARGET), Some(false));
 
     // Also on an ephemeral cell shredded while still owned by its source.
     let eph = plan(cell, Mode::Ephemeral { source_inc: 5, target_inc: TARGET });
-    let eph_shredded_at_source = Head {
-        copy: Some(70),
-        ephemeral_owner: Some(5),
-        shredded: true,
-        ..Head::default()
-    };
+    let eph_shredded_at_source =
+        Head { copy: Some(70), ephemeral_owner: Some(5), shredded: true, ..Head::default() };
     let elsewhere = Looked { copies: Vec::new(), whole: true, spent: false };
     assert_eq!(elsewhere.left(&eph, &eph_shredded_at_source, TARGET), Some(false));
 }
@@ -304,7 +299,8 @@ fn a_colliding_source_copy_tag_never_overrides_source_ownership() {
     for (p, owner) in [(&persistent, None), (&ephemeral, Some(SOURCE))] {
         let colliding = p.copy_of(70 << 32);
         assert!(p.is_copy(colliding));
-        let head = Head { copy: Some(colliding), ephemeral_owner: owner, token: 10, ..Head::default() };
+        let head =
+            Head { copy: Some(colliding), ephemeral_owner: owner, token: 10, ..Head::default() };
 
         // Unlisted disk on source: must stay `None` (`EIO`), never `Some(true)`.
         let blind = Looked { copies: Vec::new(), whole: false, spent: false };

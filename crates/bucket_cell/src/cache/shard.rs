@@ -342,7 +342,11 @@ impl Shard {
         superseded_by_peer: bool,
         peer_marked: bool,
     ) {
-        self.pending_forgets.lock().unwrap().insert(key.to_owned(), superseded_by_peer, peer_marked);
+        self.pending_forgets.lock().unwrap().insert(
+            key.to_owned(),
+            superseded_by_peer,
+            peer_marked,
+        );
     }
 
     /// Drops every currently indexed key on this shard and unlinks its file (queuing into
@@ -431,8 +435,7 @@ impl Shard {
                     }
                 }
             }
-            let mut guard =
-                CancelGuard { shard: self, key, by_peer, peer_marked, armed: true };
+            let mut guard = CancelGuard { shard: self, key, by_peer, peer_marked, armed: true };
             match self.files.remove_durably(key).await {
                 Err(err) => {
                     guard.armed = false;

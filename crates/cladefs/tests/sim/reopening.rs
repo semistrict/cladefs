@@ -323,7 +323,9 @@ impl ExecCtx {
         let compared = match served(|| state.daemon(h), SHADOW_WITHIN).await {
             Ok(daemon) => {
                 let shadow = Shadow { node: shadow.clone(), daemon, before, token: u64::from(h) };
-                shadow.compared(&held, &decided, &Disks::of(&root, &config), &unpolled_shred_ok).await
+                shadow
+                    .compared(&held, &decided, &Disks::of(&root, &config), &unpolled_shred_ok)
+                    .await
             }
             Err(err) => Err(format!("the shadow: {err}")),
         };
@@ -399,9 +401,7 @@ impl ExecCtx {
                 if self.healed {
                     c.shred_unsure && !c.shredded
                 } else {
-                    (c.shredded
-                        || c.shred_unsure
-                        || c.ending == Some(super::model::Ending::Shred))
+                    (c.shredded || c.shred_unsure || c.ending == Some(super::model::Ending::Shred))
                         && c.shredded_by != Some(h)
                 }
             })
