@@ -7,14 +7,16 @@ Behaviour an end-to-end test (a daemon, a control API, a mount) or a simulation 
 A unit test earns its place only by reaching what those can't reach, or reach only by luck: a pure function's edge cases, a parser's malformed inputs, an interleaving.
 A unit test restating its code (a map's insert and remove, a getter, a constant) is never written; one found is deleted, saying so in a `Weakens-tests:` line.
 
-## One simulator: the unified coverage-guided madsim world
+## Simulation: use both MadSim and Falsim
 
-The user's rule (2026-11-27, board 14493; unified 2026-12-20), FoundationDB's way: cladefs has one simulator, the unified coverage-guided MadSim world (`crates/cladefs/tests/sim/`, shared by `crates/cladefs/tests/madsim_fuzz.rs` and `crates/cladefs/tests/madsim.rs`, doc-24), which runs real `cladefsd` daemons under one seed with always-on LLVM SanCov + CmpLog + protocol `StateTrace` (`--config=madsim`; `local_cell::sim` has been retired and deleted).
+Use both simulators together because they cover complementary layers:
 
-- **Impossible to bypass:** Every distributed enum (`Fsync`, `FsyncLevel`, `Kind`, `CellKind`, `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`, `Decision`), daemon config section (`BucketConfig`, `DaemonConfig`, `DiskDefaultsConfig`, `DiskEntryConfig`, `MemoryConfig`, `PeersConfig`), and `bucket_cell::Rules` entry is exhaustively matched in `crates/cladefs/tests/sim/coverage_guards.rs` (`#[deny(clippy::wildcard_enum_match_arm)]`).
-  Every proto RPC in `cladefsd.proto` and `peer.proto` is inventoried in `crates/cladefs/tests/sim/rpc_inventory.rs` (checked in CI by `scripts/tests/test_sim_exhaustiveness.py` and `scripts/test-weakening.py`).
-  Request builders in `sim/rpc.rs` ban `..Default::default()` (`scripts/rust-rules.py`'s `sim-no-default-request`), and `sim_corpus_reaches_all_modes_and_buggify_sites` asserts at runtime that every active mode, config family, Peer WAL phase, and live SanCov edge coverage is hit.
-- A rare interleaving comes from a `BUGGIFY` site in production code (`bucket_cell::buggify`), never from a harness faking it; seeds and coverage-guided mutations cost compute, run in parallel, not a cheaper simulator.
+- **MadSim (`crates/cladefs/tests/sim/`, `--config=madsim`, shared by `crates/cladefs/tests/madsim_fuzz.rs` and `crates/cladefs/tests/madsim.rs`, doc-24):** Fast deterministic multi-host in-process simulation running real `cladefsd` daemons under one seed with always-on LLVM SanCov + CmpLog + protocol `StateTrace` (`local_cell::sim` has been retired and deleted).
+  - **Impossible to bypass:** Every distributed enum (`Fsync`, `FsyncLevel`, `Kind`, `CellKind`, `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`, `Decision`), daemon config section (`BucketConfig`, `DaemonConfig`, `DiskDefaultsConfig`, `DiskEntryConfig`, `MemoryConfig`, `PeersConfig`), and `bucket_cell::Rules` entry is exhaustively matched in `crates/cladefs/tests/sim/coverage_guards.rs` (`#[deny(clippy::wildcard_enum_match_arm)]`).
+    Every proto RPC in `cladefsd.proto` and `peer.proto` is inventoried in `crates/cladefs/tests/sim/rpc_inventory.rs` (checked in CI by `scripts/tests/test_sim_exhaustiveness.py` and `scripts/test-weakening.py`).
+    Request builders in `sim/rpc.rs` ban `..Default::default()` (`scripts/rust-rules.py`'s `sim-no-default-request`), and `sim_corpus_reaches_all_modes_and_buggify_sites` asserts at runtime that every active mode, config family, Peer WAL phase, and live SanCov edge coverage is hit.
+- **Falsim (`--config=falsim-x86_64`, `falsim-sancov-x86_64`, `//:falsim_bins`, `tools/falsim/`):** Full-VM deterministic record/replay exploration over a real Linux kernel (`userfaultfd`, `O_DIRECT`, `F_COMMIT_VQ`, VirtIO disk power-loss, and nested Firecracker `vm_crash`), catching kernel/syscall/VM-boundary bugs that in-process simulation cannot see.
+- A rare interleaving comes from a `BUGGIFY` site in production code (`bucket_cell::buggify`, `buggify::maybe_yield`, `buggify::probe`, `buggify_fault!`), never from a harness faking it; seeds and coverage-guided mutations cost compute and run in parallel.
 
 ## Testing and verification infrastructure
 

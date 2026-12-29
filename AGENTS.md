@@ -62,8 +62,7 @@ Every persistent on-disk and bucket format family is pinned by an append-only go
 ## Testing, verification, and bug-fix discipline
 
 - **No trivial unit tests:** Rely on end-to-end and simulation tests by default; write a unit test only for edge cases, parsers, or interleavings those miss.
-- **One simulator:** Use the unified coverage-guided MadSim world (`crates/cladefs/tests/sim/`, `--config=madsim`) with `BUGGIFY` sites in production code.
-  Exhaustive enum/config/RPC guards in `sim/coverage_guards.rs` and `sim/rpc_inventory.rs` are enforced by CI.
+- **Simulation (MadSim and Falsim):** Use both the unified coverage-guided MadSim world (`crates/cladefs/tests/sim/`, `--config=madsim`, with exhaustive enum/config/RPC guards in `sim/coverage_guards.rs` and `sim/rpc_inventory.rs`) and full-VM Falsim exploration (`--config=falsim-x86_64`, `//:falsim_bins`) with `BUGGIFY` sites in production code.
 - **New subsystems ship with the full verification stack** (`host_fs::Fs`, MadSim faults/drain, Shuttle, hostile edge `proptest`s, tight-cap density tests) in the same change.
 - **Never write a test around a bug:** File a task first, cite it in a comment, and explain any weakened check or newly added lint/rule suppression in a `Weakens-tests:` trailer in both commit and PR squash messages (`scripts/test-weakening.py`).
 - **Every bug exposes a blind spot and questions the structure:** Name why tests stayed green, add a test for the bug class, put the bug back and confirm the test fails, look around for the same blind spot, and check whether structure can make the class impossible.
