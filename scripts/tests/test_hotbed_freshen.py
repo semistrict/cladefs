@@ -137,6 +137,10 @@ done
                             "//:release_bins", "//vendor:firecracker",
                             "//guest/tests/guest-agent:guest-agent",
                         ])
+                        if os.uname().machine == "x86_64":
+                            expected.append([
+                                "build", "--config=falsim-sancov-x86_64", "//:falsim_bins",
+                            ])
                     if fail_on == grpc:
                         expected = expected[:1]
                     elif fail_on == "--config=madsim":
