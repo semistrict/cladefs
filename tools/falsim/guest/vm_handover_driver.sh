@@ -127,6 +127,30 @@ handover_cell() {
     return 1
 }
 
+# Drain and replace a host pod after migrating its VM off: removes the departing host from the
+# surviving host's peer list, sends SIGTERM with /tmp/pod-wipe-on-restart so cladefsd drains clean
+# and boots a fresh empty-disk pod incarnation, then restores the peer list.
+drain_and_replace_pod() {
+    _depart="$1"
+    _survivor="$2"
+    # Remove departing pod from survivor's peer list before terminating it.
+    agent_exec "$_survivor" 4000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers ${_survivor}:7000" >/dev/null 2>&1 || true
+    # Clean SIGTERM drain + disk wipe on departing pod.
+    _drain_out=$(agent_exec "$_depart" 8000 'touch /tmp/pod-wipe-on-restart; PID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); if [ -n "$PID" ]; then kill -TERM "$PID" 2>/dev/null || true; _i=0; while [ "$_i" -lt 100 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.05; _i=$((_i + 1)); done; if kill -0 "$PID" 2>/dev/null; then rm -f /tmp/pod-wipe-on-restart; echo "DRAIN_TIMEOUT"; exit 1; fi; fi; echo "DRAIN_OK"')
+    if printf '%s\n' "$_drain_out" | grep -q "DRAIN_TIMEOUT"; then
+        check_panics || return 1
+        echo "vm_handover: pod drain on $_depart timed out (likely partitioned); continuing" >&2
+        return 0
+    fi
+    check_panics || return 1
+    # Wait for fresh wiped-disk pod incarnation and re-add it to peers.
+    if wait_host_ready "$_depart"; then
+        agent_exec "$_survivor" 4000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers 10.0.0.2:7000 10.0.0.3:7000" >/dev/null 2>&1 || true
+        agent_exec "$_depart" 4000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers 10.0.0.2:7000 10.0.0.3:7000" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 wait_host_ready 10.0.0.2 || { report_fail "vm_handover_host_a_unready" "host-a unready"; exit 1; }
 wait_host_ready 10.0.0.3 || { report_fail "vm_handover_host_b_unready" "host-b unready"; exit 1; }
 
@@ -175,9 +199,11 @@ while [ "$_r" -le "$VM_ROUNDS" ]; do
     MAY_LOSE=$(printf '%s\n' "$_line" | sed -n 's/.*disk_failed=\([0-9][0-9]*\).*/\1/p')
 
     if handover_cell "$OWNER" "$OTHER" "$CELL"; then
-        _tmp="$OWNER"
+        _old_owner="$OWNER"
         OWNER="$OTHER"
-        OTHER="$_tmp"
+        OTHER="$_old_owner"
+        # Exercise Kubernetes-style pod termination + wiped-disk replacement on the evacuated host.
+        drain_and_replace_pod "$_old_owner" "$OWNER" || exit 1
     else
         # If nemesis kept the cluster partitioned across all retries, keep verifying on current owner.
         echo "vm_handover: round $_r handover skipped after retries (partitioned); continuing on $OWNER" >&2

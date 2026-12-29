@@ -713,6 +713,13 @@ mod linux_main {
         }
     }
 
+    fn parse_fsync_level(req: &Value) -> i32 {
+        match req_str(req, "fsync").unwrap_or("ordered") {
+            "wal" => proto::FsyncLevel::Wal as i32,
+            _ => proto::FsyncLevel::Ordered as i32,
+        }
+    }
+
     // =========================================================================
     // AGENT subcommand
     // =========================================================================
@@ -1034,6 +1041,10 @@ mod linux_main {
             "CancelMidRpc" => op_cancel_mid_rpc(state, req).await,
             "SetDiskGovernance" => op_set_disk_governance(state, req).await,
             "StreamAbuse" => op_stream_abuse(state, req).await,
+            "SetScopedPeers" => op_set_scoped_peers(state, req).await,
+            "DecommissionHost" => op_decommission_host(state, req).await,
+            "GetIncarnation" => op_get_incarnation(state).await,
+            "DrainHost" => op_drain_host(state, req).await,
             other => transient_reply(format!("unknown op {other:?}")),
         }
     }
@@ -1082,7 +1093,8 @@ mod linux_main {
         let token = req_opt_u64(req, "token");
         let via_vms = req_bool(req, "via_vms", false);
 
-        if via_vms && cell == 0 {
+        let fsync = parse_fsync_level(req);
+        if via_vms && cell == 0 && fsync == proto::FsyncLevel::Ordered as i32 {
             let vms_sock = state.vms_sock.clone();
             let opened = tokio::task::spawn_blocking(move || {
                 let conn = DaemonConnection::connect(&vms_sock)?;
@@ -1133,7 +1145,7 @@ mod linux_main {
             tenant,
             cell,
             kind: parse_cell_kind(kind_str),
-            fsync: proto::FsyncLevel::Ordered as i32,
+            fsync,
             upload_interval_ms: None,
             ephemeral,
             force_drop_wal: false,
@@ -1245,7 +1257,7 @@ mod linux_main {
             tenant,
             cell,
             kind: parse_cell_kind(kind_str),
-            fsync: proto::FsyncLevel::Ordered as i32,
+            fsync: parse_fsync_level(req),
             upload_interval_ms: None,
             ephemeral: false,
             force_drop_wal: false,
@@ -1385,7 +1397,7 @@ mod linux_main {
             warm,
             token: None,
             capacity: None,
-            fsync: 0,
+            fsync: if req_str(req, "fsync").is_some() { parse_fsync_level(req) } else { 0 },
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.fork_cell(grpc_req)).await {
             Ok(Ok(resp)) => {
@@ -2271,15 +2283,30 @@ mod linux_main {
                     Ok(json!({ "ok": true, "phase": phase, "incarnation": incarnation }))
                 }
                 ("plan", _) => {
-                    let source = cell_move::incarnation(client).await?.into_inner();
                     let peer = req_str(req, "peer").unwrap_or_default();
                     let moved = cladefs::CellId { tenant, id: cell };
-                    let target = req_u64(req, "incarnation", 0);
-                    let moving = CellMove::new(moved, (source, peer), target);
+                    let source_token = req_u64(req, "source_token", 0);
+                    let target_token = req_u64(req, "target_token", 0);
+                    let moving = if source_token != 0 && target_token != 0 {
+                        CellMove::new_persistent(moved, peer, source_token, target_token)
+                    } else {
+                        let source = cell_move::incarnation(client).await?.into_inner();
+                        let target = req_u64(req, "incarnation", 0);
+                        CellMove::new(moved, (source, peer), target)
+                    };
                     moving.allow(client).await?;
                     Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
                 }
                 ("pre-copy", Some(moving)) => moving.pre_copy(client, 2).await.map(|_| done),
+                ("quiesce", Some(mut moving)) => {
+                    // Quiesce while open if live; if already closed (ENOENT), leave committed=0.
+                    match moving.quiesce(client).await {
+                        Ok(_) => {}
+                        Err(status) if control::errno(&status) == Some(Errno::ENOENT) => {}
+                        Err(status) => return Err(status),
+                    }
+                    Ok(json!({ "ok": true, "phase": phase, "move": moving.to_hex() }))
+                }
                 ("start", Some(mut moving)) => {
                     // Whether it was open: closed now either way; no error.
                     let _ = state.close_cell_now((tenant, cell)).await;
@@ -5728,6 +5755,206 @@ mod linux_main {
         }
     }
 
+    async fn op_set_scoped_peers(state: &AgentState, req: &Value) -> Value {
+        let mut client = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+        let peers: Vec<proto::PeerEndpoint> = req
+            .get("peers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let address = item.get("address").and_then(Value::as_str)?.to_owned();
+                        let zone =
+                            item.get("zone").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        let site = item.get("site").and_then(Value::as_str).map(str::to_owned);
+                        Some(proto::PeerEndpoint { address, site, zone })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = peers.len();
+        match tokio::time::timeout(
+            DEFAULT_RPC_TIMEOUT,
+            client.set_scoped_peers(proto::SetScopedPeersRequest { peers }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => json!({ "ok": true, "peers": count }),
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                classify_tonic_status("SetScopedPeers", &status)
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.invalidate_control().await;
+                transient_reply("SetScopedPeers timeout")
+            }
+        }
+    }
+
+    async fn op_decommission_host(state: &AgentState, req: &Value) -> Value {
+        let incarnation = req_u64(req, "incarnation", 0);
+        if incarnation == 0 {
+            return transient_reply("DecommissionHost requires non-zero incarnation");
+        }
+        let none_ok = req_bool(req, "none_ok", true);
+        let mut client = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+        match tokio::time::timeout(
+            DEFAULT_RPC_TIMEOUT,
+            client.decommission_host(proto::DecommissionHostRequest { incarnation, none_ok }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => json!({ "ok": true, "incarnation": incarnation }),
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                classify_tonic_status("DecommissionHost", &status)
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.invalidate_control().await;
+                transient_reply("DecommissionHost timeout")
+            }
+        }
+    }
+
+    async fn op_get_incarnation(state: &AgentState) -> Value {
+        let mut client = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+        match tokio::time::timeout(
+            DEFAULT_RPC_TIMEOUT,
+            client.get_stats(proto::GetStatsRequest {
+                wait_ms: 0,
+                leave_out_histograms: true,
+                leave_out_guests: true,
+                leave_out_vms: true,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                let r = resp.into_inner();
+                json!({
+                    "ok": true,
+                    "incarnation": r.incarnation,
+                })
+            }
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                classify_tonic_status("GetIncarnation", &status)
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.invalidate_control().await;
+                transient_reply("GetIncarnation timeout")
+            }
+        }
+    }
+
+    async fn op_drain_host(state: &AgentState, req: &Value) -> Value {
+        let wipe_disk = req_bool(req, "wipe_disk", true);
+        let timeout_ms = req_u64(req, "timeout_ms", 6000).clamp(500, 30_000);
+
+        // Close all agent-held CellClient connections before SIGTERM (simulating VMs already
+        // migrated/stopped by sandbox-host).
+        let closed = state.close_all_cells().await;
+
+        let mut drained_incarnation = 0u64;
+        if let Ok(mut client) = state.control_client().await
+            && let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(800),
+                client.get_stats(proto::GetStatsRequest {
+                    wait_ms: 0,
+                    leave_out_histograms: true,
+                    leave_out_guests: true,
+                    leave_out_vms: true,
+                }),
+            )
+            .await
+        {
+            drained_incarnation = resp.into_inner().incarnation;
+        }
+        state.invalidate_control().await;
+
+        let pid_path = Path::new("/run/cladefsd/cladefsd.pid");
+        let Ok(pid_str) = std::fs::read_to_string(pid_path) else {
+            return transient_reply("DrainHost: cladefsd.pid absent");
+        };
+        let Ok(pid) = pid_str.trim().parse::<i32>() else {
+            return transient_reply(format!("DrainHost: invalid pid {pid_str:?}"));
+        };
+        if pid <= 1 {
+            return transient_reply(format!("DrainHost: refusing pid {pid}"));
+        }
+
+        let wipe_marker = Path::new("/tmp/pod-wipe-on-restart");
+        if wipe_disk {
+            if let Err(e) = std::fs::write(wipe_marker, b"1\n") {
+                return transient_reply(format!("DrainHost: writing wipe marker: {e}"));
+            }
+        }
+
+        // SAFETY: `pid` was parsed as a positive process ID (> 1) from `/run/cladefsd/cladefsd.pid`.
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if rc != 0 {
+            // Marker cleanup on failed signal: best-effort, harmless if already absent.
+            let _ = std::fs::remove_file(wipe_marker);
+            return transient_reply(format!(
+                "DrainHost: kill({pid}, SIGTERM) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Some(panic_line) = state.check_panic().await {
+                return fatal_reply("cladefsd_panic", panic_line);
+            }
+            // SAFETY: signal 0 only checks process existence without delivering a signal.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        if let Some(panic_line) = state.check_panic().await {
+            return fatal_reply("cladefsd_panic", panic_line);
+        }
+        if !exited {
+            // Marker cleanup when drain timed out under partition/load so a later clean restart
+            // does not unexpectedly wipe the disk.
+            let _ = std::fs::remove_file(wipe_marker);
+            return transient_reply(format!(
+                "DrainHost: pid {pid} still alive after {timeout_ms}ms"
+            ));
+        }
+
+        json!({
+            "ok": true,
+            "pid": pid,
+            "closed_cells": closed,
+            "drained_incarnation": drained_incarnation,
+            "wiped": wipe_disk,
+        })
+    }
+
     // =========================================================================
     // ORCHESTRATE subcommand
     // =========================================================================
@@ -5741,6 +5968,7 @@ mod linux_main {
         FullChaos,
         PressureReclaimGc,
         OnlineSweep,
+        K8sRollingChurn,
     }
 
     impl Suite {
@@ -5753,8 +5981,9 @@ mod linux_main {
                 "full_chaos" | "mixed" => Self::FullChaos,
                 "pressure_reclaim_gc" => Self::PressureReclaimGc,
                 "online_sweep" => Self::OnlineSweep,
+                "k8s_rolling_churn" => Self::K8sRollingChurn,
                 other => bail!(
-                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|online_sweep|mixed)"
+                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|online_sweep|k8s_rolling_churn|mixed)"
                 ),
             };
             Ok((suite, s.to_owned()))
@@ -5762,8 +5991,9 @@ mod linux_main {
     }
 
     struct OrchestrateConfig {
-        hosts: [String; 2],
-        peer_addrs: [String; 2],
+        hosts: Vec<String>,
+        peer_addrs: Vec<String>,
+        zones: Vec<String>,
         suite: Suite,
         suite_name: String,
         workers: usize,
@@ -5776,12 +6006,49 @@ mod linux_main {
         format!("{ip}:7000")
     }
 
+    fn default_zone_name(idx: usize) -> String {
+        let letter = char::from(b'a' + (idx % 26) as u8);
+        format!("zone-{letter}")
+    }
+
+    fn pick_other_host(rng: &mut ChaosRng, num_hosts: usize, exclude: usize) -> usize {
+        if num_hosts <= 1 {
+            return 0;
+        }
+        let step = 1 + rng.range(num_hosts - 1);
+        (exclude + step) % num_hosts
+    }
+
+    fn pick_active_host(rng: &mut ChaosRng, draining: &[bool]) -> usize {
+        let active: Vec<usize> =
+            draining.iter().enumerate().filter_map(|(i, &d)| (!d).then_some(i)).collect();
+        if active.is_empty() {
+            rng.range(draining.len().max(1))
+        } else {
+            active[rng.range(active.len())]
+        }
+    }
+
+    fn pick_other_active_host(rng: &mut ChaosRng, draining: &[bool], exclude: usize) -> usize {
+        let active: Vec<usize> = draining
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (!d && i != exclude).then_some(i))
+            .collect();
+        if active.is_empty() {
+            pick_other_host(rng, draining.len(), exclude)
+        } else {
+            active[rng.range(active.len())]
+        }
+    }
+
     fn parse_orchestrate_args(args: &[String]) -> Result<OrchestrateConfig> {
         let mut positional = Vec::new();
         let mut suite_str = "full_chaos".to_owned();
         let mut workers: usize = 6;
         let mut budget_ms: u64 = 3000;
         let mut model_out = PathBuf::from("/tmp/chaos-model.json");
+        let mut zones_arg: Option<String> = None;
 
         let mut i = 0;
         while i < args.len() {
@@ -5818,6 +6085,12 @@ mod linux_main {
             } else if arg == "--model-out" {
                 model_out = PathBuf::from(args.get(i + 1).context("--model-out requires PATH")?);
                 i += 2;
+            } else if let Some(val) = arg.strip_prefix("--zones=") {
+                zones_arg = Some(val.to_owned());
+                i += 1;
+            } else if arg == "--zones" {
+                zones_arg = Some(args.get(i + 1).context("--zones requires LIST")?.clone());
+                i += 2;
             } else if arg.starts_with('-') {
                 bail!("unknown orchestrate flag {arg:?}\n{}", usage());
             } else {
@@ -5827,15 +6100,25 @@ mod linux_main {
         }
         ensure!(
             positional.len() >= 2,
-            "orchestrate requires <host_addr_1> <host_addr_2>\n{}",
+            "orchestrate requires at least <host_addr_1> <host_addr_2> [host_addr_3 ...]\n{}",
             usage()
         );
-        let hosts = [positional[0].clone(), positional[1].clone()];
-        let peer_addrs = [derive_peer_addr(&hosts[0]), derive_peer_addr(&hosts[1])];
+        let hosts = positional;
+        let peer_addrs: Vec<String> = hosts.iter().map(|h| derive_peer_addr(h)).collect();
+        let explicit_zones: Vec<String> = zones_arg
+            .as_deref()
+            .map(|raw| {
+                raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()
+            })
+            .unwrap_or_default();
+        let zones: Vec<String> = (0..hosts.len())
+            .map(|idx| explicit_zones.get(idx).cloned().unwrap_or_else(|| default_zone_name(idx)))
+            .collect();
         let (suite, suite_name) = Suite::parse(&suite_str)?;
         Ok(OrchestrateConfig {
             hosts,
             peer_addrs,
+            zones,
             suite,
             suite_name,
             workers: workers.clamp(1, 32),
@@ -5949,9 +6232,11 @@ mod linux_main {
         cladefs_id: Option<(u64, u64)>,
         kind: String,
         mode: CellMode,
+        fsync_wal: bool,
         deleted: bool,
         expected_min_size: u64,
         expected_min_commits: u64,
+        last_wal_commits: u64,
         bucket: String,
         owner_host_idx: usize,
         owner_gen: u64,
@@ -5974,46 +6259,73 @@ mod linux_main {
 
     struct SharedModel {
         suite: String,
-        hosts: [String; 2],
-        host_buckets: [String; 2],
+        hosts: Vec<String>,
+        host_buckets: Vec<String>,
+        host_draining: Vec<bool>,
         cells: Vec<TrackedCell>,
         ephemerals: Vec<EphemeralCell>,
         next_token: u64,
     }
 
     impl SharedModel {
-        fn new(suite: Suite, suite_name: String, hosts: [String; 2]) -> Self {
-            let modes: Vec<CellMode> = match suite {
-                Suite::DiscardResize => vec![CellMode::Fdisk, CellMode::Fdisk, CellMode::Fdisk],
-                Suite::MultiVmDensity => vec![CellMode::Fdisk; 6],
-                Suite::FullChaos => vec![CellMode::Extent, CellMode::Extent, CellMode::Fdisk],
-                Suite::PressureReclaimGc => vec![
-                    CellMode::Extent,
-                    CellMode::Extent,
-                    CellMode::Extent,
-                    CellMode::Fdisk,
-                    CellMode::Fdisk,
+        fn new(suite: Suite, suite_name: String, hosts: Vec<String>) -> Self {
+            let num_hosts = hosts.len().max(1);
+            let specs: Vec<(CellMode, bool)> = match suite {
+                Suite::DiscardResize => vec![
+                    (CellMode::Fdisk, false),
+                    (CellMode::Fdisk, false),
+                    (CellMode::Fdisk, false),
                 ],
-                Suite::OnlineSweep => {
-                    vec![CellMode::Extent, CellMode::Extent, CellMode::Extent, CellMode::Fdisk]
-                }
-                Suite::ConcurrentControl | Suite::SamePathCrash => {
-                    vec![CellMode::Extent, CellMode::Extent, CellMode::Extent]
-                }
+                Suite::MultiVmDensity => vec![(CellMode::Fdisk, false); 6],
+                Suite::FullChaos => vec![
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                    (CellMode::Fdisk, false),
+                ],
+                Suite::PressureReclaimGc => vec![
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                    (CellMode::Fdisk, false),
+                    (CellMode::Fdisk, false),
+                ],
+                Suite::OnlineSweep => vec![
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                    (CellMode::Fdisk, false),
+                ],
+                Suite::K8sRollingChurn => vec![
+                    (CellMode::Extent, true),
+                    (CellMode::Extent, true),
+                    (CellMode::Extent, true),
+                    (CellMode::Fdisk, true),
+                    (CellMode::Extent, false),
+                ],
+                Suite::ConcurrentControl | Suite::SamePathCrash => vec![
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                    (CellMode::Extent, false),
+                ],
             };
-            let cells = modes
+            // In k8s_rolling_churn, seed initial cells on hosts 0..2 before scaling up host-c.
+            let seed_hosts =
+                if suite == Suite::K8sRollingChurn { 2.min(num_hosts) } else { num_hosts };
+            let cells = specs
                 .into_iter()
                 .enumerate()
-                .map(|(idx, mode)| TrackedCell {
+                .map(|(idx, (mode, fsync_wal))| TrackedCell {
                     logical_id: format!("cell-{idx}"),
                     cladefs_id: None,
                     kind: "disk".to_owned(),
                     mode,
+                    fsync_wal,
                     deleted: false,
                     expected_min_size: 0,
                     expected_min_commits: 0,
+                    last_wal_commits: 0,
                     bucket: "cladefs".to_owned(),
-                    owner_host_idx: idx % 2,
+                    owner_host_idx: idx % seed_hosts,
                     owner_gen: 1,
                     token: 2 + idx as u64,
                     versions: Vec::new(),
@@ -6025,8 +6337,9 @@ mod linux_main {
                 .collect();
             Self {
                 suite: suite_name,
+                host_buckets: vec!["cladefs".to_owned(); num_hosts],
+                host_draining: vec![false; num_hosts],
                 hosts,
-                host_buckets: ["cladefs".to_owned(), "cladefs".to_owned()],
                 cells,
                 ephemerals: Vec::new(),
                 next_token: 10,
@@ -6073,7 +6386,7 @@ mod linux_main {
         probes: Arc<Probes>,
         fatal_flag: Arc<AtomicBool>,
         fatal_msg: Arc<Mutex<Option<String>>>,
-        density_burst_locks: [Arc<Mutex<()>>; 2],
+        density_burst_locks: Vec<Arc<Mutex<()>>>,
         deadline: Instant,
     }
 
@@ -6091,15 +6404,18 @@ mod linux_main {
         }
     }
 
-    /// Persistent TCP JSON-lines client per worker to both host agents.
+    /// Persistent TCP JSON-lines client per worker to all host agents.
     struct AgentClients {
-        hosts: [String; 2],
-        conns: [Option<(TcpStream, Vec<u8>)>; 2],
+        hosts: Vec<String>,
+        conns: Vec<Option<(TcpStream, Vec<u8>)>>,
     }
 
     impl AgentClients {
-        fn new(hosts: [String; 2]) -> Self {
-            Self { hosts, conns: [None, None] }
+        fn new(hosts: Vec<String>) -> Self {
+            let n = hosts.len();
+            let mut conns = Vec::with_capacity(n);
+            conns.resize_with(n, || None);
+            Self { hosts, conns }
         }
 
         async fn call(
@@ -6173,18 +6489,21 @@ mod linux_main {
         let fatal_flag = Arc::new(AtomicBool::new(false));
         let fatal_msg = Arc::new(Mutex::new(None));
 
-        // 1. Wait for host agents to report Health == ok (prefer both up, require at least one).
+        // 1. Wait for host agents to report Health == ok (prefer all up, require at least one).
+        let num_hosts = cfg.hosts.len();
         let mut boot_clients = AgentClients::new(cfg.hosts.clone());
-        let mut ready = [false; 2];
+        let mut ready = vec![false; num_hosts];
         let boot_deadline = Instant::now() + Duration::from_secs(20);
         let mut first_ready_at: Option<Instant> = None;
+        let density_burst_locks: Vec<Arc<Mutex<()>>> =
+            (0..num_hosts).map(|_| Arc::new(Mutex::new(()))).collect();
         let tmp_ctx = Arc::new(OrchestrateCtx {
             cfg,
             model,
             probes,
             fatal_flag,
             fatal_msg,
-            density_burst_locks: [Arc::new(Mutex::new(())), Arc::new(Mutex::new(()))],
+            density_burst_locks,
             deadline: Instant::now() + Duration::from_secs(3600),
         });
 
@@ -6198,21 +6517,21 @@ mod linux_main {
                     .unwrap_or_else(|| "fatal error during boot".into());
                 bail!("{msg}");
             }
-            for h in 0..2 {
+            for (h, is_ready) in ready.iter_mut().enumerate() {
                 if let Some(resp) = boot_clients
                     .call(&tmp_ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
                     .await
                 {
-                    ready[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                    *is_ready = resp.get("ok").and_then(Value::as_bool) == Some(true);
                     if let Some(b) = req_str(&resp, "bucket") {
                         tmp_ctx.model.lock().await.host_buckets[h] = b.to_owned();
                     }
                 }
             }
-            if ready[0] && ready[1] {
+            if ready.iter().all(|&r| r) {
                 break;
             }
-            if ready[0] || ready[1] {
+            if ready.iter().any(|&r| r) {
                 let since = *first_ready_at.get_or_insert_with(Instant::now);
                 if since.elapsed() >= Duration::from_millis(1200) {
                     break;
@@ -6221,20 +6540,28 @@ mod linux_main {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         ensure!(
-            ready[0] || ready[1],
-            "neither chaos agent became healthy ({:?})",
+            ready.iter().any(|&r| r),
+            "no chaos agent became healthy ({:?})",
             tmp_ctx.cfg.hosts
         );
         bucket_cell::buggify::probe("cluster_ready");
         // Short pause so Falsim warm_ms snapshot lands cleanly before per-branch urandom seeding.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // 2. Seed initial shared working set (cell-0, cell-1, cell-2) so all workers collide
-        // immediately, BEFORE starting the concurrent chaos budget timer so seeding cannot eat
-        // into the worker window (review #2036 #7958).
-        seed_initial_cells(&tmp_ctx, &mut boot_clients, ready).await;
+        // 2. Seed initial shared working set so all workers collide immediately, BEFORE starting
+        // the concurrent chaos budget timer so seeding cannot eat into the worker window.
+        if tmp_ctx.cfg.suite == Suite::K8sRollingChurn {
+            init_k8s_rolling_churn_peers(&tmp_ctx, &mut boot_clients, &ready, false).await;
+        }
+        seed_initial_cells(&tmp_ctx, &mut boot_clients, &ready).await;
+        if tmp_ctx.cfg.suite == Suite::K8sRollingChurn {
+            // Establish active cross-host Peer WAL streams and live ephemeral forks on hosts 0..2
+            // before dynamically scaling up host-c into the live peer set.
+            seed_k8s_rolling_churn_live_state(&tmp_ctx, &mut boot_clients, &ready).await;
+            init_k8s_rolling_churn_peers(&tmp_ctx, &mut boot_clients, &ready, true).await;
+        }
         if tmp_ctx.cfg.suite == Suite::OnlineSweep {
-            seed_online_sweep_v14_state(&tmp_ctx, &mut boot_clients, ready).await;
+            seed_online_sweep_v14_state(&tmp_ctx, &mut boot_clients, &ready).await;
         }
         if tmp_ctx.fatal_flag.load(Ordering::Acquire) {
             let msg =
@@ -6247,6 +6574,7 @@ mod linux_main {
             cfg: OrchestrateConfig {
                 hosts: tmp_ctx.cfg.hosts.clone(),
                 peer_addrs: tmp_ctx.cfg.peer_addrs.clone(),
+                zones: tmp_ctx.cfg.zones.clone(),
                 suite: tmp_ctx.cfg.suite,
                 suite_name: tmp_ctx.cfg.suite_name.clone(),
                 workers: tmp_ctx.cfg.workers,
@@ -6257,15 +6585,12 @@ mod linux_main {
             probes: Arc::clone(&tmp_ctx.probes),
             fatal_flag: Arc::clone(&tmp_ctx.fatal_flag),
             fatal_msg: Arc::clone(&tmp_ctx.fatal_msg),
-            density_burst_locks: [
-                Arc::clone(&tmp_ctx.density_burst_locks[0]),
-                Arc::clone(&tmp_ctx.density_burst_locks[1]),
-            ],
+            density_burst_locks: tmp_ctx.density_burst_locks.iter().map(Arc::clone).collect(),
             deadline: Instant::now() + Duration::from_millis(budget_ms),
         });
 
         // 3. Spawn `--workers` concurrent async worker tasks hammering the shared working set!
-        let mut handles = Vec::with_capacity(ctx.cfg.workers + 1);
+        let mut handles = Vec::with_capacity(ctx.cfg.workers + 2);
         for worker_id in 0..ctx.cfg.workers {
             let w_ctx = Arc::clone(&ctx);
             handles.push(tokio::spawn(async move {
@@ -6276,6 +6601,12 @@ mod linux_main {
             let s_ctx = Arc::clone(&ctx);
             handles.push(tokio::spawn(async move {
                 online_sweep_loop(s_ctx).await;
+            }));
+        }
+        if ctx.cfg.suite == Suite::K8sRollingChurn {
+            let k_ctx = Arc::clone(&ctx);
+            handles.push(tokio::spawn(async move {
+                k8s_rolling_churn_loop(k_ctx).await;
             }));
         }
         for h in handles {
@@ -6291,6 +6622,9 @@ mod linux_main {
         }
 
         // 4. Final quiescent health + integrity verification pass on all live shared cells.
+        if ctx.cfg.suite == Suite::K8sRollingChurn {
+            finish_k8s_rolling_churn(&ctx, &mut boot_clients).await;
+        }
         final_verification_pass(&ctx, &mut boot_clients).await;
         if ctx.cfg.suite == Suite::OnlineSweep && !ctx.fatal_flag.load(Ordering::Acquire) {
             finish_online_sweep_and_reverify(&ctx, &mut boot_clients).await;
@@ -6345,21 +6679,18 @@ mod linux_main {
         Ok(())
     }
 
-    async fn seed_initial_cells(
-        ctx: &OrchestrateCtx,
-        clients: &mut AgentClients,
-        ready: [bool; 2],
-    ) {
+    async fn seed_initial_cells(ctx: &OrchestrateCtx, clients: &mut AgentClients, ready: &[bool]) {
         let count = ctx.model.lock().await.cells.len();
         for idx in 0..count {
-            let (mode, preferred) = {
+            let (mode, fsync_wal, preferred, token) = {
                 let m = ctx.model.lock().await;
-                (m.cells[idx].mode, m.cells[idx].owner_host_idx)
+                let c = &m.cells[idx];
+                (c.mode, c.fsync_wal, c.owner_host_idx, c.token)
             };
-            let host_idx = if ready[preferred] {
+            let host_idx = if ready.get(preferred).copied().unwrap_or(false) {
                 preferred
-            } else if ready[1 - preferred] {
-                1 - preferred
+            } else if let Some(alt) = ready.iter().position(|&r| r) {
+                alt
             } else {
                 continue;
             };
@@ -6370,9 +6701,11 @@ mod linux_main {
             let req = json!({
                 "op": "CreateCell",
                 "capacity": cap,
+                "token": token,
                 "tenant": 0,
                 "cell": 0,
                 "kind": "disk",
+                "fsync": if fsync_wal { "wal" } else { "ordered" },
                 "ephemeral": false,
             });
             if let Some(resp) = clients.call(ctx, host_idx, &req, Duration::from_secs(2)).await
@@ -6391,6 +6724,7 @@ mod linux_main {
                     c.deleted = false;
                     c.expected_min_size = cap;
                     c.expected_min_commits = 0;
+                    c.last_wal_commits = 0;
                 }
             }
         }
@@ -6429,6 +6763,9 @@ mod linux_main {
                 Suite::OnlineSweep => {
                     step_online_sweep(&ctx, &mut clients, &mut rng).await;
                 }
+                Suite::K8sRollingChurn => {
+                    step_k8s_rolling_churn(&ctx, &mut clients, &mut rng).await;
+                }
             }
             ctx.probes.inc_ops();
         }
@@ -6444,14 +6781,16 @@ mod linux_main {
         rng: &mut ChaosRng,
         slot_idx: usize,
     ) -> Option<TrackedCell> {
-        let snap = {
-            let m = ctx.model.lock().await;
-            m.cells[slot_idx].clone()
+        let (snap, host_idx, tok) = {
+            let mut m = ctx.model.lock().await;
+            let snap = m.cells[slot_idx].clone();
+            if snap.cladefs_id.is_some() && !snap.deleted {
+                return Some(snap);
+            }
+            let host_idx = pick_active_host(rng, &m.host_draining);
+            let tok = m.alloc_token();
+            (snap, host_idx, tok)
         };
-        if snap.cladefs_id.is_some() && !snap.deleted {
-            return Some(snap);
-        }
-        let host_idx = rng.range(2);
         let cap = match snap.mode {
             CellMode::Extent => DEFAULT_CELL_CAPACITY,
             CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
@@ -6459,11 +6798,13 @@ mod linux_main {
         let req = json!({
             "op": "CreateCell",
             "capacity": cap,
+            "token": tok,
             "tenant": 0,
             "cell": 0,
             "kind": "disk",
+            "fsync": if snap.fsync_wal { "wal" } else { "ordered" },
             "ephemeral": false,
-            "via_vms": snap.mode == CellMode::Extent && rng.chance(25),
+            "via_vms": !snap.fsync_wal && snap.mode == CellMode::Extent && rng.chance(25),
         });
         let resp = clients.call(ctx, host_idx, &req, Duration::from_secs(2)).await?;
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -6472,7 +6813,6 @@ mod linux_main {
             let resp_bucket = req_str(&resp, "bucket").map(str::to_owned);
             if cell != 0 {
                 let mut m = ctx.model.lock().await;
-                let tok = m.alloc_token();
                 let bucket = resp_bucket.unwrap_or_else(|| m.host_buckets[host_idx].clone());
                 let c = &mut m.cells[slot_idx];
                 if c.cladefs_id.is_none() || c.deleted {
@@ -6484,6 +6824,7 @@ mod linux_main {
                     c.token = tok;
                     c.expected_min_size = cap;
                     c.expected_min_commits = 0;
+                    c.last_wal_commits = 0;
                     c.versions.clear();
                     c.last_fdisk_seed = 0;
                     c.last_fdisk_tail = None;
@@ -6515,14 +6856,15 @@ mod linux_main {
         let Some((tenant, cell)) = slot.cladefs_id else {
             return;
         };
-        let uploaded = force_uploaded || rng.chance(65);
+        let uploaded =
+            force_uploaded || if slot.fsync_wal { rng.chance(30) } else { rng.chance(65) };
         let count = 1 + (rng.next_u64() % 4);
         // Mostly small commits, and at times one of 5..=8 blocks (20..=32 KiB).
         let blocks =
             if rng.chance(25) { 5 + (rng.next_u64() % 4) } else { 1 + (rng.next_u64() % 3) };
         let seed = rng.next_u64().max(1);
         let free_old = rng.chance(30);
-        let keep_open = rng.chance(75);
+        let keep_open = if slot.fsync_wal { rng.chance(95) } else { rng.chance(75) };
         let req = json!({
             "op": "CommitExtents",
             "tenant": tenant,
@@ -6545,8 +6887,13 @@ mod linux_main {
             ctx.probes.add_commits(committed_now);
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && did_upload {
-                c.expected_min_commits = c.expected_min_commits.max(commits);
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                if did_upload {
+                    c.expected_min_commits = c.expected_min_commits.max(commits);
+                }
+                if c.fsync_wal && commits > 0 {
+                    c.last_wal_commits = c.last_wal_commits.max(commits);
+                }
             }
         }
     }
@@ -6729,7 +7076,7 @@ mod linux_main {
         };
 
         // Fire WarmVersion + ShrinkMemory race across hosts!
-        let target_host = rng.range(2);
+        let target_host = rng.range(ctx.cfg.hosts.len());
         let warm_req = json!({
             "op": "WarmVersion",
             "tenant": tenant,
@@ -6836,7 +7183,8 @@ mod linux_main {
         let target_host = if allow_same_host_reattach && rng.chance(45) {
             slot.owner_host_idx
         } else {
-            1 - slot.owner_host_idx
+            let draining = ctx.model.lock().await.host_draining.clone();
+            pick_other_active_host(rng, &draining, slot.owner_host_idx)
         };
 
         if target_host == slot.owner_host_idx && rng.chance(40) {
@@ -6883,6 +7231,7 @@ mod linux_main {
             "capacity": cap,
             "token": new_tok,
             "kind": "disk",
+            "fsync": if slot.fsync_wal { "wal" } else { "ordered" },
             "drop_first": drop_first,
             "place_after": rng.chance(40),
         });
@@ -6949,7 +7298,12 @@ mod linux_main {
             } else {
                 (0, false)
             };
-            let host_idx = if version != 0 { rng.range(2) } else { slot.owner_host_idx };
+            let host_idx = if version != 0 {
+                let draining = ctx.model.lock().await.host_draining.clone();
+                pick_active_host(rng, &draining)
+            } else {
+                slot.owner_host_idx
+            };
             let req = json!({
                 "op": "ForkCell",
                 "tenant": tenant,
@@ -7069,7 +7423,8 @@ mod linux_main {
                     }
                 }
                 None => {
-                    let dst = 1 - src;
+                    let draining = ctx.model.lock().await.host_draining.clone();
+                    let dst = pick_other_active_host(rng, &draining, src);
                     let Some(plan) = move_begun(ctx, clients, (src, dst), &eph).await else {
                         return;
                     };
@@ -7241,8 +7596,9 @@ mod linux_main {
         } else {
             target_rpc
         };
-        let host_idx = rng.range(2);
-        let peer = ctx.cfg.peer_addrs[1 - host_idx].clone();
+        let host_idx = rng.range(ctx.cfg.hosts.len());
+        let peer_idx = pick_other_host(rng, ctx.cfg.hosts.len(), host_idx);
+        let peer = ctx.cfg.peer_addrs[peer_idx].clone();
         let delay_ms = rng.next_u64() % 16;
         let close_socket = rng.chance(50);
         let version = slot.versions.last().copied().unwrap_or(1);
@@ -7295,15 +7651,20 @@ mod linux_main {
                     Duration::from_secs(2),
                 )
                 .await;
-            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
-            let _ = clients
-                .call(
-                    ctx,
-                    1 - prev.owner_host_idx,
-                    &json!({ "op": "DeleteCell", "tenant": tenant, "cell": cell, "close_first": true, "drop_only": true }),
-                    Duration::from_secs(2),
-                )
-                .await;
+            for h in 0..ctx.cfg.hosts.len() {
+                if h == prev.owner_host_idx {
+                    continue;
+                }
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
+                let _ = clients
+                    .call(
+                        ctx,
+                        h,
+                        &json!({ "op": "DeleteCell", "tenant": tenant, "cell": cell, "close_first": true, "drop_only": true }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
         }
         // Created or not: the slot is tried again at its next step.
         let _ = ensure_slot_created(ctx, clients, rng, slot_idx).await;
@@ -7473,24 +7834,28 @@ mod linux_main {
         // At most one 6-VM burst per host at a time so peak RAM & FD usage stay bounded while
         // other workers concurrently pile ShrinkMemory(0), ResizeCell, PlaceCell, and CancelMidRpc
         // onto the active burst!
-        let preferred = rng.range(2);
-        let (host_idx, _burst_guard) =
-            if let Ok(g) = ctx.density_burst_locks[preferred].clone().try_lock_owned() {
-                (preferred, g)
-            } else if let Ok(g) = ctx.density_burst_locks[1 - preferred].clone().try_lock_owned() {
-                (1 - preferred, g)
-            } else {
-                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
-                let _ = clients
-                    .call(
-                        ctx,
-                        preferred,
-                        &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
-                        Duration::from_secs(2),
-                    )
-                    .await;
-                return;
-            };
+        let num_hosts = ctx.cfg.hosts.len();
+        let preferred = rng.range(num_hosts);
+        let mut acquired = None;
+        for offset in 0..num_hosts {
+            let h = (preferred + offset) % num_hosts;
+            if let Ok(g) = ctx.density_burst_locks[h].clone().try_lock_owned() {
+                acquired = Some((h, g));
+                break;
+            }
+        }
+        let Some((host_idx, _burst_guard)) = acquired else {
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
+            let _ = clients
+                .call(
+                    ctx,
+                    preferred,
+                    &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
+                    Duration::from_secs(2),
+                )
+                .await;
+            return;
+        };
 
         let slot_count = ctx.model.lock().await.cells.len();
         for idx in 0..slot_count {
@@ -7676,7 +8041,7 @@ mod linux_main {
             )
             .await;
         } else if roll < 96 {
-            let host_idx = rng.range(2);
+            let host_idx = rng.range(ctx.cfg.hosts.len());
             // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
@@ -7880,7 +8245,11 @@ mod linux_main {
                 version = req_u64(&vresp, "version", 0);
             }
             let ephemeral = hop + 1 == hops && version != 0 && rng.chance(50);
-            let next_host = if version != 0 && rng.chance(50) { 1 - cur_host } else { cur_host };
+            let next_host = if version != 0 && rng.chance(50) {
+                pick_other_host(rng, ctx.cfg.hosts.len(), cur_host)
+            } else {
+                cur_host
+            };
             let freq = json!({
                 "op": "ForkCell",
                 "tenant": cur_t,
@@ -8001,7 +8370,7 @@ mod linux_main {
         clients: &mut AgentClients,
         rng: &mut ChaosRng,
     ) {
-        let host_idx = rng.range(2);
+        let host_idx = rng.range(ctx.cfg.hosts.len());
         let disk_id = if rng.chance(50) { "disk-0" } else { "disk-1" };
         let tight = rng.chance(55);
         let req = if tight {
@@ -8066,7 +8435,7 @@ mod linux_main {
             if roll < 42 {
                 do_block_discard_resize(ctx, clients, rng, slot_idx).await;
             } else if roll < 58 {
-                let host_idx = rng.range(2);
+                let host_idx = rng.range(ctx.cfg.hosts.len());
                 // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
@@ -8147,7 +8516,7 @@ mod linux_main {
     async fn seed_online_sweep_v14_state(
         ctx: &OrchestrateCtx,
         clients: &mut AgentClients,
-        ready: [bool; 2],
+        ready: &[bool],
     ) {
         let initial_meta = tokio::task::spawn_blocking(|| {
             cladefs::bucket::bucket_formats(ONLINE_SWEEP_BUCKET_URL)
@@ -8203,11 +8572,9 @@ mod linux_main {
                             Duration::from_secs(2),
                         )
                         .await;
-                    let child_host = if ready[1 - parent.owner_host_idx] {
-                        1 - parent.owner_host_idx
-                    } else {
-                        parent.owner_host_idx
-                    };
+                    let child_host = (0..ready.len())
+                        .find(|&h| h != parent.owner_host_idx && ready[h])
+                        .unwrap_or(parent.owner_host_idx);
                     if let Some(fresp) = clients
                         .call(
                             ctx,
@@ -8237,9 +8604,11 @@ mod linux_main {
                                     cladefs_id: Some((f_tenant, f_cell)),
                                     kind: "disk".to_owned(),
                                     mode: CellMode::Extent,
+                                    fsync_wal: false,
                                     deleted: false,
                                     expected_min_size: DEFAULT_CELL_CAPACITY,
                                     expected_min_commits: 0,
+                                    last_wal_commits: 0,
                                     bucket,
                                     owner_host_idx: child_host,
                                     owner_gen: 1,
@@ -8641,9 +9010,10 @@ mod linux_main {
             (slots, ephemerals)
         };
 
+        let num_hosts = ctx.cfg.hosts.len();
         // Close all open `CellClient` connections FIRST so `cladefsd` finishes EOF teardown
         // before `DropCell` / `DeleteCell` runs (avoiding spurious `EBUSY` leaving cells open).
-        for h in 0..2 {
+        for h in 0..num_hosts {
             // Best-effort connection close before DropCell/DeleteCell on each host.
             let _ = clients
                 .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
@@ -8652,7 +9022,7 @@ mod linux_main {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         for eph in ephemerals {
-            for h in [eph.owner_host_idx, 1 - eph.owner_host_idx] {
+            for h in 0..num_hosts {
                 // Best-effort cleanup of ephemeral cells before final sweep convergence.
                 let _ = clients
                     .call(
@@ -8677,8 +9047,8 @@ mod linux_main {
             let Some((tenant, cell)) = slot.cladefs_id else {
                 continue;
             };
-            for h in [slot.owner_host_idx, 1 - slot.owner_host_idx] {
-                // Best-effort clean drop on both hosts so `open_host` clears to `None`.
+            for h in 0..num_hosts {
+                // Best-effort clean drop on all hosts so `open_host` clears to `None`.
                 let _ = clients
                     .call(
                         ctx,
@@ -8726,7 +9096,7 @@ mod linux_main {
                         bucket_cell::layout::kind(&left.key)
                     {
                         let is_eph = left.why.contains("ephemeral");
-                        for h in 0..2 {
+                        for h in 0..num_hosts {
                             let req = if is_eph {
                                 json!({
                                     "op": "DeleteCell",
@@ -8756,26 +9126,26 @@ mod linux_main {
             // with a fresh placement token so `online_sweep_post_verified` only fires when this
             // exact branch confirmed `storage_versions == [15]` AND successfully reattached and
             // verified every live persistent cell (review #2036 #7957, review #2037 #7962/#7963).
-            let mut up = [false; 2];
+            let mut up = vec![false; num_hosts];
             for _ in 0..15 {
-                for h in 0..2 {
+                for (h, is_up) in up.iter_mut().enumerate() {
                     if let Some(resp) = clients
                         .call(ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
                         .await
                     {
-                        up[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                        *is_up = resp.get("ok").and_then(Value::as_bool) == Some(true);
                     }
                 }
                 if ctx.fatal_flag.load(Ordering::Acquire) {
                     return;
                 }
-                if up[0] && up[1] {
+                if up.iter().all(|&u| u) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            for h in 0..2 {
-                if !up[h] {
+            for (h, &is_up) in up.iter().enumerate() {
+                if !is_up {
                     continue;
                 }
                 for disk_id in ["disk-0", "disk-1"] {
@@ -8815,8 +9185,15 @@ mod linux_main {
                 };
                 live_cells += 1;
                 let primary = slot.owner_host_idx;
-                let candidates: Vec<usize> =
-                    [primary, 1 - primary].into_iter().filter(|&h| up[h]).collect();
+                let mut candidates: Vec<usize> = Vec::with_capacity(num_hosts);
+                if up.get(primary).copied().unwrap_or(false) {
+                    candidates.push(primary);
+                }
+                for (h, &is_up) in up.iter().enumerate() {
+                    if h != primary && is_up {
+                        candidates.push(h);
+                    }
+                }
                 if candidates.is_empty() {
                     all_verified = false;
                     continue;
@@ -8917,8 +9294,8 @@ mod linux_main {
                     all_verified = false;
                 }
             }
-            for h in 0..2 {
-                if up[h] {
+            for (h, &is_up) in up.iter().enumerate() {
+                if is_up {
                     // Best-effort handle cleanup after post-sweep verification.
                     let _ = clients
                         .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
@@ -8936,24 +9313,751 @@ mod linux_main {
     }
 
     // =========================================================================
+    // Kubernetes Deployment rolling pod churn suite (`k8s_rolling_churn`)
+    // =========================================================================
+
+    fn build_scoped_peers_payload(ctx: &OrchestrateCtx, active_hosts: &[usize]) -> Value {
+        let peers: Vec<Value> = active_hosts
+            .iter()
+            .map(|&h| {
+                json!({
+                    "address": ctx.cfg.peer_addrs[h],
+                    "zone": ctx.cfg.zones[h],
+                })
+            })
+            .collect();
+        json!({ "op": "SetScopedPeers", "peers": peers })
+    }
+
+    async fn push_scoped_peers(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        active_hosts: &[usize],
+    ) -> usize {
+        let req = build_scoped_peers_payload(ctx, active_hosts);
+        let mut applied = 0usize;
+        for &h in active_hosts {
+            if let Some(resp) = clients.call(ctx, h, &req, Duration::from_secs(2)).await
+                && resp.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Seeds active cross-host Peer WAL streams and live ephemeral forks on hosts 0..2 BEFORE
+    /// adding `host-c`, so the very first rolling pod drain exercises zero-pause Peer WAL handoff
+    /// (`B1 -> B2` when `B1` receives `SIGTERM`) and ephemeral live migration + `DecommissionHost`.
+    async fn seed_k8s_rolling_churn_live_state(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        ready: &[bool],
+    ) {
+        let cells: Vec<(usize, TrackedCell)> = {
+            let m = ctx.model.lock().await;
+            m.cells.iter().cloned().enumerate().collect()
+        };
+        let mut version_source: Option<(usize, u64, u64, usize)> = None;
+        for (idx, c) in &cells {
+            let Some((tenant, cell)) = c.cladefs_id else {
+                continue;
+            };
+            if c.mode != CellMode::Extent {
+                continue;
+            }
+            if c.fsync_wal {
+                // Keep WAL cells open with an un-uploaded WAL commit so host-a and host-b hold
+                // live PeerWalStreams to each other before host-c joins and host-a drains.
+                if let Some(resp) = clients
+                    .call(
+                        ctx,
+                        c.owner_host_idx,
+                        &json!({
+                            "op": "CommitExtents",
+                            "tenant": tenant,
+                            "cell": cell,
+                            "count": 1,
+                            "blocks": 2,
+                            "seed": 100 + (*idx as u64),
+                            "uploaded": false,
+                            "free_old": false,
+                            "keep_open": true,
+                        }),
+                        Duration::from_secs(4),
+                    )
+                    .await
+                    && req_bool(&resp, "ok", false)
+                {
+                    let commits = req_u64(&resp, "commits", 0);
+                    let mut m = ctx.model.lock().await;
+                    let slot = &mut m.cells[*idx];
+                    slot.last_wal_commits = slot.last_wal_commits.max(commits);
+                }
+            } else if version_source.is_none() {
+                version_source = Some((*idx, tenant, cell, c.owner_host_idx));
+            }
+        }
+
+        // Publish one version on the non-WAL cell and fork 1 ephemeral cell onto each initial host
+        // (host-a and host-b) so every pod drain has live ephemeral cells to migrate off.
+        let Some((src_idx, tenant, cell, owner)) = version_source else {
+            return;
+        };
+        let committed = clients
+            .call(
+                ctx,
+                owner,
+                &json!({
+                    "op": "CommitExtents",
+                    "tenant": tenant,
+                    "cell": cell,
+                    "count": 1,
+                    "blocks": 2,
+                    "seed": 4242,
+                    "uploaded": true,
+                    "free_old": false,
+                    "keep_open": false,
+                }),
+                Duration::from_secs(4),
+            )
+            .await
+            .filter(|r| req_bool(r, "ok", false));
+        if let Some(resp) = committed {
+            let commits = req_u64(&resp, "commits", 0);
+            ctx.model.lock().await.cells[src_idx].expected_min_commits = commits;
+        }
+        let Some(vresp) = clients
+            .call(
+                ctx,
+                owner,
+                &json!({ "op": "MakeVersion", "tenant": tenant, "cell": cell }),
+                Duration::from_secs(4),
+            )
+            .await
+        else {
+            return;
+        };
+        if !req_bool(&vresp, "ok", false) {
+            return;
+        }
+        let ver = req_u64(&vresp, "version", 0);
+        if ver == 0 {
+            return;
+        }
+        {
+            let mut m = ctx.model.lock().await;
+            m.cells[src_idx].versions.push(ver);
+        }
+        for host_idx in 0..2.min(ready.len()) {
+            if !ready[host_idx] {
+                continue;
+            }
+            if let Some(fresp) = clients
+                .call(
+                    ctx,
+                    host_idx,
+                    &json!({
+                        "op": "ForkCell",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "version": ver,
+                        "ephemeral": true,
+                        "warm": false,
+                    }),
+                    Duration::from_secs(4),
+                )
+                .await
+                && req_bool(&fresp, "ok", false)
+            {
+                let f_tenant = req_u64(&fresp, "tenant", 0);
+                let f_cell = req_u64(&fresp, "cell", 0);
+                if f_cell != 0 {
+                    ctx.model.lock().await.ephemerals.push(EphemeralCell {
+                        tenant: f_tenant,
+                        cell: f_cell,
+                        owner_host_idx: host_idx,
+                        moving: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Configures dynamic peer membership via `SetScopedPeers`: starts with hosts 0..2 (`include_extra == false`),
+    /// then dynamically adds host-c (`h >= 2`) once initial cells are seeded (`include_extra == true`).
+    async fn init_k8s_rolling_churn_peers(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        ready: &[bool],
+        include_extra: bool,
+    ) {
+        let limit = if include_extra { ready.len() } else { 2.min(ready.len()) };
+        let active: Vec<usize> = (0..limit).filter(|&h| ready[h]).collect();
+        if active.is_empty() {
+            return;
+        }
+        let applied = push_scoped_peers(ctx, clients, &active).await;
+        if include_extra && ready.len() > 2 && applied >= 2 {
+            bucket_cell::buggify::probe("k8s_host_added");
+        }
+    }
+
+    /// Live-migrates a persistent bucket-backed cell from `src` to `dst` using the production
+    /// `CellHandover` sequence (`AllowCellPreCopy` -> `PreCopyCellHandover` ->
+    /// `QuiesceCellHandover` -> `StartCellHandover` -> `ReceiveCellHandover` ->
+    /// `FinishCellHandover`, or `AbortCellHandover` on transient fault).
+    /// Returns `true` if `dst` now owns the cell (at `target_token`).
+    async fn migrate_persistent_cell_live(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        slot_idx: usize,
+        src: usize,
+        dst: usize,
+    ) -> bool {
+        let fdisk_lock = {
+            let m = ctx.model.lock().await;
+            Arc::clone(&m.cells[slot_idx].fdisk_lock)
+        };
+        let _slot_guard = fdisk_lock.lock().await;
+
+        let (slot, target_token) = {
+            let mut m = ctx.model.lock().await;
+            let s = m.cells[slot_idx].clone();
+            if s.deleted || s.owner_host_idx != src || s.cladefs_id.is_none() {
+                return false;
+            }
+            let tok = m.alloc_token();
+            (s, tok)
+        };
+        let Some((tenant, cell)) = slot.cladefs_id else {
+            return false;
+        };
+        let source_token = slot.token;
+
+        // 1. Plan on source (AllowCellPreCopy) + best-effort pre-copy on destination while live.
+        let plan_req = json!({
+            "op": "MigrateCell",
+            "tenant": tenant,
+            "cell": cell,
+            "phase": "plan",
+            "source_token": source_token,
+            "target_token": target_token,
+            "peer": ctx.cfg.peer_addrs[src],
+        });
+        let Some(planned) = clients.call(ctx, src, &plan_req, Duration::from_secs(3)).await else {
+            return false;
+        };
+        if !req_bool(&planned, "ok", false) {
+            return false;
+        }
+        let Some(plan_hex) = req_str(&planned, "move").map(str::to_owned) else {
+            return false;
+        };
+
+        // Best-effort pre-copy while cell is still serving writes on source.
+        let _ = clients
+            .call(
+                ctx,
+                dst,
+                &json!({
+                    "op": "MigrateCell",
+                    "tenant": tenant,
+                    "cell": cell,
+                    "phase": "pre-copy",
+                    "move": plan_hex,
+                }),
+                Duration::from_secs(3),
+            )
+            .await;
+
+        // 2. Quiesce live writer before closing and starting handover.
+        let quiesced_hex = match clients
+            .call(
+                ctx,
+                src,
+                &json!({
+                    "op": "MigrateCell",
+                    "tenant": tenant,
+                    "cell": cell,
+                    "phase": "quiesce",
+                    "move": plan_hex,
+                }),
+                Duration::from_secs(3),
+            )
+            .await
+        {
+            Some(r) if req_bool(&r, "ok", false) => {
+                req_str(&r, "move").map(str::to_owned).unwrap_or(plan_hex)
+            }
+            _ => return false,
+        };
+
+        // 3. Close cell on source and obtain offer (`StartCellHandover`).
+        let Some(started) = clients
+            .call(
+                ctx,
+                src,
+                &json!({
+                    "op": "MigrateCell",
+                    "tenant": tenant,
+                    "cell": cell,
+                    "phase": "start",
+                    "move": quiesced_hex,
+                }),
+                Duration::from_secs(3),
+            )
+            .await
+        else {
+            return false;
+        };
+        if !req_bool(&started, "ok", false) {
+            return false;
+        }
+        let Some(offered_hex) = req_str(&started, "move").map(str::to_owned) else {
+            return false;
+        };
+
+        // 4. Cut over on destination (`ReceiveCellHandover`).
+        let received = clients
+            .call(
+                ctx,
+                dst,
+                &json!({
+                    "op": "MigrateCell",
+                    "tenant": tenant,
+                    "cell": cell,
+                    "phase": "receive",
+                    "move": offered_hex,
+                }),
+                Duration::from_secs(4),
+            )
+            .await;
+
+        let moved = if received.as_ref().is_some_and(|r| req_bool(r, "ok", false)) {
+            true
+        } else {
+            // Unknown/failed receive: abort on source; `moved == true` (EEXIST) means dst took it.
+            match clients
+                .call(
+                    ctx,
+                    src,
+                    &json!({
+                        "op": "MigrateCell",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "phase": "abort",
+                        "move": offered_hex,
+                    }),
+                    Duration::from_secs(3),
+                )
+                .await
+            {
+                Some(r) if req_bool(&r, "ok", false) => req_bool(&r, "moved", false),
+                _ => false,
+            }
+        };
+
+        if !moved {
+            return false;
+        }
+
+        // 5. Remove source's retired copy (`FinishCellHandover`, best effort so source drain
+        // does not hold up).
+        let _ = clients
+            .call(
+                ctx,
+                src,
+                &json!({
+                    "op": "MigrateCell",
+                    "tenant": tenant,
+                    "cell": cell,
+                    "phase": "finish",
+                    "move": offered_hex,
+                }),
+                Duration::from_secs(3),
+            )
+            .await;
+
+        // 6. Update ownership and verify acknowledged commits (including un-uploaded WAL commits!)
+        // survived live migration onto `dst`.
+        let expected_after_move = {
+            let mut m = ctx.model.lock().await;
+            let c = &mut m.cells[slot_idx];
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && target_token >= c.token {
+                c.owner_host_idx = dst;
+                c.owner_gen += 1;
+                c.token = target_token;
+            }
+            c.expected_min_commits.max(c.last_wal_commits)
+        };
+        ctx.probes.inc_migrations();
+        bucket_cell::buggify::probe("k8s_cell_migrated");
+
+        if slot.mode == CellMode::Extent && expected_after_move > 0 {
+            let verify_req = json!({
+                "op": "VerifyExtents",
+                "tenant": tenant,
+                "cell": cell,
+                "expected_min_commits": expected_after_move,
+                "expected_min_size": slot.expected_min_size,
+                "strict_min": true,
+                "max_extents": 16,
+                "keep_open": false,
+            });
+            if let Some(vresp) = clients.call(ctx, dst, &verify_req, Duration::from_secs(3)).await
+                && req_bool(&vresp, "ok", false)
+            {
+                ctx.probes.inc_verifies();
+                bucket_cell::buggify::probe("k8s_wal_verified_after_move");
+            }
+        }
+        true
+    }
+
+    /// Background Kubernetes control-plane loop for `k8s_rolling_churn`: repeatedly picks a pod,
+    /// evacuates all its persistent and ephemeral cells via `CellMove`, removes it via
+    /// `SetScopedPeers`, cleanly `SIGTERM`-drains and wipes its disk (`DrainHost`), decommissions
+    /// its departed incarnation (`DecommissionHost`), waits for the fresh replacement pod
+    /// incarnation, and re-adds it via `SetScopedPeers`.
+    async fn k8s_rolling_churn_loop(ctx: Arc<OrchestrateCtx>) {
+        let mut clients = AgentClients::new(ctx.cfg.hosts.clone());
+        let num_hosts = ctx.cfg.hosts.len();
+        let mut victim = 0usize;
+
+        // Give workers a brief head start so cells have active WAL writes before the first drain.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        while !ctx.is_stopped() {
+            let others: Vec<usize> = (0..num_hosts).filter(|&h| h != victim).collect();
+            if others.is_empty() {
+                break;
+            }
+
+            // Require at least 2 healthy non-victim hosts (or 1 on 2-host fallback) before
+            // starting a planned pod drain so we don't intentionally create a double outage.
+            let min_healthy_others = if num_hosts >= 3 { 2 } else { 1 };
+            let mut healthy_others: Vec<usize> = Vec::new();
+            for &h in &others {
+                if let Some(resp) = clients
+                    .call(&ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
+                    .await
+                    && req_bool(&resp, "ok", false)
+                {
+                    healthy_others.push(h);
+                }
+            }
+            if healthy_others.len() < min_healthy_others {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+
+            // Confirm victim is currently up so we exercise clean drain of a live pod.
+            let victim_up = clients
+                .call(&ctx, victim, &json!({ "op": "Health" }), Duration::from_millis(500))
+                .await
+                .is_some_and(|r| req_bool(&r, "ok", false));
+            if !victim_up {
+                victim = (victim + 1) % num_hosts;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+
+            // 1. Fence new scheduling on victim pod.
+            ctx.model.lock().await.host_draining[victim] = true;
+            bucket_cell::buggify::probe("k8s_host_drain_start");
+
+            // 2. Evacuate all persistent cells currently owned by `victim`.
+            let slot_indices: Vec<usize> = {
+                let m = ctx.model.lock().await;
+                m.cells
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        (!c.deleted && c.cladefs_id.is_some() && c.owner_host_idx == victim)
+                            .then_some(i)
+                    })
+                    .collect()
+            };
+            for (k, slot_idx) in slot_indices.into_iter().enumerate() {
+                if ctx.is_stopped() {
+                    break;
+                }
+                let dst = healthy_others[k % healthy_others.len()];
+                let moved =
+                    migrate_persistent_cell_live(&ctx, &mut clients, slot_idx, victim, dst).await;
+                if !moved {
+                    // Fallback if victim was partitioned/fenced mid-handover: re-attach on `dst`
+                    // with a higher fencing token (the control plane's bucket-takeover path).
+                    let (slot, tok) = {
+                        let mut m = ctx.model.lock().await;
+                        let s = m.cells[slot_idx].clone();
+                        let tok = m.alloc_token();
+                        (s, tok)
+                    };
+                    if let Some((tenant, cell)) = slot.cladefs_id {
+                        let cap = slot.expected_min_size.max(match slot.mode {
+                            CellMode::Extent => DEFAULT_CELL_CAPACITY,
+                            CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
+                        });
+                        if let Some(resp) = clients
+                            .call(
+                                &ctx,
+                                dst,
+                                &json!({
+                                    "op": "AttachCell",
+                                    "tenant": tenant,
+                                    "cell": cell,
+                                    "capacity": cap,
+                                    "token": tok,
+                                    "kind": "disk",
+                                    "fsync": if slot.fsync_wal { "wal" } else { "ordered" },
+                                    "drop_first": true,
+                                    "place_after": true,
+                                }),
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            && req_bool(&resp, "ok", false)
+                        {
+                            let mut m = ctx.model.lock().await;
+                            let c = &mut m.cells[slot_idx];
+                            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && tok >= c.token
+                            {
+                                c.owner_host_idx = dst;
+                                c.owner_gen += 1;
+                                c.token = tok;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Evacuate all live ephemeral cells currently owned by `victim`.
+            let ephs_to_move: Vec<EphemeralCell> = {
+                let m = ctx.model.lock().await;
+                m.ephemerals
+                    .iter()
+                    .filter(|e| e.owner_host_idx == victim && e.moving.is_none())
+                    .cloned()
+                    .collect()
+            };
+            for (k, eph) in ephs_to_move.into_iter().enumerate() {
+                if ctx.is_stopped() {
+                    break;
+                }
+                let dst = healthy_others[k % healthy_others.len()];
+                if let Some(plan) = move_begun(&ctx, &mut clients, (victim, dst), &eph).await
+                    && let Some(started) =
+                        move_step(&ctx, &mut clients, victim, &eph, "start", &plan).await
+                    && let Some(offered) = req_str(&started, "move")
+                {
+                    let received =
+                        move_step(&ctx, &mut clients, dst, &eph, "receive", offered).await;
+                    let moved = if received.is_some() {
+                        true
+                    } else {
+                        move_step(&ctx, &mut clients, victim, &eph, "abort", &plan)
+                            .await
+                            .is_some_and(|r| req_bool(&r, "moved", false))
+                    };
+                    if moved {
+                        // Best-effort source copy cleanup after ephemeral cell cutover.
+                        let _ = move_step(&ctx, &mut clients, victim, &eph, "finish", &plan).await;
+                        ctx.probes.inc_migrations();
+                        bucket_cell::buggify::probe("k8s_ephemeral_migrated");
+                        let mut m = ctx.model.lock().await;
+                        if let Some(e) = m.ephemerals.iter_mut().find(|e| e.cell == eph.cell) {
+                            e.owner_host_idx = dst;
+                            e.moving = None;
+                        }
+                    }
+                }
+            }
+
+            // 4. Remove `victim` from surviving hosts' peer lists via `SetScopedPeers`.
+            let applied = push_scoped_peers(&ctx, &mut clients, &healthy_others).await;
+            if applied > 0 {
+                bucket_cell::buggify::probe("k8s_host_removed");
+            }
+
+            // 5. Cleanly SIGTERM-drain `victim` and wipe its /data disk (pod termination + fresh pod).
+            let mut drained_incarnation = 0u64;
+            if let Some(dresp) = clients
+                .call(
+                    &ctx,
+                    victim,
+                    &json!({ "op": "DrainHost", "wipe_disk": true, "timeout_ms": 6000 }),
+                    Duration::from_secs(7),
+                )
+                .await
+                && req_bool(&dresp, "ok", false)
+            {
+                drained_incarnation = req_u64(&dresp, "drained_incarnation", 0);
+                bucket_cell::buggify::probe("k8s_host_drained");
+            }
+
+            // 6. Decommission the departed pod's incarnation on a surviving host so collector can
+            // reclaim its ephemeral cells' data.
+            if drained_incarnation != 0 {
+                for &survivor in &healthy_others {
+                    if let Some(dec) = clients
+                        .call(
+                            &ctx,
+                            survivor,
+                            &json!({
+                                "op": "DecommissionHost",
+                                "incarnation": drained_incarnation,
+                                "none_ok": true,
+                            }),
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        && req_bool(&dec, "ok", false)
+                    {
+                        bucket_cell::buggify::probe("k8s_host_decommissioned");
+                        break;
+                    }
+                }
+            }
+
+            // 7. Wait for the fresh replacement pod incarnation to come up, then re-add via
+            // `SetScopedPeers` across all live hosts.
+            let rejoin_deadline = Instant::now() + Duration::from_secs(6);
+            let mut rejoined = false;
+            while Instant::now() < rejoin_deadline && !ctx.is_stopped() {
+                if let Some(hresp) = clients
+                    .call(&ctx, victim, &json!({ "op": "Health" }), Duration::from_millis(500))
+                    .await
+                    && req_bool(&hresp, "ok", false)
+                {
+                    let inc_ok = if drained_incarnation == 0 {
+                        true
+                    } else {
+                        clients
+                            .call(
+                                &ctx,
+                                victim,
+                                &json!({ "op": "GetIncarnation" }),
+                                Duration::from_millis(800),
+                            )
+                            .await
+                            .is_some_and(|r| {
+                                req_bool(&r, "ok", false)
+                                    && req_u64(&r, "incarnation", 0) != drained_incarnation
+                            })
+                    };
+                    if inc_ok {
+                        rejoined = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+
+            ctx.model.lock().await.host_draining[victim] = false;
+            let all_hosts: Vec<usize> = (0..num_hosts).collect();
+            let readded = push_scoped_peers(&ctx, &mut clients, &all_hosts).await;
+            if rejoined && readded >= 2 {
+                bucket_cell::buggify::probe("k8s_host_rejoined");
+            }
+
+            victim = (victim + 1) % num_hosts;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    async fn step_k8s_rolling_churn(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+    ) {
+        let slot_count = ctx.model.lock().await.cells.len();
+        let slot_idx = rng.range(slot_count);
+        let mode = {
+            let m = ctx.model.lock().await;
+            m.cells[slot_idx].mode
+        };
+        if mode == CellMode::Fdisk {
+            let roll = rng.range(100);
+            if roll < 55 {
+                do_block_discard_resize(ctx, clients, rng, slot_idx).await;
+            } else if roll < 80 {
+                let (src, draining) = {
+                    let m = ctx.model.lock().await;
+                    (m.cells[slot_idx].owner_host_idx, m.host_draining.clone())
+                };
+                let dst = pick_other_active_host(rng, &draining, src);
+                if dst != src {
+                    // Chaos: migration may be preempted by pod drain or partition; next step retries.
+                    let _ = migrate_persistent_cell_live(ctx, clients, slot_idx, src, dst).await;
+                }
+            } else {
+                do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+            }
+            return;
+        }
+
+        let roll = rng.range(100);
+        if roll < 32 {
+            do_commit_extents(ctx, clients, rng, slot_idx, false).await;
+        } else if roll < 48 {
+            do_verify_extents(ctx, clients, rng, slot_idx, true).await;
+        } else if roll < 64 {
+            // Live-migrate a persistent WAL/ordered cell between active hosts.
+            let (src, draining) = {
+                let m = ctx.model.lock().await;
+                (m.cells[slot_idx].owner_host_idx, m.host_draining.clone())
+            };
+            let dst = pick_other_active_host(rng, &draining, src);
+            if dst != src {
+                // Chaos: migration may race with pod drain or partition; workers retry on next step.
+                let _ = migrate_persistent_cell_live(ctx, clients, slot_idx, src, dst).await;
+            }
+        } else if roll < 78 {
+            do_fork_migrate(ctx, clients, rng, slot_idx).await;
+        } else if roll < 88 {
+            do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
+        } else if roll < 94 {
+            do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
+        } else {
+            do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+        }
+    }
+
+    async fn finish_k8s_rolling_churn(ctx: &OrchestrateCtx, clients: &mut AgentClients) {
+        let num_hosts = ctx.cfg.hosts.len();
+        {
+            let mut m = ctx.model.lock().await;
+            for d in &mut m.host_draining {
+                *d = false;
+            }
+        }
+        let all_hosts: Vec<usize> = (0..num_hosts).collect();
+        // Best-effort peer list restoration before quiescent verification; unreachable hosts are skipped.
+        let _ = push_scoped_peers(ctx, clients, &all_hosts).await;
+    }
+
+    // =========================================================================
     // Final quiescent verification pass across all live shared cells
     // =========================================================================
 
     async fn final_verification_pass(ctx: &OrchestrateCtx, clients: &mut AgentClients) {
-        let mut up = [false; 2];
+        let num_hosts = ctx.cfg.hosts.len();
+        let mut up = vec![false; num_hosts];
         for _ in 0..15 {
-            for h in 0..2 {
+            for (h, is_up) in up.iter_mut().enumerate() {
                 if let Some(resp) = clients
                     .call(ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
                     .await
                 {
-                    up[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                    *is_up = resp.get("ok").and_then(Value::as_bool) == Some(true);
                 }
             }
             if ctx.fatal_flag.load(Ordering::Acquire) {
                 return;
             }
-            if up[0] && up[1] {
+            if up.iter().all(|&u| u) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -8961,8 +10065,8 @@ mod linux_main {
 
         // Restore relaxed disk governance caps before final verification so a tight cap
         // applied during chaos does not block quiescent reads/attaches.
-        for h in 0..2 {
-            if !up[h] {
+        for (h, &is_up) in up.iter().enumerate() {
+            if !is_up {
                 continue;
             }
             for disk_id in ["disk-0", "disk-1"] {
@@ -9000,8 +10104,9 @@ mod linux_main {
                 continue;
             };
             let mut verify_host = slot.owner_host_idx;
-            if !up[verify_host] && up[1 - verify_host] {
-                let dst = 1 - verify_host;
+            if !up.get(verify_host).copied().unwrap_or(false)
+                && let Some(dst) = up.iter().position(|&u| u)
+            {
                 let tok = ctx.model.lock().await.alloc_token() + 100;
                 let cap = slot.expected_min_size.max(match slot.mode {
                     CellMode::Extent => DEFAULT_CELL_CAPACITY,
@@ -9018,6 +10123,7 @@ mod linux_main {
                             "capacity": cap,
                             "token": tok,
                             "kind": "disk",
+                            "fsync": if slot.fsync_wal { "wal" } else { "ordered" },
                             "drop_first": true,
                             "place_after": true,
                         }),
@@ -9033,7 +10139,7 @@ mod linux_main {
                 } else {
                     continue;
                 }
-            } else if !up[verify_host] {
+            } else if !up.get(verify_host).copied().unwrap_or(false) {
                 continue;
             }
 
@@ -9062,7 +10168,14 @@ mod linux_main {
                         // `verify_host` may have been fenced during chaos (e.g. by a cancelled
                         // `PlaceCell`/`CreateCell` or timed-out `AttachCell`); re-attach with a
                         // fresh token and strictly verify against the live bucket head.
-                        for dst in [verify_host, 1 - verify_host] {
+                        let mut retry_hosts = Vec::with_capacity(num_hosts);
+                        retry_hosts.push(verify_host);
+                        for h in 0..num_hosts {
+                            if h != verify_host {
+                                retry_hosts.push(h);
+                            }
+                        }
+                        for dst in retry_hosts {
                             if !up[dst] || ctx.fatal_flag.load(Ordering::Acquire) {
                                 continue;
                             }
@@ -9079,6 +10192,7 @@ mod linux_main {
                                         "capacity": cap,
                                         "token": tok,
                                         "kind": "disk",
+                                        "fsync": if slot.fsync_wal { "wal" } else { "ordered" },
                                         "drop_first": true,
                                         "place_after": true,
                                     }),
@@ -9139,8 +10253,8 @@ mod linux_main {
         // Release all open `CellClient` connections (and their mapped `/memfd` pages) on both
         // agents before `orchestrate` returns so a subsequent `cladefs-cluster-audit` SIGTERM
         // drain test does not wait on long-lived agent `pidfd`s (TASK-79.100).
-        for h in 0..2 {
-            if up[h] {
+        for (h, &is_up) in up.iter().enumerate() {
+            if is_up {
                 // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))

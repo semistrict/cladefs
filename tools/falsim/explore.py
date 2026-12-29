@@ -55,6 +55,7 @@ CHAOS_CLIENT_SUITES = frozenset({
     "multi_vm_density",
     "pressure_reclaim_gc",
     "online_sweep",
+    "k8s_rolling_churn",
 })
 
 # The falsim driver's suites (cladefs-falsim-driver chaos-oracle), one operation at a time.
@@ -596,16 +597,19 @@ def build_cluster_spec(
 
     chaos_client_suite = args.suite in CHAOS_CLIENT_SUITES
     online_sweep = args.suite == "online_sweep"
+    k8s_rolling_churn = args.suite == "k8s_rolling_churn"
     s3_faults = not args.no_s3_faults
     fast_driver = chaos_client_suite if args.fast_driver is None else args.fast_driver
     run_audit = chaos_client_suite if args.audit is None else args.audit
     budget_ms = (
         args.budget_ms
         if args.budget_ms is not None
-        else (5000 if online_sweep else 1500 if fast_driver else 2000)
+        else (5000 if (online_sweep or k8s_rolling_churn) else 1500 if fast_driver else 2000)
     )
     max_virtual_ms = (
-        args.max_virtual_ms if args.max_virtual_ms is not None else (35_000 if online_sweep else 20_000)
+        args.max_virtual_ms
+        if args.max_virtual_ms is not None
+        else (35_000 if (online_sweep or k8s_rolling_churn) else 20_000)
     )
     use_setup_signal = args.warm_ms is None
     fork_at: dict[str, Any] = (
@@ -693,9 +697,14 @@ def build_cluster_spec(
             )
         )
     pressure = args.pressure or args.suite == "pressure_reclaim_gc"
-    for idx, (name, ip, token) in enumerate(
-        [("host-a", "10.0.0.2", "1"), ("host-b", "10.0.0.3", "1")]
-    ):
+    host_defs = [
+        ("host-a", "10.0.0.2", "1", "zone-a"),
+        ("host-b", "10.0.0.3", "1", "zone-b"),
+    ]
+    if k8s_rolling_churn:
+        host_defs.append(("host-c", "10.0.0.5" if two_bucket_nodes else "10.0.0.4", "1", "zone-c"))
+    static_peers = "" if k8s_rolling_churn else ",".join(f"{ip}:7000" for _, ip, _, _ in host_defs)
+    for idx, (name, ip, token, zone) in enumerate(host_defs):
         files = dict(tls_files)
         files["/tmp/host_explore.sh"] = host_script
         files["/tmp/ca.pem"] = ca_pem
@@ -703,12 +712,14 @@ def build_cluster_spec(
             "NODE_NAME": name,
             "CLADEFSD_TOKEN": token,
             "CLADEFSD_PEER_ADDRESS": f"{ip}:7000",
-            "CLADEFSD_PEERS": "10.0.0.2:7000,10.0.0.3:7000",
+            "CLADEFSD_PEERS": static_peers,
             "CLADEFSD_PEER_TLS": "/tmp/peer-tls",
         }
+        if k8s_rolling_churn:
+            env_map["CLADEFSD_ZONE"] = zone
         if nofile:
             env_map["CLADEFSD_NOFILE"] = str(nofile)
-        if args.live_gc or pressure or online_sweep:
+        if args.live_gc or pressure or online_sweep or k8s_rolling_churn:
             env_map["CLADEFS_LIVE_GC"] = "1"
         if online_sweep:
             env_map["CLADEFSD_EVENTS_POLL_MS"] = "200"
@@ -756,7 +767,10 @@ def build_cluster_spec(
         "CHAOS_OPS": str(args.ops),
         "CHAOS_SUITE": args.suite,
         "SIGNAL_SETUP_COMPLETE": "1" if use_setup_signal else "0",
+        "CHAOS_HOST_IPS": " ".join(ip for _, ip, _, _ in host_defs),
     }
+    if k8s_rolling_churn:
+        driver_env["CHAOS_ZONES"] = ",".join(zone for _, _, _, zone in host_defs)
     if fast_driver:
         driver_env["FAST_DRIVER"] = "1"
         driver_env["CHAOS_WORKERS"] = str(workers)
@@ -1278,6 +1292,20 @@ def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
         missing = [probe for probe in required if probe not in reached]
         if missing:
             reasons.append(f"online_sweep missed required probes: {', '.join(missing)}")
+    if suite == "k8s_rolling_churn":
+        reached = set(report.get("probes", []))
+        required = (
+            "peer_set_peers",
+            "k8s_host_added",
+            "k8s_cell_migrated",
+            "k8s_ephemeral_migrated",
+            "k8s_host_removed",
+            "k8s_host_drained",
+            "k8s_host_decommissioned",
+        )
+        missing = [probe for probe in required if probe not in reached]
+        if missing:
+            reasons.append(f"k8s_rolling_churn missed required probes: {', '.join(missing)}")
     if report.get("aborted_reason"):
         reasons.append(f"Falsim stopped it early: {report['aborted_reason']}")
     return reasons
@@ -1517,7 +1545,8 @@ def node_names(args: argparse.Namespace) -> list[str]:
         names.append("bucket-b")
     if not args.colocate_driver:
         names.append("bucket")
-    return names + ["host-a", "host-b", "driver"]
+    hosts = ["host-a", "host-b", "host-c"] if args.suite == "k8s_rolling_churn" else ["host-a", "host-b"]
+    return names + hosts + ["driver"]
 
 
 async def run_once(args: argparse.Namespace) -> int:

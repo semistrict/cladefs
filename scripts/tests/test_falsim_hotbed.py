@@ -461,6 +461,7 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
     def test_build_cluster_spec_shapes_for_all_topologies(self) -> None:
         for suite, expected_nodes in [
             ("full_chaos", ["bucket", "host-a", "host-b", "driver"]),
+            ("k8s_rolling_churn", ["bucket", "host-a", "host-b", "host-c", "driver"]),
             ("two_bucket_outage", ["bucket-b", "bucket", "host-a", "host-b", "driver"]),
             ("vm_crash", ["vm-host"]),
             ("vm_handover", ["bucket", "host-a", "host-b", "driver"]),
@@ -495,6 +496,28 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 self.assertEqual(nem["disk_error_prob_ppm"], 0 if suite == "vm_handover" else args.disk_error_ppm)
                 self.assertEqual(nem["max_disk_error_ms"], args.max_disk_error_ms)
                 self.assertEqual(nem["disk_error_io_ppm"], args.disk_error_io_ppm)
+
+        # k8s_rolling_churn uses 3 zoned hosts with dynamic SetScopedPeers (empty initial peers)
+        # and passes all 3 host IPs + zones to driver_explore.sh.
+        k8s_args = explore.parse_args(
+            ["--suite", "k8s_rolling_churn", "--rootfs", "cladefs-snap://fsnap-9"]
+        )
+        k8s_spec, _ = explore.build_cluster_spec(k8s_args, "cladefs-snap://fsnap-9")
+        nodes_by_name = {n["name"]: n for n in k8s_spec["nodes"]}
+        for hname, expected_zone in [("host-a", "zone-a"), ("host-b", "zone-b"), ("host-c", "zone-c")]:
+            env_dict = dict(item.split("=", 1) for item in nodes_by_name[hname]["env"])
+            self.assertEqual(env_dict["CLADEFSD_PEERS"], "")
+            self.assertEqual(env_dict["CLADEFSD_ZONE"], expected_zone)
+            self.assertEqual(env_dict["CLADEFS_LIVE_GC"], "1")
+        drv_env = dict(item.split("=", 1) for item in nodes_by_name["driver"]["env"])
+        self.assertEqual(drv_env["CHAOS_HOST_IPS"], "10.0.0.2 10.0.0.3 10.0.0.4")
+        self.assertEqual(drv_env["CHAOS_ZONES"], "zone-a,zone-b,zone-c")
+        missing_k8s = explore.why_unexplored(
+            {"passed": 1, "probes": ["fdisk_commit"], "buggify_sites": 1},
+            "k8s_rolling_churn",
+            buggify=True,
+        )
+        self.assertTrue(any("k8s_rolling_churn missed required probes" in r for r in missing_k8s))
 
         # SanCov bumps default host guest RAM to 384 MiB (256 MiB without SanCov) unless overridden.
         sancov_args = explore.parse_args(
@@ -760,9 +783,16 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 self.assertEqual(asyncio.run(explore.run_once(once_args)), expected_rc, verdict)
 
     def test_shell_scripts_have_valid_bash_syntax(self) -> None:
-        for script in ("build_rootfs.sh", "run_kvm_explore.sh"):
+        for script in (
+            "build_rootfs.sh",
+            "run_kvm_explore.sh",
+            "guest/host_explore.sh",
+            "guest/driver_explore.sh",
+            "guest/vm_handover_driver.sh",
+        ):
+            shell = "sh" if script.startswith("guest/") else "bash"
             proc = subprocess.run(
-                ["bash", "-n", str(TOOLS_FALSIM / script)],
+                [shell, "-n", str(TOOLS_FALSIM / script)],
                 capture_output=True,
                 text=True,
                 check=False,

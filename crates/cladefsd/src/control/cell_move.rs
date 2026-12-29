@@ -42,6 +42,54 @@ impl CellMove {
         })
     }
 
+    /// A move of `cell`, a bucket-backed persistent one, from `peer` (holding `source_token`) to
+    /// a destination taking strictly higher `target_token`.
+    pub fn new_persistent(cell: CellId, peer: &str, source_token: u64, target_token: u64) -> Self {
+        let mut secret = Vec::with_capacity(32);
+        while secret.len() < 32 {
+            let word: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
+            secret.extend_from_slice(&word.to_le_bytes());
+        }
+        let moved =
+            HandoverCell { cell: cell.id, source_token, target_token, ..Default::default() };
+        let plan = CellHandover { secret, tenant: cell.tenant, cells: vec![moved] };
+        Self(ReceiveCellHandoverRequest {
+            plan: Some(plan),
+            peer: peer.to_owned(),
+            digests: Vec::new(),
+            offers: Vec::new(),
+        })
+    }
+
+    /// Quiesces a live persistent cell on `source` before closing it, recording its `committed`
+    /// count and `writer_epoch` in the plan for [`CellMove::start`].
+    pub async fn quiesce(
+        &mut self,
+        source: &mut CladefsdClient<Channel>,
+    ) -> Result<Response<QuiesceCellHandoverResponse>, Status> {
+        let (tenant, cell, source_token) = {
+            let plan = self
+                .0
+                .plan
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("CellMove missing plan"))?;
+            let hc = plan
+                .cells
+                .first()
+                .ok_or_else(|| Status::invalid_argument("CellMove plan has no cell"))?;
+            (plan.tenant, hc.cell, hc.source_token)
+        };
+        let resp = source
+            .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant, cell, source_token })
+            .await?;
+        let r = resp.get_ref();
+        if let Some(hc) = self.0.plan.as_mut().and_then(|p| p.cells.first_mut()) {
+            hc.committed = r.committed;
+            hc.writer_epoch = r.writer_epoch;
+        }
+        Ok(resp)
+    }
+
     /// Has the source, `source`, let the target copy the cell while it is open.
     pub async fn allow(
         &self,

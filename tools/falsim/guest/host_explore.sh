@@ -152,13 +152,32 @@ id = "disk-0"
 path = "/data/cells"
 TOML
     fi
+    PEERS_TOML=""
+    if [ -n "${CLADEFSD_PEERS:-}" ]; then
+        _old_ifs="$IFS"
+        IFS=','
+        for _p in $CLADEFSD_PEERS; do
+            [ -n "$_p" ] || continue
+            if [ -n "$PEERS_TOML" ]; then
+                PEERS_TOML="${PEERS_TOML}, \"${_p}\""
+            else
+                PEERS_TOML="\"${_p}\""
+            fi
+        done
+        IFS="$_old_ifs"
+    fi
     cat >> /tmp/cladefsd.toml <<TOML
 
 [peers]
 address = "${CLADEFSD_PEER_ADDRESS}"
-peers = ["10.0.0.2:7000", "10.0.0.3:7000"]
+peers = [${PEERS_TOML}]
 tls_dir = "/tmp/peer-tls"
 TOML
+    if [ -n "${CLADEFSD_ZONE:-}" ]; then
+        cat >> /tmp/cladefsd.toml <<TOML
+zone = "${CLADEFSD_ZONE}"
+TOML
+    fi
     export CLADEFS_CONFIG="/tmp/cladefsd.toml"
     if [ -n "${CLADEFSD_NOFILE:-}" ]; then
         (ulimit -n "$CLADEFSD_NOFILE" && exec /bin/cladefsd --config /tmp/cladefsd.toml) >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &
@@ -188,6 +207,13 @@ TOML
     fi
     if [ -f /tmp/intentional-kill ]; then
         rm -f /tmp/intentional-kill
+        sleep 0.05
+        continue
+    fi
+    if [ -f /tmp/pod-wipe-on-restart ]; then
+        rm -f /tmp/pod-wipe-on-restart
+        rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+        mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
         sleep 0.05
         continue
     fi
