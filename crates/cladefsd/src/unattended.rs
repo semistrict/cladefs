@@ -405,10 +405,18 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
                 }
                 // A take that never ended, as of a cell moved as soon as it was made: what the
                 // bucket has can't be told, however long that is waited for, until another take.
-                Some((read, head)) if head.mid_take() => Some(read),
+                Some((read, head)) if head.mid_take() => Some(Some(read)),
                 Some((read, _)) => match cells::lacks_uploads(d, path, Some(read.clone())).await {
-                    Ok(true) => Some(read),
+                    Ok(true) => Some(Some(read)),
                     Ok(false) | Err(CellError { errno: Errno::ENOENT, .. }) => None,
+                    // `ESTALE` from read-only inspection is either a permanently diverged/fenced
+                    // WAL (e.g. another writer moved the cell on before a later placement reused
+                    // this directory) or a concurrent head-move race (`MAX_INSPECT_RETRIES`, e.g.
+                    // `DropVersion`). Hand off to `open_to_upload` with a fresh head read so
+                    // permanently diverged/fenced copies are struck cleanly instead of retrying
+                    // `ESTALE` forever during drain, while still uploading live cells after a
+                    // transient head-move race (board 20782).
+                    Err(CellError { errno: Errno::ESTALE, .. }) => Some(None),
                     Err(err) => return Err(err),
                 },
             }
@@ -417,10 +425,11 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
             d.host.local().strike_closed(path);
             return Ok(None);
         };
-        match cells::open_to_upload(d, path, Some(initial_head)).await {
+        match cells::open_to_upload(d, path, initial_head).await {
             Ok(open) => Ok(Some(Arc::new(open))),
-            // Fenced by a later placement or another directory (`Still::Here`), or deleted since
-            // `copies::naming`: this directory can never upload the cell again.
+            // Fenced by a later placement or another directory (`Still::Here`), diverged from
+            // another writer's commits, or deleted since `copies::naming`: this directory can
+            // never upload the cell again.
             Err(CellError { errno: Errno::ESTALE | Errno::ENOENT, .. }) => {
                 d.host.local().strike_closed(path);
                 Ok(None)
