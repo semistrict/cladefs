@@ -302,6 +302,7 @@ impl ExecCtx {
                 Err(_) => "final_host_kept_its_disk",
             });
             self.start_host(h).await;
+            self.serving_healed(h).await;
         }
     }
 
@@ -822,6 +823,9 @@ impl ExecCtx {
 
         for h in 1..=self.host_count() {
             self.start_host(h).await;
+        }
+        for h in 1..=self.host_count() {
+            self.serving_healed(h).await;
         }
         // Stopping every host above ended their per-boot IDs, so decommission them before
         // `verify_surviving_cell` waits for any lost ephemeral heads to be collected.

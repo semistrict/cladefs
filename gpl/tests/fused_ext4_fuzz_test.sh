@@ -140,14 +140,14 @@ for r in $(seq 1 "$crash_rounds"); do
     fuzz=(/dev/wda --seed "$((1000 + r))" --ops "$crash_ops" --threads 4)
     : >"$out"
     "$fused_bin" --mem 256 --cpus 4 --watchdog 60 "${sandbox_flag[@]}" \
-        --disk "$img" -- --ext4-fuzz "${fuzz[@]}" >"$out" 2>"$err" &
+        --disk "$img" -- --ext4-fuzz "${fuzz[@]}" --until-killed >"$out" 2>"$err" &
     pid=$!
     after=$(((r - 1) * (crash_commits - 8) / crash_rounds))
     if [[ "$crash_rounds" -eq 1 ]]; then
         after=$((crash_commits / 4))
     fi
     if [[ "$after" -eq 0 ]]; then
-        sleep 0.12
+        sleep 0.03
     fi
     while [[ "$(grep -c "^EXT4-FUZZ-COMMITTED " "$out")" -lt "$after" ]]; do
         kill -0 "$pid" 2>/dev/null || fail "ext4-fuzz ended before commit $after, round=$r"
