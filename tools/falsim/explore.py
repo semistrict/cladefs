@@ -1034,6 +1034,26 @@ def estimate_hotbed_mem_bytes(spec: dict[str, Any], jobs: int) -> int:
     return max(4 << 30, min(32 << 30, est_mib << 20))
 
 
+def estimate_hotbed_timeout_seconds(args: argparse.Namespace) -> int | None:
+    """Sizes the whole-shard Hotbed deadline for exploration runs.
+
+    `args.wall_timeout_s` bounds a single branch, whereas Hotbed applies `timeout_seconds` to the
+    entire shard (staging + exploration budget + minimization + one in-flight branch + upload).
+    Matches `run_kvm_explore.sh`'s `SUITE_LIMIT_S`, and omits the cap for branch-count-only runs
+    (`time_budget_s == 0`) so Hotbed does not clamp them to a single branch timeout.
+    """
+    budget_s = int(args.time_budget_s or 0)
+    if budget_s <= 0:
+        return None
+    minimize_s = (
+        (int(args.minimize_budget_ms) + 999) // 1000
+        if args.minimize and args.minimize_budget_ms
+        else 0
+    )
+    branch_s = int(args.wall_timeout_s) if args.wall_timeout_s else 300
+    return budget_s + minimize_s + branch_s + 180
+
+
 def run_hotbed_explore(
     args: argparse.Namespace,
     spec: dict[str, Any],
@@ -1062,8 +1082,9 @@ def run_hotbed_explore(
         "want_report_html": bool(args.report_html),
         "want_repro": bool(args.repro_out),
     }
-    if args.wall_timeout_s:
-        payload["timeout_seconds"] = int(args.wall_timeout_s) + 120
+    shard_timeout_s = estimate_hotbed_timeout_seconds(args)
+    if shard_timeout_s is not None:
+        payload["timeout_seconds"] = shard_timeout_s
     if args.node:
         payload["node"] = args.node
     override = _build_override_payload(args)

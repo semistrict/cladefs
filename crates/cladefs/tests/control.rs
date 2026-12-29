@@ -863,23 +863,62 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
         }));
     assert_eq!(failure(after_remote_evict), (Code::NotFound, Errno::ENOENT));
 
-    // 5. Cut a second version, read on daemon B, verify idle reaper + ShrinkMemory(None) evict
-    // cached readers without subsequent RPCs, and verify DeleteCell makes daemon B's probe return
-    // ENOENT and evict its cache immediately.
+    // 5. Cut a second version, verify local `MakeVersion(keep_last=1)` pruning invalidates cached
+    // readers immediately (even on `len > 0` without a probe), verify idle reaper + ShrinkMemory
+    // release cached readers without subsequent RPCs, and verify bounded `reverify_ttl` makes
+    // remote `DeleteCell` surface ENOENT on `len > 0` even without a `len == 0` probe.
     let ver2 = daemon_a.version(cell).unwrap().version;
+    // Warm `ver2` on daemon A, then cut `ver3` with `keep_last=1` (pruning `ver2` locally).
+    daemon_a
+        .runtime
+        .block_on(daemon_a.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: 16,
+        }))
+        .unwrap();
+    assert_eq!(daemon_a.inner.cached_block_readers_for_test(), 1);
+    let ver3 = daemon_a
+        .runtime
+        .block_on(daemon_a.client.make_version(MakeVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            keep_last: 1,
+        }))
+        .unwrap()
+        .into_inner()
+        .version;
+    assert_ne!(ver3, ver2);
+    assert_eq!(daemon_a.inner.cached_block_readers_for_test(), 0);
+    let pruned_read =
+        daemon_a.runtime.block_on(daemon_a.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: 16,
+        }));
+    assert_eq!(
+        failure(pruned_read),
+        (Code::NotFound, Errno::ENOENT),
+        "MakeVersion(keep_last=1) must invalidate pruned versions for local ReadVersion"
+    );
+
     daemon_b.inner.set_block_reader_idle_ttl_for_test(std::time::Duration::from_millis(120));
-    let r2 = daemon_b
+    let r3 = daemon_b
         .runtime
         .block_on(daemon_b.client.read_version(ReadVersionRequest {
             tenant: cell.tenant,
             cell: cell.id,
-            version: ver2,
+            version: ver3,
             offset: 0,
             len: head_bytes.len() as u32,
         }))
         .unwrap()
         .into_inner();
-    assert_eq!(r2.data, head_bytes);
+    assert_eq!(r3.data, head_bytes);
     assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 1);
 
     // Idle reaper evicts the cached reader (releasing its ReaderPin) with no subsequent RPC.
@@ -889,14 +928,14 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
-    // Re-warm with a long TTL, verify ShrinkMemory(None) evicts it, then re-warm and DeleteCell.
+    // Re-warm with a long idle TTL and verify ShrinkMemory(None) evicts it.
     daemon_b.inner.set_block_reader_idle_ttl_for_test(std::time::Duration::from_secs(60));
     daemon_b
         .runtime
         .block_on(daemon_b.client.read_version(ReadVersionRequest {
             tenant: cell.tenant,
             cell: cell.id,
-            version: ver2,
+            version: ver3,
             offset: 0,
             len: 16,
         }))
@@ -905,34 +944,34 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
     daemon_b.shrink_memory(None, 0).unwrap();
     assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
 
+    // Re-warm with a short `reverify_ttl` (keeping idle TTL long at 60s), delete on daemon A, and
+    // verify `len > 0` on daemon B observes ENOENT and evicts once `reverify_ttl` elapses even
+    // without a `len == 0` probe.
+    daemon_b.inner.set_block_reader_reverify_ttl_for_test(std::time::Duration::from_millis(80));
     daemon_b
         .runtime
         .block_on(daemon_b.client.read_version(ReadVersionRequest {
             tenant: cell.tenant,
             cell: cell.id,
-            version: ver2,
+            version: ver3,
             offset: 0,
             len: 16,
         }))
         .unwrap();
     daemon_a.delete(cell).unwrap();
-    let after_delete_probe =
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let after_reverify_ttl =
         daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
             tenant: cell.tenant,
             cell: cell.id,
-            version: ver2,
-            offset: 0,
-            len: 0,
-        }));
-    assert_eq!(failure(after_delete_probe), (Code::NotFound, Errno::ENOENT));
-    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
-    let after_delete_read =
-        daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
-            tenant: cell.tenant,
-            cell: cell.id,
-            version: ver2,
+            version: ver3,
             offset: 0,
             len: 16,
         }));
-    assert_eq!(failure(after_delete_read), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(
+        failure(after_reverify_ttl),
+        (Code::NotFound, Errno::ENOENT),
+        "remote daemon_b must re-verify and observe DeleteCell once reverify_ttl elapses"
+    );
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
 }

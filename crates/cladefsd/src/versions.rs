@@ -46,6 +46,11 @@ const MAX_CACHED_BLOCK_READERS: usize = 16;
 /// Default idle eviction TTL for cached read-only block readers.
 const BLOCK_READER_IDLE_TTL: Duration = Duration::from_secs(60);
 
+/// Maximum time a cached read-only block reader may serve warm `len > 0` reads without
+/// re-verifying version liveness against the bucket's trusted head. Bounds staleness for remote
+/// `DropVersions` / `DeleteCell` even under continuous reads while avoiding per-chunk bucket I/O.
+const BLOCK_READER_REVERIFY_TTL: Duration = Duration::from_secs(15);
+
 /// Maximum cached radix-tree nodes per cached read-only block reader (~512 KiB max per reader).
 const MAX_READ_VERSION_CACHED_NODES: usize = 128;
 
@@ -65,6 +70,7 @@ struct CachedBlockReader {
     blocks: Arc<block_device::BlockDevice>,
     capacity: u64,
     last_used: tokio::time::Instant,
+    verified_at: tokio::time::Instant,
     seq: u64,
 }
 
@@ -75,6 +81,7 @@ struct BlockReaderCache {
     closed: bool,
     reaper_running: bool,
     idle_ttl: Duration,
+    reverify_ttl: Duration,
 }
 
 impl Default for BlockReaderCache {
@@ -86,6 +93,7 @@ impl Default for BlockReaderCache {
             closed: false,
             reaper_running: false,
             idle_ttl: BLOCK_READER_IDLE_TTL,
+            reverify_ttl: BLOCK_READER_REVERIFY_TTL,
         }
     }
 }
@@ -261,6 +269,11 @@ impl Versions {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_block_reader_reverify_ttl(&self, ttl: Duration) {
+        self.block_readers.lock().unwrap().reverify_ttl = ttl;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn cached_block_readers(&self) -> usize {
         self.block_readers.lock().unwrap().entries.len()
     }
@@ -297,32 +310,38 @@ impl Versions {
         reverify: bool,
     ) -> Result<(Arc<VersionReader>, Arc<block_device::BlockDevice>, u64), CellError> {
         // Fast path for warm chunk reads (`len > 0`): reuse the cached `VersionReader` (backed by
-        // its live `ReaderPin`) and `BlockDevice` directly in memory without hitting the bucket's
-        // trusted head (`ListObjects` + `GetObject`) or serializing on `slot.lock()`.
+        // its live `ReaderPin`) and `BlockDevice` directly in memory while `verified_at` is within
+        // `reverify_ttl`, avoiding per-chunk bucket `ListObjects` + `GetObject` round-trips and
+        // `slot.lock()` serialization.
         //
-        // Local `DropVersions` / `DeleteCell` / `ShredCell` / `ShrinkMemory` / drain evict
-        // `block_readers` immediately; KMS ring revocation and pin expiry are caught in memory via
-        // `reader.is_halted()` / `reader.info()`; explicit capacity/liveness probes (`len == 0`,
-        // `reverify == true`) and cache misses always re-verify against the trusted head.
+        // Local `DropVersions` / `MakeVersion(keep_last)` / `DeleteCell` / `ShredCell` /
+        // `ShrinkMemory` / drain evict `block_readers` immediately; KMS ring revocation and pin
+        // expiry are caught in memory via `reader.is_halted()` / `reader.info()`; remote version
+        // or cell removals are observed immediately on `len == 0` probes (`reverify == true`) and
+        // within `reverify_ttl` even under continuous warm reads.
         if !reverify {
             let now = tokio::time::Instant::now();
             let cached = {
                 let cache = &mut *self.block_readers.lock().unwrap();
                 cache.purge_stale(now);
+                let reverify_ttl = cache.reverify_ttl;
                 if let Some(entry) = cache.entries.get_mut(&key) {
-                    if !entry.reader.is_halted() && entry.reader.info().is_ok() {
+                    if !entry.reader.is_halted()
+                        && now.saturating_duration_since(entry.verified_at) < reverify_ttl
+                        && entry.reader.info().is_ok()
+                    {
                         if !cache.closed {
                             cache.seq = cache.seq.wrapping_add(1);
                             entry.last_used = now;
                             entry.seq = cache.seq;
                         }
-                        Some((
-                            Arc::clone(&entry.reader),
-                            Arc::clone(&entry.blocks),
-                            entry.capacity,
-                        ))
-                    } else {
+                        Some((Arc::clone(&entry.reader), Arc::clone(&entry.blocks), entry.capacity))
+                    } else if entry.reader.is_halted() || entry.reader.info().is_err() {
                         cache.entries.remove(&key);
+                        None
+                    } else {
+                        // `reverify_ttl` elapsed: keep the entry so `open_uploaded` below can
+                        // reuse its `BlockDevice` radix cache once re-verified, or evict on error.
                         None
                     }
                 } else {
@@ -334,10 +353,12 @@ impl Versions {
             }
         }
 
-        // Snapshot the invalidation generation BEFORE any await (`open_uploaded` / `recover`) so
-        // any concurrent DropVersions / DeleteCell / ShredCell / ShrinkMemory / drain fences this
-        // call from populating or refreshing the cache.
+        // Snapshot the invalidation generation and verification start time BEFORE any await
+        // (`open_uploaded` / `recover`) so any concurrent DropVersions / MakeVersion(keep_last) /
+        // DeleteCell / ShredCell / ShrinkMemory / drain fences this call from populating or
+        // refreshing the cache, and `verified_at` conservatively bounds staleness.
         let cache_gen = self.block_readers.lock().unwrap().generation;
+        let verified_at = tokio::time::Instant::now();
 
         let reader = match self.open_uploaded(daemon, key, Kind::Disk).await {
             Ok(reader) => reader,
@@ -356,6 +377,7 @@ impl Versions {
                 if Arc::ptr_eq(&entry.reader, &reader) {
                     if !cache.closed && cache.generation == cache_gen {
                         entry.last_used = now;
+                        entry.verified_at = verified_at;
                         entry.seq = next_seq;
                         cache.seq = next_seq;
                     }
@@ -385,6 +407,7 @@ impl Versions {
                 if let Some(existing) = cache.entries.get_mut(&key) {
                     if Arc::ptr_eq(&existing.reader, &reader) {
                         existing.last_used = now;
+                        existing.verified_at = verified_at;
                         existing.seq = seq;
                         return Ok((
                             Arc::clone(&existing.reader),
@@ -407,6 +430,7 @@ impl Versions {
                         blocks: Arc::clone(&blocks),
                         capacity,
                         last_used: now,
+                        verified_at,
                         seq,
                     },
                 );
@@ -448,13 +472,13 @@ impl Versions {
             let reverify = len == 0 || attempt > 0;
             let (reader, blocks, capacity) =
                 match self.open_read_only_block(daemon, key, reverify).await {
-                Ok(opened) => opened,
-                Err(err) if err.errno == Errno::ESTALE && attempt + 1 < MAX_OPEN_RETRIES => {
-                    self.invalidate_block_reader(key);
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
+                    Ok(opened) => opened,
+                    Err(err) if err.errno == Errno::ESTALE && attempt + 1 < MAX_OPEN_RETRIES => {
+                        self.invalidate_block_reader(key);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
             if offset > capacity {
                 return Err(Errno::EINVAL.into());
             }

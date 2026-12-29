@@ -349,6 +349,9 @@ impl EmbeddedCell {
             .run(async move { open_cell.make_version_uploaded(keep_last).await })
             .await
             .map_err(|err| err.errno().unwrap_or(Errno::EIO))?;
+        if keep_last.is_some() {
+            self.daemon.versions.invalidate_cell_block_readers(id);
+        }
         Ok(cladefs_core::CellVersion { tenant: id.tenant, cell: id.id, version })
     }
 }

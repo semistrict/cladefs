@@ -812,6 +812,7 @@ impl Connection {
                 Box::pin(open_cell.drop_versions(&ids)).await.map_err(|err| {
                     cells::errno_of(format_args!("dropping version {version:x}"), err)
                 })?;
+                self.tenant.daemon.versions.invalidate_block_reader((open_cell.cell(), *version));
                 self.versions_made.with(Mutex::lock).remove(version);
                 Ok(())
             }

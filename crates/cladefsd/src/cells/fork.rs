@@ -673,6 +673,9 @@ pub(crate) async fn make_version(
             .map_err(|err| {
                 error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
             })?;
+        if keep_last.is_some() {
+            daemon.versions.invalidate_cell_block_readers(open_cell.cell());
+        }
         Ok(id)
     })
     .await
