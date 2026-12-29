@@ -963,7 +963,7 @@ mod host {
             } else if said == says::CHECKED {
                 checked = true;
                 if checked_at > 0 {
-                    // explore.py wants it reached: a run without it checked empty disks alone.
+                    // explore.ts wants it reached: a run without it checked empty disks alone.
                     buggify::probe("vm_crash_steps_checked");
                 }
             } else if !said.starts_with("VM ") {
@@ -1102,7 +1102,7 @@ mod host {
         buggify::setup_complete();
         let seed = buggify::below(u64::MAX);
         if seed != 0 {
-            // explore.py wants it reached: without it, every branch took the same steps.
+            // explore.ts wants it reached: without it, every branch took the same steps.
             buggify::probe("vm_crash_seed_drawn");
         }
         let mut durable = 0;

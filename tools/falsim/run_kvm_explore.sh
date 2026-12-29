@@ -55,7 +55,7 @@
 #   EXPLORE_VM_JOBS    --jobs for vm_* suites running nested KVM (default min(EXPLORE_JOBS, 4))
 #   EXPLORE_WALL_TIMEOUT_S  each branch's --wall-timeout-s (default 300: a branch of today's
 #                      cladefs takes 30-100 s of wall time, more with many beside it)
-#   EXPLORE_EXTRA_ARGS more arguments for explore.py
+#   EXPLORE_EXTRA_ARGS more arguments for explore.ts
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -111,9 +111,10 @@ esac
 # shared-page timer, and buffered trace events, #38 zero-exit coverage open check, #39 guest-kernel
 # deterministic futex/epoll/userfaultfd schedule perturbation, #40 cross-node semantic state
 # guidance, persistent corpus, fast SIMD SanCov scan, and per-branch max_probes, #41 ReplaceNode
-# wiped-disk pod replacement + mixed-version per-node rootfs clusters, and #43 post-mount disk
-# fault arming, transient disk stalls/EIO bursts, and probe-triggered faults/forks).
-PINNED_FALSIM_REV=3bbcff25f8a615534fd0df42b4025972bbe6f1df
+# wiped-disk pod replacement + mixed-version per-node rootfs clusters, #43 post-mount disk fault
+# arming, transient disk stalls/EIO bursts, and probe-triggered faults/forks, #44 TypeScript SDK
+# (`sdk/ts/sdk`), #47 eBPF kfunc bridge, and #49 coordinator scaling).
+PINNED_FALSIM_REV=7d4b03728d8b1751a36637b920ca82f02c2452f8
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
@@ -138,7 +139,7 @@ CORE_SUITES="k8s_rolling_churn online_sweep full_chaos multi_vm_density concurre
 EXTRA_SUITES="pressure_reclaim_gc mixed ephemeral memory fencing deep multibucket stream_block import_fuzz storage_chaos uffd_memory fdisk_window hostile_fuzz security_drain crash_emfile fdisk_race tamper_fuzz two_bucket_outage toml_jbod warm_hydrator kms_rotate lifecycle_acl"
 
 # Default nightly set: the core suites plus a day-of-week rotating slice (4 suites/night) of the
-# 22 extra suites so every suite in explore.py runs every week. Pass EXPLORE_SUITES=all or =extra
+# 22 extra suites so every suite in explore.ts runs every week. Pass EXPLORE_SUITES=all or =extra
 # to run every suite in one invocation.
 if [ -z "${EXPLORE_SUITES:-}" ] || [ "${EXPLORE_SUITES:-}" = "nightly" ]; then
     read -r -a _EXTRA_ARR <<< "$EXTRA_SUITES"
@@ -175,9 +176,18 @@ if [ -z "${EXPLORE_VM_JOBS:-}" ]; then
     [ "$EXPLORE_VM_JOBS" -gt 4 ] && EXPLORE_VM_JOBS=4
 fi
 
+if ! command -v node >/dev/null 2>&1; then
+    echo "error: node (>= 22.18) is required to run tools/falsim/explore.ts" >&2
+    exit 1
+fi
+if ! node -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 18) ? 0 : 1)'; then
+    echo "error: node >= 22.18 is required for native TypeScript execution (found $(node -v))" >&2
+    exit 1
+fi
+NODE=(node)
+
 if [ "$FALSIM_BACKEND" = "hotbed" ]; then
     echo "=== Hotbed L0 Falsim runner active (bridge=${HOTBED_FALSIM_URL}, shards=${EXPLORE_SHARDS}${EXPLORE_NODE:+, node=${EXPLORE_NODE}}) ==="
-    PYTHON=(python3)
     FALSIM_INITRD="${FALSIM_INITRD:-}"
 else
     # Keep git checkout in a subdirectory so prebuilt/<key>/ and guest-x86_64/ live alongside it
@@ -229,16 +239,25 @@ else
     fi
 
     if [ "$USED_PREBUILT" = 1 ]; then
-        # Lightweight sparse checkout of sdk/python at the exact commit verified in manifest.json.
+        # Lightweight sparse checkout of sdk/ts/sdk + cluster.proto at the exact commit verified in manifest.json.
         if [ ! -d "$FALSIM_REPO/.git" ]; then
-            echo "=== Fetching Falsim Python SDK (${CUR_REV:0:12}) into $FALSIM_REPO ==="
+            echo "=== Fetching Falsim TypeScript SDK (${CUR_REV:0:12}) into $FALSIM_REPO ==="
             rm -rf "$FALSIM_REPO"
             mkdir -p "$(dirname "$FALSIM_REPO")"
             if ! git clone --quiet --filter=blob:none --no-checkout --sparse "$FALSIM_GIT_URL" "$FALSIM_REPO" 2>/dev/null; then
                 rm -rf "$FALSIM_REPO"
                 git clone --quiet --no-checkout --sparse "$FALSIM_GIT_URL" "$FALSIM_REPO"
             fi
-            git -C "$FALSIM_REPO" sparse-checkout set sdk/python
+        fi
+        if [ ! -f "$FALSIM_REPO/sdk/ts/sdk/package.json" ] \
+            || [ ! -f "$FALSIM_REPO/proto/falsim/cluster/v1/cluster.proto" ]; then
+            git -C "$FALSIM_REPO" sparse-checkout set --no-cone \
+                /package.json \
+                /pnpm-workspace.yaml \
+                /pnpm-lock.yaml \
+                /tsconfig.base.json \
+                /proto/falsim/cluster/v1/cluster.proto \
+                /sdk/ts/sdk/
         fi
         if ! git -C "$FALSIM_REPO" cat-file -e "$CUR_REV^{commit}" 2>/dev/null; then
             git -C "$FALSIM_REPO" fetch --quiet --tags origin
@@ -249,7 +268,7 @@ else
         # Not to the commit it is at already: runs side by side in one workspace, a seed each,
         # would meet at git's lock, and all but one end there.
         if [ "$(git -C "$FALSIM_REPO" rev-parse HEAD 2>/dev/null || true)" != "$CUR_REV" ] \
-            || [ ! -f "$FALSIM_REPO/sdk/python/pyproject.toml" ]; then
+            || [ ! -f "$FALSIM_REPO/sdk/ts/sdk/package.json" ]; then
             git -C "$FALSIM_REPO" checkout --quiet --detach "$CUR_REV"
         fi
     else
@@ -347,20 +366,48 @@ extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdK
     done
     echo "=== Falsim binary: $FALSIM_BIN | Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
 
-    # 3. The Falsim Python SDK's environment: uv's, or python3's when it already has the SDK.
-    SDK="$FALSIM_REPO/sdk/python"
-    export PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}"
-    if command -v uv >/dev/null 2>&1; then
-        PYTHON=(uv run --directory "$SDK" python)
-    elif python3 -c "from falsim import Cluster, DiskFaults" >/dev/null 2>&1; then
-        PYTHON=(python3)
-    else
-        echo "=== Installing uv into $HOME/.local/bin ==="
-        mkdir -p "$HOME/.local/bin"
-        curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh
-        command -v uv >/dev/null 2>&1 || { echo "error: uv is not on PATH after installing it" >&2; exit 1; }
-        PYTHON=(uv run --directory "$SDK" python)
+    # 3. Build the Falsim TypeScript SDK once per commit (cached in $FALSIM_CACHE_DIR).
+    TS_SDK_ENTRY="$FALSIM_REPO/sdk/ts/sdk/dist/index.js"
+    TS_SDK_REV_FILE="$FALSIM_REPO/sdk/ts/sdk/dist/.ts-sdk-built-rev"
+    build_ts_sdk() {
+        if [ -f "$TS_SDK_ENTRY" ] && [ "$CUR_REV" = "$(cat "$TS_SDK_REV_FILE" 2>/dev/null)" ] \
+            && [ "$FALSIM_REBUILD" != 1 ]; then
+            return 0
+        fi
+        local pnpm_cmd=()
+        if command -v pnpm >/dev/null 2>&1; then
+            pnpm_cmd=(pnpm)
+        elif command -v corepack >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack enable --install-directory "$HOME/.local/bin" pnpm
+            pnpm_cmd=(pnpm)
+        else
+            echo "=== Installing pnpm into $HOME/.local ==="
+            mkdir -p "$HOME/.local/bin"
+            npm install --prefix "$HOME/.local" --no-save pnpm@10.34.10 >/dev/null
+            pnpm_cmd=("$HOME/.local/node_modules/.bin/pnpm")
+        fi
+        echo "=== Building Falsim TypeScript SDK (${CUR_REV:0:12}) ==="
+        (
+            cd "$FALSIM_REPO"
+            COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "${pnpm_cmd[@]}" install --filter falsim-sdk --frozen-lockfile --ignore-scripts
+            COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "${pnpm_cmd[@]}" --filter falsim-sdk build
+        )
+        printf '%s\n' "$CUR_REV" > "$TS_SDK_REV_FILE"
+    }
+    if [ ! -f "$TS_SDK_ENTRY" ] || [ "$CUR_REV" != "$(cat "$TS_SDK_REV_FILE" 2>/dev/null)" ] \
+        || [ "$FALSIM_REBUILD" = 1 ]; then
+        if command -v flock >/dev/null 2>&1; then
+            (
+                flock -x 9
+                build_ts_sdk
+            ) 9>"$FALSIM_REPO/.ts-sdk-build.lock"
+        else
+            build_ts_sdk
+        fi
     fi
+    [ -f "$TS_SDK_ENTRY" ] || { echo "error: Falsim TypeScript SDK entry $TS_SDK_ENTRY is missing" >&2; exit 1; }
+    export FALSIM_TS_SDK="$TS_SDK_ENTRY"
 fi
 
 # 4. The cladefs rootfs (CladeFS snapshot in `hotbed` mode, standalone EROFS in `local` mode).
@@ -495,7 +542,7 @@ for suite in "${SUITES[@]}"; do
     echo ""
     echo "=== Suite ${suite} (backend=${FALSIM_BACKEND}, budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${SUITE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
     set +e
-    bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/falsim/explore.py" \
+    bounded "$SUITE_LIMIT_S" "${NODE[@]}" "$REPO_ROOT/tools/falsim/explore.ts" \
         --suite "$suite" \
         "${BACKEND_FLAGS[@]}" \
         --rootfs "$SUITE_ROOTFS" \
@@ -516,52 +563,59 @@ done
 # 6. The summary; non-zero when a suite failed to run or found a failure.
 echo ""
 echo "=== KVM exploration summary ==="
-python3 - "${SUITE_RESULTS[@]}" <<'PYEOF'
-import json
-import os
-import sys
+node - "${SUITE_RESULTS[@]}" <<'JSEOF'
+const fs = require("node:fs");
 
-headers = ("suite", "branches", "passed", "real_failures", "max_depth", "bps",
-           "ops_s", "features", "state_pairs", "sched_ev", "sys_feat", "sys_drop", "probes", "buggify")
-rows = []
-any_failure = False
-for item in sys.argv[1:]:
-    suite, rc_str, report_path = item.split(":", 2)
-    rc = int(rc_str)
-    if not os.path.exists(report_path):
-        any_failure = True
-        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 10)
-        continue
-    with open(report_path, encoding="utf-8") as f:
-        report = json.load(f)
-    outcomes = report.get("outcomes", [])
-    real_failures = report["real_failures_count"]
-    # explore.py's status covers a suite that explored nothing, whatever its branches reported.
-    if real_failures or rc != 0:
-        any_failure = True
-    rows.append((
-        suite,
-        str(report.get("total_branches", 0)),
-        str(report.get("passed", 0)),
-        str(real_failures),
-        str(max((o.get("depth", 0) for o in outcomes), default=0)),
-        f"{report.get('branches_per_sec', 0.0):.2f}",
-        f"{report.get('chaos_ops_per_sec', 0.0):.1f}",
-        str(report.get("features", 0)),
-        str(report.get("cross_node_state_pairs", 0)),
-        str(report.get("sched_fuzz_events", 0)),
-        str(report.get("syscall_features", 0)),
-        str(report.get("syscalls_dropped", 0)),
-        str(len(report.get("probes", []))),
-        str(report.get("buggify_sites", 0)),
-    ))
+const headers = [
+  "suite", "branches", "passed", "real_failures", "max_depth", "bps",
+  "ops_s", "features", "state_pairs", "sched_ev", "sys_feat", "sys_drop", "probes", "buggify",
+];
+const rows = [];
+let anyFailure = false;
+for (const item of process.argv.slice(2)) {
+  const firstColon = item.indexOf(":");
+  const secondColon = item.indexOf(":", firstColon + 1);
+  const suite = item.slice(0, firstColon);
+  const rc = Number.parseInt(item.slice(firstColon + 1, secondColon), 10);
+  const reportPath = item.slice(secondColon + 1);
+  if (!fs.existsSync(reportPath)) {
+    anyFailure = true;
+    rows.push([suite, "-", "-", rc === 124 ? "HUNG" : `ERR(rc=${rc})`, ...Array(10).fill("-")]);
+    continue;
+  }
+  const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+  const outcomes = Array.isArray(report.outcomes) ? report.outcomes : [];
+  const realFailures = Number(report.real_failures_count ?? 0);
+  // explore.ts's status covers a suite that explored nothing, whatever its branches reported.
+  if (realFailures || rc !== 0) {
+    anyFailure = true;
+  }
+  const maxDepth = outcomes.reduce((acc, o) => Math.max(acc, Number(o.depth ?? 0)), 0);
+  rows.push([
+    suite,
+    String(report.total_branches ?? 0),
+    String(report.passed ?? 0),
+    String(realFailures),
+    String(maxDepth),
+    Number(report.branches_per_sec ?? 0).toFixed(2),
+    Number(report.chaos_ops_per_sec ?? 0).toFixed(1),
+    String(report.features ?? 0),
+    String(report.cross_node_state_pairs ?? 0),
+    String(report.sched_fuzz_events ?? 0),
+    String(report.syscall_features ?? 0),
+    String(report.syscalls_dropped ?? 0),
+    String(Array.isArray(report.probes) ? report.probes.length : 0),
+    String(report.buggify_sites ?? 0),
+  ]);
+}
 
-widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))]
-def fmt(cols):
-    return "  ".join([cols[0].ljust(widths[0])] + [c.rjust(w) for c, w in zip(cols[1:], widths[1:])])
-print(fmt(headers))
-print("  ".join("-" * w for w in widths))
-for r in rows:
-    print(fmt(r))
-sys.exit(1 if any_failure else 0)
-PYEOF
+const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+const fmt = (cols) =>
+  cols.map((c, i) => (i === 0 ? c.padEnd(widths[i]) : c.padStart(widths[i]))).join("  ");
+console.log(fmt(headers));
+console.log(widths.map((w) => "-".repeat(w)).join("  "));
+for (const r of rows) {
+  console.log(fmt(r));
+}
+process.exit(anyFailure ? 1 : 0);
+JSEOF

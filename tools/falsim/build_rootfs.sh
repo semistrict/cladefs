@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Builds the rootfs Falsim exploration's guests boot (tools/falsim/explore.py): what
+# Builds the rootfs Falsim exploration's guests boot (tools/falsim/explore.ts): what
 # //:falsim_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
 # (--config=falsim-x86_64; --config=falsim-sancov-x86_64 with SANCOV=1), a static busybox, and
 # e2fsprogs with its shared libraries. With VM=1, also a second image, which adds

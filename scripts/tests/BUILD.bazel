@@ -217,3 +217,19 @@ _TEST_CI_DATA = [
     )
     for f, extra_data in _RUST_TOOL_TESTS.items()
 ]
+
+sh_test(
+    name = "test_falsim_explore_ts",
+    srcs = ["run_node_test.sh"],
+    args = [
+        "$(NODE_PATH)",
+        "tools/falsim/explore.test.ts",
+    ],
+    data = [
+        "//crates/cladefs:crate_files",
+        "//tools/falsim:all_files",
+        "@rules_nodejs//nodejs:current_node_runtime",
+    ],
+    tags = ["scripts"],
+    toolchains = ["@rules_nodejs//nodejs:current_node_toolchain"],
+)
