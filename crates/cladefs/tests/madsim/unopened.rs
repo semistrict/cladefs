@@ -1147,6 +1147,7 @@ async fn transient_unattended_glitches_finish_within_drain_audit() {
         .drained(SOURCE, Duration::from_secs(3))
         .await
         .unwrap_or_else(|left| panic!("transient glitches wedged drain past 3 s: {left}"));
+    scene.gone(SOURCE).await;
     restore.await.unwrap();
     scene.found_by(2, &cell).await;
 }

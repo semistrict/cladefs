@@ -94,9 +94,9 @@ pub struct Opening {
     pub around_cache: bool,
     /// How its uploader keeps its cell in its bucket, taking its head.
     pub keeping: local_cell::upload::Options,
-    /// An already-fetched head read to reuse on the first inspect/open attempt instead of
-    /// re-reading `<C>head` and re-listing epochs.
-    initial_head: Option<bucket_cell::head::Read>,
+    /// An already-fetched head read bound to its source bucket and cell ID, reused on the first
+    /// inspect/open attempt when the directory resolves to the same bucket and cell.
+    initial_head: Option<host_cell::BoundHead>,
 }
 
 /// Metadata-only snapshot returned by [`Opening::inspect`] for a closed cell (board 16190,
@@ -170,8 +170,9 @@ impl Opening {
         self
     }
 
-    /// Reuses an already-fetched [`bucket_cell::head::Read`] on the first inspect or open attempt.
-    pub fn with_initial_head(mut self, head: bucket_cell::head::Read) -> Self {
+    /// Reuses an already-fetched [`host_cell::BoundHead`] on the first inspect or open attempt
+    /// when the directory resolves to the same bucket instance and cell ID.
+    pub fn with_initial_head(mut self, head: host_cell::BoundHead) -> Self {
         self.initial_head = Some(head);
         self
     }
@@ -319,7 +320,7 @@ impl Opening {
                     opened
                 }
                 false => {
-                    let opened = host_cell::open_with_head_on(
+                    let opened = host_cell::open_with_bound_head_on(
                         &self.host,
                         path,
                         self.keeping.clone(),

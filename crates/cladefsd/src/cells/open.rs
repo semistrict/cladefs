@@ -368,7 +368,7 @@ pub(super) async fn inspect_closed(
 async fn inspect_held(
     daemon: &Arc<Daemon>,
     path: &Path,
-    initial_head: Option<bucket_cell::head::Read>,
+    initial_head: Option<cladefs_core::host_cell::BoundHead>,
 ) -> Result<Option<cladefs_core::InspectedCell>, CellError> {
     attached_detailed(daemon, path, async |keeping| {
         let opening = match initial_head {
@@ -392,7 +392,7 @@ fn here(daemon: &Daemon, keeping: local_cell::upload::Options) -> Opening {
 pub(crate) async fn lacks_uploads(
     daemon: &Arc<Daemon>,
     path: &Path,
-    initial_head: Option<bucket_cell::head::Read>,
+    initial_head: Option<cladefs_core::host_cell::BoundHead>,
 ) -> Result<bool, CellError> {
     let Some(cell) = inspect_held(daemon, path, initial_head).await? else { return Ok(true) };
     Ok(cell.durable.is_some_and(|durable| !durable.current_in_bucket(cell.committed)))
@@ -404,7 +404,7 @@ pub(crate) async fn lacks_uploads(
 pub(crate) async fn open_to_upload(
     daemon: &Arc<Daemon>,
     path: &Path,
-    initial_head: Option<bucket_cell::head::Read>,
+    initial_head: Option<cladefs_core::host_cell::BoundHead>,
 ) -> Result<OpenCell, CellError> {
     attached_detailed(daemon, path, async |keeping| {
         let still = bucket_cell::head::Still::Here;
