@@ -36,6 +36,8 @@ RUN_AUDIT="${RUN_AUDIT:-0}"
 CHAOS_AUDIT_DRAIN_MS="${CHAOS_AUDIT_DRAIN_MS:-3000}"
 CHAOS_VQ_ROUNDS="${CHAOS_VQ_ROUNDS:-2}"
 CHAOS_VQ_THREADS="${CHAOS_VQ_THREADS:-4}"
+CHAOS_HOST_IPS="${CHAOS_HOST_IPS:-10.0.0.2 10.0.0.3}"
+CHAOS_ZONES="${CHAOS_ZONES:-}"
 
 report_fail() {
     _id="$1"
@@ -79,7 +81,7 @@ wait_host_ready() {
 }
 
 check_panics() {
-    for _h in 10.0.0.2 10.0.0.3; do
+    for _h in $CHAOS_HOST_IPS; do
         _res=$(agent_health "$_h")
         case "$_res" in
             PANIC*)
@@ -91,11 +93,12 @@ check_panics() {
     return 0
 }
 
-# Wait until both daemons are up and serving, then signal Falsim to fork its exploration branches
+# Wait until all daemons are up and serving, then signal Falsim to fork its exploration branches
 # here instead of guessing a fixed warm_ms. Falsim disables nemesis and BUGGIFY until this signal.
 if [ "${SIGNAL_SETUP_COMPLETE:-1}" = "1" ]; then
-    wait_host_ready 10.0.0.2 || { report_fail "setup_host_a_unready" "host-a did not become healthy"; exit 1; }
-    wait_host_ready 10.0.0.3 || { report_fail "setup_host_b_unready" "host-b did not become healthy"; exit 1; }
+    for _h in $CHAOS_HOST_IPS; do
+        wait_host_ready "$_h" || { report_fail "setup_host_unready" "host $_h did not become healthy"; exit 1; }
+    done
     printf '%s\n' '{"antithesis_setup":{"status":"complete"}}' >> /dev/falsim 2>/dev/null || true
     # Falsim stops at the end of the 5 ms virtual-time window in which it saw the signal.
     sleep 0.02
@@ -213,10 +216,16 @@ if [ "$FAST_DRIVER" = "1" ] || [ "$CHAOS_SUITE" = "multi_vm_density" ]; then
         WORKLOAD_RC=$?
         set -e
     else
+        set --
+        for _h in $CHAOS_HOST_IPS; do
+            set -- "$@" "${_h}:9101"
+        done
+        if [ -n "$CHAOS_ZONES" ]; then
+            set -- "$@" --zones "$CHAOS_ZONES"
+        fi
         set +e
         /bin/cladefs-chaos-client orchestrate \
-            10.0.0.2:9101 \
-            10.0.0.3:9101 \
+            "$@" \
             --suite "$CHAOS_SUITE" \
             --workers "$CHAOS_WORKERS" \
             --budget-ms "$CHAOS_BUDGET_MS" \
@@ -252,11 +261,19 @@ if [ "$RUN_AUDIT" = "1" ] && [ "$WORKLOAD_RC" -eq 0 ]; then
         if [ ! -f /tmp/chaos-model.json ]; then
             printf '{"cells":{}}\n' > /tmp/chaos-model.json
         fi
+        AUDIT_HOSTS=""
+        for _h in $CHAOS_HOST_IPS; do
+            if [ -n "$AUDIT_HOSTS" ]; then
+                AUDIT_HOSTS="${AUDIT_HOSTS},${_h}:9100"
+            else
+                AUDIT_HOSTS="${_h}:9100"
+            fi
+        done
         /bin/cladefs-cluster-audit cluster \
             --s3 http://10.0.0.1:9000 \
             --bucket cladefs \
             --model /tmp/chaos-model.json \
-            --hosts 10.0.0.2:9100,10.0.0.3:9100 \
+            --hosts "$AUDIT_HOSTS" \
             --check-drain-ms "$CHAOS_AUDIT_DRAIN_MS"
     else
         echo "WARN: RUN_AUDIT=1 requested but /bin/cladefs-cluster-audit is not present" >&2
