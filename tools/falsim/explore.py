@@ -112,27 +112,20 @@ def resolve_backend(args: argparse.Namespace) -> str:
     return "local"
 
 
-def resolve_rootfs(args: argparse.Namespace, backend: str) -> tuple[str, str | None, str]:
-    """Resolves `--rootfs` / `$FALSIM_ROOTFS` to `(root_ref, root_hash, display_name)`.
-
-    Accepts a direct `cladefs-snap://...` or `nbd+unix://...` URI, a `.snapshot` / `.snapshot.json`
-    file emitted by `build_rootfs.sh` (`ROOTFS_TARGET=hotbed`), or a local rootfs path.
-    """
-    raw = args.rootfs or os.environ.get("FALSIM_ROOTFS")
-    if not raw:
-        raise SystemExit("explore.py: no rootfs: pass --rootfs or set FALSIM_ROOTFS")
-    root_hash = args.root_hash or os.environ.get("FALSIM_ROOT_HASH") or None
-
+def _resolve_rootfs_ref(
+    raw: str, root_hash: str | None, backend: str, flag_name: str
+) -> tuple[str, str | None, str]:
+    """Resolves a rootfs path, `.snapshot`/`.snapshot.json` file, or URI to `(ref, hash, label)`."""
     if raw.startswith(("cladefs-snap://", "nbd+unix://")):
         if backend == "local" and raw.startswith("cladefs-snap://"):
             raise SystemExit(
-                f"explore.py: rootfs {raw} is a CladeFS snapshot ref and requires --backend hotbed"
+                f"explore.py: {flag_name} {raw} is a CladeFS snapshot ref and requires --backend hotbed"
             )
         return raw, root_hash, raw
 
     path = Path(raw).expanduser()
     if not path.exists():
-        raise SystemExit(f"explore.py: rootfs {path} does not exist")
+        raise SystemExit(f"explore.py: {flag_name} {path} does not exist")
 
     if path.name.endswith(".snapshot.json"):
         meta = json.loads(path.read_text(encoding="utf-8"))
@@ -166,6 +159,30 @@ def resolve_rootfs(args: argparse.Namespace, backend: str) -> tuple[str, str | N
         return ref, root_hash, f"{path.name}({ref})"
 
     return str(path), root_hash, path.name
+
+
+def resolve_rootfs(args: argparse.Namespace, backend: str) -> tuple[str, str | None, str]:
+    """Resolves `--rootfs` / `$FALSIM_ROOTFS` to `(root_ref, root_hash, display_name)`.
+
+    Accepts a direct `cladefs-snap://...` or `nbd+unix://...` URI, a `.snapshot` / `.snapshot.json`
+    file emitted by `build_rootfs.sh` (`ROOTFS_TARGET=hotbed`), or a local rootfs path.
+    """
+    raw = args.rootfs or os.environ.get("FALSIM_ROOTFS")
+    if not raw:
+        raise SystemExit("explore.py: no rootfs: pass --rootfs or set FALSIM_ROOTFS")
+    root_hash = args.root_hash or os.environ.get("FALSIM_ROOT_HASH") or None
+    return _resolve_rootfs_ref(raw, root_hash, backend, "rootfs")
+
+
+def resolve_host_b_rootfs(
+    args: argparse.Namespace, backend: str
+) -> tuple[str | None, str | None, str | None]:
+    """Resolves optional `--host-b-rootfs` / `$FALSIM_HOST_B_ROOTFS` for mixed-version clusters."""
+    raw = args.host_b_rootfs or os.environ.get("FALSIM_HOST_B_ROOTFS")
+    if not raw:
+        return None, None, None
+    root_hash = args.host_b_root_hash or os.environ.get("FALSIM_HOST_B_ROOT_HASH") or None
+    return _resolve_rootfs_ref(raw, root_hash, backend, "--host-b-rootfs")
 
 
 def extract_probe_sites_from_elf(path: Path) -> list[str]:
@@ -370,6 +387,8 @@ def build_vm_handover_cluster_spec(
     root_ref: str,
     root_hash: str | None = None,
     root_label: str | None = None,
+    host_b_root_ref: str | None = None,
+    host_b_root_hash: str | None = None,
 ) -> dict[str, Any]:
     """Two nested-KVM cladefsd hosts + S3 bucket + driver: boots real Firecracker VMs on host-a
     and host-b, hands the disk cell over across hosts via CellMove, and checks durability under
@@ -399,6 +418,7 @@ def build_vm_handover_cluster_spec(
         "max_clock_drift_ppm": args.max_clock_drift_ppm,
         "crash_prob_ppm": 0,
         "restart_prob_ppm": args.restart_ppm,
+        "replace_prob_ppm": 0,
         "max_crashed": 0,
         "protect_nodes": ["driver", "bucket"],
     }
@@ -432,8 +452,8 @@ def build_vm_handover_cluster_spec(
                 ["/bin/sh", "/tmp/host_explore.sh"],
                 ip=ip,
                 role="service",
-                root=root_ref,
-                root_hash=root_hash,
+                root=host_b_root_ref if (idx == 1 and host_b_root_ref) else root_ref,
+                root_hash=host_b_root_hash if (idx == 1 and host_b_root_ref) else root_hash,
                 mem_mib=args.vm_host_mem_mib,
                 disk_mib=args.vm_host_disk_mib,
                 disk_mount="/data",
@@ -488,6 +508,8 @@ def build_cluster_spec(
     root_ref: str,
     root_hash: str | None = None,
     root_label: str | None = None,
+    host_b_root_ref: str | None = None,
+    host_b_root_hash: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Declarative `ClusterSpecFile` dict for the suite and where exploration forks its branches.
 
@@ -500,9 +522,17 @@ def build_cluster_spec(
             "warm_until_signal": "setup_complete"
         }
     if args.suite == "vm_handover":
-        return build_vm_handover_cluster_spec(args, root_ref, root_hash, root_label), {
-            "warm_until_signal": "setup_complete"
-        }
+        return (
+            build_vm_handover_cluster_spec(
+                args,
+                root_ref,
+                root_hash,
+                root_label,
+                host_b_root_ref=host_b_root_ref,
+                host_b_root_hash=host_b_root_hash,
+            ),
+            {"warm_until_signal": "setup_complete"},
+        )
 
     # Auto-enable topology/runtime flags required by specialized suites so every suite works with
     # just `--suite NAME`.
@@ -537,6 +567,7 @@ def build_cluster_spec(
         "max_clock_drift_ppm": args.max_clock_drift_ppm,
         "crash_prob_ppm": args.crash_ppm,
         "restart_prob_ppm": args.restart_ppm,
+        "replace_prob_ppm": args.replace_ppm,
         "max_crashed": 1,
         "protect_nodes": protect,
     }
@@ -689,8 +720,8 @@ def build_cluster_spec(
                 ["/bin/sh", "/tmp/host_explore.sh"],
                 ip=ip,
                 role="service",
-                root=root_ref,
-                root_hash=root_hash,
+                root=host_b_root_ref if (idx == 1 and host_b_root_ref) else root_ref,
+                root_hash=host_b_root_hash if (idx == 1 and host_b_root_ref) else root_hash,
                 mem_mib=args.host_mem_mib,
                 disk_mib=args.host_disk_mib,
                 disk_mount="/data",
@@ -1203,7 +1234,16 @@ async def run_explore(args: argparse.Namespace) -> int:
         )
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     root_ref, root_hash, root_label = resolve_rootfs(args, backend)
-    spec, fork_at = build_cluster_spec(args, root_ref, root_hash=root_hash, root_label=root_label)
+    host_b_root_ref, host_b_root_hash, host_b_root_label = resolve_host_b_rootfs(args, backend)
+    spec, fork_at = build_cluster_spec(
+        args,
+        root_ref,
+        root_hash=root_hash,
+        root_label=root_label,
+        host_b_root_ref=host_b_root_ref,
+        host_b_root_hash=host_b_root_hash,
+    )
+    host_b_desc = f", host_b_rootfs={host_b_root_label}" if host_b_root_label else ""
     print(
         f"=== {args.mode} exploration ({backend}): branches={args.branches}, budget={args.time_budget_s}s, "
         f"jobs={args.jobs}, shards={args.shards if backend == 'hotbed' else 1}, "
@@ -1211,10 +1251,11 @@ async def run_explore(args: argparse.Namespace) -> int:
         f"minimize={args.minimize}, disk_faults={args.disk_faults}, io_error_ppm={args.io_error_ppm}, "
         f"disk_lat_us={args.disk_read_latency_us}/{args.disk_write_latency_us}/{args.disk_flush_latency_us}"
         f"+-{args.disk_jitter_us}, asym_part_ppm={args.asymmetric_partition_ppm}, "
-        f"clog_ppm={args.clog_ppm}, clock_step_ppm={args.clock_step_ppm}({args.max_clock_step_ms}ms), "
+        f"clog_ppm={args.clog_ppm}, replace_ppm={args.replace_ppm}, "
+        f"clock_step_ppm={args.clock_step_ppm}({args.max_clock_step_ms}ms), "
         f"clock_drift_change_ppm={args.clock_drift_change_ppm}({args.max_clock_drift_ppm}ppm), "
         f"edge_pause_ppm={args.edge_pause_ppm}({args.edge_pause_mode}), "
-        f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes} ==="
+        f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes}{host_b_desc} ==="
     )
 
     if backend == "hotbed":
@@ -1402,7 +1443,15 @@ async def run_once(args: argparse.Namespace) -> int:
     """
     backend = resolve_backend(args)
     root_ref, root_hash, root_label = resolve_rootfs(args, backend)
-    spec, _ = build_cluster_spec(args, root_ref, root_hash=root_hash, root_label=root_label)
+    host_b_root_ref, host_b_root_hash, _ = resolve_host_b_rootfs(args, backend)
+    spec, _ = build_cluster_spec(
+        args,
+        root_ref,
+        root_hash=root_hash,
+        root_label=root_label,
+        host_b_root_ref=host_b_root_ref,
+        host_b_root_hash=host_b_root_hash,
+    )
     if backend == "hotbed":
         bridge_url = args.hotbed_url or os.environ.get("HOTBED_FALSIM_URL")
         if not bridge_url:
@@ -1550,6 +1599,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional immutable rootfs identity hash (default: $FALSIM_ROOT_HASH or sibling .snapshot.json)",
     )
     p.add_argument(
+        "--host-b-rootfs",
+        default=None,
+        help="Optional separate rootfs for host-b (mixed-version rolling-upgrade clusters; default: $FALSIM_HOST_B_ROOTFS or --rootfs)",
+    )
+    p.add_argument(
+        "--host-b-root-hash",
+        default=None,
+        help="Optional immutable rootfs identity hash for --host-b-rootfs (default: $FALSIM_HOST_B_ROOT_HASH)",
+    )
+    p.add_argument(
         "--report-out",
         default=None,
         help="JSON report path (default: target/falsim-artifacts/explore-<suite>-report.json)",
@@ -1689,6 +1748,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--crash-ppm", type=int, default=30_000)
     p.add_argument("--restart-ppm", type=int, default=450_000)
+    p.add_argument(
+        "--replace-ppm",
+        type=int,
+        default=10_000,
+        help="Per-tick probability (ppm) of permanently replacing an eligible host with a wiped /data disk (default: 10000)",
+    )
     p.add_argument(
         "--disk-read-latency-us",
         type=int,
