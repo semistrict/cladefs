@@ -2014,6 +2014,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             // Cut short (TASK-216): stop immediately without waiting on object storage.
             if stop && cut {
+                if (state.slots.ack_work.is_some()
+                    || state.slots.state_work.is_some()
+                    || state.slots.checkpoint_work.is_some())
+                    && let Some(host) = &self.host
+                {
+                    host.note_uncertain_head_write(writer.cell());
+                }
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
             }
             // If this cell opened under storage 14 (`open_host == None`) and the bucket has since
@@ -2113,13 +2120,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     host.unuploaded.set(dir, self.cell().description().cell, SeenTo::Uploader);
                 }
                 // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
-                // cell: it stops, as it would were it dropped (TASK-685.3).
+                // cell: it stops, as it would were it dropped (TASK-685.3). Stop any background
+                // recovery failover task spawned during `start` so it is never stranded waiting
+                // for cold progress from an uploader that will not run (review #2118 #8487).
                 if started.send(Ok(self.cell().clone())).is_err() {
+                    if let Some(replicator) = self.peer_wal_replicator.get() {
+                        replicator.uploads_ended(Failure::msg("opener dropped before upload loop"));
+                    }
                     return None;
                 }
                 Some(writer)
             }
             Err(err) => {
+                if let Some(replicator) = self.peer_wal_replicator.get() {
+                    replicator.uploads_ended(err.clone());
+                }
                 drop(started.send(Err(err)));
                 None
             }
@@ -3126,6 +3141,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 Arc::new(crate::peer_wal::replicator::WriterWalHead(writer.clone())),
                 urge,
             );
+            if let Some(host) = &self.host {
+                let host = Arc::clone(host);
+                let cell = writer.cell();
+                replicator.set_on_uncertain_head_write(Arc::new(move || {
+                    host.note_uncertain_head_write(cell);
+                }));
+            }
             // OnceLock: initialized once when the cell opens.
             let _ = self.peer_wal_replicator.set(replicator.clone());
             if let Some(peer) = head_wal_peer {
@@ -3264,6 +3286,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
             if self.progress().cut {
+                if let Some(host) = &self.host {
+                    host.note_uncertain_head_write(writer.cell());
+                }
                 return Err(());
             }
             match futures::future::select(clearing.as_mut(), woken).await {
@@ -3295,6 +3320,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 (progress.cut, progress.skip_close_checkpoint)
             };
             if cut {
+                if let Some(host) = &self.host {
+                    host.note_uncertain_head_write(writer.cell());
+                }
                 return Err(());
             }
             if skip {

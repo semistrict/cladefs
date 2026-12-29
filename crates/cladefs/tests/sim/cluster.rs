@@ -353,6 +353,17 @@ pub fn cell_named(dir: &Path) -> Option<CellId> {
     Some(CellId { tenant: base32_id::parse_padded(&name(tenant)?)?, id })
 }
 
+/// The cell that `dir` is a `.removing-<CELL>.<COPY>` local-only removal directory of.
+pub fn removing_cell_named(dir: &Path) -> Option<CellId> {
+    let tenant = dir.parent()?;
+    (tenant.parent()?.file_name()? == "cells").then_some(())?;
+    let name = |dir: &Path| dir.file_name()?.to_str().map(str::to_owned);
+    let name_of_cell = name(dir)?;
+    let rest = name_of_cell.strip_prefix(".removing-")?;
+    let (id, _) = cladefs_core::copies::parse(rest)?;
+    Some(CellId { tenant: base32_id::parse_padded(&name(tenant)?)?, id })
+}
+
 /// The cells that have a directory on `node`'s disk.
 pub fn cells_on(node: madsim::task::NodeId) -> BTreeSet<CellId> {
     let dirs = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| stat.dir);
@@ -374,6 +385,9 @@ pub fn cells_half_removed(node: madsim::task::NodeId) -> BTreeSet<CellId> {
     disk.iter()
         .filter(|(_, stat)| stat.dir)
         .filter_map(|(dir, _)| {
+            if let Some(cell) = removing_cell_named(dir) {
+                return Some(cell);
+            }
             let cell = cell_named(dir)?;
             let has = |name| disk.contains_key(&dir.join(name));
             let half = has("store.deleted") || (!has("store") && !has("unmade"));

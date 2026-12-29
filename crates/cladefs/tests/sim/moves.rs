@@ -79,6 +79,11 @@ pub(super) struct Move {
     /// The cell's tokens at whichever of the two hosts drained cleanly since, with its head out of
     /// reach: it answered for the cell if that turns out to be its own.
     drained: BTreeSet<u64>,
+    /// Where the move settled (`settle_by`), preserved before `lost_with_its_disk` collapses
+    /// destination information (review #2118 #8486).
+    landed_place: Option<Place>,
+    /// Ephemeral `head.ephemeral_owner` observed when settling this move, if any.
+    landed_incarnation: Option<u64>,
 }
 
 impl Move {
@@ -218,11 +223,14 @@ impl ExecCtx {
         None
     }
 
-    /// Where the head of the cell has it, or `None` if the bucket doesn't say.
-    pub(super) async fn place_of(&mut self, idx: usize) -> Option<Place> {
+    /// Where the head of the cell has it, and its `ephemeral_owner` (if any), or `None` if the
+    /// bucket doesn't say.
+    async fn place_of_with_incarnation(&mut self, idx: usize) -> Option<(Place, Option<u64>)> {
         let head = self.head_of(idx).await?;
         self.note_incarnations();
-        let Some(head) = head.filter(|head| !head.deleted()) else { return Some(Place::Gone) };
+        let Some(head) = head.filter(|head| !head.deleted()) else {
+            return Some((Place::Gone, None));
+        };
         let ephemeral = self.model.cells[idx].is_ephemeral();
         assert_eq!(
             head.ephemeral_owner.is_some(),
@@ -230,13 +238,18 @@ impl ExecCtx {
             "a cell stays ephemeral, or persistent, for good: {head:?}"
         );
         let Some(owner) = head.ephemeral_owner else {
-            return Some(Place::Persistent { token: head.token });
+            return Some((Place::Persistent { token: head.token }, None));
         };
         let host = *self.incarnations.get(&owner).unwrap_or_else(|| {
             panic!("the head of cell {:?} names a host that never was: {owner:#x}", head)
         });
         let lost = self.cluster.lost_ephemeral_incarnations.contains(&owner);
-        Some(if lost { Place::Lost(host) } else { Place::Here(host) })
+        Some((if lost { Place::Lost(host) } else { Place::Here(host) }, Some(owner)))
+    }
+
+    /// Where the head of the cell has it, or `None` if the bucket doesn't say.
+    pub(super) async fn place_of(&mut self, idx: usize) -> Option<Place> {
+        self.place_of_with_incarnation(idx).await.map(|(place, _)| place)
     }
 
     fn asked(&self, cell: usize, (src, dst): (u8, u8), plan: CellHandover) -> Move {
@@ -256,6 +269,8 @@ impl ExecCtx {
             told: Vec::new(),
             over: false,
             drained: BTreeSet::new(),
+            landed_place: None,
+            landed_incarnation: None,
         }
     }
 
@@ -526,19 +541,37 @@ impl ExecCtx {
                 && same_target_boot
                 && self.hand_over_plan(idx, (src, dst), action, Beside::WAIT).await == Outcome::Done
             {
-                let c = &self.model.cells[idx];
-                // `dst` may also crash and reboot into a fresh, non-decommissioned `boot_id`
-                // while `hand_over_plan` waits to connect; only a move landing on the
-                // decommissioned `incarnation` itself is illegal.
-                let moved_to_decommissioned = c.owner == dst
-                    && c.ephemeral.as_ref().is_some_and(|e| e.owner_incarnation == incarnation);
-                assert!(
-                    !moved_to_decommissioned,
-                    "cell {} moved to host {dst} (boot {incarnation:x}), decommissioned before",
-                    c.cell
-                );
-                if c.owner != dst {
-                    self.observer().milestone("move_to_decommissioned_refused");
+                // Inspect the exact move plan executed and its settled landing (before
+                // `lost_with_its_disk` collapses destination info; review #2118 #8486): if the
+                // plan targeted the decommissioned `incarnation`, it must neither succeed nor land
+                // (or be lost) on `dst`. If `dst` rebooted into a fresh, non-decommissioned boot ID
+                // before `handing_over` read its incarnation, `plan.target_incarnation != incarnation`
+                // and the move was legitimately directed to the fresh boot.
+                let m = self
+                    .last_plan
+                    .as_ref()
+                    .filter(|m| m.cell == idx)
+                    .expect("hand_over_plan(Beside::WAIT) settles its move into last_plan");
+                let targeted_decommissioned = m.plan.cells[0].target_incarnation == incarnation;
+                if targeted_decommissioned {
+                    let cell_id = self.model.cells[idx].cell;
+                    assert!(
+                        !m.told.contains(&Said::Target),
+                        "cell {cell_id} receive succeeded on decommissioned host {dst} (boot {incarnation:x})"
+                    );
+                    assert_ne!(
+                        m.landed_incarnation,
+                        Some(incarnation),
+                        "cell {cell_id} moved to decommissioned host {dst} (boot {incarnation:x})"
+                    );
+                    assert!(
+                        !matches!(m.landed_place, Some(Place::Here(h) | Place::Lost(h)) if h == dst),
+                        "cell {cell_id} landed on decommissioned host {dst} (boot {incarnation:x}): {:?}",
+                        m.landed_place
+                    );
+                    if matches!(m.landed_place, Some(Place::Here(h)) if h == src) {
+                        self.observer().milestone("move_to_decommissioned_refused");
+                    }
                 }
             }
         }
@@ -713,18 +746,20 @@ impl ExecCtx {
         // Of a crash since that nobody was told of: note its dead boot ID before asking where the
         // cell is so `place_of` sees any lost ephemeral owner.
         self.note_reboots();
-        let place = match self.place_of(idx).await {
+        let (place, landed_incarnation) = match self.place_of_with_incarnation(idx).await {
             // Its host was given up, and the collector ended what it had.
-            Some(Place::Gone) if self.model.cells[idx].is_ephemeral() => {
-                self.given_up(&m).map_or(Place::Gone, Place::Lost)
+            Some((Place::Gone, _)) if self.model.cells[idx].is_ephemeral() => {
+                (self.given_up(&m).map_or(Place::Gone, Place::Lost), None)
             }
-            Some(place) => place,
+            Some((place, inc)) => (place, inc),
             None => {
                 assert!(!last, "the bucket doesn't say where cell {idx} is, healed");
                 self.moves.push(m);
                 return false;
             }
         };
+        m.landed_place = Some(place);
+        m.landed_incarnation = landed_incarnation;
         self.agrees(&m, place);
         self.settled(&m, place);
         self.model.cells[idx].moving = None;

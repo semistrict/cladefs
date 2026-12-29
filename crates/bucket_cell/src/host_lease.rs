@@ -637,6 +637,13 @@ pub struct Poller {
     last_acked: Option<Challenge>,
 }
 
+/// Per-request upper bound on a single host `PUT hosts/<host>/pong` inside [`Poller::poll_once`].
+/// Exceeds `ZOMBIE_HOLD` (8 s) so a simulated pre-write hold does not cancel a healthy pong, while
+/// staying strictly below [`MIN_LEASE_WAIT`] (15 s) minus [`DEFAULT_POLL`] (5 s) so a wedged write
+/// cancels in time for a retry to answer within `--lease-wait=15s` (review #2118 #8484).
+#[cfg(feature = "full")]
+const POLL_WRITE_TIMEOUT: Duration = Duration::from_secs(9);
+
 #[cfg(feature = "full")]
 impl Poller {
     pub fn new(host: u64) -> Self {
@@ -654,6 +661,10 @@ impl Poller {
 
     /// Performs one non-retrying bounded poll of `hosts/<host>/ping` in `bucket`.
     ///
+    /// Bounds the `HEAD`+`GET` read by [`CHECK_READ_TIMEOUT`] (5 s) and the `PUT pong` write by
+    /// [`POLL_WRITE_TIMEOUT`] (9 s) so a single hung request resets in time for a retry to answer
+    /// within [`MIN_LEASE_WAIT`] (15 s).
+    ///
     /// Returns `Ok(true)` if a new challenge was answered with a `pong` write, `Ok(false)` if no
     /// new challenge was present (404 / unchanged ETag / already acked, or bucket is below storage
     /// 15).
@@ -667,24 +678,31 @@ impl Poller {
             return Ok(false);
         }
         let ping_key = layout::host_lease_ping(self.host);
-        let (meta, raw) =
-            match read_bounded_once(bucket, &ping_key, self.ping_version.as_ref()).await {
-                Ok(BoundedRead::Changed(meta, bytes)) => (meta, bytes),
-                Ok(BoundedRead::Unchanged) => return Ok(false),
-                Ok(BoundedRead::Missing) => {
-                    self.ping_version = None;
-                    return Ok(false);
-                }
-                Err(bucket::Error::Refused(bucket::Refusal::Unreadable)) => {
-                    return Err(Error::Corrupt(format!(
-                        "{ping_key}: host lease ping exceeds {MAX_LEASE_BYTES} bytes"
-                    )));
-                }
-                Err(bucket::Error::Refused(refusal)) => {
-                    return Err(bucket::Refused::of(&ping_key, refusal).into());
-                }
-                Err(err) => return Err(Error::Read(format!("{ping_key}: {err}"))),
-            };
+        let (meta, raw) = match tokio::time::timeout(
+            CHECK_READ_TIMEOUT,
+            read_bounded_once(bucket, &ping_key, self.ping_version.as_ref()),
+        )
+        .await
+        {
+            Ok(Ok(BoundedRead::Changed(meta, bytes))) => (meta, bytes),
+            Ok(Ok(BoundedRead::Unchanged)) => return Ok(false),
+            Ok(Ok(BoundedRead::Missing)) => {
+                self.ping_version = None;
+                return Ok(false);
+            }
+            Ok(Err(bucket::Error::Refused(bucket::Refusal::Unreadable))) => {
+                return Err(Error::Corrupt(format!(
+                    "{ping_key}: host lease ping exceeds {MAX_LEASE_BYTES} bytes"
+                )));
+            }
+            Ok(Err(bucket::Error::Refused(refusal))) => {
+                return Err(bucket::Refused::of(&ping_key, refusal).into());
+            }
+            Ok(Err(err)) => return Err(Error::Read(format!("{ping_key}: {err}"))),
+            Err(_elapsed) => {
+                return Err(Error::Read(format!("{ping_key}: host lease ping read timed out")));
+            }
+        };
         let ping = LeasePing::decode(&raw)?;
         let already_acked = self
             .last_acked
@@ -696,18 +714,26 @@ impl Poller {
         let pong = LeasePong::of(ping.generation, ping.seq, open_cells());
         let bytes = pong.encode_for_storage(storage)?;
         let pong_key = layout::host_lease_pong(self.host);
-        match bucket.put(&pong_key, bytes.into(), bucket::PutMode::Overwrite).await {
-            Ok(_) => {
+        match tokio::time::timeout(
+            POLL_WRITE_TIMEOUT,
+            bucket.put(&pong_key, bytes.into(), bucket::PutMode::Overwrite),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
                 crate::buggify::probe("host_lease_pong_sent");
                 crate::buggify::state_tag_str(crate::buggify::state_slot::SWEEP_GC, "lease_pong");
                 self.last_acked = Some(Challenge { generation: ping.generation, seq: ping.seq });
                 self.ping_version = Some(meta.version);
                 Ok(true)
             }
-            Err(bucket::Error::Refused(refusal)) => {
+            Ok(Err(bucket::Error::Refused(refusal))) => {
                 Err(bucket::Refused::of(&pong_key, refusal).into())
             }
-            Err(err) => Err(Error::Read(format!("{pong_key}: {err}"))),
+            Ok(Err(err)) => Err(Error::Read(format!("{pong_key}: {err}"))),
+            Err(_elapsed) => {
+                Err(Error::Read(format!("{pong_key}: host lease pong write timed out")))
+            }
         }
     }
 }

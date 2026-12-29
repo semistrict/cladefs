@@ -246,6 +246,39 @@ pub(crate) async fn finish_removal(
     not_removed(path, removed)
 }
 
+/// Finishes removing a `.removing-<CELL>.<COPY>` directory that [`crate::copies::remove`] already
+/// renamed out of the cell namespace: strictly local cleanup, never touching the bucket head
+/// (review #2118 #8482).
+pub(crate) async fn finish_local_removal(
+    daemon: &Arc<Daemon>,
+    cell: CellId,
+    path: &Path,
+) -> Result<(), Errno> {
+    let _hold = hold_cell_alone_within(daemon, path, std::time::Duration::ZERO).await?;
+    let removed = host_fs::blocking_async(|| {
+        match local_cell::remove_dir_all_on(daemon.host.local(), path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow::Error::new(err)),
+        }
+    })
+    .await;
+    let synced = match removed {
+        Ok(()) => match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            Some(parent) => host_fs::aio::sync_dir(parent).await.map_err(anyhow::Error::new),
+            None => Ok(()),
+        },
+        Err(err) => Err(err),
+    };
+    if synced.is_ok() || matches!(entry_exists(path).await, Ok(false)) {
+        remove_upload_interval(daemon, path);
+        if let Some(pool) = daemon.disk_pool() {
+            pool.forget(cell, path);
+        }
+    }
+    not_removed(path, synced)
+}
+
 /// Removes the cell directory at `path` that has neither a cell description (`store`) nor a making
 /// or removal marker (`unmade`, `store.deleted`): what a removal's last steps or a making's first
 /// left (board 19989), retiring any ephemeral head it names first.

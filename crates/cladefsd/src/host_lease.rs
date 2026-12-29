@@ -19,11 +19,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Maximum time spent on one bucket's lease poll tick so a wedged HTTP call resets cleanly.
-/// Must exceed `ZOMBIE_HOLD` (8 s) and realistic S3/R2 tail latency across `HEAD ping` +
-/// `GET ping` + `PUT pong`, otherwise a live host times out its own lease replies and triggers
-/// false `TimedOut` sweeps.
-const POLL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Outer safety bound on one lease poll tick (individual `HEAD`/`GET` reads are bounded at 5 s and
+/// `PUT pong` at 9 s inside `Poller::poll_once` so any wedged request cancels and retries well
+/// within `MIN_LEASE_WAIT = 15 s`; review #2118 #8484).
+const POLL_TIMEOUT: Duration = Duration::from_secs(16);
+
+/// Short backoff before retrying after a transient error or per-request timeout so a follow-up
+/// poll completes inside `MIN_LEASE_WAIT` (15 s).
+const RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Starts supervising independent per-bucket `hosts/<boot_id>/ping` poll tasks on `daemon`.
 pub(super) fn start_on(daemon: &Arc<Daemon>, interval: Option<Duration>) -> anyhow::Result<()> {
@@ -82,7 +85,7 @@ async fn poll_bucket_loop(
     loop {
         let ok = poll_one(&url, &bucket, &host, &mut poller).await;
         // Retry promptly after a transient error or timeout instead of sleeping a full interval.
-        let delay = if ok { interval } else { interval.min(Duration::from_secs(1)) };
+        let delay = if ok { interval } else { interval.min(RETRY_DELAY) };
         tokio::time::sleep(delay).await;
     }
 }

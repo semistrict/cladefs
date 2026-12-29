@@ -52,9 +52,13 @@ pub struct Disks {
 }
 
 /// The directories on a disk listed as `disk` that a hand-over brought, and that are not known to be
-/// their cells yet, relative to its root.
+/// their cells yet, relative to its root (excluding `.removing-*` directories already moved out of
+/// the cell namespace for local-only removal).
 fn staged(disk: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> Vec<&Path> {
     marked(disk, cladefs_core::cell_dir::STAGED)
+        .into_iter()
+        .filter(|dir| super::cluster::removing_cell_named(dir).is_none())
+        .collect()
 }
 
 /// The directories on `disk` that hold a file named `marker`.
@@ -68,27 +72,58 @@ fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> 
 /// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
 /// nobody.
 pub async fn left_over(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
-    left_over_except(node, &BTreeSet::new()).await
+    left_over_except(node, &BTreeMap::new(), 0).await.map(|(left, _)| left)
 }
 
-/// Like [`left_over`], ignoring `staged` directories whose cell is in `allow_staged` (used before
-/// `verify_surviving_cell` takes lost-disk persistent cells, whose staged copies legitimately stay
-/// in `Fate::Wait` until a take advances `head.swaps`).
+/// Like [`left_over`], exempting ONLY genuinely still-pending `staged` offers matching
+/// `copies::fate`'s `Fate::Wait` predicate (`said.swaps.is_some_and(|s| head_swaps <= s)` and
+/// `said.target == 0 || said.target == host_boot_id`) for lost-disk persistent cells in
+/// `pending_heads` (pre-copy markers without `swaps` and obsolete offers are never exempted).
+/// Returns `(unexempted_leftovers, had_exempted_pending_staged)` so callers can preserve any host
+/// carrying a pending staged copy until after `verify_surviving_cell` takes the cell (review
+/// #2118 #8485).
 pub async fn left_over_except(
     node: &madsim::runtime::NodeHandle,
-    allow_staged: &BTreeSet<CellId>,
-) -> Result<Vec<String>, String> {
+    pending_heads: &BTreeMap<CellId, u64>,
+    host_boot_id: u64,
+) -> Result<(Vec<String>, bool), String> {
     let disk = host_fs::walk_disk(node.id());
-    let brought = staged(&disk)
-        .into_iter()
-        .filter(|dir| {
-            super::cluster::cell_named(dir).is_none_or(|cell| !allow_staged.contains(&cell))
-        })
-        .map(|dir| format!("/{}, staged", dir.display()));
+    let staged_dirs: Vec<PathBuf> = staged(&disk).into_iter().map(Path::to_owned).collect();
+    let mut brought = Vec::new();
+    let mut had_exempted = false;
+    for dir in staged_dirs {
+        let pending_swaps =
+            super::cluster::cell_named(&dir).and_then(|cell| pending_heads.get(&cell).copied());
+        let exempted = if let Some(head_swaps) = pending_swaps {
+            let abs = Path::new("/").join(&dir);
+            let said = node
+                .spawn(async move {
+                    cladefs_core::cell_dir::HandOver::of(&abs, cladefs_core::cell_dir::STAGED).await
+                })
+                .await
+                .map_err(|err| format!("reading staged marker for {}: {err}", dir.display()))?;
+            matches!(
+                said,
+                Ok(Some(said))
+                    if said.swaps.is_some_and(|swaps| head_swaps <= swaps)
+                        && (said.target == 0 || said.target == host_boot_id)
+            )
+        } else {
+            false
+        };
+        if exempted {
+            had_exempted = true;
+        } else {
+            brought.push(format!("/{}, staged", dir.display()));
+        }
+    }
     let half = super::cluster::cells_half_removed(node.id())
         .into_iter()
         .map(|cell| format!("cell {cell}: half removed"));
-    Ok(unmade_for_nobody(node).await?.into_iter().chain(brought).chain(half).collect())
+    Ok((
+        unmade_for_nobody(node).await?.into_iter().chain(brought).chain(half).collect(),
+        had_exempted,
+    ))
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.

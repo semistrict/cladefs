@@ -396,11 +396,36 @@ async fn offer(
 ) -> Result<(Digest32, Offer), Status> {
     let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
     refuse_half_promoted(path).await?;
-    let head = held(b, p.cell).await?.head;
-    let mut offer = Offer::of(&head).map_err(|_| stale())?;
-    if offer.copy != copy_at(path) || !p.at_source(&head) {
+    let mut current = held(b, p.cell).await?;
+    let mut offer = Offer::of(&current.head).map_err(|_| stale())?;
+    if offer.copy != copy_at(path) || !p.at_source(&current.head) {
         return Err(stale());
     }
+    if d.host.local().has_uncertain_head_write(p.cell) {
+        // A cut-short uploader on this host abandoned an in-flight `<C>head` PUT that may still be
+        // on the wire against `current`'s generation. Fence it with a conditional generation-bumping
+        // swap before issuing an offer so the delayed PUT cannot invalidate it with `ESTALE`
+        // (review #2118 #8483).
+        let next = current.head.clone();
+        match head::swap(b, p.cell, &current, next).await {
+            Ok(swapped) => {
+                current = swapped;
+                d.host.local().clear_uncertain_head_write(p.cell);
+            }
+            Err(bucket_cell::Error::Fenced) => {
+                // `<C>head` already advanced past the abandoned PUT's generation; re-read it and
+                // re-verify ownership below.
+                current = held(b, p.cell).await?;
+                d.host.local().clear_uncertain_head_write(p.cell);
+            }
+            Err(err) => return Err(failed(err)),
+        }
+        offer = Offer::of(&current.head).map_err(|_| stale())?;
+        if offer.copy != copy_at(path) || !p.at_source(&current.head) {
+            return Err(stale());
+        }
+    }
+    let head = current.head;
     // Whichever commit the plan names: what the cell answered for since, or before a cold move,
     // whose plan names none, only this host knows it lost.
     cells::check_whole(d, path).await.map_err(|err| Status::data_loss(err.to_string()))?;

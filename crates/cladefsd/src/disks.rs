@@ -156,6 +156,9 @@ pub(crate) enum Leftover {
     /// A removal that was cut short past its point of no return (`store.deleted`): finished here
     /// alone, as a deletion does its part in the bucket before its tombstone is there.
     Removal,
+    /// A local-only copy removal already renamed out of the cell namespace (`.removing-<CELL>.<COPY>`):
+    /// finished strictly locally without ever touching the bucket head (review #2118 #8482).
+    LocalRemoval,
     /// A cell directory with neither a description nor a marker (`store`, `store.deleted`,
     /// `unmade`): what a removal's last steps or a making's first left, cleared after retiring any
     /// ephemeral head it may name.
@@ -1038,6 +1041,14 @@ async fn list(cells_dir: &Path) -> std::io::Result<Listed> {
         while let Some(entry) = entries.next_entry().await? {
             let (name, path) = (entry.file_name(), entry.path());
             let Some(name) = name.to_str() else { continue };
+            if let Some(rest) = name.strip_prefix(crate::copies::REMOVING_PREFIX)
+                && let Some((id, _)) = copies::parse(rest)
+            {
+                if host_fs::aio::is_dir(&path).await? {
+                    listed.leftovers.push((CellId { tenant, id }, path, Leftover::LocalRemoval));
+                }
+                continue;
+            }
             let named = copies::parse(name);
             let unnamed = base32_id::parse_padded(name).is_some()
                 || name.starts_with(".staging-")
