@@ -479,6 +479,15 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             if suite in ("vm_crash", "vm_handover"):
                 nested = [n["name"] for n in spec["nodes"] if n.get("nested_kvm")]
                 self.assertTrue(nested, suite)
+            if suite != "vm_crash":
+                nem = spec["nemesis"]
+                scale = 2 if suite == "vm_handover" else 1
+                self.assertEqual(nem["asymmetric_partition_prob_ppm"], args.asymmetric_partition_ppm // scale)
+                self.assertEqual(nem["clog_prob_ppm"], args.clog_ppm // scale)
+                self.assertEqual(nem["clock_step_prob_ppm"], args.clock_step_ppm // scale)
+                self.assertEqual(nem["max_clock_step_ms"], args.max_clock_step_ms)
+                self.assertEqual(nem["clock_drift_prob_ppm"], args.clock_drift_change_ppm // scale)
+                self.assertEqual(nem["max_clock_drift_ppm"], args.max_clock_drift_ppm)
 
     def test_hotbed_explore_streams_downloads_artifacts_and_validates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, _MockHotbedBridge() as bridge:
@@ -587,6 +596,18 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             self.assertEqual(req["spec"]["nodes"][0]["root_hash"], "sha256:deadbeef")
             self.assertEqual(req["options"]["epoch"], explore.EPOCH_NOV_2026)
             self.assertEqual(req["options"]["warm_until_signal"], "setup_complete")
+            self.assertEqual(
+                req["options"]["disk_faults"],
+                {
+                    "read_latency_us": 20,
+                    "write_latency_us": 50,
+                    "flush_latency_us": 200,
+                    "jitter_us": 50,
+                    "torn_write_on_crash_ppm": 400_000,
+                    "partial_flush_on_crash_ppm": 400_000,
+                    "io_error_ppm": 0,
+                },
+            )
             self.assertEqual(report_html.read_bytes(), b"<html>ok</html>")
             self.assertEqual(repro_out.read_bytes(), b'{"seed":1}')
             saved = json.loads(report_out.read_text())
