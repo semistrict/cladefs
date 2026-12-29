@@ -102,10 +102,12 @@ esac
 # #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, #32 hugepage
 # DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds,
 # #35 pre-mount snapshot crash-restarts + idle dirty-log skip, #36 zero-MMIO VirtIO PIO/ISR,
-# shared-page timer, and buffered trace events, #38 zero-exit coverage open check, #40 cross-node
-# semantic state guidance, persistent corpus, fast SIMD SanCov scan, and per-branch max_probes,
-# and #41 ReplaceNode wiped-disk pod replacement + mixed-version per-node rootfs clusters).
-PINNED_FALSIM_REV=7dfbbbc8b32abfac90484b2fd6e935493c07d3d9
+# shared-page timer, and buffered trace events, #38 zero-exit coverage open check, #39 guest-kernel
+# deterministic futex/epoll/userfaultfd schedule perturbation, #40 cross-node semantic state
+# guidance, persistent corpus, fast SIMD SanCov scan, and per-branch max_probes, #41 ReplaceNode
+# wiped-disk pod replacement + mixed-version per-node rootfs clusters, and #43 post-mount disk
+# fault arming, transient disk stalls/EIO bursts, and probe-triggered faults/forks).
+PINNED_FALSIM_REV=3bbcff25f8a615534fd0df42b4025972bbe6f1df
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
@@ -118,9 +120,10 @@ EXPLORE_MAX_GROUPS="${EXPLORE_MAX_GROUPS:-8}"
 EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
 EXPLORE_MINIMIZE_BUDGET_MS="${EXPLORE_MINIMIZE_BUDGET_MS:-90000}"
 EXPLORE_EDGE_PAUSE_PPM="${EXPLORE_EDGE_PAUSE_PPM:-1000}"
-# Default 0: Falsim's disk io_error_ppm also injects EIO into falsim-init's mount(/dev/vda) on
-# post-crash reboot (exiting 127 before cladefsd starts). Crash partial-flush/torn-write faults
-# remain enabled via disk_faults=True, and cladefsd injects EIO via falsim_faults.rs.
+# Steady-state io_error_ppm defaults to 0 so the protected S3 bucket VM's /data/s3 is not hit with
+# raw block-device EIO (cladefs-falsim-s3 injects S3 500/503/truncated faults directly); unprotected
+# cladefsd hosts receive bounded transient disk EIO bursts and disk stalls from the nemesis with
+# arm_after_mount=True, and callers can also set EXPLORE_IO_ERROR_PPM>0 safely across reboots.
 EXPLORE_IO_ERROR_PPM="${EXPLORE_IO_ERROR_PPM:-0}"
 
 CORE_SUITES="online_sweep full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash vm_handover"
@@ -429,7 +432,7 @@ import os
 import sys
 
 headers = ("suite", "branches", "passed", "real_failures", "max_depth", "bps",
-           "ops_s", "features", "state_pairs", "sys_feat", "sys_drop", "probes", "buggify")
+           "ops_s", "features", "state_pairs", "sched_ev", "sys_feat", "sys_drop", "probes", "buggify")
 rows = []
 any_failure = False
 for item in sys.argv[1:]:
@@ -437,7 +440,7 @@ for item in sys.argv[1:]:
     rc = int(rc_str)
     if not os.path.exists(report_path):
         any_failure = True
-        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 9)
+        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 10)
         continue
     with open(report_path, encoding="utf-8") as f:
         report = json.load(f)
@@ -456,6 +459,7 @@ for item in sys.argv[1:]:
         f"{report.get('chaos_ops_per_sec', 0.0):.1f}",
         str(report.get("features", 0)),
         str(report.get("cross_node_state_pairs", 0)),
+        str(report.get("sched_fuzz_events", 0)),
         str(report.get("syscall_features", 0)),
         str(report.get("syscalls_dropped", 0)),
         str(len(report.get("probes", []))),

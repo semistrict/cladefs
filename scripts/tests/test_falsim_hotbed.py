@@ -479,6 +479,7 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             if suite in ("vm_crash", "vm_handover"):
                 nested = [n["name"] for n in spec["nodes"] if n.get("nested_kvm")]
                 self.assertTrue(nested, suite)
+            self.assertEqual(spec["sched_fuzz_ppm"], args.sched_fuzz_ppm)
             if suite != "vm_crash":
                 nem = spec["nemesis"]
                 scale = 2 if suite == "vm_handover" else 1
@@ -489,6 +490,11 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 self.assertEqual(nem["clock_drift_prob_ppm"], args.clock_drift_change_ppm // scale)
                 self.assertEqual(nem["max_clock_drift_ppm"], args.max_clock_drift_ppm)
                 self.assertEqual(nem["replace_prob_ppm"], 0 if suite == "vm_handover" else args.replace_ppm)
+                self.assertEqual(nem["disk_stall_prob_ppm"], args.disk_stall_ppm // scale)
+                self.assertEqual(nem["max_disk_stall_ms"], args.max_disk_stall_ms)
+                self.assertEqual(nem["disk_error_prob_ppm"], 0 if suite == "vm_handover" else args.disk_error_ppm)
+                self.assertEqual(nem["max_disk_error_ms"], args.max_disk_error_ms)
+                self.assertEqual(nem["disk_error_io_ppm"], args.disk_error_io_ppm)
 
         # Mixed-version per-node rootfs overrides host-b while leaving bucket/host-a/driver on primary.
         mixed_args = explore.parse_args(
@@ -542,6 +548,8 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 "features": 100,
                 "state_features": 12,
                 "cross_node_state_pairs": 7,
+                "sched_fuzz_events": 1234,
+                "trigger_probes": list(explore.DEFAULT_TRIGGER_PROBES),
                 "buggify_sites": 15,
                 "probes": ["fdisk_commit"],
                 "unreached_probes": ["extra_probe"],
@@ -628,6 +636,8 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             self.assertEqual(req["spec"]["nodes"][0]["root_hash"], "sha256:deadbeef")
             self.assertEqual(req["options"]["epoch"], explore.EPOCH_NOV_2026)
             self.assertEqual(req["options"]["warm_until_signal"], "setup_complete")
+            self.assertEqual(req["options"]["sched_fuzz_ppm"], 100_000)
+            self.assertEqual(req["options"]["trigger_probes"], list(explore.DEFAULT_TRIGGER_PROBES))
             self.assertEqual(
                 req["options"]["disk_faults"],
                 {
@@ -638,8 +648,37 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                     "torn_write_on_crash_ppm": 400_000,
                     "partial_flush_on_crash_ppm": 400_000,
                     "io_error_ppm": 0,
+                    "arm_after_mount": True,
                 },
             )
+            custom_args = explore.parse_args(
+                [
+                    "--suite",
+                    "full_chaos",
+                    "--sched-fuzz-ppm",
+                    "0",
+                    "--no-default-trigger-probes",
+                    "--trigger-probe",
+                    "fdisk_*",
+                    "--trigger-probe",
+                    "syscall:futex",
+                    "--no-disk-arm-after-mount",
+                    "--disk-fail-writes-only",
+                ]
+            )
+            custom_triggers = explore.resolve_trigger_probes(custom_args)
+            self.assertEqual(custom_triggers, ["fdisk_*", "syscall:futex"])
+            custom_opts = explore.build_explore_options(
+                custom_args,
+                {"warm_until_signal": "setup_complete"},
+                "services",
+                None,
+                trigger_probes=custom_triggers,
+            )
+            self.assertNotIn("sched_fuzz_ppm", custom_opts)
+            self.assertEqual(custom_opts["trigger_probes"], ["fdisk_*", "syscall:futex"])
+            self.assertNotIn("arm_after_mount", custom_opts["disk_faults"])
+            self.assertTrue(custom_opts["disk_faults"]["fail_writes_only"])
             self.assertEqual(report_html.read_bytes(), b"<html>ok</html>")
             self.assertEqual(repro_out.read_bytes(), b'{"seed":1}')
             saved = json.loads(report_out.read_text())

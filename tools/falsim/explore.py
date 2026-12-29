@@ -354,7 +354,7 @@ def build_vm_cluster_spec(
         f"steps={args.vm_steps}, vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, "
         f"mem_mib={args.vm_host_mem_mib}) ==="
     )
-    return {
+    spec: dict[str, Any] = {
         "name": f"cladefs-explore-{args.suite}",
         "mem_mib": args.vm_host_mem_mib,
         "stop_when": "driver",
@@ -380,6 +380,9 @@ def build_vm_cluster_spec(
             )
         ],
     }
+    if args.sched_fuzz_ppm > 0:
+        spec["sched_fuzz_ppm"] = args.sched_fuzz_ppm
+    return spec
 
 
 def build_vm_handover_cluster_spec(
@@ -419,6 +422,11 @@ def build_vm_handover_cluster_spec(
         "crash_prob_ppm": 0,
         "restart_prob_ppm": args.restart_ppm,
         "replace_prob_ppm": 0,
+        "disk_stall_prob_ppm": args.disk_stall_ppm // 2,
+        "max_disk_stall_ms": args.max_disk_stall_ms,
+        "disk_error_prob_ppm": 0,
+        "max_disk_error_ms": args.max_disk_error_ms,
+        "disk_error_io_ppm": args.disk_error_io_ppm,
         "max_crashed": 0,
         "protect_nodes": ["driver", "bucket"],
     }
@@ -487,7 +495,7 @@ def build_vm_handover_cluster_spec(
             },
         )
     )
-    return {
+    spec: dict[str, Any] = {
         "name": f"cladefs-explore-{args.suite}",
         "mem_mib": 256,
         "stop_when": "driver",
@@ -501,6 +509,9 @@ def build_vm_handover_cluster_spec(
         "nemesis": nemesis,
         "nodes": nodes,
     }
+    if args.sched_fuzz_ppm > 0:
+        spec["sched_fuzz_ppm"] = args.sched_fuzz_ppm
+    return spec
 
 
 def build_cluster_spec(
@@ -568,6 +579,11 @@ def build_cluster_spec(
         "crash_prob_ppm": args.crash_ppm,
         "restart_prob_ppm": args.restart_ppm,
         "replace_prob_ppm": args.replace_ppm,
+        "disk_stall_prob_ppm": args.disk_stall_ppm,
+        "max_disk_stall_ms": args.max_disk_stall_ms,
+        "disk_error_prob_ppm": args.disk_error_ppm,
+        "max_disk_error_ms": args.max_disk_error_ms,
+        "disk_error_io_ppm": args.disk_error_io_ppm,
         "max_crashed": 1,
         "protect_nodes": protect,
     }
@@ -796,6 +812,8 @@ def build_cluster_spec(
         "nemesis": nemesis,
         "nodes": nodes,
     }
+    if args.sched_fuzz_ppm > 0:
+        spec["sched_fuzz_ppm"] = args.sched_fuzz_ppm
     return spec, fork_at
 
 
@@ -815,6 +833,8 @@ def cluster_from_spec(spec: dict[str, Any], **cluster_kwargs: Any) -> Any:
             kwargs[net_key] = net[net_key]
     if spec.get("nemesis") is not None:
         kwargs["nemesis"] = spec["nemesis"]
+    if spec.get("sched_fuzz_ppm"):
+        kwargs["sched_fuzz_ppm"] = int(spec["sched_fuzz_ppm"])
     kwargs.update(cluster_kwargs)
 
     c = Cluster(spec["name"], **kwargs)
@@ -843,6 +863,7 @@ def build_explore_options(
     fork_at: dict[str, Any],
     sancov_filter: str,
     sancov_nodes: list[str] | None,
+    trigger_probes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Builds the `options` JSON object for Hotbed's `POST $HOTBED_FALSIM_URL/explore`."""
     opts: dict[str, Any] = {
@@ -865,12 +886,16 @@ def build_explore_options(
         "minimize": args.minimize,
     }
     opts.update(fork_at)
+    if args.sched_fuzz_ppm > 0:
+        opts["sched_fuzz_ppm"] = args.sched_fuzz_ppm
+    if trigger_probes:
+        opts["trigger_probes"] = list(trigger_probes)
     if args.time_budget_s:
         opts["time_budget_ms"] = args.time_budget_s * 1000
     if sancov_nodes:
         opts["sancov_nodes"] = sancov_nodes
     if args.disk_faults:
-        opts["disk_faults"] = {
+        df: dict[str, Any] = {
             "read_latency_us": args.disk_read_latency_us,
             "write_latency_us": args.disk_write_latency_us,
             "flush_latency_us": args.disk_flush_latency_us,
@@ -879,6 +904,11 @@ def build_explore_options(
             "partial_flush_on_crash_ppm": args.partial_flush_ppm,
             "io_error_ppm": args.io_error_ppm,
         }
+        if args.disk_arm_after_mount:
+            df["arm_after_mount"] = True
+        if args.disk_fail_writes_only:
+            df["fail_writes_only"] = True
+        opts["disk_faults"] = df
     if args.run_all:
         opts["max_failure_groups"] = args.max_failure_groups
     if args.minimize:
@@ -1108,6 +1138,7 @@ def run_hotbed_explore(
     fork_at: dict[str, Any],
     sancov_filter: str,
     sancov_nodes: list[str] | None,
+    trigger_probes: list[str] | None = None,
 ) -> dict[str, Any]:
     bridge_url = args.hotbed_url or os.environ.get("HOTBED_FALSIM_URL")
     if not bridge_url:
@@ -1117,7 +1148,9 @@ def run_hotbed_explore(
     for site_path in args.sites_from or []:
         known_probes.update(extract_probe_sites_from_elf(Path(site_path).expanduser()))
 
-    options = build_explore_options(args, fork_at, sancov_filter, sancov_nodes)
+    options = build_explore_options(
+        args, fork_at, sancov_filter, sancov_nodes, trigger_probes=trigger_probes
+    )
     jobs = max(1, int(args.jobs or 1))
     payload: dict[str, Any] = {
         "spec": spec,
@@ -1177,6 +1210,38 @@ DAEMON_PROBES = frozenset({
     "wal_recover",
 })
 
+# Critical protocol transitions watched by Falsim's probe-triggered fault/fork frontier.
+DEFAULT_TRIGGER_PROBES = (
+    "fdisk_commit",
+    "fdisk_reclaim_ran",
+    "fdisk_discard",
+    "wal_recover",
+    "bucket_head_fenced",
+    "upload_fail_fenced",
+    "peer_wal.failover_entered",
+    "peer_wal.recovery_staged",
+    "peer_wal.handoff_wait_check",
+    "sweep_online_cell_converted",
+    "host_lease_reaped",
+    "writer_cleanup_deleted",
+)
+
+
+def resolve_trigger_probes(args: argparse.Namespace) -> list[str]:
+    """Returns the deduplicated probe/syscall trigger patterns for `Cluster.explore`."""
+    raw: list[str] = []
+    if not args.no_default_trigger_probes and args.suite != "vm_crash":
+        raw.extend(DEFAULT_TRIGGER_PROBES)
+    raw.extend(args.trigger_probe or [])
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        name = item.strip()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
 
 def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
     """Why a report says nothing of cladefs, though no branch of it need have failed."""
@@ -1233,6 +1298,7 @@ async def run_explore(args: argparse.Namespace) -> int:
             "explore.py: --corpus-in/--corpus-out are only supported with --backend local"
         )
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
+    trigger_probes = resolve_trigger_probes(args)
     root_ref, root_hash, root_label = resolve_rootfs(args, backend)
     host_b_root_ref, host_b_root_hash, host_b_root_label = resolve_host_b_rootfs(args, backend)
     spec, fork_at = build_cluster_spec(
@@ -1249,17 +1315,23 @@ async def run_explore(args: argparse.Namespace) -> int:
         f"jobs={args.jobs}, shards={args.shards if backend == 'hotbed' else 1}, "
         f"all={args.run_all}, max_groups={args.max_failure_groups}, "
         f"minimize={args.minimize}, disk_faults={args.disk_faults}, io_error_ppm={args.io_error_ppm}, "
+        f"disk_arm_after_mount={args.disk_arm_after_mount}, "
+        f"disk_stall_ppm={args.disk_stall_ppm}({args.max_disk_stall_ms}ms), "
+        f"disk_error_ppm={args.disk_error_ppm}({args.max_disk_error_ms}ms@{args.disk_error_io_ppm}ppm), "
         f"disk_lat_us={args.disk_read_latency_us}/{args.disk_write_latency_us}/{args.disk_flush_latency_us}"
         f"+-{args.disk_jitter_us}, asym_part_ppm={args.asymmetric_partition_ppm}, "
         f"clog_ppm={args.clog_ppm}, replace_ppm={args.replace_ppm}, "
         f"clock_step_ppm={args.clock_step_ppm}({args.max_clock_step_ms}ms), "
         f"clock_drift_change_ppm={args.clock_drift_change_ppm}({args.max_clock_drift_ppm}ppm), "
+        f"sched_fuzz_ppm={args.sched_fuzz_ppm}, trigger_probes={len(trigger_probes)}, "
         f"edge_pause_ppm={args.edge_pause_ppm}({args.edge_pause_mode}), "
         f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes}{host_b_desc} ==="
     )
 
     if backend == "hotbed":
-        report = run_hotbed_explore(args, spec, fork_at, sancov_filter, sancov_nodes)
+        report = run_hotbed_explore(
+            args, spec, fork_at, sancov_filter, sancov_nodes, trigger_probes=trigger_probes
+        )
     else:
         from falsim import DiskFaults
 
@@ -1274,6 +1346,8 @@ async def run_explore(args: argparse.Namespace) -> int:
                 torn_write_on_crash_ppm=args.torn_ppm,
                 partial_flush_on_crash_ppm=args.partial_flush_ppm,
                 io_error_ppm=args.io_error_ppm,
+                arm_after_mount=args.disk_arm_after_mount,
+                fail_writes_only=args.disk_fail_writes_only,
             )
             if args.disk_faults
             else None
@@ -1284,6 +1358,10 @@ async def run_explore(args: argparse.Namespace) -> int:
             extra_explore_kwargs["corpus_in"] = str(Path(args.corpus_in).expanduser())
         if args.corpus_out:
             extra_explore_kwargs["corpus_out"] = str(Path(args.corpus_out).expanduser())
+        if args.sched_fuzz_ppm > 0:
+            extra_explore_kwargs["sched_fuzz_ppm"] = args.sched_fuzz_ppm
+        if trigger_probes:
+            extra_explore_kwargs["trigger_probes"] = trigger_probes
         async with c:
             report = await c.explore(
                 mode=args.mode,
@@ -1375,6 +1453,8 @@ async def run_explore(args: argparse.Namespace) -> int:
         "cross_node_pairs": report.get("cross_node_pairs"),
         "state_features": report.get("state_features", 0),
         "cross_node_state_pairs": report.get("cross_node_state_pairs", 0),
+        "sched_fuzz_events": report.get("sched_fuzz_events", 0),
+        "trigger_probes": report.get("trigger_probes", []),
         "switch_features": report.get("switch_features"),
         "sancov": report.get("sancov", {}),
         "buggify_sites": report.get("buggify_sites", 0),
@@ -1462,6 +1542,8 @@ async def run_once(args: argparse.Namespace) -> int:
             "nemesis_enabled": not args.no_nemesis,
             "buggify": not args.no_buggify,
         }
+        if args.sched_fuzz_ppm > 0:
+            options["sched_fuzz_ppm"] = args.sched_fuzz_ppm
         if spec.get("max_virtual_ms"):
             options["max_virtual_ms"] = spec["max_virtual_ms"]
         if args.wall_timeout_s:
@@ -1755,6 +1837,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Per-tick probability (ppm) of permanently replacing an eligible host with a wiped /data disk (default: 10000)",
     )
     p.add_argument(
+        "--disk-stall-ppm",
+        type=int,
+        default=15_000,
+        help="Per-tick probability (ppm) of transiently stalling virtio-blk completions on an eligible host (default: 15000)",
+    )
+    p.add_argument(
+        "--max-disk-stall-ms",
+        type=int,
+        default=250,
+        help="Upper bound in ms for a transient nemesis disk stall (default: 250)",
+    )
+    p.add_argument(
+        "--disk-error-ppm",
+        type=int,
+        default=10_000,
+        help="Per-tick probability (ppm) of a transient disk EIO burst on an eligible host (default: 10000)",
+    )
+    p.add_argument(
+        "--max-disk-error-ms",
+        type=int,
+        default=250,
+        help="Upper bound in ms for a transient nemesis disk EIO burst (default: 250)",
+    )
+    p.add_argument(
+        "--disk-error-io-ppm",
+        type=int,
+        default=100_000,
+        help="Per-I/O EIO probability (ppm) during a transient nemesis disk EIO burst (default: 100000)",
+    )
+    p.add_argument(
+        "--sched-fuzz-ppm",
+        type=int,
+        default=100_000,
+        help="Guest-kernel deterministic futex/epoll/userfaultfd perturbation rate in ppm (0 disables; default: 100000)",
+    )
+    p.add_argument(
+        "--trigger-probe",
+        action="append",
+        default=[],
+        help="Additional probe name, '*' glob, or 'syscall:<name>' pattern for probe-triggered faults/forks (repeatable)",
+    )
+    p.add_argument(
+        "--no-default-trigger-probes",
+        action="store_true",
+        help="Disable DEFAULT_TRIGGER_PROBES (only use probes passed via --trigger-probe)",
+    )
+    p.add_argument(
         "--disk-read-latency-us",
         type=int,
         default=20,
@@ -1781,6 +1910,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--torn-ppm", type=int, default=400_000)
     p.add_argument("--partial-flush-ppm", type=int, default=400_000)
     p.add_argument("--io-error-ppm", type=int, default=0)
+    p.add_argument(
+        "--disk-arm-after-mount",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Arm disk EIO faults only after falsim-init mounts /dev/vda on boot and crash-restart (default: on)",
+    )
+    p.add_argument(
+        "--disk-fail-writes-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Restrict injected disk EIO to write/flush requests only (default: off)",
+    )
     p.add_argument("--no-nemesis", action="store_true")
     p.add_argument("--no-buggify", action="store_true")
     p.add_argument("--no-disk-faults", dest="disk_faults", action="store_false", default=True)
