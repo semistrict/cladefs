@@ -1937,20 +1937,29 @@ mod linux_main {
         key: (u64, u64),
         tracked: Option<&Arc<CellClient>>,
         before_commits: Option<u64>,
-        barrier_ok: bool,
+        flush_succeeded: bool,
+        sync_rpc_ok: bool,
         mut resp: Value,
     ) -> Value {
         let (tenant, cell) = key;
-        if !barrier_ok || resp.get("fatal").and_then(Value::as_bool) == Some(true) {
+        if (!flush_succeeded && !sync_rpc_ok)
+            || resp.get("fatal").and_then(Value::as_bool) == Some(true)
+        {
             return resp;
         }
         let (Some(before), Some(open)) = (before_commits, tracked) else {
             return resp;
         };
         if open.daemon_lost() {
+            // An acknowledged `Commit::Uploaded` on `open` already proved `before` bucket-durable
+            // before the connection was lost.
+            if flush_succeeded {
+                resp["synced_commits"] = json!(before);
+            }
             return resp;
         }
-        // Only report `synced_commits` if the same live daemon connection stayed up across the
+        // When only the control-plane `SyncCell` succeeded (not `open.commit_async(Uploaded)`),
+        // report `synced_commits` only if the same live daemon connection stayed up across the
         // sync, guaranteeing no crash-restart dropped un-uploaded `Commit::Ordered` commits
         // between reading `before_commits` and completing the durability barrier. On the same live
         // handle under `cell_io_lock`, a smaller commit count is a real regression and a fatal root
@@ -1967,7 +1976,12 @@ mod linux_main {
                 resp
             }
             Err(err_val) if err_val.get("fatal").and_then(Value::as_bool) == Some(true) => err_val,
-            Err(_transient) => resp,
+            Err(_transient) => {
+                if flush_succeeded {
+                    resp["synced_commits"] = json!(before);
+                }
+                resp
+            }
         }
     }
 
@@ -2047,10 +2061,17 @@ mod linux_main {
         let resp = sync_cell_rpc_only(state, tenant, cell).await;
         // Either an acknowledged `Commit::Uploaded` OR a successful `SyncCell` confirms that every
         // commit ordered before the barrier is bucket-durable.
-        let barrier_ok = flush_succeeded || resp.get("ok").and_then(Value::as_bool) == Some(true);
-        let out =
-            finish_tracked_sync(state, key, tracked.as_ref(), before_commits, barrier_ok, resp)
-                .await;
+        let sync_rpc_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+        let out = finish_tracked_sync(
+            state,
+            key,
+            tracked.as_ref(),
+            before_commits,
+            flush_succeeded,
+            sync_rpc_ok,
+            resp,
+        )
+        .await;
         drop_ephemeral_client(tracked).await;
         out
     }
@@ -2090,10 +2111,17 @@ mod linux_main {
             }
         }
         let resp = sync_cell_rpc_only(state, tenant, cell).await;
-        let barrier_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
-        let out =
-            finish_tracked_sync(state, key, tracked.as_ref(), before_commits, barrier_ok, resp)
-                .await;
+        let sync_rpc_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+        let out = finish_tracked_sync(
+            state,
+            key,
+            tracked.as_ref(),
+            before_commits,
+            false,
+            sync_rpc_ok,
+            resp,
+        )
+        .await;
         drop_ephemeral_client(tracked).await;
         out
     }
@@ -6675,17 +6703,26 @@ mod linux_main {
                 return;
             }
             // Upload so the version is visible on both hosts!
-            let _ = clients
+            let sync_resp = clients
                 .call(
                     ctx,
                     slot.owner_host_idx,
-                    &json!({ "op": "SyncCell", "tenant": tenant, "cell": cell }),
+                    &json!({
+                        "op": "SyncCell",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "track_commits": slot.mode == CellMode::Extent,
+                    }),
                     Duration::from_secs(2),
                 )
                 .await;
+            let synced_commits = sync_resp.as_ref().and_then(|r| req_opt_u64(r, "synced_commits"));
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
             if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                if let Some(synced) = synced_commits {
+                    c.expected_min_commits = c.expected_min_commits.max(synced);
+                }
                 if !c.versions.contains(&v) {
                     c.versions.push(v);
                     if c.versions.len() > 6 {
