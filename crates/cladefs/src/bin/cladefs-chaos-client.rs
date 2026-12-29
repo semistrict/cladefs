@@ -1663,6 +1663,53 @@ mod linux_main {
         Ok((info, manifest))
     }
 
+    async fn reopen_cell_fresh(
+        state: &AgentState,
+        key: (u64, u64),
+        client: Option<Arc<CellClient>>,
+        keep_open: bool,
+        op: &str,
+    ) -> std::result::Result<Arc<CellClient>, Value> {
+        let (tenant, cell) = key;
+        let cached = state.take_open_cell(key).await;
+        if cached.is_some() || client.is_some() {
+            // Closing all agent references drops the vms.sock connection so cladefsd closes the
+            // OpenCell before the fresh bucket-checked open below.
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(cached);
+                drop(client);
+            })
+            .await;
+        }
+        let vms_sock = state.vms_sock.clone();
+        let cid = CellId { tenant, id: cell };
+        let reopened = tokio::task::spawn_blocking(move || {
+            DaemonConnection::connect(&vms_sock)?.open_cell(cid)
+        })
+        .await;
+        match reopened {
+            Ok(Ok(fresh)) => {
+                let arc = Arc::new(fresh);
+                if keep_open {
+                    state.open_cells.lock().await.insert(key, Arc::clone(&arc));
+                }
+                Ok(arc)
+            }
+            Ok(Err(err)) if matches!(err.errno(), Some(Errno::ESTALE | Errno::ENOENT)) => {
+                let errno_name = err.errno().and_then(Errno::name).unwrap_or("ESTALE");
+                Err(json!({
+                    "ok": false,
+                    "fatal": false,
+                    "stale_fenced": true,
+                    "errno": errno_name,
+                    "error": format!("{op} reopen fenced/gone: {err:#}"),
+                }))
+            }
+            Ok(Err(err)) => Err(classify_cladefs_error(&format!("{op}.reopen"), &err)),
+            Err(e) => Err(transient_reply(format!("{op}.reopen join: {e}"))),
+        }
+    }
+
     async fn op_verify_extents(state: &AgentState, req: &Value) -> Value {
         let tenant = req_u64(req, "tenant", 0);
         let cell = req_u64(req, "cell", 0);
@@ -1672,6 +1719,7 @@ mod linux_main {
         let expected_min_commits = req_u64(req, "expected_min_commits", 0);
         let expected_min_size = req_u64(req, "expected_min_size", 0);
         let strict_min = req_bool(req, "strict_min", false);
+        let force_reopen = req_bool(req, "force_reopen", false);
         let max_extents = req_u64(req, "max_extents", 24).clamp(1, 256) as usize;
         let keep_open = req_bool(req, "keep_open", true);
 
@@ -1679,9 +1727,31 @@ mod linux_main {
         let io_lock = state.cell_io_lock(key).await;
         let _guard = io_lock.lock().await;
 
-        let mut client = match state.get_or_open_cell(tenant, cell, keep_open).await {
-            Ok(c) => c,
-            Err(v) => return v,
+        let mut client = if force_reopen {
+            // If no cached handle existed, a first `open_cell` could still adopt a stale `Kept`
+            // handle parked by an earlier `CreateCell`; close and reopen a second time in that
+            // case so cladefsd is guaranteed to check the authoritative bucket head.
+            let had_cached = state.open_cells.lock().await.contains_key(&key);
+            let first = match reopen_cell_fresh(state, key, None, false, "VerifyExtents").await {
+                Ok(c) => c,
+                Err(v) => return v,
+            };
+            if had_cached {
+                if keep_open {
+                    state.open_cells.lock().await.insert(key, Arc::clone(&first));
+                }
+                first
+            } else {
+                match reopen_cell_fresh(state, key, Some(first), keep_open, "VerifyExtents").await {
+                    Ok(c) => c,
+                    Err(v) => return v,
+                }
+            }
+        } else {
+            match state.get_or_open_cell(tenant, cell, keep_open).await {
+                Ok(c) => c,
+                Err(v) => return v,
+            }
         };
         let (mut info, mut manifest) =
             match read_info_and_manifest(state, key, &client, "VerifyExtents").await {
@@ -1692,47 +1762,19 @@ mod linux_main {
         // CladeFS reads on an already-open handle (or a parked `Kept` handle adopted from
         // `CreateCell`) are purely local and do not re-read the bucket head: a host fenced by
         // another owner legally serves its pre-fencing state until its next write or reopen.
-        // Whenever an apparent size or commit regression is observed, force a close and fresh
-        // bucket-checked reopen before reporting `DATA_LOSS`. If reopening fails with `ESTALE` or
-        // `ENOENT`, this host was merely holding a fenced stale handle; if reopening succeeds and
-        // still observes `< expected_min`, the regression is confirmed against the bucket head.
+        // Whenever an apparent size or commit regression is observed (and we haven't already
+        // forced a bucket-checked reopen above), force a close and fresh bucket-checked reopen
+        // before reporting `DATA_LOSS`. If reopening fails with `ESTALE` or `ENOENT`, this host
+        // was merely holding a fenced stale handle; if reopening succeeds and still observes
+        // `< expected_min`, the regression is confirmed against the bucket head.
         let looks_regressed = (expected_min_size > 0 && info.capacity < expected_min_size)
             || (expected_min_commits > 0 && manifest.commits < expected_min_commits);
-        if looks_regressed {
-            let cached = state.take_open_cell(key).await;
-            // Closing both references drops the vms.sock connection so cladefsd closes the
-            // OpenCell before the fresh bucket-checked open below.
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(cached);
-                drop(client);
-            })
-            .await;
-            let vms_sock = state.vms_sock.clone();
-            let cid = CellId { tenant, id: cell };
-            let reopened = tokio::task::spawn_blocking(move || {
-                DaemonConnection::connect(&vms_sock)?.open_cell(cid)
-            })
-            .await;
-            client = match reopened {
-                Ok(Ok(fresh)) => {
-                    let arc = Arc::new(fresh);
-                    if keep_open {
-                        state.open_cells.lock().await.insert(key, Arc::clone(&arc));
-                    }
-                    arc
-                }
-                Ok(Err(err)) if matches!(err.errno(), Some(Errno::ESTALE | Errno::ENOENT)) => {
-                    let errno_name = err.errno().and_then(Errno::name).unwrap_or("ESTALE");
-                    return json!({
-                        "ok": false,
-                        "fatal": false,
-                        "stale_fenced": true,
-                        "errno": errno_name,
-                        "error": format!("VerifyExtents reopen fenced/gone: {err:#}"),
-                    });
-                }
-                Ok(Err(err)) => return classify_cladefs_error("VerifyExtents.reopen", &err),
-                Err(e) => return transient_reply(format!("VerifyExtents.reopen join: {e}")),
+        if !force_reopen && looks_regressed {
+            client = match reopen_cell_fresh(state, key, Some(client), keep_open, "VerifyExtents")
+                .await
+            {
+                Ok(c) => c,
+                Err(v) => return v,
             };
             (info, manifest) =
                 match read_info_and_manifest(state, key, &client, "VerifyExtents.reopen").await {
@@ -1890,6 +1932,44 @@ mod linux_main {
         }
     }
 
+    async fn finish_tracked_sync(
+        state: &AgentState,
+        key: (u64, u64),
+        tracked: Option<&Arc<CellClient>>,
+        before_commits: Option<u64>,
+        mut resp: Value,
+    ) -> Value {
+        let (tenant, cell) = key;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return resp;
+        }
+        let (Some(before), Some(open)) = (before_commits, tracked) else {
+            return resp;
+        };
+        if open.daemon_lost() {
+            return resp;
+        }
+        // Only report `synced_commits` if the same live daemon connection stayed up across the
+        // sync, guaranteeing no crash-restart dropped un-uploaded `Commit::Ordered` commits
+        // between reading `before_commits` and completing `SyncCell`. On the same live handle
+        // under `cell_io_lock`, a smaller commit count is a real regression and a fatal root
+        // parse/read error must never be masked by a successful sync reply.
+        match read_live_manifest_commits(state, key, open).await {
+            Ok(after) if after < before => fatal_reply(
+                "data_loss",
+                format!(
+                    "DATA_LOSS root commit regression across sync on cell {tenant}/{cell}: after={after} < before={before}"
+                ),
+            ),
+            Ok(_after) => {
+                resp["synced_commits"] = json!(before);
+                resp
+            }
+            Err(err_val) if err_val.get("fatal").and_then(Value::as_bool) == Some(true) => err_val,
+            Err(_transient) => resp,
+        }
+    }
+
     async fn op_upload_cell(state: &AgentState, req: &Value) -> Value {
         let tenant = req_u64(req, "tenant", 0);
         let cell = req_u64(req, "cell", 0);
@@ -1951,20 +2031,11 @@ mod linux_main {
                 }
             }
         }
-        let mut resp = sync_cell_rpc_only(state, tenant, cell).await;
-        // Only report `synced_commits` if the same live daemon connection stayed up across the
-        // sync, guaranteeing no crash-restart dropped un-uploaded `Commit::Ordered` commits
-        // between reading `before_commits` and completing `SyncCell`.
-        if flush_ok
-            && resp.get("ok").and_then(Value::as_bool) == Some(true)
-            && let (Some(before), Some(open)) = (before_commits, tracked.as_ref())
-            && !open.daemon_lost()
-            && let Ok(after) = read_live_manifest_commits(state, key, open).await
-            && after >= before
-        {
-            resp["synced_commits"] = json!(before);
+        let resp = sync_cell_rpc_only(state, tenant, cell).await;
+        if !flush_ok {
+            return resp;
         }
-        resp
+        finish_tracked_sync(state, key, tracked.as_ref(), before_commits, resp).await
     }
 
     async fn op_sync_cell(state: &AgentState, req: &Value) -> Value {
@@ -2000,16 +2071,8 @@ mod linux_main {
                 }
             }
         }
-        let mut resp = sync_cell_rpc_only(state, tenant, cell).await;
-        if resp.get("ok").and_then(Value::as_bool) == Some(true)
-            && let (Some(before), Some(open)) = (before_commits, tracked.as_ref())
-            && !open.daemon_lost()
-            && let Ok(after) = read_live_manifest_commits(state, key, open).await
-            && after >= before
-        {
-            resp["synced_commits"] = json!(before);
-        }
-        resp
+        let resp = sync_cell_rpc_only(state, tenant, cell).await;
+        finish_tracked_sync(state, key, tracked.as_ref(), before_commits, resp).await
     }
 
     async fn op_stat_cell(state: &AgentState, req: &Value) -> Value {
@@ -6544,9 +6607,12 @@ mod linux_main {
         if resp.get("ok").and_then(Value::as_bool) == Some(true)
             && let Some(synced) = req_opt_u64(&resp, "synced_commits")
         {
+            // A confirmed `synced_commits` on a live daemon handle is bucket-durable for this
+            // non-deleted `(tenant, cell)` regardless of concurrent placement races, just like
+            // `did_upload` in `do_commit_extents`.
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && c.owner_gen == slot.owner_gen {
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
                 c.expected_min_commits = c.expected_min_commits.max(synced);
             }
         }
@@ -6698,15 +6764,23 @@ mod linux_main {
 
         // Sync before takeover so uploaded durability invariants advance cleanly.
         if rng.chance(70) {
-            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
-            let _ = clients
-                .call(
-                    ctx,
-                    slot.owner_host_idx,
-                    &json!({ "op": "SyncCell", "tenant": tenant, "cell": cell }),
-                    Duration::from_secs(2),
-                )
-                .await;
+            let sync_req = json!({
+                "op": "SyncCell",
+                "tenant": tenant,
+                "cell": cell,
+                "track_commits": slot.mode == CellMode::Extent,
+            });
+            if let Some(resp) =
+                clients.call(ctx, slot.owner_host_idx, &sync_req, Duration::from_secs(2)).await
+                && resp.get("ok").and_then(Value::as_bool) == Some(true)
+                && let Some(synced) = req_opt_u64(&resp, "synced_commits")
+            {
+                let mut m = ctx.model.lock().await;
+                let c = &mut m.cells[slot_idx];
+                if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                    c.expected_min_commits = c.expected_min_commits.max(synced);
+                }
+            }
         }
 
         let target_host = if allow_same_host_reattach && rng.chance(45) {
@@ -7118,15 +7192,6 @@ mod linux_main {
             target_rpc
         };
         let host_idx = rng.range(2);
-        if matches!(target_rpc, "place_cell" | "create_cell") {
-            // A cancelled `PlaceCell`/`CreateCell` carrying a higher token can still complete on
-            // the server and fence the current owner; bump `owner_gen` before issuing it.
-            let mut m = ctx.model.lock().await;
-            let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
-                c.owner_gen += 1;
-            }
-        }
         let peer = ctx.cfg.peer_addrs[1 - host_idx].clone();
         let delay_ms = rng.next_u64() % 16;
         let close_socket = rng.chance(50);
@@ -8924,6 +8989,9 @@ mod linux_main {
 
             match slot.mode {
                 CellMode::Extent => {
+                    // Always force a bucket-checked reopen in the quiescent final pass so a fenced
+                    // host still holding a cached/Kept handle at `expected_min_commits` cannot
+                    // mask corruption or divergence on the authoritative bucket copy.
                     let req = json!({
                         "op": "VerifyExtents",
                         "tenant": tenant,
@@ -8931,6 +8999,7 @@ mod linux_main {
                         "expected_min_commits": slot.expected_min_commits,
                         "expected_min_size": slot.expected_min_size,
                         "strict_min": true,
+                        "force_reopen": true,
                         "max_extents": 32,
                         "keep_open": false,
                     });
@@ -8987,6 +9056,11 @@ mod linux_main {
                         == Some(true)
                     {
                         ctx.probes.inc_verifies();
+                    } else if !ctx.fatal_flag.load(Ordering::Acquire) {
+                        eprintln!(
+                            "final_verification_pass unverified extent cell {} ({tenant}/{cell}) resp={resp:?}",
+                            slot.logical_id
+                        );
                     }
                 }
                 CellMode::Fdisk => {
