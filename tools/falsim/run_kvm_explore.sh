@@ -13,9 +13,11 @@
 #           (no local `/dev/kvm`, no cloning/compiling Falsim, no Nix kernel/initrd build, no
 #           `.erofs` repacking). Supports multi-node sharding (`EXPLORE_SHARDS`) and per-run
 #           managed artifact overrides (`FALSIM_OVERRIDE_*`).
-#   local   Clones/builds `semistrict/falsim` and its Nix guest kernel/initrd locally, packs
-#           `.erofs`, and runs Falsim on local `/dev/kvm` (used on GitHub Actions, standalone KVM
-#           hosts, or when explicitly testing a custom `FALSIM_REV` checkout).
+#   local   Downloads and SHA-256-verifies prebuilt `semistrict/falsim` GitHub Release binaries
+#           (`falsim-linux-amd64`, `vmlinux-linux-amd64`, `initrd-linux-amd64`), falling back to
+#           cloning/building `semistrict/falsim` and its Nix guest kernel/initrd locally when
+#           `FALSIM_REBUILD=1` or no release exists (HTTP 404). Packs `.erofs` and runs Falsim on
+#           local `/dev/kvm` (used on GitHub Actions, standalone KVM hosts, or custom checkouts).
 #   auto    Selects `hotbed` when `$HOTBED_FALSIM_URL` is set and no custom local `FALSIM_REV`
 #           was requested, else `local` (default).
 #
@@ -30,12 +32,16 @@
 #   EXPLORE_NODE       optional L0 Hotbed worker hostname to pin exploration to (e.g. for A/B)
 #   FALSIM_OVERRIDE_FALSIM / FALSIM_OVERRIDE_KERNEL / FALSIM_OVERRIDE_INITRD
 #                      optional managed artifact override (`URL#SHA256` or JSON) for `hotbed` mode
-#   FALSIM_CACHE_DIR   Falsim checkout, with its binary and guest cached in it (`local` mode;
-#                      default /work/.hotbed/falsim)
+#   FALSIM_CACHE_DIR   Cache directory for prebuilt Falsim binaries, SDK checkout, and source-build
+#                      fallback (`local` mode; default /work/.hotbed/falsim)
 #   FALSIM_GIT_URL     Falsim's remote (`local` mode; default https://github.com/semistrict/falsim.git)
-#   FALSIM_REV         Falsim commit to build (`local` mode; setting this explicitly with
-#                      FALSIM_BACKEND=auto forces `local` mode unless FALSIM_OVERRIDE_* is set)
-#   FALSIM_REBUILD     1 to rebuild Falsim and its guest even when cached (`local` mode; default 0)
+#   FALSIM_RELEASE_BASE_URL
+#                      optional override for GitHub Releases download base URL (`local` mode)
+#   FALSIM_REV         Falsim commit SHA, `v*` / `sha-*` release tag, or `main` (`local` mode;
+#                      setting this explicitly with FALSIM_BACKEND=auto forces `local` mode unless
+#                      FALSIM_OVERRIDE_* is set)
+#   FALSIM_REBUILD     1 to skip prebuilt releases and rebuild Falsim and its guest from source
+#                      (`local` mode; default 0)
 #   FALSIM_KERNEL      a guest kernel to use instead of building one (`local` mode; with FALSIM_INITRD)
 #   FALSIM_INITRD      a guest initrd to use instead of building one (`local` mode; with FALSIM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image or `.snapshot` ref (default 0)
@@ -167,90 +173,172 @@ if [ "$FALSIM_BACKEND" = "hotbed" ]; then
     PYTHON=(python3)
     FALSIM_INITRD="${FALSIM_INITRD:-}"
 else
-    # 1. Falsim at FALSIM_REV: checkout and release binary, cached by commit.
-    if [ ! -d "$FALSIM_REPO/.git" ]; then
-        echo "=== Cloning Falsim into $FALSIM_REPO ==="
-        rm -rf "$FALSIM_REPO"
-        mkdir -p "$(dirname "$FALSIM_REPO")"
-        git clone --quiet "$FALSIM_GIT_URL" "$FALSIM_REPO"
-    fi
-    if [ "$FALSIM_REV" = main ] || ! git -C "$FALSIM_REPO" cat-file -e "$FALSIM_REV^{commit}" 2>/dev/null; then
-        git -C "$FALSIM_REPO" fetch --quiet origin
-    fi
-    # Not to the commit it is at already: runs side by side in one workspace, a seed each, would meet at
-    # git's lock, and all but one end there.
-    if [ "$FALSIM_REV" = main ]; then
-        git -C "$FALSIM_REPO" checkout --quiet --detach origin/main
-    elif [ "$(git -C "$FALSIM_REPO" rev-parse HEAD)" != "$FALSIM_REV" ]; then
-        git -C "$FALSIM_REPO" checkout --quiet --detach "$FALSIM_REV"
-    fi
-    CUR_REV="$(git -C "$FALSIM_REPO" rev-parse HEAD)"
-
-    FALSIM_BIN="$FALSIM_REPO/target/release/falsim"
-    BUILT_REV_FILE="$FALSIM_REPO/target/release/.falsim-built-rev"
-    if [ ! -x "$FALSIM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
-        # Falsim is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
-        echo "=== Building Falsim ${CUR_REV:0:12} ==="
-        (cd "$FALSIM_REPO" && cargo build --release --locked --bin falsim)
-        printf '%s\n' "$CUR_REV" > "$BUILT_REV_FILE"
-    else
-        echo "=== Reusing Falsim ${CUR_REV:0:12} ($FALSIM_BIN) ==="
-    fi
-
-    # 2. Falsim's x86_64 guest kernel and initrd, built by its flake at the same commit.
+    # Keep git checkout in a subdirectory so prebuilt/<key>/ and guest-x86_64/ live alongside it
+    # safely without being wiped by a fresh clone.
+    FALSIM_REPO="$FALSIM_CACHE_DIR/src"
+    FALSIM_RELEASE_BASE_URL="${FALSIM_RELEASE_BASE_URL:-}"
+    USER_GAVE_GUEST=0
     if [ -n "${FALSIM_KERNEL:-}" ] && [ -n "${FALSIM_INITRD:-}" ]; then
-        echo "=== Using the given FALSIM_KERNEL and FALSIM_INITRD ==="
-    else
-        GUEST_DIR="$FALSIM_CACHE_DIR/guest-x86_64"
-        GUEST_REV_FILE="$GUEST_DIR/.guest-built-rev"
-        FALSIM_KERNEL="$GUEST_DIR/vmlinux"
-        FALSIM_INITRD="$GUEST_DIR/initrd"
-        if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] \
-            || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
-            if ! command -v nix >/dev/null 2>&1; then
-                sudo apt-get update -qq
-                sudo apt-get install -y -qq --no-install-recommends nix-bin ca-certificates xz-utils >/dev/null
+        USER_GAVE_GUEST=1
+    fi
+
+    # 1. Prefer SHA-256-verified prebuilt GitHub Release binaries (falsim, vmlinux, initrd),
+    #    falling back to source + Nix build only when FALSIM_REBUILD=1 or the release is 404.
+    USED_PREBUILT=0
+    CUR_REV=""
+    if [ "$FALSIM_REBUILD" != 1 ]; then
+        PREBUILT_CMD=(
+            python3 "$REPO_ROOT/tools/falsim/prebuilt.py"
+            --rev "$FALSIM_REV"
+            --cache-dir "$FALSIM_CACHE_DIR"
+            --git-url "$FALSIM_GIT_URL"
+        )
+        if [ -n "$FALSIM_RELEASE_BASE_URL" ]; then
+            PREBUILT_CMD+=(--release-base-url "$FALSIM_RELEASE_BASE_URL")
+        fi
+        set +e
+        PREBUILT_OUT="$("${PREBUILT_CMD[@]}")"
+        PREBUILT_RC=$?
+        set -e
+        if [ "$PREBUILT_RC" -eq 0 ]; then
+            {
+                IFS= read -r FALSIM_BIN
+                IFS= read -r PREBUILT_KERNEL
+                IFS= read -r PREBUILT_INITRD
+                IFS= read -r CUR_REV
+                IFS= read -r _PREBUILT_TAG
+            } <<< "$PREBUILT_OUT"
+            if [ "$USER_GAVE_GUEST" = 1 ]; then
+                echo "=== Using the given FALSIM_KERNEL and FALSIM_INITRD ==="
+            else
+                FALSIM_KERNEL="$PREBUILT_KERNEL"
+                FALSIM_INITRD="$PREBUILT_INITRD"
             fi
-            sudo mkdir -p /nix/var/nix /nix/store
-            sudo chown -R "$(id -u):$(id -g)" /nix
-            # Use Nix's cache and Falsim's public Cachix cache (where Falsim CI pushes main's
-            # prebuilt guest kernel and initramfs) so cold runs download instead of compiling Linux.
-            export NIX_CONFIG='extra-experimental-features = nix-command flakes
+            USED_PREBUILT=1
+        elif [ "$PREBUILT_RC" -ne 10 ]; then
+            echo "error: prebuilt Falsim fetch/verification failed (exit $PREBUILT_RC)" >&2
+            exit "$PREBUILT_RC"
+        fi
+    fi
+
+    if [ "$USED_PREBUILT" = 1 ]; then
+        # Lightweight sparse checkout of sdk/python at the exact commit verified in manifest.json.
+        if [ ! -d "$FALSIM_REPO/.git" ]; then
+            echo "=== Fetching Falsim Python SDK (${CUR_REV:0:12}) into $FALSIM_REPO ==="
+            rm -rf "$FALSIM_REPO"
+            mkdir -p "$(dirname "$FALSIM_REPO")"
+            if ! git clone --quiet --filter=blob:none --no-checkout --sparse "$FALSIM_GIT_URL" "$FALSIM_REPO" 2>/dev/null; then
+                rm -rf "$FALSIM_REPO"
+                git clone --quiet --no-checkout --sparse "$FALSIM_GIT_URL" "$FALSIM_REPO"
+            fi
+            git -C "$FALSIM_REPO" sparse-checkout set sdk/python
+        fi
+        if ! git -C "$FALSIM_REPO" cat-file -e "$CUR_REV^{commit}" 2>/dev/null; then
+            git -C "$FALSIM_REPO" fetch --quiet --tags origin
+            if ! git -C "$FALSIM_REPO" cat-file -e "$CUR_REV^{commit}" 2>/dev/null; then
+                git -C "$FALSIM_REPO" fetch --quiet origin "$CUR_REV"
+            fi
+        fi
+        # Not to the commit it is at already: runs side by side in one workspace, a seed each,
+        # would meet at git's lock, and all but one end there.
+        if [ "$(git -C "$FALSIM_REPO" rev-parse HEAD 2>/dev/null || true)" != "$CUR_REV" ] \
+            || [ ! -f "$FALSIM_REPO/sdk/python/pyproject.toml" ]; then
+            git -C "$FALSIM_REPO" checkout --quiet --detach "$CUR_REV"
+        fi
+    else
+        # Fallback: clone/build Falsim and its Nix guest kernel/initrd from source at FALSIM_REV.
+        if [ ! -d "$FALSIM_REPO/.git" ]; then
+            echo "=== Cloning Falsim into $FALSIM_REPO ==="
+            rm -rf "$FALSIM_REPO"
+            mkdir -p "$(dirname "$FALSIM_REPO")"
+            git clone --quiet "$FALSIM_GIT_URL" "$FALSIM_REPO"
+        fi
+        if [ "$(git -C "$FALSIM_REPO" config --bool core.sparseCheckout 2>/dev/null || echo false)" = "true" ]; then
+            git -C "$FALSIM_REPO" sparse-checkout disable
+        fi
+        if [ "$FALSIM_REV" = main ] || ! git -C "$FALSIM_REPO" cat-file -e "$FALSIM_REV^{commit}" 2>/dev/null; then
+            git -C "$FALSIM_REPO" fetch --quiet --tags origin
+        fi
+        # Not to the commit it is at already: runs side by side in one workspace, a seed each, would meet at
+        # git's lock, and all but one end there.
+        if [ "$FALSIM_REV" = main ]; then
+            TARGET_REV="$(git -C "$FALSIM_REPO" rev-parse origin/main^{commit})"
+        else
+            TARGET_REV="$(git -C "$FALSIM_REPO" rev-parse "$FALSIM_REV^{commit}")"
+        fi
+        if [ "$(git -C "$FALSIM_REPO" rev-parse HEAD 2>/dev/null || true)" != "$TARGET_REV" ] \
+            || [ ! -f "$FALSIM_REPO/Cargo.toml" ]; then
+            git -C "$FALSIM_REPO" checkout --quiet --detach "$TARGET_REV"
+        fi
+        CUR_REV="$(git -C "$FALSIM_REPO" rev-parse HEAD)"
+
+        FALSIM_BIN="$FALSIM_REPO/target/release/falsim"
+        BUILT_REV_FILE="$FALSIM_REPO/target/release/.falsim-built-rev"
+        if [ ! -x "$FALSIM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
+            # Falsim is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
+            echo "=== Building Falsim ${CUR_REV:0:12} ==="
+            (cd "$FALSIM_REPO" && cargo build --release --locked --bin falsim)
+            printf '%s\n' "$CUR_REV" > "$BUILT_REV_FILE"
+        else
+            echo "=== Reusing Falsim ${CUR_REV:0:12} ($FALSIM_BIN) ==="
+        fi
+
+        # 2. Falsim's x86_64 guest kernel and initrd, built by its flake at the same commit.
+        if [ "$USER_GAVE_GUEST" = 1 ]; then
+            echo "=== Using the given FALSIM_KERNEL and FALSIM_INITRD ==="
+        else
+            GUEST_DIR="$FALSIM_CACHE_DIR/guest-x86_64"
+            GUEST_REV_FILE="$GUEST_DIR/.guest-built-rev"
+            FALSIM_KERNEL="$GUEST_DIR/vmlinux"
+            FALSIM_INITRD="$GUEST_DIR/initrd"
+            if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] \
+                || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
+                if ! command -v nix >/dev/null 2>&1; then
+                    sudo apt-get update -qq
+                    sudo apt-get install -y -qq --no-install-recommends nix-bin ca-certificates xz-utils >/dev/null
+                fi
+                sudo mkdir -p /nix/var/nix /nix/store
+                sudo chown -R "$(id -u):$(id -g)" /nix
+                # Use Nix's cache and Falsim's public Cachix cache (where Falsim CI pushes main's
+                # prebuilt guest kernel and initramfs) so cold runs download instead of compiling Linux.
+                export NIX_CONFIG='extra-experimental-features = nix-command flakes
 sandbox = false
 substituters = https://cache.nixos.org https://falsim.cachix.org
 extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs='
-            echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
-            mkdir -p "$GUEST_DIR"
-            (
-                cd "$FALSIM_REPO"
-                nix build --no-write-lock-file .#kernel -o "$GUEST_DIR/kernel-out"
-                nix build --no-write-lock-file .#initrd -o "$GUEST_DIR/initrd-out"
-            )
-            first_file() {
-                local dir="$1" pat
-                shift
-                for pat in "$@"; do
-                    find -L "$dir" -maxdepth 4 -type f -name "$pat" 2>/dev/null | sort | head -n 1
-                done | head -n 1
-            }
-            BUILT_K="$(first_file "$GUEST_DIR/kernel-out" vmlinux bzImage 'vmlinuz*')"
-            BUILT_I="$(first_file "$GUEST_DIR/initrd-out" initrd initrd.img 'initrd.*' 'initramfs*')"
-            if [ -z "$BUILT_K" ] || [ -z "$BUILT_I" ]; then
-                echo "error: Falsim's nix build gave no kernel or initrd under $GUEST_DIR" >&2
-                ls -la "$GUEST_DIR/kernel-out" "$GUEST_DIR/initrd-out" >&2 || true
-                exit 1
+                echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
+                mkdir -p "$GUEST_DIR"
+                (
+                    cd "$FALSIM_REPO"
+                    nix build --no-write-lock-file .#kernel -o "$GUEST_DIR/kernel-out"
+                    nix build --no-write-lock-file .#initrd -o "$GUEST_DIR/initrd-out"
+                )
+                first_file() {
+                    local dir="$1" pat
+                    shift
+                    for pat in "$@"; do
+                        find -L "$dir" -maxdepth 4 -type f -name "$pat" 2>/dev/null | sort | head -n 1
+                    done | head -n 1
+                }
+                BUILT_K="$(first_file "$GUEST_DIR/kernel-out" vmlinux bzImage 'vmlinuz*')"
+                BUILT_I="$(first_file "$GUEST_DIR/initrd-out" initrd initrd.img 'initrd.*' 'initramfs*')"
+                if [ -z "$BUILT_K" ] || [ -z "$BUILT_I" ]; then
+                    echo "error: Falsim's nix build gave no kernel or initrd under $GUEST_DIR" >&2
+                    ls -la "$GUEST_DIR/kernel-out" "$GUEST_DIR/initrd-out" >&2 || true
+                    exit 1
+                fi
+                cp -fL "$BUILT_K" "$FALSIM_KERNEL"
+                cp -fL "$BUILT_I" "$FALSIM_INITRD"
+                printf '%s\n' "$CUR_REV" > "$GUEST_REV_FILE"
+            else
+                echo "=== Reusing Falsim's guest kernel and initrd (${CUR_REV:0:12}) ==="
             fi
-            cp -fL "$BUILT_K" "$FALSIM_KERNEL"
-            cp -fL "$BUILT_I" "$FALSIM_INITRD"
-            printf '%s\n' "$CUR_REV" > "$GUEST_REV_FILE"
-        else
-            echo "=== Reusing Falsim's guest kernel and initrd (${CUR_REV:0:12}) ==="
         fi
     fi
+    [ -x "$FALSIM_BIN" ] || { echo "error: $FALSIM_BIN is missing or not executable" >&2; exit 1; }
     for f in "$FALSIM_KERNEL" "$FALSIM_INITRD"; do
         [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
     done
-    echo "=== Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
+    echo "=== Falsim binary: $FALSIM_BIN | Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
 
     # 3. The Falsim Python SDK's environment: uv's, or python3's when it already has the SDK.
     SDK="$FALSIM_REPO/sdk/python"

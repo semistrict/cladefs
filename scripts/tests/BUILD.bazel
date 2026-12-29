@@ -167,6 +167,10 @@ _TEST_CI_DATA = [
                 "//tools/falsim:all_files",
                 "//crates/cladefs:crate_files",
             ],
+            "test_falsim_prebuilt.py": [
+                "//:ci_files",
+                "//tools/falsim:all_files",
+            ],
         }.get(f, []),
         imports = ["."],
         main = "run_unittest.py",
