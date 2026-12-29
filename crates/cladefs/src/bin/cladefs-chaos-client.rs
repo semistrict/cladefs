@@ -1728,24 +1728,17 @@ mod linux_main {
         let _guard = io_lock.lock().await;
 
         let mut client = if force_reopen {
-            // If no cached handle existed, a first `open_cell` could still adopt a stale `Kept`
-            // handle parked by an earlier `CreateCell`; close and reopen a second time in that
-            // case so cladefsd is guaranteed to check the authoritative bucket head.
-            let had_cached = state.open_cells.lock().await.contains_key(&key);
+            // Drop any cached handle, open once to consume any `Kept` handle parked by an earlier
+            // `CreateCell` (even if our cached entry was a dead connection from a previous daemon),
+            // and then close and reopen a second time so cladefsd is guaranteed to validate against
+            // the authoritative bucket head.
             let first = match reopen_cell_fresh(state, key, None, false, "VerifyExtents").await {
                 Ok(c) => c,
                 Err(v) => return v,
             };
-            if had_cached {
-                if keep_open {
-                    state.open_cells.lock().await.insert(key, Arc::clone(&first));
-                }
-                first
-            } else {
-                match reopen_cell_fresh(state, key, Some(first), keep_open, "VerifyExtents").await {
-                    Ok(c) => c,
-                    Err(v) => return v,
-                }
+            match reopen_cell_fresh(state, key, Some(first), keep_open, "VerifyExtents").await {
+                Ok(c) => c,
+                Err(v) => return v,
             }
         } else {
             match state.get_or_open_cell(tenant, cell, keep_open).await {
