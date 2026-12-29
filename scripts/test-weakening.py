@@ -62,7 +62,7 @@ from pylib.verification import MAP as VERIFICATION, registered
 TRAILER = re.compile(r"^Weakens-tests:\s*\S", re.MULTILINE)
 
 # Files whose numbers can be counts of what runs: code, scripts and workflows, not data or notes.
-RUNS = re.compile(r"\.(rs|c|h|py|go|sh|ya?ml|toml)$|^scripts/[^.]+$")
+RUNS = re.compile(r"\.(rs|c|h|py|go|ts|tsx|mts|cts|sh|ya?ml|toml)$|^scripts/[^.]+$")
 
 
 @dataclass(frozen=True)
@@ -81,6 +81,16 @@ class Language:
 
 C = Language(("//", "/*", "*"), re.compile(
     r"\b(BUG_ON|WARN_ON\w*|lockdep_assert\w*|KUNIT_(EXPECT|ASSERT)\w*|static_assert|assert)\s*\("))
+TS = Language(
+    ("//", "/*", "*"),
+    re.compile(r"\bexpect(?:\.\w+)?\s*\(|\bassert(?:\.\w+)?\s*\("),
+    ignored=re.compile(
+        r"\b(?:it|test|describe)\.(?:skip|todo|fixme)\b|\b(?:xit|xtest|xdescribe)\s*\("
+    ),
+    test=re.compile(
+        r"^\s*(?:it|test)(?:\.(?:only|concurrent|sequential|each|for))?\s*\(\s*[\"'`](?P<name>[^\"'`]+)[\"'`]"
+    ),
+)
 LANGUAGES = {
     ".rs": Language(
         ("//", "/*", "*"),
@@ -103,6 +113,10 @@ LANGUAGES = {
         ignored=re.compile(r"\bt\.Skip\w*\("),
         test=re.compile(r"^func\s+(?P<name>Test\w+)"),
         definition=re.compile(r"^func\s+(?P<name>\w+)")),
+    ".ts": TS,
+    ".tsx": TS,
+    ".mts": TS,
+    ".cts": TS,
 }
 COUNT = re.compile(r"cases|seeds?\b|rounds|iterations|operations|\bops\b|PROPTEST_CASES|\s-s\s")
 SPEC_BOUND = re.compile(
@@ -123,6 +137,7 @@ CHECKED = {"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}
 NUMBER = re.compile(r"\d+")
 # A comparison with a number: the operator, and which side the number is on.
 BOUND = re.compile(r"(?<![-=<>])(<=?|>=?)\s*(\d+)|(\d+)\s*(<=?|>=?)(?![=>])")
+MATCHER_BOUND = re.compile(r"\.toBe(Less|Greater)Than(?:OrEqual)?\s*\(\s*(\d+)\s*\)")
 
 
 @dataclass(frozen=True)
@@ -204,7 +219,7 @@ def numbers(text):
 
 def bounds(text):
     """Each comparison with a number in text: +1 where a larger number is more lenient
-    (`x < 10`, `10 > x`), -1 where a smaller one is, with the number."""
+    (`x < 10`, `10 > x`, `.toBeLessThan(10)`), -1 where a smaller one is, with the number."""
     found = []
     for match in BOUND.finditer(text):
         if match.group(1):
@@ -212,6 +227,9 @@ def bounds(text):
         else:
             op, number, right = match.group(4), int(match.group(3)), False
         found.append(((1 if op.startswith("<") else -1) * (1 if right else -1), number))
+    for match in MATCHER_BOUND.finditer(text):
+        sense = 1 if match.group(1) == "Less" else -1
+        found.append((sense, int(match.group(2))))
     return found
 
 

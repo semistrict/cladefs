@@ -5,6 +5,7 @@ workers/cladefs-gc/node_modules
 workers/cladefs-gc/dist
 workers/cladefs-gc/.cloudflare
 workers/cladefs-gc/.wrangler
+tools/falsim/node_modules
 vendor/firecracker/build
 vendor/unkernel
 vendor/workerd

@@ -481,6 +481,75 @@ class TestWeakeningTest(GitRepoCase):
         self.commit("add inline exemption")
         self.assert_flags("rule-exempted (outside the simulation)", "crates/log/src/lib.rs:2")
 
+    def test_typescript_vitest_assertions_tests_skips_and_bounds(self):
+        ts_tests = (
+            'import { describe, expect, it } from "vitest";\n\n'
+            'describe("suite", () => {\n'
+            '  it("checks bounds", () => {\n'
+            "    const ops = 200;\n"
+            "    expect(ops).toBeLessThan(1000);\n"
+            "    expect(ops).toBeGreaterThanOrEqual(10);\n"
+            "  });\n\n"
+            '  it("keeps checks", () => {\n'
+            "    expect(1 + 1).toBe(2);\n"
+            "  });\n"
+            "});\n"
+        )
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("add ts vitest suite")
+
+        # Removing an expect() without replacement is flagged.
+        self.edit("tools/falsim/sample.test.ts", "    expect(1 + 1).toBe(2);\n", "")
+        self.commit("drop expect")
+        self.assert_flags("assertion-removed (1 removed, 0 added)", "tools/falsim/sample.test.ts:11")
+
+        # Restating assert.equal as expect().toBe() is not flagged.
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("restore")
+        self.edit(
+            "tools/falsim/sample.test.ts",
+            "    expect(1 + 1).toBe(2);\n",
+            "    assert.strictEqual(1 + 1, 2);\n",
+        )
+        self.commit("restate assertion")
+        self.assertEqual(self.check(), (0, ""))
+
+        # Loosening a Vitest numeric matcher bound is flagged; tightening is not.
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("restore bounds")
+        self.edit("tools/falsim/sample.test.ts", "toBeLessThan(1000)", "toBeLessThan(2000)")
+        self.commit("loosen upper bound")
+        self.assert_flags("bound-loosened", "tools/falsim/sample.test.ts:6")
+
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("restore lower bound")
+        self.edit("tools/falsim/sample.test.ts", "toBeGreaterThanOrEqual(10)", "toBeGreaterThanOrEqual(5)")
+        self.commit("loosen lower bound")
+        self.assert_flags("bound-loosened", "tools/falsim/sample.test.ts:7")
+
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("restore tighten")
+        self.edit("tools/falsim/sample.test.ts", "toBeLessThan(1000)", "toBeLessThan(500)")
+        self.commit("tighten upper bound")
+        self.assertEqual(self.check(), (0, ""))
+
+        # Skipping or removing a Vitest test is flagged.
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("restore skip")
+        self.edit("tools/falsim/sample.test.ts", '  it("keeps checks"', '  it.skip("keeps checks"')
+        self.commit("skip ts test")
+        status, said = self.check()
+        self.assertEqual(status, 1, said)
+        self.assertIn("test-ignored", said)
+        self.assertIn("test-removed", said)
+
+        # Lowering an ops count in a TypeScript file is flagged.
+        self.write("tools/falsim/sample.test.ts", ts_tests)
+        self.base = self.commit("restore ops")
+        self.edit("tools/falsim/sample.test.ts", "const ops = 200;", "const ops = 20;")
+        self.commit("fewer ts ops")
+        self.assert_flags("count-lowered", "tools/falsim/sample.test.ts:5")
+
 
 if __name__ == "__main__":
     unittest.main()

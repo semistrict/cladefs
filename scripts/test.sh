@@ -329,6 +329,8 @@ sys.stderr.write(f"Ran {total_tests} tests across {len(files)} files in {elapsed
 if failed:
     sys.exit(1)
 PY
+    # Falsim TypeScript test suite: formatting, linting, and strict typecheck via Bazel.
+    (cd "$root" && bazel test --keep_going //tools/falsim:check_test)
     # What the tests leave out says why, and a why naming a task names one open (TASK-149.20).
     "$root/scripts/check-exclusions.py"
     # Each source file carries the license header its origin needs.

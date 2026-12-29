@@ -392,16 +392,40 @@ class HotbedRootfsTest(unittest.TestCase):
 
 
 class FalsimRunnerScriptsTest(unittest.TestCase):
-    def test_run_kvm_explore_uses_ts_sdk_not_python(self) -> None:
+    def test_run_kvm_explore_is_thin_vitest_wrapper_using_npm_falsim(self) -> None:
         runner = (TOOLS_FALSIM / "run_kvm_explore.sh").read_text(encoding="utf-8")
-        self.assertIn("tools/falsim/explore.ts", runner)
-        self.assertIn("/sdk/ts/sdk/", runner)
-        self.assertIn("FALSIM_TS_SDK", runner)
-        self.assertNotIn("explore.py", runner)
-        self.assertNotIn("sdk/python", runner)
-        self.assertNotIn("uv run", runner)
+        self.assertIn("bazel run //tools/falsim:vitest", runner)
+        for forbidden in (
+            "PINNED_FALSIM_REV",
+            "git clone",
+            "cargo build",
+            "nix build",
+            "prebuilt.py",
+            "explore.py",
+            "run_suites.ts",
+            "sdk/python",
+            "uv run",
+        ):
+            self.assertNotIn(forbidden, runner)
         self.assertFalse((TOOLS_FALSIM / "explore.py").exists())
+        self.assertFalse((TOOLS_FALSIM / "prebuilt.py").exists())
+        self.assertFalse((TOOLS_FALSIM / "run_suites.ts").exists())
+        self.assertFalse((TOOLS_FALSIM / "kvm.test.ts").exists())
         self.assertTrue((TOOLS_FALSIM / "explore.ts").is_file())
+        self.assertTrue((TOOLS_FALSIM / "explore.test.ts").is_file())
+
+    def test_ci_falsim_smoke_runs_vitest_with_npm_release_cache_and_no_nix(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        marker = "\n  falsim-smoke:\n"
+        self.assertIn(marker, ci_text)
+        job = ci_text.split(marker, 1)[1].split("\n  musl-release:\n", 1)[0]
+        self.assertNotIn("nix-bin", job)
+        self.assertNotIn("prebuilt.py", job)
+        self.assertNotIn("src/target/release", job)
+        self.assertIn("falsim-v3-", job)
+        self.assertIn("tools/falsim/package.json", job)
+        self.assertIn("tools/falsim/pnpm-lock.yaml", job)
+        self.assertIn("bazel run //tools/falsim:vitest -- --run -t uffd_commit_vq", job)
 
     def test_shell_scripts_have_valid_bash_syntax(self) -> None:
         for script in (

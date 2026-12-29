@@ -622,21 +622,14 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
-      - name: Install Falsim and rootfs tools
+      - name: Install Falsim rootfs tools
         if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/apt-install
         with:
-          # Prebuilt GitHub Release binaries eliminate Nix and Rust compilation on normal runs;
-          # run_kvm_explore.sh installs nix-bin on demand if a revision ever falls back to source.
           packages: erofs-utils busybox-static e2fsprogs libarchive13t64 ca-certificates
       - name: e2fsprogs, new enough for disk imports
         if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/e2fsprogs
-      - name: Set up Node 24 for Falsim TypeScript runner
-        if: ${{ env.HOTBED_CI != 'true' }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -646,36 +639,25 @@ jobs:
           r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
-      - name: Restore Falsim prebuilt and SDK cache
+      - name: Restore Falsim release cache
         if: ${{ env.HOTBED_CI != 'true' }}
         id: falsim-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim
-          key: falsim-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/run_kvm_explore.sh', 'tools/falsim/prebuilt.py') }}
+          key: falsim-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/package.json', 'tools/falsim/pnpm-lock.yaml') }}
           restore-keys: |
-            falsim-v2-${{ runner.os }}-${{ runner.arch }}-
+            falsim-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Falsim smoke (uffd_commit_vq)
         env:
-          EXPLORE_SUITES: uffd_commit_vq
           EXPLORE_BUDGET_S: 90
           EXPLORE_BRANCHES: 200
           EXPLORE_JOBS: 2
           EXPLORE_MINIMIZE: 0
           EXPLORE_EDGE_PAUSE_PPM: 1000
         run: |
-          FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
-      - name: Prune Falsim build intermediates before caching
-        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
-        run: |
-          rm -rf "$HOME/.cache/falsim/prebuilt"/.stage-* \
-                 "$HOME/.cache/falsim/src/target/release/deps" \
-                 "$HOME/.cache/falsim/src/target/release/build" \
-                 "$HOME/.cache/falsim/src/target/release/incremental" \
-                 "$HOME/.cache/falsim/src/target/release/.fingerprint" \
-                 "$HOME/.cache/falsim/guest-x86_64/kernel-out" \
-                 "$HOME/.cache/falsim/guest-x86_64/initrd-out"
-      - name: Save Falsim prebuilt and SDK cache
+          FALSIM_CACHE_DIR="$HOME/.cache/falsim" bazel run //tools/falsim:vitest -- --run -t uffd_commit_vq
+      - name: Save Falsim release cache
         if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

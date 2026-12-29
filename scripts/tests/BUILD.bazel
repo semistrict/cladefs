@@ -169,12 +169,9 @@ _TEST_CI_DATA = [
             ],
             "test_hotbed_freshen.py": ["//.hotbed:freshen_scripts"],
             "test_falsim_hotbed.py": [
-                "//tools/falsim:all_files",
-                "//crates/cladefs:crate_files",
-            ],
-            "test_falsim_prebuilt.py": [
                 "//:ci_files",
                 "//tools/falsim:all_files",
+                "//crates/cladefs:crate_files",
             ],
         }.get(f, []),
         imports = ["."],
@@ -217,19 +214,3 @@ _TEST_CI_DATA = [
     )
     for f, extra_data in _RUST_TOOL_TESTS.items()
 ]
-
-sh_test(
-    name = "test_falsim_explore_ts",
-    srcs = ["run_node_test.sh"],
-    args = [
-        "$(NODE_PATH)",
-        "tools/falsim/explore.test.ts",
-    ],
-    data = [
-        "//crates/cladefs:crate_files",
-        "//tools/falsim:all_files",
-        "@rules_nodejs//nodejs:current_node_runtime",
-    ],
-    tags = ["scripts"],
-    toolchains = ["@rules_nodejs//nodejs:current_node_toolchain"],
-)

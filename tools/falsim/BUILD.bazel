@@ -2,8 +2,72 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@falsim_npm//:defs.bzl", "npm_link_all_packages")
+load("@falsim_npm//tools/falsim:falsim/package_json.bzl", falsim_bin = "bin")
+load("@falsim_npm//tools/falsim:vite-plus/package_json.bzl", vp_bin = "bin")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:public"])
+
+npm_link_all_packages(name = "node_modules")
+
 filegroup(
     name = "all_files",
-    srcs = glob(["**"]),
-    visibility = ["//visibility:public"],
+    srcs = glob(
+        ["**"],
+        exclude = ["node_modules/**"],
+    ),
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "package.json",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "tsconfig.json",
+            "vite.config.ts",
+            "vitest.config.ts",
+            "explore.ts",
+            "explore.test.ts",
+            "guest/**",
+        ],
+        exclude = ["node_modules/**"],
+    ),
+)
+
+vp_bin.vp_binary(
+    name = "vp_tool",
+)
+
+vp_bin.vp_binary(
+    name = "vitest",
+    args = ["test"],
+    chdir = package_name(),
+    data = [
+        ":node_modules",
+        ":srcs",
+        "//crates/cladefs:crate_files",
+    ],
+    no_copy_to_bin = ["//crates/cladefs:crate_files"],
+)
+
+falsim_bin.falsim_binary(
+    name = "falsim",
+)
+
+sh_test(
+    name = "check_test",
+    srcs = ["run_vp_check.sh"],
+    args = [
+        package_name(),
+        "$(rootpath :vp_tool)",
+    ],
+    data = [
+        ":node_modules",
+        ":srcs",
+        ":vp_tool",
+    ],
+    tags = ["scripts"],
 )

@@ -513,7 +513,12 @@ npm.npm_translate_lock(
     pnpm_lock = "//workers/cladefs-gc:pnpm-lock.yaml",
     verify_node_modules_ignored = "//:.bazelignore",
 )
-use_repo(npm, "worker_gc_npm")
+npm.npm_translate_lock(
+    name = "falsim_npm",
+    pnpm_lock = "//tools/falsim:pnpm-lock.yaml",
+    verify_node_modules_ignored = "//:.bazelignore",
+)
+use_repo(npm, "falsim_npm", "worker_gc_npm")
 
 # -----------------------------------------------------------------------------
 # Pinned Amazon Linux 6.18 Kernel Sources for guest/linux

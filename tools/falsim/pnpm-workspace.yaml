@@ -1,0 +1,10 @@
+packages:
+  - "."
+
+# Share Vite+'s core and Vitest with plugins to avoid duplicate runtimes.
+overrides:
+  vite: "npm:@voidzero-dev/vite-plus-core@8.4.4001"
+  vitest: "5.1.2"
+
+allowBuilds:
+  esbuild: true
