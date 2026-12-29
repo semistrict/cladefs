@@ -1,9 +1,10 @@
-/* SPDX-License-Identifier: MIT */
 /*
- * Falsim eBPF kfunc SDK header for tracing, kprobe, uprobe, tracepoint, and
- * raw_tp BPF programs running inside a Falsim guest kernel.
+ * Copyright 2026 The cladefs Authors. All rights reserved.
+ * Use of this source code is governed by a BSD-style license that can be
+ * found in the LICENSE file.
  *
- * Vendored from semistrict/falsim `sdk/c/falsim-bpf.h` (commit 993d89a8270c).
+ * Falsim eBPF kfunc declarations for guest kernel tracing programs
+ * (matching semistrict/falsim `sdk/c/falsim-bpf.h`, MIT-licensed).
  */
 #ifndef FALSIM_BPF_H
 #define FALSIM_BPF_H
