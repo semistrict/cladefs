@@ -55,7 +55,10 @@ impl CopyingWindow {
         self.layout.size() as u64
     }
 
-    #[allow(clippy::mut_from_ref)]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "test helper returns mutable slice backed by interior-mutable memory under lock"
+    )]
     fn bytes(&self, at: u64, len: u64) -> &mut [u8] {
         assert!(at + len <= self.size());
         // SAFETY: within the memory, which the block device changes under its lock alone.

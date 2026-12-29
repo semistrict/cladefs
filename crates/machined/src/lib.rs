@@ -31,6 +31,10 @@
 #![recursion_limit = "256"]
 
 /// The API's messages and service, generated from its .proto.
+#[allow(
+    clippy::allow_attributes_without_reason,
+    reason = "prost and tonic generated protobuf code"
+)]
 pub mod proto {
     tonic::include_proto!("machined.v1");
 }

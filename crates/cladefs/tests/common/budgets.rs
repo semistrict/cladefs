@@ -17,7 +17,7 @@
 
 // Each test crate including it uses its own part: a daemon's times its calls, the simulation's
 // awaits them.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared budget test helpers used by a subset of integration tests")]
 
 use std::time::Duration;
 

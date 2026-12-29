@@ -110,7 +110,10 @@ fn a_child_is_given_only_what_its_parent_hands_it() {
 /// A child of [`Spawn::spawn`] outlives the thread that spawned it, and dies with its process.
 #[test]
 // The inner process leaves its child running on purpose: it dies with that process.
-#[allow(clippy::zombie_processes)]
+#[allow(
+    clippy::zombie_processes,
+    reason = "test intentionally leaves child unwaited to verify death with parent"
+)]
 fn a_child_dies_with_its_process_not_its_spawning_thread() {
     const TEST: &str = "spawn::tests::a_child_dies_with_its_process_not_its_spawning_thread";
     if is_inner(TEST) {
@@ -146,7 +149,10 @@ fn a_child_dies_with_its_process_not_its_spawning_thread() {
 /// wait for it.
 #[test]
 // The thread that spawns the child leaves it unwaited on purpose; the test reaps it.
-#[allow(clippy::zombie_processes)]
+#[allow(
+    clippy::zombie_processes,
+    reason = "test intentionally leaves child unwaited on spawning thread before reaping"
+)]
 fn a_child_waited_here_dies_with_its_thread() {
     let pid = std::thread::spawn(|| {
         let mut spawn = Spawn::new("/bin/sleep");

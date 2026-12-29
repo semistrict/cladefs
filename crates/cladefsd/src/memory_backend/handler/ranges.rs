@@ -362,7 +362,10 @@ pub(super) fn slice_overlapping<'a>(
 /// fault unpopulated pages back to `BlockDevice` and only read as zero on explicit
 /// `PAGE_IS_PFNZERO` PTEs.
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) fn non_private_zero_candidates(
     span: Range<u64>,
     private_rel: &[Range<u64>],

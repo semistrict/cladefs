@@ -4,7 +4,11 @@
 
 //! Generated gRPC and protobuf stubs for cladefs's control and peer services.
 
-#![allow(clippy::all)]
+#![allow(
+    clippy::all,
+    clippy::allow_attributes_without_reason,
+    reason = "prost and tonic generated protobuf code"
+)]
 
 /// Control API (`cladefs.cladefsd.v1`).
 pub mod cladefsd_v1 {

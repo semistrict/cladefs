@@ -606,7 +606,10 @@ impl Vm {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn finish_spawn(
         pid: u32,
         api_sock: PathBuf,

@@ -34,7 +34,10 @@ use macros::{guest, host};
 const SCALE: &str = "CLADEFS_SQLITE_SCALE";
 
 /// The direct configurations, on the host: each its name and its pragmas.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const DIRECT: &[(&str, &str)] = &[
     ("direct", "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL"),
     (
@@ -48,7 +51,10 @@ const DIRECT: &[(&str, &str)] = &[
 ];
 
 /// The VM's configurations, on ext4 with DAX: each its name and its pragmas.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const IN_VM: &[(&str, &str)] = &[
     ("vm-delete-full", "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL"),
     ("vm-wal-full", "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL"),

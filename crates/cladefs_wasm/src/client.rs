@@ -191,7 +191,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     /// the head so failures do not leave an occupied partial cell, and allows retrying an
     /// interrupted create with the same `(holder, token, kind)` while `end == 0` (review 514
     /// #3291).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub async fn create_and_open(
         bucket: Arc<B>,
         kms: &impl KmsBridge,
@@ -295,7 +298,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         Self::open_writable_inner(bucket, kms, cache, cell, kind, holder, token, None, false).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn open_writable_inner(
         bucket: Arc<B>,
         kms: &impl KmsBridge,

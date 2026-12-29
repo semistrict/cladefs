@@ -5,7 +5,10 @@
 //! What the tests of extent daemons' memory share: extents' bytes, windows, and finding bytes in
 //! a daemon's memory.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration-test harness compiled into multiple test binaries"
+)]
 
 #[cfg(not(madsim))]
 pub mod daemon;

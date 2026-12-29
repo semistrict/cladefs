@@ -46,7 +46,7 @@ unsafe impl Sync for Host {}
 
 const _: () = {
     fn assert_send_sync<T: Send + Sync>(_: &T) {}
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "compile-time Send/Sync static assertion")]
     fn _assert_host_fields_send_sync(h: &Host) {
         let Host {
             weak,

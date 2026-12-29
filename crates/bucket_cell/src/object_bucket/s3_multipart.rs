@@ -362,7 +362,10 @@ pub(super) fn s3_http_error(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) async fn s3_send_signed(
     s3: &Arc<object_store::aws::AmazonS3>,
     client: &reqwest::Client,
@@ -520,7 +523,10 @@ impl Drop for S3AbortGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) async fn s3_initiate_multipart(
     s3: &Arc<object_store::aws::AmazonS3>,
     client: &reqwest::Client,
@@ -623,7 +629,10 @@ pub(super) async fn s3_initiate_multipart(
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) async fn s3_upload_part_once(
     s3: &Arc<object_store::aws::AmazonS3>,
     client: &reqwest::Client,
@@ -698,7 +707,10 @@ pub(super) async fn s3_upload_part_once(
     etag
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) async fn s3_complete_multipart(
     s3: &Arc<object_store::aws::AmazonS3>,
     client: &reqwest::Client,
@@ -844,7 +856,10 @@ pub(super) async fn s3_complete_multipart(
 /// both per-object ([`S3_MULTIPART_CONCURRENCY`]) and per-bucket
 /// ([`S3_MULTIPART_MAX_PARTS_IN_FLIGHT`]), completing atomically with `If-None-Match: *` and
 /// aborting cleanly on any error or future cancellation (board 17253).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) async fn s3_multipart_bytes_create(
     s3: &Arc<object_store::aws::AmazonS3>,
     client: &reqwest::Client,

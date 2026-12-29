@@ -30,18 +30,30 @@ const INITIAL: u64 = 48 * MIB;
 const GROWN: u64 = 768 * MIB;
 const PORT: u32 = 5051;
 
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const STEPS: [(&str, u64); 3] =
     [("shrink", 32 * MIB), ("past-window", 2 * WINDOW), ("grow", GROWN)];
 
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const FIRST_LEN: usize = 8 * MIB as usize;
 #[cfg(feature = "guest")]
 const SOURCE_SEED: u8 = 0x33;
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const SECOND_LEN: usize = 352 * MIB as usize;
 
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 fn chunk_pattern(seed: u8, chunk_index: usize) -> Vec<u8> {
     let base = seed.wrapping_add((chunk_index % 251) as u8);
     (0..MIB as usize).map(|i| base ^ ((i % 251) as u8)).collect()

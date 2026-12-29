@@ -219,7 +219,10 @@ impl<B: Bucket> Fetching<B> {
     /// When `require_keyed` is `true` (peer bytes), returns `Ok(Err(None))` whenever the DEK is
     /// unavailable (including keyless `Authenticated` objects) so unauthenticated bytes are never
     /// admitted into cache.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub(super) fn authenticate_stored(
         &self,
         id: &Flown,

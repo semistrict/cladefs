@@ -2602,7 +2602,10 @@ impl BucketModel {
         !self.rules.tokens || r.token <= state.host.tok[h as usize][(b - 1) as usize]
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn local_session(
         &self,
         state: &State,

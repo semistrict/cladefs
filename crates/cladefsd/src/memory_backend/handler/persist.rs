@@ -33,7 +33,7 @@ pub(super) fn rollback_persist(blocks: &BlockDevice, error: &Error) -> Result<()
 /// corrupted memory (board 15170).
 pub(super) enum PersistError {
     Recoverable(Error),
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     Fatal(Error),
 }
 

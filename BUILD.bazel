@@ -7,6 +7,7 @@ load("@gazelle//:def.bzl", "gazelle")
 exports_files([
     ".bazelrc",
     ".config/nextest.toml",
+    "AGENTS.md",
     "BUILD.bazel",
     "Cargo.toml",
     "Cargo.lock",
@@ -28,6 +29,20 @@ exports_files([
 filegroup(
     name = "ci_files",
     srcs = glob([".github/**"]) + ["rust-toolchain.toml"],
+    visibility = ["//visibility:public"],
+)
+
+# Always-loaded agent context files measured by scripts/check-agent-context-budget.py.
+filegroup(
+    name = "agent_context_files",
+    srcs = ["AGENTS.md"] + glob([".claude/agents/*.md"]),
+    visibility = ["//visibility:public"],
+)
+
+# Repository documentation checked by scripts/check-prose.py.
+filegroup(
+    name = "docs_files",
+    srcs = glob(["docs/**/*.md"]),
     visibility = ["//visibility:public"],
 )
 

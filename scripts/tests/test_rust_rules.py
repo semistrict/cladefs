@@ -70,9 +70,14 @@ tokio::select! { _ = a => {} _ = b => {} }
             sim_file = Path(tmp) / "crates/cladefs/tests/sim/rpc.rs"
             sim_file.parent.mkdir(parents=True)
             sim_file.write_text("let _ = CreateCellRequest { id: 1, ..Default::default() };\n")
+            sleep_file = Path(tmp) / "crates/cladefs/tests/new_test.rs"
+            sleep_file.write_text("// Arrange\nstd::thread::sleep(Duration::from_millis(1));\n")
             hits = rules.check([tmp])
-            self.assertEqual({m.rule for m in hits}, {"sim-no-default-request"})
-            seen.add("sim-no-default-request")
+            self.assertEqual(
+                {m.rule for m in hits},
+                {"sim-no-default-request", "no-real-time-wait-in-tests", "no-low-value-comments"},
+            )
+            seen.update({"sim-no-default-request", "no-real-time-wait-in-tests", "no-low-value-comments"})
         self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
 
     def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
@@ -834,6 +839,65 @@ class SimNoDefaultRequest(unittest.TestCase):
             [m.line for m in rules.sim_no_default_request(
                 Path("crates/cladefs/tests/madsim/wal.rs"), src)],
             [],
+        )
+
+
+class NoRealTimeWaitInTests(unittest.TestCase):
+    """Wall-clock sleeps in non-madsim tests are forbidden past the shrink-only legacy allowlist."""
+
+    def test_flags_new_sleeps_and_allows_madsim_and_justified(self):
+        src = textwrap.dedent("""\
+            std::thread::sleep(Duration::from_millis(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // real-time-wait: exercising kernel timer expiry
+            thread::sleep(Duration::from_millis(5));
+        """)
+        self.assertEqual(
+            [m.line for m in rules.no_real_time_wait_in_tests(
+                Path("crates/cladefs/tests/fresh.rs"), src)],
+            [1, 2],
+        )
+        self.assertEqual(
+            [m.line for m in rules.no_real_time_wait_in_tests(
+                Path("crates/cladefs/tests/madsim.rs"), src)],
+            [],
+        )
+        self.assertEqual(
+            [m.line for m in rules.no_real_time_wait_in_tests(
+                Path("crates/cladefs/tests/sim/cluster.rs"), src)],
+            [],
+        )
+
+    def test_enforces_legacy_allowlist_budget(self):
+        src = "thread::sleep(Duration::from_millis(1));\nthread::sleep(Duration::from_millis(2));\n"
+        with mock.patch.object(
+            rules, "_load_legacy_counts", return_value={"crates/cladefs/tests/legacy.rs": 1}
+        ):
+            self.assertEqual(
+                [m.line for m in rules.no_real_time_wait_in_tests(
+                    Path("crates/cladefs/tests/legacy.rs"), src)],
+                [2],
+            )
+
+
+class NoLowValueComments(unittest.TestCase):
+    """Decorative section dividers and standalone Arrange/Act/Assert labels are rejected."""
+
+    def test_flags_step_labels_and_dividers_but_allows_doc_comments(self):
+        src = textwrap.dedent("""\
+            // Arrange
+            // Act:
+            // Assert.
+            // ========
+            // --- section ---
+            /// Doc comment with ---- table separator is fine.
+            //! Module doc with ==== underline is fine.
+            // Explains why the retry waits for the fence.
+        """)
+        self.assertEqual(
+            [m.line for m in rules.no_low_value_comments(
+                Path("crates/cladefs/src/fresh.rs"), src)],
+            [1, 2, 3, 4, 5],
         )
 
 

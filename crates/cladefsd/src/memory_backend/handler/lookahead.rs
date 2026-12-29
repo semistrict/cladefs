@@ -38,7 +38,7 @@ pub(super) struct LookaheadProgress {
 impl LookaheadProgress {
     /// Returns the first maximal contiguous uncovered sub-range inside `want` not already
     /// covered by `completed` or any `active` worker.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn first_uncovered(&mut self, want: Range<u64>) -> Range<u64> {
         // Prune completed ranges strictly behind the current sequential horizon.
         self.completed.retain(|r| r.end > want.start);
@@ -66,7 +66,7 @@ impl LookaheadProgress {
         cursor..want.end
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn insert_completed(&mut self, mut range: Range<u64>) {
         if range.is_empty() {
             return;
@@ -93,7 +93,7 @@ impl LookaheadProgress {
         self.completed = out;
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn finish_worker(&mut self, generation: u64, worker_id: u64, completed: Range<u64>) {
         if self.generation != generation {
             return;
@@ -102,7 +102,7 @@ impl LookaheadProgress {
         self.insert_completed(completed);
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.active.clear();
@@ -145,7 +145,7 @@ impl DiskLookahead {
     /// `first_node..=last_node` (within `0..max_nodes`) and returns the candidate range of
     /// subsequent logical nodes to warm into `ExtentCache` without reserving it until admission
     /// succeeds ([`Self::admit_window`]; review 380 #2303, board 15654).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn plan_fault_range(
         &mut self,
         first_node: u64,
@@ -178,7 +178,7 @@ impl DiskLookahead {
     /// Reserves `range` as actively in flight after governor and concurrency checks pass,
     /// returning `(generation, worker_id)` so the worker removes its reservation and records only
     /// its completed sub-range on exit (review 387 #2337, review 389 #2360).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn admit_window(&mut self, range: Range<u64>) -> (u64, u64) {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         let worker_id = progress.next_worker;
@@ -187,7 +187,7 @@ impl DiskLookahead {
         (progress.generation, worker_id)
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(super) fn reset(&mut self) {
         self.last_node = None;
         self.window = 0;

@@ -388,7 +388,10 @@ pub struct BucketExtentDevice<B: Bucket, C: PartCache> {
 
 impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
     /// Creates a read-only device over recovered `state` (for a version or head snapshot).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub fn new_read_only(
         bucket: Arc<B>,
         cache: Arc<C>,

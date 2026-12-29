@@ -40,13 +40,25 @@ const WINDOW: u64 = 512 * MIB;
 #[cfg(feature = "host")]
 const CAPACITY: u64 = 512 * MIB;
 
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const INITIAL_MMAP_LEN: usize = 0x3E4_D7D8; // exact Segdwarf end from #17413
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const FINAL_FILE_LEN: usize = 0x45E_4FFA; // exact 73,289,722 bytes from #17413
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const TRUNC_INITIAL_LEN: usize = 4 << 20;
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const TRUNC_FINAL_LEN: usize = 6 << 20;
 
 #[host]

@@ -115,7 +115,10 @@ pub fn examine_vm(target: &str, daemon: Option<libc::pid_t>) -> Report {
 
 /// The cgroup path (`governor::cgroup`) of an argument `/sys/fs/cgroup/foo/bar`, `/foo/bar` or
 /// `foo/bar`: neither the root nor one that leaves the mount (`..`).
-#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", not(madsim))),
+    allow(dead_code, reason = "used only on non-madsim Linux builds")
+)]
 fn vm_cgroup_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix("/sys/fs/cgroup").unwrap_or(trimmed).trim_matches('/');

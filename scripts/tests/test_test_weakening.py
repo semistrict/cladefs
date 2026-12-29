@@ -425,6 +425,62 @@ class TestWeakeningTest(GitRepoCase):
         self.commit("drop bare Reaches witness")
         self.assert_flags("mutant-removed", "ReachesWpUnpopulated")
 
+    def test_new_or_broadened_allow_attributes_are_flagged_but_adding_reason_passes(self):
+        self.write("crates/log/src/lib.rs", "#[allow(dead_code)]\nfn helper() {}\n")
+        self.base = self.commit("initial allow")
+
+        # Adding a reason to an existing allow does not broaden lint suppression.
+        self.edit(
+            "crates/log/src/lib.rs",
+            "#[allow(dead_code)]\n",
+            '#[allow(dead_code, reason = "kept for tests")]\n',
+        )
+        self.base = self.commit("add reason")
+        self.assertEqual(self.check(), (0, ""))
+
+        # Broadening an existing allow with another lint is flagged.
+        self.edit(
+            "crates/log/src/lib.rs",
+            '#[allow(dead_code, reason = "kept for tests")]\n',
+            '#[allow(dead_code, unused_variables, reason = "kept for tests")]\n',
+        )
+        self.commit("broaden allow")
+        self.assert_flags("lint-suppressed (unused_variables)", "crates/log/src/lib.rs:1")
+
+        # Adding a brand-new allow attribute is flagged.
+        self.write("crates/log/src/lib.rs", '#[allow(dead_code, reason = "kept for tests")]\nfn helper() {}\n')
+        self.base = self.commit("reset")
+        self.edit(
+            "crates/log/src/lib.rs",
+            "fn helper() {}\n",
+            'fn helper() {}\n#[allow(clippy::too_many_arguments, reason = "many params")]\nfn many() {}\n',
+        )
+        self.commit("new allow")
+        self.assert_flags("lint-suppressed (clippy::too_many_arguments)", "crates/log/src/lib.rs:3")
+
+    def test_rust_rules_exemption_and_json_allowlist_growth_are_flagged(self):
+        self.write("crates/log/src/lib.rs", "fn run() {}\n")
+        self.write("scripts/rust-rules/legacy-test-sleeps.json", '{"crates/log/tests/a.rs": 2}\n')
+        self.base = self.commit("init allowlist")
+
+        # Growing a shrink-only JSON allowlist is flagged; shrinking passes.
+        self.write("scripts/rust-rules/legacy-test-sleeps.json", '{"crates/log/tests/a.rs": 3}\n')
+        self.commit("raise sleep budget")
+        self.assert_flags("scope-reduced", "crates/log/tests/a.rs: 2 -> 3")
+
+        self.write("scripts/rust-rules/legacy-test-sleeps.json", '{"crates/log/tests/a.rs": 1}\n')
+        self.base = self.commit("shrink sleep budget")
+        self.assertEqual(self.check(), (0, ""))
+
+        # Adding a new rust-rules inline exemption comment is flagged.
+        self.edit(
+            "crates/log/src/lib.rs",
+            "fn run() {}\n",
+            "fn run() {\n    // outside the simulation: host CLI\n}\n",
+        )
+        self.commit("add inline exemption")
+        self.assert_flags("rule-exempted (outside the simulation)", "crates/log/src/lib.rs:2")
+
 
 if __name__ == "__main__":
     unittest.main()

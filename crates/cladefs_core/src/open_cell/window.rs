@@ -44,7 +44,7 @@ pub(super) static OPEN_MAPS_REFUSED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// cladefs: the `MAP`s of open extents refused so far.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
 pub fn open_maps_refused() -> u64 {
     OPEN_MAPS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }

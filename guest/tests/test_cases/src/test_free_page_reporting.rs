@@ -33,7 +33,10 @@ const FREED: usize = 256 << 20;
 /// `page_reporting_order` paused: `NR_PAGE_ORDERS`, on both architectures' guest kernels.
 const PAUSED: &str = "11";
 /// `page_reporting_order` reporting: the pageblock order, 2 MiB blocks.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const REPORTING: &str = "9";
 
 #[host]

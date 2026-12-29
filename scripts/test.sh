@@ -288,6 +288,8 @@ fi
 # stopped applying would test nothing.
 if part scripts; then
     "$root/scripts/check-subsystem-verification.py"
+    "$root/scripts/check-agent-context-budget.py"
+    "$root/scripts/check-prose.py"
     "$root/scripts/rust-rules.py"
     "$root/scripts/rust-rules.py" --mutants
     python3 - "$root/scripts/tests" "${CLADEFS_SKIP_COCCI:-0}" <<'PY'

@@ -152,14 +152,14 @@ pub fn forget() {
 
 /// How many versions' evidence of a tenant's `host` keeps: for tests of which cells read it.
 #[cfg(any(test, feature = "testing"))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
 pub fn kept_on(host: &crate::Host) -> usize {
     host.evidence.0.lock().unwrap().len()
 }
 
 /// [`kept_on`] on the process's default host outside `madsim`.
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
 pub fn kept() -> usize {
     kept_on(crate::Host::process())
 }
@@ -252,7 +252,7 @@ impl Evidence {
 
     /// Its prefetch, done: all it predicted read ahead, or stopped: for the daemon's tests.
     #[cfg(any(test, feature = "testing"))]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub fn prefetched(&self) -> Shared<BoxFuture<'static, ()>> {
         self.prefetching.0.clone()
     }

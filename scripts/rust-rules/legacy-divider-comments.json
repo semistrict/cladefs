@@ -1,0 +1,19 @@
+{
+  "crates/cladefs/src/bin/cladefs-chaos-client.rs": 30,
+  "crates/cladefs/src/bin/cladefs-cluster-audit.rs": 4,
+  "crates/cladefs/src/bin/cladefs-falsim-s3.rs": 6,
+  "crates/cladefs/src/bin/cladefs-memory-driver.rs": 4,
+  "crates/cladefs/tests/fdisk_shadow_fuzz.rs": 33,
+  "crates/cladefs/tests/fuse_cold_mount.rs": 3,
+  "crates/cladefs/tests/madsim.rs": 2,
+  "crates/cladefs/tests/madsim/cold_base.rs": 11,
+  "crates/cladefs/tests/madsim/read_only.rs": 12,
+  "crates/cladefs/tests/sim/cluster.rs": 2,
+  "crates/cladefs/tests/sim/ops.rs": 7,
+  "crates/cladefs_fskit/src/ffi.rs": 1,
+  "crates/cladefs_lisafs_guest/src/file_stress.rs": 7,
+  "crates/machined/src/checks.rs": 4,
+  "crates/spec_models/src/bucket.rs": 12,
+  "crates/spec_models/src/reader_pins.rs": 4,
+  "crates/sqlite_cladefs/src/bin/cladefs-falsim-driver.rs": 47
+}

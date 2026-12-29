@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bucket metadata written at the current storage version that both sides speak.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared cross-backend test fixture compiled into multiple binaries")]
 pub fn interop_metadata() -> Metadata {
     Metadata::at(formats::gates::CURRENT_STORAGE)
 }

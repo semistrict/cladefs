@@ -38,14 +38,26 @@
 use macros::{guest, host};
 
 pub struct TestPgbench {
-    #[cfg_attr(feature = "guest", allow(dead_code))]
+    #[cfg_attr(
+        feature = "guest",
+        allow(dead_code, reason = "used by the host half of this dual-compiled test")
+    )]
     storage: Storage,
-    #[cfg_attr(feature = "host", allow(dead_code))]
+    #[cfg_attr(
+        feature = "host",
+        allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+    )]
     probe: Probe,
     /// Whether PostgreSQL fsyncs, as it does by default.
-    #[cfg_attr(feature = "host", allow(dead_code))]
+    #[cfg_attr(
+        feature = "host",
+        allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+    )]
     fsync: bool,
-    #[cfg_attr(feature = "guest", allow(dead_code))]
+    #[cfg_attr(
+        feature = "guest",
+        allow(dead_code, reason = "used by the host half of this dual-compiled test")
+    )]
     database: Database,
 }
 

@@ -1201,7 +1201,10 @@ impl Collector {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn observe_pass(
         &self,
         bucket: &impl Bucket,

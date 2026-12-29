@@ -5,7 +5,10 @@
 //! What the extension's tests share: its library, loaded into this test's SQLite, rusqlite's, as a
 //! program loads it into its own; a daemon's control API; databases opened on the VFS by URI.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared SQLite extension test harness compiled into multiple test binaries"
+)]
 
 use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
 use rusqlite::{Connection, OpenFlags};

@@ -461,7 +461,10 @@ impl DirAnchor {
         }
         // SAFETY: `fstat` succeeded and initialized `st`.
         let st = unsafe { st.assume_init() };
-        #[allow(clippy::unnecessary_cast)]
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "st_dev and st_ino widths differ across macOS and Linux targets"
+        )]
         let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
         Ok(Self { fd, dev, ino, dest_name, dest: dest.to_owned() })
     }

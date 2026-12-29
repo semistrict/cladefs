@@ -36,7 +36,7 @@ const MAX_TOTAL_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum page count accepted in a single `wasm_driver_shm_attach` call.
 const MAX_EXPORT_PAGES: usize = MAX_TOTAL_EXPORT_BYTES / KWSHM_PAGE_SIZE;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "kwshm errno constant retained alongside protocol definitions")]
 const ENODEV: i32 = 19;
 
 /// Contiguous run of validated guest physical/linear RAM pages inside a `kwshm` export.
@@ -49,7 +49,7 @@ struct ShmRun {
 #[derive(Debug)]
 struct ShmExport {
     flags: u32,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "export generation recorded for protocol diagnostics")]
     gen_id: u32,
     size: usize,
     runs: Vec<ShmRun>,
@@ -62,7 +62,10 @@ pub struct ShmHost {
     total_bytes: usize,
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "kwshm host methods are exercised by protocol tests and upcoming drivers"
+)]
 impl ShmHost {
     pub fn new(enabled: bool) -> Self {
         Self { enabled, exports: HashMap::new(), total_bytes: 0 }
@@ -477,7 +480,11 @@ impl<B: ShmBacking> Drop for ShmSlotLease<'_, B> {
 }
 
 #[cfg(test)]
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "unit tests relax the module-level untrusted-input deny lints"
+)]
 mod tests {
     use super::*;
 

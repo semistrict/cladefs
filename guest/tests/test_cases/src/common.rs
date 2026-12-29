@@ -936,7 +936,7 @@ pub fn create_ephemeral_disk_cell(
     capacity: u64,
 ) -> anyhow::Result<cladefs::CellId> {
     use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "guest test exercises CreateCellRequest ephemeral field")]
     let response = control(cladefsd)?.call(async |client| {
         client
             .create_cell(CreateCellRequest {

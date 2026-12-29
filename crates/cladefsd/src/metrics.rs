@@ -365,7 +365,10 @@ static UFFD_FAULT_QUEUE: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS)
 
 /// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
 /// Prometheus metrics (boards 15485, 20101).
-#[cfg_attr(any(not(any(target_os = "linux", target_os = "macos")), madsim), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "linux", target_os = "macos")), madsim),
+    allow(dead_code, reason = "used only on non-madsim Linux and macOS builds")
+)]
 pub(crate) fn record_disk_commit(
     committed_bytes: u64,
     wp_ns: u64,
@@ -382,13 +385,13 @@ pub(crate) fn record_disk_commit(
 }
 
 /// Records a transient `F_DISK` UFFD-WP fault into live Prometheus metrics (board 15485).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn record_disk_wp_fault() {
     DISK.wp_faults.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Records one `F_DISK` private-page reclaim pass into live Prometheus metrics (board 15485).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn record_disk_reclaim(nodes: u64, bytes: u64, reclaim_ns: u64) {
     DISK.reclaimed_nodes.fetch_add(nodes, Ordering::Relaxed);
     DISK.reclaimed_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -396,7 +399,10 @@ pub(crate) fn record_disk_reclaim(nodes: u64, bytes: u64, reclaim_ns: u64) {
 }
 
 /// Records a `BlockDevice::flush` phase delta into live Prometheus metrics (boards 15485, 20101).
-#[cfg_attr(any(not(any(target_os = "linux", target_os = "macos")), madsim), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "linux", target_os = "macos")), madsim),
+    allow(dead_code, reason = "used only on non-madsim Linux and macOS builds")
+)]
 pub(crate) fn record_disk_flush(delta: block_device::FlushStats) {
     if delta.flushes == 0 {
         return;
@@ -412,7 +418,7 @@ pub(crate) fn record_disk_flush(delta: block_device::FlushStats) {
 
 /// Records the asynchronous write+flush phase timings and `BlockDevice::flush` delta of a
 /// coalesced `F_DISK` batch into live Prometheus metrics (board 15487).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn record_disk_flush_phases(
     write_ns: u64,
     flush_ns: u64,
@@ -424,13 +430,13 @@ pub(crate) fn record_disk_flush_phases(
 }
 
 /// Increments the gauge of asynchronous cold UFFD faults currently paging in (board 15558).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn inc_uffd_faults_in_flight() {
     DISK.uffd_faults_in_flight.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Decrements the gauge of asynchronous cold UFFD faults currently paging in (board 15558).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn dec_uffd_faults_in_flight(count: u64) {
     // Telemetry only. Missing samples do not authorize allocations.
     let _ = DISK
@@ -439,21 +445,21 @@ pub(crate) fn dec_uffd_faults_in_flight(count: u64) {
 }
 
 /// Records the end-to-end wait/service time of a resolved cold UFFD fault (board 15558).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn record_uffd_fault_queue(took: Duration, failed: bool) {
     UFFD_FAULT_QUEUE.record(took, failed);
 }
 
 /// Records one extent warmed into `ExtentCache` by sequential `BlockDevice` node lookahead
 /// (board 15559).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn record_disk_lookahead_extent() {
     DISK.lookahead_extents.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Records one sequential `BlockDevice` node lookahead suppressed by memory governor pressure
 /// (board 15559).
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn record_disk_lookahead_suppressed() {
     DISK.lookahead_suppressed.fetch_add(1, Ordering::Relaxed);
 }

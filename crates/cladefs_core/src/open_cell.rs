@@ -674,7 +674,7 @@ impl OpenCell {
     /// have closed: notifies the daemon's cell table that a departing writer's cell is closed
     /// (`crate::cell_table::CellTable::closed`, board 8237, board 11701).
     // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub fn on_close(&self, callback: impl FnOnce() + Send + 'static) {
         let prev = self
             .on_close
@@ -697,7 +697,7 @@ impl OpenCell {
     /// past its locks, as one serving a request of it, which a panic holding one of them does
     /// itself. It serves nothing more ([`crate::halt`], TASK-153.16).
     // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub fn halt(&self, why: impl FnOnce() -> String) {
         self.halt.halt(why);
     }
@@ -706,7 +706,7 @@ impl OpenCell {
     /// has expired/been reaped (`ESTALE`): its requests fail with `EIO`, `EACCES` (shredded/forgot),
     /// or `ESTALE` (lost reader pin).
     // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub fn is_halted(&self) -> bool {
         self.halted().is_some()
     }
@@ -720,7 +720,7 @@ impl OpenCell {
     /// cladefs: the errno the open cell's requests fail with, if it is halted or its at-version
     /// reader pin was lost ([`OpenCell::is_halted`]).
     // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub fn halted(&self) -> Option<Errno> {
         if let Some(errno) = self.halt.errno() {
             return Some(errno);
@@ -875,7 +875,7 @@ impl OpenCell {
 
     /// cladefs: `extent`'s length, and whether it is open, if its open cell holds it, as reads ask
     /// (`local_cell::LocalCell::extent`); and as traces of reads name it (TASK-702.1).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub fn stored_extent(&self, extent: ExtentId) -> Result<Option<(u64, bool)>> {
         self.check_live()?;
         self.local.extent(extent).map_err(errno)

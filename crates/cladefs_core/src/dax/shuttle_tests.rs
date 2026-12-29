@@ -71,7 +71,7 @@ pub(super) enum Outcome<'a> {
     Faulted(LocalBoxFuture<'a, Result<()>>),
     /// It failed, as KVM's run of a vCPU fails with `EFAULT`, and the vCPU retries it, as cladefs's
     /// Firecracker does: the userfaultfd second stage's, on Linux.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     Failed,
 }
 

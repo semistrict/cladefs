@@ -362,7 +362,10 @@ fn mutate_byte_in_place(byte: &mut u8, rng: &mut Rng) {
 
 /// Applies one guided [`RecordMutOp`] to `buf`, preserving `header_bytes + lock_prefix * record_bytes`
 /// intact when `lock_prefix > 0` (Antithesis/Falsim prefix-preserving tail branching).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub fn mutate_records_guided(
     buf: &mut Vec<u8>,
     other: Option<&[u8]>,

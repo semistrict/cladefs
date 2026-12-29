@@ -19,6 +19,7 @@ each, put back in a copy of the files it changes, it must match. And every mutan
 why no rule finds its kind.
 """
 
+import json
 import os
 import re
 import sys
@@ -31,6 +32,8 @@ from pylib.layout import PATCHES, rust_files
 from pylib.repo import ROOT
 
 UNRULED = ROOT / "scripts/rust-rules/unruled"
+LEGACY_TEST_SLEEPS = ROOT / "scripts/rust-rules/legacy-test-sleeps.json"
+LEGACY_DIVIDER_COMMENTS = ROOT / "scripts/rust-rules/legacy-divider-comments.json"
 
 
 def mutant_patches():
@@ -1036,6 +1039,88 @@ def sim_no_default_request(path, text):
                 "instead of using `..Default::default()` / `..*Request::default()`")
 
 
+@lru_cache(maxsize=4)
+def _load_legacy_counts(path):
+    """Load a shrink-only `{repo_rel_path: count}` legacy allowlist JSON file."""
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected JSON object")
+    return {str(k): int(v) for k, v in data.items()}
+
+
+def _crates_rel_key(posix):
+    """Extract the `crates/...` repo-relative suffix of a path, or None if outside `crates/`."""
+    match = re.search(r"(crates/.+)$", posix)
+    return match.group(1) if match else None
+
+
+REAL_TIME_SLEEP = re.compile(r"\b(?:std::)?thread::sleep\b|\btokio::time::sleep\b")
+TEST_SLEEP_EXEMPT = ("real-time-wait:",)
+
+
+def no_real_time_wait_in_tests(path, text):
+    """Wall-clock sleeps (`thread::sleep`, `tokio::time::sleep`) in non-madsim integration tests
+    (`crates/*/tests/`): real-time sleeps make tests flaky and slow, and failpoint sleeps can
+    trigger false timeouts such as `CLOSING_WAIT`/`EBUSY` (hotbed memory #245). Prefer barriers,
+    polling channels, or `S3Server::start(Some(rate))`. Existing sites are frozen in shrink-only
+    `scripts/rust-rules/legacy-test-sleeps.json`; new sites must either avoid sleeping or carry an
+    explicit `// real-time-wait: <why>` justification (flagged by `scripts/test-weakening.py`)."""
+    posix = path.as_posix()
+    rel = _crates_rel_key(posix)
+    if rel is None or not re.search(r"^crates/[^/]+/tests/", rel):
+        return
+    # MadSim virtual-time tests (`madsim` / `sim/`) advance simulated clocks, not wall time.
+    if "madsim" in rel or "/sim/" in rel:
+        return
+    budget = _load_legacy_counts(LEGACY_TEST_SLEEPS).get(rel, 0)
+    lines = text.splitlines()
+    hits = []
+    for number, line in enumerate(lines, 1):
+        code = line.split("//", 1)[0]
+        hit = REAL_TIME_SLEEP.search(code)
+        if hit is None:
+            continue
+        above = lines[max(0, number - 1 - UNSEAMED_REASON_LINES):number]
+        if any(marker in near.lower() for near in above for marker in TEST_SLEEP_EXEMPT):
+            continue
+        hits.append((number, hit.group(0)))
+    for number, call in hits[budget:]:
+        yield Match(
+            path, number, "no-real-time-wait-in-tests",
+            f"wall-clock `{call}` in non-madsim test: wait on a condition/channel or throttle via "
+            "`S3Server::start(Some(rate))` instead of sleeping (or justify with `real-time-wait:`)")
+
+
+DIVIDER_COMMENT = re.compile(r"^\s*//(?![/!])\s*(?:[-=*#~_+]{3,}.*|.*[-=*#~_+]{3,})\s*$")
+TEST_STEP_COMMENT = re.compile(r"^\s*//(?![/!])\s*(?:arrange|act|assert|given|when|then)\s*[:.]?\s*$", re.I)
+
+
+def no_low_value_comments(path, text):
+    """Low-value decorative comments in Rust files: section divider banners (`// ======`,
+    `// ------`) and standalone test-step labels (`// Arrange`, `// Act`, `// Assert`, `// Given`,
+    `// When`, `// Then`). Existing divider banners are frozen in shrink-only
+    `scripts/rust-rules/legacy-divider-comments.json`; no new dividers or step labels may be added."""
+    posix = path.as_posix()
+    rel = _crates_rel_key(posix)
+    if rel is None:
+        return
+    divider_budget = _load_legacy_counts(LEGACY_DIVIDER_COMMENTS).get(rel, 0)
+    divider_lines = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if TEST_STEP_COMMENT.match(line):
+            yield Match(
+                path, number, "no-low-value-comments",
+                "drop standalone test-step label (`// Arrange`/`Act`/`Assert`/`Given`/`When`/`Then`)")
+        elif DIVIDER_COMMENT.match(line):
+            divider_lines.append(number)
+    for number in divider_lines[divider_budget:]:
+        yield Match(
+            path, number, "no-low-value-comments",
+            "drop decorative section divider banner; let code structure or module splits group items")
+
+
 # Each rule, and the mutants of the bugs it is from.
 RULES = [
     (outside_the_seam, []),
@@ -1047,6 +1132,8 @@ RULES = [
     (madsim_tempfile, []),
     (unbiased_select, []),
     (sim_no_default_request, []),
+    (no_real_time_wait_in_tests, []),
+    (no_low_value_comments, []),
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
         "collector-stale-pin-relist-flat-lists-refs",

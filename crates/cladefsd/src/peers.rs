@@ -351,7 +351,10 @@ pub(super) async fn prepare_on(
 /// cells' fetchers ask them, `peers` at first (`[peers].peers`), for the parts they own: before
 /// any cell opens. It needs the host's part cache, which keeps what it serves. Under madsim only
 /// its tests call it; the simulation's hosts start through [`prepare_on`].
-#[cfg_attr(all(madsim, not(test)), allow(dead_code))]
+#[cfg_attr(
+    all(madsim, not(test)),
+    allow(dead_code, reason = "used outside non-test madsim builds")
+)]
 pub(super) async fn start_on(
     daemon: &Arc<Daemon>,
     address: &str,

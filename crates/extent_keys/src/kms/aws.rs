@@ -204,7 +204,10 @@ impl Credentials {
             Self::Profile { name, config, credentials } => {
                 // aws-config names the files' kinds by these aliases alone, deprecated for
                 // aws-runtime's, a crate cladefs does not depend on.
-                #[allow(deprecated)]
+                #[allow(
+                    deprecated,
+                    reason = "aws-config exposes profile file types only via these deprecated re-exports"
+                )]
                 let files = {
                     use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
                     let mut files = ProfileFiles::builder();

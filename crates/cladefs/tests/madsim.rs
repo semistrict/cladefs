@@ -62,7 +62,7 @@ use sim::cluster::*;
 use sim::{Bound, within};
 
 /// cladefs: what a world of GCS buckets is made of ([`gcs_world`]).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "GCS simulation helper used by a subset of madsim workloads")]
 struct GcsWorld {
     bucket: Arc<ObjectBucket>,
     faults: Arc<bucket_cell::faults::Gate>,
@@ -101,7 +101,7 @@ fn gcs_world(layout: bucket_cell::gcs_server::Layout) -> GcsWorld {
 /// cladefs: cuts `host` off the simulated GCS's node, `cloud`, a while, both ways, as the seed
 /// says: its buckets out of reach to it alone (doc-34), through the run's `cuts`. The heal mends it
 /// if aborted first.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "madsim workload helper kept for cut-point replay scenarios")]
 fn cut_from(
     host: madsim::task::NodeId,
     cloud: madsim::task::NodeId,
@@ -2528,7 +2528,7 @@ fn ephemeral_cells_survive_aborted_migrations() {
 /// again, and a guest of it ends with it (board 7050). `host` gives its node anew each try: a
 /// node's handle is of the node as it was, which a start again replaces, and a task spawned
 /// through the old one is cancelled at once.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "madsim workload helper shared across concurrent handover tests")]
 async fn read_on(
     host: impl Fn() -> madsim::runtime::NodeHandle,
     cell: u64,
@@ -2578,7 +2578,7 @@ where
 /// A disk fault can refuse the creation of the fork's first open segment with ENOSPC
 /// (board 17985). Like EIO, this fails one operation. Require the very same fork to
 /// sync on retry before deleting its base and checking the inherited block.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "madsim fork-sync helper shared across retry scenarios")]
 async fn sync_fork<T, F>(
     host: u8,
     disk_faults: bool,

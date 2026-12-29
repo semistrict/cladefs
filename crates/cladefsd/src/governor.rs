@@ -265,7 +265,7 @@ pub(super) fn ceiling_on(daemon: &Daemon) -> u64 {
 /// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
 /// board 15559) is permitted on `daemon`: immediately suppressed whenever the memory governor
 /// reports full, pressured, or refault-thrashing.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn lookahead_allowed_on(daemon: &Daemon) -> bool {
     let g = &daemon.governor;
     !g.full.load(Ordering::Relaxed)
@@ -277,7 +277,7 @@ pub(crate) fn lookahead_allowed_on(daemon: &Daemon) -> bool {
 /// total limit `limit` bytes: one eighth of `limit`, at least 256 MiB and at most half of `limit`
 /// (board 15816).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn disk_reclaim_watermark(limit: u64) -> u64 {
     (limit / 8).max(256 << 20).min(limit / 2)
 }
@@ -286,7 +286,7 @@ pub(crate) fn disk_reclaim_watermark(limit: u64) -> u64 {
 /// (board 15816, board 16619): by the host's raw `MemAvailable` against
 /// [`governed_disk_reclaim_watermarks`] and host-wide fullness, ignoring soft
 /// `ReclaimMode::IdleOnly` cache dips and `cladefsd`'s own cgroup cap on a spacious host.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
     daemon.governor.disk_reclaim_pressured.load(Ordering::Relaxed)
 }
@@ -314,7 +314,7 @@ pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
 }
 
 #[cfg(all(target_os = "linux", madsim))]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "stub matches non-madsim Linux pid_cgroup_pressured signature")]
 pub(crate) fn pid_cgroup_pressured(_pid: libc::pid_t) -> bool {
     false
 }

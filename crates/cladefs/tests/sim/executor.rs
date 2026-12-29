@@ -882,7 +882,10 @@ impl ExecCtx {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn op_create_cell(
         &mut self,
         host: u8,
@@ -1690,8 +1693,13 @@ impl ExecCtx {
                 .collect();
             if !dropped_blk.is_empty() {
                 let ver_id = dropped_blk[usize::from(ver_idx) % dropped_blk.len()];
-                let probe_req =
-                    ReadVersionRequest { tenant, cell: cell_id, version: ver_id, offset: 0, len: 0 };
+                let probe_req = ReadVersionRequest {
+                    tenant,
+                    cell: cell_id,
+                    version: ver_id,
+                    offset: 0,
+                    len: 0,
+                };
                 match self.ask(cli.read_version(probe_req)).await {
                     Ok(_) => panic!(
                         "ReadVersion probe succeeded on dropped block version cell {cell_id} ver {ver_id}"
@@ -1790,7 +1798,10 @@ impl ExecCtx {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn op_fork_cell(
         &mut self,
         target_cell: Option<usize>,

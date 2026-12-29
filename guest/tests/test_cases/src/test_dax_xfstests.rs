@@ -33,7 +33,10 @@ mod selection;
 /// The groups of [`Suite::Broad`]: what upstream runs of every change, all of it (`auto`, `quick`);
 /// all that share extents, which checks that ext4 refuses to; all that recover a log; and all that
 /// grow a filesystem, as our disks are.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const BROAD_GROUPS: [&str; 6] = ["auto", "quick", "clone", "log", "shutdown", "resize"];
 
 /// Which of xfstests' tests a case runs.
@@ -42,14 +45,20 @@ pub enum Suite {
     /// [`DAX`], and fsx.
     Dax,
     /// A part of [`BROAD_GROUPS`].
-    #[cfg_attr(feature = "host", allow(dead_code))]
+    #[cfg_attr(
+        feature = "host",
+        allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+    )]
     Broad(Shard),
 }
 
 /// What [`Suite::Dax`] picks: the group, and the tests of what a mapping stores past a file's end, in
 /// its last block, which must read as zeros once the file grows over it: ext4's code for that under DAX
 /// missed `write(2)` and the `fallocate` modes that shift a file (guest/linux/patches' 0028, 0029).
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const DAX: [&str; 3] = ["dax", "generic/363", "generic/794"];
 
 /// How many parts [`Suite::Broad`] runs in, a case each.
@@ -60,7 +69,10 @@ pub struct TestDaxXfstests {
 }
 
 /// Tests of a group picked that no case runs, as they fail at random whatever the kernel does.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const EXCLUDED: [&str; 1] = [
     // It wants each file aligned to a RAID's stripe, which ext4 doesn't promise: its allocator mostly
     // starts at a power of two, and now and then takes the first free block instead. ext4's
@@ -148,7 +160,10 @@ const ASKED: &str = "XFSTESTS_ASKED ";
 /// After them, `check`'s exit status, on another.
 const EXITED: &str = "XFSTESTS_EXIT ";
 /// How many tests run between two of the oracle's barriers.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const BATCH: usize = 40;
 
 #[host]

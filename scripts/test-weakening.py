@@ -27,8 +27,14 @@ stronger ones more (ImpossibleBench, doc-17). So a commit that does any of these
   spec-config-narrowed: a model bound constant lowered (`max_takes: 2` to 1, `MaxTakes = 2` to 1).
 - mutant-removed: a Stateright spec mutation/reachability check, a spec model file, or a hand
   mutant deleted.
-- scope-reduced: a source loses verification, or a lint script drops an input or adds
-  an exclusion. Compare registrations as sets so a replacement cannot mask a loss.
+- lint-suppressed: a Rust `#[allow(...)]` / `#![allow(...)]` / `#[cfg_attr(..., allow(...))]`
+  lint suppression newly added or broadened (adding `reason = "..."` to an existing allow, or
+  moving an allow intact, is not flagged).
+- rule-exempted: an inline `scripts/rust-rules.py` exemption marker (`outside the simulation`,
+  `sync host_fs:`, `flat-refs-list:`, `real-time-wait:`) newly added in Rust code.
+- scope-reduced: a source loses verification, a lint script drops an input or adds an exclusion,
+  or a shrink-only legacy allowlist grows. Compare registrations as sets so a replacement cannot
+  mask a loss.
 
 Moved lines aren't flagged: a line removed and added back, anywhere in the commit, is a move.
 
@@ -43,6 +49,7 @@ Usage: scripts/test-weakening.py --staged [--message FILE]
        scripts/test-weakening.py RANGE
 """
 
+import json
 import re
 import sys
 from collections import Counter
@@ -274,9 +281,196 @@ def ignoring_added_tests(added, removed, old_file):
 
 
 SCANNER = re.compile(r"^scripts/(?:[^/]*(?:rules|lint|headers|scope)[^/]*|check-[^/]+|cocci-guest)\.(?:py|sh)$")
+SHRINK_ONLY_JSON_ALLOWLISTS = frozenset({
+    "scripts/rust-rules/legacy-test-sleeps.json",
+    "scripts/rust-rules/legacy-divider-comments.json",
+})
+ALLOW_ATTR_START = re.compile(r"#!?\[(?:\s*cfg_attr\(.*,\s*)?(?:allow|expect)\s*\(")
+ALLOW_INNER = re.compile(r"\ballow\s*\((.*)\)", re.DOTALL)
+ALLOW_REASON_ARG = re.compile(r'\breason\s*=\s*"(?:\\.|[^"\\])*"', re.DOTALL)
+RUST_RULES_EXEMPTION = re.compile(
+    r"\b(?:outside the simulation|sync host_fs:|flat-refs-list:|real-time-wait:)",
+    re.I,
+)
+
+
+def _strip_rust_line_comment(line):
+    """Strip trailing `//` comment outside string literals."""
+    in_str = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < len(line):
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+                return line[:i]
+        i += 1
+    return line
+
+
+def _extract_allow_lints(text, path):
+    """Return list of `(lint_name, Line)` for every lint in `allow(...)` attributes in `text`."""
+    if not text:
+        return []
+    lines = text.splitlines()
+    found = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        code = _strip_rust_line_comment(lines[i])
+        start_match = ALLOW_ATTR_START.search(code)
+        if start_match is None:
+            i += 1
+            continue
+        start_line = i + 1
+        buf = [code[start_match.start():]]
+        depth = buf[0].count("[") - buf[0].count("]")
+        j = i + 1
+        while depth > 0 and j < n:
+            part = _strip_rust_line_comment(lines[j])
+            buf.append(part)
+            depth += part.count("[") - part.count("]")
+            j += 1
+        full_attr = " ".join(buf)
+        # Extract the parenthesized contents of `allow(...)` / `expect(...)`, respecting parens.
+        attr_kw = re.search(r"\b(?:allow|expect)\s*\(", full_attr)
+        if attr_kw is not None:
+            open_paren = attr_kw.end() - 1
+            if open_paren != -1:
+                pdepth = 1
+                k = open_paren + 1
+                in_str = False
+                while k < len(full_attr) and pdepth > 0:
+                    c = full_attr[k]
+                    if in_str:
+                        if c == "\\" and k + 1 < len(full_attr):
+                            k += 2
+                            continue
+                        if c == '"':
+                            in_str = False
+                    else:
+                        if c == '"':
+                            in_str = True
+                        elif c == "(":
+                            pdepth += 1
+                        elif c == ")":
+                            pdepth -= 1
+                    k += 1
+                inner = full_attr[open_paren + 1:k - 1]
+                cleaned = ALLOW_REASON_ARG.sub("", inner)
+                for token in cleaned.split(","):
+                    lint = " ".join(token.split())
+                    if lint and "=" not in lint:
+                        found.append((lint, Line(path, start_line, lines[start_line - 1])))
+        i = max(i + 1, j)
+    return found
+
+
+def _lint_suppressions(removed, added, old_file, new_file):
+    """Flag newly added or broadened Rust `#[allow(...)]` lint suppressions."""
+    touched_rs = sorted({line.path for line in (*removed, *added) if line.path.endswith(".rs")})
+    if not touched_rs:
+        return []
+    added_lines_by_path = {}
+    for line in added:
+        if line.path.endswith(".rs"):
+            added_lines_by_path.setdefault(line.path, set()).add(line.number)
+    old_counts = Counter()
+    new_occurrences = []
+    for path in touched_rs:
+        old_text = old_file(path)
+        new_text = new_file(path)
+        if old_text is None and new_text is None:
+            # Fallback for callers passing diff-only without file readers.
+            for line in removed:
+                if line.path == path:
+                    for lint, _ in _extract_allow_lints(line.text, path):
+                        old_counts[lint] += 1
+            for line in added:
+                if line.path == path:
+                    for lint, _ in _extract_allow_lints(line.text, path):
+                        new_occurrences.append((lint, line, True))
+            continue
+        for lint, _ in _extract_allow_lints(old_text or "", path):
+            old_counts[lint] += 1
+        added_nums = added_lines_by_path.get(path, set())
+        for lint, loc in _extract_allow_lints(new_text or "", path):
+            # Prefer reporting occurrences whose attribute starts on an added line.
+            is_new = loc.number in added_nums
+            new_occurrences.append((lint, loc, is_new))
+    new_counts = Counter(lint for lint, _, _ in new_occurrences)
+    flags_out = []
+    for lint, count in sorted(new_counts.items()):
+        extra = count - old_counts[lint]
+        if extra <= 0:
+            continue
+        cands = [loc for item_lint, loc, is_new in new_occurrences if item_lint == lint and is_new]
+        if not cands:
+            cands = [loc for item_lint, loc, _ in new_occurrences if item_lint == lint]
+        for loc in cands[:extra]:
+            flags_out.append(Flag(f"lint-suppressed ({lint})", loc))
+    return flags_out
+
+
+def _rule_exemptions(removed, added):
+    """Flag newly added inline `scripts/rust-rules.py` exemption comments in Rust files."""
+    def markers_in(lines):
+        counts = Counter()
+        locs = []
+        for line in lines:
+            if not line.path.endswith(".rs") or line.path.startswith("scripts/"):
+                continue
+            if "//" not in line.text:
+                continue
+            comment = line.text.split("//", 1)[1]
+            for match in RUST_RULES_EXEMPTION.finditer(comment):
+                key = match.group(0).lower()
+                counts[key] += 1
+                locs.append((key, line))
+        return counts, locs
+
+    old_counts, _ = markers_in(removed)
+    new_counts, new_locs = markers_in(added)
+    flags_out = []
+    for key, count in sorted(new_counts.items()):
+        extra = count - old_counts[key]
+        if extra <= 0:
+            continue
+        cands = [loc for k, loc in new_locs if k == key]
+        for loc in cands[:extra]:
+            flags_out.append(Flag(f"rule-exempted ({key})", loc))
+    return flags_out
 
 
 def scope_losses(removed, added, old_file, new_file):
+    # Shrink-only JSON allowlists under scripts/rust-rules/ may only shrink once created.
+    for path in sorted(SHRINK_ONLY_JSON_ALLOWLISTS):
+        if not any(line.path == path for line in (*removed, *added)):
+            continue
+        old_raw = old_file(path)
+        if old_raw is None:
+            continue
+        new_raw = new_file(path)
+        if new_raw is None:
+            continue
+        try:
+            old_map = json.loads(old_raw)
+            new_map = json.loads(new_raw)
+        except json.JSONDecodeError:
+            yield Line(path, 0, "(invalid JSON)")
+            continue
+        if isinstance(old_map, dict) and isinstance(new_map, dict):
+            for key, new_val in sorted(new_map.items()):
+                old_val = old_map.get(key)
+                if old_val is None or (isinstance(new_val, int) and isinstance(old_val, int) and new_val > old_val):
+                    yield Line(path, 0, f"{key}: {old_val} -> {new_val}")
     # Never import or run a historical script from a PR in the commit hook.
     if any(line.path == VERIFICATION for line in (*removed, *added)):
         previous = registered(old_file(VERIFICATION))
@@ -349,6 +543,8 @@ def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
     """What of a commit's diff weakens a check. old_file(path) is a file's text before it."""
     removed, added, deleted = parse(diff)
     found = [Flag("scope-reduced", line) for line in scope_losses(removed, added, old_file, new_file)]
+    found.extend(_lint_suppressions(removed, added, old_file, new_file))
+    found.extend(_rule_exemptions(removed, added))
     moved = Counter(" ".join(line.text.split()) for line in added)
 
     def is_move(line):

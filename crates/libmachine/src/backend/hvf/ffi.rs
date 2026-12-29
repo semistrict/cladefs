@@ -6,7 +6,10 @@
 //! headers (`Hypervisor.framework/Headers`, macOS 15 and later for the GIC): no bindgen, no
 //! crate between. The types are the headers' widths; the enums their values.
 
-#![allow(non_camel_case_types)]
+#![allow(
+    non_camel_case_types,
+    reason = "FFI typedefs match Apple Hypervisor.framework C header names"
+)]
 
 use std::ffi::c_void;
 

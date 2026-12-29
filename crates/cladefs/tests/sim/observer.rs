@@ -143,7 +143,7 @@ impl CoverageReport {
 
     /// Formats a concise human-readable execution-quality report (effective-op ratio,
     /// highest-skip ops, protocol milestones, and `BUGGIFY` site hits).
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "diagnostic formatter called when diagnosing simulator failures")]
     pub fn format_diagnostics(&self, harness: &str) -> String {
         let mut out = String::new();
         let eff_pct = if self.ops_total == 0 {

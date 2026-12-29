@@ -77,28 +77,28 @@ impl Resizing {
     /// ([`Device::read_config`](crate::Device::read_config)): in that order, so that a capacity an
     /// answer took is read with the ask it answered gone, as [`Resizing::answered`] clears the
     /// ask before it releases the capacity, which this acquires before it reads the ask.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(crate) fn known(&self) -> (u64, u64) {
         let capacity = self.capacity();
         (capacity, self.asked())
     }
 
     /// The cell's capacity is `capacity` bytes, as it opens, before the guest is told anything.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(crate) fn opened(&self, capacity: u64) {
         self.capacity.store(capacity, Ordering::Release);
     }
 
     /// Initializes the cell's capacity to `capacity` only if no `CAPACITY` callback has already
     /// populated a newer value (review 536 #3437).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(crate) fn opened_if_unset(&self, capacity: u64) {
         // An existing non-zero value came from a newer `changed()` callback; keep it.
         let _ = self.capacity.compare_exchange(0, capacity, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Has `interrupt` tell the guest of changes from here on.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<dyn ConfigInterrupt>>) {
         *self.interrupt.lock().expect("Poisoned lock") = interrupt;
     }
@@ -157,7 +157,7 @@ impl StatsAsks {
 
     /// Has `interrupt` ask the guest from here on, or, if none, no guest asked: the cell answers
     /// at once, with none of the guest's.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<dyn ConfigInterrupt>>) {
         *self.interrupt.lock().expect("Poisoned lock") = interrupt;
     }

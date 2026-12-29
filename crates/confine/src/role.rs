@@ -210,5 +210,9 @@ pub fn confine(role: Role) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "unit tests relax the module-level untrusted-input deny lints"
+)]
 mod tests;

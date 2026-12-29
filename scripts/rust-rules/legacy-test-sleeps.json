@@ -1,0 +1,18 @@
+{
+  "crates/cladefs/tests/cells.rs": 1,
+  "crates/cladefs/tests/chaos_client.rs": 2,
+  "crates/cladefs/tests/cladefsctl.rs": 7,
+  "crates/cladefs/tests/cold_restart_memory.rs": 4,
+  "crates/cladefs/tests/common/daemon.rs": 1,
+  "crates/cladefs/tests/common/process.rs": 2,
+  "crates/cladefs/tests/control.rs": 3,
+  "crates/cladefs/tests/fdisk_density_memory.rs": 3,
+  "crates/cladefs/tests/fdisk_shadow_fuzz.rs": 4,
+  "crates/cladefs/tests/fuse.rs": 1,
+  "crates/cladefs/tests/fuse_cold_mount.rs": 4,
+  "crates/cladefs/tests/latency_budget.rs": 1,
+  "crates/local_cell/tests/crash/kept.rs": 2,
+  "crates/sqlite_cladefs/tests/sqlite.rs": 2,
+  "crates/sqlite_cladefs_ext/tests/control.rs": 1,
+  "crates/unkernel_host/tests/dax_helper_confinement.rs": 4
+}

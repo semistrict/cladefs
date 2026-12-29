@@ -238,7 +238,10 @@ fn should_visit<K: Eq + Hash>(visited: &mut HashMap<K, usize>, key: K, silent_ru
 /// Executes a candidate action sequence (0, 1, or more actions) from `start`, checking every
 /// action against `model.actions`, `model.within_boundary`, and all `Expectation::Always`
 /// invariants, then validates the resulting post-state with `adapter.validate_post_state_steps`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 fn apply_action_seq<M, A>(
     model: &M,
     adapter: &A,

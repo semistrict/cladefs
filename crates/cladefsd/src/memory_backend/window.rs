@@ -322,7 +322,7 @@ impl Window {
 /// [`Windows`] with a handle to the registered pidfd so even sub-tick PID reuse is impossible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ProcessIdentity {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     Pidfs(u64),
     #[cfg(target_os = "linux")]
     ProcStart { pid: libc::pid_t, starttime: u64 },
@@ -341,7 +341,7 @@ struct RegisteredWindow {
     /// Unique per registration so dropping a stale/replaced [`Registered`] never removes a newer
     /// process's window that reused the same key.
     token: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     window: Window,
     #[cfg(target_os = "linux")]
     pidfd: Option<Arc<OwnedFd>>,
