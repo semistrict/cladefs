@@ -147,7 +147,10 @@ for r in $(seq 1 "$crash_rounds"); do
         after=$((crash_commits / 4))
     fi
     if [[ "$after" -eq 0 ]]; then
-        sleep 0.03
+        while ! grep -q "^EXT4-FUZZ-STARTED" "$out"; do
+            kill -0 "$pid" 2>/dev/null || fail "ext4-fuzz ended before starting mutations, round=$r"
+            sleep 0.01
+        done
     fi
     while [[ "$(grep -c "^EXT4-FUZZ-COMMITTED " "$out")" -lt "$after" ]]; do
         kill -0 "$pid" 2>/dev/null || fail "ext4-fuzz ended before commit $after, round=$r"

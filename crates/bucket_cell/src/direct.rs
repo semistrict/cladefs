@@ -510,12 +510,17 @@ pub fn write_at(file: &File, tail: &mut Tail, bytes: &[u8], offset: u64) -> io::
             file.write_all_at(buf.bytes(), offset)?;
         }
         if let Some(pending) = tail.pending_len {
-            let end = pending.max(offset + bytes.len() as u64);
-            if file.metadata()?.len() > end {
-                tail.pending_len = Some(end);
-                file.set_len(end)?;
+            let range_end = offset + bytes.len() as u64;
+            if range_end >= pending {
+                // A block-aligned end at or past `pending` necessarily reaches or passes the
+                // padded block boundary, so no trailing trim remains even if metadata() would fail.
+                tail.pending_len = None;
+            } else {
+                if file.metadata()?.len() > pending {
+                    file.set_len(pending)?;
+                }
+                tail.pending_len = None;
             }
-            tail.pending_len = None;
         }
         return Ok(());
     }
@@ -698,12 +703,15 @@ pub mod aio {
                 file.write_all_at(buf.bytes(), offset).await?;
             }
             if let Some(pending) = tail.pending_len {
-                let end = pending.max(offset + bytes.len() as u64);
-                if file.metadata().await?.len() > end {
-                    tail.pending_len = Some(end);
-                    file.set_len(end).await?;
+                let range_end = offset + bytes.len() as u64;
+                if range_end >= pending {
+                    tail.pending_len = None;
+                } else {
+                    if file.metadata().await?.len() > pending {
+                        file.set_len(pending).await?;
+                    }
+                    tail.pending_len = None;
                 }
-                tail.pending_len = None;
             }
             return Ok(());
         }

@@ -1919,6 +1919,8 @@ static void *ext4_fuzz_worker(void *p) {
 
 	uint64_t rng = a->seed ^ ((uint64_t)(a->tid + 1) * 0x9e3779b97f4a7c15ULL);
 	int limit = a->verify_only ? a->max_step : a->ops;
+	if (limit < 0)
+		limit = 0;
 
 	for (uint64_t step = 1; a->until_killed || step <= (uint64_t)limit; step++) {
 		uint64_t kind = xorshift64(&rng) % 7u;
@@ -2087,6 +2089,11 @@ static void ext4_fuzz_shapes(const char *dir, bool verify_only) {
 		if (fd < 0)
 			failf("ext4_fuzz create name");
 		close(fd);
+		if (i == 0) {
+			/* Signal to crash harnesses that ext4 is mounted and mutating. */
+			printf("EXT4-FUZZ-STARTED\n");
+			fflush(stdout);
+		}
 	}
 	snprintf(path, sizeof(path), "%s/apart.bin", dir);
 	int fd = open(path, verify_only ? O_RDONLY | O_CLOEXEC : O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -2796,6 +2803,11 @@ int main(int argc, char **argv) {
 			fprintf(stderr, "unknown arg: %s\n", argv[i]);
 			return 2;
 		}
+	}
+
+	if (ops < 0) {
+		fprintf(stderr, "invalid --ops: %d\n", ops);
+		return 2;
 	}
 
 	if (!mode) {

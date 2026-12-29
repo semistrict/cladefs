@@ -371,6 +371,26 @@ fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
                 assert_eq!(f3.size().unwrap(), LOGICAL as u64);
             });
 
+            // 3b. A block-aligned direct write reaching/extending past pending EOF clears
+            // pending_len immediately without relying on a fallible metadata() call, so a later
+            // sync() preserves the newly written bytes instead of truncating back to LOGICAL.
+            let f3_ext = trigger_set_len_failure("aligned-extend");
+            host_fs::may_block(|| {
+                assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
+                let tail_block = vec![0xABu8; 4096];
+                // Reads (metadata/stat) fail, writes succeed: clearing pending_len must not depend
+                // on metadata() when range_end >= pending.
+                host_fs::faults::set(host_fs::faults::Odds { fail: 0.0, reads: 1.0 });
+                f3_ext.under().under().write_at(&tail_block, 16_384).unwrap();
+                host_fs::faults::set(host_fs::faults::Odds::NONE);
+                assert_eq!(f3_ext.size().unwrap(), PADDED);
+                f3_ext.under().under().sync().unwrap();
+                assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
+                let mut got = vec![0u8; 4096];
+                f3_ext.under().under().read_at(&mut got, 16_384).unwrap();
+                assert_eq!(got, tail_block);
+            });
+
             // 4. Async `direct::aio::write_at` mirrors the same pending truncation retry.
             let mut aio_hit = false;
             for attempt in 0..200 {
