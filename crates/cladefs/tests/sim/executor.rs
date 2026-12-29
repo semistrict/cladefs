@@ -1679,8 +1679,9 @@ impl ExecCtx {
                 };
             }
 
-            // If all block versions on this cell were dropped, issue a ReadVersion against one of
-            // them to verify trusted-head admission rejects it (and evicts any cached reader).
+            // If all block versions on this cell were dropped, issue a `len == 0` liveness probe
+            // (which always re-verifies the trusted head and evicts any cached reader) followed by
+            // a data read to verify both reject the dropped version.
             let dropped_blk: Vec<u64> = self.model.cells[idx]
                 .versions
                 .iter()
@@ -1689,6 +1690,31 @@ impl ExecCtx {
                 .collect();
             if !dropped_blk.is_empty() {
                 let ver_id = dropped_blk[usize::from(ver_idx) % dropped_blk.len()];
+                let probe_req =
+                    ReadVersionRequest { tenant, cell: cell_id, version: ver_id, offset: 0, len: 0 };
+                match self.ask(cli.read_version(probe_req)).await {
+                    Ok(_) => panic!(
+                        "ReadVersion probe succeeded on dropped block version cell {cell_id} ver {ver_id}"
+                    ),
+                    Err(Some(st)) => {
+                        if self.fault_free(h) {
+                            assert!(
+                                matches!(
+                                    st.code(),
+                                    tonic::Code::NotFound | tonic::Code::PermissionDenied
+                                ),
+                                "dropped ReadVersion probe on healthy host {h} must return NotFound/PermissionDenied, got {st}"
+                            );
+                        }
+                    }
+                    Err(None) => {
+                        assert!(
+                            !self.fault_free(h),
+                            "dropped ReadVersion probe gave up on healthy host {h}"
+                        );
+                        return Outcome::GaveUp;
+                    }
+                }
                 let req = ReadVersionRequest {
                     tenant,
                     cell: cell_id,

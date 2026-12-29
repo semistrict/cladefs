@@ -553,6 +553,34 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             req = bridge.explore_calls[0]
             self.assertEqual(req["shards"], 2)
             self.assertEqual(req["node"], "vultr-ord-b92f")
+            self.assertGreaterEqual(req["mem_bytes"], 4 << 30)
+            self.assertGreater(
+                explore.estimate_hotbed_mem_bytes(req["spec"], 8),
+                explore.estimate_hotbed_mem_bytes(req["spec"], 4),
+            )
+            self.assertGreater(explore.estimate_hotbed_mem_bytes(req["spec"], 4), 4 << 30)
+            # Whole-shard timeout must cover budget + branch wall timeout + margin (not just wall_timeout_s).
+            self.assertEqual(req["timeout_seconds"], 30 + args.wall_timeout_s + 180)
+            long_args = explore.parse_args(
+                [
+                    "--backend",
+                    "hotbed",
+                    "--suite",
+                    "full_chaos",
+                    "--time-budget-s",
+                    "600",
+                    "--wall-timeout-s",
+                    "300",
+                    "--minimize",
+                    "--minimize-budget-ms",
+                    "45000",
+                ]
+            )
+            self.assertEqual(explore.estimate_hotbed_timeout_seconds(long_args), 600 + 45 + 300 + 180)
+            branch_only_args = explore.parse_args(
+                ["--backend", "hotbed", "--suite", "full_chaos", "--time-budget-s", "0", "--branches", "50"]
+            )
+            self.assertIsNone(explore.estimate_hotbed_timeout_seconds(branch_only_args))
             self.assertEqual(req["known_probes"], ["extra_probe", "fdisk_commit", "manual_probe"])
             self.assertEqual(req["override"]["falsim"]["sha256"], sha)
             self.assertEqual(req["spec"]["nodes"][0]["root"], "cladefs-snap://fsnap-42")

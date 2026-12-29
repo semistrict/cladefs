@@ -625,6 +625,13 @@ impl Daemon {
         self.versions.set_block_reader_idle_ttl(ttl);
     }
 
+    /// Overrides the trusted-head re-verification TTL for cached `ReadVersion` block readers, for
+    /// tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_block_reader_reverify_ttl_for_test(&self, ttl: std::time::Duration) {
+        self.versions.set_block_reader_reverify_ttl(ttl);
+    }
+
     /// Number of currently cached read-only `ReadVersion` block readers, for tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn cached_block_readers_for_test(&self) -> usize {

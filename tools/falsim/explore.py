@@ -1018,6 +1018,42 @@ def _stream_hotbed_bridge(
         conn.close()
 
 
+def estimate_hotbed_mem_bytes(spec: dict[str, Any], jobs: int) -> int:
+    """Estimates the cgroup MemoryHigh reservation for a Hotbed L0 Falsim shard.
+
+    Each worker holds guest RAM, RAM-backed /data disks, warm-root snapshot state, and CoW pages;
+    undersizing causes cgroup v2 `memory.high` throttling without OOM-killing.
+    """
+    default_mem = int(spec.get("mem_mib") or 256)
+    per_worker_mib = 0
+    for node in spec.get("nodes") or []:
+        per_worker_mib += int(node.get("mem_mib") or default_mem)
+        per_worker_mib += int(node.get("disk_mib") or 0)
+    effective_jobs = max(1, int(jobs or 1))
+    est_mib = (per_worker_mib * effective_jobs * 3) // 2 + 1024
+    return max(4 << 30, min(32 << 30, est_mib << 20))
+
+
+def estimate_hotbed_timeout_seconds(args: argparse.Namespace) -> int | None:
+    """Sizes the whole-shard Hotbed deadline for exploration runs.
+
+    `args.wall_timeout_s` bounds a single branch, whereas Hotbed applies `timeout_seconds` to the
+    entire shard (staging + exploration budget + minimization + one in-flight branch + upload).
+    Matches `run_kvm_explore.sh`'s `SUITE_LIMIT_S`, and omits the cap for branch-count-only runs
+    (`time_budget_s == 0`) so Hotbed does not clamp them to a single branch timeout.
+    """
+    budget_s = int(args.time_budget_s or 0)
+    if budget_s <= 0:
+        return None
+    minimize_s = (
+        (int(args.minimize_budget_ms) + 999) // 1000
+        if args.minimize and args.minimize_budget_ms
+        else 0
+    )
+    branch_s = int(args.wall_timeout_s) if args.wall_timeout_s else 300
+    return budget_s + minimize_s + branch_s + 180
+
+
 def run_hotbed_explore(
     args: argparse.Namespace,
     spec: dict[str, Any],
@@ -1034,15 +1070,21 @@ def run_hotbed_explore(
         known_probes.update(extract_probe_sites_from_elf(Path(site_path).expanduser()))
 
     options = build_explore_options(args, fork_at, sancov_filter, sancov_nodes)
+    jobs = max(1, int(args.jobs or 1))
     payload: dict[str, Any] = {
         "spec": spec,
         "options": options,
         "known_probes": sorted(known_probes),
         "shards": max(1, int(args.shards)),
         "arch": args.arch,
+        "mem_bytes": estimate_hotbed_mem_bytes(spec, jobs),
+        "cpus": jobs,
         "want_report_html": bool(args.report_html),
         "want_repro": bool(args.repro_out),
     }
+    shard_timeout_s = estimate_hotbed_timeout_seconds(args)
+    if shard_timeout_s is not None:
+        payload["timeout_seconds"] = shard_timeout_s
     if args.node:
         payload["node"] = args.node
     override = _build_override_payload(args)
@@ -1312,7 +1354,11 @@ async def run_once(args: argparse.Namespace) -> int:
             "spec": spec,
             "options": options,
             "arch": args.arch,
+            "mem_bytes": estimate_hotbed_mem_bytes(spec, 1),
+            "cpus": 1,
         }
+        if args.wall_timeout_s:
+            payload["timeout_seconds"] = int(args.wall_timeout_s) + 120
         if args.node:
             payload["node"] = args.node
         override = _build_override_payload(args)

@@ -344,9 +344,16 @@ impl EmbeddedCell {
     ) -> Result<cladefs_core::CellVersion, Errno> {
         let open_cell = self.open_cell().clone();
         let id = open_cell.cell();
+        let daemon = Arc::clone(&self.daemon);
         let version = self
             .daemon
-            .run(async move { open_cell.make_version_uploaded(keep_last).await })
+            .run(async move {
+                let res = open_cell.make_version_uploaded(keep_last).await;
+                if keep_last.is_some() {
+                    daemon.versions.invalidate_cell_block_readers(id);
+                }
+                res
+            })
             .await
             .map_err(|err| err.errno().unwrap_or(Errno::EIO))?;
         Ok(cladefs_core::CellVersion { tenant: id.tenant, cell: id.id, version })
