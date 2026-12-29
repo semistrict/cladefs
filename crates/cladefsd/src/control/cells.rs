@@ -778,7 +778,9 @@ impl Control {
             .read_version_bytes(&self.daemon, (cell, version), offset, len)
             .await
         {
-            Ok((data, capacity)) => Ok(Response::new(ReadVersionResponse { data, capacity })),
+            Ok((data, capacity, _budget)) => {
+                Ok(Response::new(ReadVersionResponse { data, capacity }))
+            }
             Err(err) => Err(self.status_for_cell(cell, err).await),
         }
     }

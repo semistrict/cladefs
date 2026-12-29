@@ -1650,7 +1650,7 @@ impl ExecCtx {
                             "ReadVersion data mismatch for cell {cell_id} ver {ver_id}"
                         );
                         // Also exercise capacity probe (len == 0) on the warm cached reader.
-                        if let Ok(probe) = self
+                        match self
                             .ask(cli.read_version(ReadVersionRequest {
                                 tenant,
                                 cell: cell_id,
@@ -1660,8 +1660,17 @@ impl ExecCtx {
                             }))
                             .await
                         {
-                            assert_eq!(probe.capacity, expected_cap);
-                            assert!(probe.data.is_empty());
+                            Ok(probe) => {
+                                assert_eq!(probe.capacity, expected_cap);
+                                assert!(probe.data.is_empty());
+                                self.observer().milestone("version_block_warm_probe");
+                            }
+                            Err(refused) => {
+                                assert!(
+                                    !self.fault_free(h),
+                                    "warm ReadVersion probe failed on healthy host {h}: {refused:?}"
+                                );
+                            }
                         }
                         self.observer().milestone("version_block_read");
                         Outcome::Done
@@ -1691,11 +1700,33 @@ impl ExecCtx {
                     Ok(_) => panic!(
                         "ReadVersion succeeded on dropped block version cell {cell_id} ver {ver_id}"
                     ),
-                    Err(refused) => not_done(refused),
+                    Err(Some(st)) => {
+                        if self.fault_free(h) {
+                            assert!(
+                                matches!(
+                                    st.code(),
+                                    tonic::Code::NotFound | tonic::Code::PermissionDenied
+                                ),
+                                "dropped ReadVersion on healthy host {h} must return NotFound/PermissionDenied, got {st}"
+                            );
+                            if st.code() == tonic::Code::NotFound {
+                                self.observer().milestone("version_block_dropped_enoent");
+                            }
+                        }
+                        Outcome::refused(&st)
+                    }
+                    Err(None) => {
+                        assert!(
+                            !self.fault_free(h),
+                            "dropped ReadVersion gave up on healthy host {h}"
+                        );
+                        Outcome::GaveUp
+                    }
                 };
             }
 
-            // Fallback for non-CLADEBLK Disk cells: probe a live version (expects EINVAL or fault).
+            // Fallback for non-CLADEBLK Disk cells: probe a live version (must fail with EINVAL
+            // when live and healthy, and must never succeed on a non-block image).
             let live_vers: Vec<usize> = self.model.cells[idx]
                 .versions
                 .iter()
@@ -1710,8 +1741,25 @@ impl ExecCtx {
             let req =
                 ReadVersionRequest { tenant, cell: cell_id, version: ver_id, offset: 0, len: 4096 };
             match self.ask(cli.read_version(req)).await {
+                Ok(_) if !self.model.cells[idx].block_image => {
+                    panic!("ReadVersion succeeded on non-CLADEBLK cell {cell_id} ver {ver_id}");
+                }
                 Ok(_) => Outcome::Done,
-                Err(refused) => not_done(refused),
+                Err(Some(st)) => {
+                    if self.fault_free(h) && !self.model.cells[idx].block_image {
+                        assert!(
+                            matches!(
+                                st.code(),
+                                tonic::Code::InvalidArgument
+                                    | tonic::Code::NotFound
+                                    | tonic::Code::PermissionDenied
+                            ),
+                            "ReadVersion on non-CLADEBLK cell {cell_id} ver {ver_id} gave unexpected status: {st}"
+                        );
+                    }
+                    Outcome::refused(&st)
+                }
+                Err(None) => Outcome::GaveUp,
             }
         })
     }

@@ -654,6 +654,11 @@ impl Pages {
         self.tree.nodes.shrink_to(max_nodes);
     }
 
+    /// Approximate heap bytes currently retained in cached radix-tree nodes and pooled node blocks.
+    pub fn cached_node_memory_bytes(&self) -> u64 {
+        self.tree.cached_node_memory_bytes()
+    }
+
     /// Where chunk `index` is as of the last commit, as the contents read now, its node read: a
     /// hole once cut. Checks the delta-journal overlay before the committed radix tree.
     fn committed_chunk(&self, index: u64) -> Option<Ref> {
