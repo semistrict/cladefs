@@ -632,6 +632,11 @@ jobs:
       - name: e2fsprogs, new enough for disk imports
         if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/e2fsprogs
+      - name: Set up Node 24 for Falsim TypeScript runner
+        if: ${{ env.HOTBED_CI != 'true' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
