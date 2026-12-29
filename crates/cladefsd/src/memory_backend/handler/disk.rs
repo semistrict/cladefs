@@ -769,6 +769,10 @@ impl Vm {
             self.commit_conflicts_with_active_reclaim(index, guest_runs.as_deref(), sync);
         bucket_cell::buggify::probe(if sync { "fdisk_commit_sync" } else { "fdisk_commit_async" });
         bucket_cell::buggify::probe("fdisk_commit");
+        let _state = bucket_cell::buggify::StateScope::enter(
+            bucket_cell::buggify::state_slot::FDISK_UFFD,
+            if sync { "fdisk_commit_sync" } else { "fdisk_commit_async" },
+        );
         if needs_reclaim_settle {
             self.settle_active_reclaim()?;
         }

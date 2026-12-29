@@ -195,6 +195,84 @@ pub fn sometimes(id: &'static str, cond: bool) {
     });
 }
 
+/// Named zero-exit semantic state slots (`0..STATE_SLOTS`) written into `/dev/falsim-cov`'s
+/// shared header so Falsim's guided explorer hashes both per-node phases and simultaneous
+/// cross-node state pairs into high-signal coverage features.
+pub mod state_slot {
+    /// Total semantic state slots provided by Falsim's `/dev/falsim-cov` header.
+    pub const STATE_SLOTS: usize = 32;
+    /// Daemon lifecycle / drain phase (`serving`, `draining`, `closing_connections`, ...).
+    pub const DAEMON: usize = 0;
+    /// Unattended background upload / fencing phase.
+    pub const UNATTENDED_UPLOAD: usize = 1;
+    /// Peer WAL replication / handoff / failover phase.
+    pub const PEER_WAL: usize = 2;
+    /// Cell open / WAL recovery / head fencing phase.
+    pub const LIFECYCLE: usize = 3;
+    /// Online storage-sweep / GC / host-lease phase.
+    pub const SWEEP_GC: usize = 4;
+    /// F_DISK commit / discard / reclaim / UFFD phase.
+    pub const FDISK_UFFD: usize = 5;
+}
+
+/// Tags semantic state `slot` (`0..32`) with `value` in `/dev/falsim-cov` (zero VM exits);
+/// zero-cost no-op outside Linux `--config=falsim*` builds.
+#[cfg(not(all(falsim_cov, target_os = "linux")))]
+#[inline(always)]
+pub fn state_tag(_slot: usize, _value: u64) {}
+
+/// Tags semantic state `slot` (`0..32`) with `value` in `/dev/falsim-cov` (zero VM exits).
+#[cfg(all(falsim_cov, target_os = "linux"))]
+pub fn state_tag(slot: usize, value: u64) {
+    falsim_cov_impl::state_tag(slot, value);
+}
+
+/// Tags semantic state `slot` (`0..32`) with the FNV-1a hash of `label` in `/dev/falsim-cov`
+/// (zero VM exits); zero-cost no-op outside Linux `--config=falsim*` builds.
+#[cfg(not(all(falsim_cov, target_os = "linux")))]
+#[inline(always)]
+pub fn state_tag_str(_slot: usize, _label: &str) {}
+
+/// Tags semantic state `slot` (`0..32`) with the FNV-1a hash of `label` in `/dev/falsim-cov`
+/// (zero VM exits).
+#[cfg(all(falsim_cov, target_os = "linux"))]
+pub fn state_tag_str(slot: usize, label: &str) {
+    falsim_cov_impl::state_tag_str(slot, label);
+}
+
+/// Clears semantic state `slot` (`0..32`) in `/dev/falsim-cov` (zero VM exits); zero-cost no-op
+/// outside Linux `--config=falsim*` builds.
+#[cfg(not(all(falsim_cov, target_os = "linux")))]
+#[inline(always)]
+pub fn state_clear(_slot: usize) {}
+
+/// Clears semantic state `slot` (`0..32`) in `/dev/falsim-cov` (zero VM exits).
+#[cfg(all(falsim_cov, target_os = "linux"))]
+pub fn state_clear(slot: usize) {
+    falsim_cov_impl::state_clear(slot);
+}
+
+/// RAII guard that tags a Falsim semantic state slot on entry and clears it on drop.
+pub struct StateScope {
+    slot: usize,
+}
+
+impl StateScope {
+    /// Tags `slot` with `label` until this guard is dropped.
+    #[inline(always)]
+    pub fn enter(slot: usize, label: &str) -> Self {
+        state_tag_str(slot, label);
+        Self { slot }
+    }
+}
+
+impl Drop for StateScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        state_clear(self.slot);
+    }
+}
+
 /// Reports a hard property violation to Falsim's `/dev/falsim` device (and logs it).
 #[cfg(not(all(falsim_cov, target_os = "linux")))]
 #[inline(always)]
@@ -572,7 +650,14 @@ mod falsim_cov_impl {
     const MODULES_FULL: usize = 68;
     const NOW_NS: usize = 72;
     const EVENTS_USED: usize = 80;
+    const STATE_SLOTS: usize = super::state_slot::STATE_SLOTS;
+    const STATE_ACTIVE_OFFSET: usize = 128;
+    const STATE_SLOTS_OFFSET: usize = 160;
     const MODULES_OFFSET: usize = 0x800;
+
+    const _: () = assert!(STATE_ACTIVE_OFFSET + STATE_SLOTS <= STATE_SLOTS_OFFSET);
+    const _: () = assert!(STATE_SLOTS_OFFSET.is_multiple_of(8));
+    const _: () = assert!(STATE_SLOTS_OFFSET + STATE_SLOTS * 8 <= MODULES_OFFSET);
     const MODULE_SIZE: usize = 32;
     const MODULES: usize = 64;
     const MOD_OFFSET: usize = 8;
@@ -799,6 +884,31 @@ mod falsim_cov_impl {
         }
         r.u32(SITES_FULL).fetch_add(1, Ordering::Relaxed);
         None
+    }
+
+    pub fn state_tag(slot: usize, value: u64) {
+        if slot >= STATE_SLOTS {
+            return;
+        }
+        let Some(r) = region() else {
+            return;
+        };
+        r.u64(STATE_SLOTS_OFFSET + slot * 8).store(value, Ordering::Release);
+        r.u8(STATE_ACTIVE_OFFSET + slot).store(1, Ordering::Release);
+    }
+
+    pub fn state_tag_str(slot: usize, label: &str) {
+        state_tag(slot, hash_bytes(label.as_bytes()));
+    }
+
+    pub fn state_clear(slot: usize) {
+        if slot >= STATE_SLOTS {
+            return;
+        }
+        let Some(r) = region() else {
+            return;
+        };
+        r.u8(STATE_ACTIVE_OFFSET + slot).store(0, Ordering::Release);
     }
 
     pub fn probe(name: &str) {

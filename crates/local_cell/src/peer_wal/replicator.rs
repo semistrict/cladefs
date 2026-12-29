@@ -1169,6 +1169,10 @@ impl PeerWalReplicator {
                         Ctrl::Handoff { need_cold, cas_issued, .. } => {
                             let cold = self.cold.current();
                             let lag = need_cold.saturating_sub(cold);
+                            bucket_cell::buggify::state_tag_str(
+                                bucket_cell::buggify::state_slot::PEER_WAL,
+                                if lag > 0 { "handoff_lag" } else { "handoff_ready" },
+                            );
                             bucket_cell::buggify::probe("peer_wal.handoff_wait_check");
                             bucket_cell::buggify::probe_max("peer_wal.handoff_cold_lag", lag);
                             bucket_cell::buggify::sometimes("peer_wal.handoff_under_lag", lag > 0);

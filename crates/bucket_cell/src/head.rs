@@ -656,7 +656,10 @@ fn swap_error(unwritten: Unwritten) -> Error {
         Unwritten::Refused(refused) => refused.into(),
         Unwritten::Changed => {
             #[cfg(feature = "full")]
-            crate::buggify::probe("bucket_head_fenced");
+            {
+                crate::buggify::probe("bucket_head_fenced");
+                crate::buggify::state_tag_str(crate::buggify::state_slot::LIFECYCLE, "head_fenced");
+            }
             Error::Fenced
         }
         Unwritten::Invalid(err) => err,

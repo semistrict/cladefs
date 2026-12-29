@@ -699,6 +699,7 @@ impl Poller {
         match bucket.put(&pong_key, bytes.into(), bucket::PutMode::Overwrite).await {
             Ok(_) => {
                 crate::buggify::probe("host_lease_pong_sent");
+                crate::buggify::state_tag_str(crate::buggify::state_slot::SWEEP_GC, "lease_pong");
                 self.last_acked = Some(Challenge { generation: ping.generation, seq: ping.seq });
                 self.ping_version = Some(meta.version);
                 Ok(true)
