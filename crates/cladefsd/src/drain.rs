@@ -73,21 +73,43 @@ pub(super) enum Phase {
     StoppingControl,
 }
 
+impl Phase {
+    fn state_label(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::Draining => "draining",
+            Self::ClosingConnections => "closing_connections",
+            Self::StoppingPeers => "stopping_peers",
+            Self::StoppingControl => "stopping_control",
+        }
+    }
+}
+
 /// The [`Phase`] of a daemon's drain, which only goes forward.
 pub(super) struct Progress(watch::Sender<Phase>);
 
 impl Progress {
     pub fn new() -> Self {
+        bucket_cell::buggify::state_tag_str(
+            bucket_cell::buggify::state_slot::DAEMON,
+            Phase::Serving.state_label(),
+        );
         Self(watch::channel(Phase::Serving).0)
     }
 
     /// Goes on to `phase`, unless the drain is there or further.
     fn advance(&self, phase: Phase) {
-        self.0.send_if_modified(|now| {
+        let advanced = self.0.send_if_modified(|now| {
             let forward = *now < phase;
             *now = phase.max(*now);
             forward
         });
+        if advanced {
+            bucket_cell::buggify::state_tag_str(
+                bucket_cell::buggify::state_slot::DAEMON,
+                phase.state_label(),
+            );
+        }
     }
 
     pub fn reached(&self, phase: Phase) -> bool {

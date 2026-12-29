@@ -1182,8 +1182,25 @@ def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
     return reasons
 
 
+def aggregate_branch_max_probes(outcomes: list[dict[str, Any]]) -> dict[str, int]:
+    """Sums per-branch `max_probes` values across all exploration outcomes."""
+    totals: dict[str, int] = {}
+    for outcome in outcomes:
+        per_branch = outcome.get("max_probes")
+        if not isinstance(per_branch, dict):
+            continue
+        for name, val in per_branch.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                totals[name] = totals.get(name, 0) + int(val)
+    return dict(sorted(totals.items()))
+
+
 async def run_explore(args: argparse.Namespace) -> int:
     backend = resolve_backend(args)
+    if backend == "hotbed" and (args.corpus_in or args.corpus_out):
+        raise SystemExit(
+            "explore.py: --corpus-in/--corpus-out are only supported with --backend local"
+        )
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     root_ref, root_hash, root_label = resolve_rootfs(args, backend)
     spec, fork_at = build_cluster_spec(args, root_ref, root_hash=root_hash, root_label=root_label)
@@ -1221,6 +1238,11 @@ async def run_explore(args: argparse.Namespace) -> int:
             else None
         )
         sites_from = [str(Path(p).expanduser()) for p in args.sites_from] if args.sites_from else None
+        extra_explore_kwargs: dict[str, Any] = {}
+        if args.corpus_in:
+            extra_explore_kwargs["corpus_in"] = str(Path(args.corpus_in).expanduser())
+        if args.corpus_out:
+            extra_explore_kwargs["corpus_out"] = str(Path(args.corpus_out).expanduser())
         async with c:
             report = await c.explore(
                 mode=args.mode,
@@ -1250,13 +1272,25 @@ async def run_explore(args: argparse.Namespace) -> int:
                 edge_buckets=args.edge_buckets,
                 sancov=sancov_filter,
                 sancov_nodes=sancov_nodes,
+                **extra_explore_kwargs,
             )
 
     outcomes = report.get("outcomes", [])
     failures = [o for o in outcomes if not o.get("passed", True)]
     timeout_failures = [o for o in failures if only_ran_out_of_virtual_time(o)]
     real_failures = [o for o in failures if not only_ran_out_of_virtual_time(o)]
+    agg_max_probes = aggregate_branch_max_probes(outcomes)
+    elapsed_ms = report.get("elapsed_ms") or 0
+    total_chaos_ops = agg_max_probes.get("chaos_ops_completed", 0)
+    chaos_ops_per_sec = (
+        round(total_chaos_ops / (elapsed_ms / 1000.0), 2)
+        if elapsed_ms > 0 and total_chaos_ops > 0
+        else 0.0
+    )
     report["real_failures_count"] = len(real_failures)  # For run_kvm_explore.sh's summary.
+    report["aggregate_max_probes"] = agg_max_probes
+    report["total_chaos_ops"] = total_chaos_ops
+    report["chaos_ops_per_sec"] = chaos_ops_per_sec
 
     out_path = (
         Path(args.report_out).expanduser()
@@ -1293,8 +1327,13 @@ async def run_explore(args: argparse.Namespace) -> int:
         "syscall_features": report.get("syscall_features"),
         "syscalls_dropped": report.get("syscalls_dropped"),
         "corpus_size": report.get("corpus_size"),
+        "corpus_loaded": report.get("corpus_loaded", 0),
+        "corpus_dropped": report.get("corpus_dropped", 0),
+        "corpus_out_path": report.get("corpus_out_path"),
         "corpus_with_new_syscalls": sum(1 for entry in corpus if entry.get("new_syscalls")),
         "cross_node_pairs": report.get("cross_node_pairs"),
+        "state_features": report.get("state_features", 0),
+        "cross_node_state_pairs": report.get("cross_node_state_pairs", 0),
         "switch_features": report.get("switch_features"),
         "sancov": report.get("sancov", {}),
         "buggify_sites": report.get("buggify_sites", 0),
@@ -1303,6 +1342,9 @@ async def run_explore(args: argparse.Namespace) -> int:
         "probes": report.get("probes", []),
         "unreached_probes": report.get("unreached_probes", []),
         "max_probes": report.get("max_probes", {}),
+        "aggregate_max_probes": agg_max_probes,
+        "total_chaos_ops": total_chaos_ops,
+        "chaos_ops_per_sec": chaos_ops_per_sec,
         "failure_groups": report.get("failure_groups", []),
         "recorded_run_id": report.get("recorded_run_id"),
         "real_failures": real_failures[:10],
@@ -1606,26 +1648,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--tick-ms", type=int, default=120)
-    p.add_argument("--partition-ppm", type=int, default=45_000)
+    p.add_argument("--partition-ppm", type=int, default=35_000)
     p.add_argument(
         "--asymmetric-partition-ppm",
         type=int,
-        default=25_000,
-        help="Per-tick probability (ppm) of a one-way or bridge partition (default: 25000)",
+        default=15_000,
+        help="Per-tick probability (ppm) of a one-way or bridge partition (default: 15000)",
     )
     p.add_argument(
         "--clog-ppm",
         type=int,
-        default=30_000,
-        help="Per-tick probability (ppm) to clog an eligible node's network interface (default: 30000)",
+        default=15_000,
+        help="Per-tick probability (ppm) to clog an eligible node's network interface (default: 15000)",
     )
     p.add_argument("--heal-ppm", type=int, default=350_000)
     p.add_argument("--pause-ppm", type=int, default=30_000)
     p.add_argument(
         "--clock-step-ppm",
         type=int,
-        default=20_000,
-        help="Per-tick probability (ppm) of a forward clock jump on an eligible node (default: 20000)",
+        default=15_000,
+        help="Per-tick probability (ppm) of a forward clock jump on an eligible node (default: 15000)",
     )
     p.add_argument(
         "--max-clock-step-ms",
@@ -1636,8 +1678,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--clock-drift-change-ppm",
         type=int,
-        default=15_000,
-        help="Per-tick probability (ppm) of changing an eligible node's dynamic clock drift (default: 15000)",
+        default=10_000,
+        help="Per-tick probability (ppm) of changing an eligible node's dynamic clock drift (default: 10000)",
     )
     p.add_argument(
         "--max-clock-drift-ppm",
@@ -1689,6 +1731,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--minimize-max-trials", type=int, default=32)
     p.add_argument("--repro-out", default=None, help="Directory/path for standalone reproducer bundle")
     p.add_argument("--report-html", default=None, help="Path for Falsim HTML exploration report")
+    p.add_argument(
+        "--corpus-in",
+        default=None,
+        help="Load a persisted exploration corpus JSON file to seed guided exploration (--backend local)",
+    )
+    p.add_argument(
+        "--corpus-out",
+        default=None,
+        help="Save the portable exploration corpus JSON atomically for future runs (--backend local)",
+    )
     p.add_argument("--wall-timeout-s", type=int, default=35)
     p.add_argument(
         "--run-all",

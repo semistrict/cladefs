@@ -383,6 +383,14 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
         Err(Errno::EBUSY) => return Ok(()),
         held => held?,
     };
+    let _state = bucket_cell::buggify::StateScope::enter(
+        bucket_cell::buggify::state_slot::UNATTENDED_UPLOAD,
+        if d.drain_phase.reached(Phase::Draining) {
+            "unattended_uploading_draining"
+        } else {
+            "unattended_uploading"
+        },
+    );
     let (wanted, given_up) = once_wanted(None);
     hold.when_wanted(wanted);
     cells::close_kept(d, kept).await;

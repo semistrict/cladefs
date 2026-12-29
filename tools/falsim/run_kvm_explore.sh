@@ -45,7 +45,7 @@
 #   FALSIM_KERNEL      a guest kernel to use instead of building one (`local` mode; with FALSIM_INITRD)
 #   FALSIM_INITRD      a guest initrd to use instead of building one (`local` mode; with FALSIM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image or `.snapshot` ref (default 0)
-#   SANCOV             1 for the SanCov rootfs (--config=falsim-sancov-x86_64; default 0)
+#   SANCOV             1 for the SanCov rootfs (--config=falsim-sancov-x86_64; default 1)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six, and
 #                      vm_crash, which boots cladefs's own Firecracker and guest kernel)
 #   EXPLORE_BUDGET_S   each suite's --time-budget-s: when it stops starting branches (default 600)
@@ -107,16 +107,18 @@ esac
 # semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot,
 # #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, #32 hugepage
 # DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds,
-# #35 pre-mount snapshot crash-restarts + idle dirty-log skip, and #36 zero-MMIO VirtIO PIO/ISR,
-# shared-page timer, and buffered trace events).
-PINNED_FALSIM_REV=41e27b3b8d1ad2fd784c492aeeb4116698930f9c
+# #35 pre-mount snapshot crash-restarts + idle dirty-log skip, #36 zero-MMIO VirtIO PIO/ISR,
+# shared-page timer, and buffered trace events, #38 zero-exit coverage open check, and #40
+# cross-node semantic state guidance, persistent corpus, fast SIMD SanCov scan, and per-branch
+# max_probes).
+PINNED_FALSIM_REV=ee168e530ca3932a58a75c9d33b117a0648bd248
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
 FALSIM_REV="${FALSIM_REV:-$PINNED_FALSIM_REV}"
 FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
-SANCOV="${SANCOV:-0}"
+SANCOV="${SANCOV:-1}"
 EXPLORE_RUN_ALL="${EXPLORE_RUN_ALL:-1}"
 EXPLORE_MAX_GROUPS="${EXPLORE_MAX_GROUPS:-8}"
 EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
@@ -478,6 +480,12 @@ for suite in "${SUITES[@]}"; do
         [ -n "$FALSIM_OVERRIDE_INITRD" ] && BACKEND_FLAGS+=(--override-initrd "$FALSIM_OVERRIDE_INITRD")
     else
         BACKEND_FLAGS+=(--falsim-bin "$FALSIM_BIN" --kernel "$FALSIM_KERNEL" --initrd "$FALSIM_INITRD")
+        if [ -n "${EXPLORE_CORPUS_DIR:-}" ]; then
+            mkdir -p "$EXPLORE_CORPUS_DIR"
+            CORPUS_FILE="$EXPLORE_CORPUS_DIR/${suite}.json"
+            [ -f "$CORPUS_FILE" ] && BACKEND_FLAGS+=(--corpus-in "$CORPUS_FILE")
+            BACKEND_FLAGS+=(--corpus-out "$CORPUS_FILE")
+        fi
     fi
     echo ""
     echo "=== Suite ${suite} (backend=${FALSIM_BACKEND}, budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${SUITE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
@@ -509,7 +517,7 @@ import os
 import sys
 
 headers = ("suite", "branches", "passed", "real_failures", "max_depth", "bps",
-           "features", "sys_feat", "sys_drop", "probes", "buggify")
+           "ops_s", "features", "state_pairs", "sys_feat", "sys_drop", "probes", "buggify")
 rows = []
 any_failure = False
 for item in sys.argv[1:]:
@@ -517,7 +525,7 @@ for item in sys.argv[1:]:
     rc = int(rc_str)
     if not os.path.exists(report_path):
         any_failure = True
-        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 7)
+        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 9)
         continue
     with open(report_path, encoding="utf-8") as f:
         report = json.load(f)
@@ -533,7 +541,9 @@ for item in sys.argv[1:]:
         str(real_failures),
         str(max((o.get("depth", 0) for o in outcomes), default=0)),
         f"{report.get('branches_per_sec', 0.0):.2f}",
+        f"{report.get('chaos_ops_per_sec', 0.0):.1f}",
         str(report.get("features", 0)),
+        str(report.get("cross_node_state_pairs", 0)),
         str(report.get("syscall_features", 0)),
         str(report.get("syscalls_dropped", 0)),
         str(len(report.get("probes", []))),

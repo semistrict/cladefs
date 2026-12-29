@@ -510,13 +510,19 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 "total_branches": 20,
                 "passed": 20,
                 "failed": 0,
+                "elapsed_ms": 10000,
                 "branches_per_sec": 30.0,
                 "avg_rewind_ms": 2.1,
                 "features": 100,
+                "state_features": 12,
+                "cross_node_state_pairs": 7,
                 "buggify_sites": 15,
                 "probes": ["fdisk_commit"],
                 "unreached_probes": ["extra_probe"],
-                "outcomes": [{"passed": True, "depth": 3}],
+                "outcomes": [
+                    {"passed": True, "depth": 3, "max_probes": {"chaos_ops_completed": 150}},
+                    {"passed": True, "depth": 2, "max_probes": {"chaos_ops_completed": 250}},
+                ],
             }
             bridge.explore_artifacts = {
                 "report.html": b"<html>ok</html>",
@@ -612,6 +618,27 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             self.assertEqual(repro_out.read_bytes(), b'{"seed":1}')
             saved = json.loads(report_out.read_text())
             self.assertEqual(saved["real_failures_count"], 0)
+            self.assertEqual(saved["aggregate_max_probes"], {"chaos_ops_completed": 400})
+            self.assertEqual(saved["total_chaos_ops"], 400)
+            self.assertEqual(saved["chaos_ops_per_sec"], 40.0)
+
+            # Hotbed backend must refuse --corpus-in/--corpus-out until Hotbed supports corpus I/O.
+            corpus_args = explore.parse_args(
+                [
+                    "--backend",
+                    "hotbed",
+                    "--hotbed-url",
+                    bridge.url,
+                    "--suite",
+                    "full_chaos",
+                    "--rootfs",
+                    str(snap_file),
+                    "--corpus-out",
+                    str(Path(tmp) / "corpus.json"),
+                ]
+            )
+            with self.assertRaises(SystemExit):
+                asyncio.run(explore.run_explore(corpus_args))
 
             # Local backend must refuse cladefs-snap:// refs.
             local_args = explore.parse_args(

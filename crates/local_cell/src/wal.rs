@@ -1154,6 +1154,10 @@ fn recover_mode<D: Dir>(
 ) -> Result<Recovered, Error> {
     let read_only = read_only_keys.is_some();
     bucket_cell::buggify::probe("wal_recover");
+    let _state = bucket_cell::buggify::StateScope::enter(
+        bucket_cell::buggify::state_slot::LIFECYCLE,
+        if read_only { "wal_recover_ro" } else { "wal_recover" },
+    );
     let (start_file, start) = StartFile::read(dir)?;
     let removals = Removals { dir, start_file: RefCell::new(start_file), read_only };
     let listed = |kind| -> Result<BTreeSet<u64>, Error> {
