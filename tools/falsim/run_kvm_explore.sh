@@ -50,9 +50,10 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-# semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot
-# and #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC).
-PINNED_FALSIM_REV=a755477fcef6d5f5becce630e442ee829e27b20c
+# semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot,
+# #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, and #32
+# hugepage DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds).
+PINNED_FALSIM_REV=730b1ff12c8554bf8bd424426b1ef7c16d1fdefb
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
