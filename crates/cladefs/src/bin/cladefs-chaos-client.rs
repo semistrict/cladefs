@@ -1937,10 +1937,11 @@ mod linux_main {
         key: (u64, u64),
         tracked: Option<&Arc<CellClient>>,
         before_commits: Option<u64>,
+        barrier_ok: bool,
         mut resp: Value,
     ) -> Value {
         let (tenant, cell) = key;
-        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        if !barrier_ok || resp.get("fatal").and_then(Value::as_bool) == Some(true) {
             return resp;
         }
         let (Some(before), Some(open)) = (before_commits, tracked) else {
@@ -1951,8 +1952,8 @@ mod linux_main {
         }
         // Only report `synced_commits` if the same live daemon connection stayed up across the
         // sync, guaranteeing no crash-restart dropped un-uploaded `Commit::Ordered` commits
-        // between reading `before_commits` and completing `SyncCell`. On the same live handle
-        // under `cell_io_lock`, a smaller commit count is a real regression and a fatal root
+        // between reading `before_commits` and completing the durability barrier. On the same live
+        // handle under `cell_io_lock`, a smaller commit count is a real regression and a fatal root
         // parse/read error must never be masked by a successful sync reply.
         match read_live_manifest_commits(state, key, open).await {
             Ok(after) if after < before => fatal_reply(
@@ -1970,6 +1971,14 @@ mod linux_main {
         }
     }
 
+    async fn drop_ephemeral_client(client: Option<Arc<CellClient>>) {
+        if let Some(client) = client {
+            // Drop on a blocking thread so if this was a temporary handle (not cached in
+            // `state.open_cells`), closing the vms.sock fd completes cleanly before returning.
+            let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+        }
+    }
+
     async fn op_upload_cell(state: &AgentState, req: &Value) -> Value {
         let tenant = req_u64(req, "tenant", 0);
         let cell = req_u64(req, "cell", 0);
@@ -1981,8 +1990,11 @@ mod linux_main {
         let io_lock = state.cell_io_lock(key).await;
         let _guard = io_lock.lock().await;
 
+        // Pass `keep_open = false` when sampling so an already-cached handle stays cached, while a
+        // closed cell is only opened temporarily and released before returning (avoiding `EBUSY`
+        // on a subsequent in-place `PlaceCell`).
         let tracked = if track_commits {
-            match state.get_or_open_cell(tenant, cell, true).await {
+            match state.get_or_open_cell(tenant, cell, false).await {
                 Ok(c) => Some(c),
                 Err(v) => {
                     if v.get("fatal").and_then(Value::as_bool) == Some(true) {
@@ -2000,6 +2012,7 @@ mod linux_main {
                 Ok(commits) => before_commits = Some(commits),
                 Err(v) => {
                     if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        drop_ephemeral_client(tracked).await;
                         return v;
                     }
                 }
@@ -2007,7 +2020,7 @@ mod linux_main {
         }
 
         // If held open locally, flush via Commit::Uploaded first.
-        let mut flush_ok = true;
+        let mut flush_succeeded = false;
         if let Some(open) = tracked.as_ref()
             && !open.daemon_lost()
         {
@@ -2017,25 +2030,29 @@ mod linux_main {
             )
             .await
             {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    flush_succeeded = true;
+                }
                 Ok(Err(errno)) => {
-                    flush_ok = false;
                     state.evict_if_lost(key, open).await;
                     if is_fatal_errno(errno) {
+                        drop_ephemeral_client(tracked).await;
                         return classify_errno("UploadCell.commit", errno);
                     }
                 }
                 // Timed out under faults: this check skipped; a fatal answer is checked above.
-                Err(_) => {
-                    flush_ok = false;
-                }
+                Err(_) => {}
             }
         }
         let resp = sync_cell_rpc_only(state, tenant, cell).await;
-        if !flush_ok {
-            return resp;
-        }
-        finish_tracked_sync(state, key, tracked.as_ref(), before_commits, resp).await
+        // Either an acknowledged `Commit::Uploaded` OR a successful `SyncCell` confirms that every
+        // commit ordered before the barrier is bucket-durable.
+        let barrier_ok = flush_succeeded || resp.get("ok").and_then(Value::as_bool) == Some(true);
+        let out =
+            finish_tracked_sync(state, key, tracked.as_ref(), before_commits, barrier_ok, resp)
+                .await;
+        drop_ephemeral_client(tracked).await;
+        out
     }
 
     async fn op_sync_cell(state: &AgentState, req: &Value) -> Value {
@@ -2051,7 +2068,7 @@ mod linux_main {
         let key = (tenant, cell);
         let io_lock = state.cell_io_lock(key).await;
         let _guard = io_lock.lock().await;
-        let tracked = match state.get_or_open_cell(tenant, cell, true).await {
+        let tracked = match state.get_or_open_cell(tenant, cell, false).await {
             Ok(c) => Some(c),
             Err(v) => {
                 if v.get("fatal").and_then(Value::as_bool) == Some(true) {
@@ -2066,13 +2083,19 @@ mod linux_main {
                 Ok(commits) => before_commits = Some(commits),
                 Err(v) => {
                     if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        drop_ephemeral_client(tracked).await;
                         return v;
                     }
                 }
             }
         }
         let resp = sync_cell_rpc_only(state, tenant, cell).await;
-        finish_tracked_sync(state, key, tracked.as_ref(), before_commits, resp).await
+        let barrier_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+        let out =
+            finish_tracked_sync(state, key, tracked.as_ref(), before_commits, barrier_ok, resp)
+                .await;
+        drop_ephemeral_client(tracked).await;
+        out
     }
 
     async fn op_stat_cell(state: &AgentState, req: &Value) -> Value {
@@ -6604,12 +6627,10 @@ mod linux_main {
         else {
             return;
         };
-        if resp.get("ok").and_then(Value::as_bool) == Some(true)
-            && let Some(synced) = req_opt_u64(&resp, "synced_commits")
-        {
+        if let Some(synced) = req_opt_u64(&resp, "synced_commits") {
             // A confirmed `synced_commits` on a live daemon handle is bucket-durable for this
-            // non-deleted `(tenant, cell)` regardless of concurrent placement races, just like
-            // `did_upload` in `do_commit_extents`.
+            // non-deleted `(tenant, cell)` regardless of concurrent placement races or a trailing
+            // control-RPC timeout after `Commit::Uploaded` succeeded, just like `did_upload`.
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
             if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
@@ -6772,7 +6793,6 @@ mod linux_main {
             });
             if let Some(resp) =
                 clients.call(ctx, slot.owner_host_idx, &sync_req, Duration::from_secs(2)).await
-                && resp.get("ok").and_then(Value::as_bool) == Some(true)
                 && let Some(synced) = req_opt_u64(&resp, "synced_commits")
             {
                 let mut m = ctx.model.lock().await;

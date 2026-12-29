@@ -43,6 +43,9 @@ impl DaemonAndAgent {
         cfg.daemon.control_socket = Some(control.clone());
         cfg.daemon.token = Some(token);
         cfg.bucket.url = Some(bucket_url.to_owned());
+        // Hold background timer uploads well past the test deadline so Ordered-only commits
+        // remain strictly un-uploaded until an explicit UploadCell/SyncCell or takeover.
+        cfg.bucket.upload_interval_secs = Some(3600);
         cfg.disk.headroom =
             Some(cladefs::config::HeadroomSpec(cladefs::config::DiskHeadroom::Bytes(0)));
         cfg.disks.push(common::process::disk0(disk));
@@ -217,13 +220,53 @@ fn verify_extents_reopens_fenced_stale_handle_and_tracks_ordered_syncs() {
     assert_eq!(v_b_stale["fatal"], json!(false), "fenced B must not fire DATA_LOSS: {v_b_stale}");
     assert_eq!(v_b_stale["stale_fenced"], json!(true), "expected stale_fenced: {v_b_stale}");
 
-    // 4b. VerifyExtents with `force_reopen: true` must ALSO reject a fenced host even when its
-    //     cached handle matches `expected_min_commits` (final_verification_pass soundness).
+    // 4b. VerifyExtents with `force_reopen: true` must ALSO reject a fenced host that still holds
+    //     a LIVE cached handle in `state.open_cells` AT the exact `expected_min_commits` floor
+    //     (final_verification_pass soundness). Use a fresh takeover cycle so B has an active
+    //     cached handle at commit 3 when A fences it at token=4 without advancing commits.
+    let attach_b_floor = host_b.call(&json!({
+        "op": "AttachCell",
+        "tenant": tenant,
+        "cell": cell,
+        "capacity": 8 * 1024 * 1024,
+        "token": 4,
+        "kind": "disk",
+        "drop_first": true,
+        "place_after": false,
+    }));
+    assert_eq!(attach_b_floor["ok"], json!(true), "AttachCell(B, 4): {attach_b_floor}");
+    let cache_b_floor = host_b.call(&json!({
+        "op": "VerifyExtents",
+        "tenant": tenant,
+        "cell": cell,
+        "expected_min_commits": 3,
+        "strict_min": true,
+        "keep_open": true,
+    }));
+    assert_eq!(cache_b_floor["ok"], json!(true), "cache live handle on B at 3: {cache_b_floor}");
+    assert_eq!(cache_b_floor["commits"], json!(3));
+
+    // Fence B via A (token=5) while staying at commit 3; B's cached handle still holds commit 3!
+    let close_a = host_a.call(&json!({
+        "op": "CloseCell",
+        "tenant": tenant,
+        "cell": cell,
+        "drop_local": false,
+    }));
+    assert_eq!(close_a["ok"], json!(true), "CloseCell(A): {close_a}");
+    let fence_a5 = host_a.call(&json!({
+        "op": "PlaceCell",
+        "tenant": tenant,
+        "cell": cell,
+        "token": 5,
+    }));
+    assert_eq!(fence_a5["ok"], json!(true), "PlaceCell(A, 5): {fence_a5}");
+
     let v_b_floor = host_b.call(&json!({
         "op": "VerifyExtents",
         "tenant": tenant,
         "cell": cell,
-        "expected_min_commits": 1,
+        "expected_min_commits": 3,
         "strict_min": true,
         "force_reopen": true,
         "keep_open": false,
@@ -231,6 +274,28 @@ fn verify_extents_reopens_fenced_stale_handle_and_tracks_ordered_syncs() {
     assert_eq!(v_b_floor["ok"], json!(false), "force_reopen must reject fenced B: {v_b_floor}");
     assert_eq!(v_b_floor["fatal"], json!(false), "fenced B must not be fatal: {v_b_floor}");
     assert_eq!(v_b_floor["stale_fenced"], json!(true), "expected stale_fenced: {v_b_floor}");
+
+    // 4c. Tracked SyncCell on a CLOSED cell must not leave a cached writer open that blocks a
+    //     subsequent in-place PlaceCell with EBUSY (finding #8201).
+    let closed_sync = host_a.call(&json!({
+        "op": "SyncCell",
+        "tenant": tenant,
+        "cell": cell,
+        "track_commits": true,
+    }));
+    assert_eq!(closed_sync["ok"], json!(true), "SyncCell on closed A: {closed_sync}");
+    assert_eq!(closed_sync["synced_commits"], json!(3));
+    let place_after_sync = host_a.call(&json!({
+        "op": "PlaceCell",
+        "tenant": tenant,
+        "cell": cell,
+        "token": 6,
+    }));
+    assert_eq!(
+        place_after_sync["ok"],
+        json!(true),
+        "in-place PlaceCell after tracked SyncCell on closed cell must not hit EBUSY: {place_after_sync}"
+    );
 
     // 5. VerifyExtents on unfenced Host A still strictly reports `DATA_LOSS` if the bucket-verified
     //    commit count is genuinely below `expected_min_commits` (proving no weakening).
@@ -280,12 +345,12 @@ fn verify_extents_reopens_fenced_stale_handle_and_tracks_ordered_syncs() {
         "tenant": tenant,
         "cell": cell,
         "capacity": 8 * 1024 * 1024,
-        "token": 4,
+        "token": 7,
         "kind": "disk",
         "drop_first": true,
         "place_after": true,
     }));
-    assert_eq!(attached_b4["ok"], json!(true), "takeover AttachCell(B, 4): {attached_b4}");
+    assert_eq!(attached_b4["ok"], json!(true), "takeover AttachCell(B, 7): {attached_b4}");
 
     let upload_after_loss = host_b.call(&json!({
         "op": "UploadCell",
@@ -342,12 +407,12 @@ fn verify_extents_reopens_fenced_stale_handle_and_tracks_ordered_syncs() {
         "tenant": tenant,
         "cell": cell,
         "capacity": 8 * 1024 * 1024,
-        "token": 5,
+        "token": 8,
         "kind": "disk",
         "drop_first": true,
         "place_after": true,
     }));
-    assert_eq!(attached_a5["ok"], json!(true), "AttachCell(A, 5): {attached_a5}");
+    assert_eq!(attached_a5["ok"], json!(true), "AttachCell(A, 8): {attached_a5}");
 
     let v_a5 = host_a.call(&json!({
         "op": "VerifyExtents",
@@ -389,12 +454,12 @@ fn verify_extents_reopens_fenced_stale_handle_and_tracks_ordered_syncs() {
         "tenant": tenant,
         "cell": cell,
         "capacity": 8 * 1024 * 1024,
-        "token": 6,
+        "token": 9,
         "kind": "disk",
         "drop_first": true,
         "place_after": true,
     }));
-    assert_eq!(attached_b6["ok"], json!(true), "AttachCell(B, 6): {attached_b6}");
+    assert_eq!(attached_b6["ok"], json!(true), "AttachCell(B, 9): {attached_b6}");
 
     let v_b7 = host_b.call(&json!({
         "op": "VerifyExtents",
@@ -416,16 +481,19 @@ struct MockCellState {
     capacity: u64,
     owner: usize,
     token: u64,
-    injected_final_fence: bool,
+    final_fence_stage: u8, // 0=none, 1=fenced_sent, 2=reattached, 3=verified_after_reattach
 }
+
+const CONTROLLED_CELL_ID: u64 = 100;
+const CONTROLLED_DIRECT_PREFIX: u64 = 3;
 
 struct MockCluster {
     next_cell: AtomicU64,
     drop_ordered_tail_on_sync: bool,
     inject_final_fence: bool,
     saw_force_reopen_verify: AtomicBool,
-    saw_final_reattach: AtomicBool,
-    saw_tracked_sync: AtomicU64,
+    saw_final_reattach_and_verify: AtomicBool,
+    saw_controlled_tail_sync: AtomicU64,
     cells: Mutex<HashMap<u64, MockCellState>>,
 }
 
@@ -528,7 +596,7 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
                 capacity: cap,
                 owner: host_idx,
                 token: 1,
-                injected_final_fence: false,
+                final_fence_stage: 0,
             });
             json!({
                 "ok": true,
@@ -541,7 +609,7 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
         }
         "CommitExtents" => {
             let count = req.get("count").and_then(Value::as_u64).unwrap_or(1);
-            let uploaded = req.get("uploaded").and_then(Value::as_bool).unwrap_or(true);
+            let mut uploaded = req.get("uploaded").and_then(Value::as_bool).unwrap_or(true);
             let mut cells = cluster.cells.lock().unwrap();
             let Some(st) = cells.get_mut(&cell) else {
                 return json!({ "ok": false, "fatal": false, "errno": "ENOENT" });
@@ -549,9 +617,24 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
             if st.owner != host_idx {
                 return json!({ "ok": false, "fatal": false, "errno": "ESTALE" });
             }
-            st.local += count;
-            if uploaded {
-                st.uploaded = st.local;
+            if cell == CONTROLLED_CELL_ID {
+                // On cell-0 (id=100), allow direct uploaded commits ONLY to establish the exact
+                // prefix `CONTROLLED_DIRECT_PREFIX` (3); every subsequent CommitExtents becomes
+                // Ordered-only (`uploaded: false`), so ONLY a tracked UploadCell/SyncCell can
+                // advance durable commits past 3.
+                if st.uploaded < CONTROLLED_DIRECT_PREFIX {
+                    st.local = CONTROLLED_DIRECT_PREFIX;
+                    st.uploaded = CONTROLLED_DIRECT_PREFIX;
+                    uploaded = true;
+                } else {
+                    st.local += count;
+                    uploaded = false;
+                }
+            } else {
+                st.local += count;
+                if uploaded {
+                    st.uploaded = st.local;
+                }
             }
             json!({
                 "ok": true,
@@ -573,6 +656,7 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
             if st.owner != host_idx {
                 return json!({ "ok": false, "fatal": false, "errno": "ESTALE" });
             }
+            let had_ordered_tail = st.local > st.uploaded;
             if cluster.drop_ordered_tail_on_sync {
                 // Simulate a host crash before sync that legally lost un-uploaded Ordered commits.
                 st.local = st.uploaded;
@@ -580,7 +664,9 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
                 st.uploaded = st.local;
             }
             if track {
-                cluster.saw_tracked_sync.fetch_add(1, Ordering::Relaxed);
+                if cell == CONTROLLED_CELL_ID && had_ordered_tail {
+                    cluster.saw_controlled_tail_sync.fetch_add(1, Ordering::Relaxed);
+                }
                 json!({ "ok": true, "synced_commits": st.uploaded })
             } else {
                 json!({ "ok": true })
@@ -596,8 +682,8 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
                 st.owner = host_idx;
                 st.token = tok;
                 st.local = st.uploaded;
-                if tok >= 100 {
-                    cluster.saw_final_reattach.store(true, Ordering::Release);
+                if st.final_fence_stage == 1 {
+                    st.final_fence_stage = 2;
                 }
                 json!({ "ok": true, "tenant": tenant, "cell": cell })
             } else {
@@ -629,8 +715,8 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
             };
             if force_reopen {
                 cluster.saw_force_reopen_verify.store(true, Ordering::Release);
-                if cluster.inject_final_fence && !st.injected_final_fence {
-                    st.injected_final_fence = true;
+                if cluster.inject_final_fence && st.final_fence_stage == 0 {
+                    st.final_fence_stage = 1;
                     return json!({
                         "ok": false,
                         "fatal": false,
@@ -654,6 +740,10 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
                     "kind": "data_loss",
                     "error": format!("DATA_LOSS got {} < {expected_min}", st.local),
                 });
+            }
+            if force_reopen && st.final_fence_stage == 2 {
+                st.final_fence_stage = 3;
+                cluster.saw_final_reattach_and_verify.store(true, Ordering::Release);
             }
             json!({
                 "ok": true,
@@ -680,12 +770,12 @@ fn handle_mock_op(host_idx: usize, cluster: &MockCluster, req: &Value) -> Value 
 fn orchestrate_handles_crash_lost_ordered_tail_and_fenced_final_verify() {
     for drop_ordered_tail_on_sync in [true, false] {
         let cluster = Arc::new(MockCluster {
-            next_cell: AtomicU64::new(100),
+            next_cell: AtomicU64::new(CONTROLLED_CELL_ID),
             drop_ordered_tail_on_sync,
             inject_final_fence: true,
             saw_force_reopen_verify: AtomicBool::new(false),
-            saw_final_reattach: AtomicBool::new(false),
-            saw_tracked_sync: AtomicU64::new(0),
+            saw_final_reattach_and_verify: AtomicBool::new(false),
+            saw_controlled_tail_sync: AtomicU64::new(0),
             cells: Mutex::new(HashMap::new()),
         });
         let a = MockAgentServer::start(0, Arc::clone(&cluster));
@@ -703,7 +793,7 @@ fn orchestrate_handles_crash_lost_ordered_tail_and_fenced_final_verify() {
                 "--workers",
                 "3",
                 "--budget-ms",
-                "450",
+                "650",
                 "--model-out",
                 model_path.to_str().unwrap(),
             ])
@@ -721,22 +811,22 @@ fn orchestrate_handles_crash_lost_ordered_tail_and_fenced_final_verify() {
             "final_verification_pass must send force_reopen=true"
         );
         assert!(
-            cluster.saw_final_reattach.load(Ordering::Acquire),
-            "final_verification_pass must re-attach after stale_fenced"
+            cluster.saw_final_reattach_and_verify.load(Ordering::Acquire),
+            "final_verification_pass must re-attach and re-verify after stale_fenced"
         );
         assert!(
-            cluster.saw_tracked_sync.load(Ordering::Relaxed) > 0,
-            "orchestrate must exercise tracked SyncCell/UploadCell"
+            cluster.saw_controlled_tail_sync.load(Ordering::Relaxed) > 0,
+            "orchestrate must cross an Ordered-only tail with a tracked sync on cell-0 (drop_ordered={drop_ordered_tail_on_sync})"
         );
 
-        // Verify the model's `expected_min_commits` never exceeds the true uploaded count
-        // (especially under `drop_ordered_tail_on_sync = true`, where un-uploaded Ordered
-        // commits were lost before sync).
+        // On controlled cell-0 (id=100), direct uploaded commits never exceed 3. Therefore:
+        // - Under `drop_ordered_tail_on_sync = true`, the model MUST stay at exact floor 3.
+        // - Under `drop_ordered_tail_on_sync = false`, the model MUST advance past 3 to exact
+        //   `actual.uploaded`, proving `synced_commits` actually updated `expected_min_commits`.
         let model: Value =
             serde_json::from_str(&std::fs::read_to_string(&model_path).unwrap()).unwrap();
         let cells_state = cluster.cells.lock().unwrap();
-        let mut checked = 0usize;
-        let mut max_expected_min = 0u64;
+        let mut saw_controlled = false;
         for entry in model["cells"].as_array().expect("model.cells is array") {
             if entry["deleted"].as_bool() == Some(true) {
                 continue;
@@ -751,13 +841,31 @@ fn orchestrate_handles_crash_lost_ordered_tail_and_fenced_final_verify() {
                 actual.uploaded,
                 cid.id,
             );
-            max_expected_min = max_expected_min.max(expected_min);
-            checked += 1;
+            if cid.id == CONTROLLED_CELL_ID {
+                saw_controlled = true;
+                assert_eq!(
+                    actual.final_fence_stage, 3,
+                    "controlled cell-0 must complete fence -> re-attach -> force_reopen verify"
+                );
+                if drop_ordered_tail_on_sync {
+                    assert_eq!(
+                        expected_min, CONTROLLED_DIRECT_PREFIX,
+                        "lost Ordered tail must keep cell-0 floor at exact prefix {CONTROLLED_DIRECT_PREFIX}"
+                    );
+                } else {
+                    assert!(
+                        actual.uploaded > CONTROLLED_DIRECT_PREFIX,
+                        "surviving Ordered tail must upload past {CONTROLLED_DIRECT_PREFIX}, got {}",
+                        actual.uploaded
+                    );
+                    assert_eq!(
+                        expected_min, actual.uploaded,
+                        "orchestrate must advance cell-0 expected_min_commits from synced_commits to exact {}",
+                        actual.uploaded
+                    );
+                }
+            }
         }
-        assert!(checked > 0, "expected at least one live cell in model output");
-        assert!(
-            max_expected_min > 0,
-            "expected orchestrate to advance durable expected_min_commits (drop_ordered={drop_ordered_tail_on_sync})"
-        );
+        assert!(saw_controlled, "controlled cell-0 must be present in model output");
     }
 }
