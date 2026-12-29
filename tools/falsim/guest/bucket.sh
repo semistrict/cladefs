@@ -54,6 +54,9 @@ done
 if [ "${S3_FAULTS:-1}" = "1" ]; then
     set -- "$@" --faults
 fi
+if [ "${S3_NO_SYNC:-0}" = "1" ]; then
+    set -- "$@" --no-sync
+fi
 /bin/cladefs-falsim-s3 "$@" > "$LOG_FILE" 2>&1 < /dev/null &
 S3_PID=$!
 

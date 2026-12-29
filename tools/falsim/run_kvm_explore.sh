@@ -50,9 +50,10 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-# semistrict/falsim main as of 2026-12-28 (Linux 7.4 guest kernel, 43-bit fixed CPU model, THP on
-# x86 nodes, SMP inner CPU bringup, virtio-pmem /dev/falsim-sdk, keyframe & disk-I/O fixes).
-PINNED_FALSIM_REV=6d43497a9f06bc5f0e935acaaacd9b02fd39ba15
+# semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot,
+# #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, and #32
+# hugepage DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds).
+PINNED_FALSIM_REV=730b1ff12c8554bf8bd424426b1ef7c16d1fdefb
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"

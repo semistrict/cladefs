@@ -223,7 +223,7 @@ def build_vm_handover_cluster(args: argparse.Namespace, rootfs: Path, **cluster_
         disk_mib=args.bucket_disk_mib,
         disk_mount="/data",
         files={"/tmp/bucket.sh": guest_script("bucket.sh"), "/tmp/ca.pem": ca_pem},
-        env={"S3_FAULTS": "0" if args.no_s3_faults else "1"},
+        env={"S3_FAULTS": "0" if args.no_s3_faults else "1", "S3_NO_SYNC": "1"},
     )
     host_script = guest_script("host_explore.sh")
     for idx, (name, ip, token) in enumerate(
@@ -323,11 +323,11 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     s3_faults = not args.no_s3_faults
     fast_driver = chaos_client_suite if args.fast_driver is None else args.fast_driver
     run_audit = chaos_client_suite if args.audit is None else args.audit
-    budget_ms = args.budget_ms if args.budget_ms is not None else (5000 if online_sweep else 4000 if fast_driver else 3000)
+    budget_ms = args.budget_ms if args.budget_ms is not None else (5000 if online_sweep else 1500 if fast_driver else 2000)
     max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (35_000 if online_sweep else 20_000)
     use_setup_signal = args.warm_ms is None
     fork_at = {"warm_until_signal": "setup_complete"} if use_setup_signal else {"warm_ms": args.warm_ms}
-    workers = args.workers if args.workers is not None else 6
+    workers = args.workers if args.workers is not None else 4
 
     bucket_mem_mib = args.bucket_mem_mib
     bucket_disk_mib = args.bucket_disk_mib
@@ -359,7 +359,12 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
         nemesis=nemesis,
         **cluster_kwargs,
     )
-    bucket_env: dict[str, str] = {"S3_FAULTS": "1" if s3_faults else "0"}
+    bucket_env: dict[str, str] = {
+        "S3_FAULTS": "1" if s3_faults else "0",
+        # Skip per-PUT/DELETE ext4 fsyncs when the bucket VM is protected from nemesis crashes;
+        # keeps atomic temp+rename on /data/s3 without dirtying extra guest RAM pages.
+        "S3_NO_SYNC": "1" if args.protect_bucket else "0",
+    }
     if online_sweep:
         bucket_env["BUCKET_STORAGE"] = "14"
     if multi_bucket:
@@ -385,6 +390,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
                 "BUCKET_NAME": "cladefs-b",
                 "BUCKET_ROLE": "secondary",
                 "S3_FAULTS": bucket_env["S3_FAULTS"],
+                "S3_NO_SYNC": bucket_env["S3_NO_SYNC"],
             },
         )
     if not args.colocate_driver:
@@ -521,6 +527,9 @@ DAEMON_PROBES = frozenset({
     "fdisk_commit",
     "import_ext4_start",
     "stream_auth_ok",
+    "upload_fail_fenced",
+    "upload_fail_other",
+    "wal_recover",
 })
 
 

@@ -6409,7 +6409,10 @@ mod linux_main {
             let synth_odd = format!("{:013x}", 0x1000_0001u64 + ((seq % 64) * 2));
             let cmd = format!(
                 "HOSTS=$(/bin/cladefsctl --timeout 2 ephemeral-hosts 2>&1); \
-                 OWN=$(grep -oE 'incarnation [a-z0-9]+' /tmp/logs/cladefsd.log 2>/dev/null | tail -n 1 | awk '{{print $2}}'); \
+                 OWN=$(/bin/cladefsctl --timeout 2 stats 2>/dev/null | awk '$1==\"cladefsd.incarnation\"{{print $2; exit}}'); \
+                 if [ -z \"$OWN\" ]; then \
+                   OWN=$(grep -oE 'incarnation [a-z0-9]+' /tmp/logs/cladefsd.log 2>/dev/null | tail -n 1 | awk '{{print $2}}'); \
+                 fi; \
                  if [ -n \"$OWN\" ]; then \
                    if /bin/cladefsctl --timeout 2 decommission-host --none-ok \"$OWN\" >/dev/null 2>&1; then \
                      echo DECOMMISSION_OWN_ACCEPTED; exit 99; \
