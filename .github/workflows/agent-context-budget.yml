@@ -1,0 +1,41 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Fails when a PR raises a value in scripts/agent-context-budget.json above main's.
+# scripts/check-agent-context-budget.py (and scripts/tests/test_agent_context_budget.py) keeps
+# that file equal to the measured byte sizes of AGENTS.md and .claude/agents/*.md, so agent
+# context cannot grow silently by editing the file. To accept growth on purpose, a maintainer
+# adds the `agent-context-increase` PR label.
+name: Agent Context Budget
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+# No concurrency group: label events arrive in bursts, and a cancelled run reports as a failed check.
+jobs:
+  budget:
+    name: Agent context budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ALLOW_INCREASE: ${{ contains(github.event.pull_request.labels.*.name, 'agent-context-increase') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # HEAD is the PR merge commit; its first parent (HEAD^1) is the main it was built on.
+      - name: Compare agent context budget with main
+        run: |
+          set -euo pipefail
+          extra=()
+          if [[ $ALLOW_INCREASE == true ]]; then
+            extra+=(--allow-increase)
+          fi
+          python3 scripts/check-agent-context-budget.py --compare-base HEAD^1 ${extra[@]+"${extra[@]}"}
