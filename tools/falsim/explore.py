@@ -9,8 +9,9 @@ and explores it with `Cluster.explore(mode="guided")`:
   - `/dev/falsim-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=falsim-x86_64`)
   - named probes, continuous `probe_max` counters, cross-node pairs and switch features
   - optional LLVM SanCov 8-bit edge counters (`--config=falsim-sancov-x86_64`, `--sancov-nodes`)
-  - a nemesis (partitions, heals, pauses, hard crashes and cold restarts)
-  - crash-consistent `virtio-blk` disk faults (torn writes, partial flushes on crash)
+  - a nemesis (symmetric/asymmetric partitions, heals, interface clogging, pauses, dynamic clock
+    steps/drift, hard crashes and cold restarts)
+  - crash-consistent `virtio-blk` disk faults (torn writes, partial flushes on crash, latency/jitter)
   - failure recording and lineage minimization
 
 tools/falsim/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, either:
@@ -388,8 +389,14 @@ def build_vm_handover_cluster_spec(
     nemesis = {
         "tick_ms": max(args.tick_ms, 250),
         "partition_prob_ppm": args.partition_ppm // 2,
+        "asymmetric_partition_prob_ppm": args.asymmetric_partition_ppm // 2,
+        "clog_prob_ppm": args.clog_ppm // 2,
         "heal_prob_ppm": max(args.heal_ppm, 500_000),
         "pause_prob_ppm": args.pause_ppm // 2,
+        "clock_step_prob_ppm": args.clock_step_ppm // 2,
+        "max_clock_step_ms": args.max_clock_step_ms,
+        "clock_drift_prob_ppm": args.clock_drift_change_ppm // 2,
+        "max_clock_drift_ppm": args.max_clock_drift_ppm,
         "crash_prob_ppm": 0,
         "restart_prob_ppm": args.restart_ppm,
         "max_crashed": 0,
@@ -520,8 +527,14 @@ def build_cluster_spec(
     nemesis = {
         "tick_ms": args.tick_ms,
         "partition_prob_ppm": args.partition_ppm,
+        "asymmetric_partition_prob_ppm": args.asymmetric_partition_ppm,
+        "clog_prob_ppm": args.clog_ppm,
         "heal_prob_ppm": args.heal_ppm,
         "pause_prob_ppm": args.pause_ppm,
+        "clock_step_prob_ppm": args.clock_step_ppm,
+        "max_clock_step_ms": args.max_clock_step_ms,
+        "clock_drift_prob_ppm": args.clock_drift_change_ppm,
+        "max_clock_drift_ppm": args.max_clock_drift_ppm,
         "crash_prob_ppm": args.crash_ppm,
         "restart_prob_ppm": args.restart_ppm,
         "max_crashed": 1,
@@ -827,6 +840,10 @@ def build_explore_options(
         opts["sancov_nodes"] = sancov_nodes
     if args.disk_faults:
         opts["disk_faults"] = {
+            "read_latency_us": args.disk_read_latency_us,
+            "write_latency_us": args.disk_write_latency_us,
+            "flush_latency_us": args.disk_flush_latency_us,
+            "jitter_us": args.disk_jitter_us,
             "torn_write_on_crash_ppm": args.torn_ppm,
             "partial_flush_on_crash_ppm": args.partial_flush_ppm,
             "io_error_ppm": args.io_error_ppm,
@@ -1175,6 +1192,10 @@ async def run_explore(args: argparse.Namespace) -> int:
         f"jobs={args.jobs}, shards={args.shards if backend == 'hotbed' else 1}, "
         f"all={args.run_all}, max_groups={args.max_failure_groups}, "
         f"minimize={args.minimize}, disk_faults={args.disk_faults}, io_error_ppm={args.io_error_ppm}, "
+        f"disk_lat_us={args.disk_read_latency_us}/{args.disk_write_latency_us}/{args.disk_flush_latency_us}"
+        f"+-{args.disk_jitter_us}, asym_part_ppm={args.asymmetric_partition_ppm}, "
+        f"clog_ppm={args.clog_ppm}, clock_step_ppm={args.clock_step_ppm}({args.max_clock_step_ms}ms), "
+        f"clock_drift_change_ppm={args.clock_drift_change_ppm}({args.max_clock_drift_ppm}ppm), "
         f"edge_pause_ppm={args.edge_pause_ppm}({args.edge_pause_mode}), "
         f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes} ==="
     )
@@ -1188,6 +1209,10 @@ async def run_explore(args: argparse.Namespace) -> int:
         c = cluster_from_spec(spec)
         disk_faults = (
             DiskFaults(
+                read_latency_us=args.disk_read_latency_us,
+                write_latency_us=args.disk_write_latency_us,
+                flush_latency_us=args.disk_flush_latency_us,
+                jitter_us=args.disk_jitter_us,
                 torn_write_on_crash_ppm=args.torn_ppm,
                 partial_flush_on_crash_ppm=args.partial_flush_ppm,
                 io_error_ppm=args.io_error_ppm,
@@ -1582,10 +1607,70 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--tick-ms", type=int, default=120)
     p.add_argument("--partition-ppm", type=int, default=45_000)
+    p.add_argument(
+        "--asymmetric-partition-ppm",
+        type=int,
+        default=25_000,
+        help="Per-tick probability (ppm) of a one-way or bridge partition (default: 25000)",
+    )
+    p.add_argument(
+        "--clog-ppm",
+        type=int,
+        default=30_000,
+        help="Per-tick probability (ppm) to clog an eligible node's network interface (default: 30000)",
+    )
     p.add_argument("--heal-ppm", type=int, default=350_000)
     p.add_argument("--pause-ppm", type=int, default=30_000)
+    p.add_argument(
+        "--clock-step-ppm",
+        type=int,
+        default=20_000,
+        help="Per-tick probability (ppm) of a forward clock jump on an eligible node (default: 20000)",
+    )
+    p.add_argument(
+        "--max-clock-step-ms",
+        type=int,
+        default=500,
+        help="Upper bound in ms for nemesis forward clock jumps (default: 500)",
+    )
+    p.add_argument(
+        "--clock-drift-change-ppm",
+        type=int,
+        default=15_000,
+        help="Per-tick probability (ppm) of changing an eligible node's dynamic clock drift (default: 15000)",
+    )
+    p.add_argument(
+        "--max-clock-drift-ppm",
+        type=int,
+        default=2_000,
+        help="Max absolute dynamic clock drift in ppm for nemesis drift changes (default: 2000)",
+    )
     p.add_argument("--crash-ppm", type=int, default=30_000)
     p.add_argument("--restart-ppm", type=int, default=450_000)
+    p.add_argument(
+        "--disk-read-latency-us",
+        type=int,
+        default=20,
+        help="Deterministic virtual read latency added per disk read in us (default: 20)",
+    )
+    p.add_argument(
+        "--disk-write-latency-us",
+        type=int,
+        default=50,
+        help="Deterministic virtual write latency added per disk write in us (default: 50)",
+    )
+    p.add_argument(
+        "--disk-flush-latency-us",
+        type=int,
+        default=200,
+        help="Deterministic virtual flush latency added per disk flush in us (default: 200)",
+    )
+    p.add_argument(
+        "--disk-jitter-us",
+        type=int,
+        default=50,
+        help="Deterministic uniform [0, jitter_us] latency jitter per disk op in us (default: 50)",
+    )
     p.add_argument("--torn-ppm", type=int, default=400_000)
     p.add_argument("--partial-flush-ppm", type=int, default=400_000)
     p.add_argument("--io-error-ppm", type=int, default=0)
