@@ -13,25 +13,28 @@ and explores it with `Cluster.explore(mode="guided")`:
   - crash-consistent `virtio-blk` disk faults (torn writes, partial flushes on crash)
   - failure recording and lineage minimization
 
-tools/falsim/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, give it
-the Falsim binary, its guest kernel and initrd, and the rootfs (flags or FALSIM_* variables), from
-the Falsim SDK's environment (--run-once runs one branch and prints its nodes' logs instead):
-
-  uv run --directory "$FALSIM_REPO/sdk/python" python -u tools/falsim/explore.py \\
-      --suite full_chaos --time-budget-s 90 --branches 500
+tools/falsim/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, either:
+  - on Hotbed's managed L0 KVM runner (no local `/dev/kvm`, no Falsim SDK required):
+      python3 -u tools/falsim/explore.py --backend hotbed --rootfs cladefs-snap://fsnap-... \\
+          --suite full_chaos --time-budget-s 90 --branches 500
+  - or locally against a Falsim binary, guest kernel, initrd and rootfs:
+      uv run --directory "$FALSIM_REPO/sdk/python" python -u tools/falsim/explore.py \\
+          --suite full_chaos --time-budget-s 90 --branches 500
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import http.client
 import json
 import os
+import struct
 import sys
 import time
+import urllib.parse
 from pathlib import Path
-
-from falsim import Cluster, DiskFaults
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "tools" / "falsim" / "guest"
@@ -94,6 +97,189 @@ def artifact(flag: str | None, env: str, what: str) -> Path:
     return path
 
 
+def resolve_backend(args: argparse.Namespace) -> str:
+    """Resolves execution backend ('hotbed' vs 'local')."""
+    choice = (args.backend or os.environ.get("FALSIM_BACKEND") or "auto").strip().lower()
+    if choice in ("hotbed", "local"):
+        return choice
+    if choice != "auto":
+        raise SystemExit(f"explore.py: invalid --backend {choice!r} (expected auto, hotbed, or local)")
+    hotbed_url = args.hotbed_url or os.environ.get("HOTBED_FALSIM_URL")
+    raw_rootfs = args.rootfs or os.environ.get("FALSIM_ROOTFS") or ""
+    if hotbed_url or raw_rootfs.startswith("cladefs-snap://") or raw_rootfs.endswith((".snapshot", ".snapshot.json")):
+        return "hotbed"
+    return "local"
+
+
+def resolve_rootfs(args: argparse.Namespace, backend: str) -> tuple[str, str | None, str]:
+    """Resolves `--rootfs` / `$FALSIM_ROOTFS` to `(root_ref, root_hash, display_name)`.
+
+    Accepts a direct `cladefs-snap://...` or `nbd+unix://...` URI, a `.snapshot` / `.snapshot.json`
+    file emitted by `build_rootfs.sh` (`ROOTFS_TARGET=hotbed`), or a local rootfs path.
+    """
+    raw = args.rootfs or os.environ.get("FALSIM_ROOTFS")
+    if not raw:
+        raise SystemExit("explore.py: no rootfs: pass --rootfs or set FALSIM_ROOTFS")
+    root_hash = args.root_hash or os.environ.get("FALSIM_ROOT_HASH") or None
+
+    if raw.startswith(("cladefs-snap://", "nbd+unix://")):
+        if backend == "local" and raw.startswith("cladefs-snap://"):
+            raise SystemExit(
+                f"explore.py: rootfs {raw} is a CladeFS snapshot ref and requires --backend hotbed"
+            )
+        return raw, root_hash, raw
+
+    path = Path(raw).expanduser()
+    if not path.exists():
+        raise SystemExit(f"explore.py: rootfs {path} does not exist")
+
+    if path.name.endswith(".snapshot.json"):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        ref = str(meta.get("root_ref") or "").strip()
+        if not ref:
+            raise SystemExit(f"explore.py: {path} has no root_ref field")
+        if not root_hash and meta.get("root_hash"):
+            root_hash = str(meta["root_hash"]).strip()
+        if backend == "local" and ref.startswith("cladefs-snap://"):
+            raise SystemExit(
+                f"explore.py: {path} references {ref} which requires --backend hotbed"
+            )
+        return ref, root_hash, f"{path.name}({ref})"
+
+    if path.suffix == ".snapshot":
+        ref = path.read_text(encoding="utf-8").strip()
+        if not ref:
+            raise SystemExit(f"explore.py: {path} is empty")
+        sibling_meta = Path(f"{path}.json")
+        if not root_hash and sibling_meta.is_file():
+            try:
+                meta = json.loads(sibling_meta.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("root_hash"):
+                    root_hash = str(meta["root_hash"]).strip()
+            except Exception as exc:
+                raise SystemExit(f"explore.py: invalid snapshot metadata {sibling_meta}: {exc}") from exc
+        if backend == "local" and ref.startswith("cladefs-snap://"):
+            raise SystemExit(
+                f"explore.py: {path} references {ref} which requires --backend hotbed"
+            )
+        return ref, root_hash, f"{path.name}({ref})"
+
+    return str(path), root_hash, path.name
+
+
+def extract_probe_sites_from_elf(path: Path) -> list[str]:
+    """Extracts unique sorted Falsim probe names (kind == 1) from an ELF64 `falsim_sites` section."""
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise SystemExit(f"explore.py: --sites-from {path} is not an ELF binary")
+    ei_class, ei_data = data[4], data[5]
+    if ei_class != 2 or ei_data not in (1, 2):
+        raise SystemExit(f"explore.py: --sites-from {path} must be a 64-bit ELF binary")
+    endian = "<" if ei_data == 1 else ">"
+    e_shoff, = struct.unpack_from(f"{endian}Q", data, 40)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}HHH", data, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shstrndx >= e_shnum:
+        return []
+
+    def section_hdr(idx: int) -> tuple[int, int, int]:
+        off = e_shoff + idx * e_shentsize
+        if off + 64 > len(data):
+            raise SystemExit(f"explore.py: truncated ELF section header in {path}")
+        sh_name, = struct.unpack_from(f"{endian}I", data, off)
+        sh_offset, sh_size = struct.unpack_from(f"{endian}QQ", data, off + 24)
+        return sh_name, sh_offset, sh_size
+
+    _, shstr_off, shstr_size = section_hdr(e_shstrndx)
+    shstr = data[shstr_off : shstr_off + shstr_size]
+
+    probes: set[str] = set()
+    for idx in range(e_shnum):
+        sh_name, sh_offset, sh_size = section_hdr(idx)
+        end = shstr.find(b"\x00", sh_name)
+        name_bytes = shstr[sh_name : end if end != -1 else len(shstr)]
+        if name_bytes != b"falsim_sites":
+            continue
+        sec = data[sh_offset : sh_offset + sh_size]
+        pos = 0
+        while pos < len(sec):
+            nul = sec.find(b"\x00", pos)
+            if nul == -1:
+                break
+            rec = sec[pos:nul]
+            pos = nul + 1
+            if len(rec) >= 2 and rec[0] == 1:
+                probes.add(rec[1:].decode("utf-8", errors="replace"))
+    return sorted(probes)
+
+
+def parse_override_artifact(raw: str | None, label: str) -> dict[str, str] | None:
+    """Parses a Hotbed ManagedArtifact override from JSON or `URL#SHA256` shorthand."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except Exception as exc:
+            raise SystemExit(f"explore.py: invalid JSON for {label}: {exc}") from exc
+        if not isinstance(obj, dict) or not str(obj.get("sha256", "")).strip():
+            raise SystemExit(f"explore.py: {label} JSON must include non-empty 'sha256'")
+        return {str(k): str(v) for k, v in obj.items() if v is not None}
+    if "#" not in text:
+        raise SystemExit(f"explore.py: {label} must be JSON or URL#SHA256 (got {raw!r})")
+    url, sha = text.rsplit("#", 1)
+    url = url.strip()
+    sha = sha.strip().lower()
+    if not url or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        raise SystemExit(f"explore.py: {label} requires a valid URL and 64-hex SHA-256 (got {raw!r})")
+    return {"url": url, "sha256": sha}
+
+
+def _node_spec(
+    name: str,
+    command: list[str],
+    *,
+    ip: str,
+    role: str,
+    root: str,
+    root_hash: str | None = None,
+    mem_mib: int | None = None,
+    disk_mib: int | None = None,
+    disk_mount: str | None = None,
+    nested_kvm: bool = False,
+    clock_skew_ms: int = 0,
+    clock_drift_ppm: int = 0,
+    files: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    node: dict[str, Any] = {
+        "name": name,
+        "ip": ip,
+        "role": role,
+        "root": root,
+        "command": list(command),
+        "env": [f"{k}={v}" for k, v in sorted((env or {}).items())],
+        "files": [{"path": p, "contents": c} for p, c in sorted((files or {}).items())],
+    }
+    if root_hash:
+        node["root_hash"] = root_hash
+    if mem_mib is not None:
+        node["mem_mib"] = mem_mib
+    if disk_mib is not None:
+        node["disk_mib"] = disk_mib
+    if disk_mount is not None:
+        node["disk_mount"] = disk_mount
+    if nested_kvm:
+        node["nested_kvm"] = True
+    if clock_skew_ms:
+        node["clock_skew_ms"] = clock_skew_ms
+    if clock_drift_ppm:
+        node["clock_drift_ppm"] = clock_drift_ppm
+    return node
+
+
 def parse_sancov_selection(raw: str) -> tuple[str, list[str] | None]:
     spec = raw.strip()
     lower = spec.lower()
@@ -119,19 +305,22 @@ def guest_script(name: str) -> str:
     return (GUEST_DIR / name).read_text()
 
 
-def rootfs_from_args(args: argparse.Namespace) -> Path:
-    """Checks the artifacts and points the SDK's Cluster at the hypervisor and its guest."""
+def configure_local_env(args: argparse.Namespace) -> None:
+    """Checks local Falsim artifacts and points the SDK's Cluster at the hypervisor and its guest."""
     falsim_bin = artifact(args.falsim_bin, "FALSIM_BIN", "Falsim binary")
     kernel = artifact(args.kernel, "FALSIM_KERNEL", "guest kernel")
     initrd = artifact(args.initrd, "FALSIM_INITRD", "guest initrd")
-    rootfs = artifact(args.rootfs, "FALSIM_ROOTFS", "rootfs image")
     os.environ["FALSIM_BIN"] = str(falsim_bin)
     os.environ["FALSIM_KERNEL"] = str(kernel)
     os.environ["FALSIM_INITRD"] = str(initrd)
-    return rootfs
 
 
-def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> Cluster:
+def build_vm_cluster_spec(
+    args: argparse.Namespace,
+    root_ref: str,
+    root_hash: str | None = None,
+    root_label: str | None = None,
+) -> dict[str, Any]:
     """One node with nested KVM, whose cladefsd serves real 2-vCPU Firecracker VMs that
     cladefs-vm-crash kills (with daemon failures enabled, board #19967). Falsim 6076b651 gives the
     fixed CPU model 43 physical address bits so Firecracker's 512 GiB DAX window fits without
@@ -143,37 +332,44 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
         raise ValueError(f"--no-buggify: {args.suite} draws its steps and its kills through BUGGIFY")
     max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else 20_000
     print(
-        f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={args.vm_steps}, "
-        f"vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
+        f"=== cladefs-explore-{args.suite} (rootfs={root_label or root_ref}, rounds={rounds}, "
+        f"steps={args.vm_steps}, vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, "
+        f"mem_mib={args.vm_host_mem_mib}) ==="
     )
-    c = Cluster(
-        f"cladefs-explore-{args.suite}",
-        mem_mib=args.vm_host_mem_mib,
-        stop_when="driver",
-        max_virtual_ms=max_virtual_ms,
-        epoch=EPOCH_NOV_2026,
-        **cluster_kwargs,
-    )
-    c.add_node(
-        "vm-host",
-        ["/bin/sh", "/tmp/vm_host.sh"],
-        ip="10.0.0.2",
-        role="driver",
-        root=str(rootfs),
-        disk_mib=args.vm_host_disk_mib,
-        disk_mount="/data",
-        nested_kvm=True,
-        files={"/tmp/vm_host.sh": guest_script("vm_host.sh")},
-        env={
-            "VM_ROUNDS": str(rounds),
-            "VM_STEPS": str(args.vm_steps),
-            "VM_VCPUS": str(args.vm_vcpus),
-        },
-    )
-    return c
+    return {
+        "name": f"cladefs-explore-{args.suite}",
+        "mem_mib": args.vm_host_mem_mib,
+        "stop_when": "driver",
+        "max_virtual_ms": max_virtual_ms,
+        "network": {},
+        "nodes": [
+            _node_spec(
+                "vm-host",
+                ["/bin/sh", "/tmp/vm_host.sh"],
+                ip="10.0.0.2",
+                role="driver",
+                root=root_ref,
+                root_hash=root_hash,
+                disk_mib=args.vm_host_disk_mib,
+                disk_mount="/data",
+                nested_kvm=True,
+                files={"/tmp/vm_host.sh": guest_script("vm_host.sh")},
+                env={
+                    "VM_ROUNDS": str(rounds),
+                    "VM_STEPS": str(args.vm_steps),
+                    "VM_VCPUS": str(args.vm_vcpus),
+                },
+            )
+        ],
+    }
 
 
-def build_vm_handover_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> Cluster:
+def build_vm_handover_cluster_spec(
+    args: argparse.Namespace,
+    root_ref: str,
+    root_hash: str | None = None,
+    root_label: str | None = None,
+) -> dict[str, Any]:
     """Two nested-KVM cladefsd hosts + S3 bucket + driver: boots real Firecracker VMs on host-a
     and host-b, hands the disk cell over across hosts via CellMove, and checks durability under
     network faults and BUGGIFY."""
@@ -185,8 +381,9 @@ def build_vm_handover_cluster(args: argparse.Namespace, rootfs: Path, **cluster_
     steps = min(args.vm_steps, 12) if args.vm_steps == 24 else args.vm_steps
     max_virtual_ms = max(args.max_virtual_ms or 0, 30_000)
     print(
-        f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={steps}, "
-        f"vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
+        f"=== cladefs-explore-{args.suite} (rootfs={root_label or root_ref}, rounds={rounds}, "
+        f"steps={steps}, vcpus={args.vm_vcpus}, max_virtual_ms={max_virtual_ms}, "
+        f"mem_mib={args.vm_host_mem_mib}) ==="
     )
     nemesis = {
         "tick_ms": max(args.tick_ms, 250),
@@ -200,31 +397,21 @@ def build_vm_handover_cluster(args: argparse.Namespace, rootfs: Path, **cluster_
     }
     tls_files = peer_tls_files()
     ca_pem = tls_files["/tmp/peer-tls/ca.crt"]
-    c = Cluster(
-        f"cladefs-explore-{args.suite}",
-        latency_us=500,
-        jitter_us=300,
-        drop_ppm=args.drop_ppm,
-        duplicate_ppm=args.duplicate_ppm,
-        mem_mib=256,
-        stop_when="driver",
-        max_virtual_ms=max_virtual_ms,
-        epoch=EPOCH_NOV_2026,
-        nemesis=nemesis,
-        **cluster_kwargs,
-    )
-    c.add_node(
-        "bucket",
-        ["/bin/sh", "/tmp/bucket.sh"],
-        ip="10.0.0.1",
-        role="service",
-        root=str(rootfs),
-        mem_mib=args.bucket_mem_mib,
-        disk_mib=args.bucket_disk_mib,
-        disk_mount="/data",
-        files={"/tmp/bucket.sh": guest_script("bucket.sh"), "/tmp/ca.pem": ca_pem},
-        env={"S3_FAULTS": "0" if args.no_s3_faults else "1", "S3_NO_SYNC": "1"},
-    )
+    nodes: list[dict[str, Any]] = [
+        _node_spec(
+            "bucket",
+            ["/bin/sh", "/tmp/bucket.sh"],
+            ip="10.0.0.1",
+            role="service",
+            root=root_ref,
+            root_hash=root_hash,
+            mem_mib=args.bucket_mem_mib,
+            disk_mib=args.bucket_disk_mib,
+            disk_mount="/data",
+            files={"/tmp/bucket.sh": guest_script("bucket.sh"), "/tmp/ca.pem": ca_pem},
+            env={"S3_FAULTS": "0" if args.no_s3_faults else "1", "S3_NO_SYNC": "1"},
+        )
+    ]
     host_script = guest_script("host_explore.sh")
     for idx, (name, ip, token) in enumerate(
         [("host-a", "10.0.0.2", "1"), ("host-b", "10.0.0.3", "1")]
@@ -232,52 +419,81 @@ def build_vm_handover_cluster(args: argparse.Namespace, rootfs: Path, **cluster_
         files = dict(tls_files)
         files["/tmp/host_explore.sh"] = host_script
         files["/tmp/ca.pem"] = ca_pem
-        c.add_node(
-            name,
-            ["/bin/sh", "/tmp/host_explore.sh"],
-            ip=ip,
-            role="service",
-            root=str(rootfs),
-            mem_mib=args.vm_host_mem_mib,
-            disk_mib=args.vm_host_disk_mib,
-            disk_mount="/data",
-            nested_kvm=True,
-            clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
-            clock_drift_ppm=args.clock_drift_ppm if idx == 1 else 0,
-            files=files,
+        nodes.append(
+            _node_spec(
+                name,
+                ["/bin/sh", "/tmp/host_explore.sh"],
+                ip=ip,
+                role="service",
+                root=root_ref,
+                root_hash=root_hash,
+                mem_mib=args.vm_host_mem_mib,
+                disk_mib=args.vm_host_disk_mib,
+                disk_mount="/data",
+                nested_kvm=True,
+                clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
+                clock_drift_ppm=args.clock_drift_ppm if idx == 1 else 0,
+                files=files,
+                env={
+                    "NODE_NAME": name,
+                    "CLADEFSD_TOKEN": token,
+                    "CLADEFSD_PEER_ADDRESS": f"{ip}:7000",
+                    "CLADEFSD_PEERS": "10.0.0.2:7000,10.0.0.3:7000",
+                    "CLADEFSD_PEER_TLS": "/tmp/peer-tls",
+                },
+            )
+        )
+    nodes.append(
+        _node_spec(
+            "driver",
+            ["/bin/sh", "/tmp/vm_handover_driver.sh"],
+            ip="10.0.0.10",
+            role="driver",
+            root=root_ref,
+            root_hash=root_hash,
+            mem_mib=128,
+            files={"/tmp/vm_handover_driver.sh": guest_script("vm_handover_driver.sh")},
             env={
-                "NODE_NAME": name,
-                "CLADEFSD_TOKEN": token,
-                "CLADEFSD_PEER_ADDRESS": f"{ip}:7000",
-                "CLADEFSD_PEERS": "10.0.0.2:7000,10.0.0.3:7000",
-                "CLADEFSD_PEER_TLS": "/tmp/peer-tls",
+                "VM_ROUNDS": str(rounds),
+                "VM_STEPS": str(steps),
+                "VM_VCPUS": str(args.vm_vcpus),
             },
         )
-    c.add_node(
-        "driver",
-        ["/bin/sh", "/tmp/vm_handover_driver.sh"],
-        ip="10.0.0.10",
-        role="driver",
-        root=str(rootfs),
-        mem_mib=128,
-        files={"/tmp/vm_handover_driver.sh": guest_script("vm_handover_driver.sh")},
-        env={
-            "VM_ROUNDS": str(rounds),
-            "VM_STEPS": str(steps),
-            "VM_VCPUS": str(args.vm_vcpus),
-        },
     )
-    return c
+    return {
+        "name": f"cladefs-explore-{args.suite}",
+        "mem_mib": 256,
+        "stop_when": "driver",
+        "max_virtual_ms": max_virtual_ms,
+        "network": {
+            "latency_us": 500,
+            "jitter_us": 300,
+            "drop_ppm": args.drop_ppm,
+            "duplicate_ppm": args.duplicate_ppm,
+        },
+        "nemesis": nemesis,
+        "nodes": nodes,
+    }
 
 
-def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> tuple[Cluster, dict]:
-    """The suite's cluster, its nodes added, and where explore() forks its branches, as arguments of
-    its. Both modes run this same cluster."""
+def build_cluster_spec(
+    args: argparse.Namespace,
+    root_ref: str,
+    root_hash: str | None = None,
+    root_label: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Declarative `ClusterSpecFile` dict for the suite and where exploration forks its branches.
+
+    Shared verbatim by both the Hotbed L0 bridge and the local Falsim SDK backend so the two paths
+    can never drift.
+    """
     if args.suite == "vm_crash":
         # cladefs-vm-crash's buggify::setup_complete().
-        return build_vm_cluster(args, rootfs, **cluster_kwargs), {"warm_until_signal": "setup_complete"}
+        return build_vm_cluster_spec(args, root_ref, root_hash, root_label), {
+            "warm_until_signal": "setup_complete"
+        }
     if args.suite == "vm_handover":
-        return build_vm_handover_cluster(args, rootfs, **cluster_kwargs), {
+        return build_vm_handover_cluster_spec(args, root_ref, root_hash, root_label), {
             "warm_until_signal": "setup_complete"
         }
 
@@ -323,22 +539,32 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     s3_faults = not args.no_s3_faults
     fast_driver = chaos_client_suite if args.fast_driver is None else args.fast_driver
     run_audit = chaos_client_suite if args.audit is None else args.audit
-    budget_ms = args.budget_ms if args.budget_ms is not None else (5000 if online_sweep else 1500 if fast_driver else 2000)
-    max_virtual_ms = args.max_virtual_ms if args.max_virtual_ms is not None else (35_000 if online_sweep else 20_000)
+    budget_ms = (
+        args.budget_ms
+        if args.budget_ms is not None
+        else (5000 if online_sweep else 1500 if fast_driver else 2000)
+    )
+    max_virtual_ms = (
+        args.max_virtual_ms if args.max_virtual_ms is not None else (35_000 if online_sweep else 20_000)
+    )
     use_setup_signal = args.warm_ms is None
-    fork_at = {"warm_until_signal": "setup_complete"} if use_setup_signal else {"warm_ms": args.warm_ms}
+    fork_at: dict[str, Any] = (
+        {"warm_until_signal": "setup_complete"} if use_setup_signal else {"warm_ms": args.warm_ms}
+    )
     workers = args.workers if args.workers is not None else 4
 
     bucket_mem_mib = args.bucket_mem_mib
     bucket_disk_mib = args.bucket_disk_mib
-    driver_mem_mib = args.driver_mem_mib if args.driver_mem_mib is not None else (
-        max(160, bucket_mem_mib + 32) if args.colocate_driver else 128
+    driver_mem_mib = (
+        args.driver_mem_mib
+        if args.driver_mem_mib is not None
+        else (max(160, bucket_mem_mib + 32) if args.colocate_driver else 128)
     )
 
     cluster_name = f"cladefs-explore-{args.suite}"
     warm_desc = "signal:setup_complete" if use_setup_signal else f"warm_ms={args.warm_ms}"
     print(
-        f"=== {cluster_name} (rootfs={rootfs.name}, ops={args.ops}, {warm_desc}, "
+        f"=== {cluster_name} (rootfs={root_label or root_ref}, ops={args.ops}, {warm_desc}, "
         f"max_virtual_ms={max_virtual_ms}, s3_faults={s3_faults}, fast_driver={fast_driver}, "
         f"colocate_driver={args.colocate_driver}, workers={workers}, budget_ms={budget_ms}, "
         f"clock_skew_ms={args.clock_skew_ms}, drop_ppm={args.drop_ppm}, "
@@ -346,19 +572,6 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
         f"disk_mib=host:{args.host_disk_mib}/bucket:{bucket_disk_mib}, audit={run_audit}) ==="
     )
 
-    c = Cluster(
-        cluster_name,
-        latency_us=500,
-        jitter_us=300,
-        drop_ppm=args.drop_ppm,
-        duplicate_ppm=args.duplicate_ppm,
-        mem_mib=256,
-        stop_when="driver",
-        max_virtual_ms=max_virtual_ms,
-        epoch=EPOCH_NOV_2026,
-        nemesis=nemesis,
-        **cluster_kwargs,
-    )
     bucket_env: dict[str, str] = {
         "S3_FAULTS": "1" if s3_faults else "0",
         # Skip per-PUT/DELETE ext4 fsyncs when the bucket VM is protected from nemesis crashes;
@@ -371,40 +584,48 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
         bucket_env["EXTRA_BUCKETS"] = "cladefs-extra"
     if bucket_agent:
         bucket_env["BUCKET_AGENT"] = "1"
+
+    nodes: list[dict[str, Any]] = []
     if two_bucket_nodes:
         bucket_env["REMOTE_BUCKET_SPEC"] = "cladefs-b@10.0.0.4:9000"
         bucket_env["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
         bucket_env["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"
-        c.add_node(
-            "bucket-b",
-            ["/bin/sh", "/tmp/bucket.sh"],
-            ip="10.0.0.4",
-            role="service",
-            root=str(rootfs),
-            mem_mib=bucket_mem_mib,
-            disk_mib=bucket_disk_mib,
-            disk_mount="/data",
-            files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
-            env={
-                "BUCKET_IP": "10.0.0.4",
-                "BUCKET_NAME": "cladefs-b",
-                "BUCKET_ROLE": "secondary",
-                "S3_FAULTS": bucket_env["S3_FAULTS"],
-                "S3_NO_SYNC": bucket_env["S3_NO_SYNC"],
-            },
+        nodes.append(
+            _node_spec(
+                "bucket-b",
+                ["/bin/sh", "/tmp/bucket.sh"],
+                ip="10.0.0.4",
+                role="service",
+                root=root_ref,
+                root_hash=root_hash,
+                mem_mib=bucket_mem_mib,
+                disk_mib=bucket_disk_mib,
+                disk_mount="/data",
+                files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
+                env={
+                    "BUCKET_IP": "10.0.0.4",
+                    "BUCKET_NAME": "cladefs-b",
+                    "BUCKET_ROLE": "secondary",
+                    "S3_FAULTS": bucket_env["S3_FAULTS"],
+                    "S3_NO_SYNC": bucket_env["S3_NO_SYNC"],
+                },
+            )
         )
     if not args.colocate_driver:
-        c.add_node(
-            "bucket",
-            ["/bin/sh", "/tmp/bucket.sh"],
-            ip="10.0.0.1",
-            role="service",
-            root=str(rootfs),
-            mem_mib=bucket_mem_mib,
-            disk_mib=bucket_disk_mib,
-            disk_mount="/data",
-            files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
-            env=bucket_env,
+        nodes.append(
+            _node_spec(
+                "bucket",
+                ["/bin/sh", "/tmp/bucket.sh"],
+                ip="10.0.0.1",
+                role="service",
+                root=root_ref,
+                root_hash=root_hash,
+                mem_mib=bucket_mem_mib,
+                disk_mib=bucket_disk_mib,
+                disk_mount="/data",
+                files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
+                env=bucket_env,
+            )
         )
     pressure = args.pressure or args.suite == "pressure_reclaim_gc"
     for idx, (name, ip, token) in enumerate(
@@ -449,19 +670,22 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             env_map["CLADEFS_MASTER_KEY_INIT"] = (
                 "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             )
-        c.add_node(
-            name,
-            ["/bin/sh", "/tmp/host_explore.sh"],
-            ip=ip,
-            role="service",
-            root=str(rootfs),
-            mem_mib=args.host_mem_mib,
-            disk_mib=args.host_disk_mib,
-            disk_mount="/data",
-            clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
-            clock_drift_ppm=args.clock_drift_ppm if idx == 1 else 0,
-            files=files,
-            env=env_map,
+        nodes.append(
+            _node_spec(
+                name,
+                ["/bin/sh", "/tmp/host_explore.sh"],
+                ip=ip,
+                role="service",
+                root=root_ref,
+                root_hash=root_hash,
+                mem_mib=args.host_mem_mib,
+                disk_mib=args.host_disk_mib,
+                disk_mount="/data",
+                clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
+                clock_drift_ppm=args.clock_drift_ppm if idx == 1 else 0,
+                files=files,
+                env=env_map,
+            )
         )
     driver_env = {
         "CHAOS_OPS": str(args.ops),
@@ -480,35 +704,366 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     if args.colocate_driver:
         colocated_env = dict(bucket_env)
         colocated_env.update(driver_env)
-        c.add_node(
-            "driver",
-            ["/bin/sh", "/tmp/colocated_bucket_driver.sh"],
-            ip="10.0.0.1",
-            role="driver",
-            root=str(rootfs),
-            mem_mib=driver_mem_mib,
-            disk_mib=bucket_disk_mib,
-            disk_mount="/data",
-            files={
-                "/tmp/bucket.sh": bucket_script,
-                "/tmp/driver_explore.sh": driver_script,
-                "/tmp/colocated_bucket_driver.sh": guest_script("colocated_bucket_driver.sh"),
-                "/tmp/ca.pem": ca_pem,
-            },
-            env=colocated_env,
+        nodes.append(
+            _node_spec(
+                "driver",
+                ["/bin/sh", "/tmp/colocated_bucket_driver.sh"],
+                ip="10.0.0.1",
+                role="driver",
+                root=root_ref,
+                root_hash=root_hash,
+                mem_mib=driver_mem_mib,
+                disk_mib=bucket_disk_mib,
+                disk_mount="/data",
+                files={
+                    "/tmp/bucket.sh": bucket_script,
+                    "/tmp/driver_explore.sh": driver_script,
+                    "/tmp/colocated_bucket_driver.sh": guest_script("colocated_bucket_driver.sh"),
+                    "/tmp/ca.pem": ca_pem,
+                },
+                env=colocated_env,
+            )
         )
     else:
-        c.add_node(
-            "driver",
-            ["/bin/sh", "/tmp/driver_explore.sh"],
-            ip="10.0.0.10",
-            role="driver",
-            root=str(rootfs),
-            mem_mib=driver_mem_mib,
-            files={"/tmp/driver_explore.sh": driver_script, "/tmp/ca.pem": ca_pem},
-            env=driver_env,
+        nodes.append(
+            _node_spec(
+                "driver",
+                ["/bin/sh", "/tmp/driver_explore.sh"],
+                ip="10.0.0.10",
+                role="driver",
+                root=root_ref,
+                root_hash=root_hash,
+                mem_mib=driver_mem_mib,
+                files={"/tmp/driver_explore.sh": driver_script, "/tmp/ca.pem": ca_pem},
+                env=driver_env,
+            )
         )
-    return c, fork_at
+    spec: dict[str, Any] = {
+        "name": cluster_name,
+        "mem_mib": 256,
+        "stop_when": "driver",
+        "max_virtual_ms": max_virtual_ms,
+        "network": {
+            "latency_us": 500,
+            "jitter_us": 300,
+            "drop_ppm": args.drop_ppm,
+            "duplicate_ppm": args.duplicate_ppm,
+        },
+        "nemesis": nemesis,
+        "nodes": nodes,
+    }
+    return spec, fork_at
+
+
+def cluster_from_spec(spec: dict[str, Any], **cluster_kwargs: Any) -> Any:
+    """Instantiates a local Falsim SDK `Cluster` from a declarative `ClusterSpecFile` dict."""
+    from falsim import Cluster
+
+    net = spec.get("network") or {}
+    kwargs: dict[str, Any] = {
+        "mem_mib": spec.get("mem_mib", 256),
+        "stop_when": spec.get("stop_when", "driver"),
+        "max_virtual_ms": spec.get("max_virtual_ms"),
+        "epoch": EPOCH_NOV_2026,
+    }
+    for net_key in ("latency_us", "jitter_us", "drop_ppm", "duplicate_ppm"):
+        if net_key in net and net[net_key] is not None:
+            kwargs[net_key] = net[net_key]
+    if spec.get("nemesis") is not None:
+        kwargs["nemesis"] = spec["nemesis"]
+    kwargs.update(cluster_kwargs)
+
+    c = Cluster(spec["name"], **kwargs)
+    for node in spec["nodes"]:
+        env_dict = {}
+        for item in node.get("env", []):
+            k, _, v = item.partition("=")
+            env_dict[k] = v
+        files_dict = {f["path"]: f["contents"] for f in node.get("files", [])}
+        node_kwargs: dict[str, Any] = {
+            "ip": node.get("ip"),
+            "role": node.get("role", "service"),
+            "root": node["root"],
+            "files": files_dict,
+            "env": env_dict,
+        }
+        for opt_key in ("mem_mib", "disk_mib", "disk_mount", "nested_kvm", "clock_skew_ms", "clock_drift_ppm"):
+            if opt_key in node and node[opt_key] is not None:
+                node_kwargs[opt_key] = node[opt_key]
+        c.add_node(node["name"], node["command"], **node_kwargs)
+    return c
+
+
+def build_explore_options(
+    args: argparse.Namespace,
+    fork_at: dict[str, Any],
+    sancov_filter: str,
+    sancov_nodes: list[str] | None,
+) -> dict[str, Any]:
+    """Builds the `options` JSON object for Hotbed's `POST $HOTBED_FALSIM_URL/explore`."""
+    opts: dict[str, Any] = {
+        "mode": args.mode,
+        "branches": args.branches,
+        "sample_ms": args.sample_ms,
+        "edge_buckets": args.edge_buckets,
+        "sancov": sancov_filter,
+        "seed": args.seed,
+        "jobs": args.jobs,
+        "epoch": EPOCH_NOV_2026,
+        "nemesis_enabled": not args.no_nemesis,
+        "buggify": not args.no_buggify,
+        "all": args.run_all,
+        "strict_properties": args.strict_properties,
+        "edge_pause_ppm": args.edge_pause_ppm,
+        "edge_pause_mode": args.edge_pause_mode,
+        "record_failure": True,
+        "record_max_groups": args.record_max_groups,
+        "minimize": args.minimize,
+    }
+    opts.update(fork_at)
+    if args.time_budget_s:
+        opts["time_budget_ms"] = args.time_budget_s * 1000
+    if sancov_nodes:
+        opts["sancov_nodes"] = sancov_nodes
+    if args.disk_faults:
+        opts["disk_faults"] = {
+            "torn_write_on_crash_ppm": args.torn_ppm,
+            "partial_flush_on_crash_ppm": args.partial_flush_ppm,
+            "io_error_ppm": args.io_error_ppm,
+        }
+    if args.run_all:
+        opts["max_failure_groups"] = args.max_failure_groups
+    if args.minimize:
+        opts["minimize_max_trials"] = args.minimize_max_trials
+        opts["minimize_budget_ms"] = args.minimize_budget_ms
+    if args.wall_timeout_s:
+        opts["wall_timeout_ms"] = args.wall_timeout_s * 1000
+    return opts
+
+
+def _build_override_payload(args: argparse.Namespace) -> dict[str, Any] | None:
+    falsim_ov = parse_override_artifact(
+        args.override_falsim or os.environ.get("FALSIM_OVERRIDE_FALSIM"), "--override-falsim"
+    )
+    kernel_ov = parse_override_artifact(
+        args.override_kernel or os.environ.get("FALSIM_OVERRIDE_KERNEL"), "--override-kernel"
+    )
+    initrd_ov = parse_override_artifact(
+        args.override_initrd or os.environ.get("FALSIM_OVERRIDE_INITRD"), "--override-initrd"
+    )
+    ov: dict[str, Any] = {}
+    if falsim_ov:
+        ov["falsim"] = falsim_ov
+    if kernel_ov:
+        ov["kernel"] = kernel_ov
+    if initrd_ov:
+        ov["initrd"] = initrd_ov
+    return ov or None
+
+
+def _open_http(url: str, timeout_s: float | None) -> tuple[http.client.HTTPConnection, str]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RuntimeError(f"invalid URL: {url!r}")
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            parsed.hostname, parsed.port or 443, timeout=timeout_s
+        )
+    else:
+        conn = http.client.HTTPConnection(
+            parsed.hostname, parsed.port or 80, timeout=timeout_s
+        )
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return conn, path
+
+
+def _emit_hotbed_progress(status: str, percent: int | None = None) -> None:
+    url = os.environ.get("HOTBED_PROGRESS_URL")
+    if not url:
+        return
+    body_obj: dict[str, Any] = {"status": status}
+    if percent is not None:
+        body_obj["percent"] = max(0, min(100, int(percent)))
+    body = json.dumps(body_obj).encode("utf-8")
+    try:
+        conn, path = _open_http(url, timeout_s=2.0)
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            )
+            conn.getresponse().read()
+        finally:
+            conn.close()
+    except Exception:
+        # Progress updates are purely advisory; never fail exploration if telemetry drops.
+        pass
+
+
+def _download_bridge_artifact(bridge_url: str, run_id: str, name: str, dest: Path, timeout_s: int = 300) -> None:
+    url = f"{bridge_url.rstrip('/')}/runs/{urllib.parse.quote(run_id, safe='')}/artifacts/{urllib.parse.quote(name, safe='')}"
+    conn, path = _open_http(url, timeout_s=timeout_s)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        data = resp.read()
+        if resp.status < 200 or resp.status >= 300:
+            raise RuntimeError(
+                f"download artifact {name} for run {run_id} failed (HTTP {resp.status}): "
+                f"{data.decode('utf-8', errors='replace').strip()}"
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    finally:
+        conn.close()
+
+
+def _stream_hotbed_bridge(
+    bridge_url: str,
+    endpoint: str,
+    payload: dict[str, Any],
+    suite: str,
+    budget_s: int | None,
+) -> tuple[str, dict[str, Any], dict[str, str]]:
+    """POSTs to `$HOTBED_FALSIM_URL/{explore|run}` and streams NDJSON until `result` or `error`."""
+    url = f"{bridge_url.rstrip('/')}/{endpoint.lstrip('/')}"
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    conn, path = _open_http(url, timeout_s=None)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            },
+        )
+        resp = conn.getresponse()
+        if resp.status < 200 or resp.status >= 300:
+            err_body = resp.read().decode("utf-8", errors="replace").strip()
+            try:
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict) and err_json.get("error"):
+                    err_body = str(err_json["error"])
+            except Exception:
+                pass
+            raise RuntimeError(f"Hotbed Falsim /{endpoint} failed (HTTP {resp.status}): {err_body}")
+
+        run_id = ""
+        last_log_t = 0.0
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            event = json.loads(line)
+            ev_type = event.get("type")
+            if ev_type == "started":
+                run_id = str(event.get("run_id") or "")
+                shards = event.get("shards") or []
+                placement = ", ".join(
+                    f"shard#{s.get('shard', 0)}@{s.get('node', '?')}" for s in shards
+                )
+                print(
+                    f"=== Hotbed L0 run {run_id} started ({placement or 'scheduled'}) ===",
+                    flush=True,
+                )
+                _emit_hotbed_progress(f"falsim {suite}: started ({run_id})", 0)
+            elif ev_type == "progress":
+                now = time.monotonic()
+                branches = event.get("branches", 0)
+                passed = event.get("passed", 0)
+                failed = event.get("failed", 0)
+                bps = float(event.get("branches_per_sec", 0.0) or 0.0)
+                features = event.get("features", 0)
+                elapsed_ms = int(event.get("elapsed_ms", 0) or 0)
+                status_text = event.get("status") or "running"
+                if now - last_log_t >= 10.0:
+                    last_log_t = now
+                    print(
+                        f"  [L0 {run_id}] branches={branches} passed={passed} failed={failed} "
+                        f"bps={bps:.2f} features={features} elapsed={elapsed_ms/1000:.1f}s ({status_text})",
+                        flush=True,
+                    )
+                    pct = None
+                    if budget_s and budget_s > 0:
+                        pct = min(99, int((elapsed_ms / (budget_s * 1000)) * 100))
+                    _emit_hotbed_progress(
+                        f"falsim {suite}: {branches} branches ({bps:.1f}/s, {features} feat)",
+                        pct,
+                    )
+            elif ev_type == "result":
+                res_run_id = str(event.get("run_id") or run_id)
+                report = event.get("report")
+                if not isinstance(report, dict):
+                    raise RuntimeError(f"Hotbed Falsim /{endpoint} returned non-object report: {report!r}")
+                artifacts = {str(k): str(v) for k, v in (event.get("artifacts") or {}).items()}
+                _emit_hotbed_progress(f"falsim {suite}: completed ({res_run_id})", 100)
+                return res_run_id, report, artifacts
+            elif ev_type == "error":
+                err_run_id = str(event.get("run_id") or run_id)
+                code = event.get("code") or "failed"
+                msg = event.get("message") or "unknown error"
+                raise RuntimeError(f"Hotbed L0 run {err_run_id} {code}: {msg}")
+
+        raise RuntimeError(f"Hotbed Falsim /{endpoint} stream ended before delivering a result (run_id={run_id})")
+    finally:
+        conn.close()
+
+
+def run_hotbed_explore(
+    args: argparse.Namespace,
+    spec: dict[str, Any],
+    fork_at: dict[str, Any],
+    sancov_filter: str,
+    sancov_nodes: list[str] | None,
+) -> dict[str, Any]:
+    bridge_url = args.hotbed_url or os.environ.get("HOTBED_FALSIM_URL")
+    if not bridge_url:
+        raise SystemExit("explore.py: --backend hotbed requires --hotbed-url or HOTBED_FALSIM_URL")
+
+    known_probes: set[str] = set(args.known_probe or [])
+    for site_path in args.sites_from or []:
+        known_probes.update(extract_probe_sites_from_elf(Path(site_path).expanduser()))
+
+    options = build_explore_options(args, fork_at, sancov_filter, sancov_nodes)
+    payload: dict[str, Any] = {
+        "spec": spec,
+        "options": options,
+        "known_probes": sorted(known_probes),
+        "shards": max(1, int(args.shards)),
+        "arch": args.arch,
+        "want_report_html": bool(args.report_html),
+        "want_repro": bool(args.repro_out),
+    }
+    if args.node:
+        payload["node"] = args.node
+    override = _build_override_payload(args)
+    if override:
+        payload["override"] = override
+
+    run_id, report, artifacts = _stream_hotbed_bridge(
+        bridge_url,
+        "explore",
+        payload,
+        suite=args.suite,
+        budget_s=args.time_budget_s,
+    )
+    if args.report_html and "report.html" in artifacts:
+        _download_bridge_artifact(bridge_url, run_id, "report.html", Path(args.report_html).expanduser())
+    if args.repro_out and "repro.json" in artifacts:
+        repro_dest = Path(args.repro_out).expanduser()
+        if repro_dest.is_dir():
+            repro_dest = repro_dest / "repro.json"
+        _download_bridge_artifact(bridge_url, run_id, "repro.json", repro_dest)
+    return report
 
 
 def only_ran_out_of_virtual_time(outcome: dict) -> bool:
@@ -569,55 +1124,66 @@ def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
 
 
 async def run_explore(args: argparse.Namespace) -> int:
+    backend = resolve_backend(args)
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
-    c, fork_at = build_cluster(args, rootfs_from_args(args))
-    disk_faults = (
-        DiskFaults(
-            torn_write_on_crash_ppm=args.torn_ppm,
-            partial_flush_on_crash_ppm=args.partial_flush_ppm,
-            io_error_ppm=args.io_error_ppm,
-        )
-        if args.disk_faults
-        else None
-    )
+    root_ref, root_hash, root_label = resolve_rootfs(args, backend)
+    spec, fork_at = build_cluster_spec(args, root_ref, root_hash=root_hash, root_label=root_label)
     print(
-        f"=== {args.mode} exploration: branches={args.branches}, budget={args.time_budget_s}s, "
-        f"jobs={args.jobs}, all={args.run_all}, max_groups={args.max_failure_groups}, "
+        f"=== {args.mode} exploration ({backend}): branches={args.branches}, budget={args.time_budget_s}s, "
+        f"jobs={args.jobs}, shards={args.shards if backend == 'hotbed' else 1}, "
+        f"all={args.run_all}, max_groups={args.max_failure_groups}, "
         f"minimize={args.minimize}, disk_faults={args.disk_faults}, io_error_ppm={args.io_error_ppm}, "
         f"edge_pause_ppm={args.edge_pause_ppm}({args.edge_pause_mode}), "
         f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes} ==="
     )
-    sites_from = [str(Path(p).expanduser()) for p in args.sites_from] if args.sites_from else None
-    async with c:
-        report = await c.explore(
-            mode=args.mode,
-            branches=args.branches,
-            time_budget_ms=args.time_budget_s * 1000 if args.time_budget_s else None,
-            sample_ms=args.sample_ms,
-            **fork_at,
-            seed=args.seed,
-            jobs=args.jobs,
-            nemesis=not args.no_nemesis,
-            buggify=not args.no_buggify,
-            disk_faults=disk_faults,
-            all=args.run_all,
-            max_failure_groups=args.max_failure_groups if args.run_all else None,
-            strict_properties=args.strict_properties,
-            edge_pause_ppm=args.edge_pause_ppm,
-            edge_pause_mode=args.edge_pause_mode,
-            record_failure=True,
-            record_max_groups=args.record_max_groups,
-            minimize=args.minimize,
-            minimize_max_trials=args.minimize_max_trials if args.minimize else None,
-            minimize_budget_ms=args.minimize_budget_ms if args.minimize else None,
-            repro_out=args.repro_out,
-            report_html=args.report_html,
-            wall_timeout_ms=args.wall_timeout_s * 1000 if args.wall_timeout_s else None,
-            sites_from=sites_from,
-            edge_buckets=args.edge_buckets,
-            sancov=sancov_filter,
-            sancov_nodes=sancov_nodes,
+
+    if backend == "hotbed":
+        report = run_hotbed_explore(args, spec, fork_at, sancov_filter, sancov_nodes)
+    else:
+        from falsim import DiskFaults
+
+        configure_local_env(args)
+        c = cluster_from_spec(spec)
+        disk_faults = (
+            DiskFaults(
+                torn_write_on_crash_ppm=args.torn_ppm,
+                partial_flush_on_crash_ppm=args.partial_flush_ppm,
+                io_error_ppm=args.io_error_ppm,
+            )
+            if args.disk_faults
+            else None
         )
+        sites_from = [str(Path(p).expanduser()) for p in args.sites_from] if args.sites_from else None
+        async with c:
+            report = await c.explore(
+                mode=args.mode,
+                branches=args.branches,
+                time_budget_ms=args.time_budget_s * 1000 if args.time_budget_s else None,
+                sample_ms=args.sample_ms,
+                **fork_at,
+                seed=args.seed,
+                jobs=args.jobs,
+                nemesis=not args.no_nemesis,
+                buggify=not args.no_buggify,
+                disk_faults=disk_faults,
+                all=args.run_all,
+                max_failure_groups=args.max_failure_groups if args.run_all else None,
+                strict_properties=args.strict_properties,
+                edge_pause_ppm=args.edge_pause_ppm,
+                edge_pause_mode=args.edge_pause_mode,
+                record_failure=True,
+                record_max_groups=args.record_max_groups,
+                minimize=args.minimize,
+                minimize_max_trials=args.minimize_max_trials if args.minimize else None,
+                minimize_budget_ms=args.minimize_budget_ms if args.minimize else None,
+                repro_out=args.repro_out,
+                report_html=args.report_html,
+                wall_timeout_ms=args.wall_timeout_s * 1000 if args.wall_timeout_s else None,
+                sites_from=sites_from,
+                edge_buckets=args.edge_buckets,
+                sancov=sancov_filter,
+                sancov_nodes=sancov_nodes,
+            )
 
     outcomes = report.get("outcomes", [])
     failures = [o for o in outcomes if not o.get("passed", True)]
@@ -635,6 +1201,8 @@ async def run_explore(args: argparse.Namespace) -> int:
     print(f"\n=== Report saved to {out_path} ===")
 
     corpus = report.get("corpus", [])
+    properties_failed = bool(report.get("properties_failed"))
+    unmet_properties = report.get("unmet_properties") or []
     summary = {
         "name": report.get("name"),
         "mode": report.get("mode"),
@@ -647,6 +1215,8 @@ async def run_explore(args: argparse.Namespace) -> int:
         "failed": report.get("failed"),
         "real_failures_count": len(real_failures),
         "timeout_failures_count": len(timeout_failures),
+        "properties_failed": properties_failed,
+        "unmet_properties": unmet_properties,
         "max_depth": max((o.get("depth", 0) for o in outcomes), default=0),
         "elapsed_ms": report.get("elapsed_ms"),
         "branches_per_sec": round(report.get("branches_per_sec", 0.0), 2),
@@ -675,7 +1245,13 @@ async def run_explore(args: argparse.Namespace) -> int:
     unexplored = why_unexplored(report, args.suite, buggify=not args.no_buggify)
     for reason in unexplored:
         print(f"explore.py: {args.suite} did not explore cladefs: {reason}", file=sys.stderr)
-    if real_failures or unexplored or (args.fail_on_timeout and timeout_failures):
+    if properties_failed:
+        print(
+            f"explore.py: {args.suite} failed strict properties"
+            + (f": {', '.join(str(p) for p in unmet_properties)}" if unmet_properties else ""),
+            file=sys.stderr,
+        )
+    if real_failures or unexplored or properties_failed or (args.fail_on_timeout and timeout_failures):
         return 1
     return 0
 
@@ -710,12 +1286,51 @@ def node_names(args: argparse.Namespace) -> list[str]:
 
 
 async def run_once(args: argparse.Namespace) -> int:
-    """One branch, no exploration: steps it a virtual second at a time, saying what each cost in
-    wall time, then prints every node's console and log files. For when a suite explores nothing
-    or a branch's failure needs its nodes' side of the story."""
-    c, _ = build_cluster(
-        args,
-        rootfs_from_args(args),
+    """One branch, no exploration: runs a single deterministic branch and reports its outcome.
+
+    In `local` mode, steps virtual seconds interactively and dumps every node's console and log
+    files; in `hotbed` mode, submits the spec to `$HOTBED_FALSIM_URL/run`.
+    """
+    backend = resolve_backend(args)
+    root_ref, root_hash, root_label = resolve_rootfs(args, backend)
+    spec, _ = build_cluster_spec(args, root_ref, root_hash=root_hash, root_label=root_label)
+    if backend == "hotbed":
+        bridge_url = args.hotbed_url or os.environ.get("HOTBED_FALSIM_URL")
+        if not bridge_url:
+            raise SystemExit("explore.py: --backend hotbed requires --hotbed-url or HOTBED_FALSIM_URL")
+        options: dict[str, Any] = {
+            "seed": args.seed,
+            "epoch": EPOCH_NOV_2026,
+            "nemesis_enabled": not args.no_nemesis,
+            "buggify": not args.no_buggify,
+        }
+        if spec.get("max_virtual_ms"):
+            options["max_virtual_ms"] = spec["max_virtual_ms"]
+        if args.wall_timeout_s:
+            options["wall_timeout_ms"] = args.wall_timeout_s * 1000
+        payload: dict[str, Any] = {
+            "spec": spec,
+            "options": options,
+            "arch": args.arch,
+        }
+        if args.node:
+            payload["node"] = args.node
+        override = _build_override_payload(args)
+        if override:
+            payload["override"] = override
+        _, result, _ = _stream_hotbed_bridge(
+            bridge_url, "run", payload, suite=args.suite, budget_s=args.wall_timeout_s
+        )
+        print(json.dumps(result, indent=2))
+        verdict = result.get("verdict")
+        if not (isinstance(verdict, dict) and verdict.get("state") == "passed"):
+            print(f"explore.py: Hotbed run-once did not pass (verdict={verdict!r})", file=sys.stderr)
+            return 1
+        return 0
+
+    configure_local_env(args)
+    c = cluster_from_spec(
+        spec,
         seed=args.seed,
         nemesis_enabled=not args.no_nemesis,
         buggify=not args.no_buggify,
@@ -757,13 +1372,70 @@ async def run_once(args: argparse.Namespace) -> int:
     return 0
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--suite", choices=sorted(CHAOS_CLIENT_SUITES | VM_SUITES) + list(ORACLE_SUITES), default="full_chaos")
-    p.add_argument("--falsim-bin", default=None, help="Falsim binary (default: $FALSIM_BIN)")
-    p.add_argument("--kernel", default=None, help="Falsim guest kernel (default: $FALSIM_KERNEL)")
-    p.add_argument("--initrd", default=None, help="Falsim guest initrd (default: $FALSIM_INITRD)")
-    p.add_argument("--rootfs", default=None, help="cladefs EROFS rootfs (default: $FALSIM_ROOTFS)")
+    p.add_argument(
+        "--backend",
+        choices=["auto", "hotbed", "local"],
+        default=os.environ.get("FALSIM_BACKEND", "auto"),
+        help="Execution backend: 'hotbed' L0 bridge, 'local' KVM, or 'auto' (default: $FALSIM_BACKEND or auto)",
+    )
+    p.add_argument(
+        "--hotbed-url",
+        default=None,
+        help="Hotbed in-VM Falsim bridge base URL (default: $HOTBED_FALSIM_URL)",
+    )
+    p.add_argument(
+        "--shards",
+        type=int,
+        default=int(os.environ.get("EXPLORE_SHARDS", "1")),
+        help="Number of L0 Hotbed shards for --backend hotbed (default: $EXPLORE_SHARDS or 1)",
+    )
+    p.add_argument(
+        "--node",
+        default=os.environ.get("EXPLORE_NODE") or None,
+        help="Optional target Hotbed L0 worker hostname (default: $EXPLORE_NODE)",
+    )
+    p.add_argument(
+        "--arch",
+        default="amd64",
+        help="Target Hotbed L0 architecture (default: amd64)",
+    )
+    p.add_argument(
+        "--override-falsim",
+        default=None,
+        help="Hotbed L0 falsim binary override (URL#SHA256 or ManagedArtifact JSON)",
+    )
+    p.add_argument(
+        "--override-kernel",
+        default=None,
+        help="Hotbed L0 guest kernel override (URL#SHA256 or ManagedArtifact JSON)",
+    )
+    p.add_argument(
+        "--override-initrd",
+        default=None,
+        help="Hotbed L0 guest initrd override (URL#SHA256 or ManagedArtifact JSON)",
+    )
+    p.add_argument(
+        "--known-probe",
+        action="append",
+        default=[],
+        help="Explicit known probe name to report in unreached_probes (repeatable)",
+    )
+    p.add_argument("--falsim-bin", default=None, help="Falsim binary (local mode; default: $FALSIM_BIN)")
+    p.add_argument("--kernel", default=None, help="Falsim guest kernel (local mode; default: $FALSIM_KERNEL)")
+    p.add_argument("--initrd", default=None, help="Falsim guest initrd (local mode; default: $FALSIM_INITRD)")
+    p.add_argument(
+        "--rootfs",
+        default=None,
+        help="cladefs rootfs (.erofs/.ext4 path, .snapshot/.snapshot.json file, or cladefs-snap:// URI; default: $FALSIM_ROOTFS)",
+    )
+    p.add_argument(
+        "--root-hash",
+        default=None,
+        help="Optional immutable rootfs identity hash (default: $FALSIM_ROOT_HASH or sibling .snapshot.json)",
+    )
     p.add_argument(
         "--report-out",
         default=None,
@@ -895,7 +1567,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--max-failure-groups", type=int, default=8)
     p.add_argument("--record-max-groups", type=int, default=4)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main() -> None:

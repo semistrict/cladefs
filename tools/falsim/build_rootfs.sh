@@ -3,21 +3,31 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Builds the EROFS rootfs Falsim exploration's guests boot (tools/falsim/explore.py): what
+# Builds the rootfs Falsim exploration's guests boot (tools/falsim/explore.py): what
 # //:falsim_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
 # (--config=falsim-x86_64; --config=falsim-sancov-x86_64 with SANCOV=1), a static busybox, and
 # e2fsprogs with its shared libraries. With VM=1, also a second image, which adds
 # cladefs's Firecracker, its guest kernel and an initramfs, for the suites whose nodes run real VMs.
 # Linux x86_64 only; run_kvm_explore.sh runs it.
 #
+# Output targets (ROOTFS_TARGET):
+#   hotbed  Incrementally syncs the staged rootfs into a dedicated CladeFS ext4 cell via Hotbed's
+#           in-VM bridge ($HOTBED_FALSIM_URL/rootfs/{plan,commit}), uploading only changed files
+#           and writing `cladefs-rootfs-*.snapshot` (+ `.snapshot.json`). Zero `.erofs` repacking.
+#   erofs   Packs a standalone LZ4HC `.erofs` image locally via `mkfs.erofs` (used on GitHub
+#           Actions and local KVM machines outside Hotbed).
+#   auto    Uses `hotbed` when `$HOTBED_FALSIM_URL` is non-empty, else `erofs` (default).
+#
 # Environment:
-#   VM             1 for the second image too, cladefs-rootfs-vm-x86_64.erofs (default 0)
-#   SANCOV         1 for LLVM SanCov edge counters on top of the probes (default 0)
-#   FALSIM_INITRD  Falsim's guest initrd, whose static busybox the rootfs takes when it has one
-#                  (default: busybox-static from apt)
-#   OUT_DIR        where the image goes (default <repo>/target/falsim-artifacts)
-#   CACHE_DIR      where the collected fs tools are kept between runs (default /work/.hotbed when
-#                  writable, else <repo>/target/falsim-cache)
+#   ROOTFS_TARGET    auto | hotbed | erofs (default auto)
+#   ROOTFS_SIZE_MIB  CladeFS ext4 cell size in MiB for `hotbed` target (default 512)
+#   VM               1 for the second image too (default 0)
+#   SANCOV           1 for LLVM SanCov edge counters on top of the probes (default 0)
+#   FALSIM_INITRD    Falsim's guest initrd, whose static busybox the rootfs takes when it has one
+#                    (default: busybox-static from apt)
+#   OUT_DIR          where images or snapshot refs go (default <repo>/target/falsim-artifacts)
+#   CACHE_DIR        where collected fs tools and stripped binaries are kept between runs
+#                    (default /work/.hotbed when writable, else <repo>/target/falsim-cache)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -32,6 +42,28 @@ fi
 SANCOV="${SANCOV:-0}"
 VM="${VM:-0}"
 FALSIM_INITRD="${FALSIM_INITRD:-}"
+ROOTFS_TARGET="${ROOTFS_TARGET:-auto}"
+ROOTFS_SIZE_MIB="${ROOTFS_SIZE_MIB:-512}"
+if [ "$ROOTFS_TARGET" = "auto" ]; then
+    if [ -n "${HOTBED_FALSIM_URL:-}" ]; then
+        ROOTFS_TARGET=hotbed
+    else
+        ROOTFS_TARGET=erofs
+    fi
+fi
+case "$ROOTFS_TARGET" in
+    hotbed)
+        if [ -z "${HOTBED_FALSIM_URL:-}" ]; then
+            echo "error: ROOTFS_TARGET=hotbed requires HOTBED_FALSIM_URL to be set" >&2
+            exit 1
+        fi
+        ;;
+    erofs) ;;
+    *)
+        echo "error: invalid ROOTFS_TARGET=$ROOTFS_TARGET (expected auto, hotbed, or erofs)" >&2
+        exit 1
+        ;;
+esac
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/falsim-artifacts}"
 if [ -z "${CACHE_DIR:-}" ]; then
     if mkdir -p /work/.hotbed 2>/dev/null && [ -w /work/.hotbed ]; then
@@ -42,15 +74,30 @@ if [ -z "${CACHE_DIR:-}" ]; then
 fi
 if [ "$SANCOV" = "1" ]; then
     BAZEL_CFG=falsim-sancov-x86_64
+    BASE_VARIANT=sancov-x86_64
+    VM_VARIANT=sancov-vm-x86_64
     EROFS="$OUT_DIR/cladefs-rootfs-sancov-x86_64.erofs"
     VM_EROFS="$OUT_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
+    SNAP_REF="$OUT_DIR/cladefs-rootfs-sancov-x86_64.snapshot"
+    VM_SNAP_REF="$OUT_DIR/cladefs-rootfs-vm-sancov-x86_64.snapshot"
 else
     BAZEL_CFG=falsim-x86_64
+    BASE_VARIANT=falsim-x86_64
+    VM_VARIANT=falsim-vm-x86_64
     EROFS="$OUT_DIR/cladefs-rootfs-falsim-x86_64.erofs"
     VM_EROFS="$OUT_DIR/cladefs-rootfs-vm-x86_64.erofs"
+    SNAP_REF="$OUT_DIR/cladefs-rootfs-falsim-x86_64.snapshot"
+    VM_SNAP_REF="$OUT_DIR/cladefs-rootfs-vm-x86_64.snapshot"
 fi
-STAGE="$OUT_DIR/.stage-rootfs"
-mkdir -p "$OUT_DIR" "$CACHE_DIR"
+STRIP_CACHE="$CACHE_DIR/stripped-$BAZEL_CFG"
+mkdir -p "$OUT_DIR" "$CACHE_DIR" "$STRIP_CACHE"
+STAGE="$(mktemp -d "$OUT_DIR/.stage-rootfs.XXXXXX")"
+BB_TMP=""
+INITRAMFS=""
+cleanup() {
+    rm -rf "$STAGE" ${BB_TMP:+"$BB_TMP"} ${INITRAMFS:+"$INITRAMFS"}
+}
+trap cleanup EXIT
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -77,7 +124,9 @@ if [ "$SANCOV" = "1" ]; then
     done
 fi
 
-command -v mkfs.erofs >/dev/null 2>&1 || apt_install erofs-utils
+if [ "$ROOTFS_TARGET" = "erofs" ]; then
+    command -v mkfs.erofs >/dev/null 2>&1 || apt_install erofs-utils
+fi
 
 # e2fsprogs (a libarchive-capable mke2fs, and debugfs), dynamically linked: collect each with its
 # shared library closure, ld.so included.
@@ -154,7 +203,6 @@ print(f"fs tools closure OK ({len(seen)} ELFs, {len(os.listdir(lib_dir))} librar
 PYEOF
 fi
 
-rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,dev,proc,sys,tmp,run,data,etc,lib,lib64,usr/lib/x86_64-linux-gnu}
 printf '127.0.0.1 localhost\n10.0.0.1 bucket\n10.0.0.2 host-a\n10.0.0.3 host-b\n10.0.0.10 driver\n' > "$STAGE/etc/hosts"
 printf 'hosts: files\n' > "$STAGE/etc/nsswitch.conf"
@@ -166,7 +214,6 @@ fi
 # busybox: Falsim's own when its initrd holds an x86-64 one, else Debian's static build.
 if [ -n "$FALSIM_INITRD" ] && [ -f "$FALSIM_INITRD" ]; then
     BB_TMP="$(mktemp -d)"
-    trap 'rm -rf "$BB_TMP"' EXIT
     if gzip -t "$FALSIM_INITRD" 2>/dev/null; then
         (cd "$BB_TMP" && gzip -dc "$FALSIM_INITRD" | cpio -id --quiet "falsim/tools/busybox" "./falsim/tools/busybox" 2>/dev/null) || true
     else
@@ -195,24 +242,46 @@ for tool in "${FS_TOOL_NAMES[@]}"; do
 done
 ln -sf mke2fs "$STAGE/bin/mkfs.ext4"
 
+# Debug info off the rootfs's copies keeps the image small and the VMs' boots and rewinds fast;
+# the probes and SanCov sections stay. Cache stripped binaries by source SHA-256 so incremental
+# rootfs rebuilds avoid re-stripping unchanged ELFs.
+STRIP="$(command -v llvm-strip || command -v strip)"
+stage_stripped() {
+    local src="$1" dst="$2" key_name="$3" hash cached tmp
+    hash="$(sha256sum "$src" | awk '{print $1}')"
+    cached="$STRIP_CACHE/${key_name}.${hash}"
+    if [ ! -f "$cached" ]; then
+        tmp="$cached.$$.tmp"
+        "$STRIP" --strip-debug -o "$tmp" "$src"
+        mv -f "$tmp" "$cached"
+        find "$STRIP_CACHE" -maxdepth 1 -type f -name "${key_name}.*" ! -name "${key_name}.${hash}" -delete 2>/dev/null || true
+    fi
+    cp "$cached" "$dst"
+}
+
 for bin in "${BINS[@]}"; do
-    cp "$bin" "$STAGE/bin/$(basename "$bin")"
+    base="$(basename "$bin")"
+    stage_stripped "$bin" "$STAGE/bin/$base" "$base"
 done
 chmod 755 "$STAGE"/bin/*
-# Debug info off the rootfs's copies keeps the image small and the VMs' boots and rewinds fast;
-# the probes and SanCov sections stay.
-STRIP="$(command -v llvm-strip || command -v strip)"
-for bin in "${BINS[@]}"; do
-    "$STRIP" --strip-debug "$STAGE/bin/$(basename "$bin")"
-done
 
-pack() {
-    rm -f "$1.tmp"
-    mkfs.erofs -zlz4hc "$1.tmp" "$STAGE"
-    mv -f "$1.tmp" "$1"
-    ls -lh "$1"
+publish_stage() {
+    local variant="$1" erofs_out="$2" snap_out="$3"
+    if [ "$ROOTFS_TARGET" = "hotbed" ]; then
+        python3 "$REPO_ROOT/tools/falsim/hotbed_rootfs.py" \
+            --name "$variant" \
+            --stage-dir "$STAGE" \
+            --size-mib "$ROOTFS_SIZE_MIB" \
+            --out-ref "$snap_out" \
+            --out-json "${snap_out}.json"
+    else
+        rm -f "${erofs_out}.tmp"
+        mkfs.erofs -zlz4hc "${erofs_out}.tmp" "$STAGE"
+        mv -f "${erofs_out}.tmp" "$erofs_out"
+        ls -lh "$erofs_out"
+    fi
 }
-pack "$EROFS"
+publish_stage "$BASE_VARIANT" "$EROFS" "$SNAP_REF"
 
 # The VMs' image: what production boots, Firecracker built for musl with its seccomp filter and the
 # guest kernel of this tree, and an initramfs whose init is cladefs-vm-crash, with mke2fs.
@@ -223,8 +292,7 @@ if [ "$VM" = 1 ]; then
     vmlinux="$(CLADEFS_GUEST_KERNEL_LOG="$OUT_DIR/guest-kernel.log" "$REPO_ROOT/scripts/guest-kernel.sh")"
     command -v cpio >/dev/null 2>&1 || apt_install cpio
 
-    INITRAMFS="$OUT_DIR/.stage-initramfs"
-    rm -rf "$INITRAMFS"
+    INITRAMFS="$(mktemp -d "$OUT_DIR/.stage-initramfs.XXXXXX")"
     mkdir -p "$INITRAMFS"/{bin,dev,proc,sys,mnt,lib64,usr/lib/x86_64-linux-gnu}
     cp "$STAGE/bin/cladefs-vm-crash" "$INITRAMFS/init"
     cp "$FS_TOOLS/bin/mke2fs" "$INITRAMFS/bin/mke2fs"
@@ -232,14 +300,15 @@ if [ "$VM" = 1 ]; then
         | awk '$2 == "=>" { print $3 }' \
         | xargs -I{} cp {} "$INITRAMFS/usr/lib/x86_64-linux-gnu/"
     cp "$FS_TOOLS/lib/ld-linux-x86-64.so.2" "$INITRAMFS/lib64/"
+    # Deterministic mtimes and root ownership so unchanged inputs produce an identical initrd SHA-256
+    # and Hotbed's incremental rootfs sync hits up_to_date with zero bytes uploaded.
+    find "$INITRAMFS" -exec touch -h -d "@0" {} +
 
     mkdir -p "$STAGE/vm"
-    (cd "$INITRAMFS" && find . | LC_ALL=C sort | cpio --quiet -o -H newc) > "$STAGE/vm/initrd"
-    "$STRIP" --strip-debug -o "$STAGE/vm/vmlinux" "$vmlinux"
-    "$STRIP" --strip-debug -o "$STAGE/bin/firecracker" "$firecracker"
+    (cd "$INITRAMFS" && find . | LC_ALL=C sort | cpio --quiet -o -H newc -R 0:0) > "$STAGE/vm/initrd"
+    stage_stripped "$vmlinux" "$STAGE/vm/vmlinux" "vmlinux"
+    stage_stripped "$firecracker" "$STAGE/bin/firecracker" "firecracker"
     chmod 755 "$STAGE/bin/firecracker"
     ls -lh "$STAGE/vm"
-    pack "$VM_EROFS"
-    rm -rf "$INITRAMFS"
+    publish_stage "$VM_VARIANT" "$VM_EROFS" "$VM_SNAP_REF"
 fi
-rm -rf "$STAGE"
