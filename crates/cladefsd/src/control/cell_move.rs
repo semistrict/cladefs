@@ -44,23 +44,14 @@ impl CellMove {
 
     /// A move of `cell`, a bucket-backed persistent one, from `peer` (holding `source_token`) to
     /// a destination taking strictly higher `target_token`.
-    pub fn new_persistent(
-        cell: CellId,
-        peer: &str,
-        source_token: u64,
-        target_token: u64,
-    ) -> Self {
+    pub fn new_persistent(cell: CellId, peer: &str, source_token: u64, target_token: u64) -> Self {
         let mut secret = Vec::with_capacity(32);
         while secret.len() < 32 {
             let word: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
             secret.extend_from_slice(&word.to_le_bytes());
         }
-        let moved = HandoverCell {
-            cell: cell.id,
-            source_token,
-            target_token,
-            ..Default::default()
-        };
+        let moved =
+            HandoverCell { cell: cell.id, source_token, target_token, ..Default::default() };
         let plan = CellHandover { secret, tenant: cell.tenant, cells: vec![moved] };
         Self(ReceiveCellHandoverRequest {
             plan: Some(plan),

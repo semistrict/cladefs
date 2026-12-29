@@ -5767,11 +5767,8 @@ mod linux_main {
                 arr.iter()
                     .filter_map(|item| {
                         let address = item.get("address").and_then(Value::as_str)?.to_owned();
-                        let zone = item
-                            .get("zone")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                        let zone =
+                            item.get("zone").and_then(Value::as_str).unwrap_or_default().to_owned();
                         let site = item.get("site").and_then(Value::as_str).map(str::to_owned);
                         Some(proto::PeerEndpoint { address, site, zone })
                     })
@@ -5944,7 +5941,9 @@ mod linux_main {
             // Marker cleanup when drain timed out under partition/load so a later clean restart
             // does not unexpectedly wipe the disk.
             let _ = std::fs::remove_file(wipe_marker);
-            return transient_reply(format!("DrainHost: pid {pid} still alive after {timeout_ms}ms"));
+            return transient_reply(format!(
+                "DrainHost: pid {pid} still alive after {timeout_ms}ms"
+            ));
         }
 
         json!({
@@ -6108,7 +6107,9 @@ mod linux_main {
         let peer_addrs: Vec<String> = hosts.iter().map(|h| derive_peer_addr(h)).collect();
         let explicit_zones: Vec<String> = zones_arg
             .as_deref()
-            .map(|raw| raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .map(|raw| {
+                raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()
+            })
             .unwrap_or_default();
         let zones: Vec<String> = (0..hosts.len())
             .map(|idx| explicit_zones.get(idx).cloned().unwrap_or_else(|| default_zone_name(idx)))
@@ -6308,7 +6309,8 @@ mod linux_main {
                 ],
             };
             // In k8s_rolling_churn, seed initial cells on hosts 0..2 before scaling up host-c.
-            let seed_hosts = if suite == Suite::K8sRollingChurn { 2.min(num_hosts) } else { num_hosts };
+            let seed_hosts =
+                if suite == Suite::K8sRollingChurn { 2.min(num_hosts) } else { num_hosts };
             let cells = specs
                 .into_iter()
                 .enumerate()
@@ -6677,11 +6679,7 @@ mod linux_main {
         Ok(())
     }
 
-    async fn seed_initial_cells(
-        ctx: &OrchestrateCtx,
-        clients: &mut AgentClients,
-        ready: &[bool],
-    ) {
+    async fn seed_initial_cells(ctx: &OrchestrateCtx, clients: &mut AgentClients, ready: &[bool]) {
         let count = ctx.model.lock().await.cells.len();
         for idx in 0..count {
             let (mode, fsync_wal, preferred, token) = {
@@ -6858,7 +6856,8 @@ mod linux_main {
         let Some((tenant, cell)) = slot.cladefs_id else {
             return;
         };
-        let uploaded = force_uploaded || if slot.fsync_wal { rng.chance(30) } else { rng.chance(65) };
+        let uploaded =
+            force_uploaded || if slot.fsync_wal { rng.chance(30) } else { rng.chance(65) };
         let count = 1 + (rng.next_u64() % 4);
         // Mostly small commits, and at times one of 5..=8 blocks (20..=32 KiB).
         let blocks =
@@ -9785,8 +9784,8 @@ mod linux_main {
                     break;
                 }
                 let dst = healthy_others[k % healthy_others.len()];
-                let moved = migrate_persistent_cell_live(&ctx, &mut clients, slot_idx, victim, dst)
-                    .await;
+                let moved =
+                    migrate_persistent_cell_live(&ctx, &mut clients, slot_idx, victim, dst).await;
                 if !moved {
                     // Fallback if victim was partitioned/fenced mid-handover: re-attach on `dst`
                     // with a higher fencing token (the control plane's bucket-takeover path).
