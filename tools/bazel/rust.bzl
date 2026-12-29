@@ -45,9 +45,14 @@ _FALSIM_PROBES_FLAGS = select({
 })
 
 _FALSIM_SANCOV_FLAGS = select({
+    # Use function-level SanCov (level=1) rather than critical-edge splitting (level=3):
+    # cuts cladefsd instrumentation 15x (1.40M -> 94k counters, 22.5 -> 1.4 MiB RW __sancov_pcs,
+    # 267 -> 201 MiB binary), eliminates ~800 ms/branch of in-guest instrumentation overhead and
+    # ~80-130 ms/branch of coordinator IPC wait, and delivered 2.26x chaos ops/s and +64% br/s
+    # at 180s full_chaos while reaching the same probes/states/cross-node pairs.
     "//tools/bazel:falsim_sancov_enabled": [
         "-Cpasses=sancov-module",
-        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-level=1",
         "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
         "-Cllvm-args=-sanitizer-coverage-pc-table",
     ],
@@ -104,12 +109,16 @@ LINUX_LLD_LINK_DEPS = select({
 
 _FALSIM_COV_LIB_FLAGS = _FALSIM_PROBES_FLAGS + _FALSIM_SANCOV_FLAGS
 
-_FALSIM_COV_BIN_FLAGS = _FALSIM_PROBES_FLAGS + _FALSIM_SANCOV_FLAGS + select({
+_FALSIM_COV_BIN_LINKER_FLAGS = select({
     "//tools/bazel:falsim_sancov_enabled": [
         "-Clink-arg=-Wl,-T,$(location //tools/bazel:falsim-cov.ld)",
     ],
     "//conditions:default": [],
 })
+
+_FALSIM_COV_BIN_FLAGS = _FALSIM_PROBES_FLAGS + _FALSIM_SANCOV_FLAGS + _FALSIM_COV_BIN_LINKER_FLAGS
+
+_FALSIM_PROBES_BIN_FLAGS = _FALSIM_PROBES_FLAGS + _FALSIM_COV_BIN_LINKER_FLAGS
 
 _FALSIM_COV_BIN_DATA = select({
     "//tools/bazel:falsim_sancov_enabled": ["//tools/bazel:falsim-cov.ld"],
@@ -133,7 +142,8 @@ def cladefs_rust_library(
     if rustc_env:
         merged_rustc_env.update(rustc_env)
     fuzz_flags = _FUZZ_SANCOV_FLAGS if sancov else _FUZZ_CFG_FLAGS
-    cov_flags = _FALSIM_COV_LIB_FLAGS + fuzz_flags
+    falsim_flags = _FALSIM_COV_LIB_FLAGS if sancov else _FALSIM_PROBES_FLAGS
+    cov_flags = falsim_flags + fuzz_flags
     merged_rustc_flags = (rustc_flags + cov_flags) if rustc_flags != None else cov_flags
     if sancov:
         if link_deps == None:
@@ -169,13 +179,15 @@ def cladefs_rust_binary(
         compile_data = None,
         link_deps = None,
         hvf_entitlement = False,
+        sancov = True,
         tags = None,
         target_compatible_with = None,
         **kwargs):
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
-    merged_rustc_flags = (rustc_flags + _FALSIM_COV_BIN_FLAGS) if rustc_flags != None else _FALSIM_COV_BIN_FLAGS
+    bin_cov_flags = _FALSIM_COV_BIN_FLAGS if sancov else _FALSIM_PROBES_BIN_FLAGS
+    merged_rustc_flags = (rustc_flags + bin_cov_flags) if rustc_flags != None else bin_cov_flags
     merged_compile_data = (compile_data + _FALSIM_COV_BIN_DATA) if compile_data != None else _FALSIM_COV_BIN_DATA
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
     if hvf_entitlement:

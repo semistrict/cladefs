@@ -40,8 +40,11 @@ fn failed(doing: &str, cell: CellId, err: bucket_cell::Error) -> Errno {
     cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
 }
 
+/// Reads the cell's taking record (one GET, no state-epoch listing): `settle` and `swept` inspect
+/// only taking-record ownership/swaps/deletion/origin, so avoiding `states::newest` keeps drain
+/// sweeps fast even after many empty handover epochs.
 async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Errno> {
-    let head = bucket_cell::head::get(bucket, cell).await;
+    let head = bucket_cell::head::get_record(bucket, cell).await;
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 

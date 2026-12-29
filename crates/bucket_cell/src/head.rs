@@ -252,11 +252,19 @@ pub async fn live(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Er
     Ok(get(bucket, cell).await?.filter(|head| !head.deleted()))
 }
 
+/// cladefs: [`get`], of what its taking record alone says: its making, its origin, its taking,
+/// its deletion, its `copy`, its `ephemeral_owner`, and its `swaps`, with no progress, reading
+/// none of its states (doc-33): one GET a cell. Of a cell left half promoted
+/// (`Record::promoting`), falls back to [`get`].
+pub async fn get_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
+    read_record(bucket, cell).await?.head()
+}
+
 /// cladefs: [`live`], of what its taking record alone says: its making, its origin, its taking,
 /// with no progress, reading none of its states (doc-33): one GET a cell, for a look over many
 /// (`cladefs-gc --cells`, the Worker's `liveCell`).
 pub async fn live_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
-    Ok(read_record(bucket, cell).await?.head()?.filter(|head| !head.deleted()))
+    Ok(get_record(bucket, cell).await?.filter(|head| !head.deleted()))
 }
 
 /// cladefs: `cell`'s head as its taking record alone says it, one GET, joined with no state, its

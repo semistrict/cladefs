@@ -461,7 +461,7 @@ for suite in "${SUITES[@]}"; do
         SUITE_FLAGS+=(--minimize --minimize-budget-ms "$EXPLORE_MINIMIZE_BUDGET_MS")
     fi
     if [ "$SANCOV" = "1" ]; then
-        SUITE_FLAGS+=(--sancov-nodes services --edge-buckets afl)
+        SUITE_FLAGS+=(--sancov-nodes hosts --edge-buckets presence)
     fi
     case "$suite" in
         vm_*)
