@@ -94,6 +94,12 @@ fn malformed_arguments_are_rejected_before_startup() {
         "--vcpus", "2", "--format", "--kill", "--may-lose", "--daemon-log",
         "/tmp/logs/cladefsd.log", "--invalid"];
     refuses(vm_crash, &host_round, 1, "unexpected flag \"--invalid\"");
+    let ebpf = env!("CARGO_BIN_EXE_cladefs-falsim-ebpf");
+    #[rustfmt::skip]
+    let ebpf_args = ["--obj", "/lib/cladefs_detectors.bpf.o", "--ready", "/run/falsim-ebpf.ready",
+        "--fail-buffered-write", "--buffered-write-fail-min-bytes", "512", "--fail-buffered-read",
+        "--fail-kvm-retry-storm", "--kvm-retry-storm-threshold", "256", "--invalid"];
+    refuses(ebpf, &ebpf_args, 1, "unknown argument \"--invalid\"");
 }
 
 #[test]

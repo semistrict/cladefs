@@ -69,6 +69,7 @@ filegroup(
         "//crates/bucket_cell:cladefs-gc",
         "//crates/cladefs:cladefs-chaos-client",
         "//crates/cladefs:cladefs-cluster-audit",
+        "//crates/cladefs:cladefs-falsim-ebpf",
         "//crates/cladefs:cladefs-memory-driver",
         "//crates/cladefs:cladefs-falsim-s3",
         "//crates/cladefs:cladefs-vm-crash",

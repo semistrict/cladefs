@@ -1258,6 +1258,11 @@ DEFAULT_TRIGGER_PROBES = (
     "sweep_online_cell_converted",
     "host_lease_reaped",
     "writer_cleanup_deleted",
+    "ebpf_ext4_punch_hole",
+    "ebpf_kvm_tdp_map_during_mmu_inval",
+    "ebpf_uffd_during_kvm_pf",
+    "ebpf_uffd_wp_during_kvm_pf",
+    "ebpf_madv_dontneed_vs_uffd",
 )
 
 

@@ -168,6 +168,27 @@ cladefs_rust_binary(
     ]
 ]
 
+# Zero-dependency guest eBPF ELF+BTF loader (tools/falsim/ebpf/cladefs_detectors.bpf.c).
+cladefs_rust_binary(
+    name = "cladefs-falsim-ebpf",
+    srcs = ["src/bin/cladefs-falsim-ebpf.rs"],
+    sancov = False,
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["@crates//:libc"],
+)
+
+cladefs_rust_test(
+    name = "cladefs_falsim_ebpf_test",
+    srcs = ["src/bin/cladefs-falsim-ebpf.rs"],
+    crate_root = "src/bin/cladefs-falsim-ebpf.rs",
+    data = ["//tools/falsim:cladefs_detectors_bpf_o"],
+    rustc_env = {
+        "CLADEFS_EBPF_OBJ": "$(rootpath //tools/falsim:cladefs_detectors_bpf_o)",
+    },
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["@crates//:libc"],
+)
+
 _TEST_BIN_DEPS = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + all_crate_deps(normal = True)
 
 cladefs_rust_binary(
@@ -312,6 +333,7 @@ _BIN_TARGETS = {
 _CLI_PROGRAMS = [
     ":cladefs-chaos-client",
     ":cladefs-cluster-audit",
+    ":cladefs-falsim-ebpf",
     ":cladefs-gets",
     ":cladefs-memory-driver",
     ":cladefs-falsim-s3",

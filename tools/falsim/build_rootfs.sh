@@ -108,11 +108,16 @@ apt_install() {
     $SUDO apt-get install -y -qq --no-install-recommends "$@" >/dev/null
 }
 
-echo "=== Building //:falsim_bins (--config=$BAZEL_CFG) ==="
-bazel build --config="$BAZEL_CFG" //:falsim_bins
+echo "=== Building //:falsim_bins and eBPF detectors (--config=$BAZEL_CFG) ==="
+bazel build --config="$BAZEL_CFG" //:falsim_bins //tools/falsim:cladefs_detectors_bpf_o
 mapfile -t BINS < <(bazel cquery --config="$BAZEL_CFG" --output=files //:falsim_bins 2>/dev/null)
 if [ "${#BINS[@]}" -eq 0 ]; then
     echo "error: bazel cquery listed no files for //:falsim_bins" >&2
+    exit 1
+fi
+EBPF_OBJ="$(bazel cquery --config="$BAZEL_CFG" --output=files //tools/falsim:cladefs_detectors_bpf_o 2>/dev/null | head -n 1)"
+if [ -z "$EBPF_OBJ" ] || [ ! -f "$EBPF_OBJ" ]; then
+    echo "error: bazel cquery listed no file for //tools/falsim:cladefs_detectors_bpf_o" >&2
     exit 1
 fi
 if [ "$SANCOV" = "1" ]; then
@@ -264,6 +269,8 @@ for bin in "${BINS[@]}"; do
     stage_stripped "$bin" "$STAGE/bin/$base" "$base"
 done
 chmod 755 "$STAGE"/bin/*
+cp "$EBPF_OBJ" "$STAGE/lib/cladefs_detectors.bpf.o"
+chmod 644 "$STAGE/lib/cladefs_detectors.bpf.o"
 
 publish_stage() {
     local variant="$1" erofs_out="$2" snap_out="$3"

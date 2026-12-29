@@ -111,9 +111,11 @@ esac
 # shared-page timer, and buffered trace events, #38 zero-exit coverage open check, #39 guest-kernel
 # deterministic futex/epoll/userfaultfd schedule perturbation, #40 cross-node semantic state
 # guidance, persistent corpus, fast SIMD SanCov scan, and per-branch max_probes, #41 ReplaceNode
-# wiped-disk pod replacement + mixed-version per-node rootfs clusters, and #43 post-mount disk
-# fault arming, transient disk stalls/EIO bursts, and probe-triggered faults/forks).
-PINNED_FALSIM_REV=3bbcff25f8a615534fd0df42b4025972bbe6f1df
+# wiped-disk pod replacement + mixed-version per-node rootfs clusters, #43 post-mount disk
+# fault arming, transient disk stalls/EIO bursts, and probe-triggered faults/forks, #47 guest
+# kernel eBPF BTF/JIT and /dev/falsim-cov kfunc bridge, and #49 tier-partitioned coordinator
+# frontier, FLE5 delta-varint edge IPC, and MOpt high-signal gating).
+PINNED_FALSIM_REV=993d89a8270c807330f46cbd23abbeaa118f25d5
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"

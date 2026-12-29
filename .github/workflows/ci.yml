@@ -628,7 +628,8 @@ jobs:
         with:
           # Prebuilt GitHub Release binaries eliminate Nix and Rust compilation on normal runs;
           # run_kvm_explore.sh installs nix-bin on demand if a revision ever falls back to source.
-          packages: erofs-utils busybox-static e2fsprogs libarchive13t64 ca-certificates
+          # clang compiles tools/falsim/ebpf/cladefs_detectors.bpf.c for the guest kernel.
+          packages: clang erofs-utils busybox-static e2fsprogs libarchive13t64 ca-certificates
       - name: e2fsprogs, new enough for disk imports
         if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/e2fsprogs

@@ -7,3 +7,15 @@ filegroup(
     srcs = glob(["**"]),
     visibility = ["//visibility:public"],
 )
+
+genrule(
+    name = "cladefs_detectors_bpf_o",
+    srcs = [
+        "ebpf/cladefs_detectors.bpf.c",
+        "ebpf/falsim-bpf.h",
+    ],
+    outs = ["cladefs_detectors.bpf.o"],
+    cmd = "clang -O2 -g -target bpf -mcpu=v3 -Wall -Wextra -Werror -I$$(dirname $(location ebpf/falsim-bpf.h)) -c $(location ebpf/cladefs_detectors.bpf.c) -o $@",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)

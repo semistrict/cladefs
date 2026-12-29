@@ -47,6 +47,34 @@ export SSL_CERT_FILE="/tmp/ca.pem"
 
 mkdir -p /run/cladefsd /data/cells /data/ephemeral /tmp/logs
 
+# Attach kernel eBPF detectors ONCE before starting cladefsd (and before setup_complete) so
+# `raw_tp/sched_process_exec` tracks cladefsd's tgid across restarts and every snapshot rewind
+# restores the JIT'd programs and ftrace trampolines with zero per-branch BPF load overhead.
+if [ "${CLADEFS_EBPF_DISABLE:-0}" != "1" ] && [ -x /bin/cladefs-falsim-ebpf ] && [ -f /lib/cladefs_detectors.bpf.o ]; then
+    rm -f /run/falsim-ebpf.ready
+    set -- --obj /lib/cladefs_detectors.bpf.o --ready /run/falsim-ebpf.ready --fail-kvm-retry-storm
+    # Enforce the O_DIRECT single-memory-budget invariant on /data ext4 cell files by default
+    # (buffered writes >= 512 B fail immediately; tiny metadata markers like `.unmade.new` pass).
+    if [ "${CLADEFS_EBPF_FAIL_BUFFERED_WRITE:-1}" = "1" ]; then
+        set -- "$@" --fail-buffered-write --buffered-write-fail-min-bytes 512
+    fi
+    if [ "${CLADEFS_EBPF_FAIL_BUFFERED_READ:-1}" = "1" ]; then
+        set -- "$@" --fail-buffered-read
+    fi
+    CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-falsim-ebpf "$@" > /tmp/logs/falsim-ebpf.log 2>&1 < /dev/null &
+    EBPF_PID=$!
+    _ebpf_tries=0
+    while [ ! -f /run/falsim-ebpf.ready ] && [ "$_ebpf_tries" -lt 100 ]; do
+        kill -0 "$EBPF_PID" 2>/dev/null || break
+        _ebpf_tries=$((_ebpf_tries + 1))
+        sleep 0.05
+    done
+    if [ ! -f /run/falsim-ebpf.ready ]; then
+        echo "WARN: cladefs-falsim-ebpf did not become ready on ${NODE_NAME}:" >&2
+        cat /tmp/logs/falsim-ebpf.log >&2 || true
+    fi
+fi
+
 # Start chaos-agent immediately so driver can probe HEALTH and panic watchdog runs from t=0.
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
 # `/dev/falsim-cov` probes active on harness helpers (`CLADEFS_FALSIM_NO_SANCOV=1`).

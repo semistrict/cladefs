@@ -29,6 +29,28 @@ DAEMON_HEADROOM_BYTES="${DAEMON_HEADROOM_BYTES:-16777216}"
 
 mkdir -p /run/cladefsd /run/vm /data/cells /data/bucket /tmp/logs
 [ -c /dev/kvm ] || fail vm_host "this node has no /dev/kvm: is nested_kvm on?"
+
+# Attach kernel eBPF detectors once before starting cladefsd and Firecracker so every snapshot
+# rewind in vm_crash keeps KVM/UFFD/MMU-notifier and ext4 detectors attached in guest RAM.
+if [ "${CLADEFS_EBPF_DISABLE:-0}" != "1" ] && [ -x /bin/cladefs-falsim-ebpf ] && [ -f /lib/cladefs_detectors.bpf.o ]; then
+    rm -f /run/falsim-ebpf.ready
+    CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-falsim-ebpf \
+        --obj /lib/cladefs_detectors.bpf.o \
+        --ready /run/falsim-ebpf.ready \
+        --fail-kvm-retry-storm > /tmp/logs/falsim-ebpf.log 2>&1 < /dev/null &
+    EBPF_PID=$!
+    _ebpf_tries=0
+    while [ ! -f /run/falsim-ebpf.ready ] && [ "$_ebpf_tries" -lt 100 ]; do
+        kill -0 "$EBPF_PID" 2>/dev/null || break
+        _ebpf_tries=$((_ebpf_tries + 1))
+        sleep 0.05
+    done
+    if [ ! -f /run/falsim-ebpf.ready ]; then
+        echo "WARN: cladefs-falsim-ebpf did not become ready on vm-host:" >&2
+        cat /tmp/logs/falsim-ebpf.log >&2 || true
+    fi
+fi
+
 cat > /tmp/cladefsd.toml <<TOML
 [daemon]
 vm_socket = "/run/cladefsd/vms.sock"
