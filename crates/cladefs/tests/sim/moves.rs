@@ -184,6 +184,9 @@ impl ExecCtx {
     /// Notes whose each incarnation is, before its host's disk is lost.
     pub(super) fn note_incarnations(&mut self) {
         for host in 1..=self.host_count() {
+            for past in self.cluster.state.past_incarnations(host) {
+                self.incarnations.insert(past, host);
+            }
             if let Some(incarnation) = self.incarnation(host) {
                 self.incarnations.insert(incarnation, host);
             }
@@ -445,8 +448,14 @@ impl ExecCtx {
         let taking = taking(&self.model.cells[idx], token, false);
         match self.ask(cli.create_cell(taking)).await {
             Ok(_) => Take::Landed,
-            // In the midst of its move, or there by it.
-            Err(Some(refused)) if matches!(errno(&refused), Some(Errno::EBUSY | Errno::EEXIST)) => {
+            // In the midst of its move, or there by it. Exclude `WalHeld`/`WalUnreadable`,
+            // which also map to `Errno::EBUSY` ("backup peer") AFTER `head::take` has already
+            // claimed `target_token` in the bucket.
+            Err(Some(refused))
+                if errno(&refused) == Some(Errno::EEXIST)
+                    || (errno(&refused) == Some(Errno::EBUSY)
+                        && !refused.message().contains("backup peer")) =>
+            {
                 Take::No
             }
             Err(_) => Take::Unsure,
@@ -509,14 +518,28 @@ impl ExecCtx {
         if decommissioned && self.settle_by(idx, false, true).await {
             let c = &self.model.cells[idx];
             let stayed = !c.deleted && c.is_ephemeral() && c.owner == src;
+            // Only assert refusal if `dst` is still running the decommissioned `boot_id` (if
+            // `dst` crashed and rebooted during `settle_by`, its new `boot_id` is healthy).
+            let same_target_boot = self.incarnation(dst) == Some(incarnation);
             let action = HandoverAction::CommitWithoutPreCopy;
             if stayed
+                && same_target_boot
                 && self.hand_over_plan(idx, (src, dst), action, Beside::WAIT).await == Outcome::Done
             {
                 let c = &self.model.cells[idx];
-                let (cell, moved) = (c.cell, c.owner == dst);
-                assert!(!moved, "cell {cell} moved to host {dst}, decommissioned before");
-                self.observer().milestone("move_to_decommissioned_refused");
+                // `dst` may also crash and reboot into a fresh, non-decommissioned `boot_id`
+                // while `hand_over_plan` waits to connect; only a move landing on the
+                // decommissioned `incarnation` itself is illegal.
+                let moved_to_decommissioned = c.owner == dst
+                    && c.ephemeral.as_ref().is_some_and(|e| e.owner_incarnation == incarnation);
+                assert!(
+                    !moved_to_decommissioned,
+                    "cell {} moved to host {dst} (boot {incarnation:x}), decommissioned before",
+                    c.cell
+                );
+                if c.owner != dst {
+                    self.observer().milestone("move_to_decommissioned_refused");
+                }
             }
         }
         self.crash(dst, true, true).await;
@@ -1054,6 +1077,15 @@ impl ExecCtx {
             else {
                 return Outcome::Skipped;
             };
+            // An ephemeral cell whose owning `boot_id` already died on `src` cannot be handed
+            // over under `src`'s fresh `boot_id`.
+            if self.model.cells[idx]
+                .ephemeral
+                .as_ref()
+                .is_some_and(|e| e.owner_incarnation != 0 && e.owner_incarnation != source)
+            {
+                return Outcome::Skipped;
+            }
             ((0, 0), (source, target))
         } else {
             ((self.model.cells[idx].token, self.model.alloc_token()), (0, 0))

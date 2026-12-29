@@ -20,7 +20,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Maximum time spent on one bucket's lease poll tick so a wedged HTTP call resets cleanly.
-const POLL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Must exceed `ZOMBIE_HOLD` (8 s) and realistic S3/R2 tail latency across `HEAD ping` +
+/// `GET ping` + `PUT pong`, otherwise a live host times out its own lease replies and triggers
+/// false `TimedOut` sweeps.
+const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Starts supervising independent per-bucket `hosts/<boot_id>/ping` poll tasks on `daemon`.
 pub(super) fn start_on(daemon: &Arc<Daemon>, interval: Option<Duration>) -> anyhow::Result<()> {
@@ -77,8 +80,10 @@ async fn poll_bucket_loop(
 ) {
     let mut poller = Poller::new(boot_id);
     loop {
-        poll_one(&url, &bucket, &host, &mut poller).await;
-        tokio::time::sleep(interval).await;
+        let ok = poll_one(&url, &bucket, &host, &mut poller).await;
+        // Retry promptly after a transient error or timeout instead of sleeping a full interval.
+        let delay = if ok { interval } else { interval.min(Duration::from_secs(1)) };
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -87,7 +92,7 @@ async fn poll_one(
     bucket: &ObjectBucket,
     host: &cladefs_core::Host,
     poller: &mut Poller,
-) {
+) -> bool {
     let open = || host.local().open_cells_for_lease(Some(url));
     match tokio::time::timeout(POLL_TIMEOUT, poller.poll_once(bucket, open)).await {
         Ok(Ok(true)) => {
@@ -98,10 +103,17 @@ async fn poll_one(
                     acked.seq
                 );
             }
+            true
         }
-        Ok(Ok(false)) => {}
-        Ok(Err(err)) => log::warn!("cladefsd: host lease poll on {url}: {err}"),
-        // Periodic background poll: a single timeout is logged and retried on the next tick.
-        Err(_elapsed) => log::warn!("cladefsd: host lease poll on {url}: timed out"),
+        Ok(Ok(false)) => true,
+        Ok(Err(err)) => {
+            log::warn!("cladefsd: host lease poll on {url}: {err}");
+            false
+        }
+        // Periodic background poll: a single timeout is logged and retried promptly.
+        Err(_elapsed) => {
+            log::warn!("cladefsd: host lease poll on {url}: timed out");
+            false
+        }
     }
 }

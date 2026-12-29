@@ -68,8 +68,23 @@ fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> 
 /// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
 /// nobody.
 pub async fn left_over(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
+    left_over_except(node, &BTreeSet::new()).await
+}
+
+/// Like [`left_over`], ignoring `staged` directories whose cell is in `allow_staged` (used before
+/// `verify_surviving_cell` takes lost-disk persistent cells, whose staged copies legitimately stay
+/// in `Fate::Wait` until a take advances `head.swaps`).
+pub async fn left_over_except(
+    node: &madsim::runtime::NodeHandle,
+    allow_staged: &BTreeSet<CellId>,
+) -> Result<Vec<String>, String> {
     let disk = host_fs::walk_disk(node.id());
-    let brought = staged(&disk).into_iter().map(|dir| format!("/{}, staged", dir.display()));
+    let brought = staged(&disk)
+        .into_iter()
+        .filter(|dir| {
+            super::cluster::cell_named(dir).is_none_or(|cell| !allow_staged.contains(&cell))
+        })
+        .map(|dir| format!("/{}, staged", dir.display()));
     let half = super::cluster::cells_half_removed(node.id())
         .into_iter()
         .map(|cell| format!("cell {cell}: half removed"));

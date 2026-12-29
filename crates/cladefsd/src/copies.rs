@@ -357,20 +357,25 @@ pub(crate) async fn remove(
     cells::remove_upload_interval(d, path);
     cladefs_core::host_cell::forget_directory_on(&d.host, path);
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    let removed = blocking(move || {
-        local_cell::remove_left_dir_on(&local, &dir).map_err(|err| {
-            log::warn!("cladefsd: removing {}: {err}", dir.display());
+    // Rename `store -> store.deleted` first (`remove_cell_dir_on`) rather than unlinking `store`
+    // directly: if removal is interrupted by EIO or a crash on a dead prior-boot ephemeral
+    // directory, `store.deleted` keeps the next boot in `Leftover::Removal` (`finish_removal`,
+    // local-only) instead of `Leftover::Empty` (`clear_empty`, which retires unmade ephemeral
+    // heads in the bucket).
+    let (removed, local_removed) = host_fs::blocking_async(move || {
+        let res = local_cell::remove_cell_dir_on(&local, &dir);
+        let gone = res.is_ok() || res.as_ref().is_err_and(local_cell::local_removed_despite_error);
+        let err = res.map_err(|err| {
+            log::warn!("cladefsd: removing {}: {err:#}", dir.display());
             Errno::EIO
-        })
+        });
+        (err, gone)
     })
     .await;
-    if removed.is_ok() {
+    if local_removed {
         pool.forget(cell, path);
     } else {
-        // `remove_left_dir_on` unlinks `store` first; if a later step failed, finish removing the
-        // undescribed directory on the next sweep once the disk recovers. If `store` is still
-        // intact, `clear_empty` leaves it alone.
-        pool.leave(cell, path, Leftover::Empty);
+        pool.leave(cell, path, Leftover::Removal);
     }
     removed
 }

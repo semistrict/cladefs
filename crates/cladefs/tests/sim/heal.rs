@@ -15,7 +15,7 @@ use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
-use super::reopening::left_over;
+use super::reopening::left_over_except;
 use bucket_cell::layout::{CellId, Head, WalPeer};
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
@@ -286,7 +286,17 @@ impl ExecCtx {
             }
         }
         // Before any host's disk is wiped: each clears what failed makings left with no restart.
-        self.verify_nothing_left_over().await;
+        // Persistent cells whose source lost its disk have not been taken yet (taking happens in
+        // `verify_surviving_cell`), so a target's `staged` copy for such a cell legitimately stays
+        // in `Fate::Wait` until taken, after which `verify_nothing_left_over()` verifies it is gone.
+        let lost_disk_persistent: BTreeSet<CellId> = self
+            .model
+            .cells
+            .iter()
+            .filter(|c| !c.deleted && !c.is_ephemeral() && c.disk_lost)
+            .map(|c| CellId { tenant: c.tenant, id: c.cell })
+            .collect();
+        self.verify_nothing_left_over_except(&lost_disk_persistent).await;
         for h in 1..=self.host_count() {
             // An ephemeral cell goes with its host's disk, and would be read back no more.
             let mut cells = self.model.cells.iter().filter(|cell| !cell.deleted);
@@ -372,12 +382,18 @@ impl ExecCtx {
     /// No host keeps what a making or a hand-over that failed left on its disks: healed, each clears
     /// it with no restart (board 19734).
     async fn verify_nothing_left_over(&mut self) {
+        self.verify_nothing_left_over_except(&BTreeSet::new()).await;
+    }
+
+    async fn verify_nothing_left_over_except(&mut self, allow_staged: &BTreeSet<CellId>) {
         let healing = madsim::time::Instant::now();
         for h in 1..=self.host_count() {
             let node = Cluster::node_handle(self.cluster.host_node(h));
             let mut kept = false;
             loop {
-                let left = left_over(&node).await.unwrap_or_else(|err| panic!("host {h}: {err}"));
+                let left = left_over_except(&node, allow_staged)
+                    .await
+                    .unwrap_or_else(|err| panic!("host {h}: {err}"));
                 if left.is_empty() {
                     if kept && !self.cluster.config.peers {
                         self.observer().milestone("final_leftover_swept_without_peers");

@@ -223,8 +223,10 @@ pub struct ClusterState {
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
     boots: Mutex<Boots>,
     cut_short: Mutex<BTreeMap<(u8, CellId), bool>>,
-    /// What each host's daemons before the one it has now held ephemeral cells as.
+    /// Current per-boot ID of each host's registered daemon (or last known while down).
     incarnations: Mutex<BTreeMap<u8, u64>>,
+    /// All prior boot IDs ever registered on each host so crashes mid-boot are never missed.
+    past_incarnations: Mutex<BTreeMap<u8, BTreeSet<u64>>>,
 }
 
 /// How often each host began to boot, which hosts' next boot the harness asked for, and which
@@ -257,21 +259,32 @@ impl ClusterState {
             boots.unasked.insert(host);
         }
         drop(boots);
-        self.incarnation(host);
-        self.daemons.lock().unwrap().insert(host, daemon);
+        let next_id = daemon.boot_id();
+        let prev_daemon = self.daemons.lock().unwrap().insert(host, daemon);
+        let prev_known = self.incarnations.lock().unwrap().insert(host, next_id);
+        let mut past = self.past_incarnations.lock().unwrap();
+        if let Some(prev) = prev_daemon.map(|d| d.boot_id()).filter(|&id| id != next_id) {
+            past.entry(host).or_default().insert(prev);
+        }
+        if let Some(prev) = prev_known.filter(|&id| id != next_id) {
+            past.entry(host).or_default().insert(prev);
+        }
     }
 
-    /// The incarnation that `host`'s disk has it hold ephemeral cells as, whether it is up, down or
-    /// booting: a daemon that has yet to open its journal knows of none, and would make one up
-    /// (`ephemeral_host::incarnation_on`). None if no daemon has opened a journal on that disk.
+    /// The per-boot incarnation of `host`'s current daemon (available as soon as the daemon is
+    /// constructed, before `ephemeral_host::open_on`), or the last known one while down.
     pub fn incarnation(&self, host: u8) -> Option<u64> {
-        let daemon = self.daemon(host);
-        let opened = daemon.and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok());
-        let mut known = self.incarnations.lock().unwrap();
-        if let Some(opened) = opened {
-            known.insert(host, opened.incarnation());
+        if let Some(daemon) = self.daemon(host) {
+            let id = daemon.boot_id();
+            self.incarnations.lock().unwrap().insert(host, id);
+            return Some(id);
         }
-        known.get(&host).copied()
+        self.incarnations.lock().unwrap().get(&host).copied()
+    }
+
+    /// Prior boot IDs ever registered on `host` before its current daemon.
+    pub fn past_incarnations(&self, host: u8) -> BTreeSet<u64> {
+        self.past_incarnations.lock().unwrap().get(&host).cloned().unwrap_or_default()
     }
 
     pub fn daemon(&self, host: u8) -> Option<Arc<Daemon>> {
@@ -284,8 +297,15 @@ impl ClusterState {
     }
 
     pub fn forget(&self, host: u8) {
-        self.incarnations.lock().unwrap().remove(&host);
-        self.daemons.lock().unwrap().remove(&host);
+        let prev_daemon = self.daemons.lock().unwrap().remove(&host);
+        let prev_known = self.incarnations.lock().unwrap().remove(&host);
+        let mut past = self.past_incarnations.lock().unwrap();
+        if let Some(prev) = prev_daemon.map(|d| d.boot_id()) {
+            past.entry(host).or_default().insert(prev);
+        }
+        if let Some(prev) = prev_known {
+            past.entry(host).or_default().insert(prev);
+        }
     }
 
     /// `host`, down and forgotten, lost its disk, its incarnation with it.

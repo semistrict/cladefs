@@ -2888,8 +2888,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if let Some(host) = &self.host {
                     host.makings.taking(cell, read.head()?.as_ref(), holder);
                 }
+                let taking_cancel = match self.options.still {
+                    // An unattended uploader (`Still::Here`) opens an existing local directory and
+                    // is cancelled only when a foreground guest/control call on this host wants the
+                    // cell right now, so keep `cancel` alive across `keys::ring` and
+                    // `Writer::holding_with_cleanup` instead of holding the cell across
+                    // `states::create` / `ZOMBIE_HOLD` (board 20748).
+                    head::Still::Here => cancel.fork(),
+                    _ => cancel.take(),
+                };
                 let taking =
-                    keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take());
+                    keys::taking_cancellable(&**bucket, kms, cell, read, taking, taking_cancel);
                 let (held, cell_keys) = taking.await?.ok_or(Failure::Cancelled)?;
                 self.update_lease_epoch(held.head.epoch);
                 fail::fail_point!("upload::after_take");
@@ -2899,16 +2908,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // cladefs: the host serves a cell of the tenant's: its pool of new cell KEKs, which forks
         // of its cells into new cells take, filled off this path (TASK-411.4).
         kms.refill(cell);
-        let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
-        let writer = Writer::holding_with_cleanup(
+        let post_take_cancel = matches!(self.options.still, head::Still::Here);
+        let keys = if post_take_cancel {
+            cancel.run(keys::ring(&**bucket, &cell_keys, cell, &held.head, true)).await?
+        } else {
+            keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?
+        };
+        let holding = Writer::holding_with_cleanup(
             bucket.clone(),
             cell,
             held,
             before,
             keys,
             self.options.inline_cleanup,
-        )
-        .await?;
+        );
+        let writer = if post_take_cancel { cancel.run(holding).await? } else { holding.await? };
         let opening = self.opened(writer, bucket, recovering, options, (placement, whole));
         let opened = Box::pin(opening).await?;
         Ok(Some(opened))
@@ -2983,8 +2997,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
         let (state, _) = bucket_cell::writer::newborn(cell, held.head.epoch);
-        let before =
-            Recovered { state, head: None, touched: BTreeSet::new(), layer: None, freed: None };
+        let before = Recovered {
+            state,
+            head: None,
+            touched: BTreeSet::new(),
+            layer: None,
+            freed: None,
+            footers: bucket_cell::recovery::Footers::new(),
+        };
         let writer = Writer::holding_with_cleanup(
             bucket.clone(),
             cell,
@@ -3214,6 +3234,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
             if self.progress().cut {
+                // Abort any background Peer WAL transition tasks immediately so a cut-short
+                // close can never mutate `<C>head` after returning (board 20833).
+                replicator.stop_background();
                 return Err(());
             }
             match futures::future::select(detaching.as_mut(), woken).await {

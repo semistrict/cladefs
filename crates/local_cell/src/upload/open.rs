@@ -26,7 +26,7 @@ pub async fn open<D: Dir>(
 /// Optional caller-cancellation signal threaded into pre-open network steps so an abandoned
 /// control call stops retrying unreachable object storage without leaking the uploader task or
 /// local directory claim (board 14867).
-pub(super) struct Cancel(pub(super) Option<BoxFuture<'static, ()>>);
+pub(super) struct Cancel(pub(super) Option<futures::future::Shared<BoxFuture<'static, ()>>>);
 
 impl Cancel {
     #[cfg(all(test, feature = "shuttle"))]
@@ -35,14 +35,14 @@ impl Cancel {
     }
 
     pub(super) fn new(cancel: Option<BoxFuture<'static, ()>>) -> Self {
-        Self(cancel)
+        Self(cancel.map(futures::FutureExt::shared))
     }
 
     pub(super) fn check(&mut self) -> Result<(), Failure> {
         let Some(cancel) = self.0.as_mut() else {
             return Ok(());
         };
-        if cancel.as_mut().now_or_never().is_some() {
+        if cancel.now_or_never().is_some() {
             self.0 = None;
             return Err(Failure::Cancelled);
         }
@@ -50,7 +50,13 @@ impl Cancel {
     }
 
     pub(super) fn take(&mut self) -> Option<BoxFuture<'static, ()>> {
-        self.0.take()
+        self.0.take().map(|shared| Box::pin(shared) as BoxFuture<'static, ()>)
+    }
+
+    /// Clones the cancellation signal without consuming `self` so post-take steps can also check
+    /// cancellation when safe (e.g. `Still::Here` unattended uploads yielding to a waiting guest).
+    pub(super) fn fork(&self) -> Option<BoxFuture<'static, ()>> {
+        self.0.clone().map(|shared| Box::pin(shared) as BoxFuture<'static, ()>)
     }
 
     pub(super) async fn run<T, E>(

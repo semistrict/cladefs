@@ -715,7 +715,8 @@ mod full_ops {
             Some(found)
                 if found.ephemeral_owner.is_some()
                     && found.copy == Some(copy)
-                    && found.end == 0 =>
+                    && found.end == 0
+                    && found.swaps == 0 =>
             {
                 Ok(Step::Write(ended(found, holder), true))
             }

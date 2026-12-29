@@ -270,7 +270,10 @@ async fn online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_
     // 4. Run online sweep while `open_child` is live: must skip `open_child` & `parent`, convert `closed`.
     let kms = world.kms.clone();
     let opts = bucket_cell::upgrade::Options {
-        lease_wait: Duration::from_secs(20),
+        // Under seeded `Heavy` bucket faults, `HEAD ping` + `GET ping` + `PUT pong` can hit
+        // multiple `ZOMBIE_HOLD`s (8 s each); stay well within `DEFAULT_WAIT` (45 s) while leaving
+        // headroom above two holds + poll interval.
+        lease_wait: Duration::from_secs(35),
         ratchet_settle: Duration::ZERO,
         ..Default::default()
     };

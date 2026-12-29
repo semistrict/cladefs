@@ -273,8 +273,12 @@ struct Shared {
     /// The last segment that the bucket has all of, and all before it: what a peer has of them, one
     /// attached from now on too, which may hold what an earlier stream of this writer's left on it.
     segments_in_bucket: Option<u64>,
-    /// True once `detach_and_close` has begun.
+    /// True once `detach_and_close` or `stop_background` has begun.
     closing: bool,
+    /// Handles for background transition/watcher tasks (`run_failover`, `handle_drain_requested`,
+    /// drain watcher) aborted when the cell closes or its uploader stops so a closed cell can
+    /// never mutate `<C>head` afterwards (board 20833).
+    bg_tasks: Vec<tokio::task::AbortHandle>,
 }
 
 /// Monotonic `u64` watermark with deterministic waiter wakeup (avoids `tokio::sync::watch`'s
@@ -376,10 +380,45 @@ impl PeerWalReplicator {
                 pending_commit_mid_segment: None,
                 segments_in_bucket: None,
                 closing: false,
+                bg_tasks: Vec::new(),
             }),
             transition_lock: tokio::sync::Mutex::new(()),
             state_changed: Notify::new(),
         })
+    }
+
+    /// Spawns a background transition/watcher task tracked on this replicator so closing or
+    /// cutting the uploader short aborts it cleanly. Returns without spawning if already closing.
+    fn spawn_bg<F>(&self, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.closing {
+            return;
+        }
+        g.bg_tasks.retain(|h| !h.is_finished());
+        let handle = tokio::spawn(fut);
+        g.bg_tasks.push(handle.abort_handle());
+    }
+
+    /// Marks the replicator closing, wakes any waiters, and aborts all spawned background
+    /// transition/watcher tasks so none can mutate `<C>head` after the cell closes or its
+    /// uploader is cut short.
+    pub fn stop_background(&self) {
+        let handles = {
+            let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.closing = true;
+            std::mem::take(&mut g.bg_tasks)
+        };
+        self.state_changed.notify_waiters();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    fn is_closing(&self) -> bool {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closing
     }
 
     /// Advances the S3 acknowledged commit watermark (`cold`) and trims active backup peer(s)
@@ -415,9 +454,11 @@ impl PeerWalReplicator {
         );
     }
 
-    /// The cell's uploader stopped, for `why`: the bucket gets no more of its commits, and what
-    /// waits for one of them fails.
+    /// The cell's uploader stopped, for `why`: the bucket gets no more of its commits, what
+    /// waits for one of them fails, and any background Peer WAL transition tasks stop so they can
+    /// never mutate `<C>head` after close.
     pub fn uploads_ended(&self, why: Failure) {
+        self.stop_background();
         self.cold.end(why);
     }
 
@@ -451,9 +492,9 @@ impl PeerWalReplicator {
         }
         (self.urge_upload)(recovered_commit);
         let this = Arc::clone(self);
-        drop(tokio::spawn(async move {
+        self.spawn_bg(async move {
             this.run_failover(old, false, orphan_drain).await;
-        }));
+        });
     }
 
     /// Current attached backup peer (if steady-state `Attached`).
@@ -583,15 +624,18 @@ impl PeerWalReplicator {
         // `Arc<TrackedStream>` (whose sender keeps the gRPC stream open on the backup peer) or a
         // strong `Arc<PeerWalReplicator>` after an aborted/fenced close.
         let drain_fut = stream.drain_requested();
-        drop(tokio::spawn(async move {
+        self.spawn_bg(async move {
             let draining = drain_fut.await;
             let Some(this) = weak.upgrade() else { return };
+            if this.is_closing() {
+                return;
+            }
             if draining {
                 this.handle_drain_requested(watched_peer).await;
             } else if let Some(ended) = watched.upgrade() {
                 this.enter_failover(&ended, 0);
             }
-        }));
+        });
     }
 
     /// Where `record`, of `bytes` in a peer's file, goes now.
@@ -1212,6 +1256,10 @@ impl PeerWalReplicator {
         if bucket_cell::buggify!(0.25) {
             bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
         }
+        if self.is_closing() {
+            new_stream.close(true).await;
+            return;
+        }
         // Swap `<C>head.wal_peer: old -> new_peer` while dual-acking continues (`zero pause`).
         match self.head.swap_wal_peer(Some(draining_peer.clone()), Some(new_peer)).await {
             Ok(true) => {
@@ -1273,9 +1321,9 @@ impl PeerWalReplicator {
         };
         if should_spawn {
             let this = Arc::clone(self);
-            drop(tokio::spawn(async move {
+            self.spawn_bg(async move {
                 this.run_failover(draining_peer, true, false).await;
-            }));
+            });
         }
     }
 
@@ -1311,9 +1359,9 @@ impl PeerWalReplicator {
             // A record may wait for room on it.
             self.state_changed.notify_waiters();
             let this = Arc::clone(self);
-            drop(tokio::spawn(async move {
+            self.spawn_bg(async move {
                 this.run_failover(failed_peer, true, false).await;
-            }));
+            });
         }
     }
 
@@ -1343,6 +1391,9 @@ impl PeerWalReplicator {
         }
         if bucket_cell::buggify!(0.25) {
             bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+        }
+        if self.is_closing() {
+            return;
         }
 
         let Ok(swapped) = self.head.swap_wal_peer(Some(failed_peer.clone()), None).await else {
@@ -1399,7 +1450,7 @@ impl PeerWalReplicator {
         // next commit instead of eagerly bumping `<C>head` on an idle or drain-only open; after
         // a live backup crash/handoff failure (`reattach`), eagerly attach a healthy replacement
         // peer excluding `failed_peer`.
-        if exclude_peer {
+        if exclude_peer && !self.is_closing() {
             let exclude = vec![failed_peer.addr];
             if let Err(err) = self.attach_locked(&exclude).await {
                 log::warn!("peer WAL: re-attach after failover failed: {err}");
@@ -1420,7 +1471,7 @@ impl PeerWalReplicator {
         committed: u64,
         clear_open_host: bool,
     ) -> Result<(), Failure> {
-        let (target, was_attached, traced_committed, max_peer_acked) = {
+        let (target, was_attached, traced_committed, max_peer_acked, bg_handles) = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.closing = true;
             (
@@ -1428,8 +1479,12 @@ impl PeerWalReplicator {
                 matches!(g.ctrl, Ctrl::Attached { .. }),
                 committed.max(g.last_submitted),
                 g.max_peer_acked,
+                std::mem::take(&mut g.bg_tasks),
             )
         };
+        for handle in bg_handles {
+            handle.abort();
+        }
         if was_attached {
             bucket_cell::trace_peer_wal!(
                 Some(self.cell),
@@ -1515,6 +1570,16 @@ fn record_handoff_wait_check(lag: u64) {
         if lag > 0 { "handoff_lag" } else { "handoff_ready" },
     );
     bucket_cell::buggify::probe("peer_wal.handoff_wait_check");
+}
+
+impl Drop for PeerWalReplicator {
+    fn drop(&mut self) {
+        for handle in
+            std::mem::take(&mut self.state.get_mut().unwrap_or_else(|e| e.into_inner()).bg_tasks)
+        {
+            handle.abort();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -356,6 +356,10 @@ pub struct Recovered<S = State> {
     /// (board 14284), so a subsequent clean close checkpoints frees uploaded by an earlier
     /// uncleanly stopped opening.
     pub freed: Option<u64>,
+    /// Immutable MAC-verified segment footers already read while walking uncounted segments
+    /// during this recovery (so a follow-on `states::freeze` or `recover_on_with` does not
+    /// re-fetch the same segment tails over WAN).
+    pub footers: Footers,
 }
 
 impl<S> Recovered<S> {
@@ -382,15 +386,23 @@ impl<S> Recovered<S> {
 pub fn forked(parent: Arc<State>, child: CellId) -> Recovered {
     let state = Layered::inheriting(parent.clone(), child);
     let touched = BTreeSet::new();
-    Recovered { state, head: None, touched, layer: Some(parent), freed: None }.flatten()
+    Recovered {
+        state,
+        head: None,
+        touched,
+        layer: Some(parent),
+        freed: None,
+        footers: Footers::new(),
+    }
+    .flatten()
 }
 
 impl Recovered<Layers> {
     /// The cell's state, its layers in one.
     pub(crate) fn flatten(self) -> Recovered {
-        let Self { state, head, touched, layer, freed } = self;
+        let Self { state, head, touched, layer, freed, footers } = self;
         let state = state.placed(Layered::flatten);
-        Recovered { state, head, touched, layer, freed }
+        Recovered { state, head, touched, layer, freed, footers }
     }
 }
 
@@ -518,12 +530,21 @@ pub async fn recover_under_from(
     ring: &Ring,
 ) -> Result<Recovered, Error> {
     // cladefs: of a record, past its newest state's end as a reader finds it (doc-33): what a
-    // take of it would freeze, which a host's log is put after.
-    let head = match head {
-        Some(head) => Some(crate::states::walked(bucket, cell, head, ring).await?),
-        None => None,
+    // take of it would freeze, which a host's log is put after. Keep the walked footers so
+    // neither `recover_layers_from_with` nor a subsequent `states::freeze` re-fetches them.
+    let (head, footers) = match head {
+        Some(head) => {
+            let (head, footers) =
+                crate::states::walked_with_footers(bucket, cell, head, ring).await?;
+            (Some(head), footers)
+        }
+        None => (None, Footers::new()),
     };
-    recover_under_named(bucket, cell, origin, head, ring).await
+    let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
+    let mut recovered =
+        recover_layers_from_with(&checkpoints, cell, origin, Some(head), &footers).await?.flatten();
+    recovered.footers = footers;
+    Ok(recovered)
 }
 
 /// cladefs: [`recover_under_from`], not walked: the state of `cell` as `head`, read before, names
@@ -603,7 +624,17 @@ async fn recover_layers_from<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     origin: Option<Origin>,
+    first: Option<Option<Head>>,
+) -> Result<Recovered<Layers>, Error> {
+    recover_layers_from_with(checkpoints, cell, origin, first, &Footers::new()).await
+}
+
+async fn recover_layers_from_with<B: Bucket>(
+    checkpoints: &Checkpoints<'_, B>,
+    cell: CellId,
+    origin: Option<Origin>,
     mut first: Option<Option<Head>>,
+    known: &Footers,
 ) -> Result<Recovered<Layers>, Error> {
     for _ in 0..RESTARTS {
         let head = match first.take() {
@@ -611,7 +642,7 @@ async fn recover_layers_from<B: Bucket>(
             // cladefs: as a reader finds what the cell holds, past its newest state (doc-33).
             None => crate::states::view(checkpoints.bucket, cell, checkpoints.keys).await?,
         };
-        match attempt(checkpoints, cell, origin, head, &Footers::new()).await {
+        match attempt(checkpoints, cell, origin, head, known).await {
             Ok(recovered) => return Ok(recovered),
             Err(Attempt::Restart) => {}
             Err(Attempt::Failed(error)) => return Err(error),
@@ -698,6 +729,7 @@ pub async fn recover_version_with_head(
                         touched,
                         layer: Some(state),
                         freed: None,
+                        footers: Footers::new(),
                     },
                     exact_checkpoint,
                 ));
@@ -1496,7 +1528,7 @@ pub async fn recover_on_with(
     ring: &Ring,
     known: &Footers,
 ) -> Result<Recovered, Error> {
-    let Recovered { state, head: was, touched, layer, freed } = before;
+    let Recovered { state, head: was, touched, layer, freed, footers } = before;
     let cell = state.cell;
     let anew = |head| recover_from_with(bucket, cell, origin, head, ring, known);
     // cladefs: what `before` named a prefix of what `head` names, or recovered anew: a view walked
@@ -1512,7 +1544,7 @@ pub async fn recover_on_with(
         return anew(head).await;
     }
     let mut recovered =
-        Recovered { state: Layered::of(state), head: head.clone(), touched, layer, freed };
+        Recovered { state: Layered::of(state), head: head.clone(), touched, layer, freed, footers };
     match follow((bucket, ring), &mut recovered, from, known).await {
         Ok(()) => Ok(recovered.flatten()),
         Err(Attempt::Restart) => anew(head).await,
@@ -1587,7 +1619,8 @@ async fn attempt<B: Bucket>(
             Attempt::Failed(Error::Corrupt(format!("{cell}: checkpoint through segment overflow")))
         })?,
     };
-    let mut recovered = Recovered { state, head, touched, layer, freed: None };
+    let mut recovered =
+        Recovered { state, head, touched, layer, freed: None, footers: Footers::new() };
     follow((bucket, checkpoints.keys), &mut recovered, from, known).await?;
     Ok(recovered)
 }

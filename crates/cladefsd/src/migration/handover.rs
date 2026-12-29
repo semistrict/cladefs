@@ -633,10 +633,14 @@ impl Looked {
             return Some(true);
         }
         if self.copies.iter().any(named) {
-            // On this host: still at the plan's source (including a restarted source whose disk
-            // still holds the prior boot's directory), or moved to another host (such as the
-            // target, whose boot ID differs from the source's).
-            return Some(!p.at_source(head) && !p.may_be_from(here));
+            // On this host: for an ephemeral cell, `head.ephemeral_owner` alone determines
+            // whether it is still at the plan's `source_inc` (even if a prior boot's directory
+            // remains on this disk); for a persistent cell (not matched by `at_target` /
+            // `moved_persistent` above), holding the named copy means it stayed at its source.
+            return Some(match p.mode {
+                Mode::Ephemeral { .. } => !p.at_source(head),
+                Mode::Persistent { .. } => false,
+            });
         }
         match (p.at_source(head), head.ephemeral_owner) {
             (true, _) if !p.may_be_from(here) => Some(false),

@@ -113,9 +113,11 @@ pub(super) async fn hold_to_write_taking_kept(
     daemon.table.hold_to_write(key, connection, CLOSING_WAIT).await
 }
 
-/// How long holding a cell waits for a connection whose VM process is gone to let it go: as a VM
-/// restored from a snapshot at once opens the cell its VM had (TASK-39.1).
-pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long holding a cell waits for a connection whose VM process is gone (or an unattended
+/// uploader yielding to a foreground opener) to let it go: as a VM restored from a snapshot at
+/// once opens the cell its VM had (TASK-39.1). Must exceed two `ZOMBIE_HOLD`s (16 s) so an
+/// in-flight `head::take` or close step delayed by bucket tail latency does not return `EBUSY`.
+pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// cladefs: how long control operations (`SyncCell`, `MakeVersion`, `DeleteCell`, `DropVersions`,
 /// `ShareVersion`, `Versions`, `StatCell`, `LogicalCapacity`, `ForkCell`, `PlaceCell`,

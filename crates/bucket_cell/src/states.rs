@@ -639,7 +639,7 @@ pub(crate) async fn walked_to(
     keys: &Ring,
 ) -> Result<Head, Error> {
     match at >= head.end {
-        true => Ok(walked_reading(bucket, cell, head, keys, true, None).await?.0),
+        true => Ok(walked_reading(bucket, cell, head, keys, true, None, &Footers::new()).await?.0),
         false => Ok(head),
     }
 }
@@ -655,7 +655,18 @@ pub async fn walked(
     head: Head,
     keys: &Ring,
 ) -> Result<Head, Error> {
-    Ok(walked_reading(bucket, cell, head, keys, false, None).await?.0)
+    Ok(walked_reading(bucket, cell, head, keys, false, None, &Footers::new()).await?.0)
+}
+
+/// [`walked`], returning the immutable MAC-verified footers read during the walk so subsequent
+/// recovery and `freeze` steps do not re-fetch the same segment tails.
+pub(crate) async fn walked_with_footers(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Head,
+    keys: &Ring,
+) -> Result<(Head, Footers), Error> {
+    walked_reading(bucket, cell, head, keys, false, None, &Footers::new()).await
 }
 
 /// [`walked`], with the footers it read. When `walk_deleted` is `true` (used by [`walked_to`] /
@@ -669,12 +680,13 @@ async fn walked_reading(
     keys: &Ring,
     walk_deleted: bool,
     seen_segments: Option<&mut BTreeSet<String>>,
+    known: &Footers,
 ) -> Result<(Head, Footers), Error> {
     if head.deleted() && !walk_deleted {
         return Ok((head, Footers::new()));
     }
     let Some(from) = head.opened_epoch() else { return Ok((head, Footers::new())) };
-    let walked = walk(bucket, cell, (from, head.end), keys, seen_segments).await?;
+    let walked = walk(bucket, cell, (from, head.end), keys, seen_segments, known).await?;
     let Walked { end, cuts, footers } = walked;
     let end = end.max(head.end);
     if head.deleted() {
@@ -717,6 +729,19 @@ pub async fn freeze(
     keys: &Ring,
     collect_leftovers: bool,
 ) -> Result<Frozen, Error> {
+    freeze_with_footers(bucket, cell, claimed, keys, collect_leftovers, &Footers::new()).await
+}
+
+/// Like [`freeze`], reusing immutable MAC-verified segment footers already read before the take
+/// (e.g. by `recover_under_from`) so listed segments are not fetched twice over WAN.
+pub async fn freeze_with_footers(
+    bucket: &impl Bucket,
+    cell: CellId,
+    claimed: &crate::head::Held,
+    keys: &Ring,
+    collect_leftovers: bool,
+    known: &Footers,
+) -> Result<Frozen, Error> {
     let taking = |record: &Record| (record.epoch, record.holder);
     let (mut version, mut record) = (claimed.version().clone(), Record::of(&claimed.head));
     let claimed_epoch = record.epoch;
@@ -752,6 +777,7 @@ pub async fn freeze(
             keys,
             false,
             collect_leftovers.then_some(&mut leftovers),
+            known,
         )
         .await?;
         // Keep only predecessor-epoch (`epoch < claimed_epoch`) states and segments.
@@ -789,6 +815,7 @@ async fn walk(
     (epoch, start): (u64, u64),
     keys: &Ring,
     mut seen_segments: Option<&mut BTreeSet<String>>,
+    known: &Footers,
 ) -> Result<Walked, Error> {
     let metas = bucket::list(bucket, &layout::segments(cell, epoch)).await?;
     let mut listed = BTreeSet::new();
@@ -806,7 +833,7 @@ async fn walk(
         }
     }
     if rules().contiguous_prefix {
-        return walk_contiguous(bucket, cell, (epoch, start), keys, &listed).await;
+        return walk_contiguous(bucket, cell, (epoch, start), keys, &listed, known).await;
     }
     let last = listed.range(start..).next_back();
     let end = last.map_or(start, |last| last.saturating_add(1));
@@ -826,14 +853,19 @@ async fn walk_contiguous(
     (epoch, start): (u64, u64),
     keys: &Ring,
     listed: &BTreeSet<u64>,
+    known: &Footers,
 ) -> Result<Walked, Error> {
     use futures::StreamExt as _;
     // The listed run from `start` with none missing.
     let run = (listed.range(start..).copied().zip(start..)).take_while(|(at, next)| at == next);
     let mut read = futures::stream::iter(run.map(|(at, _)| at))
         .map(|at| async move {
-            let footer = crate::recovery::segment_footer((bucket, keys), cell, (at, epoch));
-            Ok::<_, Error>((layout::segment(cell, at, epoch), footer.await?))
+            let key = layout::segment(cell, at, epoch);
+            let footer = match known.get(&key) {
+                Some(footer) => Some(footer.clone()),
+                None => crate::recovery::segment_footer((bucket, keys), cell, (at, epoch)).await?,
+            };
+            Ok::<_, Error>((key, footer))
         })
         .buffered(WALK_AT_ONCE);
     let mut walked = Walked { end: start, cuts: Vec::new(), footers: Footers::new() };

@@ -463,8 +463,12 @@ impl<B: Bucket> Writer<B> {
         let mut walked = recovery::Footers::new();
         let mut freeze_leftovers = BTreeSet::new();
         if opens_later {
-            let states::Frozen { head: mut frozen, footers, leftovers } =
-                Box::pin(states::freeze(&*bucket, cell, &held, &keys, track_cleanup)).await?;
+            let empty = recovery::Footers::new();
+            let known = before.as_ref().map_or(&empty, |b| &b.footers);
+            let states::Frozen { head: mut frozen, footers, leftovers } = Box::pin(
+                states::freeze_with_footers(&*bucket, cell, &held, &keys, track_cleanup, known),
+            )
+            .await?;
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
                 frozen.versions.clear();

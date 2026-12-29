@@ -270,7 +270,14 @@ async fn clear_empty_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Re
     {
         return Ok(());
     }
-    retire_ephemeral_at(daemon, path).await?;
+    // An unmade creation never holds handover markers (`OFFERED`/`STAGED`); if one is present,
+    // this directory came from a handover copy whose removal was interrupted, so remove it locally
+    // without touching the bucket head.
+    let from_handover = exists(&path.join(cladefs_core::cell_dir::OFFERED)).await?
+        || exists(&path.join(cladefs_core::cell_dir::STAGED)).await?;
+    if !from_handover {
+        retire_ephemeral_at(daemon, path).await?;
+    }
     let removed = host_fs::blocking_async(|| {
         match local_cell::remove_dir_all_on(daemon.host.local(), path) {
             Ok(()) => Ok(()),
