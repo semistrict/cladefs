@@ -785,9 +785,13 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
     }));
     assert_eq!(failure(non_blk), (Code::InvalidArgument, Errno::EINVAL));
 
-    // 4. Warm the cache on daemon A too, then verify DropVersions causes BOTH daemon A and
-    // remote daemon B (without ShrinkMemory!) to fail immediately with ENOENT on trusted-head
-    // re-verification.
+    // 4. Warm the cache on daemon A too, then verify DropVersions:
+    // - Local daemon A invalidates its cache immediately (`len > 0` fails with ENOENT).
+    // - Remote daemon B's warm `len > 0` fast path serves from its pinned cached reader without
+    //   hitting the bucket's trusted head on every chunk read.
+    // - Remote daemon B's explicit `len == 0` liveness/capacity probe re-verifies the trusted
+    //   head, observes ENOENT immediately, and evicts the cached block reader so subsequent reads
+    //   also fail with ENOENT.
     let from_a = daemon_a
         .runtime
         .block_on(daemon_a.client.read_version(ReadVersionRequest {
@@ -804,26 +808,64 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
     assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 1);
 
     daemon_a.drop_versions(cell, &[version]).unwrap();
-    for (label, d) in [("daemon_a", &mut daemon_a), ("daemon_b", &mut daemon_b)] {
-        let after_drop = d.runtime.block_on(d.client.read_version(ReadVersionRequest {
+    let after_local_drop =
+        daemon_a.runtime.block_on(daemon_a.client.read_version(ReadVersionRequest {
             tenant: cell.tenant,
             cell: cell.id,
             version,
             offset: 0,
             len: 64,
         }));
-        assert_eq!(
-            failure(after_drop),
-            (Code::NotFound, Errno::ENOENT),
-            "{label} should observe DropVersions immediately"
-        );
-    }
+    assert_eq!(
+        failure(after_local_drop),
+        (Code::NotFound, Errno::ENOENT),
+        "local daemon_a should invalidate cached block reader immediately on DropVersions"
+    );
     assert_eq!(daemon_a.inner.cached_block_readers_for_test(), 0);
+
+    // Warm `len > 0` on daemon B must hit the cached pinned reader without re-listing the bucket.
+    let pinned_fast = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 0,
+            len: head_bytes.len() as u32,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(pinned_fast.data, head_bytes);
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 1);
+
+    // Explicit `len == 0` probe re-verifies trusted head, returns ENOENT, and evicts the cache.
+    let remote_probe = daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+        tenant: cell.tenant,
+        cell: cell.id,
+        version,
+        offset: 0,
+        len: 0,
+    }));
+    assert_eq!(
+        failure(remote_probe),
+        (Code::NotFound, Errno::ENOENT),
+        "remote daemon_b probe (len == 0) should observe DropVersions immediately"
+    );
     assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
 
-    // 5. Cut a second version, read on daemon B, verify DeleteCell makes daemon B return ENOENT
-    // immediately, and verify ShrinkMemory(None) + idle reaper release cached readers without
-    // subsequent RPCs.
+    let after_remote_evict =
+        daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 0,
+            len: 64,
+        }));
+    assert_eq!(failure(after_remote_evict), (Code::NotFound, Errno::ENOENT));
+
+    // 5. Cut a second version, read on daemon B, verify idle reaper + ShrinkMemory(None) evict
+    // cached readers without subsequent RPCs, and verify DeleteCell makes daemon B's probe return
+    // ENOENT and evict its cache immediately.
     let ver2 = daemon_a.version(cell).unwrap().version;
     daemon_b.inner.set_block_reader_idle_ttl_for_test(std::time::Duration::from_millis(120));
     let r2 = daemon_b
@@ -874,7 +916,17 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
         }))
         .unwrap();
     daemon_a.delete(cell).unwrap();
-    let after_delete =
+    let after_delete_probe =
+        daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: 0,
+        }));
+    assert_eq!(failure(after_delete_probe), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
+    let after_delete_read =
         daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
             tenant: cell.tenant,
             cell: cell.id,
@@ -882,6 +934,5 @@ fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
             offset: 0,
             len: 16,
         }));
-    assert_eq!(failure(after_delete), (Code::NotFound, Errno::ENOENT));
-    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
+    assert_eq!(failure(after_delete_read), (Code::NotFound, Errno::ENOENT));
 }

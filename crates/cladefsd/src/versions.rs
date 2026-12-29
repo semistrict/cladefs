@@ -294,16 +294,51 @@ impl Versions {
         &self,
         daemon: &Arc<Daemon>,
         key: Key,
+        reverify: bool,
     ) -> Result<(Arc<VersionReader>, Arc<block_device::BlockDevice>, u64), CellError> {
+        // Fast path for warm chunk reads (`len > 0`): reuse the cached `VersionReader` (backed by
+        // its live `ReaderPin`) and `BlockDevice` directly in memory without hitting the bucket's
+        // trusted head (`ListObjects` + `GetObject`) or serializing on `slot.lock()`.
+        //
+        // Local `DropVersions` / `DeleteCell` / `ShredCell` / `ShrinkMemory` / drain evict
+        // `block_readers` immediately; KMS ring revocation and pin expiry are caught in memory via
+        // `reader.is_halted()` / `reader.info()`; explicit capacity/liveness probes (`len == 0`,
+        // `reverify == true`) and cache misses always re-verify against the trusted head.
+        if !reverify {
+            let now = tokio::time::Instant::now();
+            let cached = {
+                let cache = &mut *self.block_readers.lock().unwrap();
+                cache.purge_stale(now);
+                if let Some(entry) = cache.entries.get_mut(&key) {
+                    if !entry.reader.is_halted() && entry.reader.info().is_ok() {
+                        if !cache.closed {
+                            cache.seq = cache.seq.wrapping_add(1);
+                            entry.last_used = now;
+                            entry.seq = cache.seq;
+                        }
+                        Some((
+                            Arc::clone(&entry.reader),
+                            Arc::clone(&entry.blocks),
+                            entry.capacity,
+                        ))
+                    } else {
+                        cache.entries.remove(&key);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(hit) = cached {
+                return Ok(hit);
+            }
+        }
+
         // Snapshot the invalidation generation BEFORE any await (`open_uploaded` / `recover`) so
         // any concurrent DropVersions / DeleteCell / ShredCell / ShrinkMemory / drain fences this
         // call from populating or refreshing the cache.
         let cache_gen = self.block_readers.lock().unwrap().generation;
 
-        // Always re-verify trusted version admission (name, origin, kind, deletion, shredding) on
-        // every unary ReadVersion call so a remote DropVersions/DeleteCell/ShredCell is observed
-        // immediately rather than masked by a cached ReaderPin. When the version is still live and
-        // its VersionReader is cached below, open_uploaded reuses the live reader & ReaderPin.
         let reader = match self.open_uploaded(daemon, key, Kind::Disk).await {
             Ok(reader) => reader,
             Err(err) => {
@@ -410,7 +445,9 @@ impl Versions {
             None
         };
         for attempt in 0..MAX_OPEN_RETRIES {
-            let (reader, blocks, capacity) = match self.open_read_only_block(daemon, key).await {
+            let reverify = len == 0 || attempt > 0;
+            let (reader, blocks, capacity) =
+                match self.open_read_only_block(daemon, key, reverify).await {
                 Ok(opened) => opened,
                 Err(err) if err.errno == Errno::ESTALE && attempt + 1 < MAX_OPEN_RETRIES => {
                     self.invalidate_block_reader(key);

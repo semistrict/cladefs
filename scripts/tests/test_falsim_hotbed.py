@@ -553,6 +553,12 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             req = bridge.explore_calls[0]
             self.assertEqual(req["shards"], 2)
             self.assertEqual(req["node"], "vultr-ord-b92f")
+            self.assertGreaterEqual(req["mem_bytes"], 4 << 30)
+            self.assertGreater(
+                explore.estimate_hotbed_mem_bytes(req["spec"], 8),
+                explore.estimate_hotbed_mem_bytes(req["spec"], 4),
+            )
+            self.assertGreater(explore.estimate_hotbed_mem_bytes(req["spec"], 4), 4 << 30)
             self.assertEqual(req["known_probes"], ["extra_probe", "fdisk_commit", "manual_probe"])
             self.assertEqual(req["override"]["falsim"]["sha256"], sha)
             self.assertEqual(req["spec"]["nodes"][0]["root"], "cladefs-snap://fsnap-42")

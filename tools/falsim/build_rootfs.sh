@@ -305,7 +305,11 @@ if [ "$VM" = 1 ]; then
     find "$INITRAMFS" -exec touch -h -d "@0" {} +
 
     mkdir -p "$STAGE/vm"
-    (cd "$INITRAMFS" && find . | LC_ALL=C sort | cpio --quiet -o -H newc -R 0:0) > "$STAGE/vm/initrd"
+    CPIO_REPRO=()
+    if cpio --help 2>&1 | grep -q -- '--reproducible'; then
+        CPIO_REPRO=(--reproducible)
+    fi
+    (cd "$INITRAMFS" && find . | LC_ALL=C sort | cpio --quiet "${CPIO_REPRO[@]}" -o -H newc -R 0:0) > "$STAGE/vm/initrd"
     stage_stripped "$vmlinux" "$STAGE/vm/vmlinux" "vmlinux"
     stage_stripped "$firecracker" "$STAGE/bin/firecracker" "firecracker"
     chmod 755 "$STAGE/bin/firecracker"
