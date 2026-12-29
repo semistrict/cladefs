@@ -39,7 +39,7 @@
 #   FALSIM_KERNEL      a guest kernel to use instead of building one (`local` mode; with FALSIM_INITRD)
 #   FALSIM_INITRD      a guest initrd to use instead of building one (`local` mode; with FALSIM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image or `.snapshot` ref (default 0)
-#   SANCOV             1 for the SanCov rootfs (--config=falsim-sancov-x86_64; default 0)
+#   SANCOV             1 for the SanCov rootfs (--config=falsim-sancov-x86_64; default 1)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six, and
 #                      vm_crash, which boots cladefs's own Firecracker and guest kernel)
 #   EXPLORE_BUDGET_S   each suite's --time-budget-s: when it stops starting branches (default 600)
@@ -112,7 +112,7 @@ FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
 FALSIM_REV="${FALSIM_REV:-$PINNED_FALSIM_REV}"
 FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
-SANCOV="${SANCOV:-0}"
+SANCOV="${SANCOV:-1}"
 EXPLORE_RUN_ALL="${EXPLORE_RUN_ALL:-1}"
 EXPLORE_MAX_GROUPS="${EXPLORE_MAX_GROUPS:-8}"
 EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
