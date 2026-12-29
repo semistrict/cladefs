@@ -1,4 +1,6 @@
 {
+  ".claude/agents/surface-parity-reviewer.md": 2720,
+  ".claude/agents/test-signal-reviewer.md": 2327,
   ".claude/agents/verifying-reviewer.md": 2869,
   "AGENTS.md": 8768
 }

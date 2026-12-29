@@ -14,13 +14,22 @@ update `profiles/schema.json` and `profiles/SCHEMA.md`, and rewrite EVERY existi
 import argparse
 import json
 import math
+import os
 import re
+import statistics
 import sys
+import time
 from pathlib import Path
 
 from pylib.repo import ROOT
 
 CURRENT_SCHEMA_VERSION = 2
+
+# Host load and A/A noise calibration thresholds (modeled on d7's scripts/metrics/core/report.ts).
+HEAVY_LOAD_PER_CPU = 0.75
+HEAVY_OTHER_CPU_SHARE = 0.25
+HEAVY_STEAL_PCT = 2.0
+NOISY_AA_SHARE = 0.5
 
 PROFILES_DIR = ROOT / "profiles"
 
@@ -401,7 +410,181 @@ def spread_pct(metric):
     return (max(samples) - min(samples)) / abs(metric["value"]) * 100.0
 
 
-def compare_runs(left, right, suite_filter=None):
+def bootstrap_median_difference(a, b, *, resamples=2000, seed=0x5EED):
+    """Deterministic 95% bootstrap confidence interval of `median(b) - median(a)`."""
+    if not a or not b:
+        return None
+    state = seed & 0xFFFFFFFF
+
+    def rand_u32():
+        nonlocal state
+        state = (state + 0x6D2B79F5) & 0xFFFFFFFF
+        t = ((state ^ (state >> 15)) * (1 | state)) & 0xFFFFFFFF
+        t = (t + (((t ^ (t >> 7)) * (61 | t)) & 0xFFFFFFFF)) ^ t
+        return (t ^ (t >> 14)) & 0xFFFFFFFF
+
+    na, nb = len(a), len(b)
+    diffs = []
+    for _ in range(resamples):
+        sa = [a[rand_u32() % na] for _ in range(na)]
+        sb = [b[rand_u32() % nb] for _ in range(nb)]
+        diffs.append(statistics.median(sb) - statistics.median(sa))
+    diffs.sort()
+    lo_idx = max(0, int(0.025 * resamples) - 1)
+    hi_idx = min(resamples - 1, int(0.975 * resamples) - 1)
+    return (diffs[lo_idx], diffs[hi_idx])
+
+
+def _ceil_significant(value):
+    """Round up to two significant digits so a calibrated floor never undercuts observed A/A noise."""
+    if value <= 0:
+        return 0.0
+    step = 10.0 ** (math.floor(math.log10(value)) - 1)
+    return round(math.ceil(value / step) * step, 6)
+
+
+def sample_host_load(proc_stat=Path("/proc/stat"), interval_s=0.1):
+    """Sample current host load (`load1`, `cpus`, and Linux `steal_pct` when `/proc/stat` exists)."""
+    cpus = os.cpu_count() or 1
+    load1 = None
+    if hasattr(os, "getloadavg"):
+        try:
+            load1 = round(os.getloadavg()[0], 2)
+        except OSError:
+            load1 = None
+    steal_pct = None
+    if proc_stat.is_file():
+        def _read_cpu_totals():
+            first = proc_stat.read_text(encoding="utf-8").splitlines()[0].split()
+            if first[0] != "cpu" or len(first) < 9:
+                return None
+            vals = [int(x) for x in first[1:]]
+            return sum(vals), vals[7]  # total jiffies, steal jiffies
+
+        t0 = _read_cpu_totals()
+        if t0 is not None:
+            if interval_s > 0:
+                time.sleep(interval_s)
+            t1 = _read_cpu_totals()
+            if t1 is not None and t1[0] > t0[0]:
+                steal_pct = round((t1[1] - t0[1]) / (t1[0] - t0[0]) * 100.0, 2)
+    return {"cpus": cpus, "load1": load1, "steal_pct": steal_pct, "other_cpu_cores": None}
+
+
+def host_load_warnings(
+    side,
+    cpus,
+    *,
+    load1=None,
+    steal_pct=None,
+    other_cpu_cores=None,
+    steal_threshold=HEAVY_STEAL_PCT,
+    load_per_cpu=HEAVY_LOAD_PER_CPU,
+    other_cpu_share=HEAVY_OTHER_CPU_SHARE,
+):
+    """Return warning lines if CPU steal or competing host load makes `side` suspect."""
+    warnings = []
+    if steal_pct is not None and steal_pct >= steal_threshold:
+        warnings.append(
+            f"{side} saw {steal_pct:.1f}% CPU steal (>= {steal_threshold:.1f}%); "
+            "hypervisor contention makes timings suspect"
+        )
+    if cpus and other_cpu_cores is not None and other_cpu_cores >= cpus * other_cpu_share:
+        warnings.append(
+            f"{side} ran alongside {other_cpu_cores:.1f} competing CPU cores on {cpus} CPUs "
+            f"(>= {other_cpu_share * 100:.0f}%); rerun on an isolated host before trusting a delta"
+        )
+    elif cpus and load1 is not None and load1 >= cpus * load_per_cpu:
+        warnings.append(
+            f"{side} ran under heavy host load (load1={load1:.2f} on {cpus} CPUs, "
+            f">= {load_per_cpu:.2f}/CPU); rerun on a quieter host before trusting a delta"
+        )
+    return warnings
+
+
+def _parse_host_load_arg(raw):
+    """Parse `--*-host-load` from JSON text, a JSON file path, or `k=v,k=v` pairs."""
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    if raw.lstrip().startswith("{"):
+        return json.loads(raw)
+    parsed = {}
+    for pair in raw.split(","):
+        if "=" not in pair:
+            raise ValueError(f"invalid host-load entry {pair!r}; expected key=value or JSON")
+        k, v = pair.split("=", 1)
+        parsed[k.strip()] = float(v.strip())
+    return parsed
+
+
+def compute_noise_floors(pairs, suite_filter=None):
+    """Derive per-metric A/A noise floors from `[(run_a, run_b), ...]` same-commit pairs."""
+    found = {}
+    for left, right in pairs:
+        lm = {
+            (c["suite"], c["name"], m["name"]): m
+            for c in left["cases"]
+            if not suite_filter or c["suite"] == suite_filter
+            for m in c["metrics"]
+        }
+        rm = {
+            (c["suite"], c["name"], m["name"]): m
+            for c in right["cases"]
+            if not suite_filter or c["suite"] == suite_filter
+            for m in c["metrics"]
+        }
+        for key in sorted(set(lm) & set(rm)):
+            a, b = lm[key], rm[key]
+            if a["unit"] != b["unit"]:
+                continue
+            metric_key = f"{key[0]}/{key[1]}/{key[2]}"
+            sa = [float(x) for x in (a.get("samples") or [a["value"]])]
+            sb = [float(x) for x in (b.get("samples") or [b["value"]])]
+            ma, mb = statistics.median(sa), statistics.median(sb)
+            if len(sa) > 1 and len(sb) > 1:
+                lo, hi = bootstrap_median_difference(sa, sb)
+                half_width = (hi - lo) / 2.0
+            else:
+                half_width = abs(mb - ma)
+            entry = found.setdefault(
+                metric_key, {"unit": a["unit"], "medians": [], "half_width": 0.0, "aa_diff": 0.0}
+            )
+            entry["medians"].append(statistics.median(sa + sb))
+            entry["half_width"] = max(entry["half_width"], half_width)
+            entry["aa_diff"] = max(entry["aa_diff"], abs(mb - ma))
+
+    rows = []
+    floors = {}
+    for metric_key, entry in sorted(found.items()):
+        med = statistics.median(entry["medians"])
+        floor_val = _ceil_significant(max(entry["half_width"] / 2.0, entry["aa_diff"]))
+        gate = entry["half_width"] == 0.0 or entry["half_width"] <= abs(med) * NOISY_AA_SHARE
+        rows.append({
+            "metric": metric_key,
+            "unit": entry["unit"],
+            "median": round(med, 3),
+            "half_width": round(entry["half_width"], 3),
+            "aa_diff": round(entry["aa_diff"], 3),
+            "floor": floor_val,
+            "gate": gate,
+        })
+        floors[metric_key] = {"floor": floor_val, "gate": gate, "unit": entry["unit"]}
+    return {"floors": floors, "rows": rows}
+
+
+def compare_runs(
+    left,
+    right,
+    suite_filter=None,
+    *,
+    floors=None,
+    threshold_pct=10.0,
+    left_host_load=None,
+    right_host_load=None,
+):
     """Compare two validated runs by (suite, case.name, metric.name)."""
     warnings = []
     for key in ("host", "arch", "os", "build_config", "isolated_bench"):
@@ -409,6 +592,32 @@ def compare_runs(left, right, suite_filter=None):
         rv = right["environment"].get(key)
         if lv != rv:
             warnings.append(f"environment.{key} differs: {lv!r} vs {rv!r}")
+
+    if left["environment"].get("isolated_bench") is False or right["environment"].get("isolated_bench") is False:
+        non_iso = [
+            side for side, run in (("baseline", left), ("candidate", right))
+            if run["environment"].get("isolated_bench") is False
+        ]
+        warnings.append(
+            f"{' and '.join(non_iso)} ran with isolated_bench=false; competing host load or CPU steal may add noise"
+        )
+
+    for side, run, hl in (
+        ("baseline", left, left_host_load),
+        ("candidate", right, right_host_load),
+    ):
+        if hl:
+            warnings.extend(
+                host_load_warnings(
+                    side,
+                    hl.get("cpus") or run["environment"].get("cpus"),
+                    load1=hl.get("load1"),
+                    steal_pct=hl.get("steal_pct"),
+                    other_cpu_cores=hl.get("other_cpu_cores"),
+                )
+            )
+
+    floors_map = (floors.get("floors") if isinstance(floors, dict) and "floors" in floors else floors) or {}
 
     def index(run):
         out = {}
@@ -439,6 +648,28 @@ def compare_runs(left, right, suite_filter=None):
             speedup = (av / bv) if bv != 0.0 else None
         else:
             speedup = None
+
+        metric_key = f"{suite}/{case_name}/{metric_name}"
+        calibrated = floors_map.get(metric_key)
+        sa = [float(x) for x in (a.get("samples") or [])]
+        sb = [float(x) for x in (b.get("samples") or [])]
+        ci = bootstrap_median_difference(sa, sb) if len(sa) > 1 and len(sb) > 1 else None
+        verdict = None
+        if calibrated is not None or ci is not None:
+            floor_abs = calibrated["floor"] if calibrated is not None else 0.0
+            limit = max(floor_abs, abs(av) * (threshold_pct / 100.0))
+            lo, hi = ci if ci is not None else (bv - av, bv - av)
+            if direction == "lower_is_better":
+                moved = "worse" if lo > limit else ("better" if hi < -limit else "within noise")
+            elif direction == "higher_is_better":
+                moved = "better" if lo > limit else ("worse" if hi < -limit else "within noise")
+            else:
+                moved = "informational"
+            if calibrated is not None and not calibrated.get("gate", True) and moved in ("better", "worse"):
+                verdict = f"{moved} (too noisy to gate)"
+            else:
+                verdict = moved
+
         rows.append(
             {
                 "suite": suite,
@@ -452,6 +683,9 @@ def compare_runs(left, right, suite_filter=None):
                 "speedup": speedup,
                 "left_spread_pct": spread_pct(a),
                 "right_spread_pct": spread_pct(b),
+                "ci95": list(ci) if ci is not None else None,
+                "floor": calibrated["floor"] if calibrated is not None else None,
+                "verdict": verdict,
             }
         )
     return {"left_id": left["id"], "right_id": right["id"], "warnings": warnings, "rows": rows}
@@ -478,11 +712,15 @@ def format_comparison_md(cmp):
     spreads = any(
         r["left_spread_pct"] is not None or r["right_spread_pct"] is not None for r in cmp["rows"]
     )
+    verdicts = any(r.get("verdict") is not None for r in cmp["rows"])
     header = "| Suite | Case | Metric | Unit | Baseline | Candidate | Delta | Speedup |"
     rule = "|---|---|---|---|---:|---:|---:|---:|"
     if spreads:
         header += " Spread (base / cand) |"
         rule += "---:|"
+    if verdicts:
+        header += " Verdict |"
+        rule += "---|"
     lines.append(header)
     lines.append(rule)
 
@@ -498,6 +736,8 @@ def format_comparison_md(cmp):
         )
         if spreads:
             line += f" {spread(r['left_spread_pct'])} / {spread(r['right_spread_pct'])} |"
+        if verdicts:
+            line += f" {r.get('verdict') or '–'} |"
         lines.append(line)
     return "\n".join(lines) + "\n"
 
@@ -570,11 +810,48 @@ def cmd_compare(args):
     pdir = Path(args.dir)
     left = load_run(pdir, args.left)
     right = load_run(pdir, args.right)
-    cmp = compare_runs(left, right, suite_filter=args.suite)
+    floors = json.loads(Path(args.floors).read_text(encoding="utf-8")) if args.floors else None
+    left_hl = _parse_host_load_arg(args.left_host_load)
+    right_hl = _parse_host_load_arg(args.right_host_load)
+    if args.warn_host_load:
+        live = sample_host_load()
+        right_hl = right_hl or live
+    cmp = compare_runs(
+        left,
+        right,
+        suite_filter=args.suite,
+        floors=floors,
+        threshold_pct=args.threshold,
+        left_host_load=left_hl,
+        right_host_load=right_hl,
+    )
     if args.format == "json":
         print(json.dumps(cmp, indent=2))
     else:
         print(format_comparison_md(cmp), end="")
+    return 0
+
+
+def cmd_noise(args):
+    if len(args.runs) < 2 or len(args.runs) % 2 != 0:
+        raise SystemExit("noise requires an even number of runs (one or more A/A pairs)")
+    pdir = Path(args.dir)
+    loaded = [load_run(pdir, r) for r in args.runs]
+    pairs = [(loaded[i], loaded[i + 1]) for i in range(0, len(loaded), 2)]
+    report = compute_noise_floors(pairs, suite_filter=args.suite)
+    if args.output:
+        Path(args.output).write_text(json.dumps({"floors": report["floors"]}, indent=2) + "\n", encoding="utf-8")
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print("| Metric | Unit | Median | ± A/A CI | A/A Diff | Calibrated Floor | Gate |")
+        print("|---|---|---:|---:|---:|---:|:---:|")
+        for r in report["rows"]:
+            print(
+                f"| {r['metric']} | {r['unit']} | {_fmt_num(r['median'])} | "
+                f"{_fmt_num(r['half_width'])} | {_fmt_num(r['aa_diff'])} | "
+                f"{_fmt_num(r['floor'])} | {'yes' if r['gate'] else 'no'} |"
+            )
     return 0
 
 
@@ -597,8 +874,20 @@ def main(argv=None):
     p_cmp.add_argument("left", help="Baseline run id or path.")
     p_cmp.add_argument("right", help="Candidate run id or path.")
     p_cmp.add_argument("--suite", default=None, help="Filter to a single suite.")
+    p_cmp.add_argument("--floors", default=None, help="JSON file of A/A calibrated noise floors.")
+    p_cmp.add_argument("--threshold", type=float, default=10.0, help="Relative delta threshold in percent.")
+    p_cmp.add_argument("--left-host-load", default=None, help="Baseline host load (`load1=...,steal_pct=...,other_cpu_cores=...` or JSON).")
+    p_cmp.add_argument("--right-host-load", default=None, help="Candidate host load (`load1=...,steal_pct=...,other_cpu_cores=...` or JSON).")
+    p_cmp.add_argument("--warn-host-load", action="store_true", help="Sample current host CPU steal and load average.")
     p_cmp.add_argument("--format", choices=["md", "json"], default="md")
     p_cmp.set_defaults(func=cmd_compare)
+
+    p_noise = sub.add_parser("noise", help="Derive per-metric A/A noise floors from same-commit pairs.")
+    p_noise.add_argument("runs", nargs="+", help="Even list of A/A run ids or JSON paths (a1 b1 [a2 b2 ...]).")
+    p_noise.add_argument("--suite", default=None, help="Filter to a single suite.")
+    p_noise.add_argument("--output", default=None, help="Write calibrated floors JSON to this path.")
+    p_noise.add_argument("--format", choices=["md", "json"], default="md")
+    p_noise.set_defaults(func=cmd_noise)
 
     args = parser.parse_args(argv)
     return args.func(args)

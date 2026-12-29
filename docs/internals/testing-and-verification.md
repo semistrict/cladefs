@@ -22,6 +22,9 @@ Use both simulators together because they cover complementary layers:
 
 Every tool below runs through Bazel (never raw `cargo`):
 
+- **Compact local pre-push check (`scripts/check-changed.py --compact`):** Wraps `scripts/ci-matrix.py` to run fast static checks (`rust-rules.py`, `format-freeze.py`, `test-weakening.py`, `check-exclusions.py`, `check-prose.py`, `check-agent-context-budget.py`, `markdown.sh`) plus targeted Bazel `rustfmt`/`clippy`/script tests for changed files, extracting a compact ~40-line diagnostic window around the first failure.
+- **Automated bug-fix proof (`scripts/prove-fix.py <bazel_test_target> [--filter ...] --base origin/main`):** Applies only the test diff onto a clean worktree at `base`, verifies it builds and fails specifically on a test assertion (distinct exit codes for compile error vs assertion failure vs empty filter), and confirms it passes on `head`.
+
 - **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):** Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd` daemons, collectors, Peer WAL, ephemeral migrations, persistent handovers, GCS regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov 8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`).
   Inject rare interleavings in production code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`), and record protocol violations with `buggify::violated(...)`.
 - **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):** Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`).
