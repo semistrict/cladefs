@@ -45,21 +45,36 @@ async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Er
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 
-/// The head of `cell`, a live one, if the directory at `path` is the cell: the one it names.
+async fn read_head_of(
+    bucket: &Arc<ObjectBucket>,
+    cell: CellId,
+) -> Result<Option<(cladefs_core::host_cell::BoundHead, Head)>, Errno> {
+    let read = bucket_cell::head::read(&**bucket, cell)
+        .await
+        .map_err(|err| failed("reading the head of", cell, err.into()))?;
+    let head = read.head().map_err(|err| failed("reading the head of", cell, err))?;
+    Ok(head.map(|head| {
+        (cladefs_core::host_cell::BoundHead::new(Arc::clone(bucket), cell, read), head)
+    }))
+}
+
+/// The head of `cell`, a live one, if the directory at `path` is the cell: the one it names,
+/// alongside its [`cladefs_core::host_cell::BoundHead`] so callers can reuse it only when the
+/// directory resolves to the same bucket instance and cell ID.
 pub(crate) async fn naming(
     d: &Arc<Daemon>,
     cell: CellId,
     path: &Path,
-) -> Result<Option<Head>, Errno> {
+) -> Result<Option<(cladefs_core::host_cell::BoundHead, Head)>, Errno> {
     let bucket = daemon_bucket_on(d)?;
-    let head = cladefs_core::caller::until_gone(head_of(&bucket, cell)).await;
+    let head = cladefs_core::caller::until_gone(read_head_of(&bucket, cell)).await;
     let live = |head: &Head| !head.deleted() && !head.shredded && head.forking().is_none();
     let here_id = d.boot_id();
     let here = |head: &Head| {
         head.copy == Some(copies::at(path))
             && head.ephemeral_owner.is_none_or(|owner| owner == here_id)
     };
-    Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|head| live(head) && here(head)))
+    Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|(_, head)| live(head) && here(head)))
 }
 
 /// The directory of `cell` that its head names, if it is one of this daemon's: what a lookup asks

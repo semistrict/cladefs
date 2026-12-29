@@ -355,7 +355,7 @@ pub(super) async fn inspect_closed(
     let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
         let _cleanup = cleanup;
         let _hold = hold;
-        inspect_held(&daemon_bg, &path_bg).await.map_err(|err| err.errno)
+        inspect_held(&daemon_bg, &path_bg, None).await.map_err(|err| err.errno)
     })));
     // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
@@ -368,9 +368,14 @@ pub(super) async fn inspect_closed(
 async fn inspect_held(
     daemon: &Arc<Daemon>,
     path: &Path,
+    initial_head: Option<cladefs_core::host_cell::BoundHead>,
 ) -> Result<Option<cladefs_core::InspectedCell>, CellError> {
     attached_detailed(daemon, path, async |keeping| {
-        here(daemon, keeping).inspect_for_read(path).await
+        let opening = match initial_head {
+            Some(head) => here(daemon, keeping).with_initial_head(head),
+            None => here(daemon, keeping),
+        };
+        opening.inspect_for_read(path).await
     })
     .await
 }
@@ -384,8 +389,12 @@ fn here(daemon: &Daemon, keeping: local_cell::upload::Options) -> Opening {
 /// cladefs: whether the bucket lacks commits that the closed cell at `path`, which its caller
 /// holds, has here, or its head names a backup peer still, to be let go: found without a take of
 /// the cell. So it does, for all that can be told, if a take of it is under way that never ended.
-pub(crate) async fn lacks_uploads(daemon: &Arc<Daemon>, path: &Path) -> Result<bool, CellError> {
-    let Some(cell) = inspect_held(daemon, path).await? else { return Ok(true) };
+pub(crate) async fn lacks_uploads(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    initial_head: Option<cladefs_core::host_cell::BoundHead>,
+) -> Result<bool, CellError> {
+    let Some(cell) = inspect_held(daemon, path, initial_head).await? else { return Ok(true) };
     Ok(cell.durable.is_some_and(|durable| !durable.current_in_bucket(cell.committed)))
 }
 
@@ -395,11 +404,16 @@ pub(crate) async fn lacks_uploads(daemon: &Arc<Daemon>, path: &Path) -> Result<b
 pub(crate) async fn open_to_upload(
     daemon: &Arc<Daemon>,
     path: &Path,
+    initial_head: Option<cladefs_core::host_cell::BoundHead>,
 ) -> Result<OpenCell, CellError> {
     attached_detailed(daemon, path, async |keeping| {
         let still = bucket_cell::head::Still::Here;
         let keeping = local_cell::upload::Options { still, ..keeping };
-        OpenCell::open_with(path, here(daemon, keeping)).await
+        let opening = match initial_head {
+            Some(head) => here(daemon, keeping).with_initial_head(head),
+            None => here(daemon, keeping),
+        };
+        OpenCell::open_with(path, opening).await
     })
     .await
 }

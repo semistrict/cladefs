@@ -935,6 +935,47 @@ pub async fn inspect_with_bucket_on(
     path: &Path,
     keeping: upload::Options,
 ) -> Result<Option<(local_cell::InspectedMetadata, Arc<ObjectBucket>)>, Failure> {
+    inspect_with_bucket_and_head_on(host, path, keeping, None).await
+}
+
+/// A pre-fetched [`bucket_cell::head::Read`] bound to the exact [`ObjectBucket`] instance and
+/// [`CellId`] it was read from, so inspect/open paths only reuse it when the claimed or recovered
+/// directory resolves to the same bucket and cell.
+#[derive(Clone)]
+pub struct BoundHead {
+    bucket: Arc<ObjectBucket>,
+    cell: CellId,
+    read: bucket_cell::head::Read,
+}
+
+impl BoundHead {
+    pub fn new(bucket: Arc<ObjectBucket>, cell: CellId, read: bucket_cell::head::Read) -> Self {
+        Self { bucket, cell, read }
+    }
+
+    fn into_matching(
+        self,
+        bucket: &Arc<ObjectBucket>,
+        cell: CellId,
+    ) -> Option<bucket_cell::head::Read> {
+        (Arc::ptr_eq(&self.bucket, bucket) && self.cell == cell).then_some(self.read)
+    }
+}
+
+enum InitialHead {
+    None,
+    Raw(bucket_cell::head::Read),
+    Bound(BoundHead),
+}
+
+/// Like [`inspect_with_bucket_on`], reusing an already-fetched [`BoundHead`] on the first inspect
+/// attempt when the claimed directory resolves to the same bucket instance and cell ID.
+pub async fn inspect_with_bucket_and_head_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+    initial_head: Option<BoundHead>,
+) -> Result<Option<(local_cell::InspectedMetadata, Arc<ObjectBucket>)>, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = host_fs::blocking_async(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
@@ -945,12 +986,14 @@ pub async fn inspect_with_bucket_on(
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    let meta = upload::inspect_for_read_on(
+    let initial_head = initial_head.and_then(|bound| bound.into_matching(&bucket, claimed.cell()));
+    let meta = upload::inspect_for_read_with_head_on(
         claimed,
         Some(host.local()),
         bucket.clone(),
         keeping,
         &runtime,
+        initial_head,
         crate::caller::cancelled(),
     )
     .await?;
@@ -965,6 +1008,34 @@ pub async fn open_with_head_on(
     path: &Path,
     keeping: upload::Options,
     initial_head: Option<bucket_cell::head::Read>,
+) -> Result<Opened, Failure> {
+    let initial_head = match initial_head {
+        Some(read) => InitialHead::Raw(read),
+        None => InitialHead::None,
+    };
+    open_with_initial_head_on(host, path, keeping, initial_head).await
+}
+
+/// Like [`open_with_head_on`], reusing `initial_head` only when the recovered directory resolves
+/// to the same bucket instance and cell ID.
+pub async fn open_with_bound_head_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+    initial_head: Option<BoundHead>,
+) -> Result<Opened, Failure> {
+    let initial_head = match initial_head {
+        Some(bound) => InitialHead::Bound(bound),
+        None => InitialHead::None,
+    };
+    open_with_initial_head_on(host, path, keeping, initial_head).await
+}
+
+async fn open_with_initial_head_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+    initial_head: InitialHead,
 ) -> Result<Opened, Failure> {
     let keeping = in_copy_at(path, keeping);
     // cladefs: a close of it on this host waited for first, holding no thread (doc-24).
@@ -1001,8 +1072,14 @@ pub async fn open_with_head_on(
                 }
             })
             .await?;
-            let first = upload::First::Read(initial_head);
-            opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder).await
+            opened_with_initial_head_and_holder_on(
+                host,
+                recovering,
+                keeping,
+                initial_head,
+                intended_holder,
+            )
+            .await
         }
         Err(recover_err) => Err(recover_err),
     }
@@ -1087,6 +1164,36 @@ async fn opened_on(
     opened_with_head_and_holder_on(host, recovering, keeping, upload::First::Read(None), None).await
 }
 
+/// Like [`opened_with_head_and_holder_on`], resolving an optional [`InitialHead`] against the
+/// recovered directory's bucket instance and cell ID before handing it to the uploader.
+async fn opened_with_initial_head_and_holder_on(
+    host: &crate::Host,
+    recovering: Recovering<HostDir>,
+    keeping: upload::Options,
+    initial_head: InitialHead,
+    intended_holder: Option<u64>,
+) -> Result<Opened, Failure> {
+    let url = recovering.bucket().map(str::to_owned);
+    let path = || recovering_path(&recovering);
+    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    let read = match initial_head {
+        InitialHead::None => None,
+        InitialHead::Raw(read) => Some(read),
+        InitialHead::Bound(bound) => bound.into_matching(&bucket, recovering.cell()),
+    };
+    opened_in_bucket_on(
+        host,
+        recovering,
+        keeping,
+        bucket,
+        upload::First::Read(read),
+        intended_holder,
+    )
+    .await
+}
+
 /// Like [`opened_on`], its head found as `first` says (board 16305), using a
 /// caller-supplied non-zero `holder` when given (so newly created roots and forks persist their
 /// intended taking holder in `UNMADE` before `head::take`; review 444 #2812/#2813).
@@ -1102,6 +1209,17 @@ async fn opened_with_head_and_holder_on(
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    opened_in_bucket_on(host, recovering, keeping, bucket, first, intended_holder).await
+}
+
+async fn opened_in_bucket_on(
+    host: &crate::Host,
+    recovering: Recovering<HostDir>,
+    keeping: upload::Options,
+    bucket: Arc<ObjectBucket>,
+    first: upload::First,
+    intended_holder: Option<u64>,
+) -> Result<Opened, Failure> {
     let runtime = crate::bucket::runtime_on(host)?;
     let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;

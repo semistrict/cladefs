@@ -1115,3 +1115,39 @@ async fn a_same_host_placement_still_uploads_on_drain() {
     scene.retired(SOURCE).await;
     scene.found_by(2, &cell).await;
 }
+
+/// Board 20751: repeated transient errors during SIGTERM drain must not back off into a
+/// multi-second sleep that overshoots the 3 s drain audit window once errors clear.
+#[madsim::test]
+async fn transient_unattended_glitches_finish_within_drain_audit() {
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let (cell, _plan) = scene.closed(FsyncLevel::Ordered).await;
+    let id = cell.id();
+    let path = scene
+        .node(SOURCE)
+        .spawn(async move {
+            let daemon = serving().await;
+            host_fs::may_block(|| daemon.cell_path(id)).unwrap()
+        })
+        .await
+        .unwrap();
+    // Inject transient EIOs on the unattended directory for the first 2.6 s of drain (six retries
+    // under 100 ms..1 s), then revive it. With a 1 s draining backoff cap, the retry at t=2.5 s
+    // fails and sleeps until t=3.5 s (past the 3 s audit bound); with a 200 ms cap, unattended
+    // retries promptly once errors clear and finishes within 3 s.
+    let node = scene.node(SOURCE).id();
+    host_fs::faults::kill_disk(node, &path);
+    let revive_path = path.clone();
+    let restore = madsim::task::spawn(async move {
+        madsim::time::sleep(Duration::from_millis(2_600)).await;
+        host_fs::faults::revive_disk(node, &revive_path);
+    });
+    scene
+        .drained(SOURCE, Duration::from_secs(3))
+        .await
+        .unwrap_or_else(|left| panic!("transient glitches wedged drain past 3 s: {left}"));
+    scene.gone(SOURCE).await;
+    restore.await.unwrap();
+    scene.found_by(2, &cell).await;
+}

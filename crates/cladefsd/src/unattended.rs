@@ -61,15 +61,16 @@ const AT_ONCE: usize = 16;
 const RETRY: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(30);
 /// Retry floor and ceiling while the daemon drains, which has not long: a transient bucket glitch
-/// retries promptly rather than carrying a multi-second pre-drain backoff past the drain window.
-const RETRY_DRAINING_FIRST: Duration = Duration::from_millis(100);
-const RETRY_DRAINING: Duration = Duration::from_secs(1);
+/// retries promptly rather than spending seconds sleeping past the drain window (boards 17949,
+/// 20751).
+const RETRY_DRAINING_FIRST: Duration = Duration::from_millis(25);
+const RETRY_DRAINING: Duration = Duration::from_millis(200);
 
 /// How long a simulated upload may be held up before it claims its cell.
 const CLAIM_HOLD: Duration = Duration::from_secs(3);
 
 /// How long after a look at what hand-overs left unsettled a drain looks again.
-const SETTLED_AGAIN: Duration = Duration::from_millis(200);
+const SETTLED_AGAIN: Duration = Duration::from_millis(50);
 
 /// What a daemon keeps of its task.
 pub(crate) struct State {
@@ -390,30 +391,33 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
         if left_at(d, path) != Some(left) {
             return Ok(None);
         }
-        let to_upload = !cells::never_uploads(path).await?
-            && match copies::naming(d, cell, path).await? {
-                None => false,
+        let initial_head = if cells::never_uploads(path).await? {
+            None
+        } else {
+            match copies::naming(d, cell, path).await? {
+                None => None,
                 // A later placement already holds the cell: this directory can never upload to it.
-                Some(head)
+                Some((_, head))
                     if bucket_cell::rules().tokens
                         && head.token > cells::placement_token(d, path).await? =>
                 {
-                    false
+                    None
                 }
                 // A take that never ended, as of a cell moved as soon as it was made: what the
                 // bucket has can't be told, however long that is waited for, until another take.
-                Some(head) if head.mid_take() => true,
-                Some(_) => match cells::lacks_uploads(d, path).await {
-                    Ok(lacks) => lacks,
-                    Err(CellError { errno: Errno::ENOENT, .. }) => false,
+                Some((read, head)) if head.mid_take() => Some(read),
+                Some((read, _)) => match cells::lacks_uploads(d, path, Some(read.clone())).await {
+                    Ok(true) => Some(read),
+                    Ok(false) | Err(CellError { errno: Errno::ENOENT, .. }) => None,
                     Err(err) => return Err(err),
                 },
-            };
-        if !to_upload {
+            }
+        };
+        let Some(initial_head) = initial_head else {
             d.host.local().strike_closed(path);
             return Ok(None);
-        }
-        match cells::open_to_upload(d, path).await {
+        };
+        match cells::open_to_upload(d, path, Some(initial_head)).await {
             Ok(open) => Ok(Some(Arc::new(open))),
             // Fenced by a later placement or another directory (`Still::Here`), or deleted since
             // `copies::naming`: this directory can never upload the cell again.

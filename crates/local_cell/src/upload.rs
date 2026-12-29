@@ -102,8 +102,8 @@ use version::AtVersion;
 
 pub use open::{
     First, Forked, InspectedDurability, create_standalone_ephemeral, inspect_cancellable,
-    inspect_cancellable_on, inspect_for_read_on, open, open_ephemeral_cancellable,
-    open_first_cancellable, open_with_head, open_with_head_cancellable,
+    inspect_cancellable_on, inspect_for_read_on, inspect_for_read_with_head_on, open,
+    open_ephemeral_cancellable, open_first_cancellable, open_with_head, open_with_head_cancellable,
 };
 pub(crate) use runtime::BucketRuntime;
 pub use runtime::{
