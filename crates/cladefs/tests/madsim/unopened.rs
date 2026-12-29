@@ -1152,86 +1152,117 @@ async fn transient_unattended_glitches_finish_within_drain_audit() {
     scene.found_by(2, &cell).await;
 }
 
-/// Board 20782: a local copy whose unuploaded WAL diverged after another host took the cell and
-/// committed, then was placed back on the original host (reusing its directory so `head.copy`
-/// names it again), must be struck instead of retrying `ESTALE` forever during SIGTERM drain.
+/// Board 20782: a local copy whose unuploaded WAL diverged from a trusted bucket head that still
+/// names this directory (`head.copy == Some(copies::at(path))` and `!head.mid_take()`) must be
+/// struck instead of retrying `ESTALE` forever during SIGTERM drain.
 #[madsim::test]
-async fn a_diverged_wal_re_placed_on_same_host_drains_cleanly() {
+async fn a_diverged_wal_under_named_head_drains_cleanly() {
     let scene = Scene::new(3).await;
     bucket_cell::buggify::disable();
+    let source_id = scene.node(SOURCE).id();
+    let saved_clean =
+        madsim::runtime::Handle::current().create_node().name("saved-clean").build().id();
+    let saved_diverged =
+        madsim::runtime::Handle::current().create_node().name("saved-diverged").build().id();
+
     let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
-    let mut cell = Written { cell, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
-    let gate = scene.gate.clone();
-    let (uploaded_prefix, guest) = scene
+    let mut base = Written { cell, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
+    let (base, source_path) = scene
+        .node(SOURCE)
+        .spawn(async move {
+            let daemon = serving().await;
+            let guest = guest().await;
+            guest.open_cell(base.id()).await.unwrap();
+            write(&guest, &mut base, 1).await;
+            guest.commit(Commit::Uploaded).await.unwrap();
+            guest.close();
+            let path = host_fs::may_block(|| daemon.cell_path(base.id())).unwrap();
+            (base, path)
+        })
+        .await
+        .unwrap();
+    let source_copy = cladefs_core::copies::at(&source_path);
+    let initial = scene.head(&base).await;
+    assert_eq!(initial.copy, Some(source_copy));
+    assert!(!initial.mid_take());
+
+    // Snapshot SOURCE's synced disk at the uploaded prefix before diverging.
+    kill_down(source_id).await;
+    host_fs::copy_disk(source_id, saved_clean);
+
+    // Branch A (local WAL only, never uploaded): open with bucket reachable, then cut the bucket
+    // before writing payload seed 1 and flushing to SOURCE's disk.
+    scene.gate.set(Odds::NONE);
+    node_local::start(source_id);
+    scene.serves(SOURCE).await;
+    let cell_a_id = base.id();
+    let gate_a = scene.gate.clone();
+    let guest_a = scene
         .node(SOURCE)
         .spawn(async move {
             let guest = guest().await;
-            guest.open_cell(cell.id()).await.unwrap();
-            write(&guest, &mut cell, 1).await;
-            guest.commit(Commit::Uploaded).await.unwrap();
-            let prefix = cell.clone();
-            gate.set(OUT);
-            write(&guest, &mut cell, 2).await;
-            (prefix, guest)
+            guest.open_cell(cell_a_id).await.unwrap();
+            gate_a.set(OUT);
+            let seq = guest.next_sequence().await.unwrap();
+            let block = block_of(1, seq);
+            guest.write(ExtentId { cell: cell_a_id.id, sequence: seq }, 0, &block).await.unwrap();
+            guest.commit(Commit::Ordered).await.unwrap();
+            guest
         })
         .await
         .unwrap();
-    // Flush the local WAL commits onto SOURCE's disk before power loss.
     madsim::time::sleep(Duration::from_secs(2)).await;
-    kill_down(scene.node(SOURCE).id()).await;
-    drop(guest);
+    kill_down(source_id).await;
+    drop(guest_a);
+    host_fs::copy_disk(source_id, saved_diverged);
 
-    // Host 2 takes the cell and advances the bucket past SOURCE's unuploaded WAL.
+    // Branch B (uploaded under the SAME directory copy): restore clean disk, write distinct
+    // payload seed 9 at the same sequence, and upload it so the trusted head still names
+    // `source_copy` with `!mid_take()` while advancing past Branch A's local WAL.
+    host_fs::copy_disk(saved_clean, source_id);
     scene.gate.set(Odds::NONE);
-    let take_on_2 = CreateCellRequest {
-        cell: uploaded_prefix.cell,
-        token: Some(MADE + 5),
-        capacity: 64 << 20,
-        kind: CellKind::Disk as i32,
-        fsync: FsyncLevel::Ordered as i32,
-        ..CreateCellRequest::default()
-    };
-    scene
-        .manager
-        .spawn(async move { connect(2).await.create_cell(take_on_2).await })
-        .await
-        .unwrap()
-        .unwrap();
-    let cell_on_2 = scene
-        .node(2)
+    node_local::start(source_id);
+    scene.serves(SOURCE).await;
+    let mut cell_b = base.clone();
+    let cell_b = scene
+        .node(SOURCE)
         .spawn(async move {
-            let guest = opened(&uploaded_prefix).await;
-            let mut next = uploaded_prefix;
-            write(&guest, &mut next, 2).await;
+            let guest = opened(&cell_b).await;
+            let seq = guest.next_sequence().await.unwrap();
+            let block = block_of(9, seq);
+            guest.write(ExtentId { cell: cell_b.cell, sequence: seq }, 0, &block).await.unwrap();
             guest.commit(Commit::Uploaded).await.unwrap();
+            cell_b.blocks.insert(seq, block);
             guest.close();
-            next
+            cell_b
         })
         .await
         .unwrap();
+    let before_drain = scene.head(&cell_b).await;
+    assert_eq!(before_drain.copy, Some(source_copy));
+    assert!(!before_drain.mid_take());
 
-    // SOURCE restarts and receives a newer PlaceCell reusing its existing diverged directory,
-    // making `head.copy` name SOURCE's directory again while its WAL is permanently diverged.
-    node_local::start(scene.node(SOURCE).id());
+    // Reboot SOURCE with the diverged local WAL disk while the trusted bucket head still names
+    // `source_copy`. Drain must hit `lacks_uploads` -> `ESTALE`, hand off to `open_to_upload`,
+    // strike the diverged copy, and exit cleanly within 3 s without touching `head`.
+    kill_down(source_id).await;
+    host_fs::copy_disk(saved_diverged, source_id);
+    node_local::start(source_id);
     scene.serves(SOURCE).await;
-    let place_back =
-        PlaceCellRequest { cell: cell_on_2.cell, token: MADE + 10, ..Default::default() };
-    scene
-        .manager
-        .spawn(async move { connect(SOURCE).await.place_cell(place_back).await })
-        .await
-        .unwrap()
-        .unwrap();
-    let placed = scene.head(&cell_on_2).await;
-    assert_eq!(placed.token, MADE + 10);
+    let at_drain = scene.head(&cell_b).await;
+    assert_eq!(at_drain.copy, Some(source_copy));
+    assert!(!at_drain.mid_take());
 
-    // Drain must strike the diverged copy cleanly within 3 s without retrying ESTALE forever.
     scene
         .drained(SOURCE, Duration::from_secs(3))
         .await
         .unwrap_or_else(|left| panic!("diverged WAL wedged drain past 3 s: {left}"));
-    let after = scene.head(&cell_on_2).await;
-    assert_eq!((after.epoch, after.copy, after.token), (placed.epoch, placed.copy, placed.token));
+    let after = scene.head(&cell_b).await;
+    assert_eq!(
+        (after.epoch, after.copy, after.token),
+        (before_drain.epoch, before_drain.copy, before_drain.token)
+    );
     scene.gone(SOURCE).await;
-    scene.found_by(3, &cell_on_2).await;
+    // Host 2 reads Branch B's distinct payload intact (Branch A's diverged WAL was never uploaded).
+    scene.found_by(2, &cell_b).await;
 }
