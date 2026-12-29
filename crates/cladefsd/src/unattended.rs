@@ -370,14 +370,6 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
 /// anything, or strikes it off the host's record. `Ok` too if somebody else has the cell by now, or
 /// wants it: it is theirs to upload, and if they leave it undone, on the record still.
 async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), CellError> {
-    let _state = bucket_cell::buggify::StateScope::enter(
-        bucket_cell::buggify::state_slot::UNATTENDED_UPLOAD,
-        if d.drain_phase.reached(Phase::Draining) {
-            "unattended_uploading_draining"
-        } else {
-            "unattended_uploading"
-        },
-    );
     // Only inject the 3 s pre-claim hold while serving guests; during drain no guest can open
     // the cell, and sleeping for 3 s stalls shutdown past `--check-drain-ms`.
     if !d.drain_phase.reached(Phase::Draining) && bucket_cell::buggify!() {
@@ -391,6 +383,14 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
         Err(Errno::EBUSY) => return Ok(()),
         held => held?,
     };
+    let _state = bucket_cell::buggify::StateScope::enter(
+        bucket_cell::buggify::state_slot::UNATTENDED_UPLOAD,
+        if d.drain_phase.reached(Phase::Draining) {
+            "unattended_uploading_draining"
+        } else {
+            "unattended_uploading"
+        },
+    );
     let (wanted, given_up) = once_wanted(None);
     hold.when_wanted(wanted);
     cells::close_kept(d, kept).await;
