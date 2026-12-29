@@ -46,6 +46,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
 def build_manifest(stage_dir: Path) -> list[dict[str, Any]]:
     """Builds a deterministic sorted manifest matching Hotbed's bridgeRootfsEntry schema."""
     root = stage_dir.resolve()
@@ -53,7 +57,9 @@ def build_manifest(stage_dir: Path) -> list[dict[str, Any]]:
         raise RuntimeError(f"stage directory does not exist: {stage_dir}")
 
     entries: list[dict[str, Any]] = []
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=_raise_walk_error, followlinks=False
+    ):
         dirnames.sort()
         filenames.sort()
         cur_dir = Path(dirpath)
@@ -107,13 +113,46 @@ def build_manifest(stage_dir: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def build_delta_tar(stage_dir: Path, upload_paths: list[str], out_file: BinaryIO) -> int:
-    """Packs ONLY `upload_paths` into a deterministic uncompressed POSIX tar."""
+class _HashingReader:
+    """File-like wrapper that hashes and counts the exact bytes streamed into a tar archive."""
+
+    def __init__(self, inner: BinaryIO) -> None:
+        self._inner = inner
+        self._hash = hashlib.sha256()
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._inner.read(size)
+        if chunk:
+            self._hash.update(chunk)
+            self.bytes_read += len(chunk)
+        return chunk
+
+    def hexdigest(self) -> str:
+        return self._hash.hexdigest()
+
+
+def build_delta_tar(
+    stage_dir: Path,
+    upload_paths: list[str],
+    out_file: BinaryIO,
+    expected_manifest: dict[str, dict[str, Any]] | None = None,
+) -> int:
+    """Packs ONLY `upload_paths` into a deterministic uncompressed POSIX tar.
+
+    When `expected_manifest` is supplied (mapping relative path -> planned manifest entry),
+    verifies every archived entry's type, mode, symlink target, byte length, and streamed SHA-256
+    against the planned manifest so concurrent edits cannot register a stale digest.
+    """
     root = stage_dir.resolve()
     unique_paths = sorted({p.lstrip("/") for p in upload_paths if p and p.lstrip("/")})
     count = 0
     with tarfile.open(fileobj=out_file, mode="w", format=tarfile.PAX_FORMAT) as tf:
         for rel in unique_paths:
+            expected = expected_manifest.get(rel) if expected_manifest is not None else None
+            if expected_manifest is not None and expected is None:
+                raise RuntimeError(f"upload path {rel!r} is missing from planned manifest")
+
             full = root / rel
             st = os.lstat(full)
             info = tarfile.TarInfo(name=rel)
@@ -123,22 +162,64 @@ def build_delta_tar(stage_dir: Path, upload_paths: list[str], out_file: BinaryIO
             info.gname = "root"
             info.mtime = 0
             if stat.S_ISDIR(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                if expected is not None and (not expected.get("is_dir") or expected.get("mode") != mode):
+                    raise RuntimeError(
+                        f"staged directory {rel!r} changed after planning "
+                        f"(expected={expected!r}, actual_mode={oct(mode)})"
+                    )
                 info.type = tarfile.DIRTYPE
-                info.mode = stat.S_IMODE(st.st_mode)
+                info.mode = mode
                 info.size = 0
                 tf.addfile(info)
             elif stat.S_ISLNK(st.st_mode):
+                target = os.readlink(full)
+                if expected is not None and (expected.get("symlink") != target or expected.get("is_dir")):
+                    raise RuntimeError(
+                        f"staged symlink {rel!r} changed after planning "
+                        f"(expected={expected!r}, actual_target={target!r})"
+                    )
                 info.type = tarfile.SYMTYPE
-                info.linkname = os.readlink(full)
+                info.linkname = target
                 info.mode = 0o777
                 info.size = 0
                 tf.addfile(info)
             elif stat.S_ISREG(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                if expected is not None and (
+                    expected.get("is_dir")
+                    or expected.get("symlink")
+                    or expected.get("mode") != mode
+                ):
+                    raise RuntimeError(
+                        f"staged file {rel!r} metadata changed after planning "
+                        f"(expected={expected!r}, actual_mode={oct(mode)})"
+                    )
                 info.type = tarfile.REGTYPE
-                info.mode = stat.S_IMODE(st.st_mode)
-                info.size = st.st_size
+                info.mode = mode
                 with full.open("rb") as f:
-                    tf.addfile(info, f)
+                    fst = os.fstat(f.fileno())
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise RuntimeError(f"staged file {rel!r} is no longer a regular file")
+                    expected_size = expected["size"] if expected is not None else fst.st_size
+                    if fst.st_size != expected_size:
+                        raise RuntimeError(
+                            f"staged file {rel!r} size changed after planning "
+                            f"(expected={expected_size}, actual={fst.st_size})"
+                        )
+                    info.size = fst.st_size
+                    reader = _HashingReader(f)
+                    tf.addfile(info, reader)
+                    if reader.bytes_read != info.size:
+                        raise RuntimeError(
+                            f"staged file {rel!r} truncated during read "
+                            f"(expected={info.size}, read={reader.bytes_read})"
+                        )
+                    if expected is not None and reader.hexdigest() != expected.get("sha256"):
+                        raise RuntimeError(
+                            f"staged file {rel!r} content changed after planning "
+                            f"(expected={expected.get('sha256')}, actual={reader.hexdigest()})"
+                        )
             else:
                 raise RuntimeError(f"unsupported file type for delta tar: {full}")
             count += 1
@@ -294,10 +375,13 @@ def sync_rootfs_dir(
     base_snapshot_id = str(plan.get("base_snapshot_id") or "")
     manifest_sha256 = str(plan.get("manifest_sha256") or "")
 
+    expected_by_path = {entry["path"]: entry for entry in files}
     with tempfile.NamedTemporaryFile(prefix="falsim-rootfs-delta-", suffix=".tar", delete=False) as tf:
         tar_path = Path(tf.name)
         try:
-            archived = build_delta_tar(stage_dir, upload_paths, tf)
+            archived = build_delta_tar(
+                stage_dir, upload_paths, tf, expected_manifest=expected_by_path
+            )
         except Exception:
             tf.close()
             tar_path.unlink(missing_ok=True)

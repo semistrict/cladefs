@@ -90,8 +90,14 @@ else
     VM_SNAP_REF="$OUT_DIR/cladefs-rootfs-vm-x86_64.snapshot"
 fi
 STRIP_CACHE="$CACHE_DIR/stripped-$BAZEL_CFG"
-STAGE="$OUT_DIR/.stage-rootfs"
 mkdir -p "$OUT_DIR" "$CACHE_DIR" "$STRIP_CACHE"
+STAGE="$(mktemp -d "$OUT_DIR/.stage-rootfs.XXXXXX")"
+BB_TMP=""
+INITRAMFS=""
+cleanup() {
+    rm -rf "$STAGE" ${BB_TMP:+"$BB_TMP"} ${INITRAMFS:+"$INITRAMFS"}
+}
+trap cleanup EXIT
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -197,7 +203,6 @@ print(f"fs tools closure OK ({len(seen)} ELFs, {len(os.listdir(lib_dir))} librar
 PYEOF
 fi
 
-rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,dev,proc,sys,tmp,run,data,etc,lib,lib64,usr/lib/x86_64-linux-gnu}
 printf '127.0.0.1 localhost\n10.0.0.1 bucket\n10.0.0.2 host-a\n10.0.0.3 host-b\n10.0.0.10 driver\n' > "$STAGE/etc/hosts"
 printf 'hosts: files\n' > "$STAGE/etc/nsswitch.conf"
@@ -209,7 +214,6 @@ fi
 # busybox: Falsim's own when its initrd holds an x86-64 one, else Debian's static build.
 if [ -n "$FALSIM_INITRD" ] && [ -f "$FALSIM_INITRD" ]; then
     BB_TMP="$(mktemp -d)"
-    trap 'rm -rf "$BB_TMP"' EXIT
     if gzip -t "$FALSIM_INITRD" 2>/dev/null; then
         (cd "$BB_TMP" && gzip -dc "$FALSIM_INITRD" | cpio -id --quiet "falsim/tools/busybox" "./falsim/tools/busybox" 2>/dev/null) || true
     else
@@ -288,8 +292,7 @@ if [ "$VM" = 1 ]; then
     vmlinux="$(CLADEFS_GUEST_KERNEL_LOG="$OUT_DIR/guest-kernel.log" "$REPO_ROOT/scripts/guest-kernel.sh")"
     command -v cpio >/dev/null 2>&1 || apt_install cpio
 
-    INITRAMFS="$OUT_DIR/.stage-initramfs"
-    rm -rf "$INITRAMFS"
+    INITRAMFS="$(mktemp -d "$OUT_DIR/.stage-initramfs.XXXXXX")"
     mkdir -p "$INITRAMFS"/{bin,dev,proc,sys,mnt,lib64,usr/lib/x86_64-linux-gnu}
     cp "$STAGE/bin/cladefs-vm-crash" "$INITRAMFS/init"
     cp "$FS_TOOLS/bin/mke2fs" "$INITRAMFS/bin/mke2fs"
@@ -308,6 +311,4 @@ if [ "$VM" = 1 ]; then
     chmod 755 "$STAGE/bin/firecracker"
     ls -lh "$STAGE/vm"
     publish_stage "$VM_VARIANT" "$VM_EROFS" "$VM_SNAP_REF"
-    rm -rf "$INITRAMFS"
 fi
-rm -rf "$STAGE"

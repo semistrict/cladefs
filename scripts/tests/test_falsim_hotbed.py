@@ -386,6 +386,43 @@ class HotbedRootfsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 hotbed_rootfs.build_manifest(bad_dir)
 
+    def test_walk_error_and_staged_file_mutation_fail_hard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            (stage / "bin").mkdir(parents=True)
+            bin_file = stage / "bin" / "cladefsd"
+            bin_file.write_bytes(b"version-A")
+            os.chmod(bin_file, 0o755)
+
+            # 1. Directory read failure must abort manifest generation rather than turning into deletions.
+            unreadable = stage / "secret"
+            unreadable.mkdir()
+            (unreadable / "x").write_bytes(b"x")
+            os.chmod(unreadable, 0o000)
+            try:
+                if os.geteuid() != 0:
+                    with self.assertRaises(OSError):
+                        hotbed_rootfs.build_manifest(stage)
+            finally:
+                os.chmod(unreadable, 0o755)
+
+            # 2. Same-size content mutation between planning and tar creation must be rejected.
+            manifest = hotbed_rootfs.build_manifest(stage)
+            expected_by_path = {e["path"]: e for e in manifest}
+            bin_file.write_bytes(b"version-B")
+            with self.assertRaisesRegex(RuntimeError, "content changed after planning"):
+                hotbed_rootfs.build_delta_tar(
+                    stage, ["bin/cladefsd"], io.BytesIO(), expected_manifest=expected_by_path
+                )
+
+            # 3. Mode change between planning and tar creation must be rejected.
+            bin_file.write_bytes(b"version-A")
+            os.chmod(bin_file, 0o644)
+            with self.assertRaisesRegex(RuntimeError, "metadata changed after planning"):
+                hotbed_rootfs.build_delta_tar(
+                    stage, ["bin/cladefsd"], io.BytesIO(), expected_manifest=expected_by_path
+                )
+
 
 class ExploreHotbedBridgeTest(unittest.TestCase):
     def test_extract_probe_sites_from_elf_and_overrides(self) -> None:
@@ -533,6 +570,37 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
             )
             with self.assertRaises(SystemExit):
                 explore.resolve_rootfs(local_args, "local")
+
+            # Strict property failure must fail exploration even with passing branches.
+            bridge.explore_report = dict(
+                bridge.explore_report,
+                properties_failed=True,
+                unmet_properties=["sometimes_rebalance"],
+            )
+            self.assertEqual(asyncio.run(explore.run_explore(args)), 1)
+
+            # Hotbed --run-once must require ClusterVerdict.state == "passed".
+            once_args = explore.parse_args(
+                [
+                    "--backend",
+                    "hotbed",
+                    "--hotbed-url",
+                    bridge.url,
+                    "--suite",
+                    "full_chaos",
+                    "--rootfs",
+                    str(snap_file),
+                    "--run-once",
+                ]
+            )
+            for verdict, expected_rc in [
+                ({"state": "passed"}, 0),
+                ({"state": "failed", "reasons": ["driver exited 1"]}, 1),
+                ({"state": "unfinished", "reason": "timeout"}, 1),
+                (None, 1),
+            ]:
+                bridge.explore_report = {"id": "run-1", "verdict": verdict}
+                self.assertEqual(asyncio.run(explore.run_once(once_args)), expected_rc, verdict)
 
     def test_shell_scripts_have_valid_bash_syntax(self) -> None:
         for script in ("build_rootfs.sh", "run_kvm_explore.sh"):

@@ -1201,6 +1201,8 @@ async def run_explore(args: argparse.Namespace) -> int:
     print(f"\n=== Report saved to {out_path} ===")
 
     corpus = report.get("corpus", [])
+    properties_failed = bool(report.get("properties_failed"))
+    unmet_properties = report.get("unmet_properties") or []
     summary = {
         "name": report.get("name"),
         "mode": report.get("mode"),
@@ -1213,6 +1215,8 @@ async def run_explore(args: argparse.Namespace) -> int:
         "failed": report.get("failed"),
         "real_failures_count": len(real_failures),
         "timeout_failures_count": len(timeout_failures),
+        "properties_failed": properties_failed,
+        "unmet_properties": unmet_properties,
         "max_depth": max((o.get("depth", 0) for o in outcomes), default=0),
         "elapsed_ms": report.get("elapsed_ms"),
         "branches_per_sec": round(report.get("branches_per_sec", 0.0), 2),
@@ -1241,7 +1245,13 @@ async def run_explore(args: argparse.Namespace) -> int:
     unexplored = why_unexplored(report, args.suite, buggify=not args.no_buggify)
     for reason in unexplored:
         print(f"explore.py: {args.suite} did not explore cladefs: {reason}", file=sys.stderr)
-    if real_failures or unexplored or (args.fail_on_timeout and timeout_failures):
+    if properties_failed:
+        print(
+            f"explore.py: {args.suite} failed strict properties"
+            + (f": {', '.join(str(p) for p in unmet_properties)}" if unmet_properties else ""),
+            file=sys.stderr,
+        )
+    if real_failures or unexplored or properties_failed or (args.fail_on_timeout and timeout_failures):
         return 1
     return 0
 
@@ -1313,7 +1323,8 @@ async def run_once(args: argparse.Namespace) -> int:
         )
         print(json.dumps(result, indent=2))
         verdict = result.get("verdict")
-        if verdict == "Fail" or result.get("passed") is False:
+        if not (isinstance(verdict, dict) and verdict.get("state") == "passed"):
+            print(f"explore.py: Hotbed run-once did not pass (verdict={verdict!r})", file=sys.stderr)
             return 1
         return 0
 
