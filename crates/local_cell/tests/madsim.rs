@@ -294,3 +294,145 @@ fn a_cell_is_not_at_rest_until_a_root_names_what_it_holds() {
 fn blocking_on_the_bucket_runtime_fails_in_the_simulation() {
     let _ = local_cell::upload::block_on(std::future::ready(()));
 }
+
+/// An unaligned direct write whose trailing `set_len` fails transiently leaves `i_size` padded to a
+/// 4 KiB block boundary on disk: `size()` must keep reporting the true logical length, and the next
+/// retry (`write_at`, aligned `write_at`, `aio::write_at`, or `sync`) must finish truncating the
+/// padding instead of preserving it forever.
+#[test]
+fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
+    use local_cell::{Dir as _, File as _};
+
+    const LOGICAL: usize = 16_697;
+    const PADDED: u64 = 20_480;
+    let payload: Vec<u8> = (0..LOGICAL).map(|i| (i % 251) as u8).collect();
+
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(1, madsim::Config::default());
+    let host = runtime.create_node().name("host").build();
+    let payload_for_node = payload.clone();
+    runtime
+        .block_on(host.spawn(async move {
+            let dir_path = Path::new("/disk/direct");
+            let host_ctx = Host::new();
+            let dir = host_fs::may_block(|| {
+                host_fs::create_dir_all(dir_path).unwrap();
+                HostDir::new_on(&host_ctx, dir_path).unwrap()
+            });
+
+            // Helper: repeatedly write `payload_for_node` to a fresh `HostFile` under transient disk
+            // faults until `write_all_at` succeeds and the trailing `set_len(LOGICAL)` fails.
+            let trigger_set_len_failure = |prefix: &str| {
+                host_fs::may_block(|| {
+                    for attempt in 0..200 {
+                        let name = format!("{prefix}-{attempt}");
+                        host_fs::faults::set(host_fs::faults::Odds::NONE);
+                        let file = dir.create(&name, true).unwrap();
+                        host_fs::faults::set(host_fs::faults::Odds { fail: 0.5, reads: 0.0 });
+                        let res = file.write_at(&payload_for_node, 0);
+                        let wb = if res.is_ok() { file.write_back(0, PADDED) } else { res };
+                        host_fs::faults::set(host_fs::faults::Odds::NONE);
+                        if wb.is_err() && file.host_file().metadata().unwrap().len() == PADDED {
+                            return file;
+                        }
+                    }
+                    panic!("never hit a direct write_at trailing set_len failure for {prefix}");
+                })
+            };
+
+            // 1. Retrying the unaligned write finishes truncation; size() never exposes PADDED.
+            let f1 = trigger_set_len_failure("unaligned");
+            host_fs::may_block(|| {
+                assert_eq!(f1.host_file().metadata().unwrap().len(), PADDED);
+                assert_eq!(f1.size().unwrap(), LOGICAL as u64);
+                f1.write_back(0, PADDED).unwrap();
+                assert_eq!(f1.host_file().metadata().unwrap().len(), LOGICAL as u64);
+                assert_eq!(f1.size().unwrap(), LOGICAL as u64);
+                let mut got = vec![0u8; LOGICAL];
+                f1.read_at(&mut got, 0).unwrap();
+                assert_eq!(got, payload_for_node);
+            });
+
+            // 2. Direct DiskFile::sync() without another write still flushes pending truncation.
+            let f2 = trigger_set_len_failure("sync");
+            host_fs::may_block(|| {
+                assert_eq!(f2.host_file().metadata().unwrap().len(), PADDED);
+                assert_eq!(f2.size().unwrap(), LOGICAL as u64);
+                f2.under().under().sync().unwrap();
+                assert_eq!(f2.host_file().metadata().unwrap().len(), LOGICAL as u64);
+                assert_eq!(f2.size().unwrap(), LOGICAL as u64);
+            });
+
+            // 3. A subsequent block-aligned direct write below the logical end still trims PADDED.
+            let f3 = trigger_set_len_failure("aligned");
+            host_fs::may_block(|| {
+                assert_eq!(f3.host_file().metadata().unwrap().len(), PADDED);
+                f3.under().under().write_at(&payload_for_node[..4096], 0).unwrap();
+                assert_eq!(f3.host_file().metadata().unwrap().len(), LOGICAL as u64);
+                assert_eq!(f3.size().unwrap(), LOGICAL as u64);
+            });
+
+            // 3b. A block-aligned direct write reaching/extending past pending EOF clears
+            // pending_len immediately without calling metadata(), so a later sync() preserves
+            // the newly written bytes instead of truncating back to LOGICAL.
+            let f3_ext = trigger_set_len_failure("aligned-extend");
+            let tail_block = vec![0xABu8; 4096];
+            host_fs::may_block(|| {
+                assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
+            });
+            host_fs::faults::set_latency(host_fs::faults::Latency {
+                meta_us: (100_000, 100_000),
+                ..host_fs::faults::Latency::NONE
+            });
+            let before = madsim::time::Instant::now();
+            host_fs::blocking_async(|| f3_ext.under().under().write_at(&tail_block, 16_384))
+                .await
+                .unwrap();
+            let elapsed = before.elapsed();
+            host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+            assert_eq!(
+                elapsed,
+                Duration::ZERO,
+                "aligned write extending past pending_len must not call File::metadata()"
+            );
+            host_fs::may_block(|| {
+                assert_eq!(f3_ext.size().unwrap(), PADDED);
+                f3_ext.under().under().sync().unwrap();
+                assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
+                let mut got = vec![0u8; 4096];
+                f3_ext.under().under().read_at(&mut got, 16_384).unwrap();
+                assert_eq!(got, tail_block);
+            });
+
+            // 4. Async `direct::aio::write_at` mirrors the same pending truncation retry.
+            let mut aio_hit = false;
+            for attempt in 0..200 {
+                let path = dir_path.join(format!("aio-{attempt}"));
+                host_fs::faults::set(host_fs::faults::Odds::NONE);
+                let file = host_fs::aio::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .await
+                    .unwrap();
+                let mut tail = bucket_cell::direct::Tail::default();
+                host_fs::faults::set(host_fs::faults::Odds { fail: 0.5, reads: 0.0 });
+                let res =
+                    bucket_cell::direct::aio::write_at(&file, &mut tail, &payload_for_node, 0)
+                        .await;
+                host_fs::faults::set(host_fs::faults::Odds::NONE);
+                if res.is_err() && file.metadata().await.unwrap().len() == PADDED {
+                    assert_eq!(tail.logical_len(PADDED), LOGICAL as u64);
+                    bucket_cell::direct::aio::write_at(&file, &mut tail, &payload_for_node, 0)
+                        .await
+                        .unwrap();
+                    assert_eq!(file.metadata().await.unwrap().len(), LOGICAL as u64);
+                    aio_hit = true;
+                    break;
+                }
+            }
+            assert!(aio_hit, "never hit a direct::aio::write_at trailing set_len failure");
+        }))
+        .unwrap();
+}

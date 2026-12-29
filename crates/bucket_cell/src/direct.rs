@@ -433,6 +433,11 @@ pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 #[derive(Default)]
 pub struct Tail {
     held: Option<(u64, Box<[u8]>)>,
+    /// True logical file length when an unaligned direct write extended `i_size` to a
+    /// [`DIRECT_BLOCK`] boundary and the trailing `set_len` failed. Kept until a subsequent
+    /// `set_len` succeeds (or a write reaches the padded boundary) so retries, `size()`, and
+    /// `sync()` never observe or preserve the temporary padding.
+    pending_len: Option<u64>,
 }
 
 impl Tail {
@@ -441,10 +446,32 @@ impl Tail {
         self.held.as_ref().filter(|(held, _)| *held == at).map(|(_, block)| &**block)
     }
 
-    /// Drops any cached tail block (e.g. before truncating the file, board 16208).
+    /// Drops any cached tail block (e.g. before truncating or punching the file, board 16208).
     pub fn clear(&mut self) {
         self.held = None;
     }
+
+    /// Clears any recorded pending truncation length after an explicit `set_len` succeeded.
+    pub fn clear_pending_len(&mut self) {
+        self.pending_len = None;
+    }
+
+    /// True logical length of a file whose on-disk metadata reports `physical` bytes.
+    pub fn logical_len(&self, physical: u64) -> u64 {
+        self.pending_len.map_or(physical, |pending| pending.min(physical))
+    }
+}
+
+/// Retries any pending tail truncation recorded in `tail` after an earlier unaligned direct write
+/// failed its trailing `set_len`.
+pub fn flush_pending_len(file: &File, tail: &mut Tail) -> io::Result<()> {
+    if let Some(pending) = tail.pending_len {
+        if file.metadata()?.len() > pending {
+            file.set_len(pending)?;
+        }
+        tail.pending_len = None;
+    }
+    Ok(())
 }
 
 /// Writes `bytes` at `offset` in `file`, which bypasses the page cache ([`bypass`]): whole blocks,
@@ -482,11 +509,25 @@ pub fn write_at(file: &File, tail: &mut Tail, bytes: &[u8], offset: u64) -> io::
             );
             file.write_all_at(buf.bytes(), offset)?;
         }
+        if let Some(pending) = tail.pending_len {
+            let range_end = offset + bytes.len() as u64;
+            if range_end >= pending {
+                // A block-aligned end at or past `pending` necessarily reaches or passes the
+                // padded block boundary, so no trailing trim remains even if metadata() would fail.
+                tail.pending_len = None;
+            } else {
+                if file.metadata()?.len() > pending {
+                    file.set_len(pending)?;
+                }
+                tail.pending_len = None;
+            }
+        }
         return Ok(());
     }
     let range = offset..offset + bytes.len() as u64;
     let around = blocks(&range);
-    let len = file.metadata()?.len();
+    let physical_len = file.metadata()?.len();
+    let len = tail.logical_len(physical_len);
     let mut buf = Buffer::new((around.end - around.start) as usize);
     // The edges' blocks, what this doesn't write of them: as held, or as on the disk; none past
     // the file's end, zeros there. One block alone is read once.
@@ -511,8 +552,13 @@ pub fn write_at(file: &File, tail: &mut Tail, bytes: &[u8], offset: u64) -> io::
     file.write_all_at(buf.bytes(), around.start)?;
     // What a plain write would leave: the file as long as what it held, or what this wrote.
     let end = len.max(range.end);
-    if around.end > end {
+    let after_physical = physical_len.max(around.end);
+    if after_physical > end {
+        tail.pending_len = Some(end);
         file.set_len(end)?;
+        tail.pending_len = None;
+    } else {
+        tail.pending_len = None;
     }
     let last = around.end - DIRECT_BLOCK;
     tail.held = (range.end % DIRECT_BLOCK != 0).then(|| {
@@ -540,7 +586,13 @@ fn merge_from(
     }
     match tail.block(at) {
         Some(held) => buf.bytes_mut()[place].copy_from_slice(held),
-        None => read_fully(file, &mut buf.bytes_mut()[place], at)?,
+        None => {
+            let slot = &mut buf.bytes_mut()[place];
+            read_fully(file, slot, at)?;
+            if at + DIRECT_BLOCK > len {
+                slot[(len - at) as usize..].fill(0);
+            }
+        }
     }
     Ok(())
 }
@@ -650,11 +702,23 @@ pub mod aio {
                 );
                 file.write_all_at(buf.bytes(), offset).await?;
             }
+            if let Some(pending) = tail.pending_len {
+                let range_end = offset + bytes.len() as u64;
+                if range_end >= pending {
+                    tail.pending_len = None;
+                } else {
+                    if file.metadata().await?.len() > pending {
+                        file.set_len(pending).await?;
+                    }
+                    tail.pending_len = None;
+                }
+            }
             return Ok(());
         }
         let range = offset..offset + bytes.len() as u64;
         let around = blocks(&range);
-        let len = file.metadata().await?.len();
+        let physical_len = file.metadata().await?.len();
+        let len = tail.logical_len(physical_len);
         let mut buf = Buffer::new((around.end - around.start) as usize);
         let (first, last) = (around.start, around.end - DIRECT_BLOCK);
         if range.start > first {
@@ -673,8 +737,13 @@ pub mod aio {
         );
         file.write_all_at(buf.bytes(), around.start).await?;
         let end = len.max(range.end);
-        if around.end > end {
+        let after_physical = physical_len.max(around.end);
+        if after_physical > end {
+            tail.pending_len = Some(end);
             file.set_len(end).await?;
+            tail.pending_len = None;
+        } else {
+            tail.pending_len = None;
         }
         let last = around.end - DIRECT_BLOCK;
         tail.held = (range.end % DIRECT_BLOCK != 0).then(|| {
@@ -699,7 +768,13 @@ pub mod aio {
         }
         match tail.block(at) {
             Some(held) => buf.bytes_mut()[place].copy_from_slice(held),
-            None => read_fully(file, &mut buf.bytes_mut()[place], at).await?,
+            None => {
+                let slot = &mut buf.bytes_mut()[place];
+                read_fully(file, slot, at).await?;
+                if at + DIRECT_BLOCK > len {
+                    slot[(len - at) as usize..].fill(0);
+                }
+            }
         }
         Ok(())
     }

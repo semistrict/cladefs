@@ -980,13 +980,22 @@ impl File for DiskFile {
     }
 
     /// Taken as no write is in flight: a write of part of a block writes it whole, the file cut
-    /// back after, which a size taken between would see past the file's end.
+    /// back after, which a size taken between would see past the file's end. Also hides any
+    /// temporary direct-I/O padding whose trailing `set_len` failed and is awaiting retry.
     fn size(&self) -> io::Result<u64> {
-        let _writes = self.tail_lock();
-        Ok(self.file.metadata()?.len())
+        let tail = self.tail_lock();
+        Ok(tail.logical_len(self.file.metadata()?.len()))
     }
 
     fn sync(&self) -> io::Result<()> {
+        {
+            // Retry any pending tail truncation before syncing, then drop `tail_lock` so
+            // blocking `fdatasync` never stalls sibling `size()` / `write_at()` calls; callers
+            // needing write-vs-sync serialization hold `pages::Shared::backing` or own a
+            // single-writer framed file.
+            let mut tail = self.tail_lock();
+            bucket_cell::direct::flush_pending_len(&self.file, &mut tail)?;
+        }
         if DiskDir::skips(&self.deferral) {
             return Ok(());
         }
@@ -1015,7 +1024,9 @@ impl File for DiskFile {
     fn truncate(&self, len: u64) -> io::Result<()> {
         let mut tail = self.tail_lock();
         tail.clear();
-        self.file.set_len(len)
+        self.file.set_len(len)?;
+        tail.clear_pending_len();
+        Ok(())
     }
 
     fn allocated(&self) -> io::Result<u64> {

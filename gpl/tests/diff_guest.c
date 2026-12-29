@@ -1814,6 +1814,7 @@ struct ext4_fuzz_arg {
 	int ops;
 	int tid;
 	bool verify_only;
+	bool until_killed;
 	int max_step; /* for verify_only: committed step from t<tid>.commit */
 };
 
@@ -1918,8 +1919,10 @@ static void *ext4_fuzz_worker(void *p) {
 
 	uint64_t rng = a->seed ^ ((uint64_t)(a->tid + 1) * 0x9e3779b97f4a7c15ULL);
 	int limit = a->verify_only ? a->max_step : a->ops;
+	if (limit < 0)
+		limit = 0;
 
-	for (int step = 1; step <= limit; step++) {
+	for (uint64_t step = 1; a->until_killed || step <= (uint64_t)limit; step++) {
 		uint64_t kind = xorshift64(&rng) % 7u;
 		if (kind == 0 || kind == 1) {
 			/* pwrite random span */
@@ -2009,9 +2012,11 @@ static void *ext4_fuzz_worker(void *p) {
 		}
 
 		/* Checkpoint: a copy never written again + fsync + atomic commit marker! */
-		if ((step % EXT4_FUZZ_CHECKPOINT_EVERY) == 0 || step == limit) {
+		if (step <= (uint64_t)limit &&
+		    ((step % EXT4_FUZZ_CHECKPOINT_EVERY) == 0 || step == (uint64_t)limit)) {
+			int step_i = (int)step;
 			char copy_path[256];
-			snprintf(copy_path, sizeof(copy_path), "%s/t%d_s%d.bin", a->dir, a->tid, step);
+			snprintf(copy_path, sizeof(copy_path), "%s/t%d_s%d.bin", a->dir, a->tid, step_i);
 			if (a->verify_only) {
 				verify_exact_file(copy_path, model, model_len, "ext4-fuzz-verify");
 			} else {
@@ -2032,7 +2037,7 @@ static void *ext4_fuzz_worker(void *p) {
 				int mfd = open(tmp_m, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
 				if (mfd < 0)
 					failf("ext4_fuzz open commit tmp");
-				int n = snprintf(line, sizeof(line), "%d\n", step);
+				int n = snprintf(line, sizeof(line), "%d\n", step_i);
 				if (write(mfd, line, (size_t)n) != n || fsync(mfd) != 0)
 					failf("ext4_fuzz write commit tmp");
 				close(mfd);
@@ -2040,9 +2045,14 @@ static void *ext4_fuzz_worker(void *p) {
 					failf("ext4_fuzz rename commit");
 				fsync_dir_path(a->dir);
 				/* The crash test kills the guest after so many of these, and holds it to each. */
-				printf("EXT4-FUZZ-COMMITTED t%d %d\n", a->tid, step);
+				printf("EXT4-FUZZ-COMMITTED t%d %d\n", a->tid, step_i);
 				fflush(stdout);
 			}
+		} else if (step > (uint64_t)limit && (step % EXT4_FUZZ_CHECKPOINT_EVERY) == 0) {
+			/* Keep committing live_fd writes until SIGKILL arrives without growing checkpoint
+			 * files or advancing commit markers past the verified ops bound. */
+			if (fsync(live_fd) != 0)
+				failf("ext4_fuzz fsync live");
 		}
 	}
 
@@ -2079,6 +2089,11 @@ static void ext4_fuzz_shapes(const char *dir, bool verify_only) {
 		if (fd < 0)
 			failf("ext4_fuzz create name");
 		close(fd);
+		if (i == 0) {
+			/* Signal to crash harnesses that ext4 is mounted and mutating. */
+			printf("EXT4-FUZZ-STARTED\n");
+			fflush(stdout);
+		}
 	}
 	snprintf(path, sizeof(path), "%s/apart.bin", dir);
 	int fd = open(path, verify_only ? O_RDONLY | O_CLOEXEC : O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -2104,7 +2119,8 @@ static void ext4_fuzz_shapes(const char *dir, bool verify_only) {
 	close(fd);
 }
 
-static void run_ext4_fuzz(const char *dir, uint64_t seed, int ops, int threads, bool verify_only) {
+static void run_ext4_fuzz(const char *dir, uint64_t seed, int ops, int threads, bool verify_only,
+                          bool until_killed) {
 	if (threads < 1)
 		threads = 1;
 	if (threads > EXT4_FUZZ_MAX_THREADS)
@@ -2151,6 +2167,7 @@ static void run_ext4_fuzz(const char *dir, uint64_t seed, int ops, int threads, 
 		args[t].ops = ops;
 		args[t].tid = t;
 		args[t].verify_only = verify_only;
+		args[t].until_killed = !verify_only && until_killed;
 		args[t].max_step = ops;
 		if (verify_only) {
 			char mp[256];
@@ -2734,6 +2751,7 @@ int main(int argc, char **argv) {
 	int ops = 400;
 	int threads = 4;
 	int secs = 3;
+	bool until_killed = false;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--abi") == 0) {
@@ -2779,10 +2797,17 @@ int main(int argc, char **argv) {
 			threads = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--secs") == 0 && i + 1 < argc) {
 			secs = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--until-killed") == 0) {
+			until_killed = true;
 		} else {
 			fprintf(stderr, "unknown arg: %s\n", argv[i]);
 			return 2;
 		}
+	}
+
+	if (ops < 0) {
+		fprintf(stderr, "invalid --ops: %d\n", ops);
+		return 2;
 	}
 
 	if (!mode) {
@@ -2858,7 +2883,7 @@ int main(int argc, char **argv) {
 	if (strcmp(mode, "ext4-fuzz") == 0) {
 		if (mount(dev, "/mnt", "ext4", 0, NULL) != 0)
 			failf("mount ext4 fuzz rw");
-		run_ext4_fuzz("/mnt", seed, ops, threads, false);
+		run_ext4_fuzz("/mnt", seed, ops, threads, false, until_killed);
 		if (umount("/mnt") != 0)
 			failf("umount ext4 fuzz rw");
 		return 0;
@@ -2877,7 +2902,7 @@ int main(int argc, char **argv) {
 	if (strcmp(mode, "ext4-fuzz-verify") == 0) {
 		if (mount(dev, "/mnt", "ext4", MS_RDONLY, "norecovery") != 0)
 			failf("mount ext4 fuzz ro,norecovery");
-		run_ext4_fuzz("/mnt", seed, ops, threads, true);
+		run_ext4_fuzz("/mnt", seed, ops, threads, true, false);
 		if (umount("/mnt") != 0)
 			failf("umount ext4 fuzz ro");
 		return 0;
