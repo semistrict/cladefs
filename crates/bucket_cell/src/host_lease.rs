@@ -634,6 +634,10 @@ pub async fn wait_for_pong(
 pub struct Poller {
     host: u64,
     ping_version: Option<Version>,
+    /// Last known version of `hosts/<host>/pong` (`None`: not probed yet, `Some(None)`: absent,
+    /// `Some(Some(v))`: exists at `v`) so pong writes use conditional `Create`/`Update(v)` and a
+    /// delayed hedged PUT can never overwrite a newer pong (review #2137 #8619).
+    pong_version: Option<Option<Version>>,
     last_acked: Option<Challenge>,
 }
 
@@ -660,7 +664,7 @@ const POLL_WRITE_TIMEOUT: Duration = Duration::from_secs(9);
 impl Poller {
     pub fn new(host: u64) -> Self {
         debug_assert_ne!(host, 0, "host lease ID must be non-zero");
-        Self { host, ping_version: None, last_acked: None }
+        Self { host, ping_version: None, pong_version: None, last_acked: None }
     }
 
     pub fn host(&self) -> u64 {
@@ -726,50 +730,162 @@ impl Poller {
         let pong = LeasePong::of(ping.generation, ping.seq, open_cells());
         let bytes: bytes::Bytes = pong.encode_for_storage(storage)?.into();
         let pong_key = layout::host_lease_pong(self.host);
-        let mut first =
-            std::pin::pin!(bucket.put(&pong_key, bytes.clone(), bucket::PutMode::Overwrite));
-        let put_result = match tokio::time::timeout(POLL_WRITE_HEDGE, first.as_mut()).await {
-            Ok(res) => Ok(res),
-            Err(_hedge_elapsed) => {
-                let mut second =
-                    std::pin::pin!(bucket.put(&pong_key, bytes, bucket::PutMode::Overwrite));
-                let remaining = POLL_WRITE_TIMEOUT.saturating_sub(POLL_WRITE_HEDGE);
-                tokio::time::timeout(remaining, async {
-                    tokio::select! {
-                        biased;
-                        res = first.as_mut() => match res {
-                            Ok(v) => Ok(v),
-                            Err(err @ bucket::Error::Refused(_)) => Err(err),
-                            // Transient failure on the first attempt: let the hedged attempt finish.
-                            Err(_err) => second.as_mut().await,
-                        },
-                        res = second.as_mut() => match res {
-                            Ok(v) => Ok(v),
-                            Err(err @ bucket::Error::Refused(_)) => Err(err),
-                            // Transient failure on the hedged attempt: let the first attempt finish.
-                            Err(_err) => first.as_mut().await,
-                        },
+        // Publish `pong` conditionally (`Create` or `Update(prior_version)`) so a delayed hedged
+        // PUT can never overwrite a newer pong written for a later challenge (review #2137 #8619).
+        let write_deadline = tokio::time::Instant::now() + POLL_WRITE_TIMEOUT;
+        for _attempt in 0..3 {
+            let now = tokio::time::Instant::now();
+            let remaining = write_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(Error::Read(format!("{pong_key}: host lease pong write timed out")));
+            }
+            if self.pong_version.is_none() {
+                match tokio::time::timeout(remaining.min(POLL_READ_TIMEOUT), bucket.head(&pong_key))
+                    .await
+                {
+                    Ok(Ok(pong_meta)) => self.pong_version = Some(Some(pong_meta.version)),
+                    Ok(Err(bucket::Error::NotFound)) => self.pong_version = Some(None),
+                    Ok(Err(bucket::Error::Refused(refusal))) => {
+                        return Err(bucket::Refused::of(&pong_key, refusal).into());
                     }
-                })
-                .await
+                    Ok(Err(err)) => return Err(Error::Read(format!("{pong_key}: {err}"))),
+                    Err(_elapsed) => {
+                        return Err(Error::Read(format!(
+                            "{pong_key}: host lease pong head timed out"
+                        )));
+                    }
+                }
             }
-        };
-        match put_result {
-            Ok(Ok(_)) => {
-                crate::buggify::probe("host_lease_pong_sent");
-                crate::buggify::state_tag_str(crate::buggify::state_slot::SWEEP_GC, "lease_pong");
-                self.last_acked = Some(Challenge { generation: ping.generation, seq: ping.seq });
-                self.ping_version = Some(meta.version);
-                Ok(true)
+            let mode = match &self.pong_version {
+                Some(Some(version)) => bucket::PutMode::Update(version.clone()),
+                _ => bucket::PutMode::Create,
+            };
+            let now = tokio::time::Instant::now();
+            let remaining = write_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(Error::Read(format!("{pong_key}: host lease pong write timed out")));
             }
-            Ok(Err(bucket::Error::Refused(refusal))) => {
-                Err(bucket::Refused::of(&pong_key, refusal).into())
-            }
-            Ok(Err(err)) => Err(Error::Read(format!("{pong_key}: {err}"))),
-            Err(_elapsed) => {
-                Err(Error::Read(format!("{pong_key}: host lease pong write timed out")))
+            let mut first = std::pin::pin!(bucket.put(&pong_key, bytes.clone(), mode.clone()));
+            let hedge_wait = POLL_WRITE_HEDGE.min(remaining);
+            let put_result = match tokio::time::timeout(hedge_wait, first.as_mut()).await {
+                Ok(res) => Ok(res),
+                Err(_hedge_elapsed) => {
+                    let left =
+                        write_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        Err(())
+                    } else {
+                        let mut second = std::pin::pin!(bucket.put(&pong_key, bytes.clone(), mode));
+                        tokio::time::timeout(left, async {
+                            tokio::select! {
+                                biased;
+                                res = first.as_mut() => match res {
+                                    Ok(v) => Ok(v),
+                                    Err(err @ bucket::Error::Refused(_)) => Err(err),
+                                    // Transient or precondition on first attempt: let the hedged
+                                    // attempt (sharing the same precondition) finish in case it won.
+                                    Err(_err) => second.as_mut().await,
+                                },
+                                res = second.as_mut() => match res {
+                                    Ok(v) => Ok(v),
+                                    Err(err @ bucket::Error::Refused(_)) => Err(err),
+                                    // Transient or precondition on hedged attempt: let the first
+                                    // attempt finish in case it won.
+                                    Err(_err) => first.as_mut().await,
+                                },
+                            }
+                        })
+                        .await
+                        .map_err(|_| ())
+                    }
+                }
+            };
+            match put_result {
+                Ok(Ok(new_version)) => {
+                    crate::buggify::probe("host_lease_pong_sent");
+                    crate::buggify::state_tag_str(
+                        crate::buggify::state_slot::SWEEP_GC,
+                        "lease_pong",
+                    );
+                    self.pong_version = Some(Some(new_version));
+                    self.last_acked =
+                        Some(Challenge { generation: ping.generation, seq: ping.seq });
+                    self.ping_version = Some(meta.version);
+                    return Ok(true);
+                }
+                Ok(Err(
+                    bucket::Error::AlreadyExists
+                    | bucket::Error::Precondition
+                    | bucket::Error::NotFound,
+                )) => {
+                    // Reconcile the current pong version within the remaining deadline: if our
+                    // own delayed attempt already satisfied this challenge, we are done; otherwise
+                    // retry with the updated precondition.
+                    self.pong_version = None;
+                    let left =
+                        write_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(Error::Read(format!(
+                            "{pong_key}: host lease pong write timed out"
+                        )));
+                    }
+                    match tokio::time::timeout(
+                        left.min(POLL_READ_TIMEOUT),
+                        read_bounded_once(bucket, &pong_key, None),
+                    )
+                    .await
+                    {
+                        Ok(Ok(BoundedRead::Changed(cur_meta, cur_bytes))) => {
+                            self.pong_version = Some(Some(cur_meta.version));
+                            // Ignore decode errors on a stale/corrupt prior pong and overwrite it
+                            // via the next conditional `Update(cur_meta.version)` iteration.
+                            if let Ok(cur) = LeasePong::decode(&cur_bytes)
+                                && cur.generation == ping.generation
+                                && cur.seq >= ping.seq
+                            {
+                                crate::buggify::probe("host_lease_pong_sent");
+                                crate::buggify::state_tag_str(
+                                    crate::buggify::state_slot::SWEEP_GC,
+                                    "lease_pong",
+                                );
+                                self.last_acked =
+                                    Some(Challenge { generation: ping.generation, seq: cur.seq });
+                                self.ping_version = Some(meta.version);
+                                return Ok(true);
+                            }
+                        }
+                        Ok(Ok(BoundedRead::Missing)) => {
+                            self.pong_version = Some(None);
+                        }
+                        Ok(Ok(BoundedRead::Unchanged)) => unreachable!("seen_version is None"),
+                        Ok(Err(bucket::Error::Refused(bucket::Refusal::Unreadable))) => {
+                            return Err(Error::Corrupt(format!(
+                                "{pong_key}: host lease pong exceeds {MAX_LEASE_BYTES} bytes"
+                            )));
+                        }
+                        Ok(Err(bucket::Error::Refused(refusal))) => {
+                            return Err(bucket::Refused::of(&pong_key, refusal).into());
+                        }
+                        Ok(Err(err)) => return Err(Error::Read(format!("{pong_key}: {err}"))),
+                        Err(_elapsed) => {
+                            return Err(Error::Read(format!(
+                                "{pong_key}: host lease pong reconcile timed out"
+                            )));
+                        }
+                    }
+                }
+                Ok(Err(bucket::Error::Refused(refusal))) => {
+                    return Err(bucket::Refused::of(&pong_key, refusal).into());
+                }
+                Ok(Err(err)) => return Err(Error::Read(format!("{pong_key}: {err}"))),
+                Err(()) => {
+                    return Err(Error::Read(format!(
+                        "{pong_key}: host lease pong write timed out"
+                    )));
+                }
             }
         }
+        Err(Error::Read(format!("{pong_key}: host lease pong conditional update conflicted")))
     }
 }
 

@@ -301,6 +301,16 @@ pub(crate) async fn clear_empty(
 
 /// [`clear_empty`], with `path` already held alone.
 async fn clear_empty_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), Errno> {
+    // If the directory is already gone (for example, a prior retry renamed it to `.removing-*`
+    // before failing on a parent sync; review #2137 #8618), retire bookkeeping and return without
+    // calling `retire_ephemeral_at` on the stale filename.
+    if !entry_exists(path).await? {
+        remove_upload_interval(daemon, path);
+        if let Some(pool) = daemon.disk_pool() {
+            pool.forget(cell, path);
+        }
+        return Ok(());
+    }
     if exists(&path.join(local_cell::DESCRIPTION)).await?
         || host_fs::blocking_async(|| local_cell::deleting_host(path))
             .await

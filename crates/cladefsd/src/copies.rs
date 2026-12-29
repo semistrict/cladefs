@@ -398,6 +398,7 @@ pub(crate) async fn remove_local_only(
                     local_cell::forget_removed_dir_on(d.host.local(), path);
                     if let Some(pool) = pool {
                         pool.forget(cell, path);
+                        pool.cleaned(path);
                     }
                     return Ok(());
                 }
@@ -413,11 +414,13 @@ pub(crate) async fn remove_local_only(
             return Err(Errno::EIO);
         }
     }
-    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `whole`, `deferral`) for the
-    // original cell path now that it has left the cell namespace (review #2133 #8580).
+    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `whole`, `deferral`) and any
+    // leftover entry for the original cell path now that it has left the cell namespace (review
+    // #2133 #8580, review #2137 #8618).
     local_cell::forget_removed_dir_on(d.host.local(), path);
     if let Some(pool) = pool {
         pool.forget(cell, path);
+        pool.cleaned(path);
     }
     if let Err(err) = host_fs::aio::sync_dir(parent).await {
         log::warn!("cladefsd: syncing parent after renaming {}: {err:#}", path.display());
