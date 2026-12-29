@@ -53,10 +53,11 @@ mod imp {
         data_dir: PathBuf,
         buckets: Vec<String>,
         faults: bool,
+        no_sync: bool,
     }
 
     fn usage() -> &'static str {
-        "usage: cladefs-falsim-s3 [--listen ADDR] [--data-dir PATH] [--bucket NAME]... [--faults]"
+        "usage: cladefs-falsim-s3 [--listen ADDR] [--data-dir PATH] [--bucket NAME]... [--faults] [--no-sync]"
     }
 
     fn parse_args() -> Result<Config> {
@@ -64,6 +65,7 @@ mod imp {
         let mut data_dir = PathBuf::from("/data/s3");
         let mut buckets = Vec::new();
         let mut faults = false;
+        let mut no_sync = false;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -87,6 +89,9 @@ mod imp {
                 "--faults" => {
                     faults = true;
                 }
+                "--no-sync" => {
+                    no_sync = true;
+                }
                 other => {
                     if let Some(val) = other.strip_prefix("--listen=") {
                         listen = val.to_owned();
@@ -102,7 +107,7 @@ mod imp {
             }
         }
 
-        Ok(Config { listen, data_dir, buckets, faults })
+        Ok(Config { listen, data_dir, buckets, faults, no_sync })
     }
 
     fn validate_bucket_name(name: &str) -> Result<()> {
@@ -145,6 +150,7 @@ mod imp {
         data_dir: PathBuf,
         tmp_dir: PathBuf,
         faults: bool,
+        sync: bool,
         tmp_seq: AtomicU64,
         store: RwLock<Store>,
     }
@@ -167,7 +173,9 @@ mod imp {
                         .with_context(|| format!("removing {}", path.display()))?;
                 }
             }
-            sync_dir(&tmp_dir).with_context(|| format!("syncing {}", tmp_dir.display()))?;
+            if !cfg.no_sync {
+                sync_dir(&tmp_dir).with_context(|| format!("syncing {}", tmp_dir.display()))?;
+            }
 
             // Ensure CLI-requested buckets exist on disk before scanning.
             for bucket in &cfg.buckets {
@@ -175,7 +183,9 @@ mod imp {
                 fs::create_dir_all(&bdir)
                     .with_context(|| format!("creating bucket dir {}", bdir.display()))?;
             }
-            sync_dir(&cfg.data_dir)?;
+            if !cfg.no_sync {
+                sync_dir(&cfg.data_dir)?;
+            }
 
             let mut buckets = BTreeMap::new();
             let mut max_version = 0u64;
@@ -229,6 +239,7 @@ mod imp {
                 data_dir: cfg.data_dir.clone(),
                 tmp_dir,
                 faults: cfg.faults,
+                sync: !cfg.no_sync,
                 tmp_seq: AtomicU64::new(1),
                 store: RwLock::new(Store { buckets, next_version: max_version }),
             })
@@ -274,16 +285,20 @@ mod imp {
         f.sync_all()
     }
 
-    /// Removes the objects' files `paths`, one gone already counted removed, and syncs `dir`,
-    /// their bucket's, so that no crash brings back an object a DELETE answered for.
-    fn remove_durably(paths: &[PathBuf], dir: &Path) -> io::Result<()> {
+    /// Removes the objects' files `paths`, one gone already counted removed, and when `sync` is
+    /// set syncs `dir`, their bucket's, so that no crash brings back an object a DELETE answered
+    /// for.
+    fn remove_durably(paths: &[PathBuf], dir: &Path, sync: bool) -> io::Result<()> {
         for path in paths {
             match fs::remove_file(path) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
                 _ => {}
             }
         }
-        sync_dir(dir)
+        if sync {
+            sync_dir(dir)?;
+        }
+        Ok(())
     }
 
     /// The answer to a DELETE whose files `remove_durably` removed, or failed to: an error
@@ -311,6 +326,7 @@ mod imp {
         key: &'a str,
         etag: &'a str,
         data: &'a [u8],
+        sync: bool,
     }
 
     /// Writes a self-describing object envelope atomically:
@@ -349,10 +365,14 @@ mod imp {
             f.write_all(key_bytes)?;
             f.write_all(etag_bytes)?;
             f.write_all(w.data)?;
-            f.sync_all()?;
+            if w.sync {
+                f.sync_all()?;
+            }
             drop(f);
             fs::rename(w.tmp_path, w.final_path)?;
-            sync_dir(w.bucket_dir)?;
+            if w.sync {
+                sync_dir(w.bucket_dir)?;
+            }
             Ok(())
         })();
 
@@ -1329,9 +1349,12 @@ mod imp {
         let bdir = state.data_dir.join(bucket);
         let data_dir = state.data_dir.clone();
         let bdir_clone = bdir.clone();
+        let sync = state.sync;
         let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
             fs::create_dir_all(&bdir_clone)?;
-            sync_dir(&data_dir)?;
+            if sync {
+                sync_dir(&data_dir)?;
+            }
             Ok(())
         })
         .await;
@@ -1603,6 +1626,7 @@ mod imp {
         let key_owned = key.to_owned();
         let etag_owned = etag.clone();
         let final_clone = final_path.clone();
+        let sync = state.sync;
         let persist_res = tokio::task::spawn_blocking(move || {
             persist_object_atomic(&ObjectWrite {
                 tmp_path: &tmp_path,
@@ -1614,6 +1638,7 @@ mod imp {
                 key: &key_owned,
                 etag: &etag_owned,
                 data: &payload,
+                sync,
             })
         })
         .await;
@@ -1836,8 +1861,9 @@ mod imp {
         // DELETE that failed leaves it there, for its retry to remove again.
         let bucket_dir = bstate.dir.clone();
         let paths = [bucket_dir.join(key_filename(key))];
+        let sync = state.sync;
         let removed =
-            tokio::task::spawn_blocking(move || remove_durably(&paths, &bucket_dir)).await;
+            tokio::task::spawn_blocking(move || remove_durably(&paths, &bucket_dir, sync)).await;
         if let Some(failed) = removed_durably(removed, &format!("{bucket}/{key}")) {
             return failed;
         }
@@ -1883,9 +1909,11 @@ mod imp {
         // Out of the index only once all are off the disk for good: a failure leaves every one
         // there, for the retry to remove again.
         if !paths_to_remove.is_empty() {
-            let removed =
-                tokio::task::spawn_blocking(move || remove_durably(&paths_to_remove, &bucket_dir))
-                    .await;
+            let sync = state.sync;
+            let removed = tokio::task::spawn_blocking(move || {
+                remove_durably(&paths_to_remove, &bucket_dir, sync)
+            })
+            .await;
             if let Some(failed) = removed_durably(removed, &format!("objects of {bucket}")) {
                 return failed;
             }

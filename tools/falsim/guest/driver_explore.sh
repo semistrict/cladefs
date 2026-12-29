@@ -137,28 +137,14 @@ run_uffd_commit_vq() {
         ORCH_PID=$!
     fi
 
-    # Concurrently hammer host-a with governor shrink-memory eviction pressure while UFFD +
-    # F_COMMIT_VQ + `--reclaim-nodes 12` (`fdisk_reclaim_ran` /
-    # `fdisk_retired_piece_recovered`) are actively running.
-    (
-        sleep 0.04
-        _i=0
-        while [ "$_i" -lt 8 ]; do
-            agent_exec 10.0.0.2 1500 "/bin/cladefsctl --timeout 1 shrink-memory 0" > /dev/null 2>&1 || true
-            _i=$((_i + 1))
-            sleep 0.08
-        done
-    ) &
-    SHRINK_PID=$!
-
-    # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + clean-node
-    # reclaim + reopen integrity stress on host-a.
+    # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + clean-node reclaim + reopen
+    # integrity stress on host-a. `commit-vq-stress` triggers `ShrinkMemory(0)` in-process
+    # concurrently with faults & commits, avoiding shell/nc process-spawn churn.
     _vq_rounds="${CHAOS_VQ_ROUNDS}"
     [ "$_vq_rounds" -lt 10 ] && _vq_rounds=10
     _stress_out=$(agent_exec 10.0.0.2 6000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS} --reclaim-nodes 4")
     _stress_hdr=$(printf '%s\n' "$_stress_out" | head -n 1)
     printf '%s\n' "$_stress_out"
-    wait "$SHRINK_PID" || true
 
     if printf '%s\n' "$_stress_out" | grep -q "UFFD_CORRUPT"; then
         report_fail "uffd_vq_corrupt" "phase1 host-a cell=${MEM_CELL}: $_stress_hdr"
