@@ -160,13 +160,59 @@ class ProfilesTest(unittest.TestCase):
         right["environment"]["host"] = "other-host"
 
         cmp = profiles.compare_runs(left, right)
-        self.assertEqual(len(cmp["warnings"]), 1)
-        self.assertIn("environment.host", cmp["warnings"][0])
+        self.assertTrue(any("environment.host" in w for w in cmp["warnings"]), cmp["warnings"])
+        self.assertTrue(any("isolated_bench=false" in w for w in cmp["warnings"]), cmp["warnings"])
         by_metric = {r["metric"]: r for r in cmp["rows"]}
         self.assertAlmostEqual(by_metric["latency_p50"]["speedup"], 2.0)
         self.assertAlmostEqual(by_metric["latency_p50"]["delta_pct"], -50.0)
         self.assertAlmostEqual(by_metric["throughput"]["speedup"], 2.0)
         self.assertAlmostEqual(by_metric["throughput"]["delta_pct"], 100.0)
+
+    def test_host_load_and_steal_warnings(self):
+        left = sample_record("base", p50=100.0)
+        right = sample_record("cand", p50=95.0)
+        left["environment"]["isolated_bench"] = True
+        right["environment"]["isolated_bench"] = True
+        cmp = profiles.compare_runs(
+            left,
+            right,
+            left_host_load={"cpus": 8, "steal_pct": 4.5, "load1": 1.0},
+            right_host_load={"cpus": 8, "other_cpu_cores": 3.0},
+        )
+        self.assertTrue(any("4.5% CPU steal" in w for w in cmp["warnings"]), cmp["warnings"])
+        self.assertTrue(any("3.0 competing CPU cores" in w for w in cmp["warnings"]), cmp["warnings"])
+
+    def test_aa_noise_floors_and_verdict_gating(self):
+        aa1 = sample_record("aa1", p50=100.0, ops=10000.0)
+        aa2 = sample_record("aa2", p50=102.0, ops=9800.0)
+        aa1["cases"][0]["metrics"][0]["samples"] = [98.0, 100.0, 102.0, 101.0]
+        aa2["cases"][0]["metrics"][0]["samples"] = [99.0, 102.0, 104.0, 101.0]
+        aa1["cases"][0]["metrics"][1]["samples"] = [4000.0, 10000.0, 16000.0, 10000.0]
+        aa2["cases"][0]["metrics"][1]["samples"] = [3000.0, 9800.0, 17000.0, 9800.0]
+
+        noise = profiles.compute_noise_floors([(aa1, aa2)])
+        p50_floor = noise["floors"]["wal-bench/single-cell-4k/latency_p50"]
+        ops_floor = noise["floors"]["wal-bench/single-cell-4k/throughput"]
+        self.assertTrue(p50_floor["gate"])
+        self.assertGreater(p50_floor["floor"], 0.0)
+        self.assertFalse(ops_floor["gate"])
+
+        # Candidate within noise stays "within noise"; real improvement clears floor.
+        cand_same = sample_record("cand-same", p50=101.0, ops=20000.0)
+        cand_same["cases"][0]["metrics"][0]["samples"] = [99.0, 101.0, 103.0, 101.0]
+        cand_same["cases"][0]["metrics"][1]["samples"] = [19000.0, 20000.0, 21000.0, 20000.0]
+        cmp_same = profiles.compare_runs(aa1, cand_same, floors=noise)
+        by_m = {r["metric"]: r for r in cmp_same["rows"]}
+        self.assertEqual(by_m["latency_p50"]["verdict"], "within noise")
+        self.assertEqual(by_m["throughput"]["verdict"], "better (too noisy to gate)")
+
+        cand_fast = sample_record("cand-fast", p50=70.0, ops=10000.0)
+        cand_fast["cases"][0]["metrics"][0]["samples"] = [68.0, 70.0, 72.0, 70.0]
+        cmp_fast = profiles.compare_runs(aa1, cand_fast, floors=noise)
+        by_m_fast = {r["metric"]: r for r in cmp_fast["rows"]}
+        self.assertEqual(by_m_fast["latency_p50"]["verdict"], "better")
+        md = profiles.format_comparison_md(cmp_fast)
+        self.assertIn("| Verdict |", md)
 
 
 if __name__ == "__main__":
