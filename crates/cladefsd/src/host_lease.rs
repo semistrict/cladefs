@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Outer safety bound on one lease poll tick (individual `HEAD`/`GET` reads are bounded at 5 s and
-/// `PUT pong` at 9 s inside `Poller::poll_once` so any wedged request cancels and retries well
-/// within `MIN_LEASE_WAIT = 15 s`; review #2118 #8484).
+/// Outer safety bound on one lease poll tick (individual `HEAD`/`GET` reads are bounded at 4 s and
+/// `PUT pong` hedges at 4 s within a 9 s cap inside `Poller::poll_once` so any single wedged
+/// request answers well within `MIN_LEASE_WAIT = 15 s`; review #2118 #8484, review #2133 #8585).
 const POLL_TIMEOUT: Duration = Duration::from_secs(16);
 
 /// Short backoff before retrying after a transient error or per-request timeout so a follow-up

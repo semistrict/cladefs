@@ -702,10 +702,12 @@ impl PeerWalReplicator {
                 }
             };
             if closing {
-                // Closing concurrently with attach: best-effort clear of unused `wal_peer`;
-                // `detach_and_close` also clears `<C>head.wal_peer` once cold upload completes.
-                let _ = self.guarded_head_write(true, self.head.set_wal_peer(None)).await;
-                stream.close(true).await;
+                // Closing concurrently with attach: never start a fresh `<C>head` write after
+                // `closing` is set (which could race `stop_background` + handover offer; review
+                // #2133 #8584). Clean shutdown (`detach_and_close_with`) acquires `transition_lock`
+                // next and clears `<C>head.wal_peer = None` itself; disconnect without sending
+                // `Drop` so `drop_after_cas` is preserved.
+                stream.close(false).await;
                 return Ok(false);
             }
             bucket_cell::trace_peer_wal!(

@@ -1575,6 +1575,15 @@ fn removing_dir_on(
     removed
 }
 
+/// Retires `host`'s path-keyed bookkeeping (`deferral`, `left_unmade`, `unuploaded`, `lost`,
+/// `whole`) for a cell directory moved out of the cell namespace before local-only removal
+/// (review #2133 #8580).
+pub fn forget_removed_dir_on(host: &Host, path: &Path) {
+    let key = crate::deferral::key(path);
+    crate::deferral::forget_on(host, path);
+    key_gone(host, &key);
+}
+
 /// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])
 /// and forgets its footprint and durability deferral on `host` so subsequent inode reuse never
 /// inherits a stale footprint entry (board 16199).

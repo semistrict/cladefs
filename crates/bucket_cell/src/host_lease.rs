@@ -637,10 +637,22 @@ pub struct Poller {
     last_acked: Option<Challenge>,
 }
 
-/// Per-request upper bound on a single host `PUT hosts/<host>/pong` inside [`Poller::poll_once`].
-/// Exceeds `ZOMBIE_HOLD` (8 s) so a simulated pre-write hold does not cancel a healthy pong, while
-/// staying strictly below [`MIN_LEASE_WAIT`] (15 s) minus [`DEFAULT_POLL`] (5 s) so a wedged write
-/// cancels in time for a retry to answer within `--lease-wait=15s` (review #2118 #8484).
+/// Per-request upper bound on `HEAD`+`GET hosts/<host>/ping` inside [`Poller::poll_once`] so a
+/// hung read cancels and retries well inside [`MIN_LEASE_WAIT`] (15 s) even from the worst-case
+/// [`DEFAULT_POLL`] (5 s) phase (`5 + 4 + 0.2 + 1 = 10.2 s < 15 s`; review #2133 #8585).
+#[cfg(feature = "full")]
+const POLL_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Delay before firing a hedged parallel `PUT hosts/<host>/pong` if the first attempt has not
+/// returned yet: normal S3/R2 PUTs finish in tens of milliseconds (zero hedging), while a single
+/// hung `PUT` gets a fresh parallel attempt at `+4 s` and answers well within [`MIN_LEASE_WAIT`]
+/// (15 s) without prematurely cancelling an in-flight `ZOMBIE_HOLD` (8 s) write (review #2133
+/// #8585).
+#[cfg(feature = "full")]
+const POLL_WRITE_HEDGE: Duration = Duration::from_secs(4);
+
+/// Total upper bound on `PUT hosts/<host>/pong` (including any hedged retry) inside
+/// [`Poller::poll_once`]. Exceeds `ZOMBIE_HOLD` (8 s) so a simulated pre-write hold completes.
 #[cfg(feature = "full")]
 const POLL_WRITE_TIMEOUT: Duration = Duration::from_secs(9);
 
@@ -659,11 +671,11 @@ impl Poller {
         self.last_acked
     }
 
-    /// Performs one non-retrying bounded poll of `hosts/<host>/ping` in `bucket`.
+    /// Performs one bounded poll of `hosts/<host>/ping` in `bucket`.
     ///
-    /// Bounds the `HEAD`+`GET` read by [`CHECK_READ_TIMEOUT`] (5 s) and the `PUT pong` write by
-    /// [`POLL_WRITE_TIMEOUT`] (9 s) so a single hung request resets in time for a retry to answer
-    /// within [`MIN_LEASE_WAIT`] (15 s).
+    /// Bounds `HEAD`+`GET` by [`POLL_READ_TIMEOUT`] (4 s) and hedges `PUT pong` at
+    /// [`POLL_WRITE_HEDGE`] (4 s) within [`POLL_WRITE_TIMEOUT`] (9 s) so any single hung read or
+    /// write still answers within [`MIN_LEASE_WAIT`] (15 s) while surviving `ZOMBIE_HOLD` (8 s).
     ///
     /// Returns `Ok(true)` if a new challenge was answered with a `pong` write, `Ok(false)` if no
     /// new challenge was present (404 / unchanged ETag / already acked, or bucket is below storage
@@ -679,7 +691,7 @@ impl Poller {
         }
         let ping_key = layout::host_lease_ping(self.host);
         let (meta, raw) = match tokio::time::timeout(
-            CHECK_READ_TIMEOUT,
+            POLL_READ_TIMEOUT,
             read_bounded_once(bucket, &ping_key, self.ping_version.as_ref()),
         )
         .await
@@ -712,14 +724,37 @@ impl Poller {
             return Ok(false);
         }
         let pong = LeasePong::of(ping.generation, ping.seq, open_cells());
-        let bytes = pong.encode_for_storage(storage)?;
+        let bytes: bytes::Bytes = pong.encode_for_storage(storage)?.into();
         let pong_key = layout::host_lease_pong(self.host);
-        match tokio::time::timeout(
-            POLL_WRITE_TIMEOUT,
-            bucket.put(&pong_key, bytes.into(), bucket::PutMode::Overwrite),
-        )
-        .await
-        {
+        let mut first =
+            std::pin::pin!(bucket.put(&pong_key, bytes.clone(), bucket::PutMode::Overwrite));
+        let put_result = match tokio::time::timeout(POLL_WRITE_HEDGE, first.as_mut()).await {
+            Ok(res) => Ok(res),
+            Err(_hedge_elapsed) => {
+                let mut second =
+                    std::pin::pin!(bucket.put(&pong_key, bytes, bucket::PutMode::Overwrite));
+                let remaining = POLL_WRITE_TIMEOUT.saturating_sub(POLL_WRITE_HEDGE);
+                tokio::time::timeout(remaining, async {
+                    tokio::select! {
+                        biased;
+                        res = first.as_mut() => match res {
+                            Ok(v) => Ok(v),
+                            Err(err @ bucket::Error::Refused(_)) => Err(err),
+                            // Transient failure on the first attempt: let the hedged attempt finish.
+                            Err(_err) => second.as_mut().await,
+                        },
+                        res = second.as_mut() => match res {
+                            Ok(v) => Ok(v),
+                            Err(err @ bucket::Error::Refused(_)) => Err(err),
+                            // Transient failure on the hedged attempt: let the first attempt finish.
+                            Err(_err) => first.as_mut().await,
+                        },
+                    }
+                })
+                .await
+            }
+        };
+        match put_result {
             Ok(Ok(_)) => {
                 crate::buggify::probe("host_lease_pong_sent");
                 crate::buggify::state_tag_str(crate::buggify::state_slot::SWEEP_GC, "lease_pong");

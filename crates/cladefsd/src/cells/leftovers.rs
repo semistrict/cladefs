@@ -255,6 +255,14 @@ pub(crate) async fn finish_local_removal(
     path: &Path,
 ) -> Result<(), Errno> {
     let _hold = hold_cell_alone_within(daemon, path, std::time::Duration::ZERO).await?;
+    // Ensure the rename into `.removing-*` is durable in the parent directory BEFORE unlinking any
+    // child entries (a prior `copies::remove` or process-only restart may have failed on that
+    // parent sync, and a power loss could otherwise persist child unlinks while rolling back the
+    // rename; review #2133 #8581).
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        not_removed(path, host_fs::aio::sync_dir(parent).await.map_err(anyhow::Error::new))?;
+    }
     let removed = host_fs::blocking_async(|| {
         match local_cell::remove_dir_all_on(daemon.host.local(), path) {
             Ok(()) => Ok(()),
@@ -264,7 +272,7 @@ pub(crate) async fn finish_local_removal(
     })
     .await;
     let synced = match removed {
-        Ok(()) => match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Ok(()) => match parent {
             Some(parent) => host_fs::aio::sync_dir(parent).await.map_err(anyhow::Error::new),
             None => Ok(()),
         },
@@ -304,13 +312,21 @@ async fn clear_empty_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Re
         return Ok(());
     }
     // An unmade creation never holds handover markers (`OFFERED`/`STAGED`); if one is present,
-    // this directory came from a handover copy whose removal was interrupted, so remove it locally
-    // without touching the bucket head.
+    // this directory came from a handover copy whose removal was interrupted, so route it through
+    // the durable rename-out-of-namespace protocol rather than unlinking in place (review #2133
+    // #8582).
     let from_handover = exists(&path.join(cladefs_core::cell_dir::OFFERED)).await?
         || exists(&path.join(cladefs_core::cell_dir::STAGED)).await?;
-    if !from_handover {
-        retire_ephemeral_at(daemon, path).await?;
+    if from_handover {
+        return crate::copies::remove_local_only(
+            daemon,
+            daemon.disk_pool().map(Arc::as_ref),
+            cell,
+            path,
+        )
+        .await;
     }
+    retire_ephemeral_at(daemon, path).await?;
     let removed = host_fs::blocking_async(|| {
         match local_cell::remove_dir_all_on(daemon.host.local(), path) {
             Ok(()) => Ok(()),

@@ -360,6 +360,20 @@ pub(crate) async fn remove(
     cell: CellId,
     path: &Path,
 ) -> Result<(), Errno> {
+    remove_local_only(d, Some(pool), cell, path).await
+}
+
+/// Shared durable local-only removal used by [`remove`] and by `clear_empty_held` for interrupted
+/// handover directories (review #2133 #8580/#8582/#8583): atomically renames `<CELL>.<COPY>` to
+/// `.removing-<CELL>.<COPY>`, retires path-keyed bookkeeping for the original path, syncs the
+/// parent directory BEFORE deleting contents, and queues `Leftover::LocalRemoval` on any
+/// post-rename failure.
+pub(crate) async fn remove_local_only(
+    d: &Daemon,
+    pool: Option<&DiskPool>,
+    cell: CellId,
+    path: &Path,
+) -> Result<(), Errno> {
     cells::remove_upload_interval(d, path);
     cladefs_core::host_cell::forget_directory_on(&d.host, path);
     let removing = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
@@ -377,10 +391,21 @@ pub(crate) async fn remove(
     match host_fs::aio::rename(path, &removing).await {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Already gone (or previously renamed): ensure no leftover at `removing`.
-            if !matches!(host_fs::aio::exists(&removing).await, Ok(true)) {
-                pool.forget(cell, path);
-                return Ok(());
+            // Already gone (or previously renamed): check explicitly whether `.removing-*` remains,
+            // preserving retry bookkeeping if the existence probe itself fails (review #2133 #8583).
+            match host_fs::aio::exists(&removing).await {
+                Ok(false) => {
+                    local_cell::forget_removed_dir_on(d.host.local(), path);
+                    if let Some(pool) = pool {
+                        pool.forget(cell, path);
+                    }
+                    return Ok(());
+                }
+                Ok(true) => {}
+                Err(err) => {
+                    log::warn!("cladefsd: probing {} during removal: {err:#}", removing.display());
+                    return Err(Errno::EIO);
+                }
             }
         }
         Err(err) => {
@@ -388,10 +413,17 @@ pub(crate) async fn remove(
             return Err(Errno::EIO);
         }
     }
-    pool.forget(cell, path);
+    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `whole`, `deferral`) for the
+    // original cell path now that it has left the cell namespace (review #2133 #8580).
+    local_cell::forget_removed_dir_on(d.host.local(), path);
+    if let Some(pool) = pool {
+        pool.forget(cell, path);
+    }
     if let Err(err) = host_fs::aio::sync_dir(parent).await {
         log::warn!("cladefsd: syncing parent after renaming {}: {err:#}", path.display());
-        pool.leave(cell, &removing, Leftover::LocalRemoval);
+        if let Some(pool) = pool {
+            pool.leave(cell, &removing, Leftover::LocalRemoval);
+        }
         return Err(Errno::EIO);
     }
     let (local, removing_for_fs) = (Arc::clone(d.host.local()), removing.clone());
@@ -405,7 +437,9 @@ pub(crate) async fn remove(
     .await;
     if let Err(err) = rm {
         log::warn!("cladefsd: removing {}: {err:#}", removing.display());
-        if !matches!(host_fs::aio::exists(&removing).await, Ok(false)) {
+        if !matches!(host_fs::aio::exists(&removing).await, Ok(false))
+            && let Some(pool) = pool
+        {
             pool.leave(cell, &removing, Leftover::LocalRemoval);
         }
         return Err(Errno::EIO);

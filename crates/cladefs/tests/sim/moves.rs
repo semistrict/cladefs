@@ -79,11 +79,10 @@ pub(super) struct Move {
     /// The cell's tokens at whichever of the two hosts drained cleanly since, with its head out of
     /// reach: it answered for the cell if that turns out to be its own.
     drained: BTreeSet<u64>,
-    /// Where the move settled (`settle_by`), preserved before `lost_with_its_disk` collapses
-    /// destination information (review #2118 #8486).
-    landed_place: Option<Place>,
-    /// Ephemeral `head.ephemeral_owner` observed when settling this move, if any.
-    landed_incarnation: Option<u64>,
+    /// If set, this move was issued AFTER this target incarnation had already been decommissioned
+    /// (`decommission_target`): enforced on every settlement (immediate OR delayed after requeue;
+    /// review #2133 #8586).
+    forbidden_target_incarnation: Option<u64>,
 }
 
 impl Move {
@@ -269,8 +268,7 @@ impl ExecCtx {
             told: Vec::new(),
             over: false,
             drained: BTreeSet::new(),
-            landed_place: None,
-            landed_incarnation: None,
+            forbidden_target_incarnation: None,
         }
     }
 
@@ -537,42 +535,16 @@ impl ExecCtx {
             // `dst` crashed and rebooted during `settle_by`, its new `boot_id` is healthy).
             let same_target_boot = self.incarnation(dst) == Some(incarnation);
             let action = HandoverAction::CommitWithoutPreCopy;
-            if stayed
-                && same_target_boot
-                && self.hand_over_plan(idx, (src, dst), action, Beside::WAIT).await == Outcome::Done
-            {
-                // Inspect the exact move plan executed and its settled landing (before
-                // `lost_with_its_disk` collapses destination info; review #2118 #8486): if the
-                // plan targeted the decommissioned `incarnation`, it must neither succeed nor land
-                // (or be lost) on `dst`. If `dst` rebooted into a fresh, non-decommissioned boot ID
-                // before `handing_over` read its incarnation, `plan.target_incarnation != incarnation`
-                // and the move was legitimately directed to the fresh boot.
-                let m = self
-                    .last_plan
-                    .as_ref()
-                    .filter(|m| m.cell == idx)
-                    .expect("hand_over_plan(Beside::WAIT) settles its move into last_plan");
-                let targeted_decommissioned = m.plan.cells[0].target_incarnation == incarnation;
-                if targeted_decommissioned {
-                    let cell_id = self.model.cells[idx].cell;
-                    assert!(
-                        !m.told.contains(&Said::Target),
-                        "cell {cell_id} receive succeeded on decommissioned host {dst} (boot {incarnation:x})"
-                    );
-                    assert_ne!(
-                        m.landed_incarnation,
+            if stayed && same_target_boot {
+                let _ = self
+                    .hand_over_plan_forbidding(
+                        idx,
+                        (src, dst),
+                        action,
+                        Beside::WAIT,
                         Some(incarnation),
-                        "cell {cell_id} moved to decommissioned host {dst} (boot {incarnation:x})"
-                    );
-                    assert!(
-                        !matches!(m.landed_place, Some(Place::Here(h) | Place::Lost(h)) if h == dst),
-                        "cell {cell_id} landed on decommissioned host {dst} (boot {incarnation:x}): {:?}",
-                        m.landed_place
-                    );
-                    if matches!(m.landed_place, Some(Place::Here(h)) if h == src) {
-                        self.observer().milestone("move_to_decommissioned_refused");
-                    }
-                }
+                    )
+                    .await;
             }
         }
         self.crash(dst, true, true).await;
@@ -758,8 +730,30 @@ impl ExecCtx {
                 return false;
             }
         };
-        m.landed_place = Some(place);
-        m.landed_incarnation = landed_incarnation;
+        if let Some(forbidden) = m.forbidden_target_incarnation
+            && m.plan.cells[0].target_incarnation == forbidden
+        {
+            let cell_id = self.model.cells[idx].cell;
+            assert!(
+                !m.told.contains(&Said::Target),
+                "cell {cell_id} receive succeeded on decommissioned host {} (boot {forbidden:x})",
+                m.dst
+            );
+            assert_ne!(
+                landed_incarnation,
+                Some(forbidden),
+                "cell {cell_id} moved to decommissioned host {} (boot {forbidden:x})",
+                m.dst
+            );
+            assert!(
+                !matches!(place, Place::Here(h) | Place::Lost(h) if h == m.dst),
+                "cell {cell_id} landed on decommissioned host {} (boot {forbidden:x}): {place:?}",
+                m.dst
+            );
+            if matches!(place, Place::Here(h) if h == m.src) {
+                self.observer().milestone("move_to_decommissioned_refused");
+            }
+        }
         self.agrees(&m, place);
         self.settled(&m, place);
         self.model.cells[idx].moving = None;
@@ -1087,7 +1081,18 @@ impl ExecCtx {
         action: HandoverAction,
         beside: Beside,
     ) -> OpFuture<'_> {
-        Box::pin(self.handing_over(idx, hosts, action, beside))
+        self.hand_over_plan_forbidding(idx, hosts, action, beside, None)
+    }
+
+    fn hand_over_plan_forbidding(
+        &mut self,
+        idx: usize,
+        hosts: (u8, u8),
+        action: HandoverAction,
+        beside: Beside,
+        forbidden_target_incarnation: Option<u64>,
+    ) -> OpFuture<'_> {
+        Box::pin(self.handing_over(idx, hosts, action, beside, forbidden_target_incarnation))
     }
 
     async fn handing_over(
@@ -1096,6 +1101,7 @@ impl ExecCtx {
         (src, dst): (u8, u8),
         action: HandoverAction,
         beside: Beside,
+        forbidden_target_incarnation: Option<u64>,
     ) -> Outcome {
         let Ok(mut src_cli) = self.connect_on_manager(src).await else {
             return Outcome::GaveUp;
@@ -1213,7 +1219,8 @@ impl ExecCtx {
             self.close_open_guest_for_cell(cell).await;
         }
 
-        let asked = self.asked(idx, (src, dst), plan.clone());
+        let mut asked = self.asked(idx, (src, dst), plan.clone());
+        asked.forbidden_target_incarnation = forbidden_target_incarnation;
         let req = StartCellHandoverRequest { plan: Some(plan.clone()) };
         // It closes it first: a crash of its host's since takes nothing from the copy.
         self.begins_to_move(idx);
