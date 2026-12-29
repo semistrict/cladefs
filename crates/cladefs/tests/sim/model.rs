@@ -247,6 +247,9 @@ pub struct CellModel {
     /// True once a guest opened the cell on its owner, which has been up since: what the Peer WAL
     /// kept of it, that opening recovered into its owner's files.
     pub opened_by_owner: bool,
+    /// True once initialized as a `CLADEBLK` block image (mutually exclusive with raw-extent
+    /// `GuestWriteCommit` / `GuestFreeCommit`).
+    pub block_image: bool,
     /// True while its owner was placed on a copy the cell may have moved on from, and no guest
     /// opened it since: the opening may be refused as stale, which its placing did not say.
     pub on_left_copy: bool,
@@ -383,6 +386,7 @@ impl CellModel {
             needs_reopen: false,
             disk_lost: false,
             opened_by_owner: false,
+            block_image: false,
             on_left_copy: false,
             contested: false,
             takes_asked: BTreeSet::new(),
@@ -456,6 +460,7 @@ impl CellModel {
         child_model.freed = ver.freed.clone();
         child_model.unsure = ver.unsure.clone();
         child_model.forked = true;
+        child_model.block_image = self.block_image;
         // Its capacity is the version's, which the parent may have outgrown since.
         child_model.capacity_told = false;
         child_model
@@ -1144,6 +1149,9 @@ pub struct ClusterModel {
     pub lost_incarnations: Vec<(u8, u64)>,
     /// Per-host crashed state (`true` = down / stopped).
     pub host_down: Vec<bool>,
+    /// Uploaded `CLADEBLK` disk versions created by `Op::ReadVersion`: `(cell, version)` ->
+    /// `(capacity, expected_head_bytes)`.
+    pub block_versions: BTreeMap<(u64, u64), (u64, Vec<u8>)>,
 }
 
 impl ClusterModel {
@@ -1156,6 +1164,7 @@ impl ClusterModel {
             next_token: 1,
             lost_incarnations: Vec::new(),
             host_down: vec![false; n],
+            block_versions: BTreeMap::new(),
         }
     }
 

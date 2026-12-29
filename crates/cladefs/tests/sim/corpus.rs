@@ -1583,7 +1583,6 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
                 Op::MakeVersion { cell_idx: 0, keep_last: 0 },
                 Op::ShareVersion { cell_idx: 0, ver_idx: 0, shared: true },
                 Op::WarmVersion { cell_idx: 0, ver_idx: 0, on_host: 2 },
-                Op::ReadVersion { cell_idx: 0, ver_idx: 0, on_host: 2 },
                 Op::OpenVersionReader { cell_idx: 0, ver_idx: 0, on_host: 2 },
                 Op::ReadOnlyOpenVerify { cell_idx: 0, on_host: 3 },
                 Op::TenantControl { host: 2, tenant: 1, grant: true },
@@ -1602,6 +1601,23 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
                 Op::VerifyCloseVersionReader { reader_idx: 0 },
                 Op::ListVersions { cell_idx: 0, on_host: 3 },
                 Op::GuestReadVerify { cell_idx: 1 },
+                // Dedicated CLADEBLK Disk cell for `Cladefsd.ReadVersion` across hosts:
+                // initializes block image + version on host 1, reads/verifies on host 2, hits the
+                // warm reader cache on host 2, then drops the version and verifies immediate ENOENT.
+                Op::CreateCell {
+                    host: 1,
+                    tenant: 0,
+                    kind: SimCellKind::Disk,
+                    fsync: SimFsync::Ordered,
+                    ephemeral: false,
+                    large_cap: false,
+                    short_upload_interval: true,
+                },
+                Op::ReadVersion { cell_idx: 2, ver_idx: 0, on_host: 2 },
+                Op::ReadVersion { cell_idx: 2, ver_idx: 0, on_host: 2 },
+                Op::DropVersion { cell_idx: 2, ver_idx: 0 },
+                Op::ReadVersion { cell_idx: 2, ver_idx: 0, on_host: 2 },
+                Op::CollectPass { cell_idx: 2, one_cell: true, kill_midway: false },
             ],
         );
         sched.verify_gc_quiet = true;

@@ -187,7 +187,8 @@ type CladefsdClient interface {
 	// and capacity guardrails; returns immediately once scheduled.
 	WarmVersion(ctx context.Context, in *WarmVersionRequest, opts ...grpc.CallOption) (*WarmVersionResponse, error)
 	// Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
-	// image) without taking a placement, writing the bucket, or leaving a local cell copy.
+	// image) without taking a placement, mutating the cell, or leaving a local cell copy (acquires
+	// a temporary GC reader pin in the bucket while open).
 	// `len == 0` probes the image's logical capacity without reading data; `len` is capped at
 	// 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
 	// (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the
@@ -1126,7 +1127,8 @@ type CladefsdServer interface {
 	// and capacity guardrails; returns immediately once scheduled.
 	WarmVersion(context.Context, *WarmVersionRequest) (*WarmVersionResponse, error)
 	// Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
-	// image) without taking a placement, writing the bucket, or leaving a local cell copy.
+	// image) without taking a placement, mutating the cell, or leaving a local cell copy (acquires
+	// a temporary GC reader pin in the bucket while open).
 	// `len == 0` probes the image's logical capacity without reading data; `len` is capped at
 	// 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
 	// (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the

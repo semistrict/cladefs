@@ -419,8 +419,9 @@ impl Daemon {
             let result = if drop_only {
                 cells::drop_here_result(self, cell_dir).await
             } else {
+                let res = cells::delete_result(self, cell_dir).await;
                 self.versions.invalidate_cell_block_readers(cell);
-                cells::delete_result(self, cell_dir).await
+                res
             };
             match result? {
                 cladefs_core::host_cell::DeleteOutcome::Deleted => {}
@@ -883,11 +884,11 @@ impl Control {
     ) -> Result<Response<DropVersionsResponse>, Status> {
         let DropVersionsRequest { versions, tenant, cell } = request.into_inner();
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let dropped =
+            cells::drop_versions(&self.daemon, cell_dir, versions.iter().copied().collect()).await;
         for &ver in &versions {
             self.daemon.versions.invalidate_block_reader((id, ver));
         }
-        let dropped =
-            cells::drop_versions(&self.daemon, cell_dir, versions.into_iter().collect()).await;
         reply(dropped.map(|()| DropVersionsResponse {}))
     }
 

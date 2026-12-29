@@ -21,9 +21,10 @@ use bucket_cell::reader_pin::{PinKeeper, PinLease, ReaderPin};
 use cladefs_core::read_only::VersionReader;
 use cladefs_core::{CellId, Errno};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 type Key = (CellId, u64);
 type Slot = Arc<AsyncMutex<Weak<VersionReader>>>;
@@ -38,15 +39,26 @@ pub(super) const MAX_OPEN_RETRIES: usize = 8;
 const BUGGIFY_HOLD: Duration = Duration::from_secs(2);
 
 /// Maximum open read-only disk block readers cached for `Cladefsd.ReadVersion` so repeated chunk
-/// reads reuse a single [`VersionReader`] (`ReaderPin` + radix cache) without R2 head/pin traffic
-/// per RPC.
+/// reads reuse a single [`VersionReader`] (`ReaderPin` + radix cache) without R2 pin/checkpoint
+/// recovery per RPC.
 const MAX_CACHED_BLOCK_READERS: usize = 16;
 
-/// Idle eviction TTL for cached read-only block readers.
+/// Default idle eviction TTL for cached read-only block readers.
 const BLOCK_READER_IDLE_TTL: Duration = Duration::from_secs(60);
 
-/// Maximum cached radix-tree nodes per cached read-only block reader.
-const MAX_READ_VERSION_CACHED_NODES: usize = 512;
+/// Maximum cached radix-tree nodes per cached read-only block reader (~512 KiB max per reader).
+const MAX_READ_VERSION_CACHED_NODES: usize = 128;
+
+/// Maximum blocks per extent when opening a read-only `BlockDevice` (matching `disk_image`).
+const READ_VERSION_MAX_EXTENT_BLOCKS: u32 = 512;
+#[cfg(not(madsim))]
+const _: () = assert!(READ_VERSION_MAX_EXTENT_BLOCKS == crate::disk_image::MAX_EXTENT_BLOCKS);
+
+/// Maximum combined payload bytes allocated across concurrent `Cladefsd.ReadVersion` RPCs.
+const MAX_READ_VERSION_IN_FLIGHT_BYTES: usize = 16 << 20;
+
+/// Granularity (4 KiB) of permits in `Versions::read_budget`.
+const READ_BUDGET_UNIT: usize = 4096;
 
 struct CachedBlockReader {
     reader: Arc<VersionReader>,
@@ -56,25 +68,73 @@ struct CachedBlockReader {
     seq: u64,
 }
 
-#[derive(Default)]
 struct BlockReaderCache {
     entries: BTreeMap<Key, CachedBlockReader>,
     seq: u64,
+    generation: u64,
+    closed: bool,
+    reaper_running: bool,
+    idle_ttl: Duration,
+}
+
+impl Default for BlockReaderCache {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            seq: 0,
+            generation: 0,
+            closed: false,
+            reaper_running: false,
+            idle_ttl: BLOCK_READER_IDLE_TTL,
+        }
+    }
 }
 
 impl BlockReaderCache {
     fn purge_stale(&mut self, now: tokio::time::Instant) {
+        let ttl = self.idle_ttl;
         self.entries.retain(|_, entry| {
-            !entry.reader.is_halted()
-                && now.saturating_duration_since(entry.last_used) < BLOCK_READER_IDLE_TTL
+            !entry.reader.is_halted() && now.saturating_duration_since(entry.last_used) < ttl
         });
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
-#[derive(Default)]
+/// RAII byte reservation for an in-flight `ReadVersion` payload buffer. Kept alive inside
+/// `spawn_blocking` alongside the allocated buffer so cancellation never under-reports memory.
+struct ReadBudgetGuard {
+    _permit: OwnedSemaphorePermit,
+    bytes: u64,
+    held: Arc<AtomicU64>,
+}
+
+impl Drop for ReadBudgetGuard {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct Versions {
     slots: Mutex<BTreeMap<Key, Slot>>,
     block_readers: Mutex<BlockReaderCache>,
+    read_budget: Arc<Semaphore>,
+    read_in_flight_bytes: Arc<AtomicU64>,
+}
+
+impl Default for Versions {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(BTreeMap::new()),
+            block_readers: Mutex::new(BlockReaderCache::default()),
+            read_budget: Arc::new(Semaphore::new(
+                MAX_READ_VERSION_IN_FLIGHT_BYTES / READ_BUDGET_UNIT,
+            )),
+            read_in_flight_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 impl Versions {
@@ -85,9 +145,42 @@ impl Versions {
             .get()
             .and_then(|bucket| bucket_cell::Bucket::decoded(&**bucket))
             .map_or(0, bucket_cell::recovery::Decoded::reader_bytes);
-        layers.saturating_add(
-            slots.saturating_mul(std::mem::size_of::<(Key, VersionReader)>() as u64),
-        )
+        layers
+            .saturating_add(
+                slots.saturating_mul(std::mem::size_of::<(Key, VersionReader)>() as u64),
+            )
+            .saturating_add(self.block_reader_bytes())
+            .saturating_add(self.read_in_flight_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Bytes currently retained in cached `ReadVersion` radix trees.
+    pub(super) fn block_reader_bytes(&self) -> u64 {
+        let cache = self.block_readers.lock().unwrap();
+        cache
+            .entries
+            .values()
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.blocks.node_bytes()))
+    }
+
+    /// Evicts oldest cached `ReadVersion` block readers until their retained radix-tree bytes are
+    /// at or below `target_bytes`.
+    pub(super) fn evict_block_readers_to(&self, target_bytes: u64) {
+        let mut cache = self.block_readers.lock().unwrap();
+        let mut total =
+            cache.entries.values().fold(0u64, |acc, e| acc.saturating_add(e.blocks.node_bytes()));
+        while total > target_bytes {
+            let Some((oldest_key, bytes)) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(&k, entry)| (k, entry.blocks.node_bytes()))
+            else {
+                break;
+            };
+            cache.entries.remove(&oldest_key);
+            cache.bump_generation();
+            total = total.saturating_sub(bytes);
+        }
     }
 
     pub(super) fn stats(&self) -> String {
@@ -98,24 +191,65 @@ impl Versions {
         )
     }
 
-    /// Evicts a single `(cell, version)` entry from the `ReadVersion` block reader cache.
+    /// Evicts a single `(cell, version)` entry from the `ReadVersion` block reader cache and
+    /// fences any concurrent in-flight open from repopulating it.
     pub(super) fn invalidate_block_reader(&self, key: Key) {
-        self.block_readers.lock().unwrap().entries.remove(&key);
+        let mut cache = self.block_readers.lock().unwrap();
+        cache.entries.remove(&key);
+        cache.bump_generation();
     }
 
-    /// Evicts all cached `ReadVersion` block readers for `cell`.
+    /// Evicts all cached `ReadVersion` block readers for `cell` and fences in-flight opens.
     pub(super) fn invalidate_cell_block_readers(&self, cell: CellId) {
-        self.block_readers.lock().unwrap().entries.retain(|&(c, _), _| c != cell);
+        let mut cache = self.block_readers.lock().unwrap();
+        cache.entries.retain(|&(c, _), _| c != cell);
+        cache.bump_generation();
     }
 
-    /// Evicts all cached `ReadVersion` block readers belonging to `tenant`.
+    /// Evicts all cached `ReadVersion` block readers belonging to `tenant` and fences in-flight
+    /// opens.
     pub(super) fn invalidate_tenant_block_readers(&self, tenant: u64) {
-        self.block_readers.lock().unwrap().entries.retain(|&(c, _), _| c.tenant != tenant);
+        let mut cache = self.block_readers.lock().unwrap();
+        cache.entries.retain(|&(c, _), _| c.tenant != tenant);
+        cache.bump_generation();
     }
 
     /// Drops all cached `ReadVersion` block readers so their [`ReaderPin`]s release promptly.
     pub(super) fn clear_block_readers(&self) {
-        self.block_readers.lock().unwrap().entries.clear();
+        let mut cache = self.block_readers.lock().unwrap();
+        cache.entries.clear();
+        cache.bump_generation();
+    }
+
+    /// Permanently closes the `ReadVersion` cache during daemon drain so no concurrent open can
+    /// repopulate it after drain clears pins.
+    pub(super) fn close_block_readers(&self) {
+        let mut cache = self.block_readers.lock().unwrap();
+        cache.closed = true;
+        cache.entries.clear();
+        cache.bump_generation();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_block_reader_idle_ttl(&self, ttl: Duration) {
+        self.block_readers.lock().unwrap().idle_ttl = ttl;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn cached_block_readers(&self) -> usize {
+        self.block_readers.lock().unwrap().entries.len()
+    }
+
+    async fn acquire_read_budget(&self, len: usize) -> Result<ReadBudgetGuard, CellError> {
+        let units = len.div_ceil(READ_BUDGET_UNIT).max(1);
+        let units_u32 = u32::try_from(units).map_err(|_| CellError::from(Errno::EINVAL))?;
+        let permit = Arc::clone(&self.read_budget)
+            .acquire_many_owned(units_u32)
+            .await
+            .map_err(|_| CellError::from(Errno::EIO))?;
+        let bytes = len as u64;
+        self.read_in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(ReadBudgetGuard { _permit: permit, bytes, held: Arc::clone(&self.read_in_flight_bytes) })
     }
 
     async fn open_read_only_block(
@@ -123,51 +257,90 @@ impl Versions {
         daemon: &Arc<Daemon>,
         key: Key,
     ) -> Result<(Arc<VersionReader>, Arc<block_device::BlockDevice>, u64), CellError> {
-        let now = tokio::time::Instant::now();
-        {
-            let mut cache = self.block_readers.lock().unwrap();
+        // Always re-verify trusted version admission (name, origin, kind, deletion, shredding) on
+        // every unary ReadVersion call so a remote DropVersions/DeleteCell/ShredCell is observed
+        // immediately rather than masked by a cached ReaderPin. When the version is still live and
+        // its VersionReader is cached below, open_uploaded reuses the live reader & ReaderPin.
+        let reader = match self.open_uploaded(daemon, key, Kind::Disk).await {
+            Ok(reader) => reader,
+            Err(err) => {
+                self.invalidate_block_reader(key);
+                return Err(err);
+            }
+        };
+
+        let cache_gen = {
+            let now = tokio::time::Instant::now();
+            let cache = &mut *self.block_readers.lock().unwrap();
             cache.purge_stale(now);
             let next_seq = cache.seq.wrapping_add(1);
             if let Some(entry) = cache.entries.get_mut(&key) {
-                entry.last_used = now;
-                entry.seq = next_seq;
-                cache.seq = next_seq;
-                return Ok((Arc::clone(&entry.reader), Arc::clone(&entry.blocks), entry.capacity));
+                if Arc::ptr_eq(&entry.reader, &reader) {
+                    entry.last_used = now;
+                    entry.seq = next_seq;
+                    let hit =
+                        (Arc::clone(&entry.reader), Arc::clone(&entry.blocks), entry.capacity);
+                    cache.seq = next_seq;
+                    return Ok(hit);
+                }
+                cache.entries.remove(&key);
             }
-        }
+            cache.generation
+        };
 
-        let reader = self.open_uploaded(daemon, key, Kind::Disk).await?;
-        let (blocks, capacity) = open_version_blocks(Arc::clone(&reader)).await?;
+        let (blocks, capacity) =
+            open_version_blocks(Arc::clone(&reader), Arc::clone(&daemon.memory.block_buffers))
+                .await?;
 
-        let now = tokio::time::Instant::now();
-        let mut cache = self.block_readers.lock().unwrap();
-        cache.purge_stale(now);
-        cache.seq = cache.seq.wrapping_add(1);
-        let seq = cache.seq;
-        if let Some(existing) = cache.entries.get_mut(&key) {
-            existing.last_used = now;
-            existing.seq = seq;
-            return Ok((
-                Arc::clone(&existing.reader),
-                Arc::clone(&existing.blocks),
-                existing.capacity,
-            ));
+        let spawn_reaper = {
+            let now = tokio::time::Instant::now();
+            let cache = &mut *self.block_readers.lock().unwrap();
+            cache.purge_stale(now);
+            if cache.closed || cache.generation != cache_gen || crate::drain::draining(daemon) {
+                false
+            } else {
+                cache.seq = cache.seq.wrapping_add(1);
+                let seq = cache.seq;
+                if let Some(existing) = cache.entries.get_mut(&key) {
+                    if Arc::ptr_eq(&existing.reader, &reader) {
+                        existing.last_used = now;
+                        existing.seq = seq;
+                        return Ok((
+                            Arc::clone(&existing.reader),
+                            Arc::clone(&existing.blocks),
+                            existing.capacity,
+                        ));
+                    }
+                    cache.entries.remove(&key);
+                }
+                while cache.entries.len() >= MAX_CACHED_BLOCK_READERS {
+                    let oldest =
+                        cache.entries.iter().min_by_key(|(_, entry)| entry.seq).map(|(&k, _)| k);
+                    let Some(oldest) = oldest else { break };
+                    cache.entries.remove(&oldest);
+                }
+                cache.entries.insert(
+                    key,
+                    CachedBlockReader {
+                        reader: Arc::clone(&reader),
+                        blocks: Arc::clone(&blocks),
+                        capacity,
+                        last_used: now,
+                        seq,
+                    },
+                );
+                if !cache.reaper_running {
+                    cache.reaper_running = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if spawn_reaper {
+            let d = Arc::clone(daemon);
+            drop(daemon.spawn(reap_idle_block_readers(d)));
         }
-        while cache.entries.len() >= MAX_CACHED_BLOCK_READERS {
-            let oldest = cache.entries.iter().min_by_key(|(_, entry)| entry.seq).map(|(&k, _)| k);
-            let Some(oldest) = oldest else { break };
-            cache.entries.remove(&oldest);
-        }
-        cache.entries.insert(
-            key,
-            CachedBlockReader {
-                reader: Arc::clone(&reader),
-                blocks: Arc::clone(&blocks),
-                capacity,
-                last_used: now,
-                seq,
-            },
-        );
         Ok((reader, blocks, capacity))
     }
 
@@ -181,8 +354,15 @@ impl Versions {
         offset: u64,
         len: u32,
     ) -> Result<(Vec<u8>, u64), CellError> {
-        for attempt in 0..2 {
-            let (reader, blocks, capacity) = self.open_read_only_block(daemon, key).await?;
+        for attempt in 0..MAX_OPEN_RETRIES {
+            let (reader, blocks, capacity) = match self.open_read_only_block(daemon, key).await {
+                Ok(opened) => opened,
+                Err(err) if err.errno == Errno::ESTALE && attempt + 1 < MAX_OPEN_RETRIES => {
+                    self.invalidate_block_reader(key);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if offset > capacity {
                 return Err(Errno::EINVAL.into());
             }
@@ -192,15 +372,19 @@ impl Versions {
             let remaining = capacity.saturating_sub(offset);
             let to_read = usize::try_from(u64::from(len).min(remaining))
                 .map_err(|_| CellError::from(Errno::EINVAL))?;
-            match read_version_blocks(blocks, offset, to_read).await {
+            let budget = self.acquire_read_budget(to_read).await?;
+            match read_version_blocks(blocks, offset, to_read, budget).await {
                 Ok(data) => return Ok((data, capacity)),
-                Err(err) if attempt == 0 && (reader.is_halted() || err.errno == Errno::ESTALE) => {
+                Err(err)
+                    if attempt + 1 < MAX_OPEN_RETRIES
+                        && (err.errno == Errno::ESTALE || reader.is_halted()) =>
+                {
                     self.invalidate_block_reader(key);
                 }
                 Err(err) => return Err(err),
             }
         }
-        unreachable!()
+        Err(Errno::ESTALE.into())
     }
 
     fn slot(&self, key: Key) -> Result<Slot, CellError> {
@@ -479,13 +663,42 @@ async fn admitted(
     Ok((head, origin))
 }
 
+async fn reap_idle_block_readers(daemon: Arc<Daemon>) {
+    loop {
+        let next_deadline = {
+            let now = tokio::time::Instant::now();
+            let mut cache = daemon.versions.block_readers.lock().unwrap();
+            if cache.closed || crate::drain::draining(&daemon) {
+                cache.entries.clear();
+                cache.reaper_running = false;
+                return;
+            }
+            cache.purge_stale(now);
+            let ttl = cache.idle_ttl;
+            let earliest = cache.entries.values().map(|e| e.last_used + ttl).min();
+            match earliest {
+                Some(deadline) => deadline,
+                None => {
+                    cache.reaper_running = false;
+                    return;
+                }
+            }
+        };
+        tokio::time::sleep_until(next_deadline).await;
+    }
+}
+
 #[cfg(not(madsim))]
 async fn open_version_blocks(
     reader: Arc<VersionReader>,
+    memory: Arc<block_device::MemoryTracker>,
 ) -> Result<(Arc<block_device::BlockDevice>, u64), CellError> {
     // outside the simulation: `#[cfg(not(madsim))]` runs blocking `BlockDevice` I/O on Tokio's blocking pool.
     tokio::task::spawn_blocking(move || {
-        crate::disk_image::open_version(reader, Some(MAX_READ_VERSION_CACHED_NODES))
+        let (blocks, size) =
+            crate::disk_image::open_version(reader, Some(MAX_READ_VERSION_CACHED_NODES))?;
+        blocks.attach_memory_tracker(memory);
+        Ok::<_, anyhow::Error>((blocks, size))
     })
     .await
     .map_err(|_| CellError::from(Errno::EIO))?
@@ -495,6 +708,7 @@ async fn open_version_blocks(
 #[cfg(madsim)]
 async fn open_version_blocks(
     reader: Arc<VersionReader>,
+    memory: Arc<block_device::MemoryTracker>,
 ) -> Result<(Arc<block_device::BlockDevice>, u64), CellError> {
     if reader.kind() != Kind::Disk
         || !reader.root().map_err(CellError::from)?.starts_with(b"CLADEBLK")
@@ -505,11 +719,12 @@ async fn open_version_blocks(
         .map_err(|err| CellError::from(crate::refused::commit_errno(&err)))?;
     let blocks = block_device::BlockDevice::open_read_only_async(
         extent_device::DeviceHolder::new(device),
-        block_device::Options { max_extent_blocks: crate::disk_image::MAX_EXTENT_BLOCKS },
+        block_device::Options { max_extent_blocks: READ_VERSION_MAX_EXTENT_BLOCKS },
     )
     .await
     .map_err(|err| CellError::from(crate::refused::commit_errno(&err)))?;
     blocks.set_max_cached_nodes(MAX_READ_VERSION_CACHED_NODES);
+    blocks.attach_memory_tracker(memory);
     let size = blocks.size().map_err(|err| CellError::from(crate::refused::commit_errno(&err)))?;
     if size == 0 {
         return Err(Errno::EINVAL.into());
@@ -522,9 +737,11 @@ async fn read_version_blocks(
     blocks: Arc<block_device::BlockDevice>,
     offset: u64,
     len: usize,
+    budget: ReadBudgetGuard,
 ) -> Result<Vec<u8>, CellError> {
     // outside the simulation: `#[cfg(not(madsim))]` runs blocking `BlockDevice` I/O on Tokio's blocking pool.
     tokio::task::spawn_blocking(move || {
+        let _budget = budget;
         let mut buf = vec![0u8; len];
         let n = blocks.read(offset, &mut buf)?;
         buf.truncate(n);
@@ -540,7 +757,9 @@ async fn read_version_blocks(
     blocks: Arc<block_device::BlockDevice>,
     offset: u64,
     len: usize,
+    budget: ReadBudgetGuard,
 ) -> Result<Vec<u8>, CellError> {
+    let _budget = budget;
     let mut buf = vec![0u8; len];
     let n = blocks
         .read_async(offset, &mut buf)

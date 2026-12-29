@@ -619,6 +619,18 @@ impl Daemon {
         self.memory.disk_commits_peak()
     }
 
+    /// Overrides the idle eviction TTL for cached `ReadVersion` block readers, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_block_reader_idle_ttl_for_test(&self, ttl: std::time::Duration) {
+        self.versions.set_block_reader_idle_ttl(ttl);
+    }
+
+    /// Number of currently cached read-only `ReadVersion` block readers, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn cached_block_readers_for_test(&self) -> usize {
+        self.versions.cached_block_readers()
+    }
+
     /// Bytes currently held in the daemon's persistent NVMe part cache (0 if unconfigured).
     pub fn part_cache_bytes(&self) -> u64 {
         crate::storage::opened_cache(self).map(|c| c.bytes()).unwrap_or(0)
