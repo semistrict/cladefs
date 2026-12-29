@@ -18,6 +18,27 @@ So:
   - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the Peer WAL and `BlockDevice` journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass review before landing.
     A finding counts once its reproducer is written and red.
 
+## Specialized reviewers and path-to-doc routing
+
+Separate cheap mechanical review passes from deep `verifying-reviewer` passes:
+
+- `.claude/agents/test-signal-reviewer.md` reviews only added/grown tests for trivial unit tests, wall-clock sleeps, bloated matrices, or tests bent around bugs.
+- `.claude/agents/surface-parity-reviewer.md` reviews the whole diff and the PR **Surfaces** checklist for missed sibling surfaces (`cladefsctl`/`go/`, `sim` coverage guards, `workers/cladefs-gc` wasm32, `libmachine`/macOS HVF, `tools/falsim`, `formats/`, `gpl/`).
+- `.claude/agents/verifying-reviewer.md` stays focused on deep correctness, concurrency, crash recovery, and security.
+
+When reviewing or changing files matching a path below, load the matching internal doc first:
+
+| Path prefix | Internal doc to read |
+|---|---|
+| `crates/formats/`, `formats/`, `crates/*_proto/` | [frozen-formats.md](frozen-formats.md) |
+| `crates/cladefsd/`, `crates/cladefs_core/`, `crates/local_cell/`, `crates/bucket_cell/` | [trust-and-runtime.md](trust-and-runtime.md), [../memory-ordering.md](../memory-ordering.md) |
+| `crates/cladefs/tests/sim/`, `crates/spec_models/`, `tools/falsim/` | [testing-and-verification.md](testing-and-verification.md), [../testing.md](../testing.md) |
+| `crates/libmachine*/`, `crates/machined/`, `crates/machine_net/` | [libmachine.md](libmachine.md) |
+| `gpl/`, `crates/unkernel_host/`, `crates/cladefs_guest/`, `crates/fused_guest/` | [unkernel-wasm64.md](unkernel-wasm64.md) |
+| `vendor/firecracker`, `vendor/workerd`, `tools/workerd/` | [firecracker-and-workerd.md](firecracker-and-workerd.md) |
+| `BUILD.bazel`, `MODULE.bazel`, `.bazelrc`, `tools/bazel/` | [build-and-bazel.md](build-and-bazel.md) |
+| `profiles/`, `scripts/profiles.py` | [profiling.md](profiling.md), [../../profiles/SCHEMA.md](../../profiles/SCHEMA.md) |
+
 ## Every bug exposes a blind spot: close it, then look around it
 
 A bug or crash, however it was found and whoever caused it, shows code the tests don't exercise or don't check.
