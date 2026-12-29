@@ -99,9 +99,11 @@ case "$FALSIM_BACKEND" in
 esac
 
 # semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot,
-# #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, and #32
-# hugepage DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds).
-PINNED_FALSIM_REV=730b1ff12c8554bf8bd424426b1ef7c16d1fdefb
+# #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, #32 hugepage
+# DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds,
+# #35 pre-mount snapshot crash-restarts + idle dirty-log skip, and #36 zero-MMIO VirtIO PIO/ISR,
+# shared-page timer, and buffered trace events).
+PINNED_FALSIM_REV=41e27b3b8d1ad2fd784c492aeeb4116698930f9c
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
@@ -147,7 +149,13 @@ EXPLORE_EXTRA_ARGS="${EXPLORE_EXTRA_ARGS:-}"
 if [ -z "${EXPLORE_JOBS:-}" ]; then
     EXPLORE_JOBS=$(( $(nproc) / 4 ))
     [ "$EXPLORE_JOBS" -lt 1 ] && EXPLORE_JOBS=1
-    [ "$EXPLORE_JOBS" -gt 12 ] && EXPLORE_JOBS=12
+    # Inside an L1 VM (nested KVM), >4 concurrent 4-VM clusters thrash the L0 hypervisor's
+    # kvm->mmu_lock and regress throughput; keep the higher cap for bare-metal L0 hosts.
+    if grep -qw hypervisor /proc/cpuinfo 2>/dev/null; then
+        [ "$EXPLORE_JOBS" -gt 4 ] && EXPLORE_JOBS=4
+    else
+        [ "$EXPLORE_JOBS" -gt 12 ] && EXPLORE_JOBS=12
+    fi
 fi
 if [ -z "${EXPLORE_VM_JOBS:-}" ]; then
     EXPLORE_VM_JOBS="$EXPLORE_JOBS"
