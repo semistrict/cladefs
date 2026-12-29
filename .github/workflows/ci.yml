@@ -615,6 +615,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Let the runner's user have KVM
+        if: ${{ env.HOTBED_CI != 'true' }}
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-cladefs-kvm.rules
@@ -622,10 +623,12 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
       - name: Install Falsim and rootfs tools
+        if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/apt-install
         with:
           packages: erofs-utils busybox-static e2fsprogs libarchive13t64 nix-bin ca-certificates xz-utils
       - name: e2fsprogs, new enough for disk imports
+        if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/e2fsprogs
       - name: Bazel
         uses: ./.github/actions/bazel
@@ -637,6 +640,7 @@ jobs:
           r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
       - name: Restore Falsim binary and guest kernel cache
+        if: ${{ env.HOTBED_CI != 'true' }}
         id: falsim-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -655,7 +659,7 @@ jobs:
         run: |
           FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
       - name: Prune Falsim build intermediates before caching
-        if: ${{ always() && steps.falsim-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
         run: |
           rm -rf "$HOME/.cache/falsim/target/release/deps" \
                  "$HOME/.cache/falsim/target/release/build" \
@@ -664,7 +668,7 @@ jobs:
                  "$HOME/.cache/falsim/guest-x86_64/kernel-out" \
                  "$HOME/.cache/falsim/guest-x86_64/initrd-out"
       - name: Save Falsim binary and guest kernel cache
-        if: ${{ always() && steps.falsim-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim

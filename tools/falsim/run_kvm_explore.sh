@@ -3,26 +3,42 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Falsim coverage-guided exploration of cladefs on a Linux x86_64 KVM host: the nightly hotbed
-# schedule `falsim-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
-# reuses) Falsim and its guest kernel and initrd, builds the cladefs rootfs
-# (tools/falsim/build_rootfs.sh), runs tools/falsim/explore.py once a suite, prints a summary, and
-# exits non-zero when any suite failed, found a failure, or explored nothing (no branch passed, none
-# of cladefsd's probes reached, no BUGGIFY site drawn).
+# Falsim coverage-guided exploration of cladefs on Linux x86_64: the nightly hotbed schedule
+# `falsim-explore-nightly` runs it, and so can `hotbed run --arch amd64` or GitHub Actions.
+#
+# Two execution backends (`FALSIM_BACKEND`):
+#   hotbed  Builds `//:falsim_bins` inside the cached Firecracker workspace VM, syncs an
+#           incremental CladeFS ext4 rootfs snapshot via `$HOTBED_FALSIM_URL/rootfs/{plan,commit}`,
+#           and dispatches `falsim explore` directly to Hotbed's managed bare-metal L0 KVM workers
+#           (no local `/dev/kvm`, no cloning/compiling Falsim, no Nix kernel/initrd build, no
+#           `.erofs` repacking). Supports multi-node sharding (`EXPLORE_SHARDS`) and per-run
+#           managed artifact overrides (`FALSIM_OVERRIDE_*`).
+#   local   Clones/builds `semistrict/falsim` and its Nix guest kernel/initrd locally, packs
+#           `.erofs`, and runs Falsim on local `/dev/kvm` (used on GitHub Actions, standalone KVM
+#           hosts, or when explicitly testing a custom `FALSIM_REV` checkout).
+#   auto    Selects `hotbed` when `$HOTBED_FALSIM_URL` is set and no custom local `FALSIM_REV`
+#           was requested, else `local` (default).
 #
 # Usage:
 #   tools/falsim/run_kvm_explore.sh
 #   EXPLORE_SUITES="full_chaos same_path_crash" EXPLORE_BUDGET_S=60 tools/falsim/run_kvm_explore.sh
+#   EXPLORE_SHARDS=2 EXPLORE_SUITES="full_chaos" tools/falsim/run_kvm_explore.sh
 #
 # Environment:
-#   FALSIM_CACHE_DIR   Falsim checkout, with its binary and guest cached in it
-#                      (default /work/.hotbed/falsim)
-#   FALSIM_GIT_URL     Falsim's remote (default https://github.com/semistrict/falsim.git)
-#   FALSIM_REV         Falsim commit to build (default: the pinned one below; `main` follows it)
-#   FALSIM_REBUILD     1 to rebuild Falsim and its guest even when cached (default 0)
-#   FALSIM_KERNEL      a guest kernel to use instead of building one (with FALSIM_INITRD)
-#   FALSIM_INITRD      a guest initrd to use instead of building one (with FALSIM_KERNEL)
-#   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image (default 0)
+#   FALSIM_BACKEND     auto | hotbed | local (default auto)
+#   EXPLORE_SHARDS     number of L0 Hotbed worker shards per suite in `hotbed` mode (default 1)
+#   EXPLORE_NODE       optional L0 Hotbed worker hostname to pin exploration to (e.g. for A/B)
+#   FALSIM_OVERRIDE_FALSIM / FALSIM_OVERRIDE_KERNEL / FALSIM_OVERRIDE_INITRD
+#                      optional managed artifact override (`URL#SHA256` or JSON) for `hotbed` mode
+#   FALSIM_CACHE_DIR   Falsim checkout, with its binary and guest cached in it (`local` mode;
+#                      default /work/.hotbed/falsim)
+#   FALSIM_GIT_URL     Falsim's remote (`local` mode; default https://github.com/semistrict/falsim.git)
+#   FALSIM_REV         Falsim commit to build (`local` mode; setting this explicitly with
+#                      FALSIM_BACKEND=auto forces `local` mode unless FALSIM_OVERRIDE_* is set)
+#   FALSIM_REBUILD     1 to rebuild Falsim and its guest even when cached (`local` mode; default 0)
+#   FALSIM_KERNEL      a guest kernel to use instead of building one (`local` mode; with FALSIM_INITRD)
+#   FALSIM_INITRD      a guest initrd to use instead of building one (`local` mode; with FALSIM_KERNEL)
+#   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image or `.snapshot` ref (default 0)
 #   SANCOV             1 for the SanCov rootfs (--config=falsim-sancov-x86_64; default 0)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six, and
 #                      vm_crash, which boots cladefs's own Firecracker and guest kernel)
@@ -45,10 +61,42 @@ if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
     echo "error: run_kvm_explore.sh requires Linux x86_64 (found $(uname -s) $(uname -m))" >&2
     exit 1
 fi
-if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-    echo "error: /dev/kvm is missing or not read-writable by $(id -un)" >&2
-    exit 1
+
+# Capture explicit user overrides before applying defaults.
+USER_FALSIM_REV="${FALSIM_REV:-}"
+FALSIM_BACKEND="${FALSIM_BACKEND:-auto}"
+EXPLORE_SHARDS="${EXPLORE_SHARDS:-1}"
+EXPLORE_NODE="${EXPLORE_NODE:-}"
+FALSIM_OVERRIDE_FALSIM="${FALSIM_OVERRIDE_FALSIM:-}"
+FALSIM_OVERRIDE_KERNEL="${FALSIM_OVERRIDE_KERNEL:-}"
+FALSIM_OVERRIDE_INITRD="${FALSIM_OVERRIDE_INITRD:-}"
+
+if [ "$FALSIM_BACKEND" = "auto" ]; then
+    if [ -n "${HOTBED_FALSIM_URL:-}" ] \
+        && { [ -z "$USER_FALSIM_REV" ] || [ -n "$FALSIM_OVERRIDE_FALSIM" ] || [ -n "$FALSIM_OVERRIDE_KERNEL" ] || [ -n "$FALSIM_OVERRIDE_INITRD" ]; }; then
+        FALSIM_BACKEND=hotbed
+    else
+        FALSIM_BACKEND=local
+    fi
 fi
+case "$FALSIM_BACKEND" in
+    hotbed)
+        if [ -z "${HOTBED_FALSIM_URL:-}" ]; then
+            echo "error: FALSIM_BACKEND=hotbed requires HOTBED_FALSIM_URL to be set" >&2
+            exit 1
+        fi
+        ;;
+    local)
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "error: /dev/kvm is missing or not read-writable by $(id -un)" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "error: invalid FALSIM_BACKEND=$FALSIM_BACKEND (expected auto, hotbed, or local)" >&2
+        exit 1
+        ;;
+esac
 
 # semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot,
 # #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, and #32
@@ -106,114 +154,132 @@ if [ -z "${EXPLORE_VM_JOBS:-}" ]; then
     [ "$EXPLORE_VM_JOBS" -gt 4 ] && EXPLORE_VM_JOBS=4
 fi
 
-# 1. Falsim at FALSIM_REV: checkout and release binary, cached by commit.
-if [ ! -d "$FALSIM_REPO/.git" ]; then
-    echo "=== Cloning Falsim into $FALSIM_REPO ==="
-    rm -rf "$FALSIM_REPO"
-    mkdir -p "$(dirname "$FALSIM_REPO")"
-    git clone --quiet "$FALSIM_GIT_URL" "$FALSIM_REPO"
-fi
-if [ "$FALSIM_REV" = main ] || ! git -C "$FALSIM_REPO" cat-file -e "$FALSIM_REV^{commit}" 2>/dev/null; then
-    git -C "$FALSIM_REPO" fetch --quiet origin
-fi
-# Not to the commit it is at already: runs side by side in one workspace, a seed each, would meet at
-# git's lock, and all but one end there.
-if [ "$FALSIM_REV" = main ]; then
-    git -C "$FALSIM_REPO" checkout --quiet --detach origin/main
-elif [ "$(git -C "$FALSIM_REPO" rev-parse HEAD)" != "$FALSIM_REV" ]; then
-    git -C "$FALSIM_REPO" checkout --quiet --detach "$FALSIM_REV"
-fi
-CUR_REV="$(git -C "$FALSIM_REPO" rev-parse HEAD)"
-
-FALSIM_BIN="$FALSIM_REPO/target/release/falsim"
-BUILT_REV_FILE="$FALSIM_REPO/target/release/.falsim-built-rev"
-if [ ! -x "$FALSIM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
-    # Falsim is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
-    echo "=== Building Falsim ${CUR_REV:0:12} ==="
-    (cd "$FALSIM_REPO" && cargo build --release --locked --bin falsim)
-    printf '%s\n' "$CUR_REV" > "$BUILT_REV_FILE"
+if [ "$FALSIM_BACKEND" = "hotbed" ]; then
+    echo "=== Hotbed L0 Falsim runner active (bridge=${HOTBED_FALSIM_URL}, shards=${EXPLORE_SHARDS}${EXPLORE_NODE:+, node=${EXPLORE_NODE}}) ==="
+    PYTHON=(python3)
+    FALSIM_INITRD="${FALSIM_INITRD:-}"
 else
-    echo "=== Reusing Falsim ${CUR_REV:0:12} ($FALSIM_BIN) ==="
-fi
+    # 1. Falsim at FALSIM_REV: checkout and release binary, cached by commit.
+    if [ ! -d "$FALSIM_REPO/.git" ]; then
+        echo "=== Cloning Falsim into $FALSIM_REPO ==="
+        rm -rf "$FALSIM_REPO"
+        mkdir -p "$(dirname "$FALSIM_REPO")"
+        git clone --quiet "$FALSIM_GIT_URL" "$FALSIM_REPO"
+    fi
+    if [ "$FALSIM_REV" = main ] || ! git -C "$FALSIM_REPO" cat-file -e "$FALSIM_REV^{commit}" 2>/dev/null; then
+        git -C "$FALSIM_REPO" fetch --quiet origin
+    fi
+    # Not to the commit it is at already: runs side by side in one workspace, a seed each, would meet at
+    # git's lock, and all but one end there.
+    if [ "$FALSIM_REV" = main ]; then
+        git -C "$FALSIM_REPO" checkout --quiet --detach origin/main
+    elif [ "$(git -C "$FALSIM_REPO" rev-parse HEAD)" != "$FALSIM_REV" ]; then
+        git -C "$FALSIM_REPO" checkout --quiet --detach "$FALSIM_REV"
+    fi
+    CUR_REV="$(git -C "$FALSIM_REPO" rev-parse HEAD)"
 
-# 2. Falsim's x86_64 guest kernel and initrd, built by its flake at the same commit.
-if [ -n "${FALSIM_KERNEL:-}" ] && [ -n "${FALSIM_INITRD:-}" ]; then
-    echo "=== Using the given FALSIM_KERNEL and FALSIM_INITRD ==="
-else
-    GUEST_DIR="$FALSIM_CACHE_DIR/guest-x86_64"
-    GUEST_REV_FILE="$GUEST_DIR/.guest-built-rev"
-    FALSIM_KERNEL="$GUEST_DIR/vmlinux"
-    FALSIM_INITRD="$GUEST_DIR/initrd"
-    if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] \
-        || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
-        if ! command -v nix >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends nix-bin ca-certificates xz-utils >/dev/null
-        fi
-        sudo mkdir -p /nix/var/nix /nix/store
-        sudo chown -R "$(id -u):$(id -g)" /nix
-        # Use Nix's cache and Falsim's public Cachix cache (where Falsim CI pushes main's
-        # prebuilt guest kernel and initramfs) so cold runs download instead of compiling Linux.
-        export NIX_CONFIG='extra-experimental-features = nix-command flakes
+    FALSIM_BIN="$FALSIM_REPO/target/release/falsim"
+    BUILT_REV_FILE="$FALSIM_REPO/target/release/.falsim-built-rev"
+    if [ ! -x "$FALSIM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
+        # Falsim is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
+        echo "=== Building Falsim ${CUR_REV:0:12} ==="
+        (cd "$FALSIM_REPO" && cargo build --release --locked --bin falsim)
+        printf '%s\n' "$CUR_REV" > "$BUILT_REV_FILE"
+    else
+        echo "=== Reusing Falsim ${CUR_REV:0:12} ($FALSIM_BIN) ==="
+    fi
+
+    # 2. Falsim's x86_64 guest kernel and initrd, built by its flake at the same commit.
+    if [ -n "${FALSIM_KERNEL:-}" ] && [ -n "${FALSIM_INITRD:-}" ]; then
+        echo "=== Using the given FALSIM_KERNEL and FALSIM_INITRD ==="
+    else
+        GUEST_DIR="$FALSIM_CACHE_DIR/guest-x86_64"
+        GUEST_REV_FILE="$GUEST_DIR/.guest-built-rev"
+        FALSIM_KERNEL="$GUEST_DIR/vmlinux"
+        FALSIM_INITRD="$GUEST_DIR/initrd"
+        if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] \
+            || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
+            if ! command -v nix >/dev/null 2>&1; then
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq --no-install-recommends nix-bin ca-certificates xz-utils >/dev/null
+            fi
+            sudo mkdir -p /nix/var/nix /nix/store
+            sudo chown -R "$(id -u):$(id -g)" /nix
+            # Use Nix's cache and Falsim's public Cachix cache (where Falsim CI pushes main's
+            # prebuilt guest kernel and initramfs) so cold runs download instead of compiling Linux.
+            export NIX_CONFIG='extra-experimental-features = nix-command flakes
 sandbox = false
 substituters = https://cache.nixos.org https://falsim.cachix.org
 extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs='
-        echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
-        mkdir -p "$GUEST_DIR"
-        (
-            cd "$FALSIM_REPO"
-            nix build --no-write-lock-file .#kernel -o "$GUEST_DIR/kernel-out"
-            nix build --no-write-lock-file .#initrd -o "$GUEST_DIR/initrd-out"
-        )
-        first_file() {
-            local dir="$1" pat
-            shift
-            for pat in "$@"; do
-                find -L "$dir" -maxdepth 4 -type f -name "$pat" 2>/dev/null | sort | head -n 1
-            done | head -n 1
-        }
-        BUILT_K="$(first_file "$GUEST_DIR/kernel-out" vmlinux bzImage 'vmlinuz*')"
-        BUILT_I="$(first_file "$GUEST_DIR/initrd-out" initrd initrd.img 'initrd.*' 'initramfs*')"
-        if [ -z "$BUILT_K" ] || [ -z "$BUILT_I" ]; then
-            echo "error: Falsim's nix build gave no kernel or initrd under $GUEST_DIR" >&2
-            ls -la "$GUEST_DIR/kernel-out" "$GUEST_DIR/initrd-out" >&2 || true
-            exit 1
+            echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
+            mkdir -p "$GUEST_DIR"
+            (
+                cd "$FALSIM_REPO"
+                nix build --no-write-lock-file .#kernel -o "$GUEST_DIR/kernel-out"
+                nix build --no-write-lock-file .#initrd -o "$GUEST_DIR/initrd-out"
+            )
+            first_file() {
+                local dir="$1" pat
+                shift
+                for pat in "$@"; do
+                    find -L "$dir" -maxdepth 4 -type f -name "$pat" 2>/dev/null | sort | head -n 1
+                done | head -n 1
+            }
+            BUILT_K="$(first_file "$GUEST_DIR/kernel-out" vmlinux bzImage 'vmlinuz*')"
+            BUILT_I="$(first_file "$GUEST_DIR/initrd-out" initrd initrd.img 'initrd.*' 'initramfs*')"
+            if [ -z "$BUILT_K" ] || [ -z "$BUILT_I" ]; then
+                echo "error: Falsim's nix build gave no kernel or initrd under $GUEST_DIR" >&2
+                ls -la "$GUEST_DIR/kernel-out" "$GUEST_DIR/initrd-out" >&2 || true
+                exit 1
+            fi
+            cp -fL "$BUILT_K" "$FALSIM_KERNEL"
+            cp -fL "$BUILT_I" "$FALSIM_INITRD"
+            printf '%s\n' "$CUR_REV" > "$GUEST_REV_FILE"
+        else
+            echo "=== Reusing Falsim's guest kernel and initrd (${CUR_REV:0:12}) ==="
         fi
-        cp -fL "$BUILT_K" "$FALSIM_KERNEL"
-        cp -fL "$BUILT_I" "$FALSIM_INITRD"
-        printf '%s\n' "$CUR_REV" > "$GUEST_REV_FILE"
+    fi
+    for f in "$FALSIM_KERNEL" "$FALSIM_INITRD"; do
+        [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
+    done
+    echo "=== Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
+
+    # 3. The Falsim Python SDK's environment: uv's, or python3's when it already has the SDK.
+    SDK="$FALSIM_REPO/sdk/python"
+    export PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}"
+    if command -v uv >/dev/null 2>&1; then
+        PYTHON=(uv run --directory "$SDK" python)
+    elif python3 -c "from falsim import Cluster, DiskFaults" >/dev/null 2>&1; then
+        PYTHON=(python3)
     else
-        echo "=== Reusing Falsim's guest kernel and initrd (${CUR_REV:0:12}) ==="
+        echo "=== Installing uv into $HOME/.local/bin ==="
+        mkdir -p "$HOME/.local/bin"
+        curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh
+        command -v uv >/dev/null 2>&1 || { echo "error: uv is not on PATH after installing it" >&2; exit 1; }
+        PYTHON=(uv run --directory "$SDK" python)
     fi
 fi
-for f in "$FALSIM_KERNEL" "$FALSIM_INITRD"; do
-    [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
-done
-echo "=== Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
 
-# 3. The Falsim Python SDK's environment: uv's, or python3's when it already has the SDK.
-SDK="$FALSIM_REPO/sdk/python"
-export PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}"
-if command -v uv >/dev/null 2>&1; then
-    PYTHON=(uv run --directory "$SDK" python)
-elif python3 -c "from falsim import Cluster, DiskFaults" >/dev/null 2>&1; then
-    PYTHON=(python3)
-else
-    echo "=== Installing uv into $HOME/.local/bin ==="
-    mkdir -p "$HOME/.local/bin"
-    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh
-    command -v uv >/dev/null 2>&1 || { echo "error: uv is not on PATH after installing it" >&2; exit 1; }
-    PYTHON=(uv run --directory "$SDK" python)
-fi
-
-# 4. The cladefs rootfs.
+# 4. The cladefs rootfs (CladeFS snapshot in `hotbed` mode, standalone EROFS in `local` mode).
 ARTIFACTS_DIR="$REPO_ROOT/target/falsim-artifacts"
-if [ "$SANCOV" = 1 ]; then
-    ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.erofs"
-    VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
+if [ "$FALSIM_BACKEND" = "hotbed" ]; then
+    ROOTFS_TARGET=hotbed
+    if [ "$SANCOV" = 1 ]; then
+        ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.snapshot"
+        VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-sancov-x86_64.snapshot"
+    else
+        ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-falsim-x86_64.snapshot"
+        VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-x86_64.snapshot"
+    fi
 else
-    ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-falsim-x86_64.erofs"
-    VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-x86_64.erofs"
+    ROOTFS_TARGET=erofs
+    if [ "$SANCOV" = 1 ]; then
+        ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.erofs"
+        VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
+    else
+        ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-falsim-x86_64.erofs"
+        VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-x86_64.erofs"
+    fi
 fi
 # The vm_* suites boot cladefs's own Firecracker and guest kernel, from an image that holds them.
 VM=0
@@ -221,7 +287,7 @@ for suite in "${SUITES[@]}"; do
     case "$suite" in vm_*) VM=1 ;; esac
 done
 if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ] || { [ "$VM" = 1 ] && [ ! -f "$VM_ROOTFS" ]; }; then
-    VM="$VM" SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
+    ROOTFS_TARGET="$ROOTFS_TARGET" VM="$VM" SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
         "$REPO_ROOT/tools/falsim/build_rootfs.sh"
 else
     echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
@@ -307,14 +373,22 @@ for suite in "${SUITES[@]}"; do
             )
             ;;
     esac
+    BACKEND_FLAGS=(--backend "$FALSIM_BACKEND")
+    if [ "$FALSIM_BACKEND" = "hotbed" ]; then
+        BACKEND_FLAGS+=(--shards "$EXPLORE_SHARDS")
+        [ -n "$EXPLORE_NODE" ] && BACKEND_FLAGS+=(--node "$EXPLORE_NODE")
+        [ -n "$FALSIM_OVERRIDE_FALSIM" ] && BACKEND_FLAGS+=(--override-falsim "$FALSIM_OVERRIDE_FALSIM")
+        [ -n "$FALSIM_OVERRIDE_KERNEL" ] && BACKEND_FLAGS+=(--override-kernel "$FALSIM_OVERRIDE_KERNEL")
+        [ -n "$FALSIM_OVERRIDE_INITRD" ] && BACKEND_FLAGS+=(--override-initrd "$FALSIM_OVERRIDE_INITRD")
+    else
+        BACKEND_FLAGS+=(--falsim-bin "$FALSIM_BIN" --kernel "$FALSIM_KERNEL" --initrd "$FALSIM_INITRD")
+    fi
     echo ""
-    echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${SUITE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
+    echo "=== Suite ${suite} (backend=${FALSIM_BACKEND}, budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${SUITE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
     set +e
     bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/falsim/explore.py" \
         --suite "$suite" \
-        --falsim-bin "$FALSIM_BIN" \
-        --kernel "$FALSIM_KERNEL" \
-        --initrd "$FALSIM_INITRD" \
+        "${BACKEND_FLAGS[@]}" \
         --rootfs "$SUITE_ROOTFS" \
         --time-budget-s "$EXPLORE_BUDGET_S" \
         --branches "$EXPLORE_BRANCHES" \

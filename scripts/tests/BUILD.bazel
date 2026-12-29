@@ -163,6 +163,10 @@ _TEST_CI_DATA = [
                 "//crates/cladefs_proto/proto/cladefs/peer/v1:peer.proto",
             ],
             "test_hotbed_freshen.py": ["//.hotbed:freshen_scripts"],
+            "test_falsim_hotbed.py": [
+                "//tools/falsim:all_files",
+                "//crates/cladefs:crate_files",
+            ],
         }.get(f, []),
         imports = ["."],
         main = "run_unittest.py",
