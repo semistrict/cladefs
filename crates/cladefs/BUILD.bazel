@@ -132,6 +132,7 @@ cladefs_rust_binary(
     crate_root = "src/bin/cladefsctl/main.rs",
     aliases = _CLADEFS_ALIASES,
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    sancov = False,
     deps = _PROD_BIN_DEPS,
 )
 
@@ -140,17 +141,21 @@ cladefs_rust_binary(
     srcs = ["src/bin/cladefs-gets.rs"],
     aliases = _CLADEFS_ALIASES,
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    sancov = False,
     deps = _PROD_BIN_DEPS,
 )
 
 # Falsim exploration's harness (tools/falsim, //:falsim_bins): the chaos client and its agent, the
 # memory-cell driver, the bucket audit and the fast S3 server the explorer's guests run.
+# Harness binaries run with CLADEFS_FALSIM_NO_SANCOV=1 (SanCov targets cladefsd and cladefs-gc),
+# so their own binary crates skip SanCov instrumentation while keeping falsim_cov probes enabled.
 [
     cladefs_rust_binary(
         name = name,
         srcs = ["src/bin/%s.rs" % name],
         aliases = _CLADEFS_ALIASES,
         proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+        sancov = False,
         target_compatible_with = ["@platforms//os:linux"],
         deps = _PROD_BIN_DEPS,
     )

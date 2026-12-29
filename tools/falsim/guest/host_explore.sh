@@ -64,11 +64,13 @@ if [ -x /bin/cladefs-chaos-client ]; then
 fi
 
 # Optional concurrent live GC sweeps racing against writers, forks, and crashes.
+# Run cladefs-gc as a single persistent --every loop so it registers one SanCov module per host
+# instead of re-execing and registering 100+ transient modules per branch.
 if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && [ -x /bin/cladefs-gc ]; then
     (
         sleep 0.6
         while true; do
-            /bin/cladefs-gc "$CLADEFSD_BUCKET" --lease 2 >> /tmp/logs/cladefs-gc.log 2>&1 || true
+            /bin/cladefs-gc "$CLADEFSD_BUCKET" --every 0.4 --lease 2 >> /tmp/logs/cladefs-gc.log 2>&1 || true
             if grep -qE "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log 2>/dev/null; then
                 LINE=$(grep -m1 -E "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log || true)
                 printf 'falsim-sdk 1 always fail cladefs_gc_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/falsim 2>/dev/null || true

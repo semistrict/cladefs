@@ -87,6 +87,7 @@ cladefs_rust_binary(
     name = "cladefs-falsim-driver",
     srcs = ["src/bin/cladefs-falsim-driver.rs"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    sancov = False,
     target_compatible_with = ["@platforms//os:linux"],
     deps = [":sqlite_cladefs"] + _PROD_DEPS + all_crate_deps(normal = True),
 )

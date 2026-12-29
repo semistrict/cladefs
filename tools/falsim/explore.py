@@ -302,14 +302,29 @@ def _node_spec(
 def parse_sancov_selection(raw: str) -> tuple[str, list[str] | None]:
     spec = raw.strip()
     lower = spec.lower()
-    if lower in ("all", "services", "service", "none"):
+    if lower in ("all", "services", "service", "hosts", "none"):
         return ("services" if lower == "service" else lower, None)
     nodes = [part.strip() for part in spec.split(",") if part.strip()]
     if not nodes:
         raise ValueError(
-            f"invalid --sancov-nodes {raw!r}: expected comma-separated node names or 'all'|'services'|'none'"
+            f"invalid --sancov-nodes {raw!r}: expected comma-separated node names or 'all'|'services'|'hosts'|'none'"
         )
     return ("all", nodes)
+
+
+def resolve_sancov_selection(raw: str, spec: dict[str, Any]) -> tuple[str, list[str] | None]:
+    """Resolves `--sancov-nodes` against a built cluster spec (`hosts` selects only cladefsd host VMs)."""
+    sancov_filter, sancov_nodes = parse_sancov_selection(raw)
+    if sancov_filter == "hosts":
+        host_names = [
+            node["name"]
+            for node in spec.get("nodes", [])
+            if node.get("name") == "vm-host" or str(node.get("name", "")).startswith("host-")
+        ]
+        if not host_names:
+            return ("services", None)
+        return ("all", host_names)
+    return (sancov_filter, sancov_nodes)
 
 
 def peer_tls_files() -> dict[str, str]:
@@ -1330,7 +1345,7 @@ async def run_explore(args: argparse.Namespace) -> int:
         raise SystemExit(
             "explore.py: --corpus-in/--corpus-out are only supported with --backend local"
         )
-    sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
+    parse_sancov_selection(args.sancov_nodes)
     trigger_probes = resolve_trigger_probes(args)
     root_ref, root_hash, root_label = resolve_rootfs(args, backend)
     host_b_root_ref, host_b_root_hash, host_b_root_label = resolve_host_b_rootfs(args, backend)
@@ -1342,6 +1357,8 @@ async def run_explore(args: argparse.Namespace) -> int:
         host_b_root_ref=host_b_root_ref,
         host_b_root_hash=host_b_root_hash,
     )
+    sancov_filter, sancov_nodes = resolve_sancov_selection(args.sancov_nodes, spec)
+    sancov_desc = ",".join(sancov_nodes) if sancov_nodes else sancov_filter
     host_b_desc = f", host_b_rootfs={host_b_root_label}" if host_b_root_label else ""
     print(
         f"=== {args.mode} exploration ({backend}): branches={args.branches}, budget={args.time_budget_s}s, "
@@ -1358,7 +1375,7 @@ async def run_explore(args: argparse.Namespace) -> int:
         f"clock_drift_change_ppm={args.clock_drift_change_ppm}({args.max_clock_drift_ppm}ppm), "
         f"sched_fuzz_ppm={args.sched_fuzz_ppm}, trigger_probes={len(trigger_probes)}, "
         f"edge_pause_ppm={args.edge_pause_ppm}({args.edge_pause_mode}), "
-        f"edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes}{host_b_desc} ==="
+        f"edge_buckets={args.edge_buckets}, sancov_nodes={sancov_desc}{host_b_desc} ==="
     )
 
     if backend == "hotbed":
@@ -1738,7 +1755,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--sancov-nodes",
         default="none",
-        help="Comma-separated node names for SanCov collection, or 'all', 'services', or 'none' (default: none)",
+        help="Comma-separated node names for SanCov collection, or 'all', 'services', 'hosts' (cladefsd hosts only, excluding bucket), or 'none' (default: none)",
     )
     p.add_argument("--no-s3-faults", action="store_true", help="Run cladefs-falsim-s3 without its injected faults")
     p.add_argument(
