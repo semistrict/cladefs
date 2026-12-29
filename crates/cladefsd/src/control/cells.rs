@@ -778,8 +778,12 @@ impl Control {
             .read_version_bytes(&self.daemon, (cell, version), offset, len)
             .await
         {
-            Ok((data, capacity, _budget)) => {
-                Ok(Response::new(ReadVersionResponse { data, capacity }))
+            Ok((data, capacity, budget)) => {
+                let mut resp = Response::new(ReadVersionResponse { data, capacity });
+                if let Some(budget) = budget {
+                    resp.extensions_mut().insert(budget);
+                }
+                Ok(resp)
             }
             Err(err) => Err(self.status_for_cell(cell, err).await),
         }

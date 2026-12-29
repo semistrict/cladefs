@@ -104,9 +104,9 @@ impl BlockReaderCache {
 }
 
 /// RAII byte reservation for an in-flight `ReadVersion` payload buffer. Shared via `Arc` between
-/// the RPC handler and any `spawn_blocking` task so both live responses and cancelled blocking
-/// reads stay accounted under the daemon's read budget.
-pub(super) struct ReadBudgetGuard {
+/// the RPC response body (`grpc::Watched`) and any `spawn_blocking` task so both live unpolled
+/// responses and cancelled blocking reads stay accounted under the daemon's read budget.
+pub(crate) struct ReadBudgetGuard {
     _permit: OwnedSemaphorePermit,
     bytes: u64,
     held: Arc<AtomicU64>,
@@ -165,31 +165,31 @@ impl Versions {
             .fold(0u64, |acc, entry| acc.saturating_add(entry.blocks.cached_node_memory_bytes()))
     }
 
-    /// Evicts oldest cached `ReadVersion` block readers until their retained radix-tree bytes are
-    /// at or below `target_bytes`.
-    pub(super) fn evict_block_readers_to(&self, target_bytes: u64) {
-        let mut cache = self.block_readers.lock().unwrap();
-        let mut total = cache
-            .entries
-            .values()
-            .fold(0u64, |acc, e| acc.saturating_add(e.blocks.cached_node_memory_bytes()));
-        let mut evicted = false;
-        while total > target_bytes {
-            let Some((oldest_key, bytes)) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(&k, entry)| (k, entry.blocks.cached_node_memory_bytes()))
-            else {
-                break;
+    /// Evicts oldest cached `ReadVersion` block readers until total version memory (including
+    /// retained `Decoded::reader_bytes()` extent maps and radix nodes) is at or below
+    /// `target_bytes`, or until no cached block readers remain.
+    pub(super) fn evict_block_readers_to(&self, daemon: &Daemon, target_bytes: u64) {
+        loop {
+            if self.bytes(daemon) <= target_bytes {
+                return;
+            }
+            let evicted = {
+                let mut cache = self.block_readers.lock().unwrap();
+                let Some(oldest_key) =
+                    cache.entries.iter().min_by_key(|(_, entry)| entry.seq).map(|(&k, _)| k)
+                else {
+                    return;
+                };
+                let entry = cache.entries.remove(&oldest_key);
+                cache.bump_generation();
+                if cache.entries.is_empty() {
+                    self.reaper_wake.notify_one();
+                }
+                entry
             };
-            cache.entries.remove(&oldest_key);
-            cache.bump_generation();
-            total = total.saturating_sub(bytes);
-            evicted = true;
-        }
-        if evicted && cache.entries.is_empty() {
-            self.reaper_wake.notify_one();
+            // Drop outside `block_readers` so `VersionReader` / `PinKeeper` cleanup and
+            // `Decoded::reader_bytes()` update before the next check.
+            drop(evicted);
         }
     }
 

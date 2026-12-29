@@ -454,8 +454,8 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> Pinned {
     // Bound concurrent segment framings and zstd compressor fan-out inside the same share.
     daemon.host.local().govern_framing(commit_limit.max(16 << 20));
     let version_block_cap = (commit_limit / 4).min(allowance / 8);
-    if daemon.versions.block_reader_bytes() > version_block_cap {
-        daemon.versions.evict_block_readers_to(version_block_cap);
+    if daemon.versions.bytes(daemon) > version_block_cap {
+        daemon.versions.evict_block_readers_to(daemon, version_block_cap);
     }
     let room = allowance
         .saturating_sub(daemon.host.slabs().arenas_bytes())
