@@ -191,6 +191,13 @@ impl Tree {
         }
     }
 
+    pub(crate) fn cached_node_memory_bytes(&self) -> u64 {
+        let per_node = (self.block_size + std::mem::size_of::<Node>() + 64) as u64;
+        let cached = (self.nodes.len() as u64).saturating_mul(per_node);
+        let pooled = (self.node_pool.len() as u64).saturating_mul(self.block_size as u64);
+        cached.saturating_add(pooled)
+    }
+
     pub(super) fn decode(
         mut block: Box<[u8]>,
         (level, index): Place,
@@ -919,6 +926,10 @@ impl CommittedTree {
         self.tree.node_pool.shrink_to_fit();
         self.tree.trim_discarding();
         self.tree.nodes.shrink_to(max_nodes);
+    }
+
+    pub(crate) fn cached_node_memory_bytes(&self) -> u64 {
+        self.tree.cached_node_memory_bytes()
     }
 
     pub(crate) fn try_runs_cached(&mut self, chunks: Range<u64>) -> Option<Extents> {

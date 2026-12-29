@@ -37,10 +37,10 @@ use cladefs::cladefsd::control::proto::{
     DropCellRequest, DropVersionsRequest, ForgetTenantKeysRequest, GetCellDiskUsageRequest,
     GetCountersRequest, GetStatsRequest, GetTenantDiskRequest, GrantRequest, ListCellsRequest,
     ListDisksRequest, ListEphemeralHostsRequest, ListVersionsRequest, MakePublicRequest,
-    MakeVersionRequest, PlaceCellRequest, ResizeCellRequest, RevokeRequest, SetDiskLimitRequest,
-    SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest, SetTenantInFlightRequest,
-    ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest, StatCellRequest, SyncCellRequest,
-    WarmVersionRequest,
+    MakeVersionRequest, PlaceCellRequest, ReadVersionRequest, ResizeCellRequest, RevokeRequest,
+    SetDiskLimitRequest, SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest,
+    SetTenantInFlightRequest, ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest,
+    StatCellRequest, SyncCellRequest, WarmVersionRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::{CellId, Errno, ExtentId};
@@ -674,6 +674,7 @@ impl ExecCtx {
             | Op::DropVersion { cell_idx, .. }
             | Op::ShareVersion { cell_idx, .. }
             | Op::WarmVersion { cell_idx, .. }
+            | Op::ReadVersion { cell_idx, .. }
             | Op::ForkCell { cell_idx, .. }
             | Op::OpenVersionReader { cell_idx, .. }
             | Op::ReadOnlyOpenVerify { cell_idx, .. }
@@ -809,6 +810,9 @@ impl ExecCtx {
             }
             Op::WarmVersion { ver_idx, on_host, .. } => {
                 self.op_warm_version(target_cell, ver_idx, on_host)
+            }
+            Op::ReadVersion { ver_idx, on_host, .. } => {
+                self.op_read_version(target_cell, ver_idx, on_host)
             }
             Op::ForkCell {
                 ver_idx, target_host, target_tenant, persistent, fsync, warm, ..
@@ -1520,6 +1524,246 @@ impl ExecCtx {
         })
     }
 
+    fn op_read_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].kind != SimCellKind::Disk
+                || self.model.cells[idx].is_ephemeral()
+            {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+
+            // Collect live uploaded CLADEBLK versions already recorded for this cell.
+            let mut blk_vers: Vec<u64> = self.model.cells[idx]
+                .versions
+                .iter()
+                .filter(|v| !v.dropped && self.model.block_versions.contains_key(&(cell_id, v.id)))
+                .map(|v| v.id)
+                .collect();
+
+            // If this is a pristine Disk cell with no block version yet, initialize a real
+            // CLADEBLK block image via BLOCK_ATTACH/BLOCK_COMMIT and cut an immutable version so
+            // ReadVersion exercises the full block-reader and cache lifecycle under MadSim.
+            if blk_vers.is_empty() {
+                let c = &self.model.cells[idx];
+                let pristine = !c.guest_open
+                    && !c.block_image
+                    && c.durable.is_empty()
+                    && c.unsure.is_empty()
+                    && c.versions.is_empty()
+                    && !c.needs_reopen
+                    && !self.is_host_down(c.owner);
+                if pristine {
+                    let owner = c.owner;
+                    let Ok(guest) = self.open_guest_on_cell(idx).await else {
+                        return Outcome::GaveUp;
+                    };
+                    let cap: u64 = 64 << 10;
+                    let expected: Vec<u8> = (0..4096usize)
+                        .map(|i| ((i.wrapping_mul(31) ^ (cell_id as usize)) & 0xff) as u8)
+                        .collect();
+                    let payload = expected.clone();
+                    let node = Cluster::node_handle(self.cluster.host_node(owner));
+                    let wrote = node
+                        .spawn(async move {
+                            let attached =
+                                madsim::time::timeout(STEP_RPC_TIMEOUT, guest.attach_block_image())
+                                    .await
+                                    .unwrap_or(Err(Errno::ETIMEDOUT));
+                            let committed = match attached {
+                                Ok(_) => madsim::time::timeout(
+                                    STEP_RPC_TIMEOUT,
+                                    guest.commit_blocks(0, &payload, cap, true),
+                                )
+                                .await
+                                .unwrap_or(Err(Errno::ETIMEDOUT)),
+                                Err(e) => Err(e),
+                            };
+                            guest.close();
+                            committed
+                        })
+                        .await
+                        .unwrap_or(Err(Errno::EIO));
+                    self.closing(cell_id, owner);
+                    if wrote.is_err() {
+                        return Outcome::GaveUp;
+                    }
+                    self.model.cells[idx].block_image = true;
+                    // Wait for the daemon to observe the guest disconnect before MakeVersion.
+                    let mut made_ver = None;
+                    for _ in 0..8 {
+                        let Ok(mut owner_cli) = self.connect_on_manager(owner).await else {
+                            break;
+                        };
+                        let mreq = MakeVersionRequest { tenant, cell: cell_id, keep_last: 0 };
+                        match self.ask(owner_cli.make_version(mreq)).await {
+                            Ok(resp) => {
+                                made_ver = Some(resp.version);
+                                break;
+                            }
+                            Err(Some(st)) if st.code() == tonic::Code::FailedPrecondition => {
+                                madsim::time::sleep(std::time::Duration::from_millis(25)).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let Some(ver_id) = made_ver else {
+                        return Outcome::GaveUp;
+                    };
+                    self.model.cells[idx].version_made(ver_id, 0);
+                    self.model.block_versions.insert((cell_id, ver_id), (cap, expected));
+                    blk_vers.push(ver_id);
+                }
+            }
+
+            let h = self.pick_host(on_host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+
+            if !blk_vers.is_empty() {
+                let ver_id = blk_vers[usize::from(ver_idx) % blk_vers.len()];
+                let (expected_cap, expected_bytes) =
+                    self.model.block_versions[&(cell_id, ver_id)].clone();
+                let req = ReadVersionRequest {
+                    tenant,
+                    cell: cell_id,
+                    version: ver_id,
+                    offset: 0,
+                    len: expected_bytes.len() as u32,
+                };
+                return match self.ask(cli.read_version(req)).await {
+                    Ok(resp) => {
+                        assert_eq!(
+                            resp.capacity, expected_cap,
+                            "ReadVersion capacity mismatch for cell {cell_id} ver {ver_id}"
+                        );
+                        assert_eq!(
+                            resp.data, expected_bytes,
+                            "ReadVersion data mismatch for cell {cell_id} ver {ver_id}"
+                        );
+                        // Also exercise capacity probe (len == 0) on the warm cached reader.
+                        match self
+                            .ask(cli.read_version(ReadVersionRequest {
+                                tenant,
+                                cell: cell_id,
+                                version: ver_id,
+                                offset: 0,
+                                len: 0,
+                            }))
+                            .await
+                        {
+                            Ok(probe) => {
+                                assert_eq!(probe.capacity, expected_cap);
+                                assert!(probe.data.is_empty());
+                                self.observer().milestone("version_block_warm_probe");
+                            }
+                            Err(refused) => {
+                                assert!(
+                                    !self.fault_free(h),
+                                    "warm ReadVersion probe failed on healthy host {h}: {refused:?}"
+                                );
+                            }
+                        }
+                        self.observer().milestone("version_block_read");
+                        Outcome::Done
+                    }
+                    Err(refused) => not_done(refused),
+                };
+            }
+
+            // If all block versions on this cell were dropped, issue a ReadVersion against one of
+            // them to verify trusted-head admission rejects it (and evicts any cached reader).
+            let dropped_blk: Vec<u64> = self.model.cells[idx]
+                .versions
+                .iter()
+                .filter(|v| v.dropped && self.model.block_versions.contains_key(&(cell_id, v.id)))
+                .map(|v| v.id)
+                .collect();
+            if !dropped_blk.is_empty() {
+                let ver_id = dropped_blk[usize::from(ver_idx) % dropped_blk.len()];
+                let req = ReadVersionRequest {
+                    tenant,
+                    cell: cell_id,
+                    version: ver_id,
+                    offset: 0,
+                    len: 64,
+                };
+                return match self.ask(cli.read_version(req)).await {
+                    Ok(_) => panic!(
+                        "ReadVersion succeeded on dropped block version cell {cell_id} ver {ver_id}"
+                    ),
+                    Err(Some(st)) => {
+                        if self.fault_free(h) {
+                            assert!(
+                                matches!(
+                                    st.code(),
+                                    tonic::Code::NotFound | tonic::Code::PermissionDenied
+                                ),
+                                "dropped ReadVersion on healthy host {h} must return NotFound/PermissionDenied, got {st}"
+                            );
+                            if st.code() == tonic::Code::NotFound {
+                                self.observer().milestone("version_block_dropped_enoent");
+                            }
+                        }
+                        Outcome::refused(&st)
+                    }
+                    Err(None) => {
+                        assert!(
+                            !self.fault_free(h),
+                            "dropped ReadVersion gave up on healthy host {h}"
+                        );
+                        Outcome::GaveUp
+                    }
+                };
+            }
+
+            // Fallback for non-CLADEBLK Disk cells: probe a live version (must fail with EINVAL
+            // when live and healthy, and must never succeed on a non-block image).
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver_id = self.model.cells[idx].versions[vi].id;
+            let req =
+                ReadVersionRequest { tenant, cell: cell_id, version: ver_id, offset: 0, len: 4096 };
+            match self.ask(cli.read_version(req)).await {
+                Ok(_) if !self.model.cells[idx].block_image => {
+                    panic!("ReadVersion succeeded on non-CLADEBLK cell {cell_id} ver {ver_id}");
+                }
+                Ok(_) => Outcome::Done,
+                Err(Some(st)) => {
+                    if self.fault_free(h) && !self.model.cells[idx].block_image {
+                        assert!(
+                            matches!(
+                                st.code(),
+                                tonic::Code::InvalidArgument
+                                    | tonic::Code::NotFound
+                                    | tonic::Code::PermissionDenied
+                            ),
+                            "ReadVersion on non-CLADEBLK cell {cell_id} ver {ver_id} gave unexpected status: {st}"
+                        );
+                    }
+                    Outcome::refused(&st)
+                }
+                Err(None) => Outcome::GaveUp,
+            }
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn op_fork_cell(
         &mut self,
@@ -1733,7 +1977,7 @@ impl ExecCtx {
     pub(super) fn op_guest_open(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            if self.model.cells[idx].needs_reopen {
+            if self.model.cells[idx].needs_reopen || self.model.cells[idx].block_image {
                 return Outcome::Skipped;
             }
             let cell_id = self.model.cells[idx].cell;
@@ -1774,7 +2018,7 @@ impl ExecCtx {
     ) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            if self.model.cells[idx].needs_reopen {
+            if self.model.cells[idx].needs_reopen || self.model.cells[idx].block_image {
                 return Outcome::Skipped;
             }
             let cell_id = self.model.cells[idx].cell;
@@ -1903,7 +2147,7 @@ impl ExecCtx {
     ) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            if self.model.cells[idx].needs_reopen {
+            if self.model.cells[idx].needs_reopen || self.model.cells[idx].block_image {
                 return Outcome::Skipped;
             }
             let cell_id = self.model.cells[idx].cell;
@@ -1979,7 +2223,7 @@ impl ExecCtx {
     fn op_guest_read_verify(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            if self.model.cells[idx].needs_reopen {
+            if self.model.cells[idx].needs_reopen || self.model.cells[idx].block_image {
                 return Outcome::Skipped;
             }
             let cell_id = self.model.cells[idx].cell;

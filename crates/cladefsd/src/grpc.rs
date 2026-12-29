@@ -237,13 +237,15 @@ impl Call {
     /// trailers-only answer, as every refusal is), else once its body ends, as its trailers say.
     fn answered(
         mut self,
-        response: tonic::codegen::http::Response<tonic::body::Body>,
+        mut response: tonic::codegen::http::Response<tonic::body::Body>,
     ) -> tonic::codegen::http::Response<tonic::body::Body> {
+        let budget =
+            response.extensions_mut().remove::<std::sync::Arc<crate::versions::ReadBudgetGuard>>();
         if let Some(code) = status_of(response.headers()) {
             self.end(Some(code));
             return response;
         }
-        response.map(|body| tonic::body::Body::new(Watched { body, call: self }))
+        response.map(|body| tonic::body::Body::new(Watched { body, call: self, budget }))
     }
 }
 
@@ -255,6 +257,7 @@ pin_project_lite::pin_project! {
         #[pin]
         body: B,
         call: Call,
+        budget: Option<std::sync::Arc<crate::versions::ReadBudgetGuard>>,
     }
 }
 
@@ -274,10 +277,14 @@ impl<B: http_body::Body> http_body::Body for Watched<B> {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(code) = frame.trailers_ref().and_then(status_of) {
                     this.call.end(Some(code));
+                    this.budget.take();
                 }
             }
             // Its error passed on to whoever reads the body, as it is: the call ended with no status.
-            Poll::Ready(Some(Err(_)) | None) => this.call.end(None),
+            Poll::Ready(Some(Err(_)) | None) => {
+                this.call.end(None);
+                this.budget.take();
+            }
             Poll::Pending => {}
         }
         polled

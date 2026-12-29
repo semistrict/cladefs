@@ -118,6 +118,7 @@ boxed_service! {
         rpc import_memory(ImportMemoryRequest) -> ImportMemoryResponse = import_memory_rpc;
         rpc fork_cell(ForkCellRequest) -> ForkCellResponse = fork_cell_rpc;
         rpc warm_version(WarmVersionRequest) -> WarmVersionResponse = warm_version_rpc;
+        rpc read_version(ReadVersionRequest) -> ReadVersionResponse = read_version_rpc;
         rpc serve9p(Serve9pRequest) -> Serve9pResponse = serve9p_rpc;
         rpc stop9p(Stop9pRequest) -> Stop9pResponse = stop9p_rpc;
         rpc list9p_exports(List9pExportsRequest) -> List9pExportsResponse = list9p_exports_rpc;

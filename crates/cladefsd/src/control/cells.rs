@@ -26,6 +26,9 @@ use tonic::{Request, Response, Status};
 #[cfg(not(madsim))]
 const MAX_VM_CELL_GRANTS: usize = 64;
 
+/// Maximum byte length accepted in a single `Cladefsd.ReadVersion` request (4 MiB).
+const MAX_READ_VERSION_LEN: u32 = 4 << 20;
+
 /// cladefs: refuses to make a cell while the host's memory is full (`super::governor::full_on`,
 /// board 5662): RESOURCE_EXHAUSTED (ENOMEM), so that the VM manager places its VM on another host,
 /// rather than this host's VMs lose to it the pages their windows use. A cell made already opens.
@@ -416,7 +419,9 @@ impl Daemon {
             let result = if drop_only {
                 cells::drop_here_result(self, cell_dir).await
             } else {
-                cells::delete_result(self, cell_dir).await
+                let res = cells::delete_result(self, cell_dir).await;
+                self.versions.invalidate_cell_block_readers(cell);
+                res
             };
             match result? {
                 cladefs_core::host_cell::DeleteOutcome::Deleted => {}
@@ -754,6 +759,36 @@ impl Control {
         Ok(Response::new(WarmVersionResponse { scheduled }))
     }
 
+    pub(super) async fn read_version_rpc(
+        &self,
+        request: Request<ReadVersionRequest>,
+    ) -> Result<Response<ReadVersionResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::read_version").await;
+        let ReadVersionRequest { tenant, cell, version, offset, len } = request.into_inner();
+        let cell = cell_id(tenant, cell)?;
+        if version == 0
+            || len > MAX_READ_VERSION_LEN
+            || offset.checked_add(u64::from(len)).is_none()
+        {
+            return Err(status(Errno::EINVAL));
+        }
+        match self
+            .daemon
+            .versions
+            .read_version_bytes(&self.daemon, (cell, version), offset, len)
+            .await
+        {
+            Ok((data, capacity, budget)) => {
+                let mut resp = Response::new(ReadVersionResponse { data, capacity });
+                if let Some(budget) = budget {
+                    resp.extensions_mut().insert(budget);
+                }
+                Ok(resp)
+            }
+            Err(err) => Err(self.status_for_cell(cell, err).await),
+        }
+    }
+
     pub(super) async fn serve_memory_rpc(
         &self,
         request: Request<ServeMemoryRequest>,
@@ -854,9 +889,12 @@ impl Control {
         request: Request<DropVersionsRequest>,
     ) -> Result<Response<DropVersionsResponse>, Status> {
         let DropVersionsRequest { versions, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
         let dropped =
-            cells::drop_versions(&self.daemon, cell_dir, versions.into_iter().collect()).await;
+            cells::drop_versions(&self.daemon, cell_dir, versions.iter().copied().collect()).await;
+        for &ver in &versions {
+            self.daemon.versions.invalidate_block_reader((id, ver));
+        }
         reply(dropped.map(|()| DropVersionsResponse {}))
     }
 

@@ -592,3 +592,296 @@ fn upload_dispatch_and_framing_metrics_exported_per_host() {
     assert!(parse_sample(&after, "cladefsd_upload_lag_wait_seconds_total") >= 0.0);
     assert!(parse_sample(&after, "cladefsd_upload_budget_wait_seconds_total") >= 0.0);
 }
+
+/// `Cladefsd.ReadVersion` serves arbitrary byte ranges from an uploaded, immutable `Kind::Disk`
+/// block-image version across daemons without taking a placement or creating a local cell copy,
+/// caches the read-only block reader across repeated reads, rejects invalid arguments/kinds, and
+/// invalidates the cache on `DropVersions` and `DeleteCell`.
+#[test]
+fn read_version_serves_immutable_disk_blocks_and_invalidates_cache() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = common::daemon::isolated_test_dir();
+    let dir_a = dir.path().join("host-a");
+    let dir_b = dir.path().join("host-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    // Two daemons with separate disks and version caches sharing the in-process bucket.
+    let mut daemon_a = Daemon::isolated(&dir_a);
+    let mut daemon_b = Daemon::isolated(&dir_b);
+
+    // Build a sparse 2 MiB raw image with distinct patterns at aligned and unaligned offsets plus
+    // a zero hole in the middle and data right up to the end of the image.
+    const IMG_LEN: u64 = 2 << 20;
+    let raw_img = dir.path().join("rootfs.raw");
+    let mut file =
+        std::fs::File::options().write(true).create(true).truncate(true).open(&raw_img).unwrap();
+    file.set_len(IMG_LEN).unwrap();
+    let head_bytes = b"CLADEFS-READ-VERSION-HEAD-0123456789abcdef";
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(head_bytes).unwrap();
+    let mid_offset: u64 = (256 << 10) + 123;
+    let mid_bytes: Vec<u8> = (0..12_345usize).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+    file.seek(SeekFrom::Start(mid_offset)).unwrap();
+    file.write_all(&mid_bytes).unwrap();
+    let tail_bytes = b"END-OF-DISK-IMAGE!";
+    let tail_offset = IMG_LEN - tail_bytes.len() as u64;
+    file.seek(SeekFrom::Start(tail_offset)).unwrap();
+    file.write_all(tail_bytes).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let imported = daemon_a
+        .runtime
+        .block_on(daemon_a.client.import_image(ImportImageRequest {
+            capacity: IMG_LEN,
+            image: raw_img.to_str().unwrap().to_owned(),
+            reference: String::new(),
+            tenant: 0,
+            filesystem: ImportFilesystem::Raw.into(),
+            make_version: true,
+            ephemeral: false,
+        }))
+        .unwrap()
+        .into_inner();
+    let cell = CellId { tenant: imported.tenant, id: imported.cell };
+    let version = imported.version;
+    assert_ne!(version, 0);
+
+    // 1. Daemon B (which has NO local copy of `cell`) probes capacity with `len == 0`.
+    let probe = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 0,
+            len: 0,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(probe.capacity, IMG_LEN);
+    assert!(probe.data.is_empty());
+
+    // 2. Aligned start, unaligned multi-block read, sparse zero hole, and tail clamp.
+    let head = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 0,
+            len: head_bytes.len() as u32,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(head.capacity, IMG_LEN);
+    assert_eq!(head.data, head_bytes);
+
+    let mid = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: mid_offset,
+            len: mid_bytes.len() as u32,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(mid.data, mid_bytes);
+
+    let hole = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 1 << 20,
+            len: 8192,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(hole.data, vec![0u8; 8192]);
+
+    let tail = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: tail_offset,
+            len: 4096,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(tail.capacity, IMG_LEN);
+    assert_eq!(tail.data, tail_bytes);
+
+    let at_eof = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: IMG_LEN,
+            len: 64,
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(at_eof.data.is_empty());
+    assert_eq!(at_eof.capacity, IMG_LEN);
+
+    // Daemon B still has no local copy of `cell`.
+    assert!(daemon_b.inner.cell_path(cell).is_none());
+
+    // 3. Invalid requests and non-block/non-disk versions are refused cleanly.
+    let bad_cases = [
+        (0, version, 0, 64),
+        (cell.id, 0, 0, 64),
+        (cell.id, version, 0, (4 << 20) + 1),
+        (cell.id, version, u64::MAX - 8, 64),
+        (cell.id, version, IMG_LEN + 1, 1),
+        (cell.id, version, IMG_LEN + 1, 0),
+    ];
+    for (bad_cell, bad_ver, bad_off, bad_len) in bad_cases {
+        let res = daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: bad_cell,
+            version: bad_ver,
+            offset: bad_off,
+            len: bad_len,
+        }));
+        assert_eq!(
+            failure(res),
+            (Code::InvalidArgument, Errno::EINVAL),
+            "expected EINVAL for cell={bad_cell} ver={bad_ver} off={bad_off} len={bad_len}"
+        );
+    }
+
+    let missing = daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+        tenant: cell.tenant,
+        cell: cell.id,
+        version: version + 999,
+        offset: 0,
+        len: 64,
+    }));
+    assert_eq!(failure(missing), (Code::NotFound, Errno::ENOENT));
+
+    // A non-CLADEBLK disk cell version is refused with EINVAL.
+    let plain_disk = daemon_a.create(NEW, Some(1)).unwrap();
+    let vm = daemon_a.open(plain_disk);
+    write(&vm, &pattern(7), b"not-a-block-image");
+    drop(vm);
+    daemon_a.wait_closed(plain_disk);
+    let plain_ver = daemon_a.version(plain_disk).unwrap().version;
+    let non_blk = daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+        tenant: plain_disk.tenant,
+        cell: plain_disk.id,
+        version: plain_ver,
+        offset: 0,
+        len: 64,
+    }));
+    assert_eq!(failure(non_blk), (Code::InvalidArgument, Errno::EINVAL));
+
+    // 4. Warm the cache on daemon A too, then verify DropVersions causes BOTH daemon A and
+    // remote daemon B (without ShrinkMemory!) to fail immediately with ENOENT on trusted-head
+    // re-verification.
+    let from_a = daemon_a
+        .runtime
+        .block_on(daemon_a.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 0,
+            len: head_bytes.len() as u32,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(from_a.data, head_bytes);
+    assert_eq!(daemon_a.inner.cached_block_readers_for_test(), 1);
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 1);
+
+    daemon_a.drop_versions(cell, &[version]).unwrap();
+    for (label, d) in [("daemon_a", &mut daemon_a), ("daemon_b", &mut daemon_b)] {
+        let after_drop = d.runtime.block_on(d.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version,
+            offset: 0,
+            len: 64,
+        }));
+        assert_eq!(
+            failure(after_drop),
+            (Code::NotFound, Errno::ENOENT),
+            "{label} should observe DropVersions immediately"
+        );
+    }
+    assert_eq!(daemon_a.inner.cached_block_readers_for_test(), 0);
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
+
+    // 5. Cut a second version, read on daemon B, verify DeleteCell makes daemon B return ENOENT
+    // immediately, and verify ShrinkMemory(None) + idle reaper release cached readers without
+    // subsequent RPCs.
+    let ver2 = daemon_a.version(cell).unwrap().version;
+    daemon_b.inner.set_block_reader_idle_ttl_for_test(std::time::Duration::from_millis(120));
+    let r2 = daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: head_bytes.len() as u32,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(r2.data, head_bytes);
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 1);
+
+    // Idle reaper evicts the cached reader (releasing its ReaderPin) with no subsequent RPC.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while daemon_b.inner.cached_block_readers_for_test() != 0 {
+        assert!(std::time::Instant::now() < deadline, "idle block reader was not reaped");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Re-warm with a long TTL, verify ShrinkMemory(None) evicts it, then re-warm and DeleteCell.
+    daemon_b.inner.set_block_reader_idle_ttl_for_test(std::time::Duration::from_secs(60));
+    daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: 16,
+        }))
+        .unwrap();
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 1);
+    daemon_b.shrink_memory(None, 0).unwrap();
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
+
+    daemon_b
+        .runtime
+        .block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: 16,
+        }))
+        .unwrap();
+    daemon_a.delete(cell).unwrap();
+    let after_delete =
+        daemon_b.runtime.block_on(daemon_b.client.read_version(ReadVersionRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            version: ver2,
+            offset: 0,
+            len: 16,
+        }));
+    assert_eq!(failure(after_delete), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(daemon_b.inner.cached_block_readers_for_test(), 0);
+}

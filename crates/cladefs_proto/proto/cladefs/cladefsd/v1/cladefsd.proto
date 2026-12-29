@@ -106,6 +106,15 @@ service Cladefsd {
   // segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
   // and capacity guardrails; returns immediately once scheduled.
   rpc WarmVersion(WarmVersionRequest) returns (WarmVersionResponse);
+  // Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
+  // image) without taking a placement, mutating the cell, or leaving a local cell copy (acquires
+  // a temporary GC reader pin in the bucket while open).
+  // `len == 0` probes the image's logical capacity without reading data; `len` is capped at
+  // 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
+  // (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the
+  // version is not an initialized disk block image, and PERMISSION_DENIED (EACCES) if shredded
+  // or forgotten.
+  rpc ReadVersion(ReadVersionRequest) returns (ReadVersionResponse);
   // cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
   // listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
   // takes the one VM process that connects; and serves its memory from the memory cell
@@ -868,6 +877,28 @@ message WarmVersionResponse {
   // True if Stage 2 hydration was scheduled or is already active for this version; false if no
   // PartCache is configured or the hydrator declined (e.g. origin table full).
   bool scheduled = 1;
+}
+
+// Reads bytes from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK`).
+message ReadVersionRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID (must be non-zero).
+  uint64 cell = 2;
+  // The version to read (must be non-zero).
+  uint64 version = 3;
+  // Byte offset into the logical disk image (must be <= capacity).
+  uint64 offset = 4;
+  // Byte count to read (0 probes capacity only; at most 4 MiB).
+  uint32 len = 5;
+}
+
+// Bytes read from an uploaded, immutable disk version and its logical capacity.
+message ReadVersionResponse {
+  // Up to `len` bytes starting at `offset` (clamped at `capacity`).
+  bytes data = 1;
+  // Logical byte capacity of the disk image.
+  uint64 capacity = 2;
 }
 
 // Serves a VM's guest memory (ServeMemory).

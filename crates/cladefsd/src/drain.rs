@@ -296,6 +296,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let fuse_failed = 0;
     daemon.drain_phase.advance(Phase::ClosingConnections);
     daemon.host.hydrator().forget(|_| true);
+    daemon.versions.close_block_readers();
     crate::server::stop_accepting(daemon);
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
@@ -307,6 +308,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.drain_phase.advance(Phase::StoppingControl);
             daemon.control_listener_work.done().await;
+            daemon.versions.clear_block_readers();
             uploaded
         })
         .await

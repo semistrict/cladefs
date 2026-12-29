@@ -390,11 +390,17 @@ pub enum Op {
     TakeDiskOut {
         cell_idx: u8,
     },
+    /// Reads a byte range from an uploaded immutable disk version via `Cladefsd.ReadVersion`.
+    ReadVersion {
+        cell_idx: u8,
+        ver_idx: u8,
+        on_host: u8,
+    },
 }
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 47;
+    pub const VARIANT_COUNT: usize = 48;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -446,6 +452,7 @@ impl Op {
             Self::AdvanceTime { .. } => 44,
             Self::RatchetBucket => 45,
             Self::TakeDiskOut { .. } => 46,
+            Self::ReadVersion { .. } => 47,
         }
     }
 
@@ -499,6 +506,7 @@ impl Op {
             Self::AdvanceTime { .. } => "AdvanceTime",
             Self::RatchetBucket => "RatchetBucket",
             Self::TakeDiskOut { .. } => "TakeDiskOut",
+            Self::ReadVersion { .. } => "ReadVersion",
         }
     }
 }

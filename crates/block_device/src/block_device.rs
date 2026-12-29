@@ -2021,6 +2021,13 @@ impl BlockDevice {
         }
     }
 
+    /// Approximate heap bytes currently retained by cached radix-tree nodes on this device.
+    pub fn cached_node_memory_bytes(&self) -> u64 {
+        let committed = self.committed().tree.cached_node_memory_bytes();
+        let pages = self.inner.try_lock().map_or(0, |inner| inner.pages.cached_node_memory_bytes());
+        committed.saturating_add(pages)
+    }
+
     /// Attaches a daemon-scoped [`crate::MemoryTracker`] so this device's `dirty_buf`,
     /// `plan_data`, and `plan_owners` heap allocations are counted by the memory governor and
     /// proactively shrunk under memory pressure.

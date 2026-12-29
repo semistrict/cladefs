@@ -87,6 +87,10 @@ impl Control {
     ) -> Result<Response<ShrinkMemoryResponse>, Status> {
         bucket_cell::buggify::maybe_yield("control::shrink_memory").await;
         let ShrinkMemoryRequest { tenant, target_bytes } = request.into_inner();
+        match tenant {
+            None => self.daemon.versions.clear_block_readers(),
+            Some(id) => self.daemon.versions.invalidate_tenant_block_readers(id),
+        }
         // cladefs: on the call's task: its evictions' passes are synchronous, and it waits for the
         // pages they evict holding no thread (board 2946).
         let shrunk = memory::shrink_on(&self.daemon, tenant, target_bytes).await;
@@ -153,6 +157,7 @@ impl Control {
                 log::error!("cladefsd: shredding cell {cell}: {failure}");
                 saying(errno, format!("shredding cell {cell}: {failure}"))
             })?;
+        self.daemon.versions.invalidate_cell_block_readers(cell);
         let (removed, forgotten) = shredded;
         let keks_removed = u32::try_from(removed).unwrap_or(u32::MAX);
         Ok(Response::new(ShredCellResponse {
@@ -176,6 +181,7 @@ impl Control {
         let host = Arc::clone(&self.daemon.host);
         let forgotten =
             cells::blocking(move || Ok(cladefs_core::bucket::forget_on(&host, scope, &why))).await;
+        self.daemon.versions.invalidate_tenant_block_readers(tenant);
         reply(
             forgotten.map(|forgotten| ForgetTenantKeysResponse {
                 forgotten: Some(forgotten_of(forgotten)),
@@ -201,6 +207,7 @@ impl Control {
                     saying(errno, err.to_string())
                 },
             )?;
+        self.daemon.versions.invalidate_tenant_block_readers(tenant);
         let shredded_now = destroyed == bucket_cell::bucket_kms::Destroyed::Now;
         Ok(Response::new(ShredTenantResponse {
             shredded_now,
