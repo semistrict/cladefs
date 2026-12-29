@@ -1592,7 +1592,10 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(unused_variables, reason = "parameter read only on Linux")
+        )]
         let discard = match self.checked_discard(index, at, len) {
             Ok(discard) => discard,
             Err(errno) => return Ok(Err(errno)),

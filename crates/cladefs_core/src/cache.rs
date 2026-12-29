@@ -70,7 +70,7 @@ pub struct ExtentCache {
     /// page-ins execute synchronous disk reads, zstd decompression, and `slab.write` directly on
     /// pager workers and size `buffers` to `pager_threads`. Lazily initialized on first page-in;
     /// under Shuttle, never initialized (`spawn_page_in` uses Shuttle's tasks).
-    #[cfg_attr(feature = "shuttle", allow(dead_code))]
+    #[cfg_attr(feature = "shuttle", allow(dead_code, reason = "used only outside shuttle builds"))]
     pager: OnceLock<tokio::runtime::Runtime>,
     /// By the arena their pages are of (TASK-43), and their IDs, with a secondary index of
     /// non-default arena copies per extent. Every tenant's, which a panic holding aborts the
@@ -92,7 +92,10 @@ pub struct ExtentCache {
     /// cannot poison host-wide thrashing).
     refaults: AtomicU64,
     /// Where the next [`ExtentCache::evict_kernel_cold`] goes on, of the extents in memory.
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+    #[cfg_attr(
+        any(not(target_os = "linux"), madsim),
+        allow(dead_code, reason = "used only on Linux")
+    )]
     cold_cursor: AtomicUsize,
     /// Monotonic counter bumped whenever a part becomes present or an extent is mapped by nothing
     /// any more, so sustained `IdleOnly` governor ticks can skip redundant full-cache scans when
@@ -1173,7 +1176,7 @@ unsafe impl Sync for CachedExtent {}
 
 const _: () = {
     fn assert_send_sync<T: Send + Sync>(_: &T) {}
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "compile-time Send/Sync static assertion")]
     fn _assert_cached_extent_fields_send_sync(c: &CachedExtent) {
         let CachedExtent {
             cache,

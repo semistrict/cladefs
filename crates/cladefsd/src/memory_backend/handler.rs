@@ -678,7 +678,7 @@ impl Drop for AsyncCell {
 #[derive(Clone)]
 pub(super) enum ImageSource {
     Live(AsyncCell),
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     Version {
         owner: Arc<Tenant>,
         reader: Arc<cladefs_core::read_only::VersionReader>,
@@ -894,7 +894,7 @@ impl Region {
         }
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
     fn nodes(&self) -> Option<&HashMap<u64, Placed>> {
         match &self.kind {
             RegionKind::GuestRam { nodes } => Some(nodes),
@@ -924,7 +924,11 @@ struct Deadline {
 impl Deadline {
     fn arm(
         runtime: &tokio::runtime::Handle,
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] peer: &Peer,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(unused_variables, reason = "parameter read only on Linux")
+        )]
+        peer: &Peer,
         writer: &Arc<Mutex<UnixStream>>,
         deadline: Duration,
     ) -> std::io::Result<Self> {

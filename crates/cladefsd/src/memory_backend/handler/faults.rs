@@ -1018,7 +1018,10 @@ fn around(region: &Region, offset: u64) -> Option<Range<u64>> {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) fn install_inner_on(
     regions: &[Region],
     runtime: &tokio::runtime::Handle,

@@ -7,7 +7,13 @@
 //! simulated GCS serves. Its modules nest as the packages do, as the generated code's paths to
 //! one another (`super::super::...`) need.
 
-#![allow(clippy::all, missing_docs, rustdoc::all)]
+#![allow(
+    clippy::all,
+    clippy::allow_attributes_without_reason,
+    missing_docs,
+    rustdoc::all,
+    reason = "prost and tonic generated GCS protobuf code"
+)]
 
 pub mod google {
     pub mod rpc {

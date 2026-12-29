@@ -17,6 +17,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(fuzzing)',
 ] }
 
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+
 [workspace.dependencies]
 anyhow = "1.0.105"
 # High-performance allocator for static musl binaries: musl's default mallocng contends heavily

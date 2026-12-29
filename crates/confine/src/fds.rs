@@ -52,7 +52,10 @@ fn close_range(first: libc::c_uint, last: libc::c_uint) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "unit tests relax the module-level untrusted-input deny lints"
+)]
 mod tests {
     use super::*;
     use std::os::fd::{AsRawFd as _, OwnedFd};

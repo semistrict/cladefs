@@ -82,7 +82,7 @@ pub(super) fn start_connection_scoped(
 ) -> mpsc::Receiver<()> {
     let daemon = Arc::clone(&tenant.daemon);
     let (done, finished) = mpsc::channel();
-    #[cfg_attr(madsim, allow(unused_mut))]
+    #[cfg_attr(madsim, allow(unused_mut, reason = "mutated only outside madsim builds"))]
     let mut counted = match Counted::new(&tenant) {
         Ok(counted) => counted,
         Err(why) => {
@@ -704,7 +704,8 @@ impl Work {
     /// `peer.gone()` confirms the VM process exited (board 18707, review 1511 #6408).
     fn is_mutating(
         &self,
-        #[cfg_attr(madsim, allow(unused_variables))] connection: &Connection,
+        #[cfg_attr(madsim, allow(unused_variables, reason = "read only outside madsim builds"))]
+        connection: &Connection,
     ) -> bool {
         match self {
             Work::Message(message, _) => Request::header_might_mutate(&message.header),

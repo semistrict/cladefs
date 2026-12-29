@@ -23,7 +23,10 @@ pub struct TestExtentGuestBadConfig {
     /// `FIELD=N`, as `virtio_extent.config_fault` takes it.
     pub fault: &'static str,
     /// What the driver's refusal says after the device's name.
-    #[cfg_attr(feature = "host", allow(dead_code))]
+    #[cfg_attr(
+        feature = "host",
+        allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+    )]
     pub refusal: &'static str,
 }
 

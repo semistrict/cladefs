@@ -84,13 +84,13 @@ pub const STEP_MIN: u64 = 4 << 20;
 pub const MIN_RESIDENT: u64 = 32 << 20;
 
 /// The least time between two passes.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(super) const INTERVAL: Duration = Duration::from_secs(1);
 
 /// What a pass first asks of the daemon and its VMs together (16 MiB), to see where the coldest
 /// memory is. A quarter of it told cold VMs from busy ones less well (62 to 92% of what was then
 /// taken was cold, for 84 to 97%), as little of it is of each.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 const SAMPLE: u64 = 16 << 20;
 
 /// How long what gave no cold memory isn't asked again, twice as long each time in a row.
@@ -198,7 +198,7 @@ pub fn amount(shares: impl IntoIterator<Item = u64>, pass_budget: u64) -> u64 {
 }
 
 /// The portion of `rest` to ask of one that gave `gave` of the `all` bytes that were given.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 fn portion(rest: u64, gave: u64, all: u64) -> u64 {
     let portion = u128::from(rest) * u128::from(gave.min(all)) / u128::from(all.max(1));
     // No more than `rest`.
@@ -287,7 +287,7 @@ struct VmPace {
 }
 
 /// How long something isn't asked again: longer each time in a row that it gave no cold memory.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 #[derive(Default)]
 struct PutOff {
     /// For how long it last was: nothing if it gave cold memory since.
@@ -295,7 +295,7 @@ struct PutOff {
     until: Option<Instant>,
 }
 
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 impl PutOff {
     fn is_on(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
@@ -312,7 +312,7 @@ impl PutOff {
 }
 
 /// What the daemon, or a VM, last gave, and whether to ask it again.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 #[derive(Default)]
 struct Given {
     /// When it did, how much, and what it had out of memory then, until the next pass has told
@@ -321,7 +321,7 @@ struct Given {
     put_off: PutOff,
 }
 
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 impl Given {
     /// Whether it may be asked `now`, with `out` bytes out of memory, by a count whose changes alone
     /// say something: in swap, which they leave as they are used again (zram's do at once). If most
@@ -349,7 +349,7 @@ impl Given {
 }
 
 /// What a request gave, and whether that is all it was for.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 #[derive(Clone, Copy)]
 struct Took {
     bytes: u64,
@@ -357,7 +357,7 @@ struct Took {
 }
 
 /// What is asked of the kernel, by samples and of VMs together, which run at once.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 #[derive(Default)]
 struct Asked {
     /// The bytes of the requests it hasn't answered, which the host's memory and swap don't show
@@ -367,7 +367,7 @@ struct Asked {
     second: Option<(Instant, u64)>,
 }
 
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 impl Asked {
     /// How much of `most` to ask for `now`, outstanding from here until [`Self::answered`]: what a
     /// host of `available` memory and `swap`, both read since the last call, lacks of `target`,

@@ -277,7 +277,10 @@ impl CellClient {
     /// `F_DISK` device whose DAX window will be created at activation so the daemon can validate a
     /// persisted image and report the effective logical disk size before guest config space is
     /// exposed (board 15963).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub fn guest_stream_with_dax_window(
         &self,
         ordered_only: bool,

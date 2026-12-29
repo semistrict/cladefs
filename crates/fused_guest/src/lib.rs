@@ -434,7 +434,11 @@ fn put_name(out: &mut Vec<u8>, name: &str) {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "unit tests relax the module-level untrusted-input deny lints"
+)]
 mod tests {
     use super::*;
 

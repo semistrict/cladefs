@@ -77,46 +77,73 @@ pub struct TestCellsPerHost {
 const PORT: u32 = 5057;
 
 /// Per-second guest probes and their p99 latency budgets in milliseconds.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const PROBES: [(&str, u64); 4] = [("tick", 100), ("echo", 100), ("cat", 100), ("fsync", 250)];
 
 /// Boot (or zygote restore + guest thaw/ready) p99 budget in milliseconds.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const BOOT_BUDGET_MS: u64 = 10_000;
 
 /// The p99 budget of a boot's cell work, in milliseconds (board 16307): the control calls that give
 /// a VM its cells, the root's fork (or, restoring, the memory cell's fork and its serving). A boot's
 /// cell work is held under 100 ms of its time (doc-33, "Cells made off the bucket path"), as no
 /// budget held it before, a boot giving it ten seconds (board 16305).
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const CELL_BUDGET_MS: u64 = 100;
 
 /// How many windows in a row may start no VM, each fork refused, before a fill ends: with the
 /// default window, longer than the governor's longest pause between passes of reclaim (32 s).
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const REFUSALS: usize = 4;
 
 /// The most a second that the governor may reclaim once a fill's host is full and its last VMs have
 /// settled (32 MiB): it took twice that, all of it in use, before it went by what comes back.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const CHURN: u64 = 32 << 20;
 
 /// How often the VMs of a soak run their probes: seldom enough that one asleep goes cold.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const SOAK_PROBE_SECS: u64 = 10;
 
 /// How long a ready guest may stay silent before the case fails it as hung, whether it spoke again
 /// after or not.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const SILENT_SECS: u64 = 60;
 
 /// The longest a VM's turn of work may take ([`work`]), and so how long the VMs told to stop may
 /// take to: one in the midst of a turn ends it first.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 const TURN_SECS: u64 = 300;
 
 /// Formats a guest's per-round probe timings (microseconds) in [`PROBES`] order.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 fn probe_line(micros: &[u64; PROBES.len()]) -> String {
     let fields: Vec<String> =
         PROBES.iter().zip(micros).map(|((name, _), us)| format!("{name}={us}")).collect();
@@ -124,7 +151,10 @@ fn probe_line(micros: &[u64; PROBES.len()]) -> String {
 }
 
 /// Parses a `probe ...` line into microseconds in [`PROBES`] order.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 fn probe_of(line: &str) -> Option<[u64; PROBES.len()]> {
     let fields = line.strip_prefix("probe ")?.split(' ').collect::<Vec<_>>();
     if fields.len() != PROBES.len() {
@@ -138,7 +168,10 @@ fn probe_of(line: &str) -> Option<[u64; PROBES.len()]> {
 }
 
 /// Parses a `memory guest_NAME=VALUE ...` line (`crate::measure::itself`).
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 fn memory_of(line: &str) -> Option<std::collections::BTreeMap<String, u64>> {
     (line.strip_prefix("memory ")?.split(' '))
         .map(|field| {

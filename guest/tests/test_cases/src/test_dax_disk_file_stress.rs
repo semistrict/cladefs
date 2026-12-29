@@ -402,7 +402,10 @@ mod guest {
     use std::time::{Duration, Instant};
 
     // The unkernel guest's half of it, and what its host side reads back, are dead code here.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "included file_stress module carries unkernel helpers unused on guest side"
+    )]
     mod file_stress {
         use nix::libc;
         include!("../../../../crates/cladefs_lisafs_guest/src/file_stress.rs");

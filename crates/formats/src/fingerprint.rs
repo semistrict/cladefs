@@ -131,11 +131,11 @@ mod tests {
         }
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "fixture type exercises TypeFingerprint derive macro")]
     #[derive(TypeFingerprint)]
     struct Wrapped(Custom);
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "fixture type exercises TypeFingerprint derive macro")]
     #[derive(TypeFingerprint)]
     struct Record {
         a: Custom,
@@ -147,10 +147,13 @@ mod tests {
     }
 
     /// No part of a layout: it has no fingerprint, and needs none.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "phantom fixture type exercises unserialized field handling in TypeFingerprint"
+    )]
     struct Unserialized;
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "fixture enum exercises TypeFingerprint derive macro")]
     #[derive(TypeFingerprint)]
     enum Kind {
         Empty,

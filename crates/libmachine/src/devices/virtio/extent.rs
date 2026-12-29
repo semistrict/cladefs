@@ -92,7 +92,10 @@ impl ExtentDevice {
     /// snapshot's version, or reopened), the rest of `store` as the snapshot's (`Snapshot::check`),
     /// its window where its BAR was. Its guest's requests go over `stream`, the extent daemon
     /// listening where it says, to which its machine passes the guest's connections to its port.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub(crate) fn new(
         store: &ExtentStore,
         daemon: &ExtentDaemon,

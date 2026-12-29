@@ -212,7 +212,10 @@ pub mod host {
 
     /// Boots a Firecracker VM attached to `cell` as `/dev/vext0` with `window` bytes, `vsock_uds`
     /// for host/guest coordination, and `extra_env` environment variables.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub fn boot_disk_vm(
         test_setup: &TestSetup,
         root: &Path,

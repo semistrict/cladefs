@@ -147,7 +147,10 @@ pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bo
 
 /// cladefs: creates `child` as a fork of `origin` using pre-built keys (for `wasm-client` callers).
 #[cfg(any(feature = "full", feature = "wasm-client"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub async fn create_fork_head(
     bucket: &impl Bucket,
     origin: Origin,
@@ -506,7 +509,10 @@ mod full_ops {
     ///
     /// A fork made before, resumed, keeps the directory its head names: the caller goes by the
     /// head returned.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub async fn fork_ephemeral_with(
         bucket: &impl Bucket,
         child: CellId,

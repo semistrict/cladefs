@@ -200,14 +200,14 @@ build:rustfmt --output_groups=rustfmt_checks
 # identical BuildOptions and never discards the Skyframe analysis cache (board 16820).
 # Non-clippy builds ignore these settings because `rust_clippy_aspect` is not attached.
 build --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
-build --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,warnings
+build --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,clippy::allow_attributes_without_reason,-D,warnings
 
 # Clippy static analysis matching scripts/test.sh and clippy.toml.
 # Uses `clippy_checks` (without leading `+`) so clippy runs clippy-driver + dependency .rmeta
 # metadata only, without triggering full LLVM codegen and binary linking (board 16820).
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy --output_groups=clippy_checks
-build:clippy --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::disallowed_methods,-D,warnings
+build:clippy --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::disallowed_methods,-D,clippy::allow_attributes_without_reason,-D,warnings
 
 # Stricter clippy config for cladefs's own crates (board 8607).
 # Inherits default `build` clippy_flags so switching between `bazel test` and `--config=clippy-cladefs`
@@ -218,7 +218,7 @@ build:clippy-cladefs --output_groups=clippy_checks
 # Full default clippy lints for libmachine*, machine_net, and machined (doc-30).
 build:clippy-strict --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy-strict --output_groups=clippy_checks
-build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,warnings
+build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,clippy::allow_attributes_without_reason,-D,warnings
 
 # Fast .rmeta-only clippy config for madsim targets (avoids -c opt LLVM codegen while keeping
 # --cfg=madsim and failpoints enabled).

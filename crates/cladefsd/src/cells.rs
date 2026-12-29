@@ -80,7 +80,10 @@ pub(super) trait CellWriter: cell_table::Writer {
         capacity: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>;
     /// It, if it is a VM process's connection.
-    #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(target_os = "linux", not(madsim))),
+        allow(dead_code, reason = "used only on non-madsim Linux builds")
+    )]
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>>;
 }
 

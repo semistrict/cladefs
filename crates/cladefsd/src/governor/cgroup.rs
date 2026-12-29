@@ -76,7 +76,7 @@ pub(crate) fn children(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Whether the cgroup at `path` is the one at `other`, or over it.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub(crate) fn holds(path: &str, other: &str) -> bool {
     std::path::Path::new(other).starts_with(path)
 }

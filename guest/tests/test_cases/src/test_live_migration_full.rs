@@ -42,7 +42,10 @@ const DISK_CAP: u64 = 320 * MIB;
 const MULTI_PORT: u32 = 5081;
 const OVERSIZED_PORT: u32 = 5082;
 
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| seed ^ ((i % 251) as u8)).collect()
 }

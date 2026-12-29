@@ -377,7 +377,10 @@ fn format_pax_time(secs: u64, nanos: u32) -> String {
 
 /// Appends one tar member (with PAX extended header when needed for long paths, xattrs, large
 /// uid/gid, or subsecond mtime/atime) to `out`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 fn append_tar_member(
     out: &mut Vec<u8>,
     path: &[u8],
@@ -1329,7 +1332,10 @@ fn append_raw_pax_header(out: &mut Vec<u8>, entry_type: tar::EntryType, pax_body
 
 /// Appends a raw tar entry with an explicit header `size` or PAX `size` override and optional
 /// raw payload bytes (padded to 512 bytes).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 fn append_raw_sized_entry(
     out: &mut Vec<u8>,
     path: &[u8],

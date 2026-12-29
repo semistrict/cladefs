@@ -46,7 +46,7 @@ pub use transport::{serve_control, unix_channel};
 pub(super) use transport::{serve_control_async, serve_control_on};
 
 /// The API's messages and services, generated from its .proto.
-#[allow(missing_docs)]
+#[allow(missing_docs, reason = "prost and tonic generated protobuf types lack doc comments")]
 pub mod proto {
     pub use cladefs_proto::cladefsd_v1::*;
 }

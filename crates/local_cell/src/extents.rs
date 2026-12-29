@@ -268,7 +268,10 @@ impl Extents {
         layer: Option<Arc<bucket_cell::State>>,
         cell: CellId,
     ) -> Self {
-        #[cfg_attr(not(any(test, feature = "audit")), expect(unused_mut))]
+        #[cfg_attr(
+            not(any(test, feature = "audit")),
+            expect(unused_mut, reason = "mutated only under test or audit feature")
+        )]
         let mut density = Density::new(cell);
         // cladefs: in the builds of the tests, counted from the start, so that the audit checks
         // what every change does to it, not only what changes after a writer first asks.

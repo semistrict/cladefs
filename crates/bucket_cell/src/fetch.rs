@@ -1602,7 +1602,10 @@ impl<B: Bucket> Fetcher<B> {
     /// Part `part` of the object at `key`, whose tail is `tail`, by the GET for it in flight, this
     /// fetcher's or another of the host's, asking `owner` first or not as it does ([`Flown`]), or
     /// a new one. The GET goes, and gives up its place in the budget, once no read waits for it.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn flight_kind(
         &self,
         key: &str,
@@ -1627,7 +1630,10 @@ impl<B: Bucket> Fetcher<B> {
         land(flight).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn join_kind(
         &self,
         key: &str,
@@ -1715,7 +1721,10 @@ impl<B: Bucket> Fetcher<B> {
     /// `Ok(Some(None))` when hydrated (or best-effort disk writeback attempted), or
     /// `Ok(Some(Some(wait)))` when a late-joined flight left disk `PartCache` empty and must be
     /// retried after that flight leaves `parts.flights`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn hydrate_single_part(
         &self,
         cache: &Arc<Cache>,
@@ -1843,7 +1852,10 @@ impl Drop for Reading<'_> {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
+    #[allow(
+        unused_imports,
+        reason = "audit_tests shares wildcard test imports across feature configurations"
+    )]
     mod audit_tests;
 
     use super::*;

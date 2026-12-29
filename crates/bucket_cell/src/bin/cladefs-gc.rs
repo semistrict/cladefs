@@ -125,7 +125,10 @@ use bucket_cell::gc_metrics::{self, BucketGates, Shared, SweepReport};
 use bucket_cell::layout;
 use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "imports retained for feature-gated object-bucket instrumentation"
+)]
 use bucket_cell::object_bucket::{ObjectBucket, Request, probe};
 use bucket_cell::passed::{self, Sum, Usage};
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};

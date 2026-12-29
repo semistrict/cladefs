@@ -746,7 +746,10 @@ enum OwnKmsMode {
     Named(String),
     Bucket(Arc<BucketKms<ObjectBucket>>),
     /// Constructed by `set_kms_on` (`not(madsim)`), `#[cfg(test)]`, and `feature = "tests-kms"`.
-    #[cfg_attr(all(madsim, not(test), not(feature = "tests-kms")), allow(dead_code))]
+    #[cfg_attr(
+        all(madsim, not(test), not(feature = "tests-kms")),
+        allow(dead_code, reason = "used outside non-test madsim builds")
+    )]
     Custom,
 }
 
@@ -1337,7 +1340,7 @@ pub fn fetching_on(host: &crate::Host) -> local_cell::upload::Fetching {
 
 /// cladefs: `host`'s fetcher memory, whose tails and unified recent/unpacked parts the memory
 /// governor counts and evicts (board 6026).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
 pub fn memory_on(host: &crate::Host) -> &Arc<fetch::Memory> {
     &host.bucket_state().memory
 }

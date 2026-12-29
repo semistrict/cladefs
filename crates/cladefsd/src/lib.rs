@@ -275,7 +275,7 @@ pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener
 /// (board 5227 / TASK-727, review 494 #3100/#3101, review 495 #3112/#3113/#3114, board 15892).
 /// Field order guarantees `listener` is closed before `_lock` releases `flock`. Made by
 /// [`bind_daemon_socket`] alone, outside madsim.
-#[cfg_attr(madsim, allow(dead_code))]
+#[cfg_attr(madsim, allow(dead_code, reason = "used only outside madsim builds"))]
 pub(crate) struct OwnedListener {
     pub listener: UnixListener,
     // Daemon Unix socket lock file lives on the host outside the simulation.

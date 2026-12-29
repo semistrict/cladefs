@@ -1833,7 +1833,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         .await;
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn run_cancellable(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -1958,7 +1961,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// Runs the uploader, as [`Shared::run`] does, but for waiting for its keeper.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn upload(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -2075,7 +2081,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn start_upload(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -2640,7 +2649,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// recovery finds it before the head is taken, so that a cell plainly stale fences no writer;
     /// then, the head taken, the writer recovers it on from there (TASK-92.6) and the cell opens
     /// as the writer found its end, which another writer may have moved on meanwhile.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn start(
         self: &Arc<Self>,
         recovering: Recovering<D>,

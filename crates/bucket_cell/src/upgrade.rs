@@ -947,7 +947,10 @@ enum FreezeOutcome {
 /// checkpoint migration + `states::create` + `states::count`), so active layout-46 checkpoints
 /// are written at a brand-new immutable key `layout::checkpoint(cell, seg, target_epoch)` rather
 /// than overwritten in place while concurrent readers may cache the old tail (review #2006 #7772).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 async fn finish_freeze(
     bucket: &impl Bucket,
     cell: CellId,

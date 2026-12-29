@@ -830,7 +830,10 @@ fn span_of(chosen: &[(u64, u64, u64, u64)]) -> Range<u64> {
 /// extent-coalescing unit) across contiguous nodes, and compares against the committed image
 /// accounting for `pending_discards` (board 15781, board 16619).
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) fn verify_reclaim_candidates(
     guest: &dyn GuestMemory,
     blocks: &CellBlocks,
@@ -1011,7 +1014,10 @@ impl Vm {
     /// serve `userfaultfd` faults via [`Vm::fault_sync`] (which honors `self.reclaim_wp`; board
     /// 15781, review 842 #4936).
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub(super) fn run_reclaim_verify_task(
         &mut self,
         pool: &Arc<DiskReclaimPool>,

@@ -244,7 +244,7 @@ impl Gcs {
             }
             _ => return Err(generic(format!("{endpoint}: an endpoint is https:// or http://"))),
         }
-        #[cfg_attr(madsim, allow(unused_mut))]
+        #[cfg_attr(madsim, allow(unused_mut, reason = "mutated only outside madsim builds"))]
         let mut channel = Endpoint::from_shared(endpoint.clone())
             .map_err(|err| generic(format!("{endpoint}: {err}")))?
             .connect_timeout(client.connect)

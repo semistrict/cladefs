@@ -1016,7 +1016,10 @@ impl Part {
     /// (board 2622 / TASK-613, review 473 #2982). Returns `Error::NoKey` even for keyless
     /// authenticated openings, and `Error::Corrupt` on CRC or tag mismatch.
     pub fn verify_stored(&self, stored: Checked<&[u8]>) -> Result<(), Error> {
-        #[cfg_attr(not(any(feature = "crypto", feature = "pure-crypto")), allow(unused_variables))]
+        #[cfg_attr(
+            not(any(feature = "crypto", feature = "pure-crypto")),
+            allow(unused_variables, reason = "read only when crypto features are enabled")
+        )]
         let checked = self.stored.slice(stored.for_stored(self.stored)?.into_inner())?;
         match &self.opening {
             Opening::Locked(key) | Opening::Unchecked(key) => Err(Error::NoKey(*key)),
@@ -1919,7 +1922,10 @@ impl Parts {
 
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn in_suffix(frame: Frame, suffix: &[u8], keys: &dyn Keys) -> Result<Self, Error> {
-        #[allow(unused_variables)]
+        #[allow(
+            unused_variables,
+            reason = "destructuring binds tags and table only read when crypto features are enabled"
+        )]
         let (stored, tags, table) = frame.stored_in(suffix)?;
         let opening = Opening::of(frame.encryption, keys)?;
         #[cfg(any(feature = "crypto", feature = "pure-crypto"))]

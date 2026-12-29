@@ -13,7 +13,7 @@ pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
 #[cfg(feature = "guest")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared guest syscall bindings include helpers unused by test_cases")]
 pub(crate) mod sys {
     use nix::libc;
     include!("../../../../crates/cladefs_lisafs_guest/src/sys.rs");

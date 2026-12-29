@@ -189,7 +189,7 @@ pub(super) fn calls() -> impl Iterator<Item = &'static Calls> {
 enum Side {
     Served,
     // Under madsim, whose tonic's clients take its channel alone, none made ([`Made`]).
-    #[cfg_attr(madsim, allow(dead_code))]
+    #[cfg_attr(madsim, allow(dead_code, reason = "used only outside madsim builds"))]
     Made,
 }
 

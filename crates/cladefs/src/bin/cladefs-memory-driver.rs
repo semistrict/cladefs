@@ -2137,7 +2137,10 @@ mod imp {
     type PersistedRx = mpsc::Receiver<Result<serde_json::Value, String>>;
 
     impl StressSession {
-        #[allow(clippy::too_many_arguments)]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "internal helper takes explicit parameters without an extra wrapper struct"
+        )]
         fn open(
             rt: &tokio::runtime::Runtime,
             control_sock: &Path,

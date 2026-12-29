@@ -20,9 +20,15 @@ const ROLE: &str = "CLADEFS_LOOP_ROLE";
 /// The disk's device in the guest.
 const DEVICE: &str = "CLADEFS_LOOP_DEVICE";
 /// The file's size, and the byte at each offset: a pattern a lost or torn write would break.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const FILE_SIZE: usize = 4 << 20;
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 fn byte_at(offset: usize) -> u8 {
     (offset % 251) as u8
 }

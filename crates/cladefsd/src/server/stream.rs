@@ -326,7 +326,10 @@ pub(super) enum GuestStream {
     /// `serve_guest_stream` is running fallible window/disk setup before publishing the listener
     /// and spawning the accept thread.
     Starting {
-        #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+        #[cfg_attr(
+            not(any(target_os = "macos", test)),
+            allow(dead_code, reason = "used only on macOS and test builds")
+        )]
         disk: bool,
         has_stream_window: bool,
     },
@@ -336,7 +339,10 @@ pub(super) enum GuestStream {
         /// macOS without allocating a per-VM wakeup pipe or OS thread.
         _stop: oneshot::Sender<()>,
         streams: Streams,
-        #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+        #[cfg_attr(
+            not(any(target_os = "macos", test)),
+            allow(dead_code, reason = "used only on macOS and test builds")
+        )]
         disk: bool,
     },
     Stopped,
@@ -801,7 +807,10 @@ pub(super) struct Started<'a> {
 /// - For an uninitialized image (`persisted_disk_size == None`), computes
 ///   `(cell_cap.min(dax_window_size) / unit) * unit` from the live cell capacity (rejecting 0),
 ///   matching `attach_dax_disk_locked`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    allow(dead_code, reason = "used only on macOS and test builds")
+)]
 pub(crate) fn dax_disk_initial_capacity(
     open_cell: &OpenCell,
     dax_window_size: u64,

@@ -1308,7 +1308,10 @@ impl Window {
     /// A window of `size` bytes, which must be a multiple of the host page size, whose pages are
     /// mapped in `second_stage`, or, without one, in this process's memory; whose stage copies on
     /// write if `copying`, which a window in this process's memory has none to.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn new(
         cache: Arc<crate::cache::ExtentCache>,
         slabs: Arc<crate::slabs::HostSlabs>,
@@ -1842,7 +1845,10 @@ impl Window {
     /// to be dropped only once the stage change has been sent (so quarantine parks any last-owned
     /// source slabs behind those unmaps), and records any composed host pages in `pending_composed`
     /// for unlocked eager installation.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     fn map_locked(
         self: &Arc<Self>,
         state: &mut WindowState,
@@ -2928,7 +2934,7 @@ impl Dax {
     /// cladefs: maps each of `mappings`, in order, as [`Dax::map`] would, or zeros, as
     /// [`Dax::map_zeros`] would, where it names no source, in one change of the second stage
     /// (TASK-92.14).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used only in tests"))]
     pub fn map_many(&mut self, mappings: &[DaxMapping]) -> Result<()> {
         self.map_many_with(mappings, None, Private::End, false).map_err(|(_, errno)| errno)
     }
@@ -3219,7 +3225,7 @@ pub mod tests {
         }
 
         /// The first byte of its page `page`, in memory.
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
         pub fn byte(&self, page: u64) -> u8 {
             read_page(self.location(page))[0]
         }
@@ -3231,14 +3237,17 @@ pub mod tests {
         }
 
         /// `pages` pages in memory, each its bytes `value`.
-        #[cfg_attr(not(any(target_os = "linux", feature = "shuttle")), allow(dead_code))]
+        #[cfg_attr(
+            not(any(target_os = "linux", feature = "shuttle")),
+            allow(dead_code, reason = "used only on Linux and shuttle builds")
+        )]
         pub fn filled(pages: u64, value: u8) -> Arc<Self> {
             Self::new(Kind::Filled, (0..pages).map(|_| Some(Self::page_of(value))).collect())
         }
 
         /// cladefs: `pages` pages in memory, each its bytes `value`, which come in again so once
         /// evicted ([`TestSource::evict`]).
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
         pub fn evictable(pages: u64, value: u8) -> Arc<Self> {
             Self::new(Kind::Again(value), (0..pages).map(|_| Some(Self::page_of(value))).collect())
         }
@@ -3246,7 +3255,7 @@ pub mod tests {
         /// cladefs: evicts its page `page`, as the cache evicts a part: in memory no more, which a
         /// window's fault finds from now on, then unmapped from `window`, then freed, its run free
         /// for the next allocation.
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
         pub fn evict(self: &Arc<Self>, window: &Window, page: u64) {
             let at = self.location(page);
             let slab = self.pages.lock().unwrap()[page as usize].take();
@@ -3256,7 +3265,7 @@ pub mod tests {
 
         /// `pages` pages in memory, page `page`'s bytes `tag(page)`, scattered over physical
         /// memory: no two consecutive, so that a window maps a run of each.
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
         pub fn scattered(pages: u64, tag: impl Fn(u64) -> u8) -> Arc<Self> {
             let mut spacers = Vec::new();
             let pages = (0..pages)
@@ -3299,7 +3308,10 @@ pub mod tests {
         }
 
         /// The page asked for next, waiting for one.
-        #[cfg_attr(not(any(target_os = "linux", feature = "shuttle")), allow(dead_code))]
+        #[cfg_attr(
+            not(any(target_os = "linux", feature = "shuttle")),
+            allow(dead_code, reason = "used only on Linux and shuttle builds")
+        )]
         pub fn request(&self) -> u64 {
             let mut requests = self.requests.lock().unwrap();
             while requests.is_empty() {

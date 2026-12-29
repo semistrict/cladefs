@@ -243,7 +243,10 @@ impl Table {
 mod tests {
     use super::*;
     use crate::bucket::{Bucket, ByteRange, Meta, Object, PutMode, Version};
-    #[allow(unused_imports)]
+    #[allow(
+        unused_imports,
+        reason = "shared test helper import used by subset of checkpoint tests"
+    )]
     use crate::layout::test_cell;
     use crate::testing::{Direct, SimBucket};
     use std::future::Future;

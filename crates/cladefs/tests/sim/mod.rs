@@ -8,7 +8,11 @@
 //! `StateTrace` fuzzer) and `crates/cladefs/tests/madsim.rs` (deterministic seed sweeps, negative
 //! rule searches, corpus reachability self-check, and specialized scenario suites).
 
-#![allow(dead_code, unused_imports)]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "shared simulator harness compiled into both madsim and madsim_fuzz binaries"
+)]
 
 pub mod bound;
 pub mod cluster;

@@ -749,8 +749,8 @@ class Ci(unittest.TestCase):
         )
 
         bazelrc = (ROOT / ".bazelrc").read_text()
-        self.assertIn("-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,warnings", bazelrc)
-        self.assertIn("build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,warnings", bazelrc)
+        self.assertIn("-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,clippy::allow_attributes_without_reason,-D,warnings", bazelrc)
+        self.assertIn("build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,clippy::allow_attributes_without_reason,-D,warnings", bazelrc)
         for required in [
             "bazel build --keep_going --config=rustfmt //crates/... //guest/tests/...",
             "bazel build --keep_going --config=clippy-cladefs -- \\\n"

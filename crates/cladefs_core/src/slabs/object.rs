@@ -26,7 +26,10 @@ pub struct SlabResidency {
 impl SlabResidency {
     /// Whether at least half of the pages it holds are swapped out: none are, of a slab that holds
     /// none.
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+    #[cfg_attr(
+        any(not(target_os = "linux"), madsim),
+        allow(dead_code, reason = "used only on Linux")
+    )]
     pub fn half_swapped_out(self) -> bool {
         self.evicted_pages > 0 && self.evicted_pages >= self.cached_pages
     }
@@ -301,14 +304,20 @@ impl Object {
 
     /// Queries kernel page-cache residency (`None` on non-Linux hosts or under `madsim`).
     #[cfg(any(not(target_os = "linux"), madsim))]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "stub matches Linux cachestat_fd signature on non-Linux and madsim builds"
+    )]
     pub(super) fn cachestat_fd(_fd: &OwnedFd, _offset: u64, _len: u64) -> Option<SlabResidency> {
         None
     }
 
     /// Queries kernel page-cache residency (`None` on non-Linux hosts or under `madsim`).
     #[cfg(any(not(target_os = "linux"), madsim))]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "stub matches Linux cachestat signature on non-Linux and madsim builds"
+    )]
     pub(super) fn cachestat(&self, _offset: u64, _len: u64) -> Option<SlabResidency> {
         None
     }

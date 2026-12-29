@@ -79,7 +79,11 @@ pub(super) async fn with_memory<H: Send + 'static, T: Send + 'static>(
     slabs: &Arc<slabs::HostSlabs>,
     arena: ArenaId,
     // Moved into a blocking task and back, but where it waits on the thread it is on.
-    #[cfg_attr(any(madsim, feature = "shuttle"), allow(unused_mut))] mut held: H,
+    #[cfg_attr(
+        any(madsim, feature = "shuttle"),
+        allow(unused_mut, reason = "mutated only outside madsim and shuttle builds")
+    )]
+    mut held: H,
     attempt: fn(&H, slabs::Wait) -> Result<T, slabs::NoMemory>,
 ) -> (Result<T, slabs::NoMemory>, H) {
     let mut pause = RETRY_FIRST;

@@ -167,7 +167,7 @@ pub(crate) fn open_cell_at<'a>(
 /// this process mounts a filesystem on (`crate::embedded`, a FUSE disk file's), its version's
 /// prediction fetched into the part cache alone (`Opening::reading_around_cache`, board 16958).
 /// Under madsim, which opens no embedded cell, unused.
-#[cfg_attr(madsim, allow(dead_code))]
+#[cfg_attr(madsim, allow(dead_code, reason = "used only outside madsim builds"))]
 pub(crate) fn open_cell_around_cache_at<'a>(
     daemon: &'a Arc<Daemon>,
     path: &'a Path,
@@ -535,7 +535,10 @@ pub(super) async fn made_cell(
 /// `FUSE_LOOKUP` (`logical_capacity`) and `FUSE_OPEN` (`open_embedded_image`) reuse it with zero
 /// extra R2 round trips (board 16873).
 #[cfg(not(madsim))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(crate) async fn take_disk_cell_open(
     daemon: &Arc<Daemon>,
     hold: &Hold,

@@ -427,7 +427,7 @@ pub fn governed_bytes() -> u64 {
 /// cladefs: `daemon`'s governor's look at the host's memory (TASK-358), reclaiming all eligible
 /// memory down to `allowance`.
 #[cfg(not(madsim))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code, reason = "used only in tests"))]
 pub(super) async fn govern_on(daemon: &Arc<Daemon>, allowance: u64) {
     govern_with_on(
         daemon,

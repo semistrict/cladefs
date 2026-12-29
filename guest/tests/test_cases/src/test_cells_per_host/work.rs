@@ -19,7 +19,10 @@
 use macros::guest;
 
 /// What the host has built the VMs' image of: the programs their turns run.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 pub const CONTAINERFILE: &str =
     "FROM alpine:3.22\nRUN apk add --no-cache gcc git musl-dev python3\n";
 
@@ -32,17 +35,26 @@ pub const WAKE: &str = "wake";
 pub const LONGEST_SLEEP: u64 = 900;
 
 /// The RAM a VM fills and goes on using, a third of it at each turn.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const HEAP: usize = 64 << 20;
 
 /// A turn's line to the host: which of [`TURNS`], and how long it took.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 pub fn turn_line(turn: usize, micros: u64) -> String {
     format!("turn {}={micros}", TURNS[turn])
 }
 
 /// Parses a `turn ...` line into which of [`TURNS`] it was, and its microseconds.
-#[cfg_attr(feature = "guest", allow(dead_code))]
+#[cfg_attr(
+    feature = "guest",
+    allow(dead_code, reason = "used by the host half of this dual-compiled test")
+)]
 pub fn turn_of(line: &str) -> Option<(usize, u64)> {
     let (name, micros) = line.strip_prefix("turn ")?.split_once('=')?;
     Some((TURNS.iter().position(|turn| *turn == name)?, micros.parse().ok()?))

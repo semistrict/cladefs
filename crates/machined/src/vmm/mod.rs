@@ -73,9 +73,15 @@ pub(crate) enum Ended {
     /// [`Vm::stop`] stopped it.
     Stopped,
     Poweroff,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(
+        target_os = "linux",
+        allow(dead_code, reason = "used only on non-Linux HVF targets")
+    )]
     Reset,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(
+        target_os = "linux",
+        allow(dead_code, reason = "used only on non-Linux HVF targets")
+    )]
     Shutdown,
     /// Running it failed (the hypervisor's error, an unhandled exit, or the process died): why.
     Failed(String),

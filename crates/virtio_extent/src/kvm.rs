@@ -22,7 +22,10 @@ use crate::window::PrefaultGuestMemory;
 /// `include/uapi/linux/kvm.h`.
 pub const KVM_CAP_PRE_FAULT_MEMORY: u32 = 236;
 
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "KVM ioctl constant widens size_of into c_ulong across target word sizes"
+)]
 const KVM_PRE_FAULT_MEMORY: libc::c_ulong =
     (3 << 30) | ((size_of::<KvmPreFaultMemory>() as libc::c_ulong) << 16) | (0xae << 8) | 0xd5;
 

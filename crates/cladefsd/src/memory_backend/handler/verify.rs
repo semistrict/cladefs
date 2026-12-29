@@ -151,7 +151,10 @@ pub(super) fn materialized_spans_step(
 /// (accounting for `pending_discards`). Fails hard on short committed reads rather than
 /// zero-filling.
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub(super) fn verify_disk_dax_incremental(
     guest: &dyn GuestMemory,
     blocks: &CellBlocks,

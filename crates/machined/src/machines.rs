@@ -362,7 +362,10 @@ impl Machines {
         })
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, reason = "parameter read only on Linux")
+    )]
     fn start_context(
         &self,
         name: &str,

@@ -46,7 +46,7 @@ pub fn require_cachestat() -> std::io::Result<()> {
 
 /// Queries Linux `cachestat(2)` on a previously snapshotted `(fd, offset, len)` range outside any
 /// extent lock.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code, reason = "used only on Linux"))]
 pub fn cachestat_range(fd: &OwnedFd, offset: u64, len: u64) -> Option<SlabResidency> {
     object::Object::cachestat_fd(fd, offset, len)
 }
@@ -1651,7 +1651,10 @@ impl PartSlab {
     /// Whether this slab still occupies the exact `(offset, len)` byte range within its arena
     /// backing object (used to ignore stale `cachestat(2)` samples after an extent part was
     /// evicted and refilled while the lock was dropped).
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+    #[cfg_attr(
+        any(not(target_os = "linux"), madsim),
+        allow(dead_code, reason = "used only on Linux")
+    )]
     pub fn same_range(&self, offset: u64, len: u64) -> bool {
         Arena::offset(self.held().run) == offset && self.len() == len
     }
@@ -1903,7 +1906,7 @@ impl HostSlabs {
         self.node().populated.load(Ordering::Relaxed) * page_size()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used only in tests"))]
     pub fn arenas_peak_bytes(&self) -> u64 {
         self.node().peak.load(Ordering::Relaxed) * page_size()
     }
@@ -1923,7 +1926,7 @@ impl HostSlabs {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used only in tests"))]
     pub fn keep_spare_slabs(&self, keep: bool) {
         self.node().keep_spares.store(keep, Ordering::Relaxed);
         if !keep {
@@ -1972,12 +1975,12 @@ impl HostSlabs {
             && (node.total_cap_grows.load(Ordering::Acquire) || self.total_cap_raises() != raises)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used only in tests"))]
     pub fn has_alloc_failed_no_mem(&self) -> bool {
         self.node().alloc_failed_no_mem.load(Ordering::Relaxed)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used only in tests"))]
     pub fn is_free(&self, location: PhysLocation) -> Option<bool> {
         let arena = self.node().arena(location.arena)?;
         let (slab, page) = (location.offset / SLAB, (location.offset % SLAB) / page_size());

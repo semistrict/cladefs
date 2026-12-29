@@ -125,6 +125,11 @@ _TEST_CI_DATA = [
         ],
         args = [f[:-3]],
         data = _COMMON_DATA + {
+            "test_agent_context_budget.py": ["//:agent_context_files"],
+            "test_check_prose.py": [
+                "//:agent_context_files",
+                "//:docs_files",
+            ],
             "test_cocci_guest.py": ["//guest/linux:all_sources", "//guest/mutants:patches"],
             "test_build_guest_kernel.py": [
                 "//guest/linux:all_sources",

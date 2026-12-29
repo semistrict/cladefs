@@ -67,9 +67,15 @@ const ORACLE_ENV: &str = "CLADEFS_DAX_DISK_ORACLE";
 const ROLE: &str = "CLADEFS_DAX_DISK_ROLE";
 /// The written files' bytes, and the byte at each offset of each: a pattern a lost or torn write
 /// would break.
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 const FILE_LEN: usize = 8 << 20;
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 fn byte_at(offset: usize, seed: u8) -> u8 {
     seed ^ (offset % 251) as u8
 }

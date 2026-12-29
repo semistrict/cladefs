@@ -41,7 +41,10 @@ pub struct TestDaxDiskSnapshot;
 pub struct TestDaxDiskVersion;
 pub struct TestDaxDiskToAnotherHost {
     /// Moved running, straight between the daemons, not stopped and restored from the bucket.
-    #[cfg_attr(feature = "guest", allow(dead_code))]
+    #[cfg_attr(
+        feature = "guest",
+        allow(dead_code, reason = "used by the host half of this dual-compiled test")
+    )]
     pub post_copy: bool,
 }
 
@@ -53,7 +56,10 @@ const GROWN: u64 = 768 * MIB;
 const SNAP_PORT: u32 = 5071;
 const MIG_PORT: u32 = 5072;
 
-#[cfg_attr(feature = "host", allow(dead_code))]
+#[cfg_attr(
+    feature = "host",
+    allow(dead_code, reason = "used by the guest half of this dual-compiled test")
+)]
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| seed ^ ((i % 251) as u8)).collect()
 }

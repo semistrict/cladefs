@@ -69,7 +69,7 @@
 //! device's callers do (`BlockDevice`'s rule): none on the daemon's runtime.
 
 // Outside Linux, no kernel serves it: what only the kernel's side calls is the tests' alone.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod kernel;
@@ -494,7 +494,10 @@ impl State {
     }
 
     /// Whether every user reaches it (`[fuse].allow_other`).
-    #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(target_os = "linux", not(madsim))),
+        allow(dead_code, reason = "used only on non-madsim Linux builds")
+    )]
     pub(crate) fn allow_other(&self) -> bool {
         self.mounted().allow_other
     }

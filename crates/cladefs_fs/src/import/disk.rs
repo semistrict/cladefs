@@ -382,7 +382,10 @@ impl Drop for ScratchDir {
 }
 
 /// A non-zero slice of a regular file spilled to the importer's scratch spill file.
-#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", not(madsim))),
+    allow(dead_code, reason = "used only on non-madsim Linux builds")
+)]
 #[derive(Clone, Copy, Debug)]
 struct SpillChunk {
     logical_offset: u64,
@@ -391,7 +394,10 @@ struct SpillChunk {
 }
 
 /// Backing storage for a regular file in [`FsTree`].
-#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", not(madsim))),
+    allow(dead_code, reason = "used only on non-madsim Linux builds")
+)]
 #[derive(Clone, Debug)]
 enum FileData {
     /// Sparse file whose non-zero chunks live in the importer's spill file.
@@ -410,7 +416,10 @@ impl FileData {
 }
 
 /// A node's kind and payload in [`FsTree`].
-#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", not(madsim))),
+    allow(dead_code, reason = "used only on non-madsim Linux builds")
+)]
 #[derive(Clone, Debug)]
 enum InodeKind {
     Dir(BTreeMap<Vec<u8>, u64>),
@@ -2241,7 +2250,10 @@ fn encode_pax_record(key: &str, value: &[u8], out: &mut Vec<u8>) {
 
 /// Writes an optional PAX extended header followed by the 512-byte ustar header for one entry.
 #[cfg(all(target_os = "linux", not(madsim)))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 fn write_tar_member_header(
     out: &mut impl Write,
     path: &[u8],

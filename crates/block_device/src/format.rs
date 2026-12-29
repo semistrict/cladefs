@@ -505,7 +505,10 @@ impl Root {
     /// Encodes a root directly from borrowed parts (plus an optional newly appended
     /// delta-journal entry and `journal_skip_mask` bitmask of cancelled entries in `journal`)
     /// without cloning `TreeRoot`, `dying`, or `journal` on every flush.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     pub(crate) fn encode_parts(
         minted: u64,
         dying: &[ExtentId],

@@ -179,7 +179,10 @@ impl Vm {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper takes explicit parameters without an extra wrapper struct"
+    )]
     async fn spawn_with_grace(
         helper: &Path,
         mut start: wire::Start,

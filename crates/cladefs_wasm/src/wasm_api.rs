@@ -778,7 +778,10 @@ impl BrowserCellHandle {
 
 /// Creates a new `Kind::Disk` or `Kind::Memory` cell and opens it for read/write access.
 #[wasm_bindgen(js_name = "createCell")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub async fn create_cell(
     bucket: BucketBridge,
     kms: KmsProxyBridge,
@@ -807,7 +810,10 @@ pub async fn create_cell(
 
 /// Opens an existing `Kind::Disk` or `Kind::Memory` cell for read/write access (taking `head`).
 #[wasm_bindgen(js_name = "openCell")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub async fn open_cell(
     bucket: BucketBridge,
     kms: KmsProxyBridge,
@@ -1059,7 +1065,10 @@ pub fn validate_head_transition_js(
 /// bucket's `formats` ratchet, the live taking `Record`, and the prior `EpochState` if any
 /// (review 1997 #7702).
 #[wasm_bindgen(js_name = "validateEpochStateTransition")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper takes explicit parameters without an extra wrapper struct"
+)]
 pub fn validate_epoch_state_transition_js(
     cell_id: &str,
     formats_bytes: Option<Vec<u8>>,

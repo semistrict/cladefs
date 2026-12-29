@@ -289,7 +289,7 @@ unsafe impl Sync for Daemon {}
 
 const _: () = {
     fn assert_send_sync<T: Send + Sync>(_: &T) {}
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "compile-time Send/Sync static assertion")]
     fn _assert_daemon_fields_send_sync(d: &Daemon) {
         let Daemon {
             host,
