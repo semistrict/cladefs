@@ -70,7 +70,7 @@ EXPLORE_EDGE_PAUSE_PPM="${EXPLORE_EDGE_PAUSE_PPM:-1000}"
 # remain enabled via disk_faults=True, and cladefsd injects EIO via falsim_faults.rs.
 EXPLORE_IO_ERROR_PPM="${EXPLORE_IO_ERROR_PPM:-0}"
 
-CORE_SUITES="full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash vm_handover"
+CORE_SUITES="online_sweep full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash vm_handover"
 EXTRA_SUITES="pressure_reclaim_gc mixed ephemeral memory fencing deep multibucket stream_block import_fuzz storage_chaos uffd_memory fdisk_window hostile_fuzz security_drain crash_emfile fdisk_race tamper_fuzz two_bucket_outage toml_jbod warm_hydrator kms_rotate lifecycle_acl"
 
 # Default nightly set: the core suites plus a day-of-week rotating slice (4 suites/night) of the

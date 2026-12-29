@@ -160,6 +160,7 @@ pub mod guest;
 /// reopening (board 15001).
 #[cfg(madsim)]
 pub mod held;
+mod host_lease;
 mod http;
 mod in_flight;
 pub mod logging;

@@ -261,6 +261,9 @@ _Avoid_: store, store directory
 **Open cell**: A cell opened from its cell directory in the extent daemon (`OpenCell`), which VMs' daemon clients read and write through; where the difference from the cell or its directory doesn't matter, just the cell.
 _Avoid_: store
 
+**Host lease**: A per-process challenger-writes liveness protocol (`hosts/<id>/{ping,pong}`, storage 15 / bucket layout 47) paired with `Record::open_host` on persistent cell heads.
+Each `cladefsd` process polls its `ping` key with conditional GETs (zero steady-state PUTs) and writes `pong` with its open `(cell, epoch)` set only when challenged, allowing online tools such as `cladefsctl sweep-storage` to skip live open cells and reclaim crashed hosts' `open_host` markers after a timeout.
+
 **Block device**: A cell's contents as an array of logical blocks backed by extents (`block_device::BlockDevice`).
 A disk cell can hold an ext4 or a raw image; one made before 2026-12-26 may hold an XFS, which still opens, with a warning.
 SQLite and VM memory cells use the block device directly.
@@ -501,9 +504,10 @@ _Avoid_: durable, durable locally
 Guest disk flushes, including those from `sync`, carry no upload request.
 _Avoid_: durable
 
-**Incarnation**: A random number an ephemeral host's directory is made with, new when its disk is lost: ephemeral cells' `<child>head` records name it in `ephemeral_owner` so a lost host can be decommissioned by tombstone.
+**Boot ID**: A random odd non-zero 64-bit number (`bucket_cell::Host::boot_id`) minted fresh in memory on every daemon startup, never persisted across restarts, and printed in base 32 everywhere (`base32_id::Short`).
+One boot ID identifies the daemon across host leases (`Record::open_host`, `hosts/<boot_id>/{ping,pong}`), Peer WAL backup stores (`WalPeer::incarnation`, `lost-wal-volumes/<boot_id>`), and ephemeral cells (`Record::ephemeral_owner`, `ephemeral/<bucket>/<boot_id>.decommissioned`), so neither Peer WAL replicas nor ephemeral cells survive a daemon crash-restart.
 Erlang's node creation; BookKeeper's cookie.
-_Avoid_: cookie (Erlang's is a shared secret for authentication), generation
+_Avoid_: cookie (Erlang's is a shared secret for authentication), generation, lease ID, separate incarnation IDs
 
 **Crash bound**: The suffix of changes recovery can lose.
 Ordered alone gives no fixed time guarantee if flushing stalls or fails.

@@ -1148,7 +1148,10 @@ async fn zombie_hold() {
 }
 
 impl Bucket for ObjectBucket {
-    fn wal_lost(&self, id: [u8; 16]) -> impl Future<Output = Result<bool, crate::Error>> + Send {
+    fn wal_lost(
+        &self,
+        id: crate::layout::WalId,
+    ) -> impl Future<Output = Result<bool, crate::Error>> + Send {
         async move { crate::wal_loss::declared(self, id).await }
     }
 

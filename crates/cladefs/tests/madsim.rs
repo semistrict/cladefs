@@ -27,6 +27,8 @@ mod device;
 mod gates;
 #[path = "madsim/handover.rs"]
 mod handover;
+#[path = "madsim/host_lease.rs"]
+mod host_lease;
 #[path = "madsim/post_copy.rs"]
 mod post_copy;
 #[path = "madsim/read_only.rs"]
@@ -1462,9 +1464,28 @@ async fn a_booting_daemon_sweeps_what_hand_overs_left() {
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
     let node = nodes[0].id();
     let manager = manager();
-    let (_parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    // Use a persistent cell (which survives host crash-restart) and sync once so `swaps >= 1`,
+    // plus an ephemeral cell whose dead-boot directory must be swept on restart.
+    let child = manager
+        .spawn(async move {
+            let mut one = connect(1).await;
+            let made = one
+                .create_cell(CreateCellRequest {
+                    capacity: 64 << 20,
+                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
+                    ..CreateCellRequest::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            one.sync_cell(SyncCellRequest { tenant: made.tenant, cell: made.cell }).await.unwrap();
+            made.cell
+        })
+        .await
+        .unwrap();
     let child_id = cladefs::CellId { tenant: 0, id: child };
     let swaps = bucket_cell::head::get(&*bucket, child_id).await.unwrap().unwrap().swaps;
+    assert!(swaps >= 1, "expected synced persistent head swaps >= 1, got {swaps}");
     let tenant = roots[0].join("cells").join(base32_id::Padded(0).to_string());
     let nobodys = cladefs::CellId { tenant: 0, id: child ^ 0x5555 };
     let [ended, unread, orphan, bare] = [child_id, child_id, nobodys, child_id]
@@ -1478,7 +1499,7 @@ async fn a_booting_daemon_sweeps_what_hand_overs_left() {
             let daemon = current_daemon().unwrap();
             let local = Arc::clone(daemon.host().local());
             let the_cell = host_fs::may_block(|| daemon.cell_path(child_id)).unwrap();
-            let staged = |swaps| HandOver { plan: [1; 32], swaps, target: 5, digest: [2; 32] };
+            let staged = |swaps| HandOver { plan: [1; 32], swaps, target: 0, digest: [2; 32] };
             let store = the_cell.join(local_cell::DESCRIPTION);
             let store = host_fs::may_block(|| host_fs::read(store)).unwrap();
             let earlier = swaps.checked_sub(1);
@@ -1618,8 +1639,8 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
         }
     }
 
-    // Crash and reboot host 1: boot recovery must retire every unmade ephemeral head under the
-    // host's persisted incarnation and remove every unmade local directory.
+    // Crash and reboot host 1: boot recovery must retire every unmade ephemeral head matching its
+    // local directory copy ID (even with a fresh per-boot ID) and remove every unmade directory.
     kill_down(nodes[0].id()).await;
     node_local::start(nodes[0].id());
     handle
@@ -1737,10 +1758,26 @@ async fn forks_cut_short_leave_nothing() {
         assert_eq!(settled.kept, 0, "an ephemeral cell's directory, for nobody, is kept");
         assert!(settled.retired > 0, "no crash cut the making of a fork short");
         half_removed_cleared(&cluster).await;
-        // Made whole, and its host dead before the call was answered.
+        // Made whole, and its host dead before the call was answered: ephemeral cells are bound to
+        // their creating per-boot ID and do not reopen after a crash-restart, so any completed
+        // unanswered cell belongs to a prior boot ID (refused with EBUSY) rather than a torn dir.
+        let current_boot = cluster.state.incarnation(1).unwrap_or(0);
         for unanswered in &sim::cluster::cells_on(cluster.host_node(1)) - &told {
+            let head = sim::heal::head_healed(&cluster, unanswered)
+                .await
+                .unwrap_or_else(|| panic!("host 1 keeps {unanswered} with no head"));
+            assert!(!head.deleted(), "host 1 keeps deleted {unanswered}: {head:?}");
+            let owner = head.ephemeral_owner.expect("unanswered cell must be ephemeral");
             let opened = used_on(&cluster, 1, unanswered, |_| async {}).await;
-            assert_eq!(opened, Ok(()), "host 1 keeps {unanswered}, which is no whole cell");
+            if owner == current_boot {
+                assert_eq!(opened, Ok(()), "host 1 keeps {unanswered}, which is no whole cell");
+            } else {
+                assert_eq!(
+                    opened,
+                    Err(cladefs::Errno::EBUSY),
+                    "prior-boot ephemeral cell {unanswered} must not reopen on boot {current_boot:x}"
+                );
+            }
         }
     });
     forking.await.unwrap();
@@ -2747,6 +2784,7 @@ async fn recover_accepted_half_promoted(restart: bool) {
         let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
         moved = head.ephemeral_owner != Some(source);
     }
+    let target_before = cladefs::ephemeral_host::host_on(target.host()).unwrap().incarnation();
     if !restart {
         target_fault(&target, None);
     }
@@ -2774,6 +2812,27 @@ async fn recover_accepted_half_promoted(restart: bool) {
         .incarnation();
     assert_ne!(source, destination);
     assert!(!kept.deleted());
+    if restart {
+        // Ephemeral cells are bound to the per-boot ID that accepted the move: decommissioning the
+        // old source does not delete the moved head, while the restarted target minted a fresh
+        // boot ID, swept the dead prior-boot copy, and refuses to open it.
+        assert_ne!(target_before, destination);
+        assert_eq!(kept.ephemeral_owner, Some(target_before));
+        madsim::runtime::Handle::current()
+            .get_node(nodes[1].id())
+            .unwrap()
+            .spawn(async move {
+                let g = guest().await;
+                assert_eq!(g.open_cell(id).await.unwrap_err(), cladefs::Errno::ENOENT);
+                g.close();
+            })
+            .await
+            .unwrap();
+        bucket_cell::lifecycle::decommission(&*bucket, &buckets, target_before).await.unwrap();
+        gc.collect(&*bucket, 1).await.unwrap();
+        assert!(bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap().deleted());
+        return;
+    }
     assert_eq!(kept.ephemeral_owner, Some(destination));
     madsim::runtime::Handle::current()
         .get_node(nodes[1].id())

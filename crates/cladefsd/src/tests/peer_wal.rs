@@ -70,7 +70,7 @@ fn served_up_to<F: Future<Output = ()>>(limit: u64, test: impl FnOnce(Served) ->
     let host_disk = HostDisk::of(&root).unwrap();
     daemon.block_on(async {
         let disks = vec![PeerWalDisk { root, host_disk: Arc::clone(&host_disk) }];
-        let store = PeerWalStore::open(disks, limit).await.unwrap();
+        let store = PeerWalStore::open(daemon.boot_id(), disks, limit).await.unwrap();
         daemon.set_peer_wal_store(Arc::clone(&store));
         crate::peers::start_on(daemon, &own, listener, Vec::<String>::new()).await.unwrap();
         let client = daemon.peer_wal_client().unwrap();

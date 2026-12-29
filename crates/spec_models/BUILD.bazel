@@ -63,6 +63,7 @@ _SPECS = [
     "reader-pins",
     "ephemeral",
     "handover",
+    "host-lease",
     "vm-move",
     "bucket",
 ]

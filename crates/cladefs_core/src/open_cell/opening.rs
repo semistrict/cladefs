@@ -751,6 +751,7 @@ impl OpenCell {
         kind: Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<(CellId, futures::future::BoxFuture<'static, ()>), Error> {
+        let keeping = local_cell::upload::Options { create_closed: true, ..keeping };
         let opened =
             Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
                 .await?;

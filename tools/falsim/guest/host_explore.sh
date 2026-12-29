@@ -101,6 +101,13 @@ while true; do
 vm_socket = "/run/cladefsd/vms.sock"
 control_socket = "/run/cladefsd/control.sock"
 token = ${CLADEFSD_TOKEN}
+TOML
+    if [ -n "${CLADEFSD_EVENTS_POLL_MS:-}" ]; then
+        cat >> /tmp/cladefsd.toml <<TOML
+events_poll_ms = ${CLADEFSD_EVENTS_POLL_MS}
+TOML
+    fi
+    cat >> /tmp/cladefsd.toml <<TOML
 
 [bucket]
 url = "${CLADEFSD_BUCKET}"

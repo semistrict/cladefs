@@ -532,13 +532,20 @@ impl ExecCtx {
         if self.is_host_down(host) {
             return false;
         }
+        self.note_incarnations();
+        let eph_inc = self.incarnation(host).unwrap_or(0);
+        if eph_inc != 0 {
+            self.cluster.lost_ephemeral_incarnations.insert(eph_inc);
+        }
         let node = self.cluster.host_node(host);
         self.forget_guests_on_host(host);
         node_local::kill_now(node);
+        self.cluster.state.forget(host);
         host_fs::copy_disk(node, node);
         self.cluster.restart_host(host).await;
-        // What the daemon said was ordered was in its memory.
-        self.model.on_host_crash(host, Crash::Stopped, 0);
+        // What the daemon said was ordered was in its memory; its per-boot ID also ended so
+        // ephemeral cells do not survive the crash-restart.
+        self.model.on_host_crash(host, Crash::Stopped, eph_inc);
         self.model.on_host_restart(host);
         self.observer().milestone("daemon_stopped");
         true
@@ -680,6 +687,9 @@ impl ExecCtx {
         if let Some(answer) = m.answer.take() {
             m.heard(answer.await.ok().flatten());
         }
+        // Of a crash since that nobody was told of: note its dead boot ID before asking where the
+        // cell is so `place_of` sees any lost ephemeral owner.
+        self.note_reboots();
         let place = match self.place_of(idx).await {
             // Its host was given up, and the collector ended what it had.
             Some(Place::Gone) if self.model.cells[idx].is_ephemeral() => {
@@ -692,8 +702,6 @@ impl ExecCtx {
                 return false;
             }
         };
-        // Of a crash since that nobody was told of: what it took is asked of where the cell is.
-        self.note_reboots();
         self.agrees(&m, place);
         self.settled(&m, place);
         self.model.cells[idx].moving = None;

@@ -198,6 +198,11 @@ impl Host {
         PROCESS.get_or_init(|| Self::with_local(local_cell::Host::process().clone()))
     }
 
+    /// This host process's unified odd non-zero per-boot ID (`bucket_cell::Host::boot_id`).
+    pub fn boot_id(&self) -> u64 {
+        self.local.boot_id()
+    }
+
     /// The underlying `local_cell::Host`.
     pub fn local(&self) -> &Arc<local_cell::Host> {
         &self.local

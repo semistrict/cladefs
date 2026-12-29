@@ -237,6 +237,8 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::Mirror { .. }
         | layout::Kind::Decommissioned { .. }
         | layout::Kind::ObjectIds { .. }
+        | layout::Kind::HostLeasePing { .. }
+        | layout::Kind::HostLeasePong { .. }
         | layout::Kind::Unknown => (false, false, false, false),
     };
 
@@ -881,6 +883,11 @@ pub fn validate_head_transition(
             if next.copy.is_some() && next.copy != prev.copy {
                 return Err(Error::Corrupt("head update cannot set local copy".into()));
             }
+            // Browser/Worker clients run no background host-lease poller and must never forge
+            // a daemon's `open_host` lease ID (review #2016 #7817).
+            if next.open_host.is_some() && next.open_host != prev.open_host {
+                return Err(Error::Corrupt("head update cannot set open_host".into()));
+            }
             if prev.shredded && !next.shredded {
                 return Err(Error::Corrupt("cannot un-shred a shredded cell head".into()));
             }
@@ -954,7 +961,9 @@ pub fn validate_head_transition(
                 }
             } else if !next.deleted()
                 && !is_fork_finalize
-                && (next.holder != prev.holder || next.token != prev.token)
+                && (next.holder != prev.holder
+                    || next.token != prev.token
+                    || next.open_host != prev.open_host)
             {
                 return Err(Error::Stale);
             }

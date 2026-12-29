@@ -13,7 +13,7 @@
 
 use crate::Daemon;
 use crate::peers::{self, proto};
-use bucket_cell::layout::{CellId, WalPeer, is_valid_wal_uuid};
+use bucket_cell::layout::{CellId, WalId, WalPeer, is_valid_wal_uuid};
 use cladefs_core::bucket::peers::{Region, admits_site};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
@@ -74,14 +74,30 @@ fn parse_cell(tenant: u64, cell: u64) -> Result<CellId, Status> {
     Ok(CellId { tenant, id: cell })
 }
 
-fn parse_incarnation(bytes: &[u8]) -> Result<[u8; 16], Status> {
+fn parse_wal_id(boot_id: u64, bytes: &[u8]) -> Result<WalId, Status> {
+    if boot_id != 0 {
+        let id = WalId::Boot(boot_id);
+        if !bytes.is_empty() {
+            let arr: [u8; 16] = bytes.try_into().map_err(|_| {
+                Status::invalid_argument(format!("incarnation len {} != 16", bytes.len()))
+            })?;
+            if arr != id.to_wire_uuid() {
+                return Err(Status::invalid_argument(
+                    "boot_id and incarnation wire bytes disagree",
+                ));
+            }
+        }
+        return Ok(id);
+    }
     let arr: [u8; 16] = bytes
         .try_into()
         .map_err(|_| Status::invalid_argument(format!("incarnation len {} != 16", bytes.len())))?;
     if !is_valid_wal_uuid(arr) {
         return Err(Status::invalid_argument("incarnation is not a valid RFC 9562 UUIDv7"));
     }
-    Ok(arr)
+    let id = WalId::from_wire_uuid(arr);
+    id.check().map_err(Status::invalid_argument)?;
+    Ok(id)
 }
 
 /// What the status of a peer's failed read or write starts with: `INTERNAL` alone may be the
@@ -227,8 +243,9 @@ pub(crate) async fn serve_stream(
     let (tx, rx) = mpsc::channel::<Result<proto::PeerWalServerMsg, Status>>(STREAM_CHANNEL_CAP);
     let opened = proto::PeerWalServerMsg {
         body: Some(proto::peer_wal_server_msg::Body::Opened(proto::PeerWalOpened {
-            incarnation: incarnation.to_vec(),
+            incarnation: incarnation.to_wire_uuid().to_vec(),
             site: own_site,
+            boot_id: store.boot_id(),
         })),
     };
     // Without waiting, as a call given up on here would leave the session with no stream.
@@ -353,7 +370,7 @@ pub(crate) async fn serve_check(
         req.root,
     )?;
     let _cell = parse_cell(req.tenant, req.cell)?;
-    let expected = parse_incarnation(&req.expected_incarnation)?;
+    let expected = parse_wal_id(req.expected_boot_id, &req.expected_incarnation)?;
     let store = daemon
         .peer_wal_store()
         .ok_or_else(|| Status::unavailable("peer WAL store is not enabled on this host"))?;
@@ -381,7 +398,7 @@ pub(crate) async fn serve_fence_and_read(
     if req.new_epoch == 0 {
         return Err(Status::invalid_argument("new_epoch must be non-zero"));
     }
-    let expected = parse_incarnation(&req.expected_incarnation)?;
+    let expected = parse_wal_id(req.expected_boot_id, &req.expected_incarnation)?;
     let store = daemon
         .peer_wal_store()
         .cloned()
@@ -414,7 +431,7 @@ pub(crate) async fn serve_drop(
         req.root,
     )?;
     let cell = parse_cell(req.tenant, req.cell)?;
-    let expected = parse_incarnation(&req.expected_incarnation)?;
+    let expected = parse_wal_id(req.expected_boot_id, &req.expected_incarnation)?;
     let store = daemon
         .peer_wal_store()
         .ok_or_else(|| Status::unavailable("peer WAL store is not enabled on this host"))?;
@@ -612,7 +629,8 @@ impl PeerWalClient for GrpcPeerWalClient {
                 root,
                 tenant: cell.tenant,
                 cell: cell.id,
-                expected_incarnation: peer.incarnation.to_vec(),
+                expected_incarnation: peer.incarnation.to_wire_uuid().to_vec(),
+                expected_boot_id: peer.incarnation.boot_id().unwrap_or(0),
             });
             req.set_timeout(UNARY_DEADLINE);
             let resp = client.peer_wal_check(req).await.map_err(status_to_peer_wal_err)?;
@@ -654,7 +672,8 @@ impl PeerWalClient for GrpcPeerWalClient {
                 tenant: cell.tenant,
                 cell: cell.id,
                 new_epoch,
-                expected_incarnation: peer.incarnation.to_vec(),
+                expected_incarnation: peer.incarnation.to_wire_uuid().to_vec(),
+                expected_boot_id: peer.incarnation.boot_id().unwrap_or(0),
             });
             req.set_timeout(RECOVERY_DEADLINE);
             let chunks = client
@@ -739,8 +758,8 @@ impl PeerWalClient for GrpcPeerWalClient {
                     "expected PeerWalOpened as first server frame".into(),
                 ));
             };
-            let incarnation =
-                parse_incarnation(&opened.incarnation).map_err(status_to_peer_wal_err)?;
+            let incarnation = parse_wal_id(opened.boot_id, &opened.incarnation)
+                .map_err(status_to_peer_wal_err)?;
             let wal_peer = WalPeer { epoch: writer_epoch, incarnation, addr };
 
             let unanswered = Arc::<Mutex<Unanswered>>::default();
@@ -852,7 +871,8 @@ impl PeerWalClient for GrpcPeerWalClient {
                 tenant: cell.tenant,
                 cell: cell.id,
                 writer_epoch: peer.epoch,
-                expected_incarnation: peer.incarnation.to_vec(),
+                expected_incarnation: peer.incarnation.to_wire_uuid().to_vec(),
+                expected_boot_id: peer.incarnation.boot_id().unwrap_or(0),
             });
             req.set_timeout(UNARY_DEADLINE);
             client.peer_wal_drop(req).await.map_err(status_to_peer_wal_err)?;

@@ -44,6 +44,12 @@ pub trait WalPeerHead: Send + Sync {
         expected: Option<WalPeer>,
         next: Option<WalPeer>,
     ) -> BoxFuture<'static, Result<bool, bucket_cell::Error>>;
+    /// Clean shutdown helper: clears both `wal_peer` and `open_host` in a single conditional CAS.
+    fn detach_wal_and_clear_open_host(
+        &self,
+    ) -> BoxFuture<'static, Result<bool, bucket_cell::Error>> {
+        self.set_wal_peer(None)
+    }
 }
 
 /// Adapter exposing `Arc<bucket_cell::Writer<B>>` as [`WalPeerHead`].
@@ -69,6 +75,13 @@ impl<B: bucket_cell::Bucket + 'static> WalPeerHead for WriterWalHead<B> {
     ) -> BoxFuture<'static, Result<bool, bucket_cell::Error>> {
         let writer = Arc::clone(&self.0);
         Box::pin(async move { writer.swap_wal_peer(expected.as_ref(), next).await })
+    }
+
+    fn detach_wal_and_clear_open_host(
+        &self,
+    ) -> BoxFuture<'static, Result<bool, bucket_cell::Error>> {
+        let writer = Arc::clone(&self.0);
+        Box::pin(async move { writer.detach_wal_and_clear_open_host().await })
     }
 }
 
@@ -1397,6 +1410,16 @@ impl PeerWalReplicator {
     /// Clean writer shutdown (`Detach`): waits for S3 `cold >= committed` (`detach_waits_cold_ack`),
     /// clears `<C>head.wal_peer = None`, and drops the backup peer (`drop_after_cas`).
     pub async fn detach_and_close(self: &Arc<Self>, committed: u64) -> Result<(), Failure> {
+        self.detach_and_close_with(committed, false).await
+    }
+
+    /// [`Self::detach_and_close`], optionally clearing `Record::open_host = None` in the same
+    /// `<C>head` CAS when no close checkpoint follows (0 extra PUTs on clean close).
+    pub async fn detach_and_close_with(
+        self: &Arc<Self>,
+        committed: u64,
+        clear_open_host: bool,
+    ) -> Result<(), Failure> {
         let (target, was_attached, traced_committed, max_peer_acked) = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.closing = true;
@@ -1435,7 +1458,10 @@ impl PeerWalReplicator {
         if bucket_cell::buggify!(0.25) {
             bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
         }
-        let res = self.head.set_wal_peer(None).await;
+        let res = match clear_open_host {
+            true => self.head.detach_wal_and_clear_open_host().await,
+            false => self.head.set_wal_peer(None).await,
+        };
         if let Ok(swapped) = res {
             if was_attached && swapped {
                 bucket_cell::trace_peer_wal!(
@@ -1621,7 +1647,9 @@ mod tests {
             let stream = Arc::new(MockStream {
                 peer: WalPeer {
                     epoch: writer_epoch,
-                    incarnation: bucket_cell::layout::new_wal_uuid_v7(),
+                    incarnation: bucket_cell::layout::WalId::Boot(
+                        node_local::sim_random_u64().unwrap_or_else(rand::random) | 1,
+                    ),
                     addr: addr.to_owned(),
                 },
                 appended: Mutex::new(Vec::new()),

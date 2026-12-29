@@ -410,6 +410,31 @@ impl Sweep {
         let listing = Counted::new(bucket.clone(), bounds.pacer.clone());
         let cells = crate::cell::listed(&listing);
         let mut swept = self.over(bucket, shredded, cells, &bounds, observe).await;
+        if self.mode == Mode::Delete && swept.complete() {
+            match crate::host_lease::has_stale_candidates(&listing).await {
+                Ok(true) => {
+                    let active_open_hosts = collect_active_open_hosts(&listing, self.at_once).await;
+                    match active_open_hosts {
+                        Ok(active) => {
+                            if let Err(err) = crate::host_lease::reap_stale(&listing, &active).await
+                            {
+                                log::warn!("cladefs-gc: reaping stale host leases: {err}");
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "cladefs-gc: collecting active open_host IDs before lease reap: \
+                                 {err}"
+                            );
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    log::warn!("cladefs-gc: checking stale host leases: {err}");
+                }
+            }
+        }
         swept.requests += listing.requests();
         swept
     }
@@ -423,7 +448,43 @@ impl Sweep {
     ) -> Swept {
         self.run_limited(bucket, Some(cell), &Limits::default(), observe).await
     }
+}
 
+/// Scans `<C>head` of every listed cell in `bucket` to collect all active `Record::open_host`
+/// lease IDs before reaping stale `hosts/<id>/{ping,pong}` objects (review #2016 #7815). Called
+/// only when [`crate::host_lease::has_stale_candidates`] finds >24h-old lease objects.
+async fn collect_active_open_hosts<B: Bucket>(
+    bucket: &Counted<B>,
+    at_once: usize,
+) -> Result<BTreeSet<u64>, Error> {
+    let mut cells = std::pin::pin!(crate::cell::listed(bucket));
+    let mut all_cells = Vec::new();
+    while let Some(cell) = cells.next().await {
+        all_cells.push(cell?);
+    }
+    let mut active = BTreeSet::new();
+    let mut reads = futures::stream::iter(all_cells)
+        .map(|cell| async move {
+            let Some(obj) = crate::bucket::get(bucket, &crate::layout::head(cell)).await? else {
+                return Ok::<_, Error>(None);
+            };
+            match crate::layout::Record::decode(cell, &obj.bytes) {
+                Ok(rec) => Ok(rec.open_host),
+                // Unreadable or future-version head: skip without aborting lease scan.
+                Err(Error::Format { .. } | Error::BucketFormat(_)) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .buffer_unordered(at_once.max(1));
+    while let Some(found) = reads.next().await {
+        if let Some(host) = found? {
+            active.insert(host);
+        }
+    }
+    Ok(active)
+}
+
+impl Sweep {
     /// Passes over `cells` of `bucket`, [`Sweep::at_once`] at once, telling `observe` of each,
     /// bounded as `bounds` say.
     async fn over<B: Bucket>(

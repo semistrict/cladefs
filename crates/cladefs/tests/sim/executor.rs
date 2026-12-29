@@ -312,9 +312,34 @@ impl ExecCtx {
         rebooted
     }
 
-    /// `host` died unasked: what was up on it before its boot `boots` is gone.
+    /// `host` died unasked: what was up on it before its boot `boots` is gone, including its
+    /// per-boot ID and any ephemeral cells bound to it.
     fn note_unasked_crash(&mut self, host: u8, boots: u64) {
-        self.model.on_host_crash(host, Crash::PowerLost, 0);
+        self.note_incarnations();
+        let current = (boots != u64::MAX).then(|| self.incarnation(host)).flatten();
+        let mut lost: BTreeSet<u64> = self
+            .incarnations
+            .iter()
+            .filter(|&(&inc, &h)| h == host && Some(inc) != current)
+            .map(|(&inc, _)| inc)
+            .collect();
+        for cell in &self.model.cells {
+            if let Some(eph) = &cell.ephemeral
+                && cell.owner == host
+                && eph.owner_incarnation != 0
+                && Some(eph.owner_incarnation) != current
+            {
+                self.incarnations.entry(eph.owner_incarnation).or_insert(host);
+                lost.insert(eph.owner_incarnation);
+            }
+        }
+        self.cluster.lost_ephemeral_incarnations.extend(lost.iter().copied());
+        let mut lost = lost.into_iter();
+        let first = lost.next().unwrap_or(0);
+        self.model.on_host_crash(host, Crash::PowerLost, first);
+        for inc in lost {
+            self.model.lost_incarnations.push((host, inc));
+        }
         self.forget_guests_before(host, boots);
         self.observer().milestone("host_died_unasked");
     }
@@ -2057,15 +2082,15 @@ impl ExecCtx {
     async fn host_goes(&mut self, h: u8, crash: Crash, restart_now: bool) {
         self.note_incarnations();
         let lose_disk = crash == Crash::DiskLost;
-        let eph_inc = self.incarnation(h).filter(|_| lose_disk).unwrap_or(0);
+        let eph_inc = self.incarnation(h).unwrap_or(0);
         self.forget_guests_on_host(h);
         self.cluster.crash_host(h, lose_disk, restart_now).await;
         self.model.on_host_crash(h, crash, eph_inc);
         if lose_disk {
             *self.disk_losses.entry(h).or_default() += 1;
-            let its = self.incarnations.iter().filter(|(_, host)| **host == h);
-            self.cluster.lost_ephemeral_incarnations.extend(its.map(|(inc, _)| *inc));
         }
+        let its = self.incarnations.iter().filter(|(_, host)| **host == h);
+        self.cluster.lost_ephemeral_incarnations.extend(its.map(|(inc, _)| *inc));
         if restart_now {
             self.model.on_host_restart(h);
         }
@@ -2895,7 +2920,11 @@ impl ExecCtx {
         })
     }
 
-    pub(super) async fn do_declare_wal_lost(&mut self, idx: usize, inc: [u8; 16]) -> Outcome {
+    pub(super) async fn do_declare_wal_lost(
+        &mut self,
+        idx: usize,
+        inc: bucket_cell::layout::WalId,
+    ) -> Outcome {
         let prev = self.bucket_fault_level;
         self.cluster.faults.set(bucket_cell::faults::Odds::NONE);
         let b = self.cluster.bucket.clone();

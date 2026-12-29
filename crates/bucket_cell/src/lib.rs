@@ -109,6 +109,7 @@ mod heap;
 pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
+pub mod host_lease;
 pub mod metadata;
 pub mod reader_pin;
 pub mod refs;
@@ -491,19 +492,17 @@ pub enum Error {
     /// yet uploaded to object storage (`docs/design/peer-wal.md`). A host that can't recover them
     /// from it refuses to take the cell over unless told to drop them (`force_drop_wal`).
     #[error(
-        "cell {cell} has un-uploaded commits on backup peer {}; wait for that peer to come back, \
-         or pass force_drop_wal to drop them",
-        layout::format_wal_uuid(*.wal)
+        "cell {cell} has un-uploaded commits on backup peer {wal}; wait for that peer to come \
+         back, or pass force_drop_wal to drop them"
     )]
-    WalHeld { cell: layout::CellId, wal: [u8; 16] },
+    WalHeld { cell: layout::CellId, wal: layout::WalId },
     /// cladefs: as [`Error::WalHeld`], but the backup peer is there, and answered that it can't
     /// give what it holds, for `why`, which waiting doesn't change.
     #[error(
-        "cell {cell} has un-uploaded commits on backup peer {}, which can't give them: {why}; \
-         pass force_drop_wal to drop them",
-        layout::format_wal_uuid(*.wal)
+        "cell {cell} has un-uploaded commits on backup peer {wal}, which can't give them: {why}; \
+         pass force_drop_wal to drop them"
     )]
-    WalUnreadable { cell: layout::CellId, wal: [u8; 16], why: String },
+    WalUnreadable { cell: layout::CellId, wal: layout::WalId, why: String },
     /// cladefs: the cell's commits are kept by a backup peer (`Fsync::Wal`) but the taking host has
     /// none configured (review 899 #5292). Refused before taking the head, so that such a host never
     /// fences an active writer or clears `Record::wal_peer`.

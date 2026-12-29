@@ -312,7 +312,7 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
     /// through their root, even when the cell is in another member.
     fn wal_lost(
         &self,
-        _id: [u8; 16],
+        _id: crate::layout::WalId,
     ) -> impl Future<Output = Result<bool, crate::Error>> + BucketSend {
         std::future::ready(Ok(false))
     }

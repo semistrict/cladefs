@@ -539,17 +539,56 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
                         Errno::ENOENT,
                         format!("cell {} was deleted, or never made", p.cell),
                     )),
-                    Some(head) => match looked.left(&p, &head, incarnation(d)) {
-                        Some(false) => Ok(()),
-                        Some(true) => Err(errno(Errno::EEXIST)),
-                        None => Err(saying(
-                            Errno::EIO,
-                            format!(
-                                "cell {} may be on a disk that can't be read, so not aborted",
-                                p.cell
-                            ),
-                        )),
-                    },
+                    Some(head) => {
+                        let here = incarnation(d);
+                        match looked.left(&p, &head, here) {
+                            Some(false) if p.at_source(&head) && !p.may_be_from(here) => {
+                                // The source rebooted (fresh boot_id) or lost its disk, so
+                                // `take_back` had no local `OFFERED` marker to withdraw. Fence any
+                                // live offer in the bucket before acknowledging the abort so an
+                                // in-flight target cannot still commit the move after we return OK.
+                                if let Ok(offer) = Offer::of(&head) {
+                                    match head::handover::withdraw(&*b, p.cell, &offer)
+                                        .await
+                                        .map_err(failed)?
+                                    {
+                                        head::handover::Withdrawn::Kept(_) => Ok(()),
+                                        head::handover::Withdrawn::Left(Some(now))
+                                            if !now.deleted() =>
+                                        {
+                                            match looked.left(&p, &now, here) {
+                                                Some(false) => Ok(()),
+                                                Some(true) => Err(errno(Errno::EEXIST)),
+                                                None => Err(saying(
+                                                    Errno::EIO,
+                                                    format!(
+                                                        "cell {} may be on a disk that can't be \
+                                                         read, so not aborted",
+                                                        p.cell
+                                                    ),
+                                                )),
+                                            }
+                                        }
+                                        head::handover::Withdrawn::Left(_) => Err(saying(
+                                            Errno::ENOENT,
+                                            format!("cell {} was deleted, or never made", p.cell),
+                                        )),
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            Some(false) => Ok(()),
+                            Some(true) => Err(errno(Errno::EEXIST)),
+                            None => Err(saying(
+                                Errno::EIO,
+                                format!(
+                                    "cell {} may be on a disk that can't be read, so not aborted",
+                                    p.cell
+                                ),
+                            )),
+                        }
+                    }
                 }
             }
         }
@@ -594,9 +633,10 @@ impl Looked {
             return Some(true);
         }
         if self.copies.iter().any(named) {
-            // On this host: its source's, or one it was moved to otherwise, as the plan's target
-            // may be, its host another incarnation than the plan names.
-            return Some(!p.may_be_from(here));
+            // On this host: still at the plan's source (including a restarted source whose disk
+            // still holds the prior boot's directory), or moved to another host (such as the
+            // target, whose boot ID differs from the source's).
+            return Some(!p.at_source(head) && !p.may_be_from(here));
         }
         match (p.at_source(head), head.ephemeral_owner) {
             (true, _) if !p.may_be_from(here) => Some(false),

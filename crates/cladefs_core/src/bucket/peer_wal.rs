@@ -172,7 +172,8 @@ impl Cluster {
         let root = dir.path().join("peer");
         aio::create_dir(&root).await.unwrap();
         let disks = vec![PeerWalDisk { root, host_disk: disk.clone() }];
-        let store = PeerWalStore::open(disks, limit).await.unwrap();
+        let boot_id = bucket_cell::Host::new().boot_id();
+        let store = PeerWalStore::open(boot_id, disks, limit).await.unwrap();
         let client = InProcessPeerWalClient::new("peer:1", store);
         let peer = Arc::new(Peer {
             client,

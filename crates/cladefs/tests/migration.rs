@@ -36,13 +36,11 @@ fn cell_dirs(host_dir: &Path, cell: CellId) -> Vec<PathBuf> {
     common::cell_dirs(&host_dir.join("disk0"), cell)
 }
 
-/// A daemon of a host: its process, its VM socket, a client of its control API, and its
-/// ephemeral cells' directory.
+/// A daemon of a host: its process, its VM socket, and a client of its control API.
 struct Daemon {
     process: SpawnedDaemon,
     vms: PathBuf,
     control: Control,
-    ephemeral: PathBuf,
 }
 
 /// A daemon serving in `dir`, keeping its cells in the file bucket at `bucket`, its
@@ -67,8 +65,7 @@ fn daemon_logging(
 ) -> Daemon {
     let disk = dir.join("disk0");
     std::fs::create_dir_all(&disk).unwrap();
-    let (vms, control, ephemeral) =
-        (dir.join("cladefsd.sock"), dir.join("control.sock"), dir.join("ephemeral"));
+    let (vms, control) = (dir.join("cladefsd.sock"), dir.join("control.sock"));
     // A daemon killed before leaves its sockets, which one started again would bind.
     for socket in [&vms, &control] {
         let _ = std::fs::remove_file(socket);
@@ -79,7 +76,7 @@ fn daemon_logging(
     cfg.daemon.token = Some(1);
     cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
     cfg.disk.part_cache = true;
-    cfg.disk.ephemeral_journal = Some(ephemeral.clone());
+    cfg.disk.ephemeral_journal = Some(dir.join("ephemeral"));
     cfg.disks.push(common::process::disk0(disk));
     cfg.peers.address = Some(peers[0].clone());
     cfg.peers.peers = peers.to_vec();
@@ -110,7 +107,7 @@ fn daemon_logging(
     command.args(["--config", config_path.to_str().unwrap()]).stderr(log);
     let process = SpawnedDaemon::serving(&mut command, &[&vms, &control]);
     let control = Control::connect(&control).unwrap();
-    Daemon { process, vms, control, ephemeral }
+    Daemon { process, vms, control }
 }
 
 impl Daemon {
@@ -191,12 +188,19 @@ impl Daemon {
         listed.unwrap().hosts
     }
 
-    /// Reads the host's persisted ephemeral incarnation (`cladefs ephemeral host 2`).
+    /// Reads the host's per-boot ephemeral incarnation via `GetStats`.
     fn incarnation(&self) -> u64 {
-        let raw = std::fs::read_to_string(self.ephemeral.join("incarnation")).unwrap();
-        let (format, value) = raw.split_once('\n').unwrap();
-        assert_eq!(format, "cladefs ephemeral host 2");
-        value.trim().parse().unwrap()
+        let stats = self
+            .control
+            .call(async |client| {
+                client
+                    .get_stats(cladefs::cladefsd::control::proto::GetStatsRequest::default())
+                    .await
+            })
+            .unwrap();
+        assert_ne!(stats.boot_id, 0);
+        assert_eq!(stats.incarnation, stats.boot_id);
+        stats.incarnation
     }
 
     /// Kills its process, as a crash does.

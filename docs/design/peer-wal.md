@@ -21,7 +21,7 @@
 
 ## Process-Scoped NVMe on the Backup Peer
 
-Each `cladefsd` process generates a fresh random RFC 9562 UUIDv7 `incarnation: [u8; 16]` in memory at startup and wipes `<disk>/peer-wal/` across its managed disks.
+Each `cladefsd` process mints a single unified odd non-zero `u64` **boot ID** (`bucket_cell::Host::boot_id`, shared with host leases and ephemeral cells) in memory at startup and wipes `<disk>/peer-wal/` across its managed disks.
 
 Treating local NVMe as process-scoped scratch (unlike `part-cache`, which persists across restarts to stay warm) gives the simplicity of RAM with the capacity of NVMe:
 
@@ -43,7 +43,7 @@ The taking record (`<C>head`) names the backup peer that may hold commits the bu
 The incarnation is what makes the name safe to act on: the same address with another incarnation is a process that holds nothing.
 
 If the writer and its backup are both lost before the upload, a take is refused (`WalHeld`), as commits told Wal are gone.
-The operator then either declares the lost incarnation (`cladefsctl declare-wal-lost`, an immutable object at `lost-wal-volumes/<uuid>` in the root bucket, for every cell attached to it), or takes one cell with `--force-drop-wal`.
+The operator then either declares the lost boot ID (`cladefsctl declare-wal-lost`, an immutable object at `lost-wal-volumes/<boot_id>` in the root bucket for storage 15, or `lost-wal-volumes/<uuid>` for legacy storage-14 UUIDv7 peers, covering every cell attached to it), or takes one cell with `--force-drop-wal`.
 The take clears `wal_peer` in the same conditional write and goes on from the uploaded state.
 See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
 

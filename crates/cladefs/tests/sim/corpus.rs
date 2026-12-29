@@ -38,7 +38,9 @@ pub fn asked_for_on_its_target(seed: u64) -> Schedule {
             tenant: 0,
             kind: SimCellKind::Disk,
             fsync: SimFsync::Ordered,
-            ephemeral: true,
+            // Persistent so the staged copy stays across `stop_process(dst)` until the handover
+            // ends (an ephemeral staged copy from a dead prior boot is swept immediately on boot).
+            ephemeral: false,
             large_cap: false,
             short_upload_interval: false,
         },
@@ -138,7 +140,14 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     };
     let mut makings = vec![making; 8];
     makings.insert(0, disk(true));
-    makings.extend([disk(false), making]);
+    // Hold disk faults across the initial `clear_later` retries (1s + 2s + 4s = 7s) so leftovers
+    // stay on disk past `check_reopened` into `verify_nothing_left_over` and are swept once healed.
+    makings.extend([
+        Op::AdvanceTime { millis: 4000 },
+        Op::AdvanceTime { millis: 4000 },
+        disk(false),
+        making,
+    ]);
     kinds.push((alone, makings));
     // Forks that do, each deleted once its disk works again, as no caller knows of it. Of the first
     // of two cells, as a crash may cut a making short.
@@ -703,7 +712,6 @@ pub struct Aimed {
 /// The schedules that [`super::replay_corpus_and_report`] holds to what they are for.
 pub fn aimed_seeds() -> Vec<Aimed> {
     let mut out = left_log_seeds();
-    out.extend(refused_forced_take_seeds());
     out.extend(peer_wal_gone_seeds());
     out
 }
@@ -719,6 +727,34 @@ pub struct Sought {
 pub fn sought() -> Vec<Sought> {
     vec![
         Sought { schedule: unanswered_forced_take, reaches: &["wal_dropped_by_a_dying_daemon"] },
+        Sought {
+            schedule: peer_wal_dropped_by_a_refused_take,
+            reaches: &["wal_dropped_by_a_refused_take", "settled_by_a_sync"],
+        },
+        Sought {
+            schedule: |seed| {
+                refused_forced_take(BucketBackend::InMemory, BucketFaultLevel::Healthy, seed)
+            },
+            reaches: &["wal_dropped_by_a_refused_take"],
+        },
+        Sought {
+            schedule: |seed| {
+                refused_forced_take(BucketBackend::InMemory, BucketFaultLevel::Healthy, seed)
+            },
+            reaches: &["wal_kept_by_a_refused_drop"],
+        },
+        Sought {
+            schedule: |seed| {
+                refused_forced_take(BucketBackend::GcsRegional, BucketFaultLevel::BlackHole, seed)
+            },
+            reaches: &["wal_kept_by_a_refused_drop"],
+        },
+        Sought {
+            schedule: |seed| {
+                refused_forced_take(BucketBackend::GcsZonal, BucketFaultLevel::BlackHole, seed)
+            },
+            reaches: &["wal_kept_by_a_refused_drop"],
+        },
         Sought {
             schedule: handed_over_from_a_lost_disk,
             reaches: &["handover_committed", "synced_beside_a_left_log"],
@@ -879,24 +915,6 @@ fn unanswered_forced_take(seed: u64) -> Vec<u8> {
 /// A take told to drop the Peer WAL, refused as its host's disk fails: before it changes the head,
 /// which leaves the WAL and all it was told, or after. With the bucket out too, it is the first, and
 /// what the bucket holds tells so, whichever it is.
-fn refused_forced_take_seeds() -> Vec<Aimed> {
-    let (kept, dropped): (&[_], &[_]) =
-        (&["wal_kept_by_a_refused_drop"], &["wal_dropped_by_a_refused_take"]);
-    use BucketBackend::{GcsRegional, GcsZonal, InMemory};
-    use BucketFaultLevel::{BlackHole, Healthy};
-    let outcomes = [
-        (InMemory, Healthy, 0, kept),
-        (InMemory, Healthy, 1, dropped),
-        (GcsRegional, BlackHole, 0, kept),
-        (GcsZonal, BlackHole, 10, kept),
-    ];
-    let aimed = |(bucket, level, seed, reaches)| Aimed {
-        tape: refused_forced_take(bucket, level, seed),
-        reaches,
-    };
-    outcomes.into_iter().map(aimed).collect()
-}
-
 fn refused_forced_take(bucket: BucketBackend, level: BucketFaultLevel, seed: u64) -> Vec<u8> {
     let mut cfg = ClusterConfig::standard_3host();
     (cfg.buggify, cfg.bucket) = (false, bucket);
@@ -937,16 +955,10 @@ fn refused_forced_take(bucket: BucketBackend, level: BucketFaultLevel, seed: u64
 /// failed, and by its backup declared lost. Host 3 takes the cell after, which gives it no log of that
 /// commit, and what host 1, its disk lost, reads and syncs from there on is for good.
 fn peer_wal_gone_seeds() -> Vec<Aimed> {
-    vec![
-        Aimed {
-            tape: peer_wal_dropped_by_a_refused_take(2),
-            reaches: &["wal_dropped_by_a_refused_take", "settled_by_a_sync"],
-        },
-        Aimed {
-            tape: peer_wal_declared_lost(0),
-            reaches: &["wal_declared_lost", "settled_by_a_sync"],
-        },
-    ]
+    vec![Aimed {
+        tape: peer_wal_declared_lost(0),
+        reaches: &["wal_declared_lost", "settled_by_a_sync"],
+    }]
 }
 
 fn peer_wal_dropped_by_a_refused_take(seed: u64) -> Vec<u8> {

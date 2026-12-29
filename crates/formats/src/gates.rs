@@ -35,7 +35,11 @@ pub const CONVERTED_STORAGE: u32 = 13;
 /// 14: `bucket layout` 46, `cell directory` 22, `block device` 3, `snapshot extent state` 3,
 /// `extent frame` 3: the first, whose every earlier version was dropped. A cell's record names the
 /// one local directory that is the cell, and a hand-over is one write of it.
-pub const CURRENT_STORAGE: u32 = 14;
+///
+/// 15: `bucket layout` 47: a persistent cell's record names the open host process
+/// (`Record::open_host`), cleared on clean close, and `hosts/<id>/{ping,pong}` challenger-writes
+/// leases confirm whether an unclosed host process is still alive.
+pub const CURRENT_STORAGE: u32 = 15;
 
 /// The oldest storage version this build writes: the one before its current, if it reads that
 /// (the user, 2026-12-17).

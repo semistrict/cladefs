@@ -277,6 +277,14 @@ impl ExecCtx {
         for idx in 0..self.model.cells.len() {
             assert!(self.settle(idx, true).await, "a healed hand-over is settled");
         }
+        // Decommission already-lost boot IDs and end their ephemeral heads before checking
+        // leftovers: a target with a staged copy waits while the head still names the dead boot.
+        if !self.cluster.lost_ephemeral_incarnations.is_empty() {
+            self.decommission_lost_hosts().await;
+            if !self.cluster.is_collecting() {
+                self.collected().await;
+            }
+        }
         // Before any host's disk is wiped: each clears what failed makings left with no restart.
         self.verify_nothing_left_over().await;
         for h in 1..=self.host_count() {
@@ -343,7 +351,7 @@ impl ExecCtx {
                     "cell {idx}, its host decommissioned, has a head still: {place:?}, {head:?}"
                 );
             }
-            if !self.cluster.config.background_collector {
+            if !self.cluster.is_collecting() {
                 self.collected().await;
             }
             madsim::time::sleep(AGAIN_AFTER).await;
@@ -815,6 +823,9 @@ impl ExecCtx {
         for h in 1..=self.host_count() {
             self.start_host(h).await;
         }
+        // Stopping every host above ended their per-boot IDs, so decommission them before
+        // `verify_surviving_cell` waits for any lost ephemeral heads to be collected.
+        self.decommission_lost_hosts().await;
         for idx in 0..self.model.cells.len() {
             self.verify_surviving_cell(idx).await;
             self.verify_versions(idx).await;

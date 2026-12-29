@@ -8,11 +8,12 @@
 
 use crate::cell::Kind as CellKind;
 use crate::evidence;
+use crate::host_lease::{LeasePing, LeasePong, OpenCellEntry};
 use crate::identity::{self, Details, Entry, Identity, Registry};
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{
     self, CellId, Contents, Continued, EpochState, FORMAT, Footer, Fsync, Head, Location, Mirror,
-    NewVersion, Origin, Record, Reference, Retired, Version, WalPeer,
+    NewVersion, Origin, Record, Reference, Retired, Version, WalId, WalPeer,
 };
 use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
@@ -28,10 +29,13 @@ use std::collections::BTreeMap;
 /// The cell the samples are of.
 pub const CELL: CellId = CellId { tenant: 0x2f, id: (3 << 48) | 7 };
 const PARENT: CellId = CellId { tenant: 0x2f, id: (1 << 48) | 5 };
-/// A backup peer's incarnation: a UUIDv7.
-const PEER: [u8; 16] = [
+/// A backup peer's legacy storage-14 UUIDv7 incarnation (for validation tests).
+#[cfg(test)]
+const PEER_LEGACY: [u8; 16] = [
     0x01, 0x95, 0xa3, 0xb2, 0xc4, 0xd5, 0x7a, 0xbc, 0x91, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
 ];
+/// A backup peer's unified boot ID (storage 15 / bucket layout 47).
+const PEER_BOOT: u64 = 0xfeed_face_cafe_0001;
 
 /// A kind of a bucket's objects, or of a part of one that says a version of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,13 +54,15 @@ pub enum Object {
     CheckpointFooter,
     CheckpointAppendix,
     EvidenceFooter,
+    HostLeasePing,
+    HostLeasePong,
     Events,
     Metadata,
 }
 
 impl Object {
     /// Each kind, by its number.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Record,
         Self::EpochState,
         Self::CollectorLease,
@@ -71,6 +77,8 @@ impl Object {
         Self::CheckpointFooter,
         Self::CheckpointAppendix,
         Self::EvidenceFooter,
+        Self::HostLeasePing,
+        Self::HostLeasePong,
         Self::Events,
         Self::Metadata,
     ];
@@ -95,6 +103,8 @@ impl Object {
             Self::CheckpointFooter => shown(checkpoint::Table::decode(bytes)),
             Self::CheckpointAppendix => shown(checkpoint::decode_appendix(bytes, FORMAT)),
             Self::EvidenceFooter => shown(evidence::Footer::decode(bytes)),
+            Self::HostLeasePing => shown(LeasePing::decode(bytes)),
+            Self::HostLeasePong => shown(LeasePong::decode(bytes)),
             Self::Events => shown(events::decode(bytes)),
             Self::Metadata => shown(metadata::Metadata::decode(bytes).map_err(Error::from)),
         }
@@ -126,6 +136,7 @@ pub fn objects() -> Vec<Sample> {
         sample("head-promoting", Object::Record, promoting().encode().unwrap()),
         head("head-shredded", shredded),
         head("head-peered", peered()),
+        head("head-open", Head { open_host: Some(0xbeef_cafe_0007), ..root() }),
         head("head-without-copy", Head { copy: None, ..root() }),
         head("head-ephemeral", ephemeral()),
         sample("state", Object::EpochState, EpochState::of(&root(), 4, 2).encode()),
@@ -150,6 +161,16 @@ pub fn objects() -> Vec<Sample> {
         sample("checkpoint-footer", Object::CheckpointFooter, checkpoint),
         sample("checkpoint-appendix", Object::CheckpointAppendix, appendix),
         sample("evidence-footer", Object::EvidenceFooter, layout::encode(&evidence_footer())),
+        sample(
+            "host-lease-ping",
+            Object::HostLeasePing,
+            LeasePing { format: FORMAT.current, generation: 1, seq: 7 }.encode().unwrap(),
+        ),
+        sample(
+            "host-lease-pong",
+            Object::HostLeasePong,
+            LeasePong::of(1, 7, vec![OpenCellEntry { cell: CELL, epoch: 4 }]).encode().unwrap(),
+        ),
         sample("events", Object::Events, events::encode(&events::EventLog::default())),
         sample("metadata", Object::Metadata, metadata.encode().unwrap()),
     ]
@@ -193,7 +214,7 @@ fn clone() -> Head {
 /// The head of a cell whose commits a backup peer keeps.
 fn peered() -> Head {
     let addr = "10.0.1.42:9100".to_owned();
-    let wal_peer = Some(WalPeer { epoch: 1, incarnation: PEER, addr });
+    let wal_peer = Some(WalPeer { epoch: 1, incarnation: WalId::Boot(PEER_BOOT), addr });
     Head { level: Some(Fsync::Wal), wal_peer, ..root() }
 }
 
@@ -370,8 +391,9 @@ mod tests {
     fn a_backup_peer_is_an_active_cells_alone() {
         let base = Record::of(&peered());
         let peer = base.wal_peer.clone().unwrap();
-        let mut not_v7 = PEER;
+        let mut not_v7 = PEER_LEGACY;
         not_v7[6] = 0x40;
+        let non_canonical_legacy = layout::wal_uuid_of_boot_id(PEER_BOOT);
         let of = |wal_peer| Record { wal_peer: Some(wal_peer), ..base.clone() };
         refused([
             Record { epoch: 0, ..base.clone() },
@@ -381,11 +403,33 @@ mod tests {
             Record { ephemeral_owner: Some(7), ..base.clone() },
             of(WalPeer { epoch: 0, ..peer.clone() }),
             of(WalPeer { epoch: base.epoch + 1, ..peer.clone() }),
-            of(WalPeer { incarnation: not_v7, ..peer.clone() }),
+            of(WalPeer { incarnation: WalId::Boot(0), ..peer.clone() }),
+            of(WalPeer { incarnation: WalId::LegacyUuid(not_v7), ..peer.clone() }),
+            of(WalPeer { incarnation: WalId::LegacyUuid(non_canonical_legacy), ..peer.clone() }),
             of(WalPeer { addr: String::new(), ..peer.clone() }),
             of(WalPeer { addr: "a".repeat(layout::MAX_WAL_PEER_ADDR_LEN + 1), ..peer.clone() }),
             of(WalPeer { addr: "10.0.1.42:9100\n".to_owned(), ..peer }),
         ]);
+        // Storage 14 (layout 46) encodes `WalId::Boot` via deterministic wire UUIDv7 and decodes
+        // right back to `WalId::Boot(PEER_BOOT)`.
+        let (fmt14, bytes14) = base.encode_for_storage(14).unwrap();
+        assert_eq!(fmt14, 46);
+        let decoded14 = Record::decode(CELL, &bytes14).unwrap();
+        assert_eq!(decoded14.wal_peer, base.wal_peer);
+        // Legacy UUIDv7 also round-trips cleanly across v46 and v47.
+        let legacy = Record {
+            wal_peer: Some(WalPeer {
+                epoch: 1,
+                incarnation: WalId::LegacyUuid(PEER_LEGACY),
+                addr: "10.0.1.42:9100".to_owned(),
+            }),
+            ..base
+        };
+        for storage in [14, 15] {
+            let (_, bytes) = legacy.encode_for_storage(storage).unwrap();
+            let decoded = Record::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.wal_peer, legacy.wal_peer, "storage {storage}");
+        }
     }
 
     #[test]
@@ -404,6 +448,38 @@ mod tests {
         // It uploads nothing: no state of it has an end.
         let state = EpochState { epoch: 0, end: 1, ..EpochState::default() };
         assert!(Head::joined(CELL, base, Some(state)).is_err());
+    }
+
+    #[test]
+    fn an_open_host_is_an_active_persistent_cells_alone() {
+        let taken = Record::of(&root());
+        let on_host = Record::of(&ephemeral());
+        refused([
+            Record { open_host: Some(0), ..taken.clone() },
+            Record {
+                epoch: 0,
+                holder: 0,
+                token: 0,
+                opened: None,
+                copy: None,
+                open_host: Some(7),
+                ..taken.clone()
+            },
+            Record { epoch: Head::FINAL, copy: None, open_host: Some(7), ..taken.clone() },
+            Record { shredded: true, open_host: Some(7), ..taken },
+            Record { open_host: Some(7), ..on_host },
+            Record { open_host: Some(7), ..promoting() },
+        ]);
+        // Storage 14 (layout 46) encodes without `open_host` and decodes back with `open_host: None`.
+        let opened = Record::of(&Head { open_host: Some(0xbeef), ..root() });
+        let (fmt14, bytes14) = opened.encode_for_storage(14).unwrap();
+        assert_eq!(fmt14, 46);
+        let decoded14 = Record::decode(CELL, &bytes14).unwrap();
+        assert_eq!(decoded14.open_host, None);
+        let (fmt15, bytes15) = opened.encode_for_storage(15).unwrap();
+        assert_eq!(fmt15, 47);
+        let decoded15 = Record::decode(CELL, &bytes15).unwrap();
+        assert_eq!(decoded15.open_host, Some(0xbeef));
     }
 
     #[test]

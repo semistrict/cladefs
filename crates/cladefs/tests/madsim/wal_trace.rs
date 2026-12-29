@@ -147,13 +147,13 @@ fn normalize_cell_trace(
     // state for `cell` (strictly for filtering host-wide events like `CrashHost` and
     // `StartBackupDrain`, never for deriving post-state fields).
     let mut host_inc = [1u8; 3];
-    let mut inc_map: HashMap<[u8; 16], (u8, u8)> = HashMap::new();
+    let mut inc_map: HashMap<bucket_cell::layout::WalId, (u8, u8)> = HashMap::new();
     let mut has_writer = [false; 3];
     let mut has_replica = [false; 3];
     let mut out = Vec::new();
 
     let map_peer = |peer: &PeerSnap,
-                    inc_map: &HashMap<[u8; 16], (u8, u8)>,
+                    inc_map: &HashMap<bucket_cell::layout::WalId, (u8, u8)>,
                     map_epoch: &dyn Fn(u64) -> u8|
      -> PeerRef {
         let &(host, inc) = inc_map.get(&peer.incarnation).unwrap_or_else(|| {

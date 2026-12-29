@@ -574,8 +574,14 @@ impl Daemon {
         let _ = self.peer_zone.set(zone);
     }
 
-    /// This daemon process's random RFC 9562 UUIDv7 Peer WAL incarnation, if enabled.
-    pub fn peer_wal_incarnation(&self) -> Option<[u8; 16]> {
+    /// This daemon process's unified odd non-zero per-boot ID shared across host leases, Peer WAL,
+    /// and ephemeral cells.
+    pub fn boot_id(&self) -> u64 {
+        self.host.boot_id()
+    }
+
+    /// This daemon process's Peer WAL identity (`WalId::Boot(self.boot_id())`), if enabled.
+    pub fn peer_wal_incarnation(&self) -> Option<bucket_cell::layout::WalId> {
         self.peer_wal_store().map(|s| s.incarnation())
     }
 

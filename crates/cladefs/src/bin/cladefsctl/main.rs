@@ -118,11 +118,16 @@
 //! prints its path; granting a tenant again prints it again. `revoke` takes the tenant TENANT's
 //! socket away (base 32): its VM processes connected keep their cells, and no more connect.
 //!
-//! `sweep-storage` converts the bucket at URL from the storage version before this build's, once, with
-//! every host and collector of it stopped (`bucket_cell::upgrade`, docs/operating.md): it prints what it
-//! converted, by kind, and fails, having written nothing, if a cell's data is not all in the bucket,
-//! or an object or its key can't be read, naming each. Stopped or failed, it is run again. `--dry-run` says what it would do; `--json` says it
-//! in JSON.
+//! `sweep-storage` converts the bucket at URL to this build's storage version (`bucket_cell::upgrade`,
+//! docs/operating.md): offline for storage 13 (with every host and collector stopped), or online for a
+//! bucket ratcheted from storage 14 to 15 while hosts remain up.
+//! On an online sweep, open cells (confirmed live via challenger-writes host leases
+//! `hosts/<id>/{ping,pong}`) and their ancestors are skipped without fencing live writers, closed cells
+//! convert in place, and crashed-host `open_host` markers time out after `--lease-wait SECONDS`
+//! (default 45) and are reclaimed by bumping and freezing their epoch.
+//! It prints what it converted and skipped, exits non-zero on non-dry-run runs until `done` is true
+//! (`storage_versions` shrunk to `[15]`), and is safe to re-run until `done`.
+//! `--dry-run` reports what would convert or skip without writing; `--json` prints JSON.
 //!
 //! `shred-cell` and `forget-tenant-keys`, through the daemon alone, are the control API's
 //! `ShredCell` and `ForgetTenantKeys` (TASK-411.7, backlog doc-16, Shredding). `shred-cell` shreds

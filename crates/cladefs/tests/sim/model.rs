@@ -82,9 +82,9 @@ pub fn is_loss_error(message: &str) -> bool {
 /// (`bucket_cell::Error::WalHeld`), which it does by naming it. A cell that something else has for
 /// now is refused with the same code, and its head may name a dead backup all the same (board
 /// 20041): that passes by itself, and a hold only by the backup's return or its declared loss.
-pub fn says_wal_held(refused: &tonic::Status, incarnation: [u8; 16]) -> bool {
+pub fn says_wal_held(refused: &tonic::Status, incarnation: bucket_cell::layout::WalId) -> bool {
     refused.code() == tonic::Code::FailedPrecondition
-        && refused.message().contains(&bucket_cell::layout::format_wal_uuid(incarnation))
+        && refused.message().contains(&incarnation.to_string())
 }
 
 /// Point-in-time snapshot of a cell's model when `MakeVersion` succeeded.
@@ -183,8 +183,8 @@ pub struct WalModel {
     pub phase: WalPhase,
     /// Backup host index observed as attached (`head.wal_peer`), if known.
     pub attached_backup: Option<u8>,
-    /// Backup host incarnation UUIDv7 bytes observed as attached, if known.
-    pub attached_incarnation: Option<[u8; 16]>,
+    /// Backup host boot ID (or legacy UUIDv7) observed as attached, if known.
+    pub attached_incarnation: Option<bucket_cell::layout::WalId>,
     /// True once its backup was declared lost while its owner, up since it opened the cell, holds
     /// all it told in its own files: they are kept as long as those files are, and the cell stays.
     pub sole_copy: bool,
@@ -1222,16 +1222,15 @@ impl ClusterModel {
         unopened
     }
 
-    /// Record a host crash (`Crash::DiskLost` wipes local NVMe/ephemeral data on `host`).
+    /// Record a host crash (`Crash::DiskLost` wipes local NVMe data on `host`; any crash ends the
+    /// host's boot ID, so ephemeral cells never survive a crash-restart).
     pub fn on_host_crash(&mut self, host: u8, crash: Crash, ephemeral_incarnation: u64) {
         let lose_disk = crash == Crash::DiskLost;
         let h = Self::host_idx(host);
         if h < self.host_down.len() {
             self.host_down[h] = true;
-            if lose_disk {
-                if ephemeral_incarnation != 0 {
-                    self.lost_incarnations.push((host, ephemeral_incarnation));
-                }
+            if ephemeral_incarnation != 0 {
+                self.lost_incarnations.push((host, ephemeral_incarnation));
             }
         }
         // Drop pinned version readers on the crashed host.
@@ -1273,8 +1272,9 @@ impl ClusterModel {
                 }
                 cell.needs_reopen = true;
                 if cell.is_ephemeral() {
-                    if lose_disk && !cell.is_moving() {
-                        // Ephemeral cell on a wiped disk is permanently lost (no cold copy).
+                    // Ephemeral cells are bound to the host's per-boot ID and do not survive a
+                    // crash-restart (unless a live hand-over already moved them to another host).
+                    if !cell.is_moving() {
                         cell.lost_with_its_disk();
                     }
                     continue;
@@ -1305,11 +1305,6 @@ impl ClusterModel {
         let h = Self::host_idx(host);
         if h < self.host_down.len() {
             self.host_down[h] = false;
-            // Nobody takes an ephemeral cell: its host, up again, serves it. One its disk lost is
-            // gone from the model.
-            for cell in self.cells.iter_mut().filter(|c| c.owner == host && c.is_ephemeral()) {
-                cell.needs_reopen = false;
-            }
         }
     }
 }

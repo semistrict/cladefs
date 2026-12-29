@@ -2228,12 +2228,10 @@ async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
     let mgr = manager();
     let mut all = Vec::new();
     // The level of the cell, ephemeral if it has none, whether its target restarts, and whether the
-    // cell is opened before the target is asked again. The restarts first, which would end what the
-    // others find.
+    // cell is opened before the target is asked again. Ephemeral cells do not survive a target
+    // crash-restart (their host boot ID changes), so `restarts = true` applies to persistent cells.
     for (level, restarts, opened_first) in [
         (Some(FsyncLevel::Ordered), true, true),
-        (None, true, true),
-        (None, true, false),
         (Some(FsyncLevel::Wal), true, false),
         (Some(FsyncLevel::Wal), false, true),
         (None, false, true),
@@ -2327,7 +2325,7 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
     for (ephemeral, waits) in [(true, true), (false, true), (true, false), (false, false)] {
         let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
         let offered = offering(&mgr, &plan, 1).await;
-        moves.push((offered, written, waits));
+        moves.push((offered, written, ephemeral, waits));
     }
     let receiving: Vec<_> =
         moves.iter().map(|(offered, ..)| mgr.spawn(receive_cell(offered.clone()))).collect();
@@ -2338,7 +2336,7 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
     };
     let cells = |of: &[bool]| {
         let named = moves.iter().filter(|(.., waits)| of.contains(waits));
-        named.map(|(_, written, _)| written.id().id).collect::<std::collections::BTreeSet<_>>()
+        named.map(|(_, written, ..)| written.id().id).collect::<std::collections::BTreeSet<_>>()
     };
     assert_eq!(here(&nodes[1]).await, cells(&[true, false]));
 
@@ -2346,7 +2344,7 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
     for call in receiving {
         call.abort();
     }
-    for (offered, _, waits) in &moves {
+    for (offered, _, _, waits) in &moves {
         if !waits {
             assert_eq!(abort_of(&mgr, offered.plan.as_ref().unwrap(), 1).await, Ok(()));
         }
@@ -2354,13 +2352,32 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
     node_local::start(nodes[1].id());
     nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
     nodes[1].spawn(async { drop(serving().await) }).await.unwrap();
-    // Past the target's sweeps of what hand-overs left.
+    // Past the target's sweeps of what hand-overs left: staged ephemeral copies from the pre-crash
+    // boot are swept immediately (they can never land on the new boot ID), while the persistent
+    // cell whose offer is still open waits.
     madsim::time::sleep(Duration::from_secs(100)).await;
-    assert_eq!(here(&nodes[1]).await, cells(&[true]));
+    let waiting_persistent: std::collections::BTreeSet<_> = moves
+        .iter()
+        .filter(|(_, _, ephemeral, waits)| !ephemeral && *waits)
+        .map(|(_, written, ..)| written.id().id)
+        .collect();
+    assert_eq!(here(&nodes[1]).await, waiting_persistent);
 
-    for (offered, written, waits) in moves {
+    for (offered, written, ephemeral, waits) in moves {
         let answer = received(&mgr, &offered, 2).await;
-        if waits {
+        if ephemeral {
+            // Restarted target minted a fresh boot ID and must refuse an ephemeral plan targeting
+            // its pre-crash boot ID.
+            let err = answer.unwrap_err();
+            assert!(
+                err.message().contains("moves its cell to another host"),
+                "restarted target accepted stale ephemeral boot ID: {err}"
+            );
+            if waits {
+                assert_eq!(abort_of(&mgr, offered.plan.as_ref().unwrap(), 1).await, Ok(()));
+            }
+            written.check(&nodes[0]).await;
+        } else if waits {
             answer.unwrap();
             written.check(&nodes[1]).await;
         } else {
@@ -2401,7 +2418,12 @@ async fn opens_the_copy_that_moved(disk_out: bool, restarts: bool) {
     let (mut nodes, roots) = hosts_keeping(2, &bucket, kept);
     let mgr = manager();
     let target = nodes[1].id();
-    let (older, written) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    // Ephemeral cells do not survive a target crash-restart (the target mints a fresh boot ID and
+    // sweeps staged copies from the dead prior boot on startup). When `disk_out` is true the disk
+    // holding the first staged copy is offline across the restart so it stays to be told apart
+    // once revived; otherwise use a persistent cell so the first staged copy stays across reboot.
+    let ephemeral = disk_out && !restarts;
+    let (older, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
     let id = written.id();
     let disks = match disk_out {
         true => vec![roots[1].join("disk0"), roots[1].join("disk1")],
@@ -2465,6 +2487,14 @@ async fn opens_the_copy_that_moved(disk_out: bool, restarts: bool) {
     writing.await.unwrap();
     let mut newer = older.clone();
     newer.secret[31] ^= 1;
+    if ephemeral {
+        // The target restarted above and now has a fresh boot ID.
+        newer.cells[0].target_incarnation = host_incarnation(&nodes[1]).await;
+    } else {
+        // The cell was reopened, committed to, and closed above, so offer it idle at its new epoch.
+        newer.cells[0].committed = 0;
+        newer.cells[0].writer_epoch = 0;
+    }
     arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
     let offered = offering(&mgr, &newer, 1).await;
     let err = received(&mgr, &offered, 2).await.unwrap_err();
@@ -3179,4 +3209,54 @@ async fn a_late_abort_on_the_target_after_shred_says_the_cell_left() {
     })
     .await
     .unwrap();
+}
+
+/// A restarted source whose boot sweep dropped the prior boot's `OFFERED` directory must still
+/// fence the live offer in the bucket when `AbortCellHandover` returns `Ok(())`, so a target held
+/// after staging cannot commit the move afterward.
+#[madsim::test]
+async fn a_restarted_source_abort_fences_a_staged_ephemeral_handover() {
+    use cladefs::{
+        Errno,
+        cladefsd::{control::errno, migration::TargetFault},
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let (plan, cell) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
+    let id = cell.id();
+    let source_before = plan.cells[0].source_incarnation;
+
+    // Hold the target after staging, right before `move_cell`.
+    arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
+    let offered = offering(&mgr, &plan, 1).await;
+    let receiving = mgr.spawn(receive_cell(offered));
+    held(&nodes[1], 1).await;
+
+    // Restart only the source on its existing disk (without decommissioning it) and wait for its
+    // boot sweep to remove the prior boot's `OFFERED` directory.
+    let source = nodes[0].id();
+    restart_host(source).await;
+    nodes[0] = madsim::runtime::Handle::current().get_node(source).unwrap();
+    nodes[0].spawn(async { drop(serving().await) }).await.unwrap();
+    assert_ne!(host_incarnation(&nodes[0]).await, source_before);
+    assert!(
+        dirs_of(source, id).is_empty(),
+        "restarted source boot sweep must remove dead prior-boot offered dir"
+    );
+
+    // Aborting on the restarted source must succeed and fence the offer in the bucket.
+    assert_eq!(abort_of(&mgr, &plan, 1).await, Ok(()));
+
+    // Releasing the target must now fail with ESTALE rather than committing the move.
+    arm(&nodes[1], None).await;
+    let err = receiving.await.unwrap().expect_err("aborted offer must not land on target");
+    assert_eq!(errno(&err), Some(Errno::ESTALE), "expected ESTALE after fenced abort, got: {err}");
+    let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+    assert_eq!(
+        head.ephemeral_owner,
+        Some(source_before),
+        "head must stay with source_before after fenced abort"
+    );
 }

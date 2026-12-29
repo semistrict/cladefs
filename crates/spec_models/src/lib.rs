@@ -18,6 +18,7 @@ pub mod dax_revocation;
 pub mod ephemeral;
 pub mod fdisk_reclaim;
 pub mod handover;
+pub mod host_lease;
 pub mod liveness;
 pub mod part_slabs;
 pub mod peer_wal;
@@ -37,6 +38,7 @@ pub const ALL_SPECS: &[&str] = &[
     "reader-pins",
     "ephemeral",
     "handover",
+    "host-lease",
     "vm-move",
     "bucket",
 ];
@@ -52,6 +54,7 @@ pub fn run_spec(name: &str, threads: usize) {
         "reader-pins" => reader_pins::run_all(threads),
         "ephemeral" => ephemeral::run_all(threads),
         "handover" => handover::run_all(threads),
+        "host-lease" => host_lease::run_all(threads),
         "vm-move" => vm_move::run_all(threads),
         "bucket" => bucket::run_all(threads),
         other => panic!("unknown spec {other:?}; expected one of {ALL_SPECS:?}"),

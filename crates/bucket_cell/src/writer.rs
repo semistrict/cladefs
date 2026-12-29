@@ -262,6 +262,10 @@ pub struct Writer<B: Bucket> {
     opened_at: u32,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
+    /// Per-process boot ID recorded in `Record::open_host` when this taking wrote layout >= 47
+    /// (`spec_models::host_lease`). `0` encodes `None`; may transition `0 -> boot_id` once if a
+    /// live storage-14 writer adopts `open_host` after observing the storage-15 ratchet.
+    open_host: std::sync::atomic::AtomicU64,
     /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
     /// submission and decremented only after `body`, `res`, and `grant` have all dropped), so
     /// uploader teardown can wait for detached blocking reads to drain before releasing
@@ -489,6 +493,7 @@ impl<B: Bucket> Writer<B> {
         let opened_at = bucket.ratchet().check_writable()?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let holder = held.head.holder;
+        let open_host = std::sync::atomic::AtomicU64::new(held.head.open_host.unwrap_or(0));
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
@@ -580,6 +585,7 @@ impl<B: Bucket> Writer<B> {
             recovered_freed,
             opened_at,
             holder,
+            open_host,
             blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
         if opens_later {
@@ -714,7 +720,92 @@ impl<B: Bucket> Writer<B> {
     /// Conditionally updates `Record::wal_peer` on `<C>head` to `wal_peer`
     /// (`docs/design/peer-wal.md`).
     pub async fn set_wal_peer(&self, wal_peer: Option<layout::WalPeer>) -> Result<bool, Error> {
-        self.swap_wal_peer_inner(None, wal_peer).await
+        self.swap_wal_peer_inner(None, wal_peer, false).await
+    }
+
+    /// Clean close helper for `Fsync::Wal`: clears both `Record::wal_peer` and `Record::open_host`
+    /// in a single conditional CAS on `<C>head` (zero extra PUTs beyond Peer WAL detach).
+    pub async fn detach_wal_and_clear_open_host(&self) -> Result<bool, Error> {
+        self.swap_wal_peer_inner(None, None, true).await
+    }
+
+    /// Expected `Record::open_host` value for `states::count_by` checks on this writer.
+    pub fn expected_open_host(&self) -> Option<u64> {
+        let v = self.open_host.load(std::sync::atomic::Ordering::Acquire);
+        (v != 0).then_some(v)
+    }
+
+    /// Stamps `Record::open_host = Some(boot_id)` onto a live persistent cell opened under
+    /// storage 14 once this host observes the bucket ratcheted to storage 15+ (review #2006 #7768).
+    /// Returns `Ok(true)` if upgraded, `Ok(false)` if already set, still < storage 15, or fenced.
+    pub async fn ensure_open_host(&self, boot_id: u64) -> Result<bool, Error> {
+        if boot_id == 0 || self.expected_open_host().is_some() {
+            return Ok(false);
+        }
+        let storage = self.bucket.ratchet().storage();
+        if layout::format_for_storage(storage).is_ok_and(|f| f < crate::host_lease::MIN_FORMAT) {
+            return Ok(false);
+        }
+        let mut held = self.held.lock().await;
+        if held.head.open_host.is_some() {
+            self.open_host
+                .store(held.head.open_host.unwrap_or(0), std::sync::atomic::Ordering::Release);
+            return Ok(false);
+        }
+        if self.inner().wal_uncertain {
+            self.reconcile_wal_if_uncertain(&mut held).await?;
+            if held.head.open_host.is_some() {
+                self.open_host
+                    .store(held.head.open_host.unwrap_or(0), std::sync::atomic::Ordering::Release);
+                return Ok(false);
+            }
+        }
+        let mut next = held.head.clone();
+        next.open_host = Some(boot_id);
+        match head::swap(&*self.bucket, self.cell, &held, next).await {
+            Ok(swapped) => {
+                let actual = swapped.head.open_host.unwrap_or(0);
+                *held = swapped;
+                self.open_host.store(actual, std::sync::atomic::Ordering::Release);
+                Ok(actual != 0)
+            }
+            Err(error @ (Error::Fenced | Error::Deleted)) => Err(self.stop(error)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Clean close helper for persistent cells: clears `Record::open_host = None` via conditional
+    /// CAS on `<C>head` (checking `held.version`, i.e., still owned by `(epoch, holder)`).
+    /// Returns `Ok(true)` if `open_host` is now confirmed `None` (already `None` or cleared by
+    /// this CAS), `Ok(false)` if fenced/deleted by another writer.
+    pub async fn clear_open_host(&self) -> Result<bool, Error> {
+        if self.expected_open_host().is_none() {
+            return Ok(true);
+        }
+        let mut held = self.held.lock().await;
+        if held.head.open_host.is_none() {
+            self.open_host.store(0, std::sync::atomic::Ordering::Release);
+            return Ok(true);
+        }
+        if self.inner().wal_uncertain {
+            self.reconcile_wal_if_uncertain(&mut held).await?;
+            if held.head.open_host.is_none() {
+                self.open_host.store(0, std::sync::atomic::Ordering::Release);
+                return Ok(true);
+            }
+        }
+        let mut next = held.head.clone();
+        next.open_host = None;
+        match head::swap(&*self.bucket, self.cell, &held, next).await {
+            Ok(swapped) => {
+                *held = swapped;
+                self.open_host.store(0, std::sync::atomic::Ordering::Release);
+                Ok(true)
+            }
+            // Already fenced by a newer opener or deleted: our open_host is no longer in `<C>head`.
+            Err(Error::Fenced | Error::Deleted) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Conditionally swaps `Record::wal_peer` from `expected` to `wal_peer` (used for zero-pause
@@ -725,13 +816,14 @@ impl<B: Bucket> Writer<B> {
         expected: Option<&layout::WalPeer>,
         wal_peer: Option<layout::WalPeer>,
     ) -> Result<bool, Error> {
-        self.swap_wal_peer_inner(Some(expected.cloned()), wal_peer).await
+        self.swap_wal_peer_inner(Some(expected.cloned()), wal_peer, false).await
     }
 
     async fn swap_wal_peer_inner(
         &self,
         expected: Option<Option<layout::WalPeer>>,
         wal_peer: Option<layout::WalPeer>,
+        clear_open_host: bool,
     ) -> Result<bool, Error> {
         if let Some(error) = &self.inner().stopped {
             return Err(error.clone());
@@ -739,7 +831,7 @@ impl<B: Bucket> Writer<B> {
         if let Some(peer) = &wal_peer {
             peer.check(self.epoch).map_err(Error::Corrupt)?;
         }
-        if expected.is_none() {
+        if expected.is_none() && !clear_open_host {
             let inner = self.inner();
             if !inner.wal_uncertain && inner.wal_peer == wal_peer {
                 return Ok(false);
@@ -757,12 +849,16 @@ impl<B: Bucket> Writer<B> {
         {
             return Ok(false);
         }
-        if !was_uncertain && held.head.wal_peer == wal_peer {
+        let needs_open_clear = clear_open_host && held.head.open_host.is_some();
+        if !was_uncertain && held.head.wal_peer == wal_peer && !needs_open_clear {
             self.inner().wal_peer = wal_peer;
             return Ok(false);
         }
         let mut next = held.head.clone();
         next.wal_peer = wal_peer.clone();
+        if clear_open_host {
+            next.open_host = None;
+        }
         struct UncertainGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             armed: bool,
@@ -780,6 +876,9 @@ impl<B: Bucket> Writer<B> {
         match swapped {
             Ok(swapped) => {
                 *held = swapped;
+                if clear_open_host {
+                    self.open_host.store(0, std::sync::atomic::Ordering::Release);
+                }
                 let mut inner = self.inner();
                 inner.wal_peer = wal_peer;
                 inner.wal_uncertain = false;
@@ -1156,7 +1255,13 @@ impl<B: Bucket> Writer<B> {
                 self.record_uncounted_pub(&prepared);
                 let written = async {
                     states::create(&*self.bucket, self.cell, &state).await?;
-                    states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
+                    states::count_by(
+                        &*self.bucket,
+                        self.cell,
+                        (self.epoch, self.holder),
+                        self.expected_open_host(),
+                    )
+                    .await
                 };
                 if let Err(error) = written.await {
                     return Err(self.stop(error));
@@ -1190,7 +1295,13 @@ impl<B: Bucket> Writer<B> {
             drop(_in_flight);
             drop(held);
         }
-        if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
+        if let Err(error) = states::count_by(
+            &*self.bucket,
+            self.cell,
+            (self.epoch, self.holder),
+            self.expected_open_host(),
+        )
+        .await
         {
             return Err(self.stop(error));
         }
@@ -1351,7 +1462,13 @@ impl<B: Bucket> Writer<B> {
         self.record_uncounted_pub(&prepared);
         let written = async {
             states::create(&*self.bucket, self.cell, &state).await?;
-            states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
+            states::count_by(
+                &*self.bucket,
+                self.cell,
+                (self.epoch, self.holder),
+                self.expected_open_host(),
+            )
+            .await
         };
         if let Err(error) = written.await {
             return Err(self.stop(error));
@@ -1389,10 +1506,11 @@ impl<B: Bucket> Writer<B> {
             }
             let base_head = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
             let mut next = base_head.clone();
-            // `Record::wal_peer` is owned by the head record (`held.head`), never by `EpochState`;
-            // always carry it so a concurrent `set_wal_peer` is never reverted by an uncounted
-            // state publication retry.
+            // `Record::wal_peer` and `Record::open_host` are owned by the head record
+            // (`held.head`), never by `EpochState`; always carry them so a concurrent head swap is
+            // never reverted by an uncounted state publication retry.
             next.wal_peer = held.head.wal_peer.clone();
+            next.open_host = held.head.open_host;
             let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
             let prior_named: BTreeSet<u64> =
                 inner.uncounted_pub.as_ref().map(|p| p.named.clone()).unwrap_or_default();

@@ -363,8 +363,8 @@ async fn retire_unmade(
         }
     }
     if ephemeral {
-        let here = cladefs_core::host_cell::on_host(&daemon.host, path);
-        let ending = bucket_cell::lifecycle::delete_ephemeral(bucket, cell, here, holder);
+        let copy = cladefs_core::copies::at(path);
+        let ending = bucket_cell::lifecycle::delete_unmade_ephemeral(bucket, cell, copy, holder);
         if retired(ending.await)? {
             return Ok(());
         }

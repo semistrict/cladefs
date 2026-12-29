@@ -82,7 +82,7 @@ pub struct Target {
 
 /// `head`, given to `target`.
 fn moved(head: &Head, target: Target) -> Result<Head, Error> {
-    let next = Head { copy: Some(target.copy), ..head.clone() };
+    let next = Head { copy: Some(target.copy), open_host: None, ..head.clone() };
     Ok(match head.ephemeral_owner {
         Some(_) => Head { ephemeral_owner: Some(target.holder), ..next },
         // Its backup peer kept (`preserve_peer_on_take`), until the target uploads what it holds.

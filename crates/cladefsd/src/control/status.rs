@@ -220,7 +220,8 @@ pub(super) fn stat_response(state: cells::CellState) -> StatCellResponse {
         bucket_cell::layout::Fsync::Wal => FsyncLevel::Wal as i32,
         _ => FsyncLevel::Ordered as i32,
     };
-    let wal_id = wal.map(bucket_cell::layout::format_wal_uuid).unwrap_or_default();
+    let wal_id =
+        wal.map(|id| bucket_cell::layout::format_wal_uuid(id.to_wire_uuid())).unwrap_or_default();
     StatCellResponse {
         tenant: state.cell.tenant,
         cell: state.cell.id,

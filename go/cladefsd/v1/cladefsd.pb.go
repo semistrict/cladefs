@@ -4891,14 +4891,16 @@ type GetStatsResponse struct {
 	Gauges map[string]uint64 `protobuf:"bytes,4,rep,name=gauges,proto3" json:"gauges,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	// Its VM processes that opened a cell, in the order they connected.
 	Vms []*VmStats `protobuf:"bytes,5,rep,name=vms,proto3" json:"vms,omitempty"`
-	// The incarnation of its ephemeral cells' directory ([disk].ephemeral_journal), which their
-	// references name and DecommissionHost takes (board 8521): 0 if it keeps none.
+	// The boot ID of its ephemeral cells' host ([disk].ephemeral_journal), which their references
+	// name and DecommissionHost takes (board 8521): 0 if it keeps none.
 	Incarnation uint64 `protobuf:"varint,6,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	// This daemon's Peer WAL incarnation, a hyphenated RFC 9562 UUIDv7 made anew at each start, or
-	// empty if it has no Peer WAL.
+	// This daemon's Peer WAL boot ID (base32), or empty if it has no Peer WAL.
 	WalId string `protobuf:"bytes,7,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
 	// `wal_id` alone, or nothing if it is empty.
-	WalIds        []string `protobuf:"bytes,8,rep,name=wal_ids,json=walIds,proto3" json:"wal_ids,omitempty"`
+	WalIds []string `protobuf:"bytes,8,rep,name=wal_ids,json=walIds,proto3" json:"wal_ids,omitempty"`
+	// This daemon's unified odd non-zero per-boot ID shared across host leases, Peer WAL, and
+	// ephemeral cells.
+	BootId        uint64 `protobuf:"varint,9,opt,name=boot_id,json=bootId,proto3" json:"boot_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4987,6 +4989,13 @@ func (x *GetStatsResponse) GetWalIds() []string {
 		return x.WalIds
 	}
 	return nil
+}
+
+func (x *GetStatsResponse) GetBootId() uint64 {
+	if x != nil {
+		return x.BootId
+	}
+	return 0
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.
@@ -9154,7 +9163,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\await_ms\x18\x01 \x01(\rR\x06waitMs\x120\n" +
 	"\x14leave_out_histograms\x18\x02 \x01(\bR\x12leaveOutHistograms\x12(\n" +
 	"\x10leave_out_guests\x18\x03 \x01(\bR\x0eleaveOutGuests\x12\"\n" +
-	"\rleave_out_vms\x18\x04 \x01(\bR\vleaveOutVms\"\xe2\x03\n" +
+	"\rleave_out_vms\x18\x04 \x01(\bR\vleaveOutVms\"\xfb\x03\n" +
 	"\x10GetStatsResponse\x12\"\n" +
 	"\rtaken_unix_ns\x18\x01 \x01(\x04R\vtakenUnixNs\x12\x14\n" +
 	"\x05build\x18\x02 \x01(\tR\x05build\x12O\n" +
@@ -9163,7 +9172,8 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x03vms\x18\x05 \x03(\v2\x1c.cladefs.cladefsd.v1.VmStatsR\x03vms\x12 \n" +
 	"\vincarnation\x18\x06 \x01(\x04R\vincarnation\x12\x15\n" +
 	"\x06wal_id\x18\a \x01(\tR\x05walId\x12\x17\n" +
-	"\awal_ids\x18\b \x03(\tR\x06walIds\x1a;\n" +
+	"\awal_ids\x18\b \x03(\tR\x06walIds\x12\x17\n" +
+	"\aboot_id\x18\t \x01(\x04R\x06bootId\x1a;\n" +
 	"\rCountersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1a9\n" +

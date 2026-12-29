@@ -21,6 +21,32 @@ export CLADEFS_MASTER_KEY="${CLADEFS_MASTER_KEY:-0102030405060708090a0b0c0d0e0f1
 
 mkdir -p /tmp/s3-logs /data/s3
 LOG_FILE="/tmp/s3-logs/cladefs-falsim-s3.log"
+
+# When BUCKET_STORAGE=14 is requested on a fresh primary bucket, bootstrap storage-14 metadata and
+# layout-46 identity/registry over loopback BEFORE exposing 0.0.0.0:9000 so racing hosts cannot
+# auto-format the empty bucket at storage 15 first. Fail hard if seeding or formatting fails so
+# `.v14-seeded` is never written unless the bucket is confirmed at storage 14.
+if [ "${BUCKET_ROLE:-primary}" = "primary" ] && [ "${BUCKET_STORAGE:-}" = "14" ] && [ ! -f /data/s3/.v14-seeded ]; then
+    [ -x /bin/cladefs-chaos-client ] || { echo "BUCKET_V14_FATAL: /bin/cladefs-chaos-client missing" >&2; exit 1; }
+    /bin/cladefs-falsim-s3 --listen "127.0.0.1:${BUCKET_PORT}" --data-dir /data/s3 --bucket "$BUCKET_NAME" > /tmp/s3-logs/init-s3.log 2>&1 < /dev/null &
+    INIT_S3_PID=$!
+    trap 'kill "$INIT_S3_PID" 2>/dev/null || true' EXIT
+    /bin/cladefs-falsim-driver s3-init \
+        "127.0.0.1:${BUCKET_PORT}" \
+        "$BUCKET_NAME" \
+        "$AWS_ACCESS_KEY_ID" \
+        "$AWS_SECRET_ACCESS_KEY" \
+        "$AWS_REGION"
+    SEED_OUT=$(AWS_ENDPOINT="http://127.0.0.1:${BUCKET_PORT}" /bin/cladefs-chaos-client seed-storage14 "s3://${BUCKET_NAME}" 2>&1)
+    echo "BUCKET_SEEDED_V14=$SEED_OUT"
+    FMT_OUT=$(AWS_ENDPOINT="http://127.0.0.1:${BUCKET_PORT}" /bin/cladefsctl format-bucket "s3://${BUCKET_NAME}" --endpoint "http://${BUCKET_IP}:${BUCKET_PORT}" 2>&1)
+    echo "BUCKET_FORMATTED_V14=$FMT_OUT"
+    kill "$INIT_S3_PID" 2>/dev/null || true
+    wait "$INIT_S3_PID" 2>/dev/null || true
+    trap - EXIT
+    touch /data/s3/.v14-seeded
+    sync
+fi
 set -- --listen "0.0.0.0:${BUCKET_PORT}" --data-dir /data/s3 --bucket "$BUCKET_NAME"
 for EXTRA in ${EXTRA_BUCKETS:-}; do
     set -- "$@" --bucket "$EXTRA"

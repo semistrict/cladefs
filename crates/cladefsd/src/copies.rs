@@ -54,7 +54,11 @@ pub(crate) async fn naming(
     let bucket = daemon_bucket_on(d)?;
     let head = cladefs_core::caller::until_gone(head_of(&bucket, cell)).await;
     let live = |head: &Head| !head.deleted() && !head.shredded && head.forking().is_none();
-    let here = |head: &Head| head.copy == Some(copies::at(path));
+    let here_id = d.boot_id();
+    let here = |head: &Head| {
+        head.copy == Some(copies::at(path))
+            && head.ephemeral_owner.is_none_or(|owner| owner == here_id)
+    };
     Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|head| live(head) && here(head)))
 }
 
@@ -64,7 +68,11 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
     let pool = pool(d)?;
     let head = head_of(&*daemon_bucket_on(d)?, cell).await?;
     let Some(head) = head.filter(|head| !head.deleted()) else { return Ok(None) };
-    let named = |copy: &CellCopy| Some(copies::at(&copy.path)) == head.copy;
+    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
+    let named = |copy: &CellCopy| {
+        Some(copies::at(&copy.path)) == head.copy
+            && head.ephemeral_owner.is_none_or(|owner| owner == here)
+    };
     let (copies, whole) = pool.look(cell);
     match copies.into_iter().find(named) {
         Some(CellCopy { path, state }) => {
@@ -81,7 +89,6 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
             Ok(Some(path))
         }
         None => {
-            let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
             // It may be on a disk of this host's that is offline.
             match whole || head.ephemeral_owner.is_some_and(|owner| owner != here) {
                 true => Ok(None),
@@ -188,16 +195,22 @@ fn winner(said: &Said, head: Option<&Head>) -> Option<u64> {
     }
 }
 
-/// What becomes of the directory of `copy`, whose markers say `said`, by its cell's `head`, and
-/// whether the host of its [`winner`] was decommissioned (`spec_models::handover`'s `sweepable`).
-fn fate(copy: u64, said: &Said, head: Option<&Head>, winner_dead: bool) -> Fate {
+/// What becomes of the directory of `copy` on host boot `here`, whose markers say `said`, by its
+/// cell's `head`, and whether the host of its [`winner`] was decommissioned
+/// (`spec_models::handover`'s `sweepable`).
+fn fate(copy: u64, here: u64, said: &Said, head: Option<&Head>, winner_dead: bool) -> Fate {
     let live = head.filter(|head| !head.deleted());
-    if live.is_some_and(|head| head.copy == Some(copy)) {
+    if live.is_some_and(|head| {
+        head.copy == Some(copy) && head.ephemeral_owner.is_none_or(|owner| owner == here)
+    }) {
         return Fate::Cell;
     }
-    // None was sent while the target still copied it.
-    if let (Some(swaps), Some(head)) = (said.staged.as_ref().and_then(|staged| staged.swaps), live)
-        && head.swaps <= swaps
+    // None was sent while the target still copied it — unless it was an ephemeral move targeted at
+    // a prior boot ID of this host (`staged.target != 0 && staged.target != here`), which can never
+    // land on this boot.
+    if let (Some(staged), Some(head)) = (&said.staged, live)
+        && staged.swaps.is_some_and(|swaps| head.swaps <= swaps)
+        && (staged.target == 0 || staged.target == here)
     {
         return Fate::Wait;
     }
@@ -256,7 +269,7 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
         }
         None => false,
     };
-    match fate(copies::at(path), &said, head, dead) {
+    match fate(copies::at(path), d.boot_id(), &said, head, dead) {
         Fate::Cell => match (&said.offered, head) {
             (None, _) => unmark(d, pool, cell, path, STAGED).await,
             // Its offer ended, and the cell is here still: open to all again.
@@ -416,8 +429,8 @@ mod tests {
         }
     }
 
-    fn said(swaps: Option<u64>) -> HandOver {
-        HandOver { plan: [1; 32], swaps, target: 5, digest: [2; 32] }
+    fn said(swaps: Option<u64>, target: u64) -> HandOver {
+        HandOver { plan: [1; 32], swaps, target, digest: [2; 32] }
     }
 
     fn edge() -> impl Strategy<Value = u64> {
@@ -428,7 +441,7 @@ mod tests {
         /// A directory goes only if no head names it, nor ever will, and nobody may need it.
         #[test]
         fn a_directory_goes_only_once_nobody_needs_it(
-            named: bool, ephemeral: bool, dead: bool,
+            named: bool, ephemeral: bool, same_boot: bool, dead: bool,
             deleted in proptest::bool::weighted(0.2), gone in proptest::bool::weighted(0.2),
             swaps in edge(),
             offered in proptest::option::of(edge()),
@@ -438,20 +451,30 @@ mod tests {
             // The very record that the copy was offered from: its move may land yet.
             let staged = if unmoved { staged.map(|at| at.map(|_| swaps)) } else { staged };
             let copy = if named { COPY } else { OTHER };
-            let found = head(copy, ephemeral.then_some(3), swaps, deleted);
+            let here = 3u64;
+            let owner = if same_boot { here } else { 5 };
+            let found = head(copy, ephemeral.then_some(owner), swaps, deleted);
             let found = (!gone).then_some(&found);
+            let target = if ephemeral { owner } else { 0 };
             let said = Said {
-                offered: offered.map(|swaps| said(Some(swaps))),
-                staged: staged.map(said),
+                offered: offered.map(|swaps| said(Some(swaps), 5)),
+                staged: staged.map(|s| said(s, target)),
             };
             let live = !gone && !deleted;
-            let fate = fate(COPY, &said, found, dead);
-            prop_assert_eq!(fate == Fate::Cell, live && named);
+            let live_here = live && named && (!ephemeral || same_boot);
+            let fate = fate(COPY, here, &said, found, dead);
+            prop_assert_eq!(fate == Fate::Cell, live_here);
             if fate == Fate::Gone {
-                prop_assert!(!(live && named));
+                prop_assert!(!live_here);
                 prop_assert!(!(dead && offered.is_some()));
-                // A move of its plan can't land any more.
-                prop_assert!(!live || staged.flatten().is_none_or(|staged| swaps > staged));
+                // A move of its plan can't land any more (either swaps advanced or its target boot
+                // ID is gone).
+                let dead_target = ephemeral && !same_boot;
+                prop_assert!(
+                    !live
+                        || dead_target
+                        || staged.flatten().is_none_or(|staged| swaps > staged)
+                );
                 prop_assert!(!live || ephemeral || (offered.is_none() && staged.is_some()));
             }
         }
@@ -459,7 +482,7 @@ mod tests {
 
     #[test]
     fn the_winner_is_whom_the_head_names_or_else_the_target() {
-        let offered = Said { offered: Some(said(Some(4))), staged: None };
+        let offered = Said { offered: Some(said(Some(4), 5)), staged: None };
         assert_eq!(winner(&offered, Some(&head(OTHER, Some(3), 5, false))), Some(3));
         assert_eq!(winner(&offered, Some(&head(OTHER, None, 5, false))), None);
         assert_eq!(winner(&offered, Some(&head(OTHER, Some(3), 5, true))), Some(5));

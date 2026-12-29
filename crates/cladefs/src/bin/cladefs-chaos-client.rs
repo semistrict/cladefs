@@ -87,6 +87,7 @@ mod linux_main {
             "agent" => run_agent(&rest),
             "orchestrate" => run_orchestrate(&rest),
             "vm-session" => run_vm_session(&rest),
+            "seed-storage14" => run_seed_storage14(&rest),
             "--help" | "-h" | "help" => {
                 println!("{}", usage());
                 Ok(())
@@ -98,7 +99,50 @@ mod linux_main {
     fn usage() -> &'static str {
         "usage:\n  \
          cladefs-chaos-client agent [--listen ADDR] [--control PATH] [--vms PATH] [--data-root PATH]\n  \
-         cladefs-chaos-client orchestrate <host_addr_1> <host_addr_2> [--suite concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|mixed] [--workers N] [--budget-ms MS] [--model-out PATH]"
+         cladefs-chaos-client orchestrate <host_addr_1> <host_addr_2> [--suite concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|online_sweep|mixed] [--workers N] [--budget-ms MS] [--model-out PATH]\n  \
+         cladefs-chaos-client seed-storage14 <bucket_url>"
+    }
+
+    /// Seeds `metadata.json` at `OLDEST_WRITABLE_STORAGE` (storage 14) on an empty bucket so a
+    /// subsequent `cladefsctl format-bucket` formats the bucket at storage 14 / layout 46 for
+    /// online ratchet + `sweep-storage` Falsim exploration.
+    fn run_seed_storage14(args: &[String]) -> Result<()> {
+        let url = args
+            .first()
+            .filter(|_| args.len() == 1)
+            .ok_or_else(|| anyhow!("usage: cladefs-chaos-client seed-storage14 <bucket_url>"))?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("building seed-storage14 runtime")?;
+        rt.block_on(async move {
+            let bucket = cladefs_core::host_cell::bucket(url)
+                .with_context(|| format!("opening bucket {url}"))?;
+            let bytes =
+                bucket_cell::metadata::Metadata::at(formats::gates::OLDEST_WRITABLE_STORAGE)
+                    .encode()
+                    .context("encoding storage-14 metadata")?;
+            match bucket_cell::bucket::create(&*bucket, bucket_cell::layout::METADATA, bytes)
+                .await
+                .with_context(|| format!("creating {} in {url}", bucket_cell::layout::METADATA))?
+            {
+                bucket_cell::bucket::Created::Created(_) => {
+                    println!("seeded storage {} at {url}", formats::gates::OLDEST_WRITABLE_STORAGE);
+                }
+                bucket_cell::bucket::Created::Exists(obj) => {
+                    let meta = bucket_cell::metadata::Metadata::decode(&obj.bytes)
+                        .context("decoding existing metadata.json during storage-14 bootstrap")?;
+                    ensure!(
+                        meta.storage == formats::gates::OLDEST_WRITABLE_STORAGE,
+                        "existing metadata.json at {url} is already at storage {} (expected {})",
+                        meta.storage,
+                        formats::gates::OLDEST_WRITABLE_STORAGE
+                    );
+                    println!("metadata.json already seeded at storage {} in {url}", meta.storage);
+                }
+            }
+            Ok(())
+        })
     }
 
     // =========================================================================
@@ -5408,6 +5452,7 @@ mod linux_main {
         MultiVmDensity,
         FullChaos,
         PressureReclaimGc,
+        OnlineSweep,
     }
 
     impl Suite {
@@ -5419,8 +5464,9 @@ mod linux_main {
                 "multi_vm_density" => Self::MultiVmDensity,
                 "full_chaos" | "mixed" => Self::FullChaos,
                 "pressure_reclaim_gc" => Self::PressureReclaimGc,
+                "online_sweep" => Self::OnlineSweep,
                 other => bail!(
-                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|mixed)"
+                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|online_sweep|mixed)"
                 ),
             };
             Ok((suite, s.to_owned()))
@@ -5661,6 +5707,9 @@ mod linux_main {
                     CellMode::Fdisk,
                     CellMode::Fdisk,
                 ],
+                Suite::OnlineSweep => {
+                    vec![CellMode::Extent, CellMode::Extent, CellMode::Extent, CellMode::Fdisk]
+                }
                 Suite::ConcurrentControl | Suite::SamePathCrash => {
                     vec![CellMode::Extent, CellMode::Extent, CellMode::Extent]
                 }
@@ -5894,6 +5943,19 @@ mod linux_main {
         // Short pause so Falsim warm_ms snapshot lands cleanly before per-branch urandom seeding.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
+        // 2. Seed initial shared working set (cell-0, cell-1, cell-2) so all workers collide
+        // immediately, BEFORE starting the concurrent chaos budget timer so seeding cannot eat
+        // into the worker window (review #2036 #7958).
+        seed_initial_cells(&tmp_ctx, &mut boot_clients, ready).await;
+        if tmp_ctx.cfg.suite == Suite::OnlineSweep {
+            seed_online_sweep_v14_state(&tmp_ctx, &mut boot_clients, ready).await;
+        }
+        if tmp_ctx.fatal_flag.load(Ordering::Acquire) {
+            let msg =
+                tmp_ctx.fatal_msg.lock().await.clone().unwrap_or_else(|| "fatal seed error".into());
+            bail!("{msg}");
+        }
+
         let budget_ms = tmp_ctx.cfg.budget_ms;
         let ctx = Arc::new(OrchestrateCtx {
             cfg: OrchestrateConfig {
@@ -5916,20 +5978,18 @@ mod linux_main {
             deadline: Instant::now() + Duration::from_millis(budget_ms),
         });
 
-        // 2. Seed initial shared working set (cell-0, cell-1, cell-2) so all workers collide immediately.
-        seed_initial_cells(&ctx, &mut boot_clients, ready).await;
-        if ctx.fatal_flag.load(Ordering::Acquire) {
-            let msg =
-                ctx.fatal_msg.lock().await.clone().unwrap_or_else(|| "fatal seed error".into());
-            bail!("{msg}");
-        }
-
         // 3. Spawn `--workers` concurrent async worker tasks hammering the shared working set!
-        let mut handles = Vec::with_capacity(ctx.cfg.workers);
+        let mut handles = Vec::with_capacity(ctx.cfg.workers + 1);
         for worker_id in 0..ctx.cfg.workers {
             let w_ctx = Arc::clone(&ctx);
             handles.push(tokio::spawn(async move {
                 worker_loop(w_ctx, worker_id).await;
+            }));
+        }
+        if ctx.cfg.suite == Suite::OnlineSweep {
+            let s_ctx = Arc::clone(&ctx);
+            handles.push(tokio::spawn(async move {
+                online_sweep_loop(s_ctx).await;
             }));
         }
         for h in handles {
@@ -5946,6 +6006,9 @@ mod linux_main {
 
         // 4. Final quiescent health + integrity verification pass on all live shared cells.
         final_verification_pass(&ctx, &mut boot_clients).await;
+        if ctx.cfg.suite == Suite::OnlineSweep && !ctx.fatal_flag.load(Ordering::Acquire) {
+            finish_online_sweep_and_reverify(&ctx, &mut boot_clients).await;
+        }
         if ctx.fatal_flag.load(Ordering::Acquire) {
             let msg = ctx
                 .fatal_msg
@@ -6077,6 +6140,9 @@ mod linux_main {
                 }
                 Suite::PressureReclaimGc => {
                     step_pressure_reclaim_gc(&ctx, &mut clients, &mut rng).await;
+                }
+                Suite::OnlineSweep => {
+                    step_online_sweep(&ctx, &mut clients, &mut rng).await;
                 }
             }
             ctx.probes.inc_ops();
@@ -7764,6 +7830,816 @@ mod linux_main {
             .await;
         } else {
             do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+        }
+    }
+
+    // =========================================================================
+    // Online storage 14 -> 15 ratchet + challenger-writes host-lease sweep suite
+    // =========================================================================
+
+    const ONLINE_SWEEP_BUCKET_URL: &str = "s3://cladefs";
+
+    /// Populates real storage-14 / layout-46 cells before the online ratchet fires:
+    /// - slot 0: written, versioned, forked into a live persistent child (slot 4, kept open on the
+    ///   peer host), then slot 0 is cleanly closed (`drop_local: true`) so it becomes a closed
+    ///   layout-46 fork ancestor of an open child (`sweep_online_skip_ancestor`).
+    /// - slot 1: written and kept actively open across the ratchet (`#7816` ratchet settle +
+    ///   host-lease pong + `sweep_online_skip_open`).
+    /// - slot 2: written and cleanly closed (`drop_local: true`) so `open_host == None` and the
+    ///   online sweeper converts it immediately once `ratchet_settle` elapses.
+    /// - slot 3 (`Fdisk`): written once so an F_DISK layout-46 cell is also in play.
+    async fn seed_online_sweep_v14_state(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        ready: [bool; 2],
+    ) {
+        let initial_meta = tokio::task::spawn_blocking(|| {
+            cladefs::bucket::bucket_formats(ONLINE_SWEEP_BUCKET_URL)
+        })
+        .await;
+        if let Ok(Ok(Some(meta))) = initial_meta {
+            if meta.storage == formats::gates::OLDEST_WRITABLE_STORAGE {
+                bucket_cell::buggify::probe("online_sweep_started_v14");
+            } else {
+                ctx.record_fatal(
+                    "online_sweep_not_v14",
+                    format!(
+                        "expected bucket at storage {} before ratchet, found storage {} ({:?})",
+                        formats::gates::OLDEST_WRITABLE_STORAGE,
+                        meta.storage,
+                        meta.storage_versions
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+        let mut rng = ChaosRng::from_urandom(0x5eed_0014_57ee_b001);
+        let slots: Vec<TrackedCell> = {
+            let m = ctx.model.lock().await;
+            m.cells.clone()
+        };
+
+        // Slot 0: write uploaded extents, make a version, fork persistent child (kept open),
+        // then cleanly close/drop parent slot 0.
+        if let Some(parent) = slots.first()
+            && let Some((tenant, cell)) = parent.cladefs_id
+        {
+            do_commit_extents(ctx, clients, &mut rng, 0, true).await;
+            if let Some(vresp) = clients
+                .call(
+                    ctx,
+                    parent.owner_host_idx,
+                    &json!({ "op": "MakeVersion", "tenant": tenant, "cell": cell, "keep_last": 6 }),
+                    Duration::from_secs(2),
+                )
+                .await
+                && vresp.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                let ver = req_u64(&vresp, "version", 0);
+                if ver != 0 {
+                    // Best-effort sync so peer host sees the version under storage 14.
+                    let _ = clients
+                        .call(
+                            ctx,
+                            parent.owner_host_idx,
+                            &json!({ "op": "SyncCell", "tenant": tenant, "cell": cell }),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                    let child_host = if ready[1 - parent.owner_host_idx] {
+                        1 - parent.owner_host_idx
+                    } else {
+                        parent.owner_host_idx
+                    };
+                    if let Some(fresp) = clients
+                        .call(
+                            ctx,
+                            child_host,
+                            &json!({
+                                "op": "ForkCell",
+                                "tenant": tenant,
+                                "cell": cell,
+                                "version": ver,
+                                "ephemeral": false,
+                            }),
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        && fresp.get("ok").and_then(Value::as_bool) == Some(true)
+                    {
+                        let f_tenant = req_u64(&fresp, "tenant", 0);
+                        let f_cell = req_u64(&fresp, "cell", 0);
+                        if f_cell != 0 {
+                            let child_idx = {
+                                let mut m = ctx.model.lock().await;
+                                let tok = m.alloc_token();
+                                let idx = m.cells.len();
+                                let bucket = m.host_buckets[child_host].clone();
+                                m.cells.push(TrackedCell {
+                                    logical_id: format!("cell-fork-{idx}"),
+                                    cladefs_id: Some((f_tenant, f_cell)),
+                                    kind: "disk".to_owned(),
+                                    mode: CellMode::Extent,
+                                    deleted: false,
+                                    expected_min_size: DEFAULT_CELL_CAPACITY,
+                                    expected_min_commits: 0,
+                                    pending_ordered_commits: 0,
+                                    bucket,
+                                    owner_host_idx: child_host,
+                                    owner_gen: 1,
+                                    token: tok,
+                                    versions: Vec::new(),
+                                    last_fdisk_seed: 0,
+                                    last_fdisk_discard_page: 1,
+                                    last_fdisk_tail: None,
+                                    fdisk_lock: Arc::new(tokio::sync::Mutex::new(())),
+                                });
+                                idx
+                            };
+                            // Write to forked child and keep it open across the ratchet!
+                            if let Some(cresp) = clients
+                                .call(
+                                    ctx,
+                                    child_host,
+                                    &json!({
+                                        "op": "CommitExtents",
+                                        "tenant": f_tenant,
+                                        "cell": f_cell,
+                                        "count": 2,
+                                        "blocks": 2,
+                                        "seed": rng.next_u64().max(1),
+                                        "uploaded": true,
+                                        "keep_open": true,
+                                    }),
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                && cresp.get("ok").and_then(Value::as_bool) == Some(true)
+                            {
+                                let commits = req_u64(&cresp, "commits", 0);
+                                ctx.probes.add_commits(2);
+                                let mut m = ctx.model.lock().await;
+                                if let Some(c) = m.cells.get_mut(child_idx) {
+                                    c.expected_min_commits = c.expected_min_commits.max(commits);
+                                    c.pending_ordered_commits =
+                                        c.pending_ordered_commits.max(commits);
+                                }
+                            }
+                        }
+                    }
+                    // Cleanly close & drop parent slot 0 so it sits closed with an open child.
+                    let _ = clients
+                        .call(
+                            ctx,
+                            parent.owner_host_idx,
+                            &json!({
+                                "op": "CloseCell",
+                                "tenant": tenant,
+                                "cell": cell,
+                                "drop_local": true,
+                            }),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        // Slot 1: write uploaded extents and keep it actively open across the ratchet.
+        if let Some(open_slot) = slots.get(1)
+            && let Some((tenant, cell)) = open_slot.cladefs_id
+        {
+            if let Some(cresp) = clients
+                .call(
+                    ctx,
+                    open_slot.owner_host_idx,
+                    &json!({
+                        "op": "CommitExtents",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "count": 2,
+                        "blocks": 2,
+                        "seed": rng.next_u64().max(1),
+                        "uploaded": true,
+                        "keep_open": true,
+                    }),
+                    Duration::from_secs(3),
+                )
+                .await
+                && cresp.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                let commits = req_u64(&cresp, "commits", 0);
+                ctx.probes.add_commits(2);
+                let mut m = ctx.model.lock().await;
+                if let Some(c) = m.cells.get_mut(1) {
+                    c.expected_min_commits = c.expected_min_commits.max(commits);
+                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
+                }
+            }
+        }
+
+        // Slot 2: write uploaded extents and cleanly drop it (`open_host == None`).
+        if let Some(closed_slot) = slots.get(2)
+            && let Some((tenant, cell)) = closed_slot.cladefs_id
+        {
+            do_commit_extents(ctx, clients, &mut rng, 2, true).await;
+            // Cleanly release slot 2 so the online sweeper sees a closed layout-46 cell.
+            let _ = clients
+                .call(
+                    ctx,
+                    closed_slot.owner_host_idx,
+                    &json!({
+                        "op": "CloseCell",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "drop_local": true,
+                    }),
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
+
+        // Slot 3 (Fdisk): seed a storage-14 F_DISK write.
+        if slots.len() > 3 {
+            do_block_discard_resize(ctx, clients, &mut rng, 3).await;
+        }
+    }
+
+    async fn run_one_online_sweep(
+        ctx: &OrchestrateCtx,
+        options: bucket_cell::upgrade::Options,
+        label: &str,
+    ) -> Option<bucket_cell::upgrade::Report> {
+        let joined = tokio::task::spawn_blocking(move || {
+            cladefs::bucket::sweep_storage(ONLINE_SWEEP_BUCKET_URL, options)
+        })
+        .await;
+        let res = match joined {
+            Ok(res) => res,
+            Err(err) => {
+                ctx.record_fatal(
+                    "online_sweep_panic",
+                    format!("{label}: sweep task panicked: {err}"),
+                )
+                .await;
+                return None;
+            }
+        };
+        match res {
+            Ok(report) => {
+                if !report.blocked.is_empty() {
+                    ctx.record_fatal(
+                        "online_sweep_blocked",
+                        format!(
+                            "{label}: online sweep reported blocked objects: {:?}",
+                            report.blocked
+                        ),
+                    )
+                    .await;
+                    return None;
+                }
+                if report.done {
+                    let meta = tokio::task::spawn_blocking(|| {
+                        cladefs::bucket::bucket_formats(ONLINE_SWEEP_BUCKET_URL)
+                    })
+                    .await;
+                    match meta {
+                        Ok(Ok(Some(meta))) => {
+                            let expected: std::collections::BTreeSet<u32> =
+                                [formats::gates::CURRENT_STORAGE].into();
+                            if meta.storage != formats::gates::CURRENT_STORAGE
+                                || meta.storage_versions != expected
+                            {
+                                ctx.record_fatal(
+                                    "online_sweep_bad_metadata",
+                                    format!(
+                                        "{label}: report.done=true but metadata is storage={} storage_versions={:?}",
+                                        meta.storage, meta.storage_versions
+                                    ),
+                                )
+                                .await;
+                                return None;
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            ctx.record_fatal(
+                                "online_sweep_bad_metadata",
+                                format!("{label}: report.done=true but metadata.json is missing"),
+                            )
+                            .await;
+                            return None;
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format!("{err:#}");
+                            if msg.contains("metadata.json:")
+                                || msg.contains("no bucket of cladefs's")
+                                || is_fatal_message(&msg)
+                            {
+                                ctx.record_fatal(
+                                    "online_sweep_bad_metadata",
+                                    format!("{label}: metadata read failed after done: {msg}"),
+                                )
+                                .await;
+                            }
+                            // Never accept `done = true` without a confirmed metadata reread
+                            // (review #2037 #7963).
+                            return None;
+                        }
+                        Err(err) => {
+                            ctx.record_fatal(
+                                "online_sweep_panic",
+                                format!("{label}: metadata check task panicked: {err}"),
+                            )
+                            .await;
+                            return None;
+                        }
+                    }
+                }
+                Some(report)
+            }
+            // Transient S3 / partition / bucket-unreachable errors are expected during active
+            // nemesis faults; fatal corruption or format violations surface via `report.blocked`.
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if is_fatal_message(&msg) {
+                    ctx.record_fatal("online_sweep_corrupt", format!("{label}: {msg}")).await;
+                }
+                None
+            }
+        }
+    }
+
+    async fn try_ratchet_to_current(ctx: &OrchestrateCtx) -> bool {
+        let joined = tokio::task::spawn_blocking(|| {
+            cladefs::bucket::ratchet_bucket(
+                ONLINE_SWEEP_BUCKET_URL,
+                formats::gates::CURRENT_STORAGE,
+            )
+        })
+        .await;
+        match joined {
+            Ok(Ok(_)) => {
+                bucket_cell::buggify::probe("online_sweep_ratcheted");
+                true
+            }
+            Ok(Err(err)) => {
+                let msg = format!("{err:#}");
+                if is_fatal_message(&msg) {
+                    ctx.record_fatal("online_sweep_ratchet_fatal", msg).await;
+                }
+                false
+            }
+            Err(err) => {
+                ctx.record_fatal("online_sweep_panic", format!("ratchet task panicked: {err}"))
+                    .await;
+                false
+            }
+        }
+    }
+
+    /// Background task running online ratchet (14 -> 15) and repeated online `sweep-storage`
+    /// passes concurrently with active chaos workers, host crashes/restarts, partitions, S3
+    /// faults, and `cladefs-gc`.
+    async fn online_sweep_loop(ctx: Arc<OrchestrateCtx>) {
+        // Give workers a brief head-start on storage 14 before ratcheting online.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut ratcheted = false;
+        while !ctx.is_stopped() && !ratcheted {
+            if try_ratchet_to_current(&ctx).await {
+                ratcheted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if !ratcheted || ctx.is_stopped() {
+            return;
+        }
+
+        // Immediate pre-settle sweep: exercises `#7816` skipping freshly ratcheted layout-46 heads
+        // whose daemons have not yet observed storage 15 and stamped `open_host`.
+        let pre_opts = bucket_cell::upgrade::Options {
+            dry_run: false,
+            at_once: 8,
+            lease_wait: Duration::from_millis(1500),
+            lease_poll: Duration::from_millis(100),
+            ratchet_settle: Duration::from_millis(1000),
+        };
+        let mut passes = 0u64;
+        if run_one_online_sweep(&ctx, pre_opts, "pre_settle").await.is_some() {
+            passes += 1;
+            bucket_cell::buggify::probe("online_sweep_pass_ok");
+            bucket_cell::buggify::probe_max("online_sweep_passes", passes);
+        }
+
+        // Repeated online sweeps racing with live writers, closes, forks, failovers, crashes,
+        // partitions, and concurrent GC.
+        let live_opts = bucket_cell::upgrade::Options {
+            dry_run: false,
+            at_once: 8,
+            lease_wait: Duration::from_millis(1500),
+            lease_poll: Duration::from_millis(100),
+            ratchet_settle: Duration::from_millis(700),
+        };
+        while !ctx.is_stopped() {
+            if run_one_online_sweep(&ctx, live_opts, "mid_chaos").await.is_some() {
+                passes += 1;
+                bucket_cell::buggify::probe("online_sweep_pass_ok");
+                bucket_cell::buggify::probe_max("online_sweep_passes", passes);
+            }
+            if !ctx.is_stopped() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+
+    async fn step_online_sweep(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+    ) {
+        let slot_count = ctx.model.lock().await.cells.len();
+        let slot_idx = rng.range(slot_count);
+        let mode = {
+            let m = ctx.model.lock().await;
+            m.cells[slot_idx].mode
+        };
+        if mode == CellMode::Fdisk {
+            let roll = rng.range(100);
+            if roll < 58 {
+                do_block_discard_resize(ctx, clients, rng, slot_idx).await;
+            } else if roll < 78 {
+                do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
+            } else {
+                do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+            }
+            return;
+        }
+
+        let roll = rng.range(100);
+        if roll < 26 {
+            // Mix uploaded and ordered commits while holding or releasing the cell open.
+            let uploaded = rng.chance(60);
+            do_commit_extents(ctx, clients, rng, slot_idx, uploaded).await;
+        } else if roll < 42 {
+            // Cleanly drop/close the cell (`drop_local: true`) so `open_host` clears to `None`
+            // and the concurrent sweeper sees a cleanly closed cell, or reopen it!
+            let slot = {
+                let m = ctx.model.lock().await;
+                m.cells[slot_idx].clone()
+            };
+            if !slot.deleted
+                && let Some((tenant, cell)) = slot.cladefs_id
+            {
+                if rng.chance(55) {
+                    // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
+                    let _ = clients
+                        .call(
+                            ctx,
+                            slot.owner_host_idx,
+                            &json!({
+                                "op": "CloseCell",
+                                "tenant": tenant,
+                                "cell": cell,
+                                "drop_local": true,
+                            }),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                } else {
+                    do_open_close_storm(ctx, clients, rng, slot_idx).await;
+                }
+            }
+        } else if roll < 58 {
+            do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
+        } else if roll < 72 {
+            do_verify_extents(ctx, clients, rng, slot_idx, false).await;
+        } else if roll < 84 {
+            do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
+        } else if roll < 94 {
+            do_fork_migrate(ctx, clients, rng, slot_idx).await;
+        } else {
+            do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+        }
+    }
+
+    /// After chaos ends and all live cells pass byte-for-byte verification:
+    /// 1. Ensure the bucket is ratcheted to storage 15.
+    /// 2. Cleanly drop all tracked persistent cells and delete tracked ephemeral cells on
+    ///    reachable hosts so `open_host` clears to `None`.
+    /// 3. Run a final online `sweep-storage` pass (expecting zero `blocked` objects and probing
+    ///    `online_sweep_final_done` when `storage_versions` converges to `[15]`).
+    /// 4. Re-verify every tracked live cell byte-for-byte after conversion so converted layout-47
+    ///    heads, segments, and migrated checkpoints are proven readable by `cladefsd`.
+    async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut AgentClients) {
+        for _ in 0..3 {
+            if try_ratchet_to_current(ctx).await || ctx.fatal_flag.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if ctx.fatal_flag.load(Ordering::Acquire) {
+            return;
+        }
+
+        let (slots, ephemerals) = {
+            let mut m = ctx.model.lock().await;
+            let slots = m.cells.clone();
+            let ephemerals = std::mem::take(&mut m.ephemerals);
+            (slots, ephemerals)
+        };
+
+        // Close all open `CellClient` connections FIRST so `cladefsd` finishes EOF teardown
+        // before `DropCell` / `DeleteCell` runs (avoiding spurious `EBUSY` leaving cells open).
+        for h in 0..2 {
+            // Best-effort connection close before DropCell/DeleteCell on each host.
+            let _ = clients
+                .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        for eph in ephemerals {
+            for h in [eph.owner_host_idx, 1 - eph.owner_host_idx] {
+                // Best-effort cleanup of ephemeral cells before final sweep convergence.
+                let _ = clients
+                    .call(
+                        ctx,
+                        h,
+                        &json!({
+                            "op": "DeleteCell",
+                            "tenant": eph.tenant,
+                            "cell": eph.cell,
+                            "close_first": true,
+                        }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        }
+
+        for slot in &slots {
+            if slot.deleted {
+                continue;
+            }
+            let Some((tenant, cell)) = slot.cladefs_id else {
+                continue;
+            };
+            for h in [slot.owner_host_idx, 1 - slot.owner_host_idx] {
+                // Best-effort clean drop on both hosts so `open_host` clears to `None`.
+                let _ = clients
+                    .call(
+                        ctx,
+                        h,
+                        &json!({
+                            "op": "CloseCell",
+                            "tenant": tenant,
+                            "cell": cell,
+                            "drop_local": true,
+                        }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        }
+
+        let final_opts = bucket_cell::upgrade::Options {
+            dry_run: false,
+            at_once: 8,
+            lease_wait: Duration::from_millis(1500),
+            lease_poll: Duration::from_millis(100),
+            ratchet_settle: Duration::ZERO,
+        };
+        let mut converged = false;
+        for attempt in 0..6 {
+            if ctx.fatal_flag.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(report) = run_one_online_sweep(ctx, final_opts, "final_sweep").await {
+                if report.done {
+                    converged = true;
+                    bucket_cell::buggify::probe("online_sweep_final_done");
+                    break;
+                }
+                if attempt == 0 || attempt == 5 {
+                    eprintln!(
+                        "online_sweep final_sweep attempt={attempt} done=false skipped={:?} failed={:?}",
+                        report.skipped, report.failed
+                    );
+                }
+                // Release any remaining open or untracked ephemeral cells reported by the sweep
+                // (e.g. a fork whose chaos DeleteCell timed out, or a cell that raced DropCell).
+                for left in &report.skipped {
+                    if let bucket_cell::layout::Kind::Head { cell } =
+                        bucket_cell::layout::kind(&left.key)
+                    {
+                        let is_eph = left.why.contains("ephemeral");
+                        for h in 0..2 {
+                            let req = if is_eph {
+                                json!({
+                                    "op": "DeleteCell",
+                                    "tenant": cell.tenant,
+                                    "cell": cell.id,
+                                    "close_first": true,
+                                })
+                            } else {
+                                json!({
+                                    "op": "CloseCell",
+                                    "tenant": cell.tenant,
+                                    "cell": cell.id,
+                                    "drop_local": true,
+                                })
+                            };
+                            // Best-effort cleanup of cells still skipped by the final sweep.
+                            let _ = clients.call(ctx, h, &req, Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        if !ctx.fatal_flag.load(Ordering::Acquire) {
+            // Re-attach and verify EVERY live tracked persistent cell from the converted bucket
+            // with a fresh placement token so `online_sweep_post_verified` only fires when this
+            // exact branch confirmed `storage_versions == [15]` AND successfully reattached and
+            // verified every live persistent cell (review #2036 #7957, review #2037 #7962/#7963).
+            let mut up = [false; 2];
+            for _ in 0..15 {
+                for h in 0..2 {
+                    if let Some(resp) = clients
+                        .call(ctx, h, &json!({ "op": "Health" }), Duration::from_millis(500))
+                        .await
+                    {
+                        up[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                    }
+                }
+                if ctx.fatal_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if up[0] && up[1] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            for h in 0..2 {
+                if !up[h] {
+                    continue;
+                }
+                for disk_id in ["disk-0", "disk-1"] {
+                    // Best-effort governance cap relaxation before post-sweep reattach/verify.
+                    let _ = clients
+                        .call(
+                            ctx,
+                            h,
+                            &json!({
+                                "op": "SetDiskGovernance",
+                                "disk_id": disk_id,
+                                "clear_cap": true,
+                                "cache_cap_bytes": 8 * 1024 * 1024,
+                                "clear_dirty_budget": true,
+                                "clear_headroom": true,
+                            }),
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                }
+            }
+            let reattach_slots: Vec<(usize, TrackedCell)> = {
+                let m = ctx.model.lock().await;
+                m.cells.iter().cloned().enumerate().collect()
+            };
+            let mut live_cells = 0usize;
+            let mut all_verified = true;
+            for (idx, slot) in reattach_slots {
+                if ctx.fatal_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if slot.deleted {
+                    continue;
+                }
+                let Some((tenant, cell)) = slot.cladefs_id else {
+                    continue;
+                };
+                live_cells += 1;
+                let primary = slot.owner_host_idx;
+                let candidates: Vec<usize> =
+                    [primary, 1 - primary].into_iter().filter(|&h| up[h]).collect();
+                if candidates.is_empty() {
+                    all_verified = false;
+                    continue;
+                }
+                let cap = slot.expected_min_size.max(match slot.mode {
+                    CellMode::Extent => DEFAULT_CELL_CAPACITY,
+                    CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
+                });
+                let mut attached_host = None;
+                for attempt in 0..3 {
+                    if ctx.fatal_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let dst = candidates[attempt % candidates.len()];
+                    let tok = ctx.model.lock().await.alloc_token() + 100;
+                    let attach = clients
+                        .call(
+                            ctx,
+                            dst,
+                            &json!({
+                                "op": "AttachCell",
+                                "tenant": tenant,
+                                "cell": cell,
+                                "capacity": cap,
+                                "token": tok,
+                                "kind": "disk",
+                                "drop_first": true,
+                                "place_after": true,
+                            }),
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        let mut m = ctx.model.lock().await;
+                        m.cells[idx].owner_host_idx = dst;
+                        m.cells[idx].token = tok;
+                        attached_host = Some(dst);
+                        break;
+                    }
+                    if attempt == 2 {
+                        eprintln!(
+                            "online_sweep post_verify attach failed slot={idx} cell={tenant}/{cell} resp={attach:?}"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let Some(dst) = attached_host else {
+                    all_verified = false;
+                    continue;
+                };
+                let verify_req = match slot.mode {
+                    CellMode::Extent => json!({
+                        "op": "VerifyExtents",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "expected_min_commits": slot.expected_min_commits,
+                        "expected_min_size": slot.expected_min_size,
+                        "strict_min": true,
+                        "max_extents": 32,
+                        "keep_open": false,
+                    }),
+                    CellMode::Fdisk => json!({
+                        "op": "BlockDiscardAndResize",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "expected_min_size": slot.expected_min_size,
+                        "strict_min": true,
+                        "verify_only": true,
+                        "expected_seed": slot.last_fdisk_seed,
+                        "expected_discard_page": slot.last_fdisk_discard_page,
+                        "expected_tail_page": slot.last_fdisk_tail.map(|(p, _)| p),
+                        "expected_tail_seed": slot.last_fdisk_tail.map(|(_, s)| s),
+                    }),
+                };
+                let mut cell_ok = false;
+                for attempt in 0..3 {
+                    if ctx.fatal_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let resp = clients.call(ctx, dst, &verify_req, Duration::from_secs(4)).await;
+                    if resp.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        ctx.probes.inc_verifies();
+                        cell_ok = true;
+                        break;
+                    }
+                    if attempt == 2 {
+                        eprintln!(
+                            "online_sweep post_verify read failed slot={idx} cell={tenant}/{cell} resp={resp:?}"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if !cell_ok {
+                    all_verified = false;
+                }
+            }
+            for h in 0..2 {
+                if up[h] {
+                    // Best-effort handle cleanup after post-sweep verification.
+                    let _ = clients
+                        .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
+                        .await;
+                }
+            }
+            if converged
+                && live_cells > 0
+                && all_verified
+                && !ctx.fatal_flag.load(Ordering::Acquire)
+            {
+                bucket_cell::buggify::probe("online_sweep_post_verified");
+            }
         }
     }
 
