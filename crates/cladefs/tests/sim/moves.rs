@@ -79,6 +79,10 @@ pub(super) struct Move {
     /// The cell's tokens at whichever of the two hosts drained cleanly since, with its head out of
     /// reach: it answered for the cell if that turns out to be its own.
     drained: BTreeSet<u64>,
+    /// If set, this move was issued AFTER this target incarnation had already been decommissioned
+    /// (`decommission_target`): enforced on every settlement (immediate OR delayed after requeue;
+    /// review #2133 #8586).
+    forbidden_target_incarnation: Option<u64>,
 }
 
 impl Move {
@@ -184,6 +188,9 @@ impl ExecCtx {
     /// Notes whose each incarnation is, before its host's disk is lost.
     pub(super) fn note_incarnations(&mut self) {
         for host in 1..=self.host_count() {
+            for past in self.cluster.state.past_incarnations(host) {
+                self.incarnations.insert(past, host);
+            }
             if let Some(incarnation) = self.incarnation(host) {
                 self.incarnations.insert(incarnation, host);
             }
@@ -215,11 +222,14 @@ impl ExecCtx {
         None
     }
 
-    /// Where the head of the cell has it, or `None` if the bucket doesn't say.
-    pub(super) async fn place_of(&mut self, idx: usize) -> Option<Place> {
+    /// Where the head of the cell has it, and its `ephemeral_owner` (if any), or `None` if the
+    /// bucket doesn't say.
+    async fn place_of_with_incarnation(&mut self, idx: usize) -> Option<(Place, Option<u64>)> {
         let head = self.head_of(idx).await?;
         self.note_incarnations();
-        let Some(head) = head.filter(|head| !head.deleted()) else { return Some(Place::Gone) };
+        let Some(head) = head.filter(|head| !head.deleted()) else {
+            return Some((Place::Gone, None));
+        };
         let ephemeral = self.model.cells[idx].is_ephemeral();
         assert_eq!(
             head.ephemeral_owner.is_some(),
@@ -227,13 +237,18 @@ impl ExecCtx {
             "a cell stays ephemeral, or persistent, for good: {head:?}"
         );
         let Some(owner) = head.ephemeral_owner else {
-            return Some(Place::Persistent { token: head.token });
+            return Some((Place::Persistent { token: head.token }, None));
         };
         let host = *self.incarnations.get(&owner).unwrap_or_else(|| {
             panic!("the head of cell {:?} names a host that never was: {owner:#x}", head)
         });
         let lost = self.cluster.lost_ephemeral_incarnations.contains(&owner);
-        Some(if lost { Place::Lost(host) } else { Place::Here(host) })
+        Some((if lost { Place::Lost(host) } else { Place::Here(host) }, Some(owner)))
+    }
+
+    /// Where the head of the cell has it, or `None` if the bucket doesn't say.
+    pub(super) async fn place_of(&mut self, idx: usize) -> Option<Place> {
+        self.place_of_with_incarnation(idx).await.map(|(place, _)| place)
     }
 
     fn asked(&self, cell: usize, (src, dst): (u8, u8), plan: CellHandover) -> Move {
@@ -253,6 +268,7 @@ impl ExecCtx {
             told: Vec::new(),
             over: false,
             drained: BTreeSet::new(),
+            forbidden_target_incarnation: None,
         }
     }
 
@@ -445,8 +461,14 @@ impl ExecCtx {
         let taking = taking(&self.model.cells[idx], token, false);
         match self.ask(cli.create_cell(taking)).await {
             Ok(_) => Take::Landed,
-            // In the midst of its move, or there by it.
-            Err(Some(refused)) if matches!(errno(&refused), Some(Errno::EBUSY | Errno::EEXIST)) => {
+            // In the midst of its move, or there by it. Exclude `WalHeld`/`WalUnreadable`,
+            // which also map to `Errno::EBUSY` ("backup peer") AFTER `head::take` has already
+            // claimed `target_token` in the bucket.
+            Err(Some(refused))
+                if errno(&refused) == Some(Errno::EEXIST)
+                    || (errno(&refused) == Some(Errno::EBUSY)
+                        && !refused.message().contains("backup peer")) =>
+            {
                 Take::No
             }
             Err(_) => Take::Unsure,
@@ -509,14 +531,20 @@ impl ExecCtx {
         if decommissioned && self.settle_by(idx, false, true).await {
             let c = &self.model.cells[idx];
             let stayed = !c.deleted && c.is_ephemeral() && c.owner == src;
+            // Only assert refusal if `dst` is still running the decommissioned `boot_id` (if
+            // `dst` crashed and rebooted during `settle_by`, its new `boot_id` is healthy).
+            let same_target_boot = self.incarnation(dst) == Some(incarnation);
             let action = HandoverAction::CommitWithoutPreCopy;
-            if stayed
-                && self.hand_over_plan(idx, (src, dst), action, Beside::WAIT).await == Outcome::Done
-            {
-                let c = &self.model.cells[idx];
-                let (cell, moved) = (c.cell, c.owner == dst);
-                assert!(!moved, "cell {cell} moved to host {dst}, decommissioned before");
-                self.observer().milestone("move_to_decommissioned_refused");
+            if stayed && same_target_boot {
+                let _ = self
+                    .hand_over_plan_forbidding(
+                        idx,
+                        (src, dst),
+                        action,
+                        Beside::WAIT,
+                        Some(incarnation),
+                    )
+                    .await;
             }
         }
         self.crash(dst, true, true).await;
@@ -690,18 +718,42 @@ impl ExecCtx {
         // Of a crash since that nobody was told of: note its dead boot ID before asking where the
         // cell is so `place_of` sees any lost ephemeral owner.
         self.note_reboots();
-        let place = match self.place_of(idx).await {
+        let (place, landed_incarnation) = match self.place_of_with_incarnation(idx).await {
             // Its host was given up, and the collector ended what it had.
-            Some(Place::Gone) if self.model.cells[idx].is_ephemeral() => {
-                self.given_up(&m).map_or(Place::Gone, Place::Lost)
+            Some((Place::Gone, _)) if self.model.cells[idx].is_ephemeral() => {
+                (self.given_up(&m).map_or(Place::Gone, Place::Lost), None)
             }
-            Some(place) => place,
+            Some((place, inc)) => (place, inc),
             None => {
                 assert!(!last, "the bucket doesn't say where cell {idx} is, healed");
                 self.moves.push(m);
                 return false;
             }
         };
+        if let Some(forbidden) = m.forbidden_target_incarnation
+            && m.plan.cells[0].target_incarnation == forbidden
+        {
+            let cell_id = self.model.cells[idx].cell;
+            assert!(
+                !m.told.contains(&Said::Target),
+                "cell {cell_id} receive succeeded on decommissioned host {} (boot {forbidden:x})",
+                m.dst
+            );
+            assert_ne!(
+                landed_incarnation,
+                Some(forbidden),
+                "cell {cell_id} moved to decommissioned host {} (boot {forbidden:x})",
+                m.dst
+            );
+            assert!(
+                !matches!(place, Place::Here(h) | Place::Lost(h) if h == m.dst),
+                "cell {cell_id} landed on decommissioned host {} (boot {forbidden:x}): {place:?}",
+                m.dst
+            );
+            if matches!(place, Place::Here(h) if h == m.src) {
+                self.observer().milestone("move_to_decommissioned_refused");
+            }
+        }
         self.agrees(&m, place);
         self.settled(&m, place);
         self.model.cells[idx].moving = None;
@@ -1029,7 +1081,18 @@ impl ExecCtx {
         action: HandoverAction,
         beside: Beside,
     ) -> OpFuture<'_> {
-        Box::pin(self.handing_over(idx, hosts, action, beside))
+        self.hand_over_plan_forbidding(idx, hosts, action, beside, None)
+    }
+
+    fn hand_over_plan_forbidding(
+        &mut self,
+        idx: usize,
+        hosts: (u8, u8),
+        action: HandoverAction,
+        beside: Beside,
+        forbidden_target_incarnation: Option<u64>,
+    ) -> OpFuture<'_> {
+        Box::pin(self.handing_over(idx, hosts, action, beside, forbidden_target_incarnation))
     }
 
     async fn handing_over(
@@ -1038,6 +1101,7 @@ impl ExecCtx {
         (src, dst): (u8, u8),
         action: HandoverAction,
         beside: Beside,
+        forbidden_target_incarnation: Option<u64>,
     ) -> Outcome {
         let Ok(mut src_cli) = self.connect_on_manager(src).await else {
             return Outcome::GaveUp;
@@ -1054,6 +1118,15 @@ impl ExecCtx {
             else {
                 return Outcome::Skipped;
             };
+            // An ephemeral cell whose owning `boot_id` already died on `src` cannot be handed
+            // over under `src`'s fresh `boot_id`.
+            if self.model.cells[idx]
+                .ephemeral
+                .as_ref()
+                .is_some_and(|e| e.owner_incarnation != 0 && e.owner_incarnation != source)
+            {
+                return Outcome::Skipped;
+            }
             ((0, 0), (source, target))
         } else {
             ((self.model.cells[idx].token, self.model.alloc_token()), (0, 0))
@@ -1146,7 +1219,8 @@ impl ExecCtx {
             self.close_open_guest_for_cell(cell).await;
         }
 
-        let asked = self.asked(idx, (src, dst), plan.clone());
+        let mut asked = self.asked(idx, (src, dst), plan.clone());
+        asked.forbidden_target_incarnation = forbidden_target_incarnation;
         let req = StartCellHandoverRequest { plan: Some(plan.clone()) };
         // It closes it first: a crash of its host's since takes nothing from the copy.
         self.begins_to_move(idx);

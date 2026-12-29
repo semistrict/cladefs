@@ -275,6 +275,11 @@ pub struct Host {
     /// Currently open, taking, or closing-dirty persistent cells on this host, reported in
     /// `LeasePong` when challenged (`spec_models::host_lease`).
     lease_open: Mutex<LeaseOpen>,
+    /// Cells for which a cut-short uploader on this host abandoned an in-flight `<C>head` PUT
+    /// whose HTTP request may still be on the wire. `handover::offer` fences any such cell with a
+    /// conditional generation-bumping `head::swap` before issuing an offer so the delayed PUT
+    /// cannot invalidate it with `ESTALE` (review #2118 #8483).
+    uncertain_head_writes: Mutex<std::collections::HashSet<CellId>>,
 }
 
 #[derive(Default)]
@@ -353,7 +358,34 @@ impl Host {
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
             lease_open: Mutex::new(LeaseOpen::default()),
+            uncertain_head_writes: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// Notes that a cut-short uploader on this host abandoned an in-flight `<C>head` PUT for
+    /// `cell` that may still be in flight on the wire (review #2118 #8483).
+    pub fn note_uncertain_head_write(&self, cell: CellId) {
+        self.uncertain_head_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cell);
+    }
+
+    /// Whether a cut-short uploader on this host abandoned an in-flight `<C>head` PUT for `cell`.
+    pub fn has_uncertain_head_write(&self, cell: CellId) -> bool {
+        self.uncertain_head_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&cell)
+    }
+
+    /// Clears the uncertain `<C>head` write flag for `cell` once `<C>head` has moved past the
+    /// abandoned PUT's generation (via fencing swap or observed advance).
+    pub fn clear_uncertain_head_write(&self, cell: CellId) {
+        self.uncertain_head_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&cell);
     }
 
     /// This host process's unified odd non-zero per-boot ID (`bucket_cell::Host::boot_id`).
@@ -1541,6 +1573,15 @@ fn removing_dir_on(
         key_gone(host, &key);
     }
     removed
+}
+
+/// Retires `host`'s path-keyed bookkeeping (`deferral`, `left_unmade`, `unuploaded`, `lost`,
+/// `whole`) for a cell directory moved out of the cell namespace before local-only removal
+/// (review #2133 #8580).
+pub fn forget_removed_dir_on(host: &Host, path: &Path) {
+    let key = crate::deferral::key(path);
+    crate::deferral::forget_on(host, path);
+    key_gone(host, &key);
 }
 
 /// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])

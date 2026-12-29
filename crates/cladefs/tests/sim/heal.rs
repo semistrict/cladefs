@@ -15,7 +15,7 @@ use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
-use super::reopening::left_over;
+use super::reopening::left_over_except;
 use bucket_cell::layout::{CellId, Head, WalPeer};
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
@@ -286,12 +286,36 @@ impl ExecCtx {
             }
         }
         // Before any host's disk is wiped: each clears what failed makings left with no restart.
-        self.verify_nothing_left_over().await;
+        // Persistent cells whose source lost its disk have not been taken yet (taking happens in
+        // `verify_surviving_cell`), so ONLY a genuinely still-pending offer (`staged.swaps >=
+        // head.swaps`, matching `copies::fate`'s `Fate::Wait`) may remain until taken. Preserve
+        // any host holding such a pending copy through evacuation so the final strict
+        // `verify_nothing_left_over()` verifies cleanup on the running daemon without restart
+        // (review #2118 #8485).
+        let lost_disk_cells: Vec<CellId> = self
+            .model
+            .cells
+            .iter()
+            .filter(|c| !c.deleted && !c.is_ephemeral() && c.disk_lost)
+            .map(|c| CellId { tenant: c.tenant, id: c.cell })
+            .collect();
+        let mut pending_heads = BTreeMap::new();
+        for cell in lost_disk_cells {
+            if let Some(head) = self.head_healed(cell).await
+                && !head.deleted()
+            {
+                pending_heads.insert(cell, head.swaps);
+            }
+        }
+        let hosts_with_pending_staged = self.verify_nothing_left_over_except(&pending_heads).await;
         for h in 1..=self.host_count() {
             // An ephemeral cell goes with its host's disk, and would be read back no more.
             let mut cells = self.model.cells.iter().filter(|cell| !cell.deleted);
             let has_ephemeral = cells.any(|cell| cell.is_ephemeral() && cell.owner == h);
-            if has_ephemeral || madsim::rand::random::<bool>() {
+            if has_ephemeral
+                || hosts_with_pending_staged.contains(&h)
+                || madsim::rand::random::<bool>()
+            {
                 continue;
             }
             // One that can't upload all it has says so, healed or not: a cell's commits lost as it
@@ -372,15 +396,29 @@ impl ExecCtx {
     /// No host keeps what a making or a hand-over that failed left on its disks: healed, each clears
     /// it with no restart (board 19734).
     async fn verify_nothing_left_over(&mut self) {
+        self.verify_nothing_left_over_except(&BTreeMap::new()).await;
+    }
+
+    async fn verify_nothing_left_over_except(
+        &mut self,
+        pending_heads: &BTreeMap<CellId, u64>,
+    ) -> BTreeSet<u8> {
         let healing = madsim::time::Instant::now();
+        let mut hosts_with_pending_staged = BTreeSet::new();
         for h in 1..=self.host_count() {
             let node = Cluster::node_handle(self.cluster.host_node(h));
+            let host_boot_id = self.incarnation(h).unwrap_or(0);
             let mut kept = false;
             loop {
-                let left = left_over(&node).await.unwrap_or_else(|err| panic!("host {h}: {err}"));
+                let (left, had_exempted) = left_over_except(&node, pending_heads, host_boot_id)
+                    .await
+                    .unwrap_or_else(|err| panic!("host {h}: {err}"));
                 if left.is_empty() {
                     if kept && !self.cluster.config.peers {
                         self.observer().milestone("final_leftover_swept_without_peers");
+                    }
+                    if had_exempted {
+                        hosts_with_pending_staged.insert(h);
                     }
                     break;
                 }
@@ -390,6 +428,7 @@ impl ExecCtx {
                 madsim::time::sleep(AGAIN_AFTER).await;
             }
         }
+        hosts_with_pending_staged
     }
 
     /// `host`'s control API, which a healed host serves.

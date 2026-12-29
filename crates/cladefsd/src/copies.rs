@@ -346,33 +346,112 @@ pub(crate) async fn remove_left(d: &Arc<Daemon>, cell: CellId) -> Result<bool, E
     Ok(removed)
 }
 
-/// Removes the directory at `path`, held, which is not `cell`: its description first, durably, so
-/// that a removal cut short leaves nothing that reads as a cell.
+/// Prefix for directories moved out of the cell namespace before local-only removal so an
+/// interrupted cleanup (even an EIO on the final `rmdir`) can never leave an empty cell-named
+/// directory that `clear_empty_held` would misclassify as an unmade creation (review #2118 #8482).
+pub(crate) const REMOVING_PREFIX: &str = ".removing-";
+
+/// Removes the directory at `path`, held, which is not `cell`: renames it out of the cell
+/// namespace first, durably, so that any interruption (including EIO on the final `rmdir`) leaves
+/// only a `.removing-*` directory that sweeps strictly locally without touching the bucket head.
 pub(crate) async fn remove(
     d: &Daemon,
     pool: &DiskPool,
     cell: CellId,
     path: &Path,
 ) -> Result<(), Errno> {
+    remove_local_only(d, Some(pool), cell, path).await
+}
+
+/// Shared durable local-only removal used by [`remove`] and by `clear_empty_held` for interrupted
+/// handover directories (review #2133 #8580/#8582/#8583): atomically renames `<CELL>.<COPY>` to
+/// `.removing-<CELL>.<COPY>`, retires path-keyed bookkeeping for the original path, syncs the
+/// parent directory BEFORE deleting contents, and queues `Leftover::LocalRemoval` on any
+/// post-rename failure.
+pub(crate) async fn remove_local_only(
+    d: &Daemon,
+    pool: Option<&DiskPool>,
+    cell: CellId,
+    path: &Path,
+) -> Result<(), Errno> {
     cells::remove_upload_interval(d, path);
     cladefs_core::host_cell::forget_directory_on(&d.host, path);
-    let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    let removed = blocking(move || {
-        local_cell::remove_left_dir_on(&local, &dir).map_err(|err| {
-            log::warn!("cladefsd: removing {}: {err}", dir.display());
-            Errno::EIO
-        })
+    let removing = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(parent), Some(name)) => parent.join(format!("{REMOVING_PREFIX}{name}")),
+        _ => {
+            log::warn!("cladefsd: cannot form removing path for {}", path.display());
+            return Err(Errno::EINVAL);
+        }
+    };
+    let parent =
+        removing.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // Step 1: atomically rename `<TENANT>/<CELL>.<COPY>` -> `<TENANT>/.removing-<CELL>.<COPY>`.
+    // If rename fails (e.g. EIO), `<CELL>.<COPY>` remains intact on disk with its markers and is
+    // retried on the next sweep; once renamed, it can never become `Leftover::Empty`.
+    match host_fs::aio::rename(path, &removing).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Already gone (or previously renamed): check explicitly whether `.removing-*` remains,
+            // preserving retry bookkeeping if the existence probe itself fails (review #2133 #8583).
+            match host_fs::aio::exists(&removing).await {
+                Ok(false) => {
+                    local_cell::forget_removed_dir_on(d.host.local(), path);
+                    if let Some(pool) = pool {
+                        pool.forget(cell, path);
+                        pool.cleaned(path);
+                    }
+                    return Ok(());
+                }
+                Ok(true) => {}
+                Err(err) => {
+                    log::warn!("cladefsd: probing {} during removal: {err:#}", removing.display());
+                    return Err(Errno::EIO);
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!("cladefsd: renaming {} for removal: {err:#}", path.display());
+            return Err(Errno::EIO);
+        }
+    }
+    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `whole`, `deferral`) and any
+    // leftover entry for the original cell path now that it has left the cell namespace (review
+    // #2133 #8580, review #2137 #8618).
+    local_cell::forget_removed_dir_on(d.host.local(), path);
+    if let Some(pool) = pool {
+        pool.forget(cell, path);
+        pool.cleaned(path);
+    }
+    if let Err(err) = host_fs::aio::sync_dir(parent).await {
+        log::warn!("cladefsd: syncing parent after renaming {}: {err:#}", path.display());
+        if let Some(pool) = pool {
+            pool.leave(cell, &removing, Leftover::LocalRemoval);
+        }
+        return Err(Errno::EIO);
+    }
+    let (local, removing_for_fs) = (Arc::clone(d.host.local()), removing.clone());
+    let rm = host_fs::blocking_async(move || {
+        match local_cell::remove_dir_all_on(&local, &removing_for_fs) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     })
     .await;
-    if removed.is_ok() {
-        pool.forget(cell, path);
-    } else {
-        // `remove_left_dir_on` unlinks `store` first; if a later step failed, finish removing the
-        // undescribed directory on the next sweep once the disk recovers. If `store` is still
-        // intact, `clear_empty` leaves it alone.
-        pool.leave(cell, path, Leftover::Empty);
+    if let Err(err) = rm {
+        log::warn!("cladefsd: removing {}: {err:#}", removing.display());
+        if !matches!(host_fs::aio::exists(&removing).await, Ok(false))
+            && let Some(pool) = pool
+        {
+            pool.leave(cell, &removing, Leftover::LocalRemoval);
+        }
+        return Err(Errno::EIO);
     }
-    removed
+    if let Err(err) = host_fs::aio::sync_dir(parent).await {
+        log::warn!("cladefsd: syncing parent after removing {}: {err:#}", removing.display());
+        return Err(Errno::EIO);
+    }
+    Ok(())
 }
 
 /// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
@@ -388,6 +467,7 @@ pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
         let cleared = match left {
             Leftover::Making => clean(d, cell, &path).await,
             Leftover::Removal => cells::finish_removal(d, cell, &path).await,
+            Leftover::LocalRemoval => cells::finish_local_removal(d, cell, &path).await,
             Leftover::Empty => cells::clear_empty(d, cell, &path).await,
         };
         match cleared {
