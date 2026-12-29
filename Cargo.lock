@@ -1117,8 +1117,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base32_id",
+ "block_device",
  "bucket_cell",
  "cladefs",
+ "cladefs_core",
+ "cladefs_fs",
  "extent_device",
  "extent_frame",
  "extent_keys",
@@ -1126,10 +1129,14 @@ dependencies = [
  "host_fs",
  "libc",
  "local_cell",
+ "log",
  "madsim-tokio",
  "object_store",
  "opentelemetry_sdk",
+ "serde",
+ "serde_json",
  "tempfile",
+ "url",
 ]
 
 [[package]]

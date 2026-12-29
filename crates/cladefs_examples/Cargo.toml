@@ -15,21 +15,28 @@ publish = false
 [dev-dependencies]
 anyhow.workspace = true
 base32_id.workspace = true
+block_device.workspace = true
 extent_frame.workspace = true
 extent_keys.workspace = true
 # cell-bench's cells opened as a host with a KMS opens them (TASK-411.5).
 bucket_cell.workspace = true
+cladefs_core.workspace = true
+cladefs_fs.workspace = true
 host_fs.workspace = true
 # cell-bench's cells kept in no bucket, encrypted under the tests' DEK (TASK-411.28).
 local_cell = { workspace = true, features = ["unkept"] }
+log.workspace = true
 futures.workspace = true
 cladefs = { path = "../cladefs", features = ["testing"] }
 libc.workspace = true
 object_store.workspace = true
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 extent_device.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
 tempfile.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true
