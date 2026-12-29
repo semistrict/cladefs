@@ -257,7 +257,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
         },
         44 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
         45 => Op::RatchetBucket,
-        _ => Op::TakeDiskOut { cell_idx: a },
+        46 => Op::TakeDiskOut { cell_idx: a },
+        _ => Op::ReadVersion { cell_idx: a, ver_idx: b, on_host: host_of(c) },
     }
 }
 
@@ -523,5 +524,8 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         }
         Op::RatchetBucket => [tag, 0, 0, 0, 0, 0],
         Op::TakeDiskOut { cell_idx } => [tag, cell_idx, 0, 0, 0, 0],
+        Op::ReadVersion { cell_idx, ver_idx, on_host } => {
+            [tag, cell_idx, ver_idx, h(on_host), 0, 0]
+        }
     }
 }

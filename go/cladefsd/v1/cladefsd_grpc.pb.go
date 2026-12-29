@@ -100,6 +100,7 @@ const (
 	Cladefsd_ImportMemory_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/ImportMemory"
 	Cladefsd_ForkCell_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ForkCell"
 	Cladefsd_WarmVersion_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/WarmVersion"
+	Cladefsd_ReadVersion_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/ReadVersion"
 	Cladefsd_ServeMemory_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/ServeMemory"
 	Cladefsd_StartMemoryPostCopy_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/StartMemoryPostCopy"
 	Cladefsd_ServePostCopyMemory_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/ServePostCopyMemory"
@@ -185,6 +186,14 @@ type CladefsdClient interface {
 	// segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
 	// and capacity guardrails; returns immediately once scheduled.
 	WarmVersion(ctx context.Context, in *WarmVersionRequest, opts ...grpc.CallOption) (*WarmVersionResponse, error)
+	// Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
+	// image) without taking a placement, writing the bucket, or leaving a local cell copy.
+	// `len == 0` probes the image's logical capacity without reading data; `len` is capped at
+	// 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
+	// (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the
+	// version is not an initialized disk block image, and PERMISSION_DENIED (EACCES) if shredded
+	// or forgotten.
+	ReadVersion(ctx context.Context, in *ReadVersionRequest, opts ...grpc.CallOption) (*ReadVersionResponse, error)
 	// cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
 	// listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
 	// takes the one VM process that connects; and serves its memory from the memory cell
@@ -528,6 +537,16 @@ func (c *cladefsdClient) WarmVersion(ctx context.Context, in *WarmVersionRequest
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(WarmVersionResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_WarmVersion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) ReadVersion(ctx context.Context, in *ReadVersionRequest, opts ...grpc.CallOption) (*ReadVersionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReadVersionResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ReadVersion_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1106,6 +1125,14 @@ type CladefsdServer interface {
 	// segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
 	// and capacity guardrails; returns immediately once scheduled.
 	WarmVersion(context.Context, *WarmVersionRequest) (*WarmVersionResponse, error)
+	// Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
+	// image) without taking a placement, writing the bucket, or leaving a local cell copy.
+	// `len == 0` probes the image's logical capacity without reading data; `len` is capped at
+	// 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
+	// (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the
+	// version is not an initialized disk block image, and PERMISSION_DENIED (EACCES) if shredded
+	// or forgotten.
+	ReadVersion(context.Context, *ReadVersionRequest) (*ReadVersionResponse, error)
 	// cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
 	// listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
 	// takes the one VM process that connects; and serves its memory from the memory cell
@@ -1420,6 +1447,9 @@ func (UnimplementedCladefsdServer) ForkCell(context.Context, *ForkCellRequest) (
 func (UnimplementedCladefsdServer) WarmVersion(context.Context, *WarmVersionRequest) (*WarmVersionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method WarmVersion not implemented")
 }
+func (UnimplementedCladefsdServer) ReadVersion(context.Context, *ReadVersionRequest) (*ReadVersionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReadVersion not implemented")
+}
 func (UnimplementedCladefsdServer) ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ServeMemory not implemented")
 }
@@ -1689,6 +1719,24 @@ func _Cladefsd_WarmVersion_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).WarmVersion(ctx, req.(*WarmVersionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_ReadVersion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadVersionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ReadVersion(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ReadVersion_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ReadVersion(ctx, req.(*ReadVersionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2680,6 +2728,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "WarmVersion",
 			Handler:    _Cladefsd_WarmVersion_Handler,
+		},
+		{
+			MethodName: "ReadVersion",
+			Handler:    _Cladefsd_ReadVersion_Handler,
 		},
 		{
 			MethodName: "ServeMemory",

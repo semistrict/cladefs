@@ -1583,6 +1583,7 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
                 Op::MakeVersion { cell_idx: 0, keep_last: 0 },
                 Op::ShareVersion { cell_idx: 0, ver_idx: 0, shared: true },
                 Op::WarmVersion { cell_idx: 0, ver_idx: 0, on_host: 2 },
+                Op::ReadVersion { cell_idx: 0, ver_idx: 0, on_host: 2 },
                 Op::OpenVersionReader { cell_idx: 0, ver_idx: 0, on_host: 2 },
                 Op::ReadOnlyOpenVerify { cell_idx: 0, on_host: 3 },
                 Op::TenantControl { host: 2, tenant: 1, grant: true },

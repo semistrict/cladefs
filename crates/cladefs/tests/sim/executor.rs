@@ -37,10 +37,10 @@ use cladefs::cladefsd::control::proto::{
     DropCellRequest, DropVersionsRequest, ForgetTenantKeysRequest, GetCellDiskUsageRequest,
     GetCountersRequest, GetStatsRequest, GetTenantDiskRequest, GrantRequest, ListCellsRequest,
     ListDisksRequest, ListEphemeralHostsRequest, ListVersionsRequest, MakePublicRequest,
-    MakeVersionRequest, PlaceCellRequest, ResizeCellRequest, RevokeRequest, SetDiskLimitRequest,
-    SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest, SetTenantInFlightRequest,
-    ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest, StatCellRequest, SyncCellRequest,
-    WarmVersionRequest,
+    MakeVersionRequest, PlaceCellRequest, ReadVersionRequest, ResizeCellRequest, RevokeRequest,
+    SetDiskLimitRequest, SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest,
+    SetTenantInFlightRequest, ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest,
+    StatCellRequest, SyncCellRequest, WarmVersionRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::{CellId, Errno, ExtentId};
@@ -674,6 +674,7 @@ impl ExecCtx {
             | Op::DropVersion { cell_idx, .. }
             | Op::ShareVersion { cell_idx, .. }
             | Op::WarmVersion { cell_idx, .. }
+            | Op::ReadVersion { cell_idx, .. }
             | Op::ForkCell { cell_idx, .. }
             | Op::OpenVersionReader { cell_idx, .. }
             | Op::ReadOnlyOpenVerify { cell_idx, .. }
@@ -809,6 +810,9 @@ impl ExecCtx {
             }
             Op::WarmVersion { ver_idx, on_host, .. } => {
                 self.op_warm_version(target_cell, ver_idx, on_host)
+            }
+            Op::ReadVersion { ver_idx, on_host, .. } => {
+                self.op_read_version(target_cell, ver_idx, on_host)
             }
             Op::ForkCell {
                 ver_idx, target_host, target_tenant, persistent, fsync, warm, ..
@@ -1514,6 +1518,43 @@ impl ExecCtx {
                 target_tenant: None,
             };
             match self.ask(cli.warm_version(req)).await {
+                Ok(_) => Outcome::Done,
+                Err(refused) => not_done(refused),
+            }
+        })
+    }
+
+    fn op_read_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver_id = self.model.cells[idx].versions[vi].id;
+            let h = self.pick_host(on_host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = ReadVersionRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                version: ver_id,
+                offset: 0,
+                len: 4096,
+            };
+            match self.ask(cli.read_version(req)).await {
                 Ok(_) => Outcome::Done,
                 Err(refused) => not_done(refused),
             }

@@ -32,6 +32,7 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
     ),
     ("ForkCell", RpcCoverage::Simulated { op: "ForkCell" }),
     ("WarmVersion", RpcCoverage::Simulated { op: "WarmVersion" }),
+    ("ReadVersion", RpcCoverage::Simulated { op: "ReadVersion" }),
     (
         "ServeMemory",
         RpcCoverage::OutOfScope { reason: "Linux Firecracker Mappings memfd/userfaultfd VMM path" },
