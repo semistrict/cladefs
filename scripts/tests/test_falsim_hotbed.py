@@ -488,6 +488,32 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 self.assertEqual(nem["max_clock_step_ms"], args.max_clock_step_ms)
                 self.assertEqual(nem["clock_drift_prob_ppm"], args.clock_drift_change_ppm // scale)
                 self.assertEqual(nem["max_clock_drift_ppm"], args.max_clock_drift_ppm)
+                self.assertEqual(nem["replace_prob_ppm"], 0 if suite == "vm_handover" else args.replace_ppm)
+
+        # Mixed-version per-node rootfs overrides host-b while leaving bucket/host-a/driver on primary.
+        mixed_args = explore.parse_args(
+            [
+                "--suite",
+                "full_chaos",
+                "--rootfs",
+                "cladefs-snap://fsnap-old",
+                "--host-b-rootfs",
+                "cladefs-snap://fsnap-new",
+                "--host-b-root-hash",
+                "sha256:newhash",
+            ]
+        )
+        mixed_spec, _ = explore.build_cluster_spec(
+            mixed_args,
+            "cladefs-snap://fsnap-old",
+            root_hash="sha256:oldhash",
+            host_b_root_ref="cladefs-snap://fsnap-new",
+            host_b_root_hash="sha256:newhash",
+        )
+        roots_by_node = {n["name"]: (n["root"], n["root_hash"]) for n in mixed_spec["nodes"]}
+        self.assertEqual(roots_by_node["host-a"], ("cladefs-snap://fsnap-old", "sha256:oldhash"))
+        self.assertEqual(roots_by_node["host-b"], ("cladefs-snap://fsnap-new", "sha256:newhash"))
+        self.assertEqual(roots_by_node["bucket"], ("cladefs-snap://fsnap-old", "sha256:oldhash"))
 
     def test_hotbed_explore_streams_downloads_artifacts_and_validates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, _MockHotbedBridge() as bridge:

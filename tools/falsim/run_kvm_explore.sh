@@ -108,10 +108,10 @@ esac
 # #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, #32 hugepage
 # DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds,
 # #35 pre-mount snapshot crash-restarts + idle dirty-log skip, #36 zero-MMIO VirtIO PIO/ISR,
-# shared-page timer, and buffered trace events, #38 zero-exit coverage open check, and #40
-# cross-node semantic state guidance, persistent corpus, fast SIMD SanCov scan, and per-branch
-# max_probes).
-PINNED_FALSIM_REV=ee168e530ca3932a58a75c9d33b117a0648bd248
+# shared-page timer, and buffered trace events, #38 zero-exit coverage open check, #40 cross-node
+# semantic state guidance, persistent corpus, fast SIMD SanCov scan, and per-branch max_probes,
+# and #41 ReplaceNode wiped-disk pod replacement + mixed-version per-node rootfs clusters).
+PINNED_FALSIM_REV=7dfbbbc8b32abfac90484b2fd6e935493c07d3d9
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
