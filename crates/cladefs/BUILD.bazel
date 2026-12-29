@@ -251,6 +251,7 @@ _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
 
 _INTEGRATION_TESTS = {
     "cells": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
+    "chaos_client": {"linux": True, "common": True, "bins": ["cladefs-chaos-client", "cladefsctl", "cladefsd"], "data": [], "isolated": True},
     "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     # board 17698: a cold restart's anonymous memory against `[memory] bytes`, sampled from /proc.
     "cold_restart_memory": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "timeout": "long"},
@@ -273,6 +274,7 @@ _INTEGRATION_TESTS = {
 }
 
 _BIN_TARGETS = {
+    "cladefs-chaos-client": ":cladefs-chaos-client",
     "cladefsd": ":cladefsd_for_test",
     "cladefsctl": ":cladefsctl_for_test",
 }

@@ -1619,6 +1619,97 @@ mod linux_main {
         })
     }
 
+    async fn read_info_and_manifest(
+        state: &AgentState,
+        key: (u64, u64),
+        client: &Arc<CellClient>,
+        op: &str,
+    ) -> std::result::Result<(cladefs::ExtentInfo, Manifest), Value> {
+        let (tenant, cell) = key;
+        let info = match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.info_async()).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(errno)) => {
+                state.evict_if_lost(key, client).await;
+                return Err(classify_errno(&format!("{op}.info"), errno));
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.evict_if_lost(key, client).await;
+                return Err(transient_reply(format!("{op}.info timeout")));
+            }
+        };
+        let root_bytes = match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.root_async()).await
+        {
+            Ok(Ok(root)) => root,
+            Ok(Err(errno)) => {
+                state.evict_if_lost(key, client).await;
+                return Err(classify_errno(&format!("{op}.root"), errno));
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.evict_if_lost(key, client).await;
+                return Err(transient_reply(format!("{op}.root timeout")));
+            }
+        };
+        let manifest = match Manifest::parse(&root_bytes, client.cell()) {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(fatal_reply(
+                    "extent_corrupt",
+                    format!("{op} root {tenant}/{cell}: {e:#}"),
+                ));
+            }
+        };
+        Ok((info, manifest))
+    }
+
+    async fn reopen_cell_fresh(
+        state: &AgentState,
+        key: (u64, u64),
+        client: Option<Arc<CellClient>>,
+        keep_open: bool,
+        op: &str,
+    ) -> std::result::Result<Arc<CellClient>, Value> {
+        let (tenant, cell) = key;
+        let cached = state.take_open_cell(key).await;
+        if cached.is_some() || client.is_some() {
+            // Closing all agent references drops the vms.sock connection so cladefsd closes the
+            // OpenCell before the fresh bucket-checked open below.
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(cached);
+                drop(client);
+            })
+            .await;
+        }
+        let vms_sock = state.vms_sock.clone();
+        let cid = CellId { tenant, id: cell };
+        let reopened = tokio::task::spawn_blocking(move || {
+            DaemonConnection::connect(&vms_sock)?.open_cell(cid)
+        })
+        .await;
+        match reopened {
+            Ok(Ok(fresh)) => {
+                let arc = Arc::new(fresh);
+                if keep_open {
+                    state.open_cells.lock().await.insert(key, Arc::clone(&arc));
+                }
+                Ok(arc)
+            }
+            Ok(Err(err)) if matches!(err.errno(), Some(Errno::ESTALE | Errno::ENOENT)) => {
+                let errno_name = err.errno().and_then(Errno::name).unwrap_or("ESTALE");
+                Err(json!({
+                    "ok": false,
+                    "fatal": false,
+                    "stale_fenced": true,
+                    "errno": errno_name,
+                    "error": format!("{op} reopen fenced/gone: {err:#}"),
+                }))
+            }
+            Ok(Err(err)) => Err(classify_cladefs_error(&format!("{op}.reopen"), &err)),
+            Err(e) => Err(transient_reply(format!("{op}.reopen join: {e}"))),
+        }
+    }
+
     async fn op_verify_extents(state: &AgentState, req: &Value) -> Value {
         let tenant = req_u64(req, "tenant", 0);
         let cell = req_u64(req, "cell", 0);
@@ -1628,6 +1719,7 @@ mod linux_main {
         let expected_min_commits = req_u64(req, "expected_min_commits", 0);
         let expected_min_size = req_u64(req, "expected_min_size", 0);
         let strict_min = req_bool(req, "strict_min", false);
+        let force_reopen = req_bool(req, "force_reopen", false);
         let max_extents = req_u64(req, "max_extents", 24).clamp(1, 256) as usize;
         let keep_open = req_bool(req, "keep_open", true);
 
@@ -1635,22 +1727,55 @@ mod linux_main {
         let io_lock = state.cell_io_lock(key).await;
         let _guard = io_lock.lock().await;
 
-        let client = match state.get_or_open_cell(tenant, cell, keep_open).await {
-            Ok(c) => c,
-            Err(v) => return v,
-        };
-        let info = match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.info_async()).await {
-            Ok(Ok(info)) => info,
-            Ok(Err(errno)) => {
-                state.evict_if_lost(key, &client).await;
-                return classify_errno("VerifyExtents.info", errno);
+        let mut client = if force_reopen {
+            // Drop any cached handle, open once to consume any `Kept` handle parked by an earlier
+            // `CreateCell` (even if our cached entry was a dead connection from a previous daemon),
+            // and then close and reopen a second time so cladefsd is guaranteed to validate against
+            // the authoritative bucket head.
+            let first = match reopen_cell_fresh(state, key, None, false, "VerifyExtents").await {
+                Ok(c) => c,
+                Err(v) => return v,
+            };
+            match reopen_cell_fresh(state, key, Some(first), keep_open, "VerifyExtents").await {
+                Ok(c) => c,
+                Err(v) => return v,
             }
-            // Timed out: answered as a transient failure, naming the call.
-            Err(_) => {
-                state.evict_if_lost(key, &client).await;
-                return transient_reply("VerifyExtents.info timeout");
+        } else {
+            match state.get_or_open_cell(tenant, cell, keep_open).await {
+                Ok(c) => c,
+                Err(v) => return v,
             }
         };
+        let (mut info, mut manifest) =
+            match read_info_and_manifest(state, key, &client, "VerifyExtents").await {
+                Ok(pair) => pair,
+                Err(v) => return v,
+            };
+
+        // CladeFS reads on an already-open handle (or a parked `Kept` handle adopted from
+        // `CreateCell`) are purely local and do not re-read the bucket head: a host fenced by
+        // another owner legally serves its pre-fencing state until its next write or reopen.
+        // Whenever an apparent size or commit regression is observed (and we haven't already
+        // forced a bucket-checked reopen above), force a close and fresh bucket-checked reopen
+        // before reporting `DATA_LOSS`. If reopening fails with `ESTALE` or `ENOENT`, this host
+        // was merely holding a fenced stale handle; if reopening succeeds and still observes
+        // `< expected_min`, the regression is confirmed against the bucket head.
+        let looks_regressed = (expected_min_size > 0 && info.capacity < expected_min_size)
+            || (expected_min_commits > 0 && manifest.commits < expected_min_commits);
+        if !force_reopen && looks_regressed {
+            client = match reopen_cell_fresh(state, key, Some(client), keep_open, "VerifyExtents")
+                .await
+            {
+                Ok(c) => c,
+                Err(v) => return v,
+            };
+            (info, manifest) =
+                match read_info_and_manifest(state, key, &client, "VerifyExtents.reopen").await {
+                    Ok(pair) => pair,
+                    Err(v) => return v,
+                };
+        }
+
         if strict_min && info.capacity < expected_min_size {
             return fatal_reply(
                 "size_regression",
@@ -1660,28 +1785,6 @@ mod linux_main {
                 ),
             );
         }
-        let root_bytes = match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.root_async()).await
-        {
-            Ok(Ok(root)) => root,
-            Ok(Err(errno)) => {
-                state.evict_if_lost(key, &client).await;
-                return classify_errno("VerifyExtents.root", errno);
-            }
-            // Timed out: answered as a transient failure, naming the call.
-            Err(_) => {
-                state.evict_if_lost(key, &client).await;
-                return transient_reply("VerifyExtents.root timeout");
-            }
-        };
-        let manifest = match Manifest::parse(&root_bytes, client.cell()) {
-            Ok(m) => m,
-            Err(e) => {
-                return fatal_reply(
-                    "extent_corrupt",
-                    format!("VerifyExtents root {tenant}/{cell}: {e:#}"),
-                );
-            }
-        };
         if strict_min && manifest.commits < expected_min_commits {
             return fatal_reply(
                 "data_loss",
@@ -1769,43 +1872,7 @@ mod linux_main {
         })
     }
 
-    async fn op_upload_cell(state: &AgentState, req: &Value) -> Value {
-        let tenant = req_u64(req, "tenant", 0);
-        let cell = req_u64(req, "cell", 0);
-        if cell == 0 {
-            return transient_reply("UploadCell requires non-zero cell");
-        }
-        // If held open locally, flush via Commit::Uploaded first.
-        let maybe_open = state.open_cells.lock().await.get(&(tenant, cell)).cloned();
-        if let Some(open) = maybe_open
-            && !open.daemon_lost()
-        {
-            match tokio::time::timeout(
-                DEFAULT_RPC_TIMEOUT,
-                open.commit_async(None, Commit::Uploaded),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(errno)) => {
-                    state.evict_if_lost((tenant, cell), &open).await;
-                    if is_fatal_errno(errno) {
-                        return classify_errno("UploadCell.commit", errno);
-                    }
-                }
-                // Timed out under faults: this check skipped; a fatal answer is checked above.
-                Err(_) => {}
-            }
-        }
-        op_sync_cell(state, req).await
-    }
-
-    async fn op_sync_cell(state: &AgentState, req: &Value) -> Value {
-        let tenant = req_u64(req, "tenant", 0);
-        let cell = req_u64(req, "cell", 0);
-        if cell == 0 {
-            return transient_reply("SyncCell requires non-zero cell");
-        }
+    async fn sync_cell_rpc_only(state: &AgentState, tenant: u64, cell: u64) -> Value {
         let mut client = match state.control_client().await {
             Ok(c) => c,
             Err(e) => return transient_reply(e),
@@ -1829,6 +1896,227 @@ mod linux_main {
                 transient_reply("SyncCell timeout")
             }
         }
+    }
+
+    async fn read_live_manifest_commits(
+        state: &AgentState,
+        key: (u64, u64),
+        client: &Arc<CellClient>,
+    ) -> std::result::Result<u64, Value> {
+        let root_bytes = match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.root_async()).await
+        {
+            Ok(Ok(root)) => root,
+            Ok(Err(errno)) => {
+                state.evict_if_lost(key, client).await;
+                return Err(classify_errno("SyncCell.root", errno));
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.evict_if_lost(key, client).await;
+                return Err(transient_reply("SyncCell.root timeout"));
+            }
+        };
+        let (tenant, cell) = key;
+        match Manifest::parse(&root_bytes, client.cell()) {
+            Ok(m) => Ok(m.commits),
+            Err(e) => {
+                Err(fatal_reply("extent_corrupt", format!("SyncCell root {tenant}/{cell}: {e:#}")))
+            }
+        }
+    }
+
+    async fn finish_tracked_sync(
+        state: &AgentState,
+        key: (u64, u64),
+        tracked: Option<&Arc<CellClient>>,
+        before_commits: Option<u64>,
+        flush_succeeded: bool,
+        sync_rpc_ok: bool,
+        mut resp: Value,
+    ) -> Value {
+        let (tenant, cell) = key;
+        if (!flush_succeeded && !sync_rpc_ok)
+            || resp.get("fatal").and_then(Value::as_bool) == Some(true)
+        {
+            return resp;
+        }
+        let (Some(before), Some(open)) = (before_commits, tracked) else {
+            return resp;
+        };
+        if open.daemon_lost() {
+            // An acknowledged `Commit::Uploaded` on `open` already proved `before` bucket-durable
+            // before the connection was lost.
+            if flush_succeeded {
+                resp["synced_commits"] = json!(before);
+            }
+            return resp;
+        }
+        // When only the control-plane `SyncCell` succeeded (not `open.commit_async(Uploaded)`),
+        // report `synced_commits` only if the same live daemon connection stayed up across the
+        // sync, guaranteeing no crash-restart dropped un-uploaded `Commit::Ordered` commits
+        // between reading `before_commits` and completing the durability barrier. On the same live
+        // handle under `cell_io_lock`, a smaller commit count is a real regression and a fatal root
+        // parse/read error must never be masked by a successful sync reply.
+        match read_live_manifest_commits(state, key, open).await {
+            Ok(after) if after < before => fatal_reply(
+                "data_loss",
+                format!(
+                    "DATA_LOSS root commit regression across sync on cell {tenant}/{cell}: after={after} < before={before}"
+                ),
+            ),
+            Ok(_after) => {
+                resp["synced_commits"] = json!(before);
+                resp
+            }
+            Err(err_val) if err_val.get("fatal").and_then(Value::as_bool) == Some(true) => err_val,
+            Err(_transient) => {
+                if flush_succeeded {
+                    resp["synced_commits"] = json!(before);
+                }
+                resp
+            }
+        }
+    }
+
+    async fn drop_ephemeral_client(client: Option<Arc<CellClient>>) {
+        if let Some(client) = client {
+            // Drop on a blocking thread so if this was a temporary handle (not cached in
+            // `state.open_cells`), closing the vms.sock fd completes cleanly before returning.
+            let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+        }
+    }
+
+    async fn op_upload_cell(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        if cell == 0 {
+            return transient_reply("UploadCell requires non-zero cell");
+        }
+        let track_commits = req_bool(req, "track_commits", false);
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+
+        // Pass `keep_open = false` when sampling so an already-cached handle stays cached, while a
+        // closed cell is only opened temporarily and released before returning (avoiding `EBUSY`
+        // on a subsequent in-place `PlaceCell`).
+        let tracked = if track_commits {
+            match state.get_or_open_cell(tenant, cell, false).await {
+                Ok(c) => Some(c),
+                Err(v) => {
+                    if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        return v;
+                    }
+                    None
+                }
+            }
+        } else {
+            state.open_cells.lock().await.get(&key).cloned().filter(|c| !c.daemon_lost())
+        };
+        let mut before_commits = None;
+        if track_commits && let Some(open) = tracked.as_ref() {
+            match read_live_manifest_commits(state, key, open).await {
+                Ok(commits) => before_commits = Some(commits),
+                Err(v) => {
+                    if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        drop_ephemeral_client(tracked).await;
+                        return v;
+                    }
+                }
+            }
+        }
+
+        // If held open locally, flush via Commit::Uploaded first.
+        let mut flush_succeeded = false;
+        if let Some(open) = tracked.as_ref()
+            && !open.daemon_lost()
+        {
+            match tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                open.commit_async(None, Commit::Uploaded),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    flush_succeeded = true;
+                }
+                Ok(Err(errno)) => {
+                    state.evict_if_lost(key, open).await;
+                    if is_fatal_errno(errno) {
+                        drop_ephemeral_client(tracked).await;
+                        return classify_errno("UploadCell.commit", errno);
+                    }
+                }
+                // Timed out under faults: this check skipped; a fatal answer is checked above.
+                Err(_) => {}
+            }
+        }
+        let resp = sync_cell_rpc_only(state, tenant, cell).await;
+        // Either an acknowledged `Commit::Uploaded` OR a successful `SyncCell` confirms that every
+        // commit ordered before the barrier is bucket-durable.
+        let sync_rpc_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+        let out = finish_tracked_sync(
+            state,
+            key,
+            tracked.as_ref(),
+            before_commits,
+            flush_succeeded,
+            sync_rpc_ok,
+            resp,
+        )
+        .await;
+        drop_ephemeral_client(tracked).await;
+        out
+    }
+
+    async fn op_sync_cell(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        if cell == 0 {
+            return transient_reply("SyncCell requires non-zero cell");
+        }
+        let track_commits = req_bool(req, "track_commits", false);
+        if !track_commits {
+            return sync_cell_rpc_only(state, tenant, cell).await;
+        }
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+        let tracked = match state.get_or_open_cell(tenant, cell, false).await {
+            Ok(c) => Some(c),
+            Err(v) => {
+                if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                    return v;
+                }
+                None
+            }
+        };
+        let mut before_commits = None;
+        if let Some(open) = tracked.as_ref() {
+            match read_live_manifest_commits(state, key, open).await {
+                Ok(commits) => before_commits = Some(commits),
+                Err(v) => {
+                    if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        drop_ephemeral_client(tracked).await;
+                        return v;
+                    }
+                }
+            }
+        }
+        let resp = sync_cell_rpc_only(state, tenant, cell).await;
+        let sync_rpc_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+        let out = finish_tracked_sync(
+            state,
+            key,
+            tracked.as_ref(),
+            before_commits,
+            false,
+            sync_rpc_ok,
+            resp,
+        )
+        .await;
+        drop_ephemeral_client(tracked).await;
+        out
     }
 
     async fn op_stat_cell(state: &AgentState, req: &Value) -> Value {
@@ -5664,7 +5952,6 @@ mod linux_main {
         deleted: bool,
         expected_min_size: u64,
         expected_min_commits: u64,
-        pending_ordered_commits: u64,
         bucket: String,
         owner_host_idx: usize,
         owner_gen: u64,
@@ -5725,7 +6012,6 @@ mod linux_main {
                     deleted: false,
                     expected_min_size: 0,
                     expected_min_commits: 0,
-                    pending_ordered_commits: 0,
                     bucket: "cladefs".to_owned(),
                     owner_host_idx: idx % 2,
                     owner_gen: 1,
@@ -6105,7 +6391,6 @@ mod linux_main {
                     c.deleted = false;
                     c.expected_min_size = cap;
                     c.expected_min_commits = 0;
-                    c.pending_ordered_commits = 0;
                 }
             }
         }
@@ -6199,7 +6484,6 @@ mod linux_main {
                     c.token = tok;
                     c.expected_min_size = cap;
                     c.expected_min_commits = 0;
-                    c.pending_ordered_commits = 0;
                     c.versions.clear();
                     c.last_fdisk_seed = 0;
                     c.last_fdisk_tail = None;
@@ -6261,13 +6545,8 @@ mod linux_main {
             ctx.probes.add_commits(committed_now);
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
-                if did_upload {
-                    c.expected_min_commits = c.expected_min_commits.max(commits);
-                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
-                } else if c.owner_gen == slot.owner_gen {
-                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
-                }
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && did_upload {
+                c.expected_min_commits = c.expected_min_commits.max(commits);
             }
         }
     }
@@ -6359,16 +6638,24 @@ mod linux_main {
             return;
         };
         let op = if rng.chance(50) { "UploadCell" } else { "SyncCell" };
-        let req = json!({ "op": op, "tenant": tenant, "cell": cell });
+        let req = json!({
+            "op": op,
+            "tenant": tenant,
+            "cell": cell,
+            "track_commits": slot.mode == CellMode::Extent,
+        });
         let Some(resp) = clients.call(ctx, slot.owner_host_idx, &req, Duration::from_secs(3)).await
         else {
             return;
         };
-        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        if let Some(synced) = req_opt_u64(&resp, "synced_commits") {
+            // A confirmed `synced_commits` on a live daemon handle is bucket-durable for this
+            // non-deleted `(tenant, cell)` regardless of concurrent placement races or a trailing
+            // control-RPC timeout after `Commit::Uploaded` succeeded, just like `did_upload`.
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && c.owner_gen == slot.owner_gen {
-                c.expected_min_commits = c.expected_min_commits.max(slot.pending_ordered_commits);
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                c.expected_min_commits = c.expected_min_commits.max(synced);
             }
         }
     }
@@ -6409,17 +6696,26 @@ mod linux_main {
                 return;
             }
             // Upload so the version is visible on both hosts!
-            let _ = clients
+            let sync_resp = clients
                 .call(
                     ctx,
                     slot.owner_host_idx,
-                    &json!({ "op": "SyncCell", "tenant": tenant, "cell": cell }),
+                    &json!({
+                        "op": "SyncCell",
+                        "tenant": tenant,
+                        "cell": cell,
+                        "track_commits": slot.mode == CellMode::Extent,
+                    }),
                     Duration::from_secs(2),
                 )
                 .await;
+            let synced_commits = sync_resp.as_ref().and_then(|r| req_opt_u64(r, "synced_commits"));
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
             if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                if let Some(synced) = synced_commits {
+                    c.expected_min_commits = c.expected_min_commits.max(synced);
+                }
                 if !c.versions.contains(&v) {
                     c.versions.push(v);
                     if c.versions.len() > 6 {
@@ -6519,15 +6815,22 @@ mod linux_main {
 
         // Sync before takeover so uploaded durability invariants advance cleanly.
         if rng.chance(70) {
-            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
-            let _ = clients
-                .call(
-                    ctx,
-                    slot.owner_host_idx,
-                    &json!({ "op": "SyncCell", "tenant": tenant, "cell": cell }),
-                    Duration::from_secs(2),
-                )
-                .await;
+            let sync_req = json!({
+                "op": "SyncCell",
+                "tenant": tenant,
+                "cell": cell,
+                "track_commits": slot.mode == CellMode::Extent,
+            });
+            if let Some(resp) =
+                clients.call(ctx, slot.owner_host_idx, &sync_req, Duration::from_secs(2)).await
+                && let Some(synced) = req_opt_u64(&resp, "synced_commits")
+            {
+                let mut m = ctx.model.lock().await;
+                let c = &mut m.cells[slot_idx];
+                if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                    c.expected_min_commits = c.expected_min_commits.max(synced);
+                }
+            }
         }
 
         let target_host = if allow_same_host_reattach && rng.chance(45) {
@@ -6549,8 +6852,10 @@ mod linux_main {
             {
                 let mut m = ctx.model.lock().await;
                 let c = &mut m.cells[slot_idx];
-                if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
-                    c.token = c.token.max(new_tok);
+                if c.cladefs_id == Some((tenant, cell)) && !c.deleted && new_tok >= c.token {
+                    c.owner_host_idx = target_host;
+                    c.owner_gen += 1;
+                    c.token = new_tok;
                 }
             }
             return;
@@ -6563,15 +6868,12 @@ mod linux_main {
         });
         let drop_first = target_host == slot.owner_host_idx || rng.chance(75);
         if drop_first && target_host == slot.owner_host_idx {
-            // Invalidate any in-flight `SyncCell` / local-only `Ordered` commits from the prior
-            // generation BEFORE calling `DropCell` on the current owner, so a concurrent
-            // `SyncCell` that lands after `DropCell` + re-attach cannot promote discarded local
-            // commits into `expected_min_commits`.
+            // Invalidate any in-flight generation-scoped checks BEFORE calling `DropCell` on the
+            // current owner.
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
             if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
                 c.owner_gen += 1;
-                c.pending_ordered_commits = c.expected_min_commits;
             }
         }
         let req = json!({
@@ -6595,7 +6897,6 @@ mod linux_main {
                     c.owner_host_idx = target_host;
                     c.owner_gen += 1;
                     c.token = new_tok;
-                    c.pending_ordered_commits = c.expected_min_commits;
                 }
             }
             if old_host != target_host && rng.chance(60) {
@@ -7498,13 +7799,8 @@ mod linux_main {
             bucket_cell::buggify::probe("pressure_reclaim_burst_ok");
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
-                if did_upload {
-                    c.expected_min_commits = c.expected_min_commits.max(commits);
-                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
-                } else if c.owner_gen == slot.owner_gen {
-                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
-                }
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && did_upload {
+                c.expected_min_commits = c.expected_min_commits.max(commits);
             }
         }
 
@@ -7944,7 +8240,6 @@ mod linux_main {
                                     deleted: false,
                                     expected_min_size: DEFAULT_CELL_CAPACITY,
                                     expected_min_commits: 0,
-                                    pending_ordered_commits: 0,
                                     bucket,
                                     owner_host_idx: child_host,
                                     owner_gen: 1,
@@ -7982,8 +8277,6 @@ mod linux_main {
                                 let mut m = ctx.model.lock().await;
                                 if let Some(c) = m.cells.get_mut(child_idx) {
                                     c.expected_min_commits = c.expected_min_commits.max(commits);
-                                    c.pending_ordered_commits =
-                                        c.pending_ordered_commits.max(commits);
                                 }
                             }
                         }
@@ -8034,7 +8327,6 @@ mod linux_main {
                 let mut m = ctx.model.lock().await;
                 if let Some(c) = m.cells.get_mut(1) {
                     c.expected_min_commits = c.expected_min_commits.max(commits);
-                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
                 }
             }
         }
@@ -8747,6 +9039,9 @@ mod linux_main {
 
             match slot.mode {
                 CellMode::Extent => {
+                    // Always force a bucket-checked reopen in the quiescent final pass so a fenced
+                    // host still holding a cached/Kept handle at `expected_min_commits` cannot
+                    // mask corruption or divergence on the authoritative bucket copy.
                     let req = json!({
                         "op": "VerifyExtents",
                         "tenant": tenant,
@@ -8754,14 +9049,68 @@ mod linux_main {
                         "expected_min_commits": slot.expected_min_commits,
                         "expected_min_size": slot.expected_min_size,
                         "strict_min": true,
+                        "force_reopen": true,
                         "max_extents": 32,
                         "keep_open": false,
                     });
-                    if let Some(resp) =
-                        clients.call(ctx, verify_host, &req, Duration::from_secs(4)).await
-                        && resp.get("ok").and_then(Value::as_bool) == Some(true)
+                    let mut resp =
+                        clients.call(ctx, verify_host, &req, Duration::from_secs(4)).await;
+                    if !ctx.fatal_flag.load(Ordering::Acquire)
+                        && resp.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                            != Some(true)
+                    {
+                        // `verify_host` may have been fenced during chaos (e.g. by a cancelled
+                        // `PlaceCell`/`CreateCell` or timed-out `AttachCell`); re-attach with a
+                        // fresh token and strictly verify against the live bucket head.
+                        for dst in [verify_host, 1 - verify_host] {
+                            if !up[dst] || ctx.fatal_flag.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let tok = ctx.model.lock().await.alloc_token() + 100;
+                            let cap = slot.expected_min_size.max(DEFAULT_CELL_CAPACITY);
+                            let attach = clients
+                                .call(
+                                    ctx,
+                                    dst,
+                                    &json!({
+                                        "op": "AttachCell",
+                                        "tenant": tenant,
+                                        "cell": cell,
+                                        "capacity": cap,
+                                        "token": tok,
+                                        "kind": "disk",
+                                        "drop_first": true,
+                                        "place_after": true,
+                                    }),
+                                    Duration::from_secs(3),
+                                )
+                                .await;
+                            if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                {
+                                    let mut m = ctx.model.lock().await;
+                                    m.cells[idx].owner_host_idx = dst;
+                                    m.cells[idx].token = tok;
+                                }
+                                resp = clients.call(ctx, dst, &req, Duration::from_secs(4)).await;
+                                if resp.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                                    == Some(true)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if resp.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                        == Some(true)
                     {
                         ctx.probes.inc_verifies();
+                    } else if !ctx.fatal_flag.load(Ordering::Acquire) {
+                        eprintln!(
+                            "final_verification_pass unverified extent cell {} ({tenant}/{cell}) resp={resp:?}",
+                            slot.logical_id
+                        );
                     }
                 }
                 CellMode::Fdisk => {
