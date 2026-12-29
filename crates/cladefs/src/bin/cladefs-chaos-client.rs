@@ -10038,10 +10038,6 @@ mod linux_main {
         let _ = push_scoped_peers(ctx, clients, &all_hosts).await;
     }
 
-    // =========================================================================
-    // Final quiescent verification pass across all live shared cells
-    // =========================================================================
-
     async fn final_verification_pass(ctx: &OrchestrateCtx, clients: &mut AgentClients) {
         let num_hosts = ctx.cfg.hosts.len();
         let mut up = vec![false; num_hosts];
