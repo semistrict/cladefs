@@ -662,23 +662,46 @@ pub(crate) async fn make_version(
     path: PathBuf,
     keep_last: Option<u32>,
 ) -> Result<u64, CellError> {
-    with_cell_detailed(daemon, &path, async |open_cell| {
-        let (id, epoch) = open_cell
-            .make_version_at(keep_last)
-            .await
-            .map_err(|err| error_of(format_args!("making a version of {}", path.display()), err))?;
-        cladefs_core::caller::until_gone(open_cell.uploaded_detailed(epoch))
-            .await
-            .ok_or(Errno::ECONNABORTED)?
-            .map_err(|err| {
+    if keep_last.is_none() {
+        return with_cell_detailed(daemon, &path, async |open_cell| {
+            let (id, epoch) = open_cell.make_version_at(None).await.map_err(|err| {
+                error_of(format_args!("making a version of {}", path.display()), err)
+            })?;
+            cladefs_core::caller::until_gone(open_cell.uploaded_detailed(epoch))
+                .await
+                .ok_or(Errno::ECONNABORTED)?
+                .map_err(|err| {
+                    error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
+                })?;
+            Ok(id)
+        })
+        .await;
+    }
+    if cladefs_core::caller::is_gone() {
+        return Err(Errno::ECONNABORTED.into());
+    }
+    // Tie `keep_last` cache invalidation to upload completion inside a daemon task so caller
+    // disconnect during `until_gone` cannot skip eviction once the uploader publishes the prune.
+    let d = Arc::clone(daemon);
+    let task = daemon.spawn(async move {
+        with_cell_detailed(&d, &path, async |open_cell| {
+            let (id, epoch) = open_cell.make_version_at(keep_last).await.map_err(|err| {
+                error_of(format_args!("making a version of {}", path.display()), err)
+            })?;
+            let cell = open_cell.cell();
+            let res = open_cell.uploaded_detailed(epoch).await;
+            d.versions.invalidate_cell_block_readers(cell);
+            res.map_err(|err| {
                 error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
             })?;
-        if keep_last.is_some() {
-            daemon.versions.invalidate_cell_block_readers(open_cell.cell());
-        }
-        Ok(id)
-    })
-    .await
+            Ok(id)
+        })
+        .await
+    });
+    cladefs_core::caller::until_gone(task)
+        .await
+        .ok_or(Errno::ECONNABORTED)?
+        .map_err(|_| CellError::from(Errno::EIO))?
 }
 
 /// cladefs: the versions of the cell at `path` on `daemon` ([`OpenCell::versions`]).

@@ -189,11 +189,13 @@ type CladefsdClient interface {
 	// Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
 	// image) without taking a placement, mutating the cell, or leaving a local cell copy (acquires
 	// a temporary GC reader pin in the bucket while open).
-	// `len == 0` probes the image's logical capacity without reading data; `len` is capped at
-	// 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
-	// (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the
-	// version is not an initialized disk block image, and PERMISSION_DENIED (EACCES) if shredded
-	// or forgotten.
+	// `len == 0` always re-verifies the version against the bucket's trusted head and probes the
+	// image's logical capacity without reading data; `len > 0` (capped at 4 MiB) may reuse a cached
+	// pinned block reader for a bounded re-verification TTL (local drops/prunes/deletes invalidate
+	// immediately). Returns NOT_FOUND (ENOENT) if the cell or version does not exist,
+	// INVALID_ARGUMENT (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past
+	// capacity, or the version is not an initialized disk block image, and PERMISSION_DENIED
+	// (EACCES) if shredded or forgotten.
 	ReadVersion(ctx context.Context, in *ReadVersionRequest, opts ...grpc.CallOption) (*ReadVersionResponse, error)
 	// cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
 	// listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
@@ -1129,11 +1131,13 @@ type CladefsdServer interface {
 	// Reads a byte range from an uploaded, immutable disk version (`Kind::Disk`, `CLADEBLK` block
 	// image) without taking a placement, mutating the cell, or leaving a local cell copy (acquires
 	// a temporary GC reader pin in the bucket while open).
-	// `len == 0` probes the image's logical capacity without reading data; `len` is capped at
-	// 4 MiB. Returns NOT_FOUND (ENOENT) if the cell or version does not exist, INVALID_ARGUMENT
-	// (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past capacity, or the
-	// version is not an initialized disk block image, and PERMISSION_DENIED (EACCES) if shredded
-	// or forgotten.
+	// `len == 0` always re-verifies the version against the bucket's trusted head and probes the
+	// image's logical capacity without reading data; `len > 0` (capped at 4 MiB) may reuse a cached
+	// pinned block reader for a bounded re-verification TTL (local drops/prunes/deletes invalidate
+	// immediately). Returns NOT_FOUND (ENOENT) if the cell or version does not exist,
+	// INVALID_ARGUMENT (EINVAL) if `cell == 0`, `version == 0`, `len > 4 MiB`, `offset` is past
+	// capacity, or the version is not an initialized disk block image, and PERMISSION_DENIED
+	// (EACCES) if shredded or forgotten.
 	ReadVersion(context.Context, *ReadVersionRequest) (*ReadVersionResponse, error)
 	// cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
 	// listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
