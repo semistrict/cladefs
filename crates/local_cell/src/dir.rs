@@ -989,6 +989,10 @@ impl File for DiskFile {
 
     fn sync(&self) -> io::Result<()> {
         {
+            // Retry any pending tail truncation before syncing, then drop `tail_lock` so
+            // blocking `fdatasync` never stalls sibling `size()` / `write_at()` calls; callers
+            // needing write-vs-sync serialization hold `pages::Shared::backing` or own a
+            // single-writer framed file.
             let mut tail = self.tail_lock();
             bucket_cell::direct::flush_pending_len(&self.file, &mut tail)?;
         }

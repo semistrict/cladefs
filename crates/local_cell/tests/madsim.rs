@@ -372,17 +372,29 @@ fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
             });
 
             // 3b. A block-aligned direct write reaching/extending past pending EOF clears
-            // pending_len immediately without relying on a fallible metadata() call, so a later
-            // sync() preserves the newly written bytes instead of truncating back to LOGICAL.
+            // pending_len immediately without calling metadata(), so a later sync() preserves
+            // the newly written bytes instead of truncating back to LOGICAL.
             let f3_ext = trigger_set_len_failure("aligned-extend");
+            let tail_block = vec![0xABu8; 4096];
             host_fs::may_block(|| {
                 assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
-                let tail_block = vec![0xABu8; 4096];
-                // Reads (metadata/stat) fail, writes succeed: clearing pending_len must not depend
-                // on metadata() when range_end >= pending.
-                host_fs::faults::set(host_fs::faults::Odds { fail: 0.0, reads: 1.0 });
-                f3_ext.under().under().write_at(&tail_block, 16_384).unwrap();
-                host_fs::faults::set(host_fs::faults::Odds::NONE);
+            });
+            host_fs::faults::set_latency(host_fs::faults::Latency {
+                meta_us: (100_000, 100_000),
+                ..host_fs::faults::Latency::NONE
+            });
+            let before = madsim::time::Instant::now();
+            host_fs::blocking_async(|| f3_ext.under().under().write_at(&tail_block, 16_384))
+                .await
+                .unwrap();
+            let elapsed = before.elapsed();
+            host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+            assert_eq!(
+                elapsed,
+                Duration::ZERO,
+                "aligned write extending past pending_len must not call File::metadata()"
+            );
+            host_fs::may_block(|| {
                 assert_eq!(f3_ext.size().unwrap(), PADDED);
                 f3_ext.under().under().sync().unwrap();
                 assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
