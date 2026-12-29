@@ -613,6 +613,11 @@ def build_cluster_spec(
     )
     workers = args.workers if args.workers is not None else 4
 
+    host_mem_mib = (
+        args.host_mem_mib
+        if args.host_mem_mib is not None
+        else (384 if args.sancov_nodes.strip().lower() != "none" else 256)
+    )
     bucket_mem_mib = args.bucket_mem_mib
     bucket_disk_mib = args.bucket_disk_mib
     driver_mem_mib = (
@@ -628,7 +633,7 @@ def build_cluster_spec(
         f"max_virtual_ms={max_virtual_ms}, s3_faults={s3_faults}, fast_driver={fast_driver}, "
         f"colocate_driver={args.colocate_driver}, workers={workers}, budget_ms={budget_ms}, "
         f"clock_skew_ms={args.clock_skew_ms}, drop_ppm={args.drop_ppm}, "
-        f"mem_mib=host:{args.host_mem_mib}/bucket:{bucket_mem_mib}/driver:{driver_mem_mib}, "
+        f"mem_mib=host:{host_mem_mib}/bucket:{bucket_mem_mib}/driver:{driver_mem_mib}, "
         f"disk_mib=host:{args.host_disk_mib}/bucket:{bucket_disk_mib}, audit={run_audit}) ==="
     )
 
@@ -738,7 +743,7 @@ def build_cluster_spec(
                 role="service",
                 root=host_b_root_ref if (idx == 1 and host_b_root_ref) else root_ref,
                 root_hash=host_b_root_hash if (idx == 1 and host_b_root_ref) else root_hash,
-                mem_mib=args.host_mem_mib,
+                mem_mib=host_mem_mib,
                 disk_mib=args.host_disk_mib,
                 disk_mount="/data",
                 clock_skew_ms=args.clock_skew_ms if idx == 1 else 0,
@@ -1722,7 +1727,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--budget-ms", type=int, default=None)
     p.add_argument("--audit-drain-ms", type=int, default=3000)
-    p.add_argument("--host-mem-mib", type=int, default=256)
+    p.add_argument(
+        "--host-mem-mib",
+        type=int,
+        default=None,
+        help="Guest RAM per cladefsd host VM in MiB (default: 384 with SanCov, 256 without)",
+    )
     p.add_argument("--host-disk-mib", type=int, default=128)
     p.add_argument("--bucket-mem-mib", type=int, default=128)
     p.add_argument("--bucket-disk-mib", type=int, default=192)
@@ -1851,8 +1861,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--disk-error-ppm",
         type=int,
-        default=10_000,
-        help="Per-tick probability (ppm) of a transient disk EIO burst on an eligible host (default: 10000)",
+        default=0,
+        help=(
+            "Per-tick probability (ppm) of a transient raw block-device EIO burst on an eligible host "
+            "(default: 0; raw block write EIO can abort ext4's journal and fail post-crash superblock "
+            "mount, while cladefs injects file-level EIO/ENOSPC via buggify)"
+        ),
     )
     p.add_argument(
         "--max-disk-error-ms",

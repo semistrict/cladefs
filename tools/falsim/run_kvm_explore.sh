@@ -120,10 +120,12 @@ EXPLORE_MAX_GROUPS="${EXPLORE_MAX_GROUPS:-8}"
 EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
 EXPLORE_MINIMIZE_BUDGET_MS="${EXPLORE_MINIMIZE_BUDGET_MS:-90000}"
 EXPLORE_EDGE_PAUSE_PPM="${EXPLORE_EDGE_PAUSE_PPM:-1000}"
-# Steady-state io_error_ppm defaults to 0 so the protected S3 bucket VM's /data/s3 is not hit with
-# raw block-device EIO (cladefs-falsim-s3 injects S3 500/503/truncated faults directly); unprotected
-# cladefsd hosts receive bounded transient disk EIO bursts and disk stalls from the nemesis with
-# arm_after_mount=True, and callers can also set EXPLORE_IO_ERROR_PPM>0 safely across reboots.
+# Steady-state io_error_ppm and nemesis disk_error_ppm default to 0 because raw block-device
+# write EIO can abort ext4's journal and fail post-crash superblock mount (cladefs injects
+# file-level EIO/ENOSPC via buggify, and cladefs-falsim-s3 injects S3 500/503/truncated faults).
+# Unprotected cladefsd hosts still receive transient virtio-blk stalls (StallDisk) with
+# arm_after_mount=True, and callers can opt into EXPLORE_IO_ERROR_PPM>0 or --disk-error-ppm>0
+# safely across reboots.
 EXPLORE_IO_ERROR_PPM="${EXPLORE_IO_ERROR_PPM:-0}"
 
 CORE_SUITES="online_sweep full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash vm_handover"

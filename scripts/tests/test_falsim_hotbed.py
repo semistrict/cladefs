@@ -496,6 +496,22 @@ class ExploreHotbedBridgeTest(unittest.TestCase):
                 self.assertEqual(nem["max_disk_error_ms"], args.max_disk_error_ms)
                 self.assertEqual(nem["disk_error_io_ppm"], args.disk_error_io_ppm)
 
+        # SanCov bumps default host guest RAM to 384 MiB (256 MiB without SanCov) unless overridden.
+        sancov_args = explore.parse_args(
+            ["--suite", "pressure_reclaim_gc", "--rootfs", "cladefs-snap://fsnap-9", "--sancov-nodes", "services"]
+        )
+        sancov_spec, _ = explore.build_cluster_spec(sancov_args, "cladefs-snap://fsnap-9")
+        mem_by_node = {n["name"]: n["mem_mib"] for n in sancov_spec["nodes"]}
+        self.assertEqual(mem_by_node["host-a"], 384)
+        self.assertEqual(mem_by_node["host-b"], 384)
+
+        nosancov_args = explore.parse_args(
+            ["--suite", "pressure_reclaim_gc", "--rootfs", "cladefs-snap://fsnap-9", "--sancov-nodes", "none"]
+        )
+        nosancov_spec, _ = explore.build_cluster_spec(nosancov_args, "cladefs-snap://fsnap-9")
+        nosancov_mem = {n["name"]: n["mem_mib"] for n in nosancov_spec["nodes"]}
+        self.assertEqual(nosancov_mem["host-a"], 256)
+
         # Mixed-version per-node rootfs overrides host-b while leaving bucket/host-a/driver on primary.
         mixed_args = explore.parse_args(
             [
