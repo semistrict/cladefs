@@ -402,10 +402,24 @@ pub async fn inspect_cancellable_on<D: Dir>(
 /// (None) from a stale placement or diverged log. Only the former needs recovery.
 pub async fn inspect_for_read_on<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
+    host: Option<&crate::Host>,
+    bucket: Arc<ObjectBucket>,
+    options: Options,
+    runtime: &Runtime,
+    cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<Option<crate::InspectedMetadata>, Failure> {
+    inspect_for_read_with_head_on(claimed, host, bucket, options, runtime, None, cancel).await
+}
+
+/// Like [`inspect_for_read_on`], reusing an already-fetched [`head::Read`] on the first attempt so
+/// callers that already read the head avoid a redundant head GET and epoch listing.
+pub async fn inspect_for_read_with_head_on<D: Dir>(
+    claimed: crate::ClaimedReadOnly<D>,
     _host: Option<&crate::Host>,
     bucket: Arc<ObjectBucket>,
     options: Options,
     runtime: &Runtime,
+    mut initial_head: Option<head::Read>,
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<Option<crate::InspectedMetadata>, Failure> {
     const MAX_INSPECT_RETRIES: usize = 8;
@@ -469,7 +483,13 @@ pub async fn inspect_for_read_on<D: Dir>(
     }
 
     for attempt in 0..MAX_INSPECT_RETRIES {
-        let read = cancel.run(head::read(&*bucket, cell)).await?;
+        let read = match initial_head.take() {
+            Some(read) => {
+                cancel.check()?;
+                read
+            }
+            None => cancel.run(head::read(&*bucket, cell)).await?,
+        };
         let Some(found) = read.head()? else {
             return Err(bucket_cell::Error::NoCell.into());
         };

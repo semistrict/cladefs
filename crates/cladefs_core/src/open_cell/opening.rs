@@ -94,6 +94,9 @@ pub struct Opening {
     pub around_cache: bool,
     /// How its uploader keeps its cell in its bucket, taking its head.
     pub keeping: local_cell::upload::Options,
+    /// An already-fetched head read to reuse on the first inspect/open attempt instead of
+    /// re-reading `<C>head` and re-listing epochs.
+    initial_head: Option<bucket_cell::head::Read>,
 }
 
 /// Metadata-only snapshot returned by [`Opening::inspect`] for a closed cell (board 16190,
@@ -134,7 +137,7 @@ impl Opening {
         arena: ArenaChoice,
     ) -> Self {
         let around_cache = matches!(arena, ArenaChoice::BypassCache);
-        Self { host, arena, guest: true, around_cache, keeping }
+        Self { host, arena, guest: true, around_cache, keeping, initial_head: None }
     }
 
     #[cfg(not(madsim))]
@@ -167,6 +170,12 @@ impl Opening {
         self
     }
 
+    /// Reuses an already-fetched [`bucket_cell::head::Read`] on the first inspect or open attempt.
+    pub fn with_initial_head(mut self, head: bucket_cell::head::Read) -> Self {
+        self.initial_head = Some(head);
+        self
+    }
+
     /// Inspects metadata of the closed cell at `path` strictly read-only without taking its bucket
     /// head, mutating local disk, fencing an active writer, or returning an [`OpenCell`]
     /// (board 16190, review 724 #4453–#4461).
@@ -194,8 +203,13 @@ impl Opening {
                 return self.inspect_opened(path, &span).await.map(Some);
             }
             let keeping = self.keeping.clone();
-            let Some((meta, _)) =
-                host_cell::inspect_with_bucket_on(&self.host, path, keeping).await?
+            let Some((meta, _)) = host_cell::inspect_with_bucket_and_head_on(
+                &self.host,
+                path,
+                keeping,
+                self.initial_head.clone(),
+            )
+            .await?
             else {
                 return Ok(None);
             };
@@ -305,7 +319,13 @@ impl Opening {
                     opened
                 }
                 false => {
-                    let opened = host_cell::open_on(&self.host, path, self.keeping.clone()).await?;
+                    let opened = host_cell::open_with_head_on(
+                        &self.host,
+                        path,
+                        self.keeping.clone(),
+                        self.initial_head.clone(),
+                    )
+                    .await?;
                     OpenCell::new(path, opened, self).await?
                 }
             };
@@ -627,7 +647,7 @@ impl OpenCell {
                 return Err(err);
             }
         };
-        let Opening { host, arena, guest, around_cache, keeping: _ } = opening;
+        let Opening { host, arena, guest, around_cache, keeping: _, initial_head: _ } = opening;
         let arenas = Arenas { host: host.clone(), own: arena, public: Arc::new(public) };
         let cell = local.description().cell;
         // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).

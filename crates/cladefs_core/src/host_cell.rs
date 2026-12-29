@@ -935,6 +935,18 @@ pub async fn inspect_with_bucket_on(
     path: &Path,
     keeping: upload::Options,
 ) -> Result<Option<(local_cell::InspectedMetadata, Arc<ObjectBucket>)>, Failure> {
+    inspect_with_bucket_and_head_on(host, path, keeping, None).await
+}
+
+/// Like [`inspect_with_bucket_on`], reusing an already-fetched [`bucket_cell::head::Read`] on the
+/// first inspect attempt so callers that already read the head avoid a redundant head GET and
+/// epoch listing.
+pub async fn inspect_with_bucket_and_head_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+    initial_head: Option<bucket_cell::head::Read>,
+) -> Result<Option<(local_cell::InspectedMetadata, Arc<ObjectBucket>)>, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = host_fs::blocking_async(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
@@ -945,12 +957,13 @@ pub async fn inspect_with_bucket_on(
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    let meta = upload::inspect_for_read_on(
+    let meta = upload::inspect_for_read_with_head_on(
         claimed,
         Some(host.local()),
         bucket.clone(),
         keeping,
         &runtime,
+        initial_head,
         crate::caller::cancelled(),
     )
     .await?;
