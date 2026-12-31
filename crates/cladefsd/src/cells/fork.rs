@@ -157,26 +157,23 @@ pub(super) async fn logical_size(reader: &Arc<VersionReader>) -> Result<u64, Err
     if reader.kind() != Kind::Disk || !reader.root()?.starts_with(b"CLADEBLK") {
         return Ok(capacity);
     }
-    let reader = reader.clone();
-    blocking(move || {
-        let check = Arc::clone(&reader);
-        let image = || -> anyhow::Result<u64> {
-            let device = cladefs_fs::VersionDevice::new(reader, false)?;
-            let blocks = block_device::BlockDevice::open_read_only(
-                extent_device::DeviceHolder::new(device),
-                block_device::Options { max_extent_blocks: 512 },
-            )?;
-            Ok(blocks.size()?)
-        };
-        image().map(|size| if size == 0 { capacity } else { size }).map_err(|err| {
-            if check.halted() == Some(Errno::ESTALE) {
-                return Errno::ESTALE;
-            }
-            log::warn!("cladefsd: reading version image size: {err:#}");
-            Errno::EIO
-        })
+    let check = Arc::clone(reader);
+    let image = async {
+        let device = cladefs_fs::VersionDevice::new(Arc::clone(reader), false)?;
+        let blocks = block_device::BlockDevice::open_read_only_async(
+            extent_device::DeviceHolder::new(device),
+            block_device::Options { max_extent_blocks: 512 },
+        )
+        .await?;
+        blocks.size_async().await
+    };
+    image.await.map(|size| if size == 0 { capacity } else { size }).map_err(|err| {
+        if check.halted() == Some(Errno::ESTALE) {
+            return Errno::ESTALE;
+        }
+        log::warn!("cladefsd: reading version image size: {err:#}");
+        Errno::EIO
     })
-    .await
 }
 
 pub(super) async fn validate_size(reader: &Arc<VersionReader>, capacity: u64) -> Result<(), Errno> {
@@ -504,58 +501,56 @@ pub(super) async fn held_at_version(
                 // verification so a raw `FREE` of an inherited extent is always caught (review 423
                 // #2629).
                 let prune_equal_refs = open_cell.matches_version(&reader, false)?;
-                let src_cell = reader.clone();
-                let dst_cell = Arc::clone(open_cell);
-                let grown = blocking(move || {
-                    let check = Arc::clone(&src_cell);
-                    let map_src_err = |what: &str, err: anyhow::Error| {
-                        if check.halted() == Some(Errno::ESTALE) {
-                            return Errno::ESTALE;
-                        }
-                        log::warn!("cladefsd: {what}: {err:#}");
-                        Errno::EIO
-                    };
-                    let src_dev =
-                        cladefs_fs::VersionDevice::new(src_cell, false).map_err(|err| {
-                            map_src_err("opening snapshot disk read-only for retry check", err)
-                        })?;
-                    let src_blocks = block_device::BlockDevice::open_read_only(
-                        extent_device::DeviceHolder::new(src_dev),
-                        block_device::Options { max_extent_blocks: 512 },
-                    )
+                let check = Arc::clone(&reader);
+                let map_src_err = |what: &str, err: anyhow::Error| {
+                    if check.halted() == Some(Errno::ESTALE) {
+                        return Errno::ESTALE;
+                    }
+                    log::warn!("cladefsd: {what}: {err:#}");
+                    Errno::EIO
+                };
+                let src_dev = cladefs_fs::VersionDevice::new(Arc::clone(&reader), false)
                     .map_err(|err| {
-                        map_src_err("reading snapshot block device for retry check", err)
+                        map_src_err("opening snapshot disk read-only for retry check", err)
                     })?;
-                    let dst_dev =
-                        cladefs_fs::OpenCellDevice::new(dst_cell, None).map_err(|err| {
-                            log::warn!(
-                                "cladefsd: opening restored disk read-only for retry check: {err:#}"
-                            );
-                            Errno::EIO
-                        })?;
-                    let dst_blocks = block_device::BlockDevice::open_read_only(
-                        extent_device::DeviceHolder::new(dst_dev),
-                        block_device::Options { max_extent_blocks: 512 },
-                    )
+                let src_blocks = block_device::BlockDevice::open_read_only_async(
+                    extent_device::DeviceHolder::new(src_dev),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .await
+                .map_err(|err| {
+                    map_src_err("reading snapshot block device for retry check", err)
+                })?;
+                let dst_dev = cladefs_fs::OpenCellDevice::new(Arc::clone(open_cell), None)
                     .map_err(|err| {
                         log::warn!(
-                            "cladefsd: reading restored block device for retry check: {err:#}"
+                            "cladefsd: opening restored disk read-only for retry check: {err:#}"
                         );
                         Errno::EIO
                     })?;
-                    let dst_size = dst_blocks.size().map_err(|err| {
-                        log::warn!("cladefsd: reading restored disk size for retry check: {err:#}");
-                        Errno::EIO
-                    })?;
-                    if dst_size > capacity {
-                        return Ok(false);
-                    }
-                    dst_blocks.is_grown_from(&src_blocks, prune_equal_refs).map_err(|err| {
-                        map_src_err("comparing grown disk image for retry check", err)
-                    })
-                })
-                .await;
-                matches = grown?;
+                let dst_blocks = block_device::BlockDevice::open_read_only_async(
+                    extent_device::DeviceHolder::new(dst_dev),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .await
+                .map_err(|err| {
+                    log::warn!("cladefsd: reading restored block device for retry check: {err:#}");
+                    Errno::EIO
+                })?;
+                let dst_size = dst_blocks.size_async().await.map_err(|err| {
+                    log::warn!("cladefsd: reading restored disk size for retry check: {err:#}");
+                    Errno::EIO
+                })?;
+                matches = if dst_size > capacity {
+                    false
+                } else {
+                    dst_blocks
+                        .is_grown_from_async(&src_blocks, prune_equal_refs)
+                        .await
+                        .map_err(|err| {
+                            map_src_err("comparing grown disk image for retry check", err)
+                        })?
+                };
             }
             Ok((source_capacity, matches))
         })

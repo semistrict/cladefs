@@ -1519,7 +1519,8 @@ fn identity(fd: BorrowedFd<'_>) -> (u64, u64) {
 }
 
 /// Where in the memory `fd` has, read whole, a `mark` is: what of it holds data, as its holes hold
-/// nothing.
+/// nothing. Tolerates concurrent `FALLOC_FL_PUNCH_HOLE` (for example as a closing connection or
+/// eviction punches a reader's slab arena).
 fn find_marks(fd: BorrowedFd<'_>, marks: &[[u8; 8]]) -> Option<(u64, [u8; 8])> {
     const CHUNK: usize = 1 << 20;
     let raw = fd.as_raw_fd();
@@ -1529,11 +1530,26 @@ fn find_marks(fd: BorrowedFd<'_>, marks: &[[u8; 8]]) -> Option<(u64, [u8; 8])> {
         // SAFETY: Seeks a descriptor the caller holds.
         let data = unsafe { libc::lseek(raw, at, libc::SEEK_DATA) };
         if data < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENXIO),
+                "SEEK_DATA from {at} failed unexpectedly"
+            );
             return None;
         }
         // SAFETY: As above.
         let hole = unsafe { libc::lseek(raw, data, libc::SEEK_HOLE) };
-        assert!(hole > data);
+        assert!(
+            hole >= data,
+            "SEEK_HOLE from {data} returned {hole} ({})",
+            std::io::Error::last_os_error()
+        );
+        if hole == data {
+            // The page at `data` was concurrently punched to a hole (all zeros) between
+            // `SEEK_DATA` and `SEEK_HOLE`.
+            at = data.saturating_add(1);
+            continue;
+        }
         let mut from = data;
         while from < hole {
             let len = (CHUNK as i64 + 8).min(hole - from) as usize;
@@ -4614,4 +4630,64 @@ fn managed_surfaces_isolate_tenants() {
         let mut client = crate::control::connect(socket).await.unwrap();
         client.revoke(RevokeRequest { tenant: 2 }).await.unwrap();
     }
+}
+
+/// Regression test for ci-d20afa1e (`cladefsd hostile`): `find_marks` scans arena `memfd`s while
+/// closing connections or eviction can concurrently punch holes (`FALLOC_FL_PUNCH_HOLE`). A hole
+/// punched between `SEEK_DATA` and `SEEK_HOLE` returns `hole == data` and must be skipped rather
+/// than panicking, while marks on unpunched pages are still found.
+#[test]
+fn find_marks_tolerates_concurrent_hole_punching() {
+    use std::os::fd::FromRawFd;
+    use std::sync::atomic::AtomicBool;
+
+    const PAGES: usize = 64;
+    const PAGE: usize = 4096;
+    const SIZE: usize = (PAGES + 2) * PAGE;
+
+    // SAFETY: `memfd_create` with a NUL-terminated static name and `MFD_CLOEXEC`.
+    let raw = unsafe { libc::memfd_create(c"hostile-find-marks".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(raw >= 0, "memfd_create failed: {}", std::io::Error::last_os_error());
+    // SAFETY: Fresh descriptor returned by `memfd_create`.
+    let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
+    // SAFETY: Sizes our fresh memfd.
+    assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), SIZE as libc::off_t) }, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let puncher_fd = Arc::clone(&fd);
+    let puncher_stop = Arc::clone(&stop);
+    let puncher = std::thread::spawn(move || {
+        let raw = puncher_fd.as_raw_fd();
+        let data = [0x55u8; PAGE];
+        let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        while !puncher_stop.load(Ordering::Acquire) {
+            for page in 0..PAGES {
+                let off = (page * PAGE) as libc::off_t;
+                // SAFETY: Writes and punches within `SIZE` of our memfd.
+                unsafe {
+                    libc::pwrite(raw, data.as_ptr().cast(), PAGE, off);
+                    libc::fallocate(raw, punch, off, PAGE as libc::off_t);
+                }
+            }
+        }
+    });
+
+    for _ in 0..200 {
+        assert_eq!(find_marks(fd.as_fd(), &[ALICE_MARK, BOB_MARK]), None);
+    }
+    let mark_offset = (PAGES * PAGE + 128) as libc::off_t;
+    // SAFETY: Writes an 8-byte mark beyond the punched prefix, within `SIZE`.
+    assert_eq!(
+        unsafe { libc::pwrite(fd.as_raw_fd(), ALICE_MARK.as_ptr().cast(), 8, mark_offset) },
+        8
+    );
+    for _ in 0..50 {
+        assert_eq!(
+            find_marks(fd.as_fd(), &[ALICE_MARK, BOB_MARK]),
+            Some((mark_offset as u64, ALICE_MARK))
+        );
+    }
+
+    stop.store(true, Ordering::Release);
+    puncher.join().unwrap();
 }

@@ -755,11 +755,11 @@ async fn admitted(
 ) -> Result<(Head, Origin), CellError> {
     let foreign = tenant.is_some_and(|t| t != cell.tenant);
     let absent = if foreign { Errno::EACCES } else { Errno::ENOENT };
-    if cladefs_core::bucket::is_forgotten_on(&daemon.host, cell)
-        || tenant.is_some_and(|tenant| {
-            cladefs_core::bucket::is_forgotten_on(&daemon.host, CellId { tenant, id: 0 })
-        })
-    {
+    // Short-circuit only on permanent cell shredding here; soft tenant revocations from
+    // `ForgetTenantKeys` must still reach `VersionReader::recover` / KMS unwrap so that the KMS
+    // can answer for the tenant again (cladefsd.proto `ForgetTenantKeys`). Existing cached
+    // readers were already halted when `ForgetTenantKeys` revoked their rings.
+    if cladefs_core::bucket::is_shredded_on(&daemon.host, cell) {
         return Err(Errno::EACCES.into());
     }
     let mut head = crate::cells::read_head(&crate::cells::read_trusted(daemon, cell).await?)?;

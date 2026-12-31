@@ -692,10 +692,33 @@ fn model_bookkeeping_seeds() -> Vec<Vec<u8>> {
         Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
     ];
 
+    // ci-d20afa1e (`madsim_distributed_swarm`): host 1 writes 5 Peer WAL commits in epoch 2,
+    // host 2 takes with `force_drop_wal` and commits 1 extent backed up on host 1 in epoch 3,
+    // then host 1 takes the cell back while still holding its stale epoch-2 local WAL at seq 5.
+    // `Takeover::recover` must drop the stale epoch-2 WAL and restore epoch 3 from host 1's peer
+    // replica rather than keeping epoch 2 because `5 >= 1`.
+    let mut stale_local_cfg = buggified;
+    stale_local_cfg.buggify = false;
+    let stale_local_wal_after_force_drop = vec![
+        wal_cell,
+        write(WriteSize::Block4K, 4, 51),
+        Op::GuestOpen { cell_idx: 0 },
+        write(WriteSize::Block4K, 3, 111),
+        write(WriteSize::Block4K, 3, 111),
+        write(WriteSize::Block4K, 4, 33),
+        write(WriteSize::Block4K, 2, 32),
+        Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
+        write(WriteSize::Block4K, 2, 33),
+        Op::GuestReadVerify { cell_idx: 0 },
+        Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
+        write(WriteSize::Block4K, 1, 110),
+    ];
+
     [
         base_schedule(0, quiet, settled_after_forced_take),
         base_schedule(0, quiet, settled_after_backup_crash),
         base_schedule(0x1900_0065, buggified, forced_take_lands_late),
+        base_schedule(0x1900_0065, stale_local_cfg, stale_local_wal_after_force_drop),
     ]
     .iter()
     .map(tape::encode_schedule)
@@ -1546,6 +1569,32 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
+    // 10. ci-d20afa1e (`madsim_ephemeral_and_handover`): `ForgetTenantKeys` on host 1 after
+    //     dropping tenant 1's cell must still let host 1 reopen that cell's uploaded version once
+    //     the KMS answers for tenant 1 again (`versions::admitted` must not short-circuit on soft
+    //     tenant revocations before KMS unwrap).
+    {
+        let mut cfg = ClusterConfig::minimal_2host();
+        cfg.peers = true;
+        cfg.scoped_site = true;
+        cfg.tight_part_cache = true;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 1,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::MakeVersion { cell_idx: 0, keep_last: 0 },
+            Op::DropCell { cell_idx: 0 },
+            Op::ForgetTenantKeys { host: 1, tenant: 1 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(219, cfg, ops)));
+    }
+
     out
 }
 
@@ -1672,6 +1721,33 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
 
     out.extend(left_public_copy_seeds());
     out.extend(ending_unanswered_seeds());
+
+    // 3. ci-d20afa1e (`madsim_gc_forks_and_cleanup`): resizing a closed `CLADEBLK` disk cell
+    //    under `BucketFault::BlackHole` must use async `BlockDevice` operations so MadSim never
+    //    deadlocks inside `futures_executor::local_pool::block_on`.
+    {
+        let mut cfg = ClusterConfig::minimal_2host();
+        cfg.compress_segments = false;
+        cfg.inline_cleanup = false;
+        cfg.extra_rw_disks = 1;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::ReadVersion { cell_idx: 0, ver_idx: 0, on_host: 2 },
+            Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            Op::ResizeCell { cell_idx: 0, grow_steps: 1 },
+            Op::DeleteCell { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(308, cfg, ops)));
+    }
+
     out
 }
 

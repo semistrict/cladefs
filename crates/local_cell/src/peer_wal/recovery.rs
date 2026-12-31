@@ -29,7 +29,7 @@ use anyhow::{Context as _, Error, ensure};
 use bucket_cell::keys::Ring;
 use bucket_cell::layout::{CellId, WalPeer, decode_own_extent_footer};
 use extent_device::ExtentId;
-use extent_frame::segment::epoch_of;
+use extent_frame::segment::{epoch_of, writer_of};
 use futures::StreamExt as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,10 +79,16 @@ impl Takeover<'_> {
     ) -> Result<(Recovering<D>, u64), Failure> {
         let mut seen = 0;
         if recovering.has_wal() {
-            let local = recovering.last_commit_held().map_or(0, epoch_of);
-            if local > self.in_bucket.map_or(0, epoch_of) {
-                seen = self.read(Restoring::<D>::new(self, None, 0)).await?;
-                if local >= seen {
+            let local = recovering.last_commit_held();
+            // A local WAL may supersede `self.peer` only if it belongs to `self.peer.epoch` (or
+            // later) and actually contains the peer's last complete commit (same writer epoch AND
+            // commit sequence >= peer's). Comparing bare sequence numbers alone would let a stale
+            // force-dropped local WAL from an older writer epoch shadow a newer epoch's Peer WAL.
+            let same_writer = local.is_some_and(|commit| writer_of(commit) >= self.peer.epoch);
+            if same_writer && local.map_or(0, epoch_of) > self.in_bucket.map_or(0, epoch_of) {
+                let peer_last = self.read(Restoring::<D>::new(self, None, 0)).await?;
+                seen = peer_last.map_or(0, epoch_of);
+                if recovering.holds_commits(peer_last) {
                     return Ok((recovering, seen));
                 }
             }
@@ -92,8 +98,10 @@ impl Takeover<'_> {
         host_fs::blocking_async(|| recovering.drop_unlogged_extents()).await?;
         let made = match self.read(Restoring::new(self, Some(recovering.dir()), seen)).await {
             Ok(last) => {
-                let reloaded = host_fs::blocking_async(|| self.reload(&mut recovering, last)).await;
-                reloaded.map(|()| last).map_err(Failure::from)
+                let last_seq = last.map_or(0, epoch_of);
+                let reloaded =
+                    host_fs::blocking_async(|| self.reload(&mut recovering, last_seq)).await;
+                reloaded.map(|()| last_seq).map_err(Failure::from)
             }
             Err(failure) => Err(failure),
         };
@@ -125,8 +133,9 @@ impl Takeover<'_> {
         Ok(())
     }
 
-    /// Fences the peer and gives `restoring` each record it holds: the last commit of theirs.
-    async fn read<D: Dir>(&self, mut restoring: Restoring<'_, D>) -> Result<u64, Failure> {
+    /// Fences the peer and gives `restoring` each record it holds: the full tagged ID of the last
+    /// complete commit of theirs past the bucket's, if any.
+    async fn read<D: Dir>(&self, mut restoring: Restoring<'_, D>) -> Result<Option<u64>, Failure> {
         let Self { client, cell, epoch, peer, .. } = *self;
         let refused = |err: PeerWalError| {
             log::warn!("cladefs: reading cell {cell} off its backup peer {}: {err}", peer.addr);
@@ -156,8 +165,8 @@ struct Restoring<'a, D: Dir> {
     /// The segments kept, whose logs lack their headers yet: the header of each.
     kept: Vec<(u64, [u8; LOG_HEADER])>,
     own_extents: u64,
-    /// The last commit of theirs they hold all of.
-    last: u64,
+    /// The full tagged commit ID of the last commit of theirs they hold all of, if any.
+    last: Option<u64>,
     /// The last the peer was found to hold all of before, which it must again.
     seen: u64,
     /// The bytes that came of segments that can't be read, which nothing says are the cell's.
@@ -200,7 +209,7 @@ impl<'a, D: Dir> Restoring<'a, D> {
     fn new(takeover: &Takeover<'a>, dir: Option<&'a D>, seen: u64) -> Self {
         let Takeover { cell, keys, in_bucket, .. } = *takeover;
         let (segment, kept) = (None, Vec::new());
-        let (own_extents, last, unread) = (0, 0, 0);
+        let (own_extents, last, unread) = (0, None, 0);
         Self { cell, keys, in_bucket, dir, segment, kept, own_extents, last, seen, unread }
     }
 
@@ -275,7 +284,7 @@ impl<'a, D: Dir> Restoring<'a, D> {
         }
         let log = log.with_context(|| format!("reading {id:?} off the backup peer"))?;
         if let Some(first) = log.first {
-            let before = self.last.max(in_bucket);
+            let before = self.last.map_or(0, epoch_of).max(in_bucket);
             ensure!(
                 first <= before.saturating_add(1),
                 "peer WAL gap for cell {}: the bucket has commits up to {in_bucket}, and the peer \
@@ -283,7 +292,11 @@ impl<'a, D: Dir> Restoring<'a, D> {
                 self.cell
             );
         }
-        self.last = self.last.max(log.last.unwrap_or(0));
+        if let Some(commit) = log.last
+            && epoch_of(commit) >= self.last.map_or(0, epoch_of)
+        {
+            self.last = Some(commit);
+        }
         self.kept.push((id.number, log.header));
         if let Some(mut files) = log.files {
             self.own_extents += files.own_extents.len() as u64;
@@ -292,15 +305,15 @@ impl<'a, D: Dir> Restoring<'a, D> {
         Ok(())
     }
 
-    /// Has the cell's write-ahead log be what came, every record having come: the last commit it
-    /// holds all of.
-    fn finish(mut self) -> Result<u64, Error> {
+    /// Has the cell's write-ahead log be what came, every record having come: the full tagged ID
+    /// of the last commit it holds all of, if any.
+    fn finish(mut self) -> Result<Option<u64>, Error> {
         self.end_current()?;
+        let last_seq = self.last.map_or(0, epoch_of);
         ensure!(
-            self.last >= self.seen,
-            "the backup peer has commits of cell {} up to {}, and had them up to {}",
+            last_seq >= self.seen,
+            "the backup peer has commits of cell {} up to {last_seq}, and had them up to {}",
             self.cell,
-            self.last,
             self.seen
         );
         let (Some(dir), false) = (self.dir, self.kept.is_empty()) else { return Ok(self.last) };
@@ -377,7 +390,7 @@ impl<F: crate::File> Log<F> {
             let part = contents.continued.as_ref().map(|part| &part.commit);
             let commits = || contents.commits.iter().chain(part).copied().map(epoch_of);
             self.first = self.first.or(commits().next());
-            self.last = contents.commits.last().copied().map(epoch_of).or(self.last);
+            self.last = contents.commits.last().copied().or(self.last);
             through = commits().last().unwrap_or(0).max(through);
         }
         let named = records.iter().flat_map(|record| &record.contents.own).copied();
@@ -488,9 +501,13 @@ mod tests {
         bucket_cell::layout::own_extent(extent, data, encrypting(CELL))
     }
 
-    /// Segment `number` as its writer's backup peer holds it, of `commits`: each a block of an
-    /// extent in the segment, and, if odd, an extent of its own.
-    fn segment(number: u64, commits: impl IntoIterator<Item = u64>) -> Vec<ReplicaRecord> {
+    /// Segment `number` of `writer_epoch` as its writer's backup peer holds it, of `commits`:
+    /// each a block of an extent in the segment, and, if odd, an extent of its own.
+    fn segment_epoch(
+        writer_epoch: u64,
+        number: u64,
+        commits: impl IntoIterator<Item = u64>,
+    ) -> Vec<ReplicaRecord> {
         let (dek, key) = encrypting(CELL);
         let encryption = RawEncryption::of(dek, key, Salt([number as u8; extent_keys::SALT_LEN]));
         let (id, salt) = (SegmentId { cell: CELL.id, number }, 0x5a1d ^ number);
@@ -502,7 +519,7 @@ mod tests {
             let extents = vec![(ExtentId::new(CELL.id, extent), at as u64 * BLOCK, BLOCK)];
             let own = if commit % 2 == 1 { vec![(own, 3 * BLOCK)] } else { Vec::new() };
             let contents = Contents {
-                commits: vec![tag(1, commit)],
+                commits: vec![tag(writer_epoch, commit)],
                 next_sequence: 2 * commit + 2,
                 extents,
                 own: own.clone(),
@@ -526,6 +543,10 @@ mod tests {
             });
         }
         records
+    }
+
+    fn segment(number: u64, commits: impl IntoIterator<Item = u64>) -> Vec<ReplicaRecord> {
+        segment_epoch(1, number, commits)
     }
 
     fn held() -> Vec<ReplicaRecord> {
@@ -554,7 +575,7 @@ mod tests {
             segment: None,
             kept: Vec::new(),
             own_extents: 0,
-            last: 0,
+            last: None,
             seen: 0,
             unread: 0,
         }
@@ -567,7 +588,7 @@ mod tests {
         let keys = bucket_cell::testing::ring([CELL]);
         let mut restoring = restoring(dir, &keys);
         records.into_iter().try_for_each(|record| restoring.take(record))?;
-        restoring.finish()
+        restoring.finish().map(|last| last.map_or(0, epoch_of))
     }
 
     /// The commits the cell's write-ahead log in `dir` holds, all of whose extents are there.
@@ -695,5 +716,108 @@ mod tests {
         });
         assert!(restore(&directory(), endless.take(100)).is_err());
         assert_eq!(given, MAX_RECOVERY_BYTES / (32 << 20) + 1);
+    }
+
+    /// A stale local WAL from an older writer epoch (e.g. left on a previous owner after
+    /// `force_drop_wal`) must never shadow a newer epoch's Peer WAL just because its bare commit
+    /// sequence number is higher (ci-d20afa1e `madsim_distributed_swarm`).
+    #[test]
+    fn takeover_drops_stale_epoch_local_wal_with_higher_commit_seq() {
+        use crate::peer_wal::{PeerWalStream, ReplicaRecords};
+        use crate::{Description, LocalCell};
+        use futures::future::BoxFuture;
+
+        struct StaticPeer(Vec<ReplicaRecord>);
+        impl PeerWalClient for StaticPeer {
+            fn recovery_limit(&self) -> u64 {
+                MAX_RECOVERY_BYTES
+            }
+            fn pick_peer(&self, _: &[String]) -> Option<String> {
+                None
+            }
+            fn check_peer(
+                &self,
+                _: CellId,
+                _: &WalPeer,
+            ) -> BoxFuture<'static, Result<bool, PeerWalError>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn fence_and_read(
+                &self,
+                _: CellId,
+                _: u64,
+                _: &WalPeer,
+            ) -> BoxFuture<'static, Result<ReplicaRecords, PeerWalError>> {
+                let items: Vec<_> = self.0.iter().cloned().map(Ok).collect();
+                Box::pin(async move { Ok(futures::stream::iter(items).boxed()) })
+            }
+            fn open_stream(
+                &self,
+                _: CellId,
+                _: u64,
+                _: u64,
+                _: &str,
+            ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
+                Box::pin(async { Err(PeerWalError::Unavailable("unused".into())) })
+            }
+            fn drop_replica(
+                &self,
+                _: CellId,
+                _: &WalPeer,
+            ) -> BoxFuture<'static, Result<(), PeerWalError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let keys = bucket_cell::testing::ring([CELL]);
+        let dir = MemDir::serial();
+        LocalCell::make(&dir, Description { cell: CELL, capacity: 1 << 20 }, None, None).unwrap();
+        LocalCell::made(&dir).unwrap();
+
+        // Populate `dir` with a stale epoch-2 local WAL at commit sequences 1..=5 (`in_bucket = None`).
+        let mut stale = Restoring {
+            cell: CELL,
+            keys: &keys,
+            in_bucket: None,
+            dir: Some(&dir),
+            segment: None,
+            kept: Vec::new(),
+            own_extents: 0,
+            last: None,
+            seen: 0,
+            unread: 0,
+        };
+        for rec in segment_epoch(2, 1, 1..=5) {
+            stale.take(rec).unwrap();
+        }
+        assert_eq!(stale.finish().unwrap(), Some(tag(2, 5)));
+
+        let recovering = LocalCell::recover(dir).unwrap();
+        assert_eq!(recovering.last_commit_held(), Some(tag(2, 5)));
+
+        // The backup peer holds epoch 3's commit 1 (lower sequence number 1 < 5, newer epoch 3 > 2).
+        let peer_records = segment_epoch(3, 2, [1]);
+        let client = StaticPeer(peer_records);
+        let peer = WalPeer {
+            epoch: 3,
+            incarnation: bucket_cell::layout::WalId::Boot(42),
+            addr: "10.0.0.1:7001".to_owned(),
+        };
+        let takeover = Takeover {
+            client: &client,
+            cell: CELL,
+            epoch: 4,
+            peer: &peer,
+            keys: &keys,
+            in_bucket: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (recovered_cell, seen) = rt.block_on(takeover.recover(recovering)).unwrap();
+        assert_eq!(seen, 1);
+        assert_eq!(
+            recovered_cell.last_commit_held(),
+            Some(tag(3, 1)),
+            "Takeover::recover must drop stale epoch-2 WAL and restore epoch-3 Peer WAL"
+        );
     }
 }

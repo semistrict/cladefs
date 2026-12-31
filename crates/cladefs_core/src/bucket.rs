@@ -574,6 +574,23 @@ pub fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
     state.pooled.get().is_some_and(|kms| kms.refuses(cell).is_some() || kms.is_shredded(cell))
 }
 
+/// Returns whether `cell` itself has been permanently shredded on `host`, checking both pre-init
+/// `early_forgets` and the initialized `CachingKms`. Unlike [`is_forgotten_on`], this excludes
+/// soft tenant key evictions (`ForgetTenantKeys`), which only refuse a tenant until the KMS
+/// answers for it again.
+pub fn is_shredded_on(host: &crate::Host, cell: crate::CellId) -> bool {
+    let state = host.bucket_state();
+    {
+        let pending = state.early_forgets.lock().unwrap();
+        if let Some(list) = pending.as_ref() {
+            return list
+                .iter()
+                .any(|(scope, _)| matches!(scope, keys::Scope::Cell(shredded) if *shredded == cell));
+        }
+    }
+    state.pooled.get().is_some_and(|kms| kms.is_shredded(cell))
+}
+
 /// cladefs: the cells `host` already knows are shredded, across both pre-init `early_forgets` and
 /// the initialized `CachingKms` (board 15152).
 #[cfg(madsim)]
