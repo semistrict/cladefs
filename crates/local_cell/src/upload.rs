@@ -1938,7 +1938,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             ))
         );
         let acknowledged = self.head_acknowledged();
-        if gone || self.cell().last_commit().is_ok_and(|last| last <= acknowledged) {
+        let wal_attached = self.writer().is_some_and(|writer| writer.wal_peer().is_some());
+        if gone
+            || (!wal_attached && self.cell().last_commit().is_ok_and(|last| last <= acknowledged))
+        {
             host.unuploaded.remove(dir);
             return;
         }
@@ -2819,7 +2822,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // refusing here would have dropped (board 16567). Else left to the opening's own
                     // check, on its taking once counted ([`Recovering::open`]).
                     let chain = Chain::new(cell, 0, recovered.end(), 0);
-                    let head = recovered.head.clone().unwrap_or_default();
+                    let head = recovered.head.clone().unwrap_or_else(|| found.clone());
                     if !recovering.follows(&TakenCell::of(head, &recovered.state, chain))
                         && found.trusted()
                         && unchanged_since(&**bucket, cell, &read).await?

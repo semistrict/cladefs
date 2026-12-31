@@ -277,6 +277,9 @@ enum Claim<C: ?Sized> {
     DaemonOrWriter,
     /// A connection, to write it.
     Writer(Weak<C>),
+    /// Background unattended upload: waits like a writer without firing `CloseRequest::Reopen`
+    /// (`cut_short`) at a closing foreground guest.
+    Upload(Weak<C>),
     /// cladefs: the daemon's FUSE mount, to attach it (TASK-475.3).
     #[cfg_attr(madsim, allow(dead_code, reason = "used only outside madsim builds"))]
     Mount,
@@ -469,7 +472,9 @@ impl<C: Writer + ?Sized, S, P> Inner<C, S, P> {
         // A writer, and the mount, open a cell of their own, where others have none open, nor a
         // writer's closing.
         let (refuses_shared, waits_for_closing) = match claim {
-            Claim::Writer(_) => (rules().writers_refuse_shared, rules().writers_wait_for_closing),
+            Claim::Writer(_) | Claim::Upload(_) => {
+                (rules().writers_refuse_shared, rules().writers_wait_for_closing)
+            }
             Claim::Mount => (true, true),
             Claim::Daemon | Claim::Delete | Claim::DaemonOrWriter => (false, false),
         };
@@ -486,7 +491,7 @@ impl<C: Writer + ?Sized, S, P> Inner<C, S, P> {
         }
         let open = self.entries.remove(key).map_or(Open::Nothing, Entry::into_open);
         let (entry, evicted) = match claim {
-            Claim::Writer(connection) => {
+            Claim::Writer(connection) | Claim::Upload(connection) => {
                 let (cell, evicted) = match open {
                     // Past the rules alone: a cell others have open, or closing.
                     Open::Shared(cell) | Open::Closing(cell, _) => (cell, None),
@@ -771,6 +776,22 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         }
     }
 
+    /// Like [`Self::hold_to_write`] for background unattended uploads: waits up to `wait` for a
+    /// brief daemon hold or closing writer, sending `CloseRequest::StepAside` instead of
+    /// `CloseRequest::Reopen` so a closing foreground guest finishes its clean Peer WAL detach and
+    /// close checkpoint undisturbed.
+    pub async fn hold_to_upload(
+        &self,
+        key: &Path,
+        connection: Weak<C>,
+        wait: Duration,
+    ) -> Result<HeldTaking<C, S, P>, Errno> {
+        match self.claim_async(key, Claim::Upload(connection), wait).await? {
+            Claimed::Held { kept, .. } => Ok((self.held(key), kept)),
+            Claimed::Writer(_) => unreachable!("an upload claim got a writer"),
+        }
+    }
+
     /// The connection writing the cell `key` names, if one does that isn't going; or, if none
     /// does, the cell held for the daemon. `EBUSY` if a connection going holds it, or the
     /// daemon: one going would carry out no request of its guest's, which is gone (TASK-79.34).
@@ -922,7 +943,7 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         let request = match claim {
             Claim::Writer(_) => Some(CloseRequest::Reopen),
             Claim::Delete => Some(CloseRequest::Delete),
-            Claim::Daemon | Claim::Mount => Some(CloseRequest::StepAside),
+            Claim::Daemon | Claim::Mount | Claim::Upload(_) => Some(CloseRequest::StepAside),
             // Works through the cell its holder has open, once it has: a stat asked again and again
             // would keep an upload from ever starting.
             Claim::DaemonOrWriter => None,

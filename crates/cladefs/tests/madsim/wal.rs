@@ -551,7 +551,14 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
             }
         }
     };
-    let answered = madsim::time::timeout(Duration::from_secs(10), changing).await;
+    let answered = match bucket_writes {
+        Writes::Up => {
+            within(Duration::from_secs(10), changing).await.map_err(|bound| format!("{bound}"))
+        }
+        Writes::Out => madsim::time::timeout(Duration::from_secs(10), changing)
+            .await
+            .map_err(|elapsed| format!("{elapsed}")),
+    };
     assert!(asked.get(), "{change:?} was never asked for");
     kill_down(nodes[0].id()).await;
     host_fs::lose(nodes[0].id());

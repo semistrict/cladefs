@@ -214,36 +214,90 @@ pub(crate) async fn finish_removal(
     path: &Path,
 ) -> Result<(), Errno> {
     let _hold = hold_cell_alone_within(daemon, path, std::time::Duration::ZERO).await?;
+    clean_leftover_held(daemon, cell, path).await
+}
+
+/// Dispatches leftover cleanup by actual on-disk state once `path` is held alone (`store.deleted`
+/// -> tombstone removal, `unmade` -> unmade cleanup, `store` -> live cell kept, else empty/handover
+/// cleanup) so overwriting a `Leftover` tag in `DiskPool::leftovers` can never leak an `unmade`
+/// directory or tombstone.
+async fn clean_leftover_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), Errno> {
     let host = daemon.host.local();
-    let deleting = host_fs::blocking_async(|| local_cell::deleting_host(path))
+    if host_fs::blocking_async(|| local_cell::deleting_host(path))
         .await
-        .map_err(|err| stat_failed(path, err))?;
-    if !deleting {
-        if !entry_exists(path).await? {
+        .map_err(|err| stat_failed(path, err))?
+    {
+        let removed = host_fs::blocking_async(|| {
+            local_cell::TombstonedDir::lock_on(host, path).and_then(|dir| match dir {
+                Some(dir) => dir.remove(host, local_cell::ExpectedTombstone::Any),
+                None => Ok(()),
+            })
+        })
+        .await;
+        let local_removed =
+            removed.is_ok() || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
+        if local_removed {
             remove_upload_interval(daemon, path);
             if let Some(pool) = daemon.disk_pool() {
                 pool.forget(cell, path);
             }
-            return Ok(());
         }
-        return clear_empty_held(daemon, cell, path).await;
+        return not_removed(path, removed);
     }
+    if !entry_exists(path).await? {
+        remove_upload_interval(daemon, path);
+        if let Some(pool) = daemon.disk_pool() {
+            pool.forget(cell, path);
+        }
+        return Ok(());
+    }
+    if host_fs::blocking_async(|| local_cell::unmade_marked_host_on(host, path))
+        .await
+        .map_err(|err| stat_failed(path, err))?
+    {
+        return clean_unmade(daemon, cell, path).await;
+    }
+    if exists(&path.join(local_cell::DESCRIPTION)).await? {
+        return Ok(());
+    }
+    // An unmade creation never holds handover markers (`OFFERED`/`STAGED`); if one is present,
+    // this directory came from a handover copy whose removal was interrupted, so route it through
+    // the durable rename-out-of-namespace protocol rather than unlinking in place (review #2133
+    // #8582).
+    let from_handover = exists(&path.join(cladefs_core::cell_dir::OFFERED)).await?
+        || exists(&path.join(cladefs_core::cell_dir::STAGED)).await?;
+    if from_handover {
+        return crate::copies::remove_local_only(
+            daemon,
+            daemon.disk_pool().map(Arc::as_ref),
+            cell,
+            path,
+        )
+        .await;
+    }
+    retire_ephemeral_at(daemon, path).await?;
     let removed = host_fs::blocking_async(|| {
-        local_cell::TombstonedDir::lock_on(host, path).and_then(|dir| match dir {
-            Some(dir) => dir.remove(host, local_cell::ExpectedTombstone::Any),
-            None => Ok(()),
-        })
+        match local_cell::remove_dir_all_on(daemon.host.local(), path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow::Error::new(err)),
+        }
     })
     .await;
-    let local_removed =
-        removed.is_ok() || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
-    if local_removed {
+    let synced = match removed {
+        Ok(()) => match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            Some(parent) => host_fs::aio::sync_dir(parent).await.map_err(anyhow::Error::new),
+            None => Ok(()),
+        },
+        Err(err) => Err(err),
+    };
+    if synced.is_ok() || matches!(entry_exists(path).await, Ok(false)) {
         remove_upload_interval(daemon, path);
         if let Some(pool) = daemon.disk_pool() {
             pool.forget(cell, path);
         }
     }
-    not_removed(path, removed)
+    not_removed(path, synced)
 }
 
 /// Finishes removing a `.removing-<CELL>.<COPY>` directory that [`crate::copies::remove`] already
@@ -296,69 +350,7 @@ pub(crate) async fn clear_empty(
     path: &Path,
 ) -> Result<(), Errno> {
     let _hold = hold_cell_alone_within(daemon, path, std::time::Duration::ZERO).await?;
-    clear_empty_held(daemon, cell, path).await
-}
-
-/// [`clear_empty`], with `path` already held alone.
-async fn clear_empty_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), Errno> {
-    // If the directory is already gone (for example, a prior retry renamed it to `.removing-*`
-    // before failing on a parent sync; review #2137 #8618), retire bookkeeping and return without
-    // calling `retire_ephemeral_at` on the stale filename.
-    if !entry_exists(path).await? {
-        remove_upload_interval(daemon, path);
-        if let Some(pool) = daemon.disk_pool() {
-            pool.forget(cell, path);
-        }
-        return Ok(());
-    }
-    if exists(&path.join(local_cell::DESCRIPTION)).await?
-        || host_fs::blocking_async(|| local_cell::deleting_host(path))
-            .await
-            .map_err(|err| stat_failed(path, err))?
-        || host_fs::blocking_async(|| local_cell::unmade_marked_host_on(daemon.host.local(), path))
-            .await
-            .map_err(|err| stat_failed(path, err))?
-    {
-        return Ok(());
-    }
-    // An unmade creation never holds handover markers (`OFFERED`/`STAGED`); if one is present,
-    // this directory came from a handover copy whose removal was interrupted, so route it through
-    // the durable rename-out-of-namespace protocol rather than unlinking in place (review #2133
-    // #8582).
-    let from_handover = exists(&path.join(cladefs_core::cell_dir::OFFERED)).await?
-        || exists(&path.join(cladefs_core::cell_dir::STAGED)).await?;
-    if from_handover {
-        return crate::copies::remove_local_only(
-            daemon,
-            daemon.disk_pool().map(Arc::as_ref),
-            cell,
-            path,
-        )
-        .await;
-    }
-    retire_ephemeral_at(daemon, path).await?;
-    let removed = host_fs::blocking_async(|| {
-        match local_cell::remove_dir_all_on(daemon.host.local(), path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(anyhow::Error::new(err)),
-        }
-    })
-    .await;
-    let synced = match removed {
-        Ok(()) => match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            Some(parent) => host_fs::aio::sync_dir(parent).await.map_err(anyhow::Error::new),
-            None => Ok(()),
-        },
-        Err(err) => Err(err),
-    };
-    if synced.is_ok() || matches!(entry_exists(path).await, Ok(false)) {
-        remove_upload_interval(daemon, path);
-        if let Some(pool) = daemon.disk_pool() {
-            pool.forget(cell, path);
-        }
-    }
-    not_removed(path, synced)
+    clean_leftover_held(daemon, cell, path).await
 }
 
 /// The errno of `removed`, what removing the leftover at `path` came to, logged.

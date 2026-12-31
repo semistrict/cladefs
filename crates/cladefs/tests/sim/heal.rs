@@ -725,7 +725,12 @@ impl ExecCtx {
     /// as a take says so, naming the Peer WAL. An opening's refusal is an errno alone, `EBUSY` for
     /// both, so that one is taken for a hold only once it has outlasted all that passes.
     async fn take_healed(&mut self, idx: usize, host: u8) -> Result<Guest, WalHeld> {
+        // Past `CLOSING_WAIT` (30 s) so transient closing/unattended holds clear first, while
+        // strictly below `HEALED_WITHIN` so a transient RPC timeout on the final iteration cannot
+        // mask a dead backup peer hold as a panic.
+        const WAL_HOLD_WAIT: Duration = Duration::from_secs(40);
         let healing = madsim::time::Instant::now();
+        let mut saw_busy = false;
         loop {
             let token = self.model.alloc_token();
             let taken = self.take_or_place(idx, host, token, false).await;
@@ -734,11 +739,14 @@ impl ExecCtx {
                     self.model.cells[idx].taken(host, token, false);
                     match self.open_guest_on_cell(idx).await {
                         Ok(guest) => return Ok(guest),
-                        Err(Errno::EBUSY)
-                            if healing.elapsed() >= HEALED_WITHIN
-                                && self.dead_peer(idx).await.is_some() =>
-                        {
-                            return Err(WalHeld);
+                        Err(Errno::EBUSY) => {
+                            saw_busy = true;
+                            if healing.elapsed() >= WAL_HOLD_WAIT
+                                && self.dead_peer(idx).await.is_some()
+                            {
+                                return Err(WalHeld);
+                            }
+                            format!("opening: {:?}", Errno::EBUSY)
                         }
                         // Placed on a copy that is a public base, which no writer opens: its
                         // manager, who wants it written, drops the copy and has the cell made there
@@ -775,6 +783,10 @@ impl ExecCtx {
                 }
                 Err(None) => "taking: no answer".to_owned(),
             };
+            if saw_busy && healing.elapsed() >= WAL_HOLD_WAIT && self.dead_peer(idx).await.is_some()
+            {
+                return Err(WalHeld);
+            }
             assert!(
                 healing.elapsed() < HEALED_WITHIN,
                 "cell not taken on host {host}, healed ({refused}): {:?}",

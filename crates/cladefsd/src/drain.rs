@@ -322,10 +322,10 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     crate::server::stop_accepting(daemon);
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
-            tokio::join!(cells_uploaded(daemon), peers_stopped(daemon));
+            tokio::join!(cells_uploaded(daemon, false), peers_stopped(daemon));
             // What the last calls of peers left, and the last replica drained here: nothing begins
             // any more.
-            let uploaded = cells_uploaded(daemon).await;
+            let uploaded = cells_uploaded(daemon, true).await;
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.drain_phase.advance(Phase::StoppingControl);
@@ -406,7 +406,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
 /// Returns once `daemon` has let go of every cell it has open, and every cell with commits the
 /// bucket lacks — open or closed, moved in or found at boot — has been uploaded and its uploader
 /// stopped: whether it could tell. A peer's call still running may open another after.
-async fn cells_uploaded(daemon: &Arc<Daemon>) -> bool {
+async fn cells_uploaded(daemon: &Arc<Daemon>, final_pass: bool) -> bool {
     daemon.connections_work.done().await;
     daemon.embedded_work.done().await;
     daemon.calls_work.done().await;
@@ -415,7 +415,11 @@ async fn cells_uploaded(daemon: &Arc<Daemon>) -> bool {
     let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
     // Those of the cells closed until now first, as what one leaves undone nobody sees to.
     let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
-    crate::unattended::finish(daemon).await;
+    if final_pass {
+        crate::unattended::finish(daemon).await;
+    } else {
+        crate::unattended::flush(daemon).await;
+    }
     uploaded && uploaders.wait_for(|left| *left == 0).await.is_ok()
 }
 

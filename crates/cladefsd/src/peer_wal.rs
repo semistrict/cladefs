@@ -140,10 +140,25 @@ fn status_to_peer_wal_err(status: Status) -> PeerWalError {
             PeerWalError::WrongIncarnation
         }
         Code::FailedPrecondition if msg.contains("fenced") => {
-            PeerWalError::Fenced { writer_epoch: 0, promised_epoch: 0 }
+            let parse_u64 = |key: &str| {
+                // Diagnostic-only epoch numbers in gRPC status text; fall back to 0 if an older
+                // peer omits or formats them unexpectedly.
+                msg.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix(key)?.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            PeerWalError::Fenced {
+                writer_epoch: parse_u64("writer_epoch="),
+                promised_epoch: parse_u64("promised="),
+            }
         }
         Code::FailedPrecondition if msg.contains("epoch_conflict") => {
-            PeerWalError::EpochConflict { existing_epoch: 0 }
+            // Diagnostic-only epoch number in gRPC status text; fall back to 0 if absent.
+            let existing_epoch = msg
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("existing=")?.parse::<u64>().ok())
+                .unwrap_or(0);
+            PeerWalError::EpochConflict { existing_epoch }
         }
         _ => PeerWalError::Unavailable(format!("{}: {msg}", status.code())),
     }
@@ -1027,4 +1042,29 @@ async fn drain_one_orphan(
     let _ = host_fs::aio::remove_dir_all(&scratch).await;
     // What it had is the bucket's, or the replica's still, which a drain counts as such.
     daemon.host.local().strike_closed(&scratch);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_round_trips_epoch_conflict_and_fenced_epochs() {
+        let conflict =
+            status_to_peer_wal_err(peer_wal_err_to_status(PeerWalError::EpochConflict {
+                existing_epoch: 42,
+            }));
+        assert!(
+            matches!(conflict, PeerWalError::EpochConflict { existing_epoch: 42 }),
+            "{conflict:?}"
+        );
+        let fenced = status_to_peer_wal_err(peer_wal_err_to_status(PeerWalError::Fenced {
+            writer_epoch: 7,
+            promised_epoch: 11,
+        }));
+        assert!(
+            matches!(fenced, PeerWalError::Fenced { writer_epoch: 7, promised_epoch: 11 }),
+            "{fenced:?}"
+        );
+    }
 }

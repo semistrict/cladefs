@@ -113,6 +113,17 @@ pub(super) async fn hold_to_write_taking_kept(
     daemon.table.hold_to_write(key, connection, CLOSING_WAIT).await
 }
 
+/// Like [`hold_to_write_taking_kept`] for background unattended uploads: waits for brief daemon
+/// holds (such as `StatCell`) or a closing foreground writer without firing `CloseRequest::Reopen`
+/// (`cut_short`) at its clean Peer WAL detach or close checkpoint.
+pub(super) async fn hold_to_upload_taking_kept(
+    daemon: &Arc<Daemon>,
+    key: &Path,
+    connection: Weak<dyn CellWriter>,
+) -> Result<(Hold, Option<Kept>), Errno> {
+    daemon.table.hold_to_upload(key, connection, CLOSING_WAIT).await
+}
+
 /// How long holding a cell waits for a connection whose VM process is gone (or an unattended
 /// uploader yielding to a foreground opener) to let it go: as a VM restored from a snapshot at
 /// once opens the cell its VM had (TASK-39.1). Must exceed two `ZOMBIE_HOLD`s (16 s) so an

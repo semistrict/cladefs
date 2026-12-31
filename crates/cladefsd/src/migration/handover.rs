@@ -532,7 +532,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         return Err(saying(Errno::EIO, said));
     }
     let stays = head.as_ref().is_some_and(|head| p.at_source(head) || p.at_source_token(head));
-    if !gave && (stays || copies.iter().any(named)) {
+    if !gave && (stays || !copies.is_empty()) {
         return Err(saying(Errno::ESTALE, format!("cell {} is not gone by this plan", p.cell)));
     }
     // One removed before may have failed to be so for good, and this daemon have restarted since.

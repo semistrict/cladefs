@@ -1266,3 +1266,95 @@ async fn a_diverged_wal_under_named_head_drains_cleanly() {
     // Host 2 reads Branch B's distinct payload intact (Branch A's diverged WAL was never uploaded).
     scene.found_by(2, &cell_b).await;
 }
+
+/// Regression test for ci-d554adc1 (Cluster A): if a `Fsync::Wal` cell's close is cut short before
+/// `detach_wal_unless_cut` clears `<C>head.wal_peer`, even when every commit is already in the
+/// bucket (`last_commit <= head_acknowledged`), `Shared::account` must keep it on `unuploaded` and
+/// `unattended::upload` must reopen and detach `wal_peer` so both the owner and backup peer drain
+/// cleanly.
+#[madsim::test]
+async fn cut_short_wal_close_with_uploaded_commits_still_detaches_on_drain() {
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Wal).await;
+    let mut written = Written { cell, level: FsyncLevel::Wal, blocks: BTreeMap::new() };
+    let bucket = scene.bucket.clone();
+    let written = scene
+        .node(SOURCE)
+        .spawn(async move {
+            let guest = guest().await;
+            guest.open_cell(written.id()).await.unwrap();
+            write_with_a_peer(&guest, &mut written, &bucket).await;
+            // Ensure every commit is already cold-acknowledged in the bucket before cutting close.
+            guest.commit(Commit::Uploaded).await.unwrap();
+            let held = serving().await.simulated_open_cell(written.id()).await.unwrap();
+            let cut = held.cut_short().expect("wal cell has an uploader");
+            drop(held);
+            cut();
+            guest.close();
+            written
+        })
+        .await
+        .unwrap();
+    // Wait for the cut-short close uploader to exit; `<C>head.wal_peer` is still set.
+    let bound = Bound::new(UPLOADED_WITHIN);
+    loop {
+        let uploaders = scene
+            .node(SOURCE)
+            .spawn(async { *cladefs_core::bucket::uploaders_on(serving().await.host()).borrow() })
+            .await
+            .unwrap();
+        if uploaders == 0 {
+            break;
+        }
+        assert!(!bound.passed(), "cut-short uploader never stopped: {bound}");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+    let backup =
+        scene.head(&written).await.wal_peer.expect("cut-short close left wal_peer attached");
+    let backup_host = (2..=3)
+        .find(|&h| peer(h).to_string() == backup.addr)
+        .expect("backup peer matches a cluster host");
+    let reader = if backup_host == 2 { 3 } else { 2 };
+
+    scene.retired(SOURCE).await;
+    assert_eq!(scene.head(&written).await.wal_peer, None);
+    scene.retired(backup_host).await;
+    scene.found_by(reader, &written).await;
+}
+
+/// Regression test for ci-d554adc1 (Cluster F): when a persistent cell's source directory has lost
+/// its `OFFERED` marker (e.g. reclaimed back to `CopyState::Cell`) and another host then takes the
+/// cell via `CreateCell`, `FinishCellHandover` on the source must refuse with `ESTALE` rather than
+/// returning `Ok(())` while leaving the directory on disk.
+#[madsim::test]
+async fn finish_cell_handover_refuses_stale_when_source_copy_remains_unmarked() {
+    use cladefs::cladefsd::control::proto::FinishCellHandoverRequest;
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let (cell, plan) = scene.closed(FsyncLevel::Ordered).await;
+    let _offered = scene.offered(plan.clone(), SOURCE).await;
+    // Reclaiming the cell on SOURCE unmarks `OFFERED` and returns the copy to `CopyState::Cell`.
+    scene.has(SOURCE, &cell).await;
+    // Host 2 takes the cell via `CreateCell(taking)`, advancing `<C>head` off SOURCE's copy.
+    scene.found_by(2, &cell).await;
+
+    let req = FinishCellHandoverRequest { plan: Some(plan) };
+    let finish = async move { connect(SOURCE).await.finish_cell_handover(req).await };
+    let err = scene
+        .manager
+        .spawn(finish)
+        .await
+        .unwrap()
+        .expect_err("FinishCellHandover must refuse when source copy remains unmarked");
+    assert_eq!(errno(&err), Some(cladefs::Errno::ESTALE), "{err}");
+    let dir_present = scene
+        .node(SOURCE)
+        .spawn(async move {
+            let daemon = serving().await;
+            host_fs::may_block(|| daemon.cell_path(cell.id())).is_some()
+        })
+        .await
+        .unwrap();
+    assert!(dir_present, "source copy must remain intact after ESTALE refusal");
+}
