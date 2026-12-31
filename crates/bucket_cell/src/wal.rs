@@ -135,18 +135,21 @@ impl<T> Wal<T> {
     }
 
     /// Whether this local WAL of an `Fsync::Wal` cell is already covered by `taken.last_commit`:
-    /// either (1) `taken.last_commit` is an exact commit tag from inside one of our local segments
-    /// (e.g. a backup peer's orphan self-drain uploaded every peer-acked commit up through `last`,
-    /// leaving trailing unanswered commits in the same local segment), or (2) our local WAL ends
-    /// at an earlier commit of the exact same writer epoch (`writer_of(head) == writer_of(last)`
-    /// and `epoch_of(head) < epoch_of(last)`, e.g. an unsynced `Fsync::Wal` disk lost tail commits
-    /// on crash that the backup peer uploaded to the bucket).
+    /// requires `taken.head.wal_peer.is_none()` (proving any backup peer's orphan self-drain
+    /// finished uploading every peer-acked commit and cleared `wal_peer` under `upload_before_clear`
+    /// rather than failing partway), and either (1) `taken.last_commit` is an exact commit tag
+    /// from inside one of our local segments (trailing commits in the local WAL were never
+    /// peer-acked or S3-acked), or (2) our local WAL ends at an earlier commit of the exact same
+    /// writer epoch (`writer_of(head) == writer_of(last)` and `epoch_of(head) < epoch_of(last)`,
+    /// e.g. an unsynced `Fsync::Wal` disk lost tail commits on crash that the backup peer uploaded
+    /// to the bucket).
     ///
-    /// Because `writer_of` is the bucket-fenced writer epoch (unique to one writer) and every
-    /// answered commit on an `Fsync::Wal` cell is replicated to the backup peer or S3 before
-    /// answering, this never masks true divergence from another writer or stale cloned disk.
+    /// Because `writer_of` is the bucket-fenced writer epoch (unique to one writer), `wal_peer` is
+    /// cleared only after all peer-acked commits are cold in the bucket, and every answered commit
+    /// on an `Fsync::Wal` cell is replicated to the backup peer or S3 before answering, this never
+    /// drops answered commits or masks true divergence from another writer or stale cloned disk.
     fn covered_by_peer_wal(&self, taken: &TakenCell) -> bool {
-        if taken.head.level != Some(Fsync::Wal) {
+        if taken.head.level != Some(Fsync::Wal) || taken.head.wal_peer.is_some() {
             return false;
         }
         let Some(last) = taken.last_commit else {
@@ -257,5 +260,33 @@ mod tests {
         let mut ordered = Wal::of(None, [(seg, 0u64)]);
         let err = ordered.rebase(&taken(cell, Some(Fsync::Ordered), Some(w3_c2), 5)).unwrap_err();
         assert!(matches!(err, Error::Diverged), "{err:?}");
+    }
+
+    #[test]
+    fn wal_cell_rebase_rejects_partial_orphan_drain_while_wal_peer_remains() {
+        let cell = CellId { tenant: 0, id: 11 };
+        let c1 = tag(6, 1);
+        let c2 = tag(6, 2);
+        let c3 = tag(6, 3);
+        let seg_mid = footer_with_commits(cell, 6, 0, vec![c1, c2]);
+        let seg_prefix = footer_with_commits(cell, 6, 0, vec![c1]);
+
+        let mut partial = taken(cell, Some(Fsync::Wal), Some(c1), 7);
+        partial.head.wal_peer = Some(crate::layout::WalPeer {
+            epoch: 6,
+            incarnation: crate::layout::WalId::Boot(1),
+            addr: "10.0.0.2:7001".to_owned(),
+        });
+        let mut wal_mid = Wal::of(None, [(seg_mid, 0u64)]);
+        let err = wal_mid.rebase(&partial).unwrap_err();
+        assert!(matches!(err, Error::Diverged), "mid-segment with live wal_peer: {err:?}");
+        assert_eq!(wal_mid.segments().len(), 1, "must keep local WAL intact on Diverged");
+
+        let mut partial_prefix = taken(cell, Some(Fsync::Wal), Some(c3), 7);
+        partial_prefix.head.wal_peer = partial.head.wal_peer;
+        let mut wal_prefix = Wal::of(None, [(seg_prefix, 0u64)]);
+        let err = wal_prefix.rebase(&partial_prefix).unwrap_err();
+        assert!(matches!(err, Error::Diverged), "prefix with live wal_peer: {err:?}");
+        assert_eq!(wal_prefix.segments().len(), 1, "must keep local WAL intact on Diverged");
     }
 }
