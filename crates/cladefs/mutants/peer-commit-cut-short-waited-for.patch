@@ -4,12 +4,12 @@
 # Killer: bucket::peer_wal::a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for
 --- a/crates/local_cell/src/peer_wal/recovery.rs
 +++ b/crates/local_cell/src/peer_wal/recovery.rs
-@@ -377,7 +377,7 @@
+@@ -393,7 +393,7 @@
              let part = contents.continued.as_ref().map(|part| &part.commit);
              let commits = || contents.commits.iter().chain(part).copied().map(epoch_of);
              self.first = self.first.or(commits().next());
--            self.last = contents.commits.last().copied().map(epoch_of).or(self.last);
-+            self.last = commits().last().or(self.last);
+-            self.last = contents.commits.last().copied().or(self.last);
++            self.last = contents.commits.iter().chain(part).copied().last().or(self.last);
              through = commits().last().unwrap_or(0).max(through);
          }
          let named = records.iter().flat_map(|record| &record.contents.own).copied();
