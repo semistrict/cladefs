@@ -556,7 +556,7 @@ pub async fn inspect_for_read_with_head_on<D: Dir>(
         }
         let cold_uploaded = recovered.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
         let chain = Chain::new(cell, found.epoch, recovered.end(), 0);
-        let head_state = recovered.head.clone().unwrap_or_default();
+        let head_state = recovered.head.clone().unwrap_or_else(|| found.clone());
         let taken_cell = TakenCell::of(head_state, &recovered.state, chain);
         cancel.check()?;
         let ring = if has_deks { ring } else { ring.for_version(cell) };

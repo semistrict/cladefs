@@ -982,8 +982,15 @@ impl ExecCtx {
             }
             taken => {
                 taken.map_err(NotTaken::taking)?;
-                // Made there, it had no files there to go on from.
+                // Made there, it had no files there to go on from: even when `host == owner`
+                // (e.g. a prior `Left` copy was ignored by `DiskPool::find`), the new directory
+                // starts from the bucket without any un-uploaded `ordered_pending` commits from
+                // the abandoned directory.
                 let cell = &mut self.model.cells[idx];
+                if host == owner {
+                    cell.demote_ordered_to_unsure();
+                    cell.owner_files_left();
+                }
                 cell.copy_gone(host);
                 cell.on_left_copy = false;
                 return Ok(());

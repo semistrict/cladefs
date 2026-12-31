@@ -119,8 +119,18 @@ pub(crate) fn start(d: &Arc<Daemon>) -> std::io::Result<()> {
     })
 }
 
+/// Advances the unattended uploader past guest/handover delays and sweeps unsettled handover
+/// copies once, without terminating the task: used by the first drain pass while `peers_stopped`
+/// may still land a `ReceiveCellHandover` that the final [`finish`] pass must upload.
+pub(crate) async fn flush(d: &Arc<Daemon>) {
+    d.unattended.advance(Ending::NoneOpens);
+    // Best-effort first sweep while `peers_stopped` runs; `finish` loops until `settled` is true.
+    let _ = settled(d).await;
+}
+
 /// Returns once no cell of `d`'s is left with commits that only this host has, but those whose
-/// uploaders run: for a drain, once nothing opens `d`'s cells, nor hands them over, any more.
+/// uploaders run: for a drain, once nothing opens `d`'s cells, nor hands them over, nor receives
+/// new cells from peers, any more.
 pub(crate) async fn finish(d: &Arc<Daemon>) {
     d.unattended.advance(Ending::NoneOpens);
     while !settled(d).await {
@@ -377,8 +387,11 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
     }
     let cell = left.cell;
     // As a connection whose VM process is gone, which lets the cell go to whoever asks.
+    // Uses `hold_to_upload_taking_kept` (`CloseRequest::StepAside`) so an unattended background
+    // pass waits behind brief daemon holds (like `StatCell`) and closing foreground guests without
+    // firing `CloseRequest::Reopen` (`cut_short`) and aborting clean Peer WAL detach.
     let gone: Weak<dyn CellWriter> = Weak::<crate::server::Connection>::new();
-    let held = cells::hold_to_write_taking_kept(d, &cells::cell_dir_key(path), gone).await;
+    let held = cells::hold_to_upload_taking_kept(d, &cells::cell_dir_key(path), gone).await;
     let (hold, kept) = match held {
         Err(Errno::EBUSY) => return Ok(()),
         held => held?,
@@ -413,7 +426,12 @@ async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), Ce
                 }
                 // A take that never ended, as of a cell moved as soon as it was made: what the
                 // bucket has can't be told, however long that is waited for, until another take.
-                Some((read, head)) if head.mid_take() => Some(Some(read)),
+                // A head still naming a Peer WAL backup peer also needs an open + clean close to
+                // clear `<C>head.wal_peer` and drop the backup replica even when every commit is
+                // already in the bucket (for example after a cut-short close aborted detach).
+                Some((read, head)) if head.mid_take() || head.wal_peer.is_some() => {
+                    Some(Some(read))
+                }
                 Some((read, _)) => match cells::lacks_uploads(d, path, Some(read.clone())).await {
                     Ok(true) => Some(Some(read)),
                     Ok(false) | Err(CellError { errno: Errno::ENOENT, .. }) => None,

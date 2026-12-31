@@ -11,7 +11,7 @@
 
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked, cells_on};
 use super::config::BucketFaultLevel;
-use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
+use super::executor::{ExecCtx, STEP_RPC_TIMEOUT, verify_extents_on_guest, verify_live_reader};
 use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
@@ -726,6 +726,10 @@ impl ExecCtx {
     /// both, so that one is taken for a hold only once it has outlasted all that passes.
     async fn take_healed(&mut self, idx: usize, host: u8) -> Result<Guest, WalHeld> {
         let healing = madsim::time::Instant::now();
+        // Track continuous `EBUSY` openings so a dead backup peer hold is recognized only after
+        // outlasting the full `HEALED_WITHIN` window, resetting on any concrete non-`EBUSY` error
+        // while tolerating a transient `no answer` timeout at the end of a busy streak.
+        let mut busy_since: Option<madsim::time::Instant> = None;
         loop {
             let token = self.model.alloc_token();
             let taken = self.take_or_place(idx, host, token, false).await;
@@ -734,16 +738,20 @@ impl ExecCtx {
                     self.model.cells[idx].taken(host, token, false);
                     match self.open_guest_on_cell(idx).await {
                         Ok(guest) => return Ok(guest),
-                        Err(Errno::EBUSY)
-                            if healing.elapsed() >= HEALED_WITHIN
-                                && self.dead_peer(idx).await.is_some() =>
-                        {
-                            return Err(WalHeld);
+                        Err(Errno::EBUSY) => {
+                            let since = *busy_since.get_or_insert_with(madsim::time::Instant::now);
+                            if since.elapsed() >= HEALED_WITHIN
+                                && self.dead_peer(idx).await.is_some()
+                            {
+                                return Err(WalHeld);
+                            }
+                            format!("opening: {:?}", Errno::EBUSY)
                         }
                         // Placed on a copy that is a public base, which no writer opens: its
                         // manager, who wants it written, drops the copy and has the cell made there
                         // again. All that an owner's copy holds is uploaded before.
                         Err(Errno::EPERM) if self.model.cells[idx].public() != Publicness::No => {
+                            busy_since = None;
                             if !self.model.cells[idx].on_left_copy {
                                 self.sync_healed(idx).await;
                             }
@@ -757,10 +765,14 @@ impl ExecCtx {
                             self.observer().milestone("final_public_copy_dropped");
                             format!("a public base, made again: {made:?}")
                         }
-                        Err(errno) => format!("opening: {errno:?}"),
+                        Err(errno) => {
+                            busy_since = None;
+                            format!("opening: {errno:?}")
+                        }
                     }
                 }
                 Err(Some(status)) => {
+                    busy_since = None;
                     let said = status.message();
                     assert!(!is_loss_error(said), "taking a cell, healed: {status}");
                     if status.code() == tonic::Code::FailedPrecondition
@@ -775,11 +787,25 @@ impl ExecCtx {
                 }
                 Err(None) => "taking: no answer".to_owned(),
             };
-            assert!(
-                healing.elapsed() < HEALED_WITHIN,
-                "cell not taken on host {host}, healed ({refused}): {:?}",
-                self.model.cells[idx]
-            );
+            if let Some(since) = busy_since {
+                if since.elapsed() >= HEALED_WITHIN && self.dead_peer(idx).await.is_some() {
+                    return Err(WalHeld);
+                }
+                // Give a continuous `EBUSY` streak enough room past `HEALED_WITHIN` to complete
+                // its full `HEALED_WITHIN` duration even if it began after an earlier retry.
+                let busy_budget = HEALED_WITHIN + STEP_RPC_TIMEOUT;
+                assert!(
+                    since.elapsed() < busy_budget && healing.elapsed() < HEALED_WITHIN * 2,
+                    "cell not taken on host {host}, healed ({refused}): {:?}",
+                    self.model.cells[idx]
+                );
+            } else {
+                assert!(
+                    healing.elapsed() < HEALED_WITHIN,
+                    "cell not taken on host {host}, healed ({refused}): {:?}",
+                    self.model.cells[idx]
+                );
+            }
             madsim::time::sleep(AGAIN_AFTER).await;
         }
     }
