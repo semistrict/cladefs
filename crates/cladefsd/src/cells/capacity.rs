@@ -205,28 +205,40 @@ async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Resul
                     Errno::EIO
                 })?;
                 // Stage purely in-memory quota headroom up to `target_cap` (including CoW/B-tree
-                // headroom above `capacity`, board 15833) across the async resize/flush so the
-                // `BlockDevice` root commit atomically persists both the new disk size and new
-                // cell capacity together (board 15661, hotbed review 428 #2676, review 429
-                // #2689/#2690).
-                let _growth = open_cell.stage_capacity_growth(target_cap)?;
-                blocks.resize_async(capacity).await.map_err(|err| {
+                // headroom above `capacity`, board 15833) and move both the guard and `BlockDevice`
+                // into a spawned task so caller cancellation cannot drop `_growth` before
+                // `blocks.flush_with_capacity_async` finishes, while the `BlockDevice` root commit
+                // atomically persists both the new disk size and new cell capacity together (board
+                // 15661, hotbed review 428 #2676, review 429 #2689/#2690).
+                let growth = open_cell.stage_capacity_growth(target_cap)?;
+                let cell = Arc::clone(open_cell);
+                tokio::spawn(async move {
+                    let _growth = growth;
+                    blocks.resize_async(capacity).await.map_err(|err| {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} from {current} to \
+                             {capacity}: {err:#}",
+                            cell.cell()
+                        );
+                        Errno::EIO
+                    })?;
+                    blocks.flush_with_capacity_async(target_cap).await.map_err(|err| {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} from {current} to \
+                             {capacity}: {err:#}",
+                            cell.cell()
+                        );
+                        Errno::EIO
+                    })
+                })
+                .await
+                .map_err(|err| {
                     log::error!(
-                        "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
-                         {err:#}",
+                        "cladefsd: resizing closed disk cell {} task failed: {err}",
                         open_cell.cell()
                     );
                     Errno::EIO
-                })?;
-                blocks.flush_with_capacity_async(target_cap).await.map_err(|err| {
-                    log::error!(
-                        "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
-                         {err:#}",
-                        open_cell.cell()
-                    );
-                    Errno::EIO
-                })?;
-                drop(_growth);
+                })??;
                 if open_cell.info()?.capacity < target_cap {
                     open_cell.set_capacity(target_cap).await?;
                 }

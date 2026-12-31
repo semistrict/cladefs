@@ -1523,9 +1523,11 @@ fn identity(fd: BorrowedFd<'_>) -> (u64, u64) {
 /// eviction punches a reader's slab arena).
 fn find_marks(fd: BorrowedFd<'_>, marks: &[[u8; 8]]) -> Option<(u64, [u8; 8])> {
     const CHUNK: usize = 1 << 20;
+    const MAX_PUNCH_RETRIES: u32 = 16;
     let raw = fd.as_raw_fd();
     let mut buffer = vec![0u8; CHUNK + 8];
     let mut at: i64 = 0;
+    let mut punch_retries: u32 = 0;
     loop {
         // SAFETY: Seeks a descriptor the caller holds.
         let data = unsafe { libc::lseek(raw, at, libc::SEEK_DATA) };
@@ -1545,11 +1547,19 @@ fn find_marks(fd: BorrowedFd<'_>, marks: &[[u8; 8]]) -> Option<(u64, [u8; 8])> {
             std::io::Error::last_os_error()
         );
         if hole == data {
-            // The page at `data` was concurrently punched to a hole (all zeros) between
-            // `SEEK_DATA` and `SEEK_HOLE`.
-            at = data.saturating_add(1);
+            // The page at `data` was concurrently punched to a hole between `SEEK_DATA` and
+            // `SEEK_HOLE`. Retry at `data` first so a concurrently refilled page starting at
+            // `data` is not skipped, bounding retries at the same offset for termination.
+            if data == at && punch_retries >= MAX_PUNCH_RETRIES {
+                at = data.saturating_add(1);
+                punch_retries = 0;
+            } else {
+                punch_retries = if data == at { punch_retries + 1 } else { 1 };
+                at = data;
+            }
             continue;
         }
+        punch_retries = 0;
         let mut from = data;
         while from < hole {
             let len = (CHUNK as i64 + 8).min(hole - from) as usize;

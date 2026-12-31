@@ -755,11 +755,19 @@ async fn admitted(
 ) -> Result<(Head, Origin), CellError> {
     let foreign = tenant.is_some_and(|t| t != cell.tenant);
     let absent = if foreign { Errno::EACCES } else { Errno::ENOENT };
-    // Short-circuit only on permanent cell shredding here; soft tenant revocations from
-    // `ForgetTenantKeys` must still reach `VersionReader::recover` / KMS unwrap so that the KMS
-    // can answer for the tenant again (cladefsd.proto `ForgetTenantKeys`). Existing cached
-    // readers were already halted when `ForgetTenantKeys` revoked their rings.
-    if cladefs_core::bucket::is_shredded_on(&daemon.host, cell) {
+    // Short-circuit on permanent cell shredding (`is_shredded_on`), and on soft revocation of a
+    // foreign requester tenant (`t != cell.tenant`) because `VersionReader::recover` only unwraps
+    // `cell.tenant`'s KEKs and never consults the foreign requester's KMS state. Soft revocations
+    // of `cell.tenant` itself (`ForgetTenantKeys`) must reach `VersionReader::recover` -> KMS
+    // unwrap so the KMS can answer for `cell.tenant` again (cladefsd.proto `ForgetTenantKeys`);
+    // any cached reader for `cell.tenant` was already halted when `ForgetTenantKeys` revoked its
+    // ring.
+    if cladefs_core::bucket::is_shredded_on(&daemon.host, cell)
+        || tenant.is_some_and(|t| {
+            t != cell.tenant
+                && cladefs_core::bucket::is_forgotten_on(&daemon.host, CellId { tenant: t, id: 0 })
+        })
+    {
         return Err(Errno::EACCES.into());
     }
     let mut head = crate::cells::read_head(&crate::cells::read_trusted(daemon, cell).await?)?;

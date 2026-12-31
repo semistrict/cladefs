@@ -1572,7 +1572,8 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
     // 10. ci-d20afa1e (`madsim_ephemeral_and_handover`): `ForgetTenantKeys` on host 1 after
     //     dropping tenant 1's cell must still let host 1 reopen that cell's uploaded version once
     //     the KMS answers for tenant 1 again (`versions::admitted` must not short-circuit on soft
-    //     tenant revocations before KMS unwrap).
+    //     tenant revocations before KMS unwrap), both mid-schedule (`OpenVersionReader`) and in
+    //     `heal_and_verify::verify_versions`.
     {
         let mut cfg = ClusterConfig::minimal_2host();
         cfg.peers = true;
@@ -1591,6 +1592,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             Op::MakeVersion { cell_idx: 0, keep_last: 0 },
             Op::DropCell { cell_idx: 0 },
             Op::ForgetTenantKeys { host: 1, tenant: 1 },
+            Op::OpenVersionReader { cell_idx: 0, ver_idx: 0, on_host: 1 },
         ];
         out.push(tape::encode_schedule(&base_schedule(219, cfg, ops)));
     }

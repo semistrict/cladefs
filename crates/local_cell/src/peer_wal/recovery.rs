@@ -80,15 +80,19 @@ impl Takeover<'_> {
         let mut seen = 0;
         if recovering.has_wal() {
             let local = recovering.last_commit_held();
-            // A local WAL may supersede `self.peer` only if it belongs to `self.peer.epoch` (or
-            // later) and actually contains the peer's last complete commit (same writer epoch AND
-            // commit sequence >= peer's). Comparing bare sequence numbers alone would let a stale
-            // force-dropped local WAL from an older writer epoch shadow a newer epoch's Peer WAL.
-            let same_writer = local.is_some_and(|commit| writer_of(commit) >= self.peer.epoch);
-            if same_writer && local.map_or(0, epoch_of) > self.in_bucket.map_or(0, epoch_of) {
+            if local.map_or(0, epoch_of) > self.in_bucket.map_or(0, epoch_of) {
+                // Always read the peer before dropping the local WAL so a transient peer outage
+                // leaves the local log intact. A local WAL may supersede `self.peer` only if it
+                // holds the peer's exact commit (same writer epoch AND commit sequence >= peer's),
+                // or—when the peer has no commits past the bucket—belongs to `self.peer.epoch` or
+                // later rather than a stale force-dropped older epoch.
                 let peer_last = self.read(Restoring::<D>::new(self, None, 0)).await?;
                 seen = peer_last.map_or(0, epoch_of);
-                if recovering.holds_commits(peer_last) {
+                let keeps_local = match peer_last {
+                    Some(commit) => recovering.holds_commits(Some(commit)),
+                    None => local.is_some_and(|commit| writer_of(commit) >= self.peer.epoch),
+                };
+                if keeps_local {
                     return Ok((recovering, seen));
                 }
             }
