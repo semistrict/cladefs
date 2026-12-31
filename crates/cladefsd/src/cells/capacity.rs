@@ -235,7 +235,13 @@ async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Resul
                 .await
                 {
                     Ok(result) => result?,
+                    #[cfg(not(madsim))]
                     Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    #[cfg(madsim)]
+                    Err(err) if err.is_panic() => panic!(
+                        "cladefsd: resizing closed disk cell {} task panicked: {err}",
+                        open_cell.cell()
+                    ),
                     Err(err) => {
                         log::error!(
                             "cladefsd: resizing closed disk cell {} task cancelled: {err}",
