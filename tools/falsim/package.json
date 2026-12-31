@@ -1,5 +1,8 @@
 {
   "name": "cladefs-falsim",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "falsim": "0.6.0"
+  }
 }

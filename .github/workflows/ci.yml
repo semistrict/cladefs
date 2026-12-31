@@ -646,15 +646,13 @@ jobs:
           r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
-      - name: Restore Falsim prebuilt and SDK cache
+      - name: Restore Falsim npm and runtime cache
         if: ${{ env.HOTBED_CI != 'true' }}
         id: falsim-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim
-          key: falsim-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/run_kvm_explore.sh', 'tools/falsim/prebuilt.py') }}
-          restore-keys: |
-            falsim-v2-${{ runner.os }}-${{ runner.arch }}-
+          key: falsim-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/package-lock.json', 'tools/falsim/run_kvm_explore.sh') }}
       - name: Falsim smoke (uffd_commit_vq)
         env:
           EXPLORE_SUITES: uffd_commit_vq
@@ -665,18 +663,8 @@ jobs:
           EXPLORE_EDGE_PAUSE_PPM: 1000
         run: |
           FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
-      - name: Prune Falsim build intermediates before caching
-        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
-        run: |
-          rm -rf "$HOME/.cache/falsim/prebuilt"/.stage-* \
-                 "$HOME/.cache/falsim/src/target/release/deps" \
-                 "$HOME/.cache/falsim/src/target/release/build" \
-                 "$HOME/.cache/falsim/src/target/release/incremental" \
-                 "$HOME/.cache/falsim/src/target/release/.fingerprint" \
-                 "$HOME/.cache/falsim/guest-x86_64/kernel-out" \
-                 "$HOME/.cache/falsim/guest-x86_64/initrd-out"
-      - name: Save Falsim prebuilt and SDK cache
-        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
+      - name: Save Falsim npm and runtime cache
+        if: ${{ env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim

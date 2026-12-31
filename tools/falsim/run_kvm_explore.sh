@@ -13,11 +13,9 @@
 #           (no local `/dev/kvm`, no cloning/compiling Falsim, no Nix kernel/initrd build, no
 #           `.erofs` repacking). Supports multi-node sharding (`EXPLORE_SHARDS`) and per-run
 #           managed artifact overrides (`FALSIM_OVERRIDE_*`).
-#   local   Downloads and SHA-256-verifies prebuilt `semistrict/falsim` GitHub Release binaries
-#           (`falsim-linux-amd64`, `vmlinux-linux-amd64`, `initrd-linux-amd64`), falling back to
-#           cloning/building `semistrict/falsim` and its Nix guest kernel/initrd locally when
-#           `FALSIM_REBUILD=1` or no release exists (HTTP 404). Packs `.erofs` and runs Falsim on
-#           local `/dev/kvm` (used on GitHub Actions, standalone KVM hosts, or custom checkouts).
+#   local   Installs the published Falsim CLI and SDK from npm. The CLI verifies and unpacks
+#           the runtime and guest image. Development revisions and custom repositories use
+#           the Git checkout instead. Packs .erofs and runs Falsim on local /dev/kvm.
 #   auto    Selects `hotbed` when `$HOTBED_FALSIM_URL` is set and no custom local `FALSIM_REV`
 #           was requested, else `local` (default).
 #
@@ -32,8 +30,7 @@
 #   EXPLORE_NODE       optional L0 Hotbed worker hostname to pin exploration to (e.g. for A/B)
 #   FALSIM_OVERRIDE_FALSIM / FALSIM_OVERRIDE_KERNEL / FALSIM_OVERRIDE_INITRD
 #                      optional managed artifact override (`URL#SHA256` or JSON) for `hotbed` mode
-#   FALSIM_CACHE_DIR   Cache directory for prebuilt Falsim binaries, SDK checkout, and source-build
-#                      fallback (`local` mode; default /work/.hotbed/falsim)
+#   FALSIM_CACHE_DIR   npm packages, runtime and development checkouts (default /work/.hotbed/falsim)
 #   FALSIM_GIT_URL     Falsim's remote (`local` mode; default https://github.com/semistrict/falsim.git)
 #   FALSIM_RELEASE_BASE_URL
 #                      optional override for GitHub Releases download base URL (`local` mode)
@@ -104,11 +101,8 @@ case "$FALSIM_BACKEND" in
         ;;
 esac
 
-PINNED_FALSIM_REV=v0.6.0
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
-FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
-FALSIM_REV="${FALSIM_REV:-$PINNED_FALSIM_REV}"
 FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-1}"
@@ -176,21 +170,42 @@ if ! node -e 'const [maj, min] = process.versions.node.split(".").map(Number); p
 fi
 NODE=(node)
 
-if [ "$FALSIM_BACKEND" = "hotbed" ]; then
-    echo "=== Hotbed L0 Falsim runner active (bridge=${HOTBED_FALSIM_URL}, shards=${EXPLORE_SHARDS}${EXPLORE_NODE:+, node=${EXPLORE_NODE}}) ==="
-    FALSIM_INITRD="${FALSIM_INITRD:-}"
-else
-    # Keep git checkout in a subdirectory so prebuilt/<key>/ and guest-x86_64/ live alongside it
-    # safely without being wiped by a fresh clone.
+# The npm CLI installs a checksummed archive on first use. Use the native binary
+# directly so the SDK can manage the server process and its signals.
+install_npm_release() {
+    local prefix="$FALSIM_CACHE_DIR/npm/$FALSIM_REV"
+    local runtime="$FALSIM_CACHE_DIR/releases/$FALSIM_REV/linux-x64"
+    local mirror="${FALSIM_RELEASE_BASE_URL:-}"
+    mkdir -p "$prefix"
+    # Concurrent seeds share both the package tree and the runtime download.
+    (
+        flock -x 9
+        if [ "$FALSIM_REV" = "$PINNED_FALSIM_REV" ]; then
+            if ! cmp -s tools/falsim/package-lock.json "$prefix/.installed-lock" \
+                || [ ! -x "$prefix/node_modules/.bin/falsim" ]; then
+                cp tools/falsim/package{,-lock}.json "$prefix/"
+                npm ci --prefix "$prefix" --ignore-scripts --no-audit --no-fund
+                cp tools/falsim/package-lock.json "$prefix/.installed-lock"
+            fi
+        elif [ ! -x "$prefix/node_modules/.bin/falsim" ]; then
+            npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund \
+                --no-save "falsim@${FALSIM_REV#v}"
+        fi
+        # The CLI expects a tag-specific mirror URL.
+        FALSIM_CACHE_DIR="$FALSIM_CACHE_DIR" FALSIM_RELEASE_BASE_URL="${mirror:+${mirror%/}/$FALSIM_REV}" \
+            "$prefix/node_modules/.bin/falsim" --version
+    ) 9>"$prefix/.install.lock"
+    TS_SDK_ENTRY="$prefix/node_modules/falsim/sdk/host/index.js"
+    FALSIM_BIN="$runtime/bin/falsim"
+    if [ "$USER_GAVE_GUEST" != 1 ]; then
+        FALSIM_KERNEL="$runtime/share/falsim/vmlinux"
+        FALSIM_INITRD="$runtime/share/falsim/initrd"
+    fi
+}
+
+install_development_revision() {
     FALSIM_REPO="$FALSIM_CACHE_DIR/src"
     FALSIM_RELEASE_BASE_URL="${FALSIM_RELEASE_BASE_URL:-}"
-    USER_GAVE_GUEST=0
-    if [ -n "${FALSIM_KERNEL:-}" ] && [ -n "${FALSIM_INITRD:-}" ]; then
-        USER_GAVE_GUEST=1
-    fi
-
-    # 1. Prefer SHA-256-verified prebuilt GitHub Release binaries (falsim, vmlinux, initrd),
-    #    falling back to source + Nix build only when FALSIM_REBUILD=1 or the release is 404.
     USED_PREBUILT=0
     CUR_REV=""
     if [ "$FALSIM_REBUILD" != 1 ]; then
@@ -350,12 +365,6 @@ extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdK
             fi
         fi
     fi
-    [ -x "$FALSIM_BIN" ] || { echo "error: $FALSIM_BIN is missing or not executable" >&2; exit 1; }
-    for f in "$FALSIM_KERNEL" "$FALSIM_INITRD"; do
-        [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
-    done
-    echo "=== Falsim binary: $FALSIM_BIN | Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
-
     # 3. Build the Falsim TypeScript SDK once per commit (cached in $FALSIM_CACHE_DIR).
     TS_SDK_ENTRY="$FALSIM_REPO/sdk/ts/sdk/dist/index.js"
     TS_SDK_REV_FILE="$FALSIM_REPO/sdk/ts/sdk/dist/.ts-sdk-built-rev"
@@ -396,6 +405,32 @@ extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdK
             build_ts_sdk
         fi
     fi
+}
+
+if [ "$FALSIM_BACKEND" = "hotbed" ]; then
+    echo "=== Hotbed L0 Falsim runner active (bridge=${HOTBED_FALSIM_URL}, shards=${EXPLORE_SHARDS}${EXPLORE_NODE:+, node=${EXPLORE_NODE}}) ==="
+    FALSIM_INITRD="${FALSIM_INITRD:-}"
+else
+    PINNED_FALSIM_REV="v$(node -p 'require("./tools/falsim/package.json").dependencies.falsim')"
+    FALSIM_REV="${FALSIM_REV:-$PINNED_FALSIM_REV}"
+    FALSIM_CACHE_DIR="$(realpath -m "$FALSIM_CACHE_DIR")"
+    USER_GAVE_GUEST=0
+    if [ -n "${FALSIM_KERNEL:-}" ] && [ -n "${FALSIM_INITRD:-}" ]; then
+        USER_GAVE_GUEST=1
+    fi
+
+    if [[ "$FALSIM_REBUILD" != 1 && "$FALSIM_REV" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ \
+        && "$FALSIM_GIT_URL" = https://github.com/semistrict/falsim.git ]]; then
+        install_npm_release
+    else
+        install_development_revision
+    fi
+    [ -x "$FALSIM_BIN" ] || { echo "error: $FALSIM_BIN is missing or not executable" >&2; exit 1; }
+    for f in "$FALSIM_KERNEL" "$FALSIM_INITRD"; do
+        [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
+    done
+    echo "=== Falsim binary: $FALSIM_BIN | Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
+
     [ -f "$TS_SDK_ENTRY" ] || { echo "error: Falsim TypeScript SDK entry $TS_SDK_ENTRY is missing" >&2; exit 1; }
     export FALSIM_TS_SDK="$TS_SDK_ENTRY"
 fi
