@@ -27,29 +27,26 @@ pub(super) async fn read_disk_image_size(open_cell: &Arc<OpenCell>) -> Result<u6
     if !root.starts_with(b"CLADEBLK") {
         return Ok(0);
     }
-    let cell = Arc::clone(open_cell);
-    blocking(move || {
-        let device = cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
-            log::error!("cladefsd: opening disk cell {} for resize: {err:#}", cell.cell());
-            Errno::EIO
-        })?;
-        let blocks = block_device::BlockDevice::open_read_only(
-            extent_device::DeviceHolder::new(device),
-            block_device::Options { max_extent_blocks: 512 },
-        )
-        .map_err(|err| {
-            log::error!(
-                "cladefsd: opening disk cell {}'s image read-only for resize: {err:#}",
-                cell.cell()
-            );
-            Errno::EIO
-        })?;
-        blocks.size().map_err(|err| {
-            log::error!("cladefsd: reading disk cell {}'s size: {err:#}", cell.cell());
-            Errno::EIO
-        })
-    })
+    let device = cladefs_fs::OpenCellDevice::new(Arc::clone(open_cell), None).map_err(|err| {
+        log::error!("cladefsd: opening disk cell {} for resize: {err:#}", open_cell.cell());
+        Errno::EIO
+    })?;
+    let blocks = block_device::BlockDevice::open_read_only_async(
+        extent_device::DeviceHolder::new(device),
+        block_device::Options { max_extent_blocks: 512 },
+    )
     .await
+    .map_err(|err| {
+        log::error!(
+            "cladefsd: opening disk cell {}'s image read-only for resize: {err:#}",
+            open_cell.cell()
+        );
+        Errno::EIO
+    })?;
+    blocks.size_async().await.map_err(|err| {
+        log::error!("cladefsd: reading disk cell {}'s size: {err:#}", open_cell.cell());
+        Errno::EIO
+    })
 }
 
 /// Ensures an opened/restored cell honors a nonzero requested `capacity` relative to its source
@@ -183,55 +180,76 @@ async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Resul
             let cell_cap = open_cell.info()?.capacity;
             let target_cap = cladefs_core::memory::disk_cell_capacity(capacity).max(cell_cap);
             if current < capacity {
-                // Open the writable `BlockDevice` (running any pending recovery) BEFORE committing
-                // `OpenCell`'s new capacity, so a recovery failure never leaves `OpenCell` capacity
-                // ahead of the `BlockDevice` image size (hotbed review 404 #2463).
-                let cell = Arc::clone(open_cell);
-                let blocks = blocking(move || {
-                    let device =
-                        cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
-                            log::error!(
-                                "cladefsd: opening disk cell {} for resize: {err:#}",
-                                cell.cell()
-                            );
-                            Errno::EIO
-                        })?;
-                    block_device::BlockDevice::open(
-                        extent_device::DeviceHolder::new(device),
-                        block_device::Options { max_extent_blocks: 512 },
-                    )
-                    .map_err(|err| {
+                // Open the writable `BlockDevice` asynchronously (running any pending recovery)
+                // BEFORE committing `OpenCell`'s new capacity, so a recovery failure never leaves
+                // `OpenCell` capacity ahead of the `BlockDevice` image size (hotbed review 404
+                // #2463) and never blocks a single-threaded async executor with `block_on`.
+                let device = cladefs_fs::OpenCellDevice::new(Arc::clone(open_cell), None).map_err(
+                    |err| {
                         log::error!(
-                            "cladefsd: opening disk cell {}'s image for resize: {err:#}",
+                            "cladefsd: opening disk cell {} for resize: {err:#}",
+                            open_cell.cell()
+                        );
+                        Errno::EIO
+                    },
+                )?;
+                let blocks = block_device::BlockDevice::open_async(
+                    extent_device::DeviceHolder::new(device),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .await
+                .map_err(|err| {
+                    log::error!(
+                        "cladefsd: opening disk cell {}'s image for resize: {err:#}",
+                        open_cell.cell()
+                    );
+                    Errno::EIO
+                })?;
+                // Stage purely in-memory quota headroom up to `target_cap` (including CoW/B-tree
+                // headroom above `capacity`, board 15833) and move both the guard and `BlockDevice`
+                // into a spawned task so caller cancellation cannot drop `_growth` before
+                // `blocks.flush_with_capacity_async` finishes, while the `BlockDevice` root commit
+                // atomically persists both the new disk size and new cell capacity together (board
+                // 15661, hotbed review 428 #2676, review 429 #2689/#2690).
+                let growth = open_cell.stage_capacity_growth(target_cap)?;
+                let cell = Arc::clone(open_cell);
+                match tokio::spawn(async move {
+                    let _growth = growth;
+                    blocks.resize_async(capacity).await.map_err(|err| {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} from {current} to \
+                             {capacity}: {err:#}",
+                            cell.cell()
+                        );
+                        Errno::EIO
+                    })?;
+                    blocks.flush_with_capacity_async(target_cap).await.map_err(|err| {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} from {current} to \
+                             {capacity}: {err:#}",
                             cell.cell()
                         );
                         Errno::EIO
                     })
                 })
-                .await?;
-                // Stage purely in-memory quota headroom up to `target_cap` (including CoW/B-tree
-                // headroom above `capacity`, board 15833) and move the guard into the blocking
-                // worker so caller cancellation cannot drop it before `blocks.flush_with_capacity`
-                // finishes, while the `BlockDevice` root commit atomically persists both the new
-                // disk size and new cell capacity together (board 15661, hotbed review 428 #2676,
-                // review 429 #2689/#2690).
-                let growth = open_cell.stage_capacity_growth(target_cap)?;
-                let cell = Arc::clone(open_cell);
-                blocking(move || {
-                    let _growth = growth;
-                    blocks
-                        .resize(capacity)
-                        .and_then(|()| blocks.flush_with_capacity(target_cap))
-                        .map_err(|err| {
-                            log::error!(
-                                "cladefsd: resizing closed disk cell {} from {current} to \
-                                 {capacity}: {err:#}",
-                                cell.cell()
-                            );
-                            Errno::EIO
-                        })
-                })
-                .await?;
+                .await
+                {
+                    Ok(result) => result?,
+                    #[cfg(not(madsim))]
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    #[cfg(madsim)]
+                    Err(err) if err.is_panic() => panic!(
+                        "cladefsd: resizing closed disk cell {} task panicked: {err}",
+                        open_cell.cell()
+                    ),
+                    Err(err) => {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} task cancelled: {err}",
+                            open_cell.cell()
+                        );
+                        return Err(Errno::EIO);
+                    }
+                }
                 if open_cell.info()?.capacity < target_cap {
                     open_cell.set_capacity(target_cap).await?;
                 }

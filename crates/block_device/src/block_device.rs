@@ -1926,7 +1926,6 @@ impl BlockDevice {
     }
 
     /// Async variant of [`BlockDevice::size`].
-    #[cfg(any(madsim, feature = "async-api"))]
     pub async fn size_async(&self) -> Result<u64, Error> {
         Ok(self.lock_async().await?.pages.size())
     }
@@ -1956,6 +1955,22 @@ impl BlockDevice {
             &**source.device,
             prune_equal_refs,
         ))
+    }
+
+    /// Async variant of [`BlockDevice::is_grown_from`].
+    pub async fn is_grown_from_async(
+        &self,
+        source: &BlockDevice,
+        prune_equal_refs: bool,
+    ) -> Result<bool, Error> {
+        if std::ptr::eq(self, source) {
+            return Ok(false);
+        }
+        let dst = self.lock_async().await?;
+        let src = source.lock_async().await?;
+        dst.pages
+            .is_grown_from(&**self.device, &src.pages, &**source.device, prune_equal_refs)
+            .await
     }
 
     /// Cumulative timing breakdown of [`BlockDevice::flush`] calls.
@@ -2266,7 +2281,6 @@ impl BlockDevice {
     }
 
     /// Async variant of [`BlockDevice::flush_with_capacity`].
-    #[cfg(any(madsim, feature = "async-api"))]
     pub async fn flush_with_capacity_async(&self, capacity: u64) -> Result<(), Error> {
         self.flush_inner_async(Some(capacity)).await
     }
