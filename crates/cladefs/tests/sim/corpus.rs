@@ -1575,7 +1575,8 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
     //     tenant revocations before KMS unwrap), both mid-schedule (`OpenVersionReader`) and in
     //     `heal_and_verify::verify_versions`.
     {
-        let mut cfg = ClusterConfig::minimal_2host();
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 2;
         cfg.peers = true;
         cfg.scoped_site = true;
         cfg.tight_part_cache = true;
@@ -1728,7 +1729,8 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
     //    under `BucketFault::BlackHole` must use async `BlockDevice` operations so MadSim never
     //    deadlocks inside `futures_executor::local_pool::block_on`.
     {
-        let mut cfg = ClusterConfig::minimal_2host();
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 2;
         cfg.compress_segments = false;
         cfg.inline_cleanup = false;
         cfg.extra_rw_disks = 1;

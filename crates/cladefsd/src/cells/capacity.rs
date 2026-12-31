@@ -212,7 +212,7 @@ async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Resul
                 // 15661, hotbed review 428 #2676, review 429 #2689/#2690).
                 let growth = open_cell.stage_capacity_growth(target_cap)?;
                 let cell = Arc::clone(open_cell);
-                tokio::spawn(async move {
+                match tokio::spawn(async move {
                     let _growth = growth;
                     blocks.resize_async(capacity).await.map_err(|err| {
                         log::error!(
@@ -232,13 +232,17 @@ async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Resul
                     })
                 })
                 .await
-                .map_err(|err| {
-                    log::error!(
-                        "cladefsd: resizing closed disk cell {} task failed: {err}",
-                        open_cell.cell()
-                    );
-                    Errno::EIO
-                })??;
+                {
+                    Ok(result) => result?,
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    Err(err) => {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} task cancelled: {err}",
+                            open_cell.cell()
+                        );
+                        return Err(Errno::EIO);
+                    }
+                }
                 if open_cell.info()?.capacity < target_cap {
                     open_cell.set_capacity(target_cap).await?;
                 }

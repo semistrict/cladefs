@@ -1523,6 +1523,10 @@ fn named_reader_rechecks_sharing_on_a_live_slot() {
 #[test]
 fn version_open_after_forget_tenant_keys_rechecks_kms_and_refuses_forgotten_foreign_tenant() {
     use crate::cells;
+    // Dedicated tenant IDs so `forget_on` on the process-wide `Daemon` does not affect sibling
+    // tests in the same binary (e.g. `named_reader_rechecks_sharing_on_a_live_slot` using 1/2).
+    const OWNER: u64 = 7101;
+    const FOREIGN: u64 = 7102;
     host();
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
@@ -1530,10 +1534,10 @@ fn version_open_after_forget_tenant_keys_rechecks_kms_and_refuses_forgotten_fore
     host_fs::create_dir_all(&root.join("owner")).unwrap();
     let path = root.join("owner").join("base");
     let (stream, server) = UnixStream::pair().unwrap();
-    let tenant = crate::server::Tenant::new(1, root.join("owner")).unwrap();
+    let tenant = crate::server::Tenant::new(OWNER, root.join("owner")).unwrap();
     let served = std::thread::spawn(move || serve_connection(server, tenant));
     let client = CellClient::over(stream, &path, Opening::Create(1 << 24, Kind::Disk)).unwrap();
-    let cell = cladefs_core::CellId { tenant: 1, id: client.cell() };
+    let cell = cladefs_core::CellId { tenant: OWNER, id: client.cell() };
     let extent = ExtentId { cell: cell.id, sequence: 1 };
     write(&client, extent, 0, &pattern(11, BLOCK)).unwrap();
     client.commit(None).unwrap();
@@ -1544,12 +1548,11 @@ fn version_open_after_forget_tenant_keys_rechecks_kms_and_refuses_forgotten_fore
         cells::share_version(daemon, path, version, true).await.unwrap();
         let key = (cell, version);
 
-        // Soft tenant key eviction for the owning tenant (tenant 1) while the KMS still permits
-        // tenant 1: reopening the version must reach KMS unwrap and succeed rather than sticking
-        // on `EACCES`.
+        // Soft tenant key eviction for the owning tenant while the KMS still permits it: reopening
+        // the version must reach KMS unwrap and succeed rather than sticking on `EACCES`.
         cladefs_core::bucket::forget_on(
             &daemon.host,
-            bucket_cell::keys::Scope::Tenant(1),
+            bucket_cell::keys::Scope::Tenant(OWNER),
             "test-forget-owner",
         );
         let reopened = daemon.versions.open(daemon, key, None).await.unwrap();
@@ -1558,14 +1561,19 @@ fn version_open_after_forget_tenant_keys_rechecks_kms_and_refuses_forgotten_fore
         assert_eq!(got, pattern(11, BLOCK));
         drop(reopened);
 
-        // Soft tenant key eviction for a foreign requester (tenant 2): cross-tenant open only
-        // unwraps tenant 1's KEKs, so `versions::admitted` must still refuse forgotten tenant 2.
+        // Positive control: the foreign requester can open the shared version before its keys are
+        // forgotten, so the `EACCES` below proves the requester-side revocation check ran.
+        let admitted = daemon.versions.open(daemon, key, Some(FOREIGN)).await.unwrap();
+        drop(admitted);
+
+        // Soft tenant key eviction for a foreign requester: cross-tenant open only unwraps the
+        // owner's KEKs, so `versions::admitted` must still refuse the forgotten foreign tenant.
         cladefs_core::bucket::forget_on(
             &daemon.host,
-            bucket_cell::keys::Scope::Tenant(2),
+            bucket_cell::keys::Scope::Tenant(FOREIGN),
             "test-forget-foreign",
         );
-        let err = daemon.versions.open(daemon, key, Some(2)).await.err().unwrap();
+        let err = daemon.versions.open(daemon, key, Some(FOREIGN)).await.err().unwrap();
         assert_eq!(err.errno, Errno::EACCES);
     });
 }
