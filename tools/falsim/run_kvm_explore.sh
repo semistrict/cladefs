@@ -104,17 +104,7 @@ case "$FALSIM_BACKEND" in
         ;;
 esac
 
-# semistrict/falsim main as of 2026-12-29 (includes #30 non-dirty-logged SanCov counter memslot,
-# #31 VirtIO-net TSO4/CSUM/MRG_RXBUF/EVENT_IDX + VirtIO-blk EVENT_IDX/INDIRECT_DESC, #32 hugepage
-# DirtyLog::Off boot/crash-restart + KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 sticky-writable rewinds,
-# #35 pre-mount snapshot crash-restarts + idle dirty-log skip, #36 zero-MMIO VirtIO PIO/ISR,
-# shared-page timer, and buffered trace events, #38 zero-exit coverage open check, #39 guest-kernel
-# deterministic futex/epoll/userfaultfd schedule perturbation, #40 cross-node semantic state
-# guidance, persistent corpus, fast SIMD SanCov scan, and per-branch max_probes, #41 ReplaceNode
-# wiped-disk pod replacement + mixed-version per-node rootfs clusters, #43 post-mount disk fault
-# arming, transient disk stalls/EIO bursts, and probe-triggered faults/forks, #44 TypeScript SDK
-# (`sdk/ts/sdk`), #47 eBPF kfunc bridge, and #49 coordinator scaling).
-PINNED_FALSIM_REV=7d4b03728d8b1751a36637b920ca82f02c2452f8
+PINNED_FALSIM_REV=v0.6.0
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
