@@ -1282,10 +1282,10 @@ mod linux_main {
     ) -> Result<Arc<block_device::BlockDevice>> {
         let cell = Arc::new(
             CellClient::connect_cell(sock, cell_id)
-                .map_err(|e| anyhow!("connect_cell({cell_id}): {e}"))?,
+                .map_err(|e| anyhow!("connect_cell({cell_id}): {e:#}"))?,
         );
         let dev = DeviceHolder::new(
-            cladefs::DaemonDevice::new(cell).map_err(|e| anyhow!("DaemonDevice: {e}"))?,
+            cladefs::DaemonDevice::new(cell).map_err(|e| anyhow!("DaemonDevice: {e:#}"))?,
         );
         let opts = block_device::Options { max_extent_blocks: 16 };
         if read_only {
@@ -1509,7 +1509,7 @@ mod linux_main {
         let rounds: u64 = flag_val(flags, "--rounds")?.unwrap_or("4").parse()?;
 
         let cell = CellClient::connect_cell(&sock, cell_id)
-            .map_err(|e| anyhow!("connect_cell({cell_id}): {e}"))?;
+            .map_err(|e| anyhow!("connect_cell({cell_id}): {e:#}"))?;
         let raw_cell = cell.cell();
 
         let listener_path =
@@ -2936,6 +2936,41 @@ mod linux_main {
             || out.contains("EMFILE_WEDGED_CORRUPT")
             || out.contains("BUGGIFY VIOLATION")
             || out.contains("panicked at")
+    }
+
+    /// Returns true only when `block-op` failed due to an explicit transient daemon/bucket/OS
+    /// fault (`EIO`, `EAGAIN`, `EBUSY`, `ENOSPC`, `ETIMEDOUT`, `ECONNABORTED`, or peer socket
+    /// disconnect), and NEVER for corruption, `ENOENT`, `EINVAL`, `ESTALE`, or hash mismatches.
+    fn is_transient_block_op_error(out: &str) -> bool {
+        if is_hard_corruption(out)
+            || out.contains("WARM_FORK_HASH_MISMATCH")
+            || out.contains("DATA_LOSS")
+            || out.contains("CORRUPT")
+            || out.contains("corrupt")
+            || out.contains("MISMATCH")
+            || out.contains("ENOENT")
+            || out.contains("EINVAL")
+            || out.contains("ESTALE")
+            || out.contains("EACCES")
+            || out.contains("EPERM")
+            || out.contains("mismatch")
+        {
+            return false;
+        }
+        out.contains("EIO")
+            || out.contains("EAGAIN")
+            || out.contains("EBUSY")
+            || out.contains("ENOSPC")
+            || out.contains("ETIMEDOUT")
+            || out.contains("ECONNABORTED")
+            || out.contains("Broken pipe")
+            || out.contains("Connection reset")
+            || out.contains("Connection refused")
+            || out.contains("UnexpectedEof")
+            || out.contains("Resource temporarily unavailable")
+            || out.contains("the extent daemon went")
+            || (out.contains("connecting to the extent daemon at")
+                && out.contains("No such file or directory"))
     }
 
     #[derive(Clone, Debug)]
@@ -4916,12 +4951,7 @@ mod linux_main {
                     }
                 }
                 AgentReply::Ok(rc, out) => {
-                    let transient = out.contains("ETIMEDOUT")
-                        || out.contains("EIO")
-                        || out.contains("EBUSY")
-                        || out.contains("EAGAIN")
-                        || out.contains("ENOSPC")
-                        || out.contains("connect_cell(");
+                    let transient = is_transient_block_op_error(&out);
                     if (rc == 99 && (!transient || is_hard_corruption(&out)))
                         || (rc == 98 && !transient)
                         || is_hard_corruption(&out)
@@ -4954,12 +4984,7 @@ mod linux_main {
             match agent_exec(&st.hosts[host], 1800, &cmd) {
                 AgentReply::Ok(0, _) => bucket_cell::buggify::probe("op_import_fuzz_raw_ok"),
                 AgentReply::Ok(rc, out) => {
-                    let transient = out.contains("ETIMEDOUT")
-                        || out.contains("EIO")
-                        || out.contains("EBUSY")
-                        || out.contains("EAGAIN")
-                        || out.contains("ENOSPC")
-                        || out.contains("connect_cell(");
+                    let transient = is_transient_block_op_error(&out);
                     if (rc == 99 && (!transient || is_hard_corruption(&out)))
                         || is_hard_corruption(&out)
                     {
@@ -5185,10 +5210,13 @@ mod linux_main {
                printf '%s\\n' \"$FOUT\"; exit $FRC; \
              fi; \
              EXP=$(printf '%s\\n' \"$FOUT\" | sed -n 's/.*p0_3=\\([^ ]*\\).*/\\1/p' | tail -n 1); \
-             BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
-             BRC=$?; \
+             BOUT=''; BRC=1; \
+             for _try in 1 2; do \
+               BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
+               BRC=$?; [ $BRC -eq 0 ] && break; sleep 0.05; \
+             done; \
              /bin/cladefsctl --timeout 1 delete \"$DC\" >/dev/null 2>&1 || true; \
-             if [ $BRC -ne 0 ]; then printf 'FDISK_CORRUPT block-op rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 99; fi; \
+             if [ $BRC -ne 0 ]; then printf 'FDISK_READ_ERR block-op rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 98; fi; \
              GOT=$(printf '%s\\n' \"$BOUT\" | sed -n 's/.*blocks=\\([^ ]*\\).*/\\1/p' | tail -n 1 | cut -d, -f1-4); \
              if [ -n \"$EXP\" ] && [ \"$GOT\" != \"$EXP\" ]; then \
                printf 'FDISK_CORRUPT post-detach mismatch exp=%s got=%s\\n' \"$EXP\" \"$GOT\"; exit 99; \
@@ -5217,7 +5245,10 @@ mod linux_main {
                 }
             }
             AgentReply::Ok(rc, out) => {
-                if rc == 99 || is_hard_corruption(&out) {
+                if rc == 99
+                    || (rc == 98 && !is_transient_block_op_error(&out))
+                    || is_hard_corruption(&out)
+                {
                     chaos_fail("fdisk_window_corrupt", &format!("h{host} {mid} rc={rc}: {out}"));
                 }
                 bucket_cell::buggify::probe("op_fdisk_window_err");
@@ -5663,10 +5694,13 @@ mod linux_main {
                printf '%s\\n' \"$FOUT\"; exit $FRC; \
              fi; \
              EXP=$(printf '%s\\n' \"$FOUT\" | sed -n 's/.*p0_3=\\([^ ]*\\).*/\\1/p' | tail -n 1); \
-             BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
-             BRC=$?; \
+             BOUT=''; BRC=1; \
+             for _try in 1 2; do \
+               BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$DC\" read-hash --ro-only 2>&1); \
+               BRC=$?; [ $BRC -eq 0 ] && break; sleep 0.05; \
+             done; \
              /bin/cladefsctl --timeout 1 delete \"$DC\" >/dev/null 2>&1 || true; \
-             if [ $BRC -ne 0 ]; then printf 'FDISK_CORRUPT block-op rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 99; fi; \
+             if [ $BRC -ne 0 ]; then printf 'FDISK_READ_ERR block-op rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 98; fi; \
              GOT=$(printf '%s\\n' \"$BOUT\" | sed -n 's/.*blocks=\\([^ ]*\\).*/\\1/p' | tail -n 1 | cut -d, -f1-4); \
              if [ -n \"$EXP\" ] && [ \"$GOT\" != \"$EXP\" ]; then \
                printf 'FDISK_CORRUPT mode={mode_flag} post-detach mismatch exp=%s got=%s\\n' \"$EXP\" \"$GOT\"; exit 99; \
@@ -5698,7 +5732,10 @@ mod linux_main {
                 }
             }
             AgentReply::Ok(rc, out) => {
-                if rc == 99 || is_hard_corruption(&out) {
+                if rc == 99
+                    || (rc == 98 && !is_transient_block_op_error(&out))
+                    || is_hard_corruption(&out)
+                {
                     chaos_fail(
                         "fdisk_race_corrupt",
                         &format!("h{host} {mid} mode={mode_flag} rc={rc}: {out}"),
@@ -5919,10 +5956,18 @@ mod linux_main {
                 "WOUT=$(/bin/cladefs-memory-driver warm-version {GRPC_SOCK_PATH} {cid} {ver} 2>&1); \
                  FC=$(/bin/cladefs-memory-driver fork-warm {GRPC_SOCK_PATH} {cid} {ver}{eph} 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$FC\" ]; then printf '%s\\n' \"$WOUT\"; exit 2; fi; \
-                 FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
-                 FHRC=$?; \
+                 FHOUT=''; FHRC=1; \
+                 for _try in 1 2; do \
+                   FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
+                   FHRC=$?; [ $FHRC -eq 0 ] && break; sleep 0.05; \
+                 done; \
+                 if [ $FHRC -ne 0 ]; then \
+                   /bin/cladefsctl --timeout 1 delete \"$FC\" >/dev/null 2>&1 || true; \
+                   printf 'WARM_FORK_READ_ERR rc=%s out=%s\\n' \"$FHRC\" \"$FHOUT\"; \
+                   exit 98; \
+                 fi; \
                  FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
-                 if [ $FHRC -ne 0 ] || [ \"$FH\" != \"{parent_hash}\" ]; then \
+                 if [ \"$FH\" != \"{parent_hash}\" ]; then \
                    /bin/cladefsctl --timeout 1 delete \"$FC\" >/dev/null 2>&1 || true; \
                    printf 'WARM_FORK_HASH_MISMATCH expected={parent_hash} got=%s rc=%s out=%s\\n' \"$FH\" \"$FHRC\" \"$FHOUT\"; \
                    exit 99; \
@@ -5935,14 +5980,16 @@ mod linux_main {
                    FOUT=$(/bin/cladefs-memory-driver fdisk-fuzz {sock} {VMS_SOCK_PATH} \"$FC\" {} --mem-bytes {MEM_BYTES} --window-bytes 524288 2>&1); \
                    FRC=$?; rm -f {sock}; \
                    if [ $FRC -eq 0 ]; then \
-                     BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
-                     BRC=$?; \
+                     for _try in 1 2; do \
+                       BOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
+                       BRC=$?; [ $BRC -eq 0 ] && break; sleep 0.05; \
+                     done; \
                    fi; \
                  fi; \
                  if [ -n \"$MC\" ]; then /bin/cladefsctl --timeout 1 delete \"$MC\" >/dev/null 2>&1 || true; fi; \
                  /bin/cladefsctl --timeout 1 delete \"$FC\" >/dev/null 2>&1 || true; \
                  if [ $FRC -ne 0 ]; then printf '%s\\n' \"$FOUT\"; exit $FRC; fi; \
-                 if [ $BRC -ne 0 ]; then printf 'WARM_POST_FDISK_CORRUPT rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 99; fi; \
+                 if [ $BRC -ne 0 ]; then printf 'WARM_POST_FDISK_READ_ERR rc=%s: %s\\n' \"$BRC\" \"$BOUT\"; exit 98; fi; \
                  printf '%s\\nWARM_HYDRATOR_OK\\n' \"$WOUT\"",
                 seed + 7
             );
@@ -5955,6 +6002,7 @@ mod linux_main {
                 }
                 AgentReply::Ok(rc, out) => {
                     if rc == 99
+                        || (rc == 98 && !is_transient_block_op_error(&out))
                         || out.contains("WARM_FORK_HASH_MISMATCH")
                         || is_hard_corruption(&out)
                     {
@@ -6315,10 +6363,19 @@ mod linux_main {
             let fork_cmd = format!(
                 "FC=$(/bin/cladefsctl --timeout 2 fork-version{eph} --tenant {t2} {cid} {ver} 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$FC\" ]; then exit 2; fi; \
-                 FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
-                 FHRC=$?; \
+                 FHOUT=''; FHRC=1; \
+                 for _try in 1 2; do \
+                   FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$FC\" read-hash --ro-only 2>&1); \
+                   FHRC=$?; [ $FHRC -eq 0 ] && break; sleep 0.05; \
+                 done; \
+                 if [ $FHRC -ne 0 ]; then \
+                   /bin/cladefsctl --timeout 1 delete \"$FC\" >/dev/null 2>&1 || true; \
+                   printf 'ACL_SHARED_FORK_READ_ERR expected={phash} rc=%s out=%s\\n' \"$FHRC\" \"$FHOUT\"; \
+                   exit 97; \
+                 fi; \
                  FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
-                 if [ $FHRC -ne 0 ] || [ \"$FH\" != \"{phash}\" ]; then \
+                 if [ \"$FH\" != \"{phash}\" ]; then \
+                   /bin/cladefsctl --timeout 1 delete \"$FC\" >/dev/null 2>&1 || true; \
                    printf 'ACL_SHARED_FORK_HASH_MISMATCH expected={phash} got=%s rc=%s out=%s\\n' \"$FH\" \"$FHRC\" \"$FHOUT\"; \
                    exit 99; \
                  fi; \
@@ -6334,6 +6391,16 @@ mod linux_main {
                         "acl_shared_fork_hash_mismatch",
                         &format!("peer=h{peer} {cid}@{ver}: {out}"),
                     );
+                }
+                AgentReply::Ok(97, out) => {
+                    if !is_transient_block_op_error(&out) {
+                        chaos_fail(
+                            "acl_shared_fork_hash_mismatch",
+                            &format!("peer=h{peer} {cid}@{ver}: {out}"),
+                        );
+                    }
+                    bucket_cell::buggify::probe("op_acl_shared_fork_transient");
+                    String::new()
                 }
                 AgentReply::Ok(_, out) => {
                     if is_hard_corruption(&out) {
@@ -6355,11 +6422,18 @@ mod linux_main {
                     let post_cmd = format!(
                         "OUT=$(/bin/cladefsctl --timeout 2 fork-version --tenant {t2} {cid} {ver} 2>&1); RC=$?; \
                          if [ $RC -eq 0 ]; then printf 'ACL_POST_UNSHARE_ALLOWED: %s\\n' \"$OUT\"; exit 98; fi; \
-                         FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {forked_id} read-hash --ro-only 2>&1); \
-                         FHRC=$?; \
-                         FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
+                         FHOUT=''; FHRC=1; \
+                         for _try in 1 2; do \
+                           FHOUT=$(/bin/cladefs-falsim-driver block-op {VMS_SOCK_PATH} {forked_id} read-hash --ro-only 2>&1); \
+                           FHRC=$?; [ $FHRC -eq 0 ] && break; sleep 0.05; \
+                         done; \
                          /bin/cladefsctl --timeout 1 delete {forked_id} >/dev/null 2>&1 || true; \
-                         if [ $FHRC -ne 0 ] || [ \"$FH\" != \"{phash}\" ]; then \
+                         if [ $FHRC -ne 0 ]; then \
+                           printf 'DROP_VERSIONS_FORK_READ_ERR expected={phash} rc=%s out=%s\\n' \"$FHRC\" \"$FHOUT\"; \
+                           exit 97; \
+                         fi; \
+                         FH=$(printf '%s\\n' \"$FHOUT\" | awk '/^BLOCK_STATE /{{print $4}}'); \
+                         if [ \"$FH\" != \"{phash}\" ]; then \
                            printf 'DROP_VERSIONS_FORK_CORRUPT expected={phash} got=%s rc=%s out=%s\\n' \"$FH\" \"$FHRC\" \"$FHOUT\"; \
                            exit 99; \
                          fi; \
@@ -6380,6 +6454,15 @@ mod linux_main {
                                 "drop_versions_fork_corrupt",
                                 &format!("peer=h{peer} {forked_id}: {out}"),
                             );
+                        }
+                        AgentReply::Ok(97, out) => {
+                            if !is_transient_block_op_error(&out) {
+                                chaos_fail(
+                                    "drop_versions_fork_corrupt",
+                                    &format!("peer=h{peer} {forked_id}: {out}"),
+                                );
+                            }
+                            bucket_cell::buggify::probe("op_drop_versions_fork_transient");
                         }
                         _ => {}
                     }
@@ -6859,5 +6942,56 @@ mod linux_main {
             st.gc_runs,
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn transient_block_op_error_accepts_faults_and_rejects_corruption() {
+            // Chained `{e:#}` error from open_block_device / block read under injected S3 fault.
+            assert!(is_transient_block_op_error(
+                "BLOCK_OP_FAIL op=read-hash err=reading block 0: EIO"
+            ));
+            assert!(is_transient_block_op_error(
+                "DRIVER_FATAL: opening block device for 0/abc: EAGAIN: temporarily unavailable"
+            ));
+            assert!(is_transient_block_op_error("BLOCK_OP_FAIL: Broken pipe"));
+            assert!(is_transient_block_op_error("BLOCK_OP_FAIL: ENOSPC"));
+            assert!(is_transient_block_op_error(
+                "DROP_VERSIONS_FORK_READ_ERR expected=abc rc=1 out=DRIVER_FATAL: connect_cell(803/e8qfq00001): opening cell 803/e8qfq00001: EIO"
+            ));
+            assert!(is_transient_block_op_error(
+                "ACL_SHARED_FORK_READ_ERR expected=abc rc=1 out=DRIVER_FATAL: connect_cell(806/e8qfq00003): connecting to the extent daemon at /run/cladefsd/vms.sock: No such file or directory (os error 2)"
+            ));
+            assert!(is_transient_block_op_error(
+                "ACL_SHARED_FORK_READ_ERR expected=abc rc=1 out=DRIVER_FATAL: connect_cell(806/e8qfq00003): opening cell 806/e8qfq00003: the extent daemon went"
+            ));
+
+            // Real corruption / hash mismatch / permanent errors MUST NEVER be treated as transient,
+            // even if `EIO` also appears somewhere in the output.
+            assert!(!is_transient_block_op_error("WARM_FORK_HASH_MISMATCH got=abc expected=def"));
+            assert!(!is_transient_block_op_error(
+                "ACL_SHARED_FORK_HASH_MISMATCH expected=abc got=def rc=0 out="
+            ));
+            assert!(!is_transient_block_op_error(
+                "DROP_VERSIONS_FORK_CORRUPT expected=abc got=def rc=0 out="
+            ));
+            assert!(!is_transient_block_op_error(
+                "DROP_VERSIONS_FORK_READ_ERR expected=abc rc=1 out=DRIVER_FATAL: connect_cell(803/e8qfq00001): opening cell 803/e8qfq00001: ENOENT"
+            ));
+            assert!(!is_transient_block_op_error(
+                "ACL_SHARED_FORK_READ_ERR expected=abc rc=1 out=DRIVER_FATAL: connect_cell(803/e8qfq00001): opening cell 803/e8qfq00001: EACCES"
+            ));
+            assert!(!is_transient_block_op_error(
+                "BLOCK_OP_FAIL: EIO: checksum mismatch while reading extent"
+            ));
+            assert!(!is_transient_block_op_error("BLOCK_OP_FAIL: MAC mismatch (EIO)"));
+            assert!(!is_transient_block_op_error("BLOCK_OP_FAIL: ESTALE"));
+            assert!(!is_transient_block_op_error("BLOCK_OP_FAIL: ENOENT"));
+            assert!(!is_transient_block_op_error("BLOCK_OP_FAIL: EINVAL"));
+            assert!(!is_transient_block_op_error("DATA_LOSS_CORRUPT: EIO"));
+        }
     }
 }

@@ -670,10 +670,16 @@ pub(crate) async fn make_version(
     if cladefs_core::caller::is_gone() {
         return Err(Errno::ECONNABORTED.into());
     }
-    // Tie `keep_last` cache invalidation to upload completion inside a daemon task so caller
-    // disconnect during `until_gone` cannot skip eviction once the uploader publishes the prune.
+    // Tie `keep_last` cache invalidation to upload completion inside a daemon task tracked by
+    // `cleanup_work` (so drain accounts for it) while inheriting the caller's cancellation scope
+    // (so `with_cell_detailed` still obeys board 20058 and never starts `make_version_at` after
+    // the caller disconnected, yet once committed `uploaded_detailed` + cache invalidation still
+    // run to completion).
     let d = Arc::clone(daemon);
-    let task = daemon.spawn(async move {
+    let cleanup = daemon.cleanup_work.track();
+    let parent = bucket_cell::trace::Parent::current();
+    let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
+        let _cleanup = cleanup;
         with_cell_detailed(&d, &path, async |open_cell| {
             let (id, epoch) = open_cell.make_version_at(keep_last).await.map_err(|err| {
                 error_of(format_args!("making a version of {}", path.display()), err)
@@ -687,7 +693,7 @@ pub(crate) async fn make_version(
             Ok(id)
         })
         .await
-    });
+    })));
     cladefs_core::caller::until_gone(task)
         .await
         .ok_or(Errno::ECONNABORTED)?
