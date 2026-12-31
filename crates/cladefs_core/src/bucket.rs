@@ -583,9 +583,9 @@ pub fn is_shredded_on(host: &crate::Host, cell: crate::CellId) -> bool {
     {
         let pending = state.early_forgets.lock().unwrap();
         if let Some(list) = pending.as_ref() {
-            return list
-                .iter()
-                .any(|(scope, _)| matches!(scope, keys::Scope::Cell(shredded) if *shredded == cell));
+            return list.iter().any(
+                |(scope, _)| matches!(scope, keys::Scope::Cell(shredded) if *shredded == cell),
+            );
         }
     }
     state.pooled.get().is_some_and(|kms| kms.is_shredded(cell))

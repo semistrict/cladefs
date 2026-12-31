@@ -509,8 +509,8 @@ pub(super) async fn held_at_version(
                     log::warn!("cladefsd: {what}: {err:#}");
                     Errno::EIO
                 };
-                let src_dev = cladefs_fs::VersionDevice::new(Arc::clone(&reader), false)
-                    .map_err(|err| {
+                let src_dev =
+                    cladefs_fs::VersionDevice::new(Arc::clone(&reader), false).map_err(|err| {
                         map_src_err("opening snapshot disk read-only for retry check", err)
                     })?;
                 let src_blocks = block_device::BlockDevice::open_read_only_async(
@@ -518,9 +518,7 @@ pub(super) async fn held_at_version(
                     block_device::Options { max_extent_blocks: 512 },
                 )
                 .await
-                .map_err(|err| {
-                    map_src_err("reading snapshot block device for retry check", err)
-                })?;
+                .map_err(|err| map_src_err("reading snapshot block device for retry check", err))?;
                 let dst_dev = cladefs_fs::OpenCellDevice::new(Arc::clone(open_cell), None)
                     .map_err(|err| {
                         log::warn!(
@@ -544,12 +542,9 @@ pub(super) async fn held_at_version(
                 matches = if dst_size > capacity {
                     false
                 } else {
-                    dst_blocks
-                        .is_grown_from_async(&src_blocks, prune_equal_refs)
-                        .await
-                        .map_err(|err| {
-                            map_src_err("comparing grown disk image for retry check", err)
-                        })?
+                    dst_blocks.is_grown_from_async(&src_blocks, prune_equal_refs).await.map_err(
+                        |err| map_src_err("comparing grown disk image for retry check", err),
+                    )?
                 };
             }
             Ok((source_capacity, matches))

@@ -184,14 +184,15 @@ async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Resul
                 // BEFORE committing `OpenCell`'s new capacity, so a recovery failure never leaves
                 // `OpenCell` capacity ahead of the `BlockDevice` image size (hotbed review 404
                 // #2463) and never blocks a single-threaded async executor with `block_on`.
-                let device = cladefs_fs::OpenCellDevice::new(Arc::clone(open_cell), None)
-                    .map_err(|err| {
+                let device = cladefs_fs::OpenCellDevice::new(Arc::clone(open_cell), None).map_err(
+                    |err| {
                         log::error!(
                             "cladefsd: opening disk cell {} for resize: {err:#}",
                             open_cell.cell()
                         );
                         Errno::EIO
-                    })?;
+                    },
+                )?;
                 let blocks = block_device::BlockDevice::open_async(
                     extent_device::DeviceHolder::new(device),
                     block_device::Options { max_extent_blocks: 512 },
