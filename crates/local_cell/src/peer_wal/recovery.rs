@@ -771,8 +771,13 @@ mod tests {
 
         let keys = bucket_cell::testing::ring([CELL]);
         let dir = MemDir::serial();
-        LocalCell::make(&dir, Description { cell: CELL, capacity: 1 << 20 }, None, None).unwrap();
-        LocalCell::made(&dir).unwrap();
+        LocalCell::make(
+            &dir,
+            Description { cell: CELL, capacity: 1 << 20, block_size: BLOCK as u32 },
+            None,
+            None,
+        )
+        .unwrap();
 
         // Populate `dir` with a stale epoch-2 local WAL at commit sequences 1..=5 (`in_bucket = None`).
         let mut stale = Restoring {
@@ -792,7 +797,7 @@ mod tests {
         }
         assert_eq!(stale.finish().unwrap(), Some(tag(2, 5)));
 
-        let recovering = LocalCell::recover(dir).unwrap();
+        let recovering = LocalCell::recover_unmade(dir).unwrap();
         assert_eq!(recovering.last_commit_held(), Some(tag(2, 5)));
 
         // The backup peer holds epoch 3's commit 1 (lower sequence number 1 < 5, newer epoch 3 > 2).
