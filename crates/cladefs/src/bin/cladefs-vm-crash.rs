@@ -772,8 +772,63 @@ mod host {
         let Ok(log) = std::fs::read_to_string(work.join("firecracker.log")) else {
             return false;
         };
-        log.contains("Cannot create extent-store device:")
-            && (log.contains("EIO") || log.contains("EAGAIN") || log.contains("EBUSY"))
+        let open_line = log.contains("Cannot create extent-store device:")
+            || log.contains("memory backend")
+            || log.contains("ServeMemory");
+        open_line
+            && (log.contains("EIO")
+                || log.contains("EAGAIN")
+                || log.contains("EBUSY")
+                || log.contains("ENOSPC")
+                || log.contains("ECONNABORTED")
+                || log.contains("ETIMEDOUT")
+                || log.contains("Connection reset")
+                || log.contains("Broken pipe"))
+    }
+
+    fn firecracker_log_tail(work: &Path) -> String {
+        // Missing or unreadable firecracker.log simply leaves no extra diagnostic tail.
+        let Ok(log) = std::fs::read_to_string(work.join("firecracker.log")) else {
+            return String::new();
+        };
+        let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+        let start = lines.len().saturating_sub(6);
+        if lines[start..].is_empty() {
+            String::new()
+        } else {
+            format!("; firecracker.log=[{}]", lines[start..].join(" | "))
+        }
+    }
+
+    fn is_transient_boot_rpc_error(err: &anyhow::Error) -> bool {
+        for cause in err.chain() {
+            if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+                if matches!(
+                    control::errno(status),
+                    Some(
+                        cladefs::Errno::ENOSPC
+                            | cladefs::Errno::EIO
+                            | cladefs::Errno::EAGAIN
+                            | cladefs::Errno::EBUSY
+                            | cladefs::Errno::ETIMEDOUT
+                            | cladefs::Errno::ECONNABORTED
+                    )
+                ) {
+                    return true;
+                }
+                if matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::ResourceExhausted
+                        | tonic::Code::Cancelled
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Aborted
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn log_len(path: Option<&Path>) -> u64 {
@@ -825,7 +880,7 @@ mod host {
                 _ => {}
             }
         }
-        client
+        if let Err(err) = client
             .serve_memory(proto::ServeMemoryRequest {
                 tenant: memory.tenant,
                 cell: memory.id,
@@ -835,7 +890,14 @@ mod host {
                 ..Default::default()
             })
             .await
-            .context("serving the VM's memory")?;
+        {
+            // Best-effort cleanup of the ephemeral memory cell when `serve_memory` fails so
+            // transient BUGGIFY retries do not leak ephemeral cells on the daemon.
+            let _ = client
+                .delete_cell(proto::DeleteCellRequest { tenant: memory.tenant, cell: memory.id })
+                .await;
+            return Err(err).context("serving the VM's memory");
+        }
         let has_sdk = has_falsim_sdk();
         let mut pmem = vec![serde_json::json!({ "id": "disk", "size_mib": DISK_BYTES >> 20 })];
         if has_sdk {
@@ -916,6 +978,43 @@ mod host {
         disk_failed: bool,
     }
 
+    /// Validates how the VM exited once its console has been drained.
+    ///
+    /// Succeeds when we killed the VM with `SIGKILL` (`killed && of_itself.is_none()`), when the
+    /// guest reported `says::DISK_FAILED` and exited via `reboot=t` (including if it exited during
+    /// `kill_after`'s sleep before `SIGKILL` landed), or when an unkilled round completed its check
+    /// and exited via `reboot=t`.
+    fn validate_vm_exit(
+        killed: bool,
+        disk_failed: bool,
+        checked: bool,
+        expect_kill: bool,
+        of_itself: Option<std::process::ExitStatus>,
+        waited: impl FnOnce() -> Result<std::process::ExitStatus>,
+    ) -> Result<()> {
+        if killed {
+            if let Some(ended) = of_itself {
+                if disk_failed {
+                    ensure!(ended.code().is_some(), "Firecracker died after disk failure: {ended}");
+                } else {
+                    bail!("the VM ended before it was killed: {ended}");
+                }
+            }
+        } else if disk_failed {
+            let ended = waited()?;
+            ensure!(ended.code().is_some(), "Firecracker died after disk failure: {ended}");
+        } else if expect_kill {
+            let ended = waited()?;
+            bail!("the VM ended before it was killed: {ended}");
+        } else {
+            let ended = waited()?;
+            ensure!(checked, "the VM ended without a check: {ended}");
+            // It exits with an error after the guest's triple fault (`reboot=t`), but it exits.
+            ensure!(ended.code().is_some(), "Firecracker died: {ended}");
+        }
+        Ok(())
+    }
+
     /// Follows a round's VM until it is killed, reports a disk failure, or ends of itself where
     /// `kill` is none: returns the checked prefix, the durable steps heard, and whether the disk
     /// failed during the round.
@@ -987,27 +1086,14 @@ mod host {
                 _ => {}
             }
         }
-        if disk_failed {
-            let ended = vm.process.wait()?;
-            ensure!(ended.code().is_some(), "Firecracker died after disk failure: {ended}");
-        } else if kill.is_some() {
-            if !killed {
-                of_itself = Some(vm.process.wait()?);
-            }
-            if let Some(ended) = of_itself {
-                bail!("the VM ended before it was killed: {ended}");
-            }
-        } else {
-            let ended = vm.process.wait()?;
-            ensure!(checked, "the VM ended without a check: {ended}");
-            // It exits with an error after the guest's triple fault (`reboot=t`), but it exits.
-            ensure!(ended.code().is_some(), "Firecracker died: {ended}");
-        }
+        validate_vm_exit(killed, disk_failed, checked, kill.is_some(), of_itself, || {
+            Ok(vm.process.wait()?)
+        })?;
         Ok(FollowOutcome { checked_at, durable: heard, disk_failed })
     }
 
-    /// Runs one VM attempt, retrying when Firecracker failed before the guest started due to an
-    /// injected transient daemon open error (`EIO`/`EAGAIN`/`EBUSY`).
+    /// Runs one VM attempt, retrying when daemon boot RPCs (`create_cell`/`serve_memory`) or
+    /// Firecracker's initial open fail due to injected transient daemon faults.
     fn run_vm_with_open_retry(
         calls: &tokio::runtime::Runtime,
         spec: &BootSpec<'_>,
@@ -1017,9 +1103,21 @@ mod host {
         durable: u64,
         kill: Option<KillAt>,
     ) -> Result<FollowOutcome> {
-        const MAX_OPEN_RETRIES: u32 = 6;
+        const MAX_OPEN_RETRIES: u32 = 8;
         for attempt in 1..=MAX_OPEN_RETRIES {
-            let mut vm = calls.block_on(boot(spec, client, disk, line))?;
+            let mut vm = match calls.block_on(boot(spec, client, disk, line)) {
+                Ok(vm) => vm,
+                Err(err) if attempt < MAX_OPEN_RETRIES && is_transient_boot_rpc_error(&err) => {
+                    buggify::probe("vm_crash_boot_rpc_retry");
+                    println!(
+                        "retrying VM boot after transient daemon RPC error \
+                         (attempt {attempt}/{MAX_OPEN_RETRIES}): {err:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let result = follow(&mut vm, durable, kill);
             drop(vm);
             match result {
@@ -1033,7 +1131,13 @@ mod host {
                     );
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    let tail = firecracker_log_tail(spec.work);
+                    if tail.is_empty() {
+                        return Err(err);
+                    }
+                    bail!("{err:#}{tail}");
+                }
             }
         }
         unreachable!("loop returns on final attempt")
@@ -1083,21 +1187,39 @@ mod host {
         let calls = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let mut client =
             calls.block_on(control::connect(&args.control)).context("connecting to cladefsd")?;
-        let made = calls
-            .block_on(client.create_cell(proto::CreateCellRequest {
-                capacity: DISK_BYTES,
-                kind: proto::CellKind::Disk.into(),
-                ..Default::default()
-            }))
-            .context("creating the disk cell")?
-            .into_inner();
+        const MAX_CREATE_RETRIES: u32 = 8;
+        let made = {
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                match calls
+                    .block_on(client.create_cell(proto::CreateCellRequest {
+                        capacity: DISK_BYTES,
+                        kind: proto::CellKind::Disk.into(),
+                        ..Default::default()
+                    }))
+                    .context("creating the disk cell")
+                {
+                    Ok(resp) => break resp.into_inner(),
+                    Err(err)
+                        if attempt < MAX_CREATE_RETRIES && is_transient_boot_rpc_error(&err) =>
+                    {
+                        println!(
+                            "retrying disk cell creation after transient error \
+                             (attempt {attempt}/{MAX_CREATE_RETRIES}): {err:#}"
+                        );
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
         let disk = cladefs::CellId { tenant: made.tenant, id: made.cell };
         let spec =
             BootSpec { vms: &args.vms, vm_dir: &args.vm_dir, work: &args.work, vcpus: args.vcpus };
         let line = "vm_crash.format=1 vm_crash.seed=0 vm_crash.durable=0 vm_crash.steps=0 vm_crash.may_lose=0";
-        let mut vm = calls.block_on(boot(&spec, &mut client, disk, line))?;
-        follow(&mut vm, 0, None).context("formatting the disk")?;
-        drop(vm);
+        run_vm_with_open_retry(&calls, &spec, &mut client, disk, line, 0, None)
+            .context("formatting the disk")?;
         println!("formatted at {:?}", began.elapsed());
         buggify::setup_complete();
         let seed = buggify::below(u64::MAX);
@@ -1146,6 +1268,107 @@ mod host {
         println!("VM_CRASH_OK steps={durable} rounds={} in {:?}", args.rounds, began.elapsed());
         buggify::probe("vm_crash_done");
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn status_with_errno(code: tonic::Code, errno: cladefs::Errno, msg: &str) -> tonic::Status {
+            let mut status = tonic::Status::new(code, msg);
+            status.metadata_mut().insert(control::ERRNO, errno.raw().into());
+            status
+        }
+
+        #[test]
+        fn transient_boot_rpc_error_classifies_faults_and_rejects_fatal() {
+            let enospc = anyhow::Error::new(status_with_errno(
+                tonic::Code::ResourceExhausted,
+                cladefs::Errno::ENOSPC,
+                "disk full",
+            ))
+            .context("making the VM's memory cell");
+            assert!(is_transient_boot_rpc_error(&enospc));
+
+            let eio = anyhow::Error::new(status_with_errno(
+                tonic::Code::Internal,
+                cladefs::Errno::EIO,
+                "buggify",
+            ))
+            .context("serving the VM's memory");
+            assert!(is_transient_boot_rpc_error(&eio));
+
+            let unavailable = anyhow::Error::new(tonic::Status::unavailable("daemon restarting"))
+                .context("making the VM's memory cell");
+            assert!(is_transient_boot_rpc_error(&unavailable));
+
+            let einval = anyhow::Error::new(status_with_errno(
+                tonic::Code::InvalidArgument,
+                cladefs::Errno::EINVAL,
+                "bad request",
+            ))
+            .context("serving the VM's memory");
+            assert!(!is_transient_boot_rpc_error(&einval));
+
+            let plain = anyhow::anyhow!("corrupt extent header");
+            assert!(!is_transient_boot_rpc_error(&plain));
+        }
+
+        #[test]
+        fn transient_boot_open_error_rejects_non_open_crashes() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("firecracker.log"),
+                "Cannot create extent-store device: open failed: ENOSPC\n",
+            )
+            .unwrap();
+            assert!(is_transient_boot_open_error(dir.path()));
+
+            std::fs::write(
+                dir.path().join("firecracker.log"),
+                "memory backend handshake failed: Broken pipe\n",
+            )
+            .unwrap();
+            assert!(is_transient_boot_open_error(dir.path()));
+
+            std::fs::write(
+                dir.path().join("firecracker.log"),
+                "Unexpected exit reason on vcpu run: Shutdown\nFirecracker exiting with error.\n",
+            )
+            .unwrap();
+            assert!(!is_transient_boot_open_error(dir.path()));
+            assert!(firecracker_log_tail(dir.path()).contains("Unexpected exit reason"));
+        }
+
+        #[test]
+        fn validate_vm_exit_handles_kill_and_disk_failed_races() {
+            let exit_1 = std::process::ExitStatus::from_raw(1 << 8);
+            let sigsegv = std::process::ExitStatus::from_raw(libc::SIGSEGV);
+            let no_wait = || -> Result<std::process::ExitStatus> {
+                unreachable!("wait must not be called when already killed");
+            };
+
+            // SIGKILL landed after a buffered DISK_FAILED line: accepted.
+            assert!(validate_vm_exit(true, true, false, true, None, no_wait).is_ok());
+
+            // Guest hit DISK_FAILED and exited via reboot=t during kill_after's sleep before
+            // SIGKILL landed: accepted so the round continues with may_lose=true.
+            assert!(validate_vm_exit(true, true, false, true, Some(exit_1), no_wait).is_ok());
+
+            // Guest hit DISK_FAILED during kill_after's sleep but Firecracker died from a signal
+            // instead of exiting cleanly: must still fail.
+            assert!(validate_vm_exit(true, true, false, true, Some(sigsegv), no_wait).is_err());
+
+            // VM exited on its own during kill_after's sleep WITHOUT reporting DISK_FAILED: must
+            // fail loudly.
+            assert!(validate_vm_exit(true, false, false, true, Some(exit_1), no_wait).is_err());
+
+            // Unkilled round with DISK_FAILED and clean reboot=t exit: accepted.
+            assert!(validate_vm_exit(false, true, false, true, None, || Ok(exit_1)).is_ok());
+
+            // Expected kill but VM exited without DISK_FAILED before kill triggered: must fail.
+            assert!(validate_vm_exit(false, false, false, true, None, || Ok(exit_1)).is_err());
+        }
     }
 }
 

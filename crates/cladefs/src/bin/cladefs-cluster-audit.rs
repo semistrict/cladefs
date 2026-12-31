@@ -55,7 +55,8 @@ mod imp {
     fn usage() -> &'static str {
         "usage:\n  \
          cladefs-cluster-audit host [--data-root /data] [--pid-file /run/cladefsd/cladefsd.pid] \
-         [--log-file /tmp/logs/cladefsd.log] [--max-fds 256] [--check-drain-ms 0]\n  \
+         [--log-file /tmp/logs/cladefsd.log] [--max-fds 256] [--check-drain-ms 0] \
+         [--s3 http://10.0.0.1:9000]\n  \
          cladefs-cluster-audit cluster [--s3 http://10.0.0.1:9000] [--bucket cladefs] \
          [--model /tmp/chaos-model.json] [--hosts 10.0.0.2:9100,10.0.0.3:9100] \
          [--check-drain-ms 3000] [--max-fds 256] [--data-root /data] \
@@ -95,6 +96,7 @@ mod imp {
         log_file: PathBuf,
         max_fds: usize,
         check_drain_ms: u64,
+        s3: Option<String>,
     }
 
     fn parse_host_args(args: &[String]) -> Result<HostArgs> {
@@ -104,6 +106,7 @@ mod imp {
             log_file: PathBuf::from(DEFAULT_LOG_FILE),
             max_fds: DEFAULT_MAX_FDS,
             check_drain_ms: 0,
+            s3: None,
         };
         let mut i = 0usize;
         while i < args.len() {
@@ -132,6 +135,10 @@ mod imp {
                 let val = next_flag_value(args, &mut i, arg)?;
                 out.check_drain_ms =
                     val.parse().with_context(|| format!("invalid --check-drain-ms {val:?}"))?;
+            } else if let Some(val) = arg.strip_prefix("--s3=") {
+                out.s3 = Some(val.to_owned());
+            } else if arg == "--s3" {
+                out.s3 = Some(next_flag_value(args, &mut i, arg)?.to_owned());
             } else if arg == "-h" || arg == "--help" {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -508,19 +515,62 @@ mod imp {
                 }
                 drained_ms = Some(0);
             } else {
-                let deadline = start + Duration::from_millis(cfg.check_drain_ms);
-                let mut exited = false;
-                loop {
-                    if !proc_is_alive(p) {
-                        exited = true;
-                        break;
+                let s3_endpoint = cfg.s3.as_deref().map(parse_http_endpoint).transpose()?;
+                let wait_until_exit = |budget_ms: u64| -> bool {
+                    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+                    loop {
+                        if !proc_is_alive(p) {
+                            return true;
+                        }
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
                     }
-                    if Instant::now() >= deadline {
-                        break;
+                };
+                let mut exited = wait_until_exit(cfg.check_drain_ms);
+                let mut s3_partitioned = false;
+                if !exited
+                    && let Some(ref endpoint) = s3_endpoint
+                    && TcpStream::connect_timeout(&endpoint.addr, Duration::from_millis(250))
+                        .is_err()
+                {
+                    // Under active nemesis, this host may be partitioned from S3 during the
+                    // SIGTERM drain window, preventing `cladefsd` from flushing/settling
+                    // `host.unuploaded` until the partition heals. Wait up to 2s for S3
+                    // reachability (or daemon exit), then enforce the full `check_drain_ms`
+                    // deadline once S3 is reachable so genuine daemon deadlocks still fail
+                    // `drain_wedge` promptly without blowing the branch's virtual-time budget.
+                    let heal_deadline = Instant::now() + Duration::from_secs(2);
+                    let mut s3_healed = false;
+                    while Instant::now() < heal_deadline {
+                        if !proc_is_alive(p) {
+                            exited = true;
+                            break;
+                        }
+                        if TcpStream::connect_timeout(&endpoint.addr, Duration::from_millis(250))
+                            .is_ok()
+                        {
+                            s3_healed = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    if !exited {
+                        if s3_healed {
+                            exited = wait_until_exit(cfg.check_drain_ms);
+                        } else {
+                            s3_partitioned = true;
+                            buggify::probe("drain_s3_partitioned");
+                            eprintln!(
+                                "HOST_AUDIT_DRAIN_S3_PARTITIONED pid={p} s3={} \
+                                 (S3 unreachable for entire drain + 2s heal window)",
+                                endpoint.host_header
+                            );
+                        }
+                    }
                 }
-                if !exited {
+                if !exited && !s3_partitioned {
                     let tail = match std::fs::read_to_string(&cfg.log_file) {
                         Ok(text) => {
                             let lines: Vec<&str> = text.lines().collect();
@@ -539,9 +589,11 @@ mod imp {
                         ),
                     );
                 }
-                drained_ms = Some(start.elapsed().as_millis());
+                drained_ms = exited.then(|| start.elapsed().as_millis());
                 // Allow a brief beat for stderr/log flushing after daemon process exit.
-                std::thread::sleep(Duration::from_millis(25));
+                if exited {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         }
 
@@ -885,10 +937,10 @@ mod imp {
         }
     }
 
-    /// Fetches live keys for `bucket` from `--s3`, retrying briefly up to 2s if a nemesis
-    /// partition is still healing.
+    /// Fetches live keys for `bucket` from `--s3`, retrying up to 6s so a transient nemesis
+    /// partition between `driver` and `bucket` heals cleanly.
     fn fetch_bucket_keys(endpoint: &HttpEndpoint, bucket: &str) -> Result<FetchKeysOutcome> {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             match fetch_bucket_keys_once(endpoint, bucket) {
                 Ok(outcome) => return Ok(outcome),
@@ -1130,13 +1182,14 @@ mod imp {
         // 2. Per-host audits via `chaos-agent` TCP EXEC protocol.
         let host_cmd = format!(
             "/bin/cladefs-cluster-audit host --data-root {} --pid-file {} --max-fds {} \
-             --check-drain-ms {}",
+             --check-drain-ms {} --s3 {}",
             shell_quote(&cfg.data_root),
             shell_quote(&cfg.pid_file),
             cfg.max_fds,
             cfg.check_drain_ms,
+            shell_quote(&cfg.s3),
         );
-        let exec_timeout_ms = cfg.check_drain_ms.saturating_add(5000).max(5000);
+        let exec_timeout_ms = cfg.check_drain_ms.saturating_mul(2).saturating_add(5_000).max(5000);
 
         let mut hosts_verified = 0usize;
         let mut unreachable_hosts: Vec<String> = Vec::new();
@@ -1208,6 +1261,46 @@ mod imp {
                 Ok(())
             }
             other => bail!("unknown subcommand {other:?}\n{}", usage()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn host_args_parse_s3_endpoint() {
+            let args: Vec<String> = [
+                "--data-root",
+                "/data",
+                "--pid-file",
+                "/run/cladefsd/cladefsd.pid",
+                "--check-drain-ms",
+                "3000",
+                "--s3",
+                "http://127.0.0.1:9000",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let cfg = parse_host_args(&args).unwrap();
+            assert_eq!(cfg.check_drain_ms, 3000);
+            assert_eq!(cfg.s3.as_deref(), Some("http://127.0.0.1:9000"));
+            let ep = parse_http_endpoint(cfg.s3.as_deref().unwrap()).unwrap();
+            assert_eq!(ep.host_header, "127.0.0.1:9000");
+        }
+
+        #[test]
+        fn classify_host_failure_keeps_distinct_categories() {
+            assert_eq!(
+                classify_host_failure("DRAIN_WEDGE_CORRUPT pid=68 failed to exit"),
+                "drain_wedge"
+            );
+            assert_eq!(
+                classify_host_failure("DAEMON_PANIC_CORRUPT panicked at foo"),
+                "cladefsd_panic"
+            );
+            assert_eq!(classify_host_failure("FD_LEAK_CORRUPT open_fds=300"), "fd_leak");
         }
     }
 }

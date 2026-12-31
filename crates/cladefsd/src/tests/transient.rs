@@ -1914,3 +1914,92 @@ fn sweep_all_cleans_unmade_dir_after_removal_leftover_overwrite() {
         );
     }
 }
+
+/// Regression test for `cells::make_version` when `keep_last.is_some()`:
+/// 1. Caller cancellation before entering `make_version_at` must abort cleanly without cutting a
+///    version once the cell becomes available (board 20058).
+/// 2. If the caller disconnects after `make_version_at` commits while upload is still in flight,
+///    the detached task must stay tracked in `daemon.cleanup_work` until upload and cache
+///    invalidation finish so `drain_daemon` waits for it instead of observing `cleanup == 0` with
+///    an untracked uploader still open.
+#[test]
+fn make_version_keep_last_tracks_cleanup_and_aborts_before_commit_on_cancel() {
+    use crate::control::proto::{CellKind, CreateCellRequest};
+    let _bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+    let making =
+        CreateCellRequest { capacity: 4 << 20, kind: CellKind::Disk as i32, ..Default::default() };
+    let made = runtime.block_on(client.create_cell(making)).unwrap().into_inner();
+    let cell = cladefs_core::CellId { tenant: made.tenant, id: made.cell };
+    let path = daemon.cell_path(cell).expect("a cell made is in the pool");
+    eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.cleanup_work.count() == 0);
+
+    // Part A: hold the cell so `make_version(Some(6))` blocks before opening/cutting; cancel the
+    // caller while the hold is active and verify no version is cut after releasing the hold.
+    daemon.block_on(async {
+        let hold = crate::cells::hold(daemon, &path).await.unwrap();
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+        let d = Arc::clone(daemon);
+        let p = path.clone();
+        let call = tokio::spawn(cladefs_core::caller::with_cancel(cancel_rx, async move {
+            crate::cells::make_version(&d, p, Some(6)).await
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(cancel_tx);
+        let res = tokio::time::timeout(ANSWERED_WITHIN, call)
+            .await
+            .expect("cancelled make_version hung")
+            .unwrap();
+        assert_eq!(res.unwrap_err().errno, Errno::ECONNABORTED);
+        drop(hold);
+        tokio::time::timeout(HEALED_WITHIN, daemon.cleanup_work.done())
+            .await
+            .expect("cleanup_work did not settle after cancelled make_version");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let versions = crate::cells::versions(daemon, path.clone()).await.unwrap();
+        assert!(
+            versions.is_empty(),
+            "cancelled make_version(keep_last=Some) must not cut a version after caller left: \
+             {versions:?}"
+        );
+    });
+
+    // Part B: pause `writer::state` so `make_version(Some(6))` commits locally and blocks inside
+    // `uploaded_detailed`; disconnect the caller and assert `daemon.cleanup_work` stays > 0 until
+    // upload finishes.
+    fail::cfg("writer::state", "pause").unwrap();
+    daemon.block_on(async {
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+        let d = Arc::clone(daemon);
+        let p = path.clone();
+        let call = tokio::spawn(cladefs_core::caller::with_cancel(cancel_rx, async move {
+            crate::cells::make_version(&d, p, Some(6)).await
+        }));
+        // Wait for `make_version` to open the cell and start uploading.
+        tokio::time::timeout(HEALED_WITHIN, async {
+            let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
+            // Wait until the uploader for the version cut is running.
+            let _ = uploaders.wait_for(|&n| n > 0).await;
+        })
+        .await
+        .expect("make_version did not start uploader");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(cancel_tx);
+        let res = tokio::time::timeout(ANSWERED_WITHIN, call)
+            .await
+            .expect("cancelled make_version hung during upload")
+            .unwrap();
+        assert_eq!(res.unwrap_err().errno, Errno::ECONNABORTED);
+        assert!(
+            daemon.cleanup_work.count() > 0,
+            "detached make_version(keep_last=Some) upload must stay tracked in cleanup_work"
+        );
+        fail::remove("writer::state");
+        tokio::time::timeout(HEALED_WITHIN, daemon.cleanup_work.done())
+            .await
+            .expect("cleanup_work did not drain after unpausing writer::state");
+        let versions = crate::cells::versions(daemon, path.clone()).await.unwrap();
+        assert_eq!(versions.len(), 1, "committed version should finish uploading: {versions:?}");
+    });
+}

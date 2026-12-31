@@ -1324,6 +1324,7 @@ struct Slots {
     ack_urgent: bool,
     ack_wait: Option<BoxFuture<'static, ()>>,
     ack_wanted: bool,
+    open_host_work: Option<BoxFuture<'static, Result<bool, bucket_cell::Error>>>,
     state_work: Option<BoxFuture<'static, Result<(), bucket_cell::Error>>>,
     checkpoint_work: Option<BoxFuture<'static, ()>>,
     ack_work: Option<BoxFuture<'static, Result<Option<u64>, bucket_cell::Error>>>,
@@ -1349,6 +1350,11 @@ impl Slots {
             && let Poll::Ready(done) = work.poll_unpin(cx)
         {
             return Poll::Ready(Happened::StateWritten(done));
+        }
+        if let Some(work) = self.open_host_work.as_mut()
+            && let Poll::Ready(done) = work.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::OpenHostEnsured(done));
         }
         if let Poll::Ready(Some(uploaded)) = in_flight.poll_next(cx) {
             return Poll::Ready(Happened::Uploaded(uploaded));
@@ -1450,6 +1456,7 @@ struct UploadLoop {
     waiting_for_ack_framing: bool,
     gather_retry_wait: Option<BoxFuture<'static, ()>>,
     ack_retry_wait: Option<BoxFuture<'static, ()>>,
+    open_host_retry_wait: Option<BoxFuture<'static, ()>>,
 }
 
 impl UploadLoop {
@@ -1476,6 +1483,7 @@ impl UploadLoop {
             waiting_for_ack_framing: false,
             gather_retry_wait: None,
             ack_retry_wait: None,
+            open_host_retry_wait: None,
         }
     }
 }
@@ -2019,40 +2027,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if stop && cut {
                 if (state.slots.ack_work.is_some()
                     || state.slots.state_work.is_some()
-                    || state.slots.checkpoint_work.is_some())
+                    || state.slots.checkpoint_work.is_some()
+                    || state.slots.open_host_work.is_some())
                     && let Some(host) = &self.host
                 {
                     host.note_uncertain_head_write(writer.cell());
                 }
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
-            }
-            // If this cell opened under storage 14 (`open_host == None`) and the bucket has since
-            // ratcheted to storage 15+, stamp `open_host` once so online `sweep-storage` sees this
-            // live writer in `<C>head` (review #2006 #7768).
-            if !stop
-                && !self.options.create_closed
-                && writer.expected_open_host().is_none()
-                && let Some(boot_id) = self.host_boot_id()
-                && bucket_cell::layout::format_for_storage(bucket.ratchet().storage())
-                    .is_ok_and(|f| f >= bucket_cell::host_lease::MIN_FORMAT)
-            {
-                match writer.ensure_open_host(boot_id).await {
-                    Ok(_) => {}
-                    Err(err @ (bucket_cell::Error::Fenced | bucket_cell::Error::Deleted)) => {
-                        return self.fail(&writer, Failure::from(err));
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "cladefs: stamping open_host after ratchet for cell {}: {err}",
-                            writer.cell()
-                        );
-                        // Schedule a prompt retry instead of waiting for the next upload interval
-                        // (review #2016 #7816).
-                        if state.gather_retry_wait.is_none() {
-                            state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                        }
-                    }
-                }
             }
             match self.gather_step(&writer, &mut state, stop).await {
                 GatherStep::Proceed => {}
@@ -2240,6 +2221,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             && state.slots.ack_work.is_none()
             && state.slots.checkpoint_work.is_none()
             && state.slots.state_work.is_none()
+            && state.slots.open_host_work.is_none()
             && !writer.periodic_state_due()
             && !state.slots.ack_wanted
             && state.relocating.is_none()
@@ -2275,6 +2257,23 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let writer = writer.clone();
             state.slots.state_work =
                 Some(async move { writer.write_periodic_state().await }.boxed());
+        }
+        // If this cell opened under storage 14 (`open_host == None`) and the bucket has since
+        // ratcheted to storage 15+, stamp `open_host` in a multiplexed `Slots` future (never
+        // awaited inline in the main loop, which would self-deadlock on `writer.held` whenever
+        // `ack_work`, `checkpoint_work`, or `state_work` already holds `writer.held`).
+        if !stop
+            && !self.options.create_closed
+            && state.slots.open_host_work.is_none()
+            && state.open_host_retry_wait.is_none()
+            && writer.expected_open_host().is_none()
+            && let Some(boot_id) = self.host_boot_id().filter(|&id| id != 0)
+            && bucket_cell::layout::format_for_storage(bucket.ratchet().storage())
+                .is_ok_and(|f| f >= bucket_cell::host_lease::MIN_FORMAT)
+        {
+            let writer = writer.clone();
+            state.slots.open_host_work =
+                Some(async move { writer.ensure_open_host(boot_id).await }.boxed());
         }
         // cladefs: a relocation and/or inline cleanup round after a checkpoint (or once a take's
         // first state counts with predecessor leftovers), once any earlier round is done and
@@ -2341,6 +2340,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             {
                 return Poll::Ready(Happened::GatherRetry);
             }
+            if let Some(wait) = state.open_host_retry_wait.as_mut()
+                && let Poll::Ready(()) = wait.poll_unpin(cx)
+            {
+                return Poll::Ready(Happened::OpenHostRetry);
+            }
             if let Some((allowance, round)) = state.relocating.as_mut()
                 && let Poll::Ready(ended) = round.poll_unpin(cx)
             {
@@ -2396,6 +2400,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             Happened::GatherRetry => {
                 state.gather_retry_wait = None;
+                Ok(())
+            }
+            Happened::OpenHostRetry => {
+                state.open_host_retry_wait = None;
                 Ok(())
             }
             Happened::Uploaded(uploaded) => uploaded.map_err(Failure::from).map(|()| {
@@ -2474,6 +2482,23 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Happened::StateWritten(done) => {
                 state.slots.state_work = None;
                 done.map_err(Failure::from)
+            }
+            Happened::OpenHostEnsured(done) => {
+                state.slots.open_host_work = None;
+                match done {
+                    Ok(_) => Ok(()),
+                    Err(err @ (bucket_cell::Error::Fenced | bucket_cell::Error::Deleted)) => {
+                        Err(Failure::from(err))
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs: stamping open_host after ratchet for cell {}: {err}",
+                            writer.cell()
+                        );
+                        state.open_host_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                        Ok(())
+                    }
+                }
             }
             Happened::Relocated(allowance, ended) => {
                 state.relocating = None;
@@ -3675,6 +3700,8 @@ enum Happened {
     Checkpointed,
     /// A background periodic state write finished (board 16672).
     StateWritten(Result<(), bucket_cell::Error>),
+    /// A post-ratchet `Record::open_host` adoption attempt finished.
+    OpenHostEnsured(Result<bool, bucket_cell::Error>),
     /// The head-swap coalescing window elapsed (hotbed question 535).
     AckDue,
     /// Backoff after a transient local error recording acknowledgements elapsed (board 15015,
@@ -3682,6 +3709,8 @@ enum Happened {
     AckRetry,
     /// Backoff after a transient local error in `gather` elapsed (board 15015, review 245).
     GatherRetry,
+    /// Backoff after a transient bucket error stamping `Record::open_host` elapsed.
+    OpenHostRetry,
     /// A closed segment finished framing and is ready to upload without closing the open segment.
     SegmentReady,
     /// The uploader was explicitly woken (`ask`, `stop`, `urge`, etc.).
@@ -4047,6 +4076,230 @@ mod in_flight_window_tests {
                 "expected >= 6 concurrent HTTP connections for 12-segment wave, got {}",
                 server.connections()
             );
+        });
+    }
+
+    /// Regression test for the storage 14 -> 15 online-sweep self-deadlock:
+    /// a cell opened under storage 14 (`open_host == None`) starts a version-cut acknowledgement
+    /// (`state.slots.ack_work` holding `writer.held`), then the bucket ratchets to storage 15 and
+    /// another uploader wakeup arrives while `ack_work` is suspended in `states::create`. Running
+    /// `ensure_open_host` inline in `Shared::upload` deadlocks permanently on `writer.held`
+    /// because the holder (`ack_work`) sits inside `state.slots` on the same task; multiplexing
+    /// `open_host_work` in `Slots` lets both futures complete without stalling.
+    #[cfg(all(not(madsim), not(feature = "shuttle")))]
+    #[test]
+    fn ratchet_to_storage_15_during_in_flight_version_ack_does_not_deadlock() {
+        use bucket_cell::bucket::{
+            ByteRange, Error as BucketError, Listing, Meta, Object, Page, PutMode, Version,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct GateStatePutBucket {
+            inner: bucket_cell::testing::Direct,
+            ratchet: Arc<formats::Ratchet>,
+            armed: AtomicBool,
+            entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        impl bucket_cell::Bucket for GateStatePutBucket {
+            fn get(
+                &self,
+                key: &str,
+            ) -> impl std::future::Future<Output = Result<Object, BucketError>> + Send {
+                self.inner.get(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                range: ByteRange,
+            ) -> impl std::future::Future<Output = Result<Vec<u8>, BucketError>> + Send
+            {
+                self.inner.get_range(key, range)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> impl std::future::Future<Output = Result<Meta, BucketError>> + Send {
+                self.inner.head(key)
+            }
+            fn list(
+                &self,
+                prefix: &str,
+            ) -> impl std::future::Future<Output = Result<Vec<Meta>, BucketError>> + Send
+            {
+                self.inner.list(prefix)
+            }
+            fn list_delimited(
+                &self,
+                prefix: &str,
+                page: Page<'_>,
+            ) -> impl std::future::Future<Output = Result<Listing, BucketError>> + Send
+            {
+                self.inner.list_delimited(prefix, page)
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: bucket_cell::Bytes,
+                mode: PutMode,
+            ) -> impl std::future::Future<Output = Result<Version, BucketError>> + Send
+            {
+                let gate = if key.contains("/state/") && self.armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        // Test wakeup channel; receiver stays alive until after state PUT enters.
+                        let _ = tx.send(());
+                    }
+                    self.release.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let key = key.to_owned();
+                async move {
+                    if let Some(rx) = gate {
+                        // Released by the test once the ratchet + wakeup have fired.
+                        let _ = rx.await;
+                    }
+                    self.inner.put(&key, bytes, mode).await
+                }
+            }
+            fn delete(
+                &self,
+                key: &str,
+            ) -> impl std::future::Future<Output = Result<(), BucketError>> + Send {
+                self.inner.delete(key)
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn stopping(&self) -> impl std::future::Future<Output = ()> + Send {
+                self.inner.stopping()
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                &self.ratchet
+            }
+            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+                Arc::clone(&self.ratchet)
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sim = bucket_cell::testing::SimBucket::new();
+            let ratchet = Arc::new(formats::Ratchet::at(formats::gates::OLDEST_WRITABLE_STORAGE));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let bucket = Arc::new(GateStatePutBucket {
+                inner: bucket_cell::testing::Direct(sim),
+                ratchet: Arc::clone(&ratchet),
+                armed: AtomicBool::new(false),
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(Some(release_rx)),
+            });
+
+            let cell_id = bucket_cell::layout::test_cell(99);
+            lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
+            let dir = crate::MemDir::new();
+            let desc = crate::Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+            crate::LocalCell::make(&dir, desc, None, None).unwrap();
+            let recovering = crate::LocalCell::recover_unmade(dir).unwrap();
+
+            let host = crate::Host::new();
+            let handle = tokio::runtime::Handle::current();
+            let sleep: Clock = Arc::new(|interval| tokio::time::sleep(interval).boxed());
+            let spawn: Spawn = Arc::new(move |task| drop(handle.spawn(task)));
+            let options = Options {
+                upload_closed: true,
+                interval: Duration::from_secs(60),
+                token: 1,
+                ..Options::default()
+            };
+            let shared = Shared::new_on(
+                Some(Arc::clone(&host)),
+                options,
+                Budget::new(bucket_cell::fetch::Limits::UNBOUNDED),
+                (sleep, spawn),
+                keys::testing::host(),
+            );
+            let (started_tx, started_rx) = futures::channel::oneshot::channel();
+            let task = {
+                let shared = Arc::clone(&shared);
+                let bucket = Arc::clone(&bucket);
+                tokio::spawn(async move {
+                    shared
+                        .run_cancellable(
+                            recovering,
+                            crate::Options::default(),
+                            bucket,
+                            1,
+                            started_tx,
+                            open::First::Read(None),
+                            open::Cancel::new(None),
+                            None,
+                        )
+                        .await;
+                })
+            };
+            let cell = started_rx.await.unwrap().unwrap();
+            let writer = shared.writer().expect("writer opened");
+            assert_eq!(
+                writer.expected_open_host(),
+                None,
+                "storage 14 writer must start without open_host"
+            );
+
+            // Arm the gate on the version-cut state PUT (`acknowledge_by_get` holding `writer.held`).
+            bucket.armed.store(true, Ordering::Release);
+            let target = cell
+                .commit_version(
+                    extent_frame::segment::NewVersion { id: 1, keep_last: Some(6) },
+                    true,
+                )
+                .await
+                .unwrap();
+            cell.flush().await.unwrap();
+            assert!(!shared.ask(Awaited::Uploaded(target)).unwrap());
+
+            // Wait until `state.slots.ack_work` is suspended inside `states::create` holding `writer.held`.
+            tokio::time::timeout(Duration::from_secs(3), entered_rx)
+                .await
+                .expect("version-cut state PUT should start promptly")
+                .unwrap();
+
+            // Ratchet the bucket to storage 15 and wake `Shared::upload` while `ack_work` still
+            // holds `writer.held`.
+            ratchet.raise(formats::gates::CURRENT_STORAGE).unwrap();
+            shared.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Release the state PUT: with the inline `ensure_open_host` deadlock this times out.
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), shared.wait(Awaited::Uploaded(target)))
+                .await
+                .expect("uploader deadlocked on writer.held after storage 14 -> 15 ratchet")
+                .unwrap();
+
+            // `ensure_open_host` should also complete and stamp `host.boot_id()`.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if writer.expected_open_host() == Some(host.boot_id()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("writer should adopt open_host after storage 15 ratchet");
+
+            shared.stop();
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("uploader should stop cleanly after drain")
+                .unwrap();
         });
     }
 }

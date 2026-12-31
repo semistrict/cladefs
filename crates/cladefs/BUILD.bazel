@@ -168,6 +168,26 @@ cladefs_rust_binary(
     ]
 ]
 
+cladefs_rust_test(
+    name = "cladefs_vm_crash_test",
+    size = "small",
+    crate = ":cladefs-vm-crash",
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "cladefs_cluster_audit_test",
+    size = "small",
+    crate = ":cladefs-cluster-audit",
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = all_crate_deps(normal_dev = True),
+)
+
 _TEST_BIN_DEPS = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + all_crate_deps(normal = True)
 
 cladefs_rust_binary(
