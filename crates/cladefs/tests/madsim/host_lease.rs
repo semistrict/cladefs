@@ -27,6 +27,7 @@ use std::time::Duration;
 const URL: &str = "memory:///lease-home";
 
 struct LeaseWorld {
+    objects: Arc<object_store::memory::InMemory>,
     seen: Arc<ObjectBucket>,
     kms: Arc<bucket_cell::keys::CachingKms>,
     nodes: Vec<NodeHandle>,
@@ -50,7 +51,7 @@ impl LeaseWorld {
             ObjectBucket::new(objects.clone(), "lease-home")
                 .with_ratchet(Arc::new(formats::Ratchet::at(initial_storage))),
         );
-        let faults = Arc::new(Seeded::new(objects, madsim::rand::random(), Odds::NONE));
+        let faults = Arc::new(Seeded::new(objects.clone(), madsim::rand::random(), Odds::NONE));
         madsim::task::spawn(faults.clone().schedule(SCHEDULED_EVERY));
         bucket_cell::clouds::serve(URL, Arc::new(SeededBackend(faults.clone())));
 
@@ -95,7 +96,7 @@ impl LeaseWorld {
                 )
             })
             .collect();
-        let world = Self { seen, kms, nodes, _kms_dir: kms_dir };
+        let world = Self { objects, seen, kms, nodes, _kms_dir: kms_dir };
         world.wait_storage(initial_storage).await;
         world
     }
@@ -573,4 +574,309 @@ async fn crash_recovery_across_storage_14_to_15_ratchet() {
         })
         .await
         .unwrap();
+}
+
+/// What becomes of an online sweep between its write of a cell's head, which takes an epoch, and its
+/// creation of that epoch's first state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sweep {
+    GoesOn,
+    /// Its process dies there.
+    Killed,
+}
+
+/// A world of two hosts at storage 15, in whose bucket an online sweep ran once, over a cell of
+/// layout 46 with a version, whole in the bucket and closed, whose directory host 1 has.
+struct SweptWorld {
+    world: LeaseWorld,
+    mgr: NodeHandle,
+    cell: CellId,
+    version: u64,
+    written: u64,
+}
+
+const SWEEPING: bucket_cell::upgrade::Options = bucket_cell::upgrade::Options {
+    dry_run: false,
+    at_once: 16,
+    lease_wait: Duration::from_secs(20),
+    lease_poll: Duration::from_millis(500),
+    ratchet_settle: Duration::ZERO,
+    emit_falsim_probes: false,
+};
+
+impl SweptWorld {
+    async fn after(sweep: Sweep) -> Self {
+        let world = LeaseWorld::boot(OLDEST_WRITABLE_STORAGE, Odds::NONE, 2).await;
+        let mgr = manager();
+        let created = mgr.spawn(async move {
+            let request = CreateCellRequest {
+                capacity: 4 << 20,
+                kind: CellKind::Disk as i32,
+                fsync: FsyncLevel::Ordered as i32,
+                ..Default::default()
+            };
+            connect(1).await.create_cell(request).await.unwrap().into_inner()
+        });
+        let created = created.await.unwrap();
+        let cell = CellId { tenant: created.tenant, id: created.cell };
+        let writing = world.node(1).spawn(async move {
+            let g = guest().await;
+            opened(|| g.open_cell(cell)).await;
+            let seq = g.next_sequence().await.unwrap();
+            let extent = cladefs::ExtentId { cell: cell.id, sequence: seq };
+            g.write(extent, 0, &block_of(11, seq)).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.close();
+            seq
+        });
+        let written = writing.await.unwrap();
+        let versioning = mgr.spawn(async move {
+            let mut ctl = connect(1).await;
+            let sync = SyncCellRequest { tenant: cell.tenant, cell: cell.id };
+            ctl.sync_cell(sync.clone()).await.unwrap();
+            let request = MakeVersionRequest { tenant: cell.tenant, cell: cell.id, keep_last: 0 };
+            let version = ctl.make_version(request).await.unwrap().into_inner().version;
+            ctl.sync_cell(sync).await.unwrap();
+            version
+        });
+        let version = versioning.await.unwrap();
+
+        bucket_cell::gates::ratchet(&*world.seen, CURRENT_STORAGE).await.unwrap();
+        world.seen.ratchet().raise(CURRENT_STORAGE).unwrap();
+        world.wait_storage(CURRENT_STORAGE).await;
+        let before = world.decode_head(cell).await.unwrap();
+        assert_eq!((before.format, before.open_host), (46, None), "a closed cell of layout 46");
+        let swept = Self { world, mgr, cell, version, written };
+        assert!(!swept.head().await.mid_take(), "its last take is over");
+
+        swept.first_sweep(sweep).await;
+        let after = swept.world.decode_head(cell).await.unwrap();
+        assert_eq!((after.format, after.epoch), (47, before.epoch + 1), "the sweep took the cell");
+        let state = layout::state(cell, after.epoch, 0);
+        let state = bucket_cell::bucket::get(&*swept.world.seen, &state).await.unwrap();
+        assert_eq!(state.is_some(), sweep == Sweep::GoesOn, "its epoch's first state");
+        assert_eq!(swept.head().await.mid_take(), sweep == Sweep::Killed);
+        assert_eq!(after.open_host.is_some(), sweep == Sweep::Killed, "the sweep's name");
+        swept
+    }
+
+    /// The first sweep, on a bucket of its own over the hosts' objects, as its process has: no
+    /// request of theirs is held. Killed, it is dropped once the cell's head has its epoch, the
+    /// state's creation held until then, and so never sent.
+    async fn first_sweep(&self, sweep: Sweep) {
+        let seed = madsim::rand::random();
+        let held = Arc::new(Seeded::new(self.world.objects.clone(), seed, Odds::NONE));
+        madsim::task::spawn(held.clone().schedule(SCHEDULED_EVERY));
+        let own = ObjectBucket::new(Arc::new(SeededBackend(held.clone())), "lease-home")
+            .with_ratchet(Arc::new(formats::Ratchet::at(CURRENT_STORAGE)));
+        let kms = self.world.kms.clone();
+        let sweeping = bucket_cell::upgrade::convert(&own, async |_| Ok(kms.clone()), SWEEPING);
+        if sweep == Sweep::GoesOn {
+            let report = sweeping.await.unwrap();
+            assert!(report.done, "{report:?}");
+            return;
+        }
+        let epoch = self.world.decode_head(self.cell).await.unwrap().epoch;
+        held.gate().hold_writes(Some(|key| key.contains("/state/")));
+        let taken = async {
+            while self.world.decode_head(self.cell).await.unwrap().epoch == epoch {
+                madsim::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            ended = sweeping => panic!("the sweep ended, its state held: {ended:?}"),
+            () = taken => {}
+        }
+    }
+
+    async fn head(&self) -> layout::Head {
+        bucket_cell::head::get(&*self.world.seen, self.cell).await.unwrap().unwrap()
+    }
+
+    /// The sweep run again, as docs/operating.md says to, a minute apart, until it is done:
+    /// the last one's report.
+    async fn sweep_again(&self) -> bucket_cell::upgrade::Report {
+        let mut runs = 0;
+        loop {
+            let kms = self.world.kms.clone();
+            let sweep = bucket_cell::upgrade::convert(
+                &*self.world.seen,
+                async |_| Ok(kms.clone()),
+                SWEEPING,
+            );
+            let report = sweep.await.unwrap();
+            runs += 1;
+            if report.done || runs == 10 {
+                return report;
+            }
+            madsim::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    /// A fork of the cell's version by `host`'s daemon, asked for over five minutes.
+    async fn fork_on(&self, host: u8) -> Result<(), String> {
+        let (cell, version) = (self.cell, self.version);
+        let forking = self.mgr.spawn(async move {
+            let request = ForkCellRequest {
+                tenant: cell.tenant,
+                cell: cell.id,
+                version,
+                ..Default::default()
+            };
+            let asked = madsim::time::Instant::now();
+            loop {
+                match connect(host).await.fork_cell(request.clone()).await {
+                    Ok(_) => return Ok(()),
+                    Err(err) if asked.elapsed() > Duration::from_secs(300) => {
+                        return Err(format!("{:?}: {}", err.code(), err.message()));
+                    }
+                    Err(_) => madsim::time::sleep(Duration::from_secs(5)).await,
+                }
+            }
+        });
+        forking.await.unwrap()
+    }
+
+    /// Opens the cell on `host`, which has it, finds there what was written before the sweep, and
+    /// commits once more; returns once it is closed and the bucket has it all.
+    async fn write_on(&self, host: u8) {
+        let (cell, written) = (self.cell, self.written);
+        let writing = self.world.node(host).spawn(async move {
+            let g = guest().await;
+            opened(|| g.open_cell(cell)).await;
+            let extent = |sequence| cladefs::ExtentId { cell: cell.id, sequence };
+            assert_eq!(g.read(extent(written), 0, 4096).await.unwrap(), block_of(11, written));
+            let seq = g.next_sequence().await.unwrap();
+            g.write(extent(seq), 0, &block_of(12, seq)).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.close();
+        });
+        writing.await.unwrap();
+        let syncing = self.mgr.spawn(async move {
+            let sync = SyncCellRequest { tenant: cell.tenant, cell: cell.id };
+            connect(host).await.sync_cell(sync).await.unwrap();
+        });
+        syncing.await.unwrap();
+    }
+
+    /// What ten passes of the collector over the cell did, a minute apart.
+    async fn collected(&self) -> bucket_cell::collector::Report {
+        let mut total = bucket_cell::collector::Report::default();
+        for holder in 1..=10 {
+            let pass =
+                bucket_cell::collector::collect_cell(&*self.world.seen, self.cell, holder).await;
+            total += pass.unwrap();
+            madsim::time::sleep(Duration::from_secs(60)).await;
+        }
+        total
+    }
+
+    /// Every outcome at once, for what should heal the cell.
+    async fn assert_whole(&self) {
+        let head = self.head().await;
+        assert!(!head.mid_take(), "the cell is mid-take still: {head:?}");
+        let report = self.sweep_again().await;
+        assert!(report.done, "the sweep is not done: {report:?}");
+        assert_eq!(self.fork_on(1).await, Ok(()));
+        assert_eq!(self.fork_on(2).await, Ok(()));
+        assert_eq!(self.collected().await.taking, 0);
+    }
+}
+
+/// The control of those below: a sweep that nothing stops leaves the cell whole.
+#[madsim::test]
+async fn a_storage_sweep_leaves_a_closed_cell_whole() {
+    SweptWorld::after(Sweep::GoesOn).await.assert_whole().await;
+}
+
+/// The control of [`a_cell_a_killed_storage_sweep_took_is_collected`]: what a sweep supersedes of a
+/// closed cell goes.
+#[madsim::test]
+async fn a_closed_cell_a_storage_sweep_took_is_collected() {
+    let collected = SweptWorld::after(Sweep::GoesOn).await.collected().await;
+    assert!(collected.taking == 0 && collected.deleted > 0, "{collected:?}");
+}
+
+/// A sweep killed after it took a closed cell, before its epoch's first state, is finished by the
+/// next ones: no host will, the cell being closed.
+#[madsim::test]
+async fn a_storage_sweep_finishes_what_a_killed_one_began() {
+    let swept = SweptWorld::after(Sweep::Killed).await;
+    let report = swept.sweep_again().await;
+    assert!(
+        report.done,
+        "ten sweeps after the one killed midway, the cell it took is skipped still: {report:?}"
+    );
+}
+
+/// The versions of a closed cell that a killed sweep took can be forked once the next sweep finished
+/// it, and its state read. Not before: its take is as any taker's that died.
+#[madsim::test]
+async fn a_cell_a_killed_storage_sweep_took_is_forked() {
+    let swept = SweptWorld::after(Sweep::Killed).await;
+    swept.sweep_again().await;
+    let read = bucket_cell::states::trusted_waiting(&*swept.world.seen, swept.cell).await;
+    let read = read.map(|head| head.is_some()).map_err(|err| format!("{err:?}"));
+    let forked = [swept.fork_on(1).await, swept.fork_on(2).await];
+    assert_eq!(
+        (read, forked),
+        (Ok(true), [Ok(()), Ok(())]),
+        "the trusted state of the cell a killed sweep took, and forks of its version on hosts 1, 2"
+    );
+}
+
+/// A closed cell that a killed sweep took is collected once the next sweep finished it.
+#[madsim::test]
+async fn a_cell_a_killed_storage_sweep_took_is_collected() {
+    let swept = SweptWorld::after(Sweep::Killed).await;
+    swept.sweep_again().await;
+    let collected = swept.collected().await;
+    assert!(
+        collected.taking == 0 && collected.deleted > 0,
+        "ten passes of the collector left the cell a killed sweep took as one mid-take: \
+         {collected:?}"
+    );
+}
+
+/// What a killed sweep left of a closed cell, its next writable opening puts right, on the host
+/// that has its directory.
+#[madsim::test]
+async fn opening_a_cell_a_killed_storage_sweep_took_heals_it() {
+    let swept = SweptWorld::after(Sweep::Killed).await;
+    swept.write_on(1).await;
+    swept.assert_whole().await;
+}
+
+/// As [`opening_a_cell_a_killed_storage_sweep_took_heals_it`], on a host that takes the cell from
+/// the bucket.
+#[madsim::test]
+async fn taking_a_cell_a_killed_storage_sweep_took_heals_it() {
+    let swept = SweptWorld::after(Sweep::Killed).await;
+    let cell = swept.cell;
+    let taking = swept.mgr.spawn(async move {
+        let request = CreateCellRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            capacity: 4 << 20,
+            token: Some(2),
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        };
+        connect(2).await.create_cell(request).await.unwrap();
+    });
+    taking.await.unwrap();
+    swept.write_on(2).await;
+    swept.assert_whole().await;
+}
+
+/// What a killed sweep left of a closed cell, the host that has its directory puts right as it
+/// starts again.
+#[madsim::test]
+async fn restarting_the_host_of_a_cell_a_killed_storage_sweep_took_heals_it() {
+    let swept = SweptWorld::after(Sweep::Killed).await;
+    restart_host(swept.world.node(1).id()).await;
+    swept.world.wait_storage(CURRENT_STORAGE).await;
+    madsim::time::sleep(Duration::from_secs(600)).await;
+    swept.assert_whole().await;
 }

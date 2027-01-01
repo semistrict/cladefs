@@ -23,6 +23,9 @@
 //!   `pong.generation == generation && pong.seq >= seq` ([`HostStatus::Alive`], carrying the
 //!   host's currently open `(cell, epoch)` set in that bucket) or the bounded wait deadline
 //!   elapses ([`HostStatus::TimedOut`], or an error if the challenger could not read the bucket).
+//!
+//! An online `sweep-storage` names itself in `open_host` too while it takes a cell, by an ID it
+//! polls no `ping` of: a later sweep that finds it there waits it out as it does a crashed host's.
 
 use crate::Error;
 use crate::bucket::{self, Bucket, Meta};

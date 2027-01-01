@@ -17,8 +17,15 @@
 //!      `hosts/<host>/{ping,pong}` check per unique host:
 //!      - Live host reporting the cell open -> skip the cell and its transitive ancestors.
 //!      - Live host reporting the cell closed -> safe to clear `open_host` and convert via CAS.
-//!      - Timed-out host (crashed or partitioned) or untrusted mid-take -> freeze the old epoch
-//!        (`epoch + 1` + `EpochState`) via CAS on the snapshotted ETag, then convert.
+//!      - Timed-out host (crashed or partitioned) -> freeze the old epoch (`epoch + 1` +
+//!        `EpochState`) via CAS on the snapshotted ETag, then convert.
+//!    - Signs each epoch it takes: the CAS names this run in `open_host`, by an ID drawn at random
+//!      that no host has and nobody answers for, and another CAS clears it once the epoch's first
+//!      state counts. A run that dies or fails between the two leaves a cell whose `open_host` times
+//!      out, as a crashed host's does, and the next run takes it over the same way.
+//!    - Skips a cell mid-take whose `open_host` is not set, whatever its age: a `cladefs_wasm`
+//!      client's take, a hand-over's whose target has not opened the cell yet, or what a run of a
+//!      build before left. Nothing tells whether its taker is gone.
 //!    - Shrinks `metadata.json`'s `storage_versions` to `{CURRENT_STORAGE}` only once a listing
 //!      confirms zero layout-46 objects remain (concurrent layout-47 writes by online hosts are
 //!      permitted).
@@ -430,6 +437,10 @@ async fn convert_framed(
     online: bool,
 ) -> Result<Outcome, Error> {
     let Some(object) = bucket::get(bucket, key).await? else { return Ok(Outcome::Gone) };
+    // Converted since it was found old, by another sweep.
+    if !is_old(version(extent_frame::footer(&object.bytes, keys)?)?, from)? {
+        return Ok(Outcome::Already);
+    }
     let converted = converted_frame(key, &object.bytes, keys, from)?;
     match written {
         true => write(bucket, key, converted, &object.meta.version, online).await,
@@ -937,20 +948,21 @@ impl CellState {
     }
 }
 
-/// Whether `checkpoint(cell, seg, _)` is still referenced by a retained version or fork/mirror
-/// pin in `listed` / `head`, so deleting the old checkpoint key after migrating the active
-/// checkpoint to a new epoch would break a historical reference.
-fn checkpoint_referenced(listed: &[Meta], head: &Head, cell: CellId, seg: u64) -> bool {
-    if head.versions.iter().any(|v| v.at == seg) {
-        return true;
-    }
-    listed.iter().any(|meta| match layout::kind(&meta.key) {
-        Kind::Reference { parent, at, .. }
-        | Kind::Pin { parent, at, .. }
-        | Kind::Hold { parent, at, .. } => parent == cell && at == seg,
-        Kind::Mirror { cell: c, at, .. } => c == cell && at == seg,
-        _ => false,
-    })
+/// Whether anything but the newest state may read `cell`'s checkpoint at segment `at`: a version
+/// that `head`, whose state this run wrote and counted, names there, or a keeper under the cell's
+/// references. Those are listed now, after that state counted, as a collector's pass lists them
+/// after it read the states (rules `clones_refer_first` and `references_relisted`): a fork writes
+/// its reference before it reads whether its version is named, so one not listed yet finds that it
+/// is not, and gives up. This run's listing of the bucket is from before, and misses a fork made
+/// since.
+async fn still_needed(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: &Head,
+    at: u64,
+) -> Result<bool, Error> {
+    Ok(head.versions.iter().any(|version| version.at == at)
+        || crate::refs::list(bucket, cell).await?.holds(at))
 }
 
 enum FreezeOutcome {
@@ -960,7 +972,8 @@ enum FreezeOutcome {
 }
 
 /// Completes a synthetic freeze on `claimed` (`states::freeze` + optional new-key active
-/// checkpoint migration + `states::create` + `states::count`), so active layout-46 checkpoints
+/// checkpoint migration + `states::create` + `states::count`, then `open_host`, which names this
+/// run, cleared by [`clear_claim`]), so active layout-46 checkpoints
 /// are written at a brand-new immutable key `layout::checkpoint(cell, seg, target_epoch)` rather
 /// than overwritten in place while concurrent readers may cache the old tail (review #2006 #7772).
 #[allow(
@@ -974,8 +987,7 @@ async fn finish_freeze(
     claimed: &head::Held,
     ring: &Arc<Ring>,
     framed_plan: &BTreeMap<CellId, Reframing<'_>>,
-    listed: &[Meta],
-    migrated_checkpoints: &mut BTreeSet<String>,
+    superseded: &mut BTreeSet<String>,
     report: &mut Report,
 ) -> Result<FreezeOutcome, Error> {
     let target_epoch = claimed.head.epoch;
@@ -1042,10 +1054,10 @@ async fn finish_freeze(
         Ok(()) => {
             if let Some((old_ckpt_key, ckpt_seg)) = migrated {
                 *report.converted.entry("checkpoint").or_default() += 1;
-                if !checkpoint_referenced(listed, &frozen.head, cell, ckpt_seg) {
+                if !still_needed(bucket, cell, &frozen.head, ckpt_seg).await? {
                     match bucket.delete(&old_ckpt_key).await {
                         Ok(()) | Err(bucket::Error::NotFound) => {
-                            migrated_checkpoints.insert(old_ckpt_key);
+                            superseded.insert(old_ckpt_key);
                         }
                         Err(err) => {
                             log::warn!(
@@ -1056,7 +1068,7 @@ async fn finish_freeze(
                     }
                 }
             }
-            Ok(FreezeOutcome::Done)
+            clear_claim(bucket, snap_key, claimed, report).await
         }
         Err(Error::Fenced) => {
             report.skipped.push(Left {
@@ -1072,6 +1084,36 @@ async fn finish_freeze(
     }
 }
 
+/// Ends this run's take of a cell, its head as `claimed` left it: clears the `open_host` that names
+/// this run (`spec_models::host_lease` rules `clear_after_state` and `clear_cas_on_claim`). Left
+/// set, by a failure here or before, it has the next run take the cell over.
+async fn clear_claim(
+    bucket: &impl Bucket,
+    snap_key: &str,
+    claimed: &head::Held,
+    report: &mut Report,
+) -> Result<FreezeOutcome, Error> {
+    let record = Record::of(&claimed.head);
+    let Some(swaps) = record.swaps.checked_add(1).filter(|&swaps| swaps < u64::MAX) else {
+        report
+            .failed
+            .push(Left { key: snap_key.to_owned(), why: "head swaps exhausted".to_owned() });
+        return Ok(FreezeOutcome::Failed);
+    };
+    let (_, bytes) =
+        Record { swaps, open_host: None, ..record }.encode_for_storage(CURRENT_STORAGE)?;
+    match bucket::update(bucket, snap_key, bytes, claimed.version()).await? {
+        Updated::Updated(_) => Ok(FreezeOutcome::Done),
+        Updated::Changed => {
+            report.skipped.push(Left {
+                key: snap_key.to_owned(),
+                why: "head changed concurrently during online sweep".to_owned(),
+            });
+            Ok(FreezeOutcome::Raced)
+        }
+    }
+}
+
 /// Online sweep of a storage-15 bucket whose `storage_versions` still lists storage 14.
 async fn convert_online_14<K>(
     bucket: &impl Bucket,
@@ -1083,6 +1125,9 @@ where
     K: AsyncFnOnce(Named) -> Result<Arc<CachingKms>, Error>,
 {
     bucket.ratchet().raise(CURRENT_STORAGE)?;
+    // What this run signs its takes with: of a host's form, but no host's, so a ping of it is never
+    // answered (`spec_models::host_lease` rule `sign_sweep_claim`).
+    let sweep_id = bucket.random_u64() | 1;
     let listed = bucket::list(bucket, "").await?;
     let (snaps, mut head_blocked) = snapshot_heads_online(bucket, &listed, options).await?;
 
@@ -1209,9 +1254,11 @@ where
     // Inspect newest `EpochState` for every non-skipped live persistent cell BEFORE ancestor
     // propagation and dry-run validation so we:
     // - Skip EVERY non-TimedOut mid-take cell (persistent handover, paused storage-14 take,
-    //   live `cladefs_wasm` mid-take, or interrupted synthetic freeze) without touching `copy`,
-    //   colliding on `EpochState`, or declaring `done: true` (review #2006 #7768/#7770/#7771,
-    //   review #2016 #7812/#7813), and protect their ancestors too.
+    //   live `cladefs_wasm` mid-take, or a freeze that a sweep of a build before left unsigned)
+    //   without touching `copy`, colliding on `EpochState`, or declaring `done: true` (review #2006
+    //   #7768/#7770/#7771, review #2016 #7812/#7813; `spec_models::host_lease` rule
+    //   `skip_unfinished_take`), and protect their ancestors too. A freeze a sweep of this build
+    //   left names that sweep in `open_host`, and so is TimedOut.
     // - Identify active layout-46 checkpoints for new-key migration (review #2006 #7772).
     let live_candidates: Vec<CellId> = snaps
         .iter()
@@ -1263,14 +1310,17 @@ where
                     _ => true,
                 };
                 if is_mid_take && !matches!(states.get(&cell), Some(CellState::TimedOut)) {
-                    states.insert(
-                        cell,
-                        CellState::SkipOpen(
-                            "cell is mid-take (in-flight take, persistent handover, or unfinished \
-                             freeze)"
-                                .to_owned(),
-                        ),
-                    );
+                    let why = match snap.record.open_host {
+                        Some(host) => {
+                            format!("cell is mid-take by live host {}", base32_id::Short(host))
+                        }
+                        None => "cell is mid-take, and its head does not say by whom (a take or \
+                                 hand-over in progress, or what an older sweep-storage left when it \
+                                 was stopped): if it stays so, open the cell for writing once, \
+                                 close it, and sweep again"
+                            .to_owned(),
+                    };
+                    states.insert(cell, CellState::SkipOpen(why));
                 }
             }
         }
@@ -1465,9 +1515,9 @@ where
     }
 
     // Track cells whose `<C>head` CAS or freeze raced/failed so Step 5B does not convert their
-    // non-head objects, plus old active checkpoint keys already migrated and deleted.
+    // non-head objects, and the old active checkpoints that step 5A migrated and deleted.
     let mut raced_cells: BTreeSet<CellId> = BTreeSet::new();
-    let mut migrated_checkpoints: BTreeSet<String> = BTreeSet::new();
+    let mut superseded: BTreeSet<String> = BTreeSet::new();
 
     // Step 5A: For each healthy candidate cell, CAS `<C>head` FIRST using the exact `snap.version`
     // from Step 1 (`spec_models::host_lease` rules `cas_head_on_snapshot_ver` &
@@ -1517,6 +1567,14 @@ where
         };
 
         if needs_freeze {
+            // A claim's `open_host` is cleared by one more write: never claimed without room for it.
+            if swaps.checked_add(1).is_none_or(|cleared| cleared == u64::MAX) {
+                report
+                    .failed
+                    .push(Left { key: snap.key.clone(), why: "head swaps exhausted".to_owned() });
+                raced_cells.insert(cell);
+                continue;
+            }
             let Some(new_epoch) = snap.record.epoch.checked_add(1).filter(|&e| e < Head::FINAL - 1)
             else {
                 report
@@ -1559,7 +1617,7 @@ where
                 epoch: new_epoch,
                 holder: new_holder,
                 swaps,
-                open_host: None,
+                open_host: Some(sweep_id),
                 ..snap.record.clone()
             };
             let bytes = match frozen_record.encode_for_storage(CURRENT_STORAGE) {
@@ -1595,8 +1653,7 @@ where
                         &claimed,
                         &ring,
                         &framed_plan,
-                        &listed,
-                        &mut migrated_checkpoints,
+                        &mut superseded,
                         &mut report,
                     )
                     .await?
@@ -1666,7 +1723,7 @@ where
         .into_iter()
         .filter(|(cell, _)| !bad_cells.contains(cell) && !raced_cells.contains(cell))
         .map(|(cell, mut r)| {
-            r.objects.retain(|(k, _)| !migrated_checkpoints.contains(*k));
+            r.objects.retain(|(k, _)| !superseded.contains(*k));
             (cell, r)
         })
         .filter(|(_, r)| !r.objects.is_empty())
@@ -1675,7 +1732,7 @@ where
     let total_ready_framed = listed
         .iter()
         .map(|m| m.key.as_str())
-        .filter(|k| form(k) == Form::Framed && ready(k) && !migrated_checkpoints.contains(*k))
+        .filter(|k| form(k) == Form::Framed && ready(k) && !superseded.contains(*k))
         .count();
     report.already += total_ready_framed.saturating_sub(old_framed_count) as u64;
     convert_all_framed(bucket, &ready_framed, FROM_14, true, true, options, &mut report).await;
@@ -2845,6 +2902,384 @@ mod tests {
                 Some(777),
                 "#7812: synthetic freeze must preserve copy identity"
             );
+        }
+    }
+    /// What happens to a sweep at one of its writes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum At {
+        /// It dies, the write never sent.
+        KilledBefore,
+        /// It dies, the write landed.
+        KilledAfter,
+        /// The bucket refuses the write, and the sweep goes on as it will.
+        Refused,
+        /// A second sweep runs to its end before the write lands.
+        Overtaken,
+        /// A host takes the closed cell before the write lands, and has it still after.
+        Opened,
+        /// A fork of the closed cell writes its reference before the write lands.
+        Forked,
+    }
+
+    /// A bucket whose write number `stop`, of one sweep's, goes as `at` says.
+    struct Stops {
+        bucket: crate::testing::Direct,
+        at: At,
+        stop: usize,
+        writes: std::sync::atomic::AtomicUsize,
+        reached: tokio::sync::Notify,
+        go_on: tokio::sync::Notify,
+    }
+
+    impl Stops {
+        async fn write<T>(
+            &self,
+            write: impl FnOnce() -> Result<T, bucket::Error>,
+        ) -> Result<T, bucket::Error> {
+            let n = self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n != self.stop {
+                return write();
+            }
+            match self.at {
+                At::Refused => {
+                    self.reached.notify_one();
+                    Err(bucket::Error::Refused(bucket::Refusal::Denied))
+                }
+                At::KilledBefore | At::KilledAfter => {
+                    if self.at == At::KilledAfter {
+                        drop(write());
+                    }
+                    self.reached.notify_one();
+                    std::future::pending().await
+                }
+                At::Overtaken | At::Opened | At::Forked => {
+                    self.reached.notify_one();
+                    self.go_on.notified().await;
+                    write()
+                }
+            }
+        }
+    }
+
+    impl Bucket for Stops {
+        async fn get(&self, key: &str) -> Result<bucket::Object, bucket::Error> {
+            self.bucket.get(key).await
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            range: bucket::ByteRange,
+        ) -> Result<Vec<u8>, bucket::Error> {
+            self.bucket.get_range(key, range).await
+        }
+        async fn head(&self, key: &str) -> Result<Meta, bucket::Error> {
+            self.bucket.head(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, bucket::Error> {
+            self.bucket.list(prefix).await
+        }
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+            page: bucket::Page<'_>,
+        ) -> Result<bucket::Listing, bucket::Error> {
+            self.bucket.list_delimited(prefix, page).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bytes::Bytes,
+            mode: bucket::PutMode,
+        ) -> Result<Version, bucket::Error> {
+            self.write(|| self.bucket.0.put_now(key, bytes, mode)).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), bucket::Error> {
+            self.write(|| self.bucket.0.delete_now(key)).await
+        }
+        fn now(&self) -> u64 {
+            self.bucket.now()
+        }
+        fn random_u64(&self) -> u64 {
+            self.bucket.random_u64()
+        }
+        async fn stopping(&self) {
+            std::future::pending().await
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.bucket.ratchet()
+        }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.bucket.ratchet_shared()
+        }
+    }
+
+    const CLOSED: CellId = CellId { tenant: 1, id: 701 };
+    const CRASHED: CellId = CellId { tenant: 1, id: 702 };
+    const COPY: Option<u64> = Some(777);
+    const QUICK: Options = Options {
+        dry_run: false,
+        at_once: 1,
+        lease_wait: Duration::from_secs(45),
+        lease_poll: Duration::from_secs(5),
+        ratchet_settle: Duration::ZERO,
+        emit_falsim_probes: false,
+    };
+
+    /// What `cell`'s checkpoint at its segment 0, its only one, holds.
+    fn contents(cell: CellId) -> State {
+        State { through: Some(0), ..State::new(cell) }
+    }
+
+    /// A bucket ratcheted to storage 15, in which a sweep has two cells to take, each with a layout-46
+    /// checkpoint its state names: one of layout 46, closed, and one of layout 47 that a dead host
+    /// left open.
+    struct Unswept {
+        bucket: crate::testing::Direct,
+        kms: Arc<CachingKms>,
+        deks: HashMap<CellId, HashMap<KeyId, Secret>>,
+    }
+
+    impl Unswept {
+        async fn new() -> Self {
+            let sim = crate::testing::SimBucket::new().with_ratchet(ratchet_at(CURRENT_STORAGE));
+            let bucket = crate::testing::Direct(sim);
+            let kms = CachingKms::new(Arc::new(extent_keys::testing::MemoryKms::new()));
+            let meta = Metadata::at(OLDEST_WRITABLE_STORAGE).moved_to(CURRENT_STORAGE);
+            bucket::create(&bucket, layout::METADATA, meta.encode().unwrap()).await.unwrap();
+            let mut deks = HashMap::new();
+            for (cell, storage, open_host) in [(CLOSED, 14, None), (CRASHED, 15, Some(0xDEAD_0001))]
+            {
+                let (kek, wrapped) = kms.new_kek(cell).await.unwrap();
+                let secret = Secret::random();
+                let head = Head {
+                    owner: cell.id,
+                    made: crate::record::Made::Root,
+                    kind: Some(crate::cell::Kind::Disk),
+                    keks: vec![Kek { generation: FIRST, wrapped }],
+                    deks: vec![keys::wrap_dek((&kek, FIRST), cell, FIRST, &secret)],
+                    epoch: 1,
+                    holder: 1,
+                    token: 1,
+                    end: 1,
+                    runs: vec![(0, 1)],
+                    opened: Some(1),
+                    checkpoint: Some((0, 1)),
+                    copy: COPY,
+                    open_host,
+                    ..Head::default()
+                };
+                let (_, record) = Record::of(&head).encode_for_storage(storage).unwrap();
+                bucket::create(&bucket, &layout::head(cell), record).await.unwrap();
+                let (_, state) = EpochState::of(&head, 1, 0).encode_for_storage(storage).unwrap();
+                bucket::create(&bucket, &layout::state(cell, 1, 0), state).await.unwrap();
+                let id = KeyId { cell: cell.id, generation: FIRST };
+                let (checkpoint, _) =
+                    checkpoint::encode_kept_as(&contents(cell), (&secret, id), 46);
+                let key = layout::checkpoint(cell, 0, 1);
+                bucket::create(&bucket, &key, checkpoint).await.unwrap();
+                deks.insert(cell, HashMap::from([(id, secret)]));
+            }
+            Self { bucket, kms, deks }
+        }
+
+        async fn sweep(&self, bucket: &impl Bucket) -> Result<Report, Error> {
+            convert(bucket, async |_| Ok(self.kms.clone()), QUICK).await
+        }
+
+        async fn head(&self, cell: CellId) -> Head {
+            head::get(&self.bucket, cell).await.unwrap().unwrap()
+        }
+
+        /// The checkpoint `cell`'s newest state names is there, and holds what the cell does.
+        async fn assert_readable(&self, cell: CellId, when: &str) {
+            let key = self.head(cell).await.checkpoint(cell).unwrap();
+            let object = bucket::get(&self.bucket, &key).await.unwrap();
+            let object = object.unwrap_or_else(|| panic!("{when}: {cell} names {key}, gone"));
+            let state = checkpoint::decode_under(&object.bytes, &self.deks[&cell]);
+            assert_eq!(state.unwrap(), contents(cell), "{when}");
+        }
+
+        /// Swept again, as operating.md says to, every cell is whole, and, if `collected`, the
+        /// collector leaves nothing of what the sweeps left behind.
+        async fn assert_finished(&self, when: &str, collected: bool) {
+            let mut report = self.sweep(&self.bucket).await.unwrap();
+            if !report.done {
+                report = self.sweep(&self.bucket).await.unwrap();
+            }
+            assert!(report.done, "{when}: {report:?}");
+            self.assert_whole(when).await;
+            if !collected {
+                return;
+            }
+            crate::testing::collect_until_quiet(&self.bucket).await.unwrap();
+            for cell in [CLOSED, CRASHED] {
+                self.assert_readable(cell, when).await;
+                let kept = crate::testing::objects(&self.bucket, cell, "checkpoint").await;
+                assert_eq!(kept.len(), 1, "{when}: {kept:?}");
+            }
+        }
+
+        async fn assert_whole(&self, when: &str) {
+            for cell in [CLOSED, CRASHED] {
+                let head = self.head(cell).await;
+                assert!(!head.mid_take(), "{when}: {head:?}");
+                assert_eq!(
+                    (head.format, head.open_host, head.copy),
+                    (layout::FORMAT.current, None, COPY),
+                    "{when}"
+                );
+                self.assert_readable(cell, when).await;
+            }
+        }
+
+        /// Writes and counts the first state of a take of `cell`, as its taker does.
+        async fn open(&self, cell: CellId, held: &head::Held) -> Result<(), Error> {
+            let record = Record::of(&held.head);
+            let ring = cell_ring(&self.bucket, &self.kms, cell, &record).await?;
+            let frozen = states::freeze(&self.bucket, cell, held, &ring, false).await?;
+            let state = EpochState::of(&frozen.head, record.epoch, 0);
+            states::create(&self.bucket, cell, &state).await?;
+            self.count(cell, held).await
+        }
+
+        async fn count(&self, cell: CellId, held: &head::Held) -> Result<(), Error> {
+            let taking = (held.head.epoch, held.head.holder);
+            states::count_by(&self.bucket, cell, taking, held.head.open_host).await
+        }
+    }
+
+    /// A sweep stopped at any one of its writes, in any of the ways of [`At`], leaves every cell
+    /// readable, fences no host that opened one meanwhile, and leaves nothing that the next sweep
+    /// does not finish.
+    #[tokio::test(start_paused = true)]
+    async fn an_online_sweep_stopped_at_any_write_is_finished_by_the_next() {
+        for at in
+            [At::KilledBefore, At::KilledAfter, At::Refused, At::Overtaken, At::Opened, At::Forked]
+        {
+            let mut stop = 0;
+            loop {
+                let when = format!("{at:?} at write {stop}");
+                let unswept = Unswept::new().await;
+                let stops = Stops {
+                    bucket: crate::testing::Direct(unswept.bucket.0.clone()),
+                    at,
+                    stop,
+                    writes: 0.into(),
+                    reached: tokio::sync::Notify::new(),
+                    go_on: tokio::sync::Notify::new(),
+                };
+                let mut sweeping = Box::pin(unswept.sweep(&stops));
+                let ended = tokio::select! {
+                    biased;
+                    () = stops.reached.notified() => None,
+                    ended = &mut sweeping => Some(ended),
+                };
+                if let Some(Ok(report)) = &ended
+                    && stops.writes.load(std::sync::atomic::Ordering::Relaxed) <= stop
+                {
+                    assert!(report.done, "{when}: {report:?}");
+                    break;
+                }
+                let mut host = None;
+                let first = match at {
+                    At::KilledBefore | At::KilledAfter => {
+                        drop(sweeping);
+                        None
+                    }
+                    At::Refused => Some(match ended {
+                        Some(ended) => ended,
+                        None => sweeping.await,
+                    }),
+                    At::Overtaken => {
+                        unswept.sweep(&unswept.bucket).await.unwrap();
+                        stops.go_on.notify_one();
+                        Some(sweeping.await)
+                    }
+                    At::Opened => {
+                        let taking = head::Taking {
+                            holder: 9,
+                            token: 2,
+                            copy: COPY,
+                            open_host: Some(0xA11E),
+                            ..head::Taking::default()
+                        };
+                        let found = head::read(&unswept.bucket, CLOSED).await.unwrap();
+                        let held =
+                            head::take(&unswept.bucket, CLOSED, found, &taking).await.unwrap();
+                        unswept.open(CLOSED, &held).await.unwrap();
+                        host = Some(held);
+                        stops.go_on.notify_one();
+                        Some(sweeping.await)
+                    }
+                    At::Forked => {
+                        let taken = !unswept.head(CLOSED).await.mid_take()
+                            && unswept.head(CLOSED).await.epoch > 1;
+                        let fork = CellId { tenant: 1, id: 703 };
+                        let reference = layout::Reference::of_format(7, layout::FORMAT.current);
+                        let key = layout::reference(CLOSED, 0, fork);
+                        bucket::create(&unswept.bucket, &key, layout::encode(&reference))
+                            .await
+                            .unwrap();
+                        stops.go_on.notify_one();
+                        let first = sweeping.await;
+                        // Before the sweep's state, its fork may be of a version still named then.
+                        let origin = layout::checkpoint(CLOSED, 0, 1);
+                        let origin = bucket::get(&unswept.bucket, &origin).await.unwrap();
+                        assert!(taken || origin.is_some(), "{when}: the fork's origin is gone");
+                        Some(first)
+                    }
+                };
+                if let Some(Ok(report)) = &first {
+                    assert!(report.blocked.is_empty(), "{when}: {report:?}");
+                }
+                for cell in [CLOSED, CRASHED] {
+                    unswept.assert_readable(cell, &when).await;
+                }
+                if let Some(held) = host {
+                    // Its take stands, and its close finds the head as the take left it.
+                    unswept.count(CLOSED, &held).await.expect(&when);
+                    head::set_open_host(&unswept.bucket, CLOSED, &held, None).await.expect(&when);
+                } else if let Some(Ok(Report { done: true, .. })) = first {
+                    unswept.assert_whole(&when).await;
+                }
+                unswept.assert_finished(&when, at != At::Forked).await;
+                stop += 1;
+            }
+            // At least the claim, checkpoint, state, deletion and clearing of each cell's take.
+            assert!(stop >= 10, "{at:?}: a sweep of {stop} writes");
+        }
+    }
+
+    /// A take that names no host, of a `cladefs_wasm` client's or of a hand-over whose target has not
+    /// opened the cell yet, is left alone by every sweep however long it takes, though what it took
+    /// over was a dead host's, and ends as it would have.
+    #[tokio::test(start_paused = true)]
+    async fn online_sweeps_leave_takes_that_name_no_host_alone() {
+        for hand_over in [false, true] {
+            let unswept = Unswept::new().await;
+            let bucket = &unswept.bucket;
+            let held = match hand_over {
+                false => crate::testing::take(bucket, CRASHED, 9, 2).await.unwrap(),
+                true => {
+                    let offer = head::handover::Offer::of(&unswept.head(CRASHED).await).unwrap();
+                    let target = head::handover::Target { holder: 9, token: 2, copy: 888 };
+                    head::handover::move_cell(bucket, CRASHED, &offer, target).await.unwrap()
+                }
+            };
+            for _ in 0..3 {
+                let report = unswept.sweep(bucket).await.unwrap();
+                let key = layout::head(CRASHED);
+                let why = report.skipped.iter().find(|left| left.key == key).map(|left| &left.why);
+                assert!(why.is_some_and(|why| why.contains("does not say by whom")), "{report:?}");
+                assert!(!report.done);
+                tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            }
+            unswept.open(CRASHED, &held).await.expect("the take stands");
+            assert!(unswept.sweep(bucket).await.unwrap().done);
+            unswept.assert_readable(CRASHED, "once its taker opened it").await;
+            // Once open it reads as closed, its opener naming no host: with a layout-46 checkpoint to
+            // convert still, the sweep fences that opener, as operating.md says.
+            assert!(matches!(unswept.count(CRASHED, &held).await, Err(Error::Fenced)));
         }
     }
 }
