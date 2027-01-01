@@ -454,7 +454,6 @@ fn now_wall_ns() -> u64 {
 
 struct CollectorShared {
     events: Mutex<Vec<RawEnvelope>>,
-    declared_loss_barriers: Mutex<Vec<(RawWalId, u64)>>,
     arrival_seq: AtomicU64,
     parse_errors: AtomicU64,
     first_parse_error: Mutex<Option<String>>,
@@ -495,7 +494,6 @@ impl PeerWalTraceCollector {
         listener.set_nonblocking(true)?;
         let shared = Arc::new(CollectorShared {
             events: Mutex::new(Vec::new()),
-            declared_loss_barriers: Mutex::new(Vec::new()),
             arrival_seq: AtomicU64::new(1),
             parse_errors: AtomicU64::new(0),
             first_parse_error: Mutex::new(None),
@@ -579,26 +577,19 @@ impl PeerWalTraceCollector {
         guard.push(env);
     }
 
-    pub fn record_declare_loss_barrier(&self, peer_inc: RawWalId) {
-        let arrival = self.shared.arrival_seq.fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .declared_loss_barriers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((peer_inc, arrival));
-    }
-
     pub fn snapshot_since(
         &self,
         start_idx: usize,
         seed_boots: &[(u8, u64)],
     ) -> Result<Vec<RawPeerWalEvent>> {
-        // Wait briefly until active daemon trace streams go quiet (no new envelopes for 45ms,
-        // capped at 350ms) so in-flight trailing events arrive before snapshotting.
-        let settle_deadline = Instant::now() + Duration::from_millis(350);
+        // Wait until active daemon trace streams go quiet (no new envelopes for 50ms, up to 2s)
+        // and fail hard if events are still arriving at the deadline rather than validating a
+        // truncated mid-stream snapshot.
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
         let mut last_len =
             self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
         let mut quiet_since = Instant::now();
+        let mut settled = false;
         while Instant::now() < settle_deadline {
             std::thread::sleep(Duration::from_millis(15));
             let cur_len =
@@ -606,10 +597,15 @@ impl PeerWalTraceCollector {
             if cur_len != last_len {
                 last_len = cur_len;
                 quiet_since = Instant::now();
-            } else if quiet_since.elapsed() >= Duration::from_millis(45) {
+            } else if quiet_since.elapsed() >= Duration::from_millis(50) {
+                settled = true;
                 break;
             }
         }
+        ensure!(
+            settled,
+            "Peer WAL trace stream did not quiesce within 2s before snapshot (len={last_len})"
+        );
         let parse_errs = self.shared.parse_errors.load(Ordering::Acquire);
         if parse_errs > 0 {
             let sample = self
@@ -638,14 +634,8 @@ impl PeerWalTraceCollector {
             }
             (prefix_max, guard.get(split..).unwrap_or(&[]).to_vec())
         };
-        let declared_barriers = self
-            .shared
-            .declared_loss_barriers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         check_envelope_completeness(&slice, &prefix_max_by_proc)?;
-        let ordered = causal_sort_envelopes(slice, &declared_barriers)?;
+        let ordered = causal_sort_envelopes(slice)?;
         let mut out = Vec::with_capacity(seed_boots.len() + ordered.len());
         for &(host, boot_id) in seed_boots {
             if boot_id != 0 {
@@ -827,12 +817,9 @@ fn check_envelope_completeness(
 /// Orders envelopes collected from independent guest VMs by per-process FIFO sequence (`proc_id`)
 /// plus indexed physical cross-VM send->receive causality, breaking concurrent ties by
 /// `(ts_ns, arrival, seq)`. Never reorders protocol safety checks (`PeerAppend` vs `AckViaPeer`,
-/// `FenceAndRead` vs `FinishRecovery`, or `DropReplica`), bounds graph size, and fails hard on
-/// any cycle.
-fn causal_sort_envelopes(
-    slice: Vec<RawEnvelope>,
-    declared_loss_barriers: &[(RawWalId, u64)],
-) -> Result<Vec<RawEnvelope>> {
+/// `FenceAndRead` vs `FinishRecovery`, `DeclarePeerLoss` vs `Take`, or `DropReplica`), bounds
+/// graph size, and fails hard on any cycle.
+fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
     let n = slice.len();
     if n <= 1 {
         return Ok(slice);
@@ -903,7 +890,6 @@ fn causal_sort_envelopes(
     let mut start_handoffs: HashMap<((u64, u64), u64, RawWalId), Vec<usize>> = HashMap::new();
     let mut start_drains: HashMap<RawWalId, Vec<usize>> = HashMap::new();
     let mut takes_by_epoch: HashMap<((u64, u64), u64), Vec<usize>> = HashMap::new();
-    let mut declare_losses: Vec<(usize, RawWalId, u64)> = Vec::new();
 
     for (u, eu) in slice.iter().enumerate() {
         let cell = eu.event.cell;
@@ -936,9 +922,6 @@ fn causal_sort_envelopes(
                 if let Some(c) = cell {
                     takes_by_epoch.entry((c, *head_epoch)).or_default().push(u);
                 }
-            }
-            RawPeerWalEventKind::DeclarePeerLoss { backup_inc } => {
-                declare_losses.push((u, *backup_inc, eu.arrival));
             }
             _ => {}
         }
@@ -978,19 +961,6 @@ fn causal_sort_envelopes(
                     && let Some(us) = takes_by_epoch.get(&(c, *writer_epoch))
                 {
                     for &u in us {
-                        add_edge(u, v)?;
-                    }
-                }
-            }
-            RawPeerWalEventKind::Take { forced_lost: true, .. } => {
-                // Only order a DeclarePeerLoss before a forced Take when the driver explicitly
-                // observed the declare-wal-lost command complete before issuing the forced Take.
-                for &(u, peer_inc, decl_arrival) in &declare_losses {
-                    let driver_sequenced =
-                        declared_loss_barriers.iter().any(|&(bar_inc, bar_arr)| {
-                            bar_inc == peer_inc && decl_arrival <= bar_arr && bar_arr < ev.arrival
-                        });
-                    if driver_sequenced {
                         add_edge(u, v)?;
                     }
                 }

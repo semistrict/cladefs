@@ -1734,7 +1734,7 @@ impl VmExecutor {
         force_drop_wal: bool,
     ) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
-        if self.model.cells[idx].is_ephemeral() {
+        if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].is_moving() {
             return Ok(Outcome::Skipped);
         }
         let dst = self.pick_host(target_host);
@@ -1823,7 +1823,10 @@ impl VmExecutor {
     fn op_place_cell(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let owner = self.model.cells[idx].owner;
-        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+        if self.is_host_down(owner)
+            || self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+        {
             return Ok(Outcome::Skipped);
         }
         let token = self.model.alloc_token();
@@ -1852,7 +1855,10 @@ impl VmExecutor {
     fn op_drop_cell(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let owner = self.model.cells[idx].owner;
-        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+        if self.is_host_down(owner)
+            || self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+        {
             return Ok(Outcome::Skipped);
         }
         let cell_id = self.model.cells[idx].cell;
@@ -1964,7 +1970,10 @@ impl VmExecutor {
     fn op_sync_cell(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let owner = self.model.cells[idx].owner;
-        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+        if self.is_host_down(owner)
+            || self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+        {
             return Ok(Outcome::Skipped);
         }
         let req = json!({
@@ -2022,7 +2031,10 @@ impl VmExecutor {
     fn op_make_version(&mut self, target_cell: Option<usize>, keep_last: u8) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let owner = self.model.cells[idx].owner;
-        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+        if self.is_host_down(owner)
+            || self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+        {
             return Ok(Outcome::Skipped);
         }
         let cell_id = self.model.cells[idx].cell;
@@ -2071,7 +2083,7 @@ impl VmExecutor {
 
     fn op_list_versions(&mut self, target_cell: Option<usize>, on_host: u8) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
-        if self.model.cells[idx].is_ephemeral() {
+        if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].is_moving() {
             return Ok(Outcome::Skipped);
         }
         let h = self.pick_host(on_host);
@@ -2113,7 +2125,10 @@ impl VmExecutor {
     fn op_drop_version(&mut self, target_cell: Option<usize>, ver_idx: u8) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let owner = self.model.cells[idx].owner;
-        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+        if self.is_host_down(owner)
+            || self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+        {
             return Ok(Outcome::Skipped);
         }
         let live_vers: Vec<usize> = self.model.cells[idx]
@@ -2155,7 +2170,10 @@ impl VmExecutor {
     ) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let owner = self.model.cells[idx].owner;
-        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+        if self.is_host_down(owner)
+            || self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+        {
             return Ok(Outcome::Skipped);
         }
         let live_vers: Vec<usize> = self.model.cells[idx]
@@ -3045,7 +3063,7 @@ impl VmExecutor {
         _pause: bool,
     ) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
-        if self.model.cells[idx].is_ephemeral() {
+        if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].is_moving() {
             return Ok(Outcome::Skipped);
         }
         let h = self.pick_host(host);
@@ -3523,10 +3541,10 @@ impl VmExecutor {
                     self.refresh_host_identities(h);
                 } else if wait_host_healthy(&name, ip, 30).is_ok() {
                     let post_boot = fetch_host_boot_id(ip);
-                    if post_boot != old_boot {
-                        if let Some(b) = old_boot {
-                            self.lost_wal_incarnations.insert(RawWalId::Boot(b));
-                        }
+                    if let (Some(old_b), Some(new_b)) = (old_boot, post_boot)
+                        && new_b != old_b
+                    {
+                        self.lost_wal_incarnations.insert(RawWalId::Boot(old_b));
                         self.model.on_host_crash(h, Crash::PowerLost, eph_inc);
                         self.model.on_host_restart(h);
                         self.refresh_host_identities(h);
@@ -3614,9 +3632,6 @@ impl VmExecutor {
             &extra,
         )?;
         if rc == 0 {
-            if let Some(c) = self.trace_collector.as_ref() {
-                c.record_declare_loss_barrier(backup_inc);
-            }
             let affected_cells: Vec<u64> = self
                 .wal_attach_cells
                 .iter()
@@ -3795,7 +3810,10 @@ impl VmExecutor {
 
     fn op_shred_cell(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
-        if self.model.cells[idx].is_ephemeral() || self.model.live_cell_indices().len() <= 1 {
+        if self.model.cells[idx].is_ephemeral()
+            || self.model.cells[idx].is_moving()
+            || self.model.live_cell_indices().len() <= 1
+        {
             return Ok(Outcome::Skipped);
         }
         let owner = self.model.cells[idx].owner;
@@ -4213,19 +4231,34 @@ impl VmExecutor {
         self.governor_dirty_hosts.clear();
 
         // Settle any handovers whose `receive` / `abort` replies were lost under faults.
+        // Require a definitive `abort` answer (`ok == true`) once healed so no unresolved move can
+        // persist into final verification or overwrite a different owner.
         let pending_list: Vec<PendingHandover> =
             std::mem::take(&mut self.pending_handovers).into_values().collect();
         for pending in pending_list {
             let Some(idx) = self.model.cells.iter().position(|c| c.cell == pending.cell_id) else {
                 continue;
             };
-            if self.model.cells[idx].deleted {
+            if self.model.cells[idx].deleted || !self.model.cells[idx].is_moving() {
                 continue;
             }
-            let settled = self.settle_failed_handover(idx, pending, false)?;
-            if settled == Outcome::GaveUp {
-                self.model.cells[idx].contested = true;
+            let mut settled = false;
+            for attempt in 0..8 {
+                let _outcome = self.settle_failed_handover(idx, pending.clone(), false)?;
+                if !self.model.cells[idx].is_moving() {
+                    settled = true;
+                    break;
+                }
+                if attempt + 1 < 8 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
+            ensure!(
+                settled,
+                "final heal could not settle pending handover for cell {} on host {}",
+                pending.cell_id,
+                pending.src
+            );
         }
 
         let live = self.model.live_cell_indices();
@@ -4268,26 +4301,55 @@ impl VmExecutor {
             if self.model.cells[idx].public() == Publicness::Yes {
                 let cid = self.model.cells[idx].cell;
                 if its_owners {
-                    let open_resp = self.call_host(
-                        owner,
-                        &json!({
-                            "op": "OpenCell",
-                            "tenant": self.model.cells[idx].tenant,
-                            "cell": cid,
-                            "force_reopen": true,
-                            "keep_open": false,
-                        }),
-                    )?;
-                    let writer_allowed = open_resp.get("ok").and_then(Value::as_bool) == Some(true);
-                    sdk::always!(
-                        !writer_allowed,
-                        "public-base-writer-refused",
-                        "public base cell {cid} unexpectedly allowed a local writer on host {owner}: {open_resp}"
-                    );
+                    let mut perm_refused = false;
+                    let mut last_open: Option<Value> = None;
+                    for attempt in 0..8 {
+                        match self.call_host(
+                            owner,
+                            &json!({
+                                "op": "OpenCell",
+                                "tenant": self.model.cells[idx].tenant,
+                                "cell": cid,
+                                "force_reopen": true,
+                                "keep_open": false,
+                            }),
+                        ) {
+                            Ok(open_resp) => {
+                                let writer_allowed =
+                                    open_resp.get("ok").and_then(Value::as_bool) == Some(true);
+                                if writer_allowed {
+                                    sdk::always!(
+                                        false,
+                                        "public-base-writer-refused",
+                                        "public base cell {cid} unexpectedly allowed a local writer on host {owner}: {open_resp}"
+                                    );
+                                    bail!(
+                                        "public base cell {cid} allowed local writer on host {owner}: {open_resp}"
+                                    );
+                                }
+                                let is_perm = open_resp.get("errno").and_then(Value::as_str)
+                                    == Some("EPERM")
+                                    || open_resp.get("code").and_then(Value::as_str)
+                                        == Some("PermissionDenied");
+                                if is_perm {
+                                    perm_refused = true;
+                                    break;
+                                }
+                                last_open = Some(open_resp);
+                            }
+                            Err(err) => {
+                                last_open = Some(json!({ "transport_error": err.to_string() }));
+                            }
+                        }
+                        if attempt + 1 < 8 {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                     ensure!(
-                        !writer_allowed,
-                        "public base cell {cid} allowed local writer on host {owner}: {open_resp}"
+                        perm_refused,
+                        "public base cell {cid} did not return EPERM/PermissionDenied on host {owner}: {last_open:?}"
                     );
+                    sdk::always!(true, "public-base-writer-refused");
                     // Sync the public base copy before moving so ordered writes reach cold storage.
                     let synced = self.op_sync_cell(Some(idx))?;
                     ensure!(
@@ -5054,7 +5116,6 @@ fn run_peer_wal_trace_coverage_workload() -> Result<()> {
             &[("CLADEFS_PEER_WAL_TRACE_ADDR", TRACE_COLLECTOR_ADDR)],
         )?;
         ensure!(rc == 0, "cladefsctl declare-wal-lost failed (rc={rc}): {out}");
-        collector.record_declare_loss_barrier(b1_inc);
         take_wal_cell_on(survivor_ip, cell, next_token)?;
         let open = agent_call(
             survivor_ip,
@@ -5062,7 +5123,17 @@ fn run_peer_wal_trace_coverage_workload() -> Result<()> {
             Duration::from_secs(4),
         )?;
         ensure!(open.get("ok").and_then(Value::as_bool) == Some(true), "survivor OpenCell: {open}");
+        let commit_mark = collector.mark();
         commit_one_wal(survivor_ip, cell, 52, true)?;
+        let acked = collector.wait_for(commit_mark, Duration::from_secs(5), |ev| {
+            ev.cell == Some((0, cell))
+                && ev.host == u64::from(survivor)
+                && matches!(
+                    ev.kind,
+                    RawPeerWalEventKind::AckViaS3 { .. } | RawPeerWalEventKind::AckViaPeer { .. }
+                )
+        });
+        ensure!(acked, "scenario 6 (double-loss): survivor commit acknowledgement never arrived");
         let raw = collector.snapshot_since(start, &boots)?;
         let trace = normalize_cell_trace(&raw, (0, cell))?;
         let report = validate_intact_trace(&trace).map_err(|err| {
