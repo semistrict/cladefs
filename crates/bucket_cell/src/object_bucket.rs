@@ -1929,4 +1929,59 @@ pub(crate) mod tests {
             assert_eq!(bucket.inner.rewrites.active.load(Ordering::Acquire), 0);
         });
     }
+
+    #[cfg(not(madsim))]
+    #[test]
+    fn aws_timeout_option_bounds_stalled_s3_request_below_default_stall() {
+        use std::net::TcpListener;
+        // Bind a local listener that accepts connections and never sends any HTTP response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+            }
+        });
+
+        assert!(
+            options::is_bucket_option("AWS_TIMEOUT"),
+            "AWS_TIMEOUT must be recognized as a bucket option"
+        );
+        assert!(
+            options::is_bucket_option("AWS_CONNECT_TIMEOUT"),
+            "AWS_CONNECT_TIMEOUT must be recognized as a bucket option"
+        );
+
+        let opts = vec![
+            ("AWS_ENDPOINT".to_owned(), format!("http://{addr}")),
+            ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+            ("AWS_ACCESS_KEY_ID".to_owned(), "test".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "testsecret".to_owned()),
+            ("AWS_ALLOW_HTTP".to_owned(), "true".to_owned()),
+            ("AWS_CONNECT_TIMEOUT".to_owned(), "200ms".to_owned()),
+            ("AWS_TIMEOUT".to_owned(), "250ms".to_owned()),
+        ];
+        let reached = reach("s3://cladefs/prefix", opts, &Client::DEFAULT).unwrap();
+        let bucket = ObjectBucket::reached(reached);
+
+        // Conditional PUT is non-idempotent so `object_store` returns on the first timeout
+        // rather than retrying 10 times; it must time out well below `Client::DEFAULT.stall` (30 s).
+        let began = std::time::Instant::now();
+        let res = runtime().block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                bucket.put("probe", bytes::Bytes::from_static(b"hi"), PutMode::Create),
+            )
+            .await
+        });
+        let err = res
+            .expect("AWS_TIMEOUT did not bound stalled S3 request within 3 s")
+            .expect_err("stalled server must fail PUT");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "expected AWS_TIMEOUT (~250ms) to abort stalled request quickly, got {:?} ({err})",
+            began.elapsed()
+        );
+    }
 }

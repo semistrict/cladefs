@@ -245,17 +245,35 @@ fn fate(copy: u64, here: u64, said: &Said, head: Option<&Head>, winner_dead: boo
     Fate::Gone
 }
 
+/// Whether [`swept`] runs during live service or during final daemon drain (after `calls_work`
+/// and `peers_stopped` have completed, so no handover plan can outlive this host).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SweepMode {
+    Live,
+    Draining,
+}
+
 /// Sees to the directories of `cell` that a hand-over closed or brought: removes what its head
 /// names no more, and no move will, but for what is kept. One in use is left for later.
 pub(crate) async fn sweep(d: &Arc<Daemon>, cell: CellId) -> Result<(), Errno> {
+    sweep_with(d, cell, SweepMode::Live).await
+}
+
+async fn sweep_with(d: &Arc<Daemon>, cell: CellId, mode: SweepMode) -> Result<(), Errno> {
     let pool = pool(d)?;
     for CellCopy { path, .. } in pool.copies(cell) {
-        swept(d, pool, cell, &path).await?;
+        swept(d, pool, cell, &path, mode).await?;
     }
     Ok(())
 }
 
-async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> Result<(), Errno> {
+async fn swept(
+    d: &Arc<Daemon>,
+    pool: &DiskPool,
+    cell: CellId,
+    path: &Path,
+    mode: SweepMode,
+) -> Result<(), Errno> {
     let marked = || matches!(pool.state(cell, path), Some(CopyState::Offered | CopyState::Staged));
     if !marked() {
         return Ok(());
@@ -294,8 +312,30 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
             (Some(offered), Some(head)) if offered.swaps != Some(head.swaps) => {
                 unmark(d, pool, cell, path, OFFERED).await
             }
+            // During final drain (after `calls_work` and `peers_stopped`), no handover plan can
+            // outlive this daemon: atomically withdraw the standing offer on `<C>head` so local
+            // commits upload before exit (or, if a target already landed the swap, let the next
+            // `unattended::settled` pass observe the moved head and settle this copy).
+            (Some(offered), Some(_)) if mode == SweepMode::Draining => {
+                if take_back(d, cell, path, offered).await?.is_none() {
+                    log::info!(
+                        "cladefsd: drain withdrawal of {} found cell {cell} already moved",
+                        path.display()
+                    );
+                }
+                Ok(())
+            }
             _ => Ok(()),
         },
+        Fate::Wait if mode == SweepMode::Draining => {
+            // During final drain (after `calls_work` and `peers_stopped`), no local
+            // `ReceiveCellHandover` can land a move to this host's staged directory anymore.
+            log::info!(
+                "cladefsd: removing unlanded staged copy {} during drain of cell {cell}",
+                path.display()
+            );
+            remove(d, pool, cell, path).await
+        }
         Fate::Wait => Ok(()),
         Fate::Left => {
             if dead {
@@ -494,9 +534,20 @@ async fn sweep_unsettled(d: &Arc<Daemon>) {
 
 /// [`sweep`]s each of `cells`: what fails is left for the next sweep.
 pub(crate) async fn sweep_each(d: &Arc<Daemon>, cells: Vec<CellId>) {
+    sweep_each_with(d, cells, SweepMode::Live).await;
+}
+
+/// Final-drain sweep used by [`crate::unattended::finish`] once `calls_work` and `peers_stopped`
+/// have completed: withdraws standing offers on cells still owned here (so unuploaded commits
+/// upload before exit) and removes unlanded staged copies (`Fate::Wait`).
+pub(crate) async fn sweep_each_draining(d: &Arc<Daemon>, cells: Vec<CellId>) {
+    sweep_each_with(d, cells, SweepMode::Draining).await;
+}
+
+async fn sweep_each_with(d: &Arc<Daemon>, cells: Vec<CellId>, mode: SweepMode) {
     futures::stream::iter(cells)
         .for_each_concurrent(SWEPT_AT_ONCE, |cell| async move {
-            if let Err(err) = sweep(d, cell).await {
+            if let Err(err) = sweep_with(d, cell, mode).await {
                 log::warn!("cladefsd: sweeping the directories of cell {cell}, for later: {err}");
             }
         })
