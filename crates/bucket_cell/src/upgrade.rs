@@ -3020,6 +3020,11 @@ mod tests {
         emit_falsim_probes: false,
     };
 
+    /// What `cell`'s checkpoint at its segment 0, its only one, holds.
+    fn contents(cell: CellId) -> State {
+        State { through: Some(0), ..State::new(cell) }
+    }
+
     /// A bucket ratcheted to storage 15, in which a sweep has two cells to take, each with a layout-46
     /// checkpoint its state names: one of layout 46, closed, and one of layout 47 that a dead host
     /// left open.
@@ -3064,7 +3069,7 @@ mod tests {
                 bucket::create(&bucket, &layout::state(cell, 1, 0), state).await.unwrap();
                 let id = KeyId { cell: cell.id, generation: FIRST };
                 let (checkpoint, _) =
-                    checkpoint::encode_kept_as(&State::new(cell), (&secret, id), 46);
+                    checkpoint::encode_kept_as(&contents(cell), (&secret, id), 46);
                 let key = layout::checkpoint(cell, 0, 1);
                 bucket::create(&bucket, &key, checkpoint).await.unwrap();
                 deks.insert(cell, HashMap::from([(id, secret)]));
@@ -3086,7 +3091,7 @@ mod tests {
             let object = bucket::get(&self.bucket, &key).await.unwrap();
             let object = object.unwrap_or_else(|| panic!("{when}: {cell} names {key}, gone"));
             let state = checkpoint::decode_under(&object.bytes, &self.deks[&cell]);
-            assert_eq!(state.unwrap(), State::new(cell), "{when}");
+            assert_eq!(state.unwrap(), contents(cell), "{when}");
         }
 
         /// Swept again, as operating.md says to, every cell is whole, and the collector leaves
