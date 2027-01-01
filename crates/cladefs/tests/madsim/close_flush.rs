@@ -1335,3 +1335,71 @@ async fn a_wal_commit_with_no_peer_is_told_of_an_unreadable_segment() {
 async fn a_wal_commit_with_a_peer_needs_no_segment_read() {
     assert_eq!(a_wal_commit_with_a_segment_unreadable(true).await, Ok(()));
 }
+
+/// A commit past its lag, its disk under pressure, waits for uploads: told of a segment that can't be
+/// read for long both as it asks whether it is, as a guest's on the commit virtqueue does first, and
+/// as it waits.
+#[madsim::test]
+async fn a_commit_past_its_lag_is_told_of_an_unreadable_segment() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    madsim::time::sleep(SETTLED).await;
+    let next = NextUpload::of(&scene, Some(libc::EIO));
+    vm.write().await;
+    next.met().await;
+    scene.cap_disk(Some(1)).await;
+    let pressed = madsim::time::Instant::now();
+    while open.is_within_lag() == Ok(true) {
+        assert!(pressed.elapsed() < PROMPT, "no pressure on the disk");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(open.is_within_lag(), Ok(false), "told before the disk had its time");
+    madsim::time::sleep(Duration::from_secs(90)).await;
+    assert_eq!(open.is_within_lag(), Err(Errno::EIO));
+    assert_eq!(promptly(open.within_lag()).await, Err(Errno::EIO));
+    scene.cap_disk(None).await;
+    for files in NextUpload::FILES {
+        scene.disk_recovers_at(files);
+    }
+    scene.goes_on_uploading(vm, open, "a commit past its lag").await;
+}
+
+/// A version made to keep it alone (`keep_last`) whose upload can't be read for long fails, and is
+/// uploaded once the disk works: the one before it is gone then, for who read it here meanwhile too.
+#[madsim::test]
+async fn a_version_dropped_by_one_that_failed_is_not_read_from_memory() {
+    use cladefs::cladefsd::control::proto::{MakeVersionRequest, ReadVersionRequest};
+    let scene = Scene::kept_in_the_bucket().await;
+    let (mut vm, cell) = (BlockVm::on(&scene, 1).await, scene.child);
+    let open = scene.opening().await;
+    let version = |keep_last| {
+        let request = MakeVersionRequest { tenant: 0, cell, keep_last };
+        let making = async move { connect(1).await.make_version(request).await };
+        let made = scene.manager.spawn(making);
+        async move { made.await.unwrap().map(|made| made.into_inner().version) }
+    };
+    let read = |version| {
+        let request = ReadVersionRequest { tenant: 0, cell, version, offset: 4096, len: 4096 };
+        let reading = async move { connect(1).await.read_version(request).await.map(drop) };
+        let read = scene.manager.spawn(reading);
+        async move { read.await.unwrap() }
+    };
+    vm.write().await;
+    let first = version(0).await.unwrap();
+    read(first).await.unwrap();
+
+    let next = NextUpload::of(&scene, Some(libc::EIO));
+    vm.write().await;
+    let failed = version(1).await.unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&failed), Some(Errno::EIO), "{failed:?}");
+    next.met().await;
+    read(first).await.unwrap();
+    for files in NextUpload::FILES {
+        scene.disk_recovers_at(files);
+    }
+    let last = open.committed().unwrap();
+    let uploaded = madsim::time::timeout(UPLOADED_WITHIN, open.uploaded(last)).await;
+    assert_eq!(uploaded.expect("never uploaded"), Ok(()));
+    let gone = read(first).await;
+    assert!(gone.is_err(), "a version that the cell's head dropped is read");
+}
