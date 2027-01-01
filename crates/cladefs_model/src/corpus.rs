@@ -1601,10 +1601,10 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(219, cfg, ops)));
     }
 
-    // 11. ci-57fc4c23 / ci-cbda1dc1: cancelling `Shard::evict` mid-`punch_hole` under
-    //     `nvme_part_cache` + `tight_part_cache` + `nvme_latency` must not resurrect the punched
-    //     part into `object.kept` (`EvictGuard::drop` calls `cancel_punch` for `self.current`
-    //     rather than `restore_punched`), keeping `CheckReopenEquivalence` in sync with disk.
+    // 11. ci-57fc4c23 / ci-cbda1dc1: exact decoded schedule that cancelled `Shard::evict`
+    //     mid-`punch_hole` under `nvme_part_cache` + `tight_part_cache` + `nvme_latency`.
+    //     `EvictGuard::drop` must call `cancel_punch` rather than `restore_punched` once
+    //     `punch_hole` has started so end-of-schedule reopen equivalence stays in sync with disk.
     {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.host_count = 2;
@@ -1615,6 +1615,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         cfg.compress_segments = true;
         cfg.defer_warm = true;
         cfg.inline_cleanup = true;
+        cfg.initial_storage = Some(INITIAL_STORAGE_VERSIONS[0]);
         cfg.buggify = false;
         cfg.initial_bucket_faults = BucketFaultLevel::Light;
         cfg.nvme_latency = true;
@@ -1638,7 +1639,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 salt: 51,
             },
             Op::GuestWriteCommit {
-                cell_idx: 0,
+                cell_idx: 48,
                 commit: SimCommit::Uploaded,
                 size: WriteSize::LargeExtent,
                 burst_len: 3,
@@ -1658,7 +1659,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 burst_len: 4,
                 salt: 33,
             },
-            Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: true },
+            Op::TakeCell { cell_idx: 100, target_host: 1, force_drop_wal: true },
             Op::BucketFault { level: BucketFaultLevel::Healthy },
             Op::GuestWriteCommit {
                 cell_idx: 0,
@@ -1688,9 +1689,14 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 burst_len: 1,
                 salt: 167,
             },
-            Op::CheckReopenEquivalence { host: 2 },
         ];
-        out.push(tape::encode_schedule(&base_schedule(126, cfg, ops)));
+        out.push(tape::encode_schedule(&Schedule {
+            madsim_seed: 126,
+            buggify_salt: 0x1234,
+            config: cfg,
+            ops,
+            verify_gc_quiet: false,
+        }));
     }
 
     out
@@ -1847,9 +1853,9 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(308, cfg, ops)));
     }
 
-    // 4. ci-57fc4c23 (`madsim_gc_forks_and_cleanup`): shredding an open cell halts it on the live
-    //    daemon with `EACCES`, and a fresh shadow daemon opening it also returns `EACCES`;
-    //    `Shadow::compared` must recognize that both agree on the shredded head.
+    // 4. ci-57fc4c23 (`madsim_gc_forks_and_cleanup`): exact decoded schedule that shredded an
+    //    open cell (halting it into `held.failed` with `EACCES`), followed by end-of-schedule
+    //    reopen equivalence where the fresh shadow daemon also returns `EACCES`.
     {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.host_count = 2;
@@ -1858,6 +1864,7 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
         cfg.compress_segments = false;
         cfg.defer_warm = true;
         cfg.inline_cleanup = false;
+        cfg.initial_storage = Some(INITIAL_STORAGE_VERSIONS[0]);
         cfg.buggify = true;
         cfg.initial_bucket_faults = BucketFaultLevel::Heavy;
         cfg.nvme_latency = true;
@@ -1889,9 +1896,14 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
                 short_upload_interval: false,
             },
             Op::ShredCell { cell_idx: 0 },
-            Op::CheckReopenEquivalence { host: 1 },
         ];
-        out.push(tape::encode_schedule(&base_schedule(4_261_412_911, cfg, ops)));
+        out.push(tape::encode_schedule(&Schedule {
+            madsim_seed: 4_261_412_911,
+            buggify_salt: 0x1dff,
+            config: cfg,
+            ops,
+            verify_gc_quiet: false,
+        }));
     }
 
     out

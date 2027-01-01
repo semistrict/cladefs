@@ -1026,8 +1026,8 @@ impl Shard {
                 }
             }
             if !fits {
-                if let Some((parts, kept_parts)) = replaced {
-                    kept.restore_object(key, parts, kept_parts);
+                if let Some(saved) = replaced {
+                    kept.restore_object(key, saved);
                 } else {
                     kept.removing.remove(key);
                 }
@@ -1077,8 +1077,8 @@ impl Shard {
             }
             Err(err) => {
                 kept.give(len);
-                if let Some((parts, kept_parts)) = replaced {
-                    kept.restore_object(key, parts, kept_parts);
+                if let Some(saved) = replaced {
+                    kept.restore_object(key, saved);
                 } else if prune_failed {
                     drop(kept);
                     self.queue_pending_forget(key);
@@ -1129,6 +1129,7 @@ impl Shard {
             shard: &'a Shard,
             queue: std::collections::VecDeque<Evicted>,
             current: Option<Evicted>,
+            punch_started: &'a AtomicBool,
         }
         impl Drop for EvictGuard<'_> {
             fn drop(&mut self) {
@@ -1142,10 +1143,17 @@ impl Shard {
                     if let Some(current) = self.current.take() {
                         match current {
                             Evicted::Punch { key, part, .. } => {
-                                // `self.files.punch` was already in flight and may have punched
-                                // the hole on disk before cancellation: never resurrect it into
-                                // `object.kept` via `restore_punched`.
-                                if let Some(gone) = kept.cancel_punch(&key, part) {
+                                // Only treat `current` as potentially punched once `Files::punch`
+                                // acquired the per-key lock, opened the file, and reached
+                                // `punch_hole`; cancellations while waiting on the lock or `open`
+                                // leave the file untouched so `restore_punched` keeps accounting
+                                // accurate without leaking hidden disk blocks.
+                                let gone = if self.punch_started.load(Ordering::Acquire) {
+                                    kept.cancel_punch(&key, part)
+                                } else {
+                                    kept.restore_punched(&key, part)
+                                };
+                                if let Some(gone) = gone {
                                     pending.push_back(gone);
                                 }
                             }
@@ -1183,17 +1191,20 @@ impl Shard {
             done => done,
         };
         let mut done = Ok(());
+        let punch_started = AtomicBool::new(false);
         let mut guard = EvictGuard {
             shard: self,
             queue: std::collections::VecDeque::from(evicted),
             current: None,
+            punch_started: &punch_started,
         };
         while let Some(next) = guard.queue.pop_front() {
             guard.current = Some(next);
             match guard.current.as_ref().unwrap() {
                 Evicted::Punch { key, part, place } => {
                     let (key, part, place) = (key.clone(), *part, place.clone());
-                    let res = present(self.files.punch(&key, place).await);
+                    punch_started.store(false, Ordering::Release);
+                    let res = present(self.files.punch(&key, place, &punch_started).await);
                     guard.current = None;
                     match res {
                         Ok(()) => {
@@ -1260,12 +1271,12 @@ impl Shard {
                             };
                             self.health.on_io_error(&self.files.dir, &err);
                             done = done.and(Err(err));
-                            if let Some((epoch, parts, kept_parts)) = rollback {
+                            if let Some((epoch, saved)) = rollback {
                                 let mut kept = self.kept.lock().unwrap();
                                 kept.evicting.remove(&key);
                                 let was_superseded = kept.superseded.remove(&key);
                                 if kept.epoch == epoch && !was_superseded {
-                                    kept.restore_object(&key, parts, kept_parts);
+                                    kept.restore_object(&key, saved);
                                 } else {
                                     // Invalidated or superseded while eviction was in flight: do
                                     // not resurrect the stale entry; leave it `removing` and retry
@@ -1365,11 +1376,12 @@ mod tests {
         layout::Segment { data, footer }.encode(crate::testing::encrypting(layout::test_cell(1)))
     }
 
-    /// Regression test for `ci-57fc4c23` / `ci-cbda1dc1` (State B: cancelled while in-flight
-    /// awaiting the file I/O lock): `EvictGuard::drop` must not resurrect the in-flight `current`
-    /// punch into `object.kept`, while an unstarted queued punch for part 1 is restored cleanly.
+    /// Regression test for review `rev_ZhC-BusgS8CDwMpd` finding #1: dropping `Shard::evict`
+    /// while `Files::punch` is still waiting on the per-key I/O lock (before `punch_hole` has
+    /// started) must restore BOTH the waiting `current` part and any queued parts so allocated
+    /// disk blocks are never left uncharged in `kept.bytes` or `HostDisk::cache`.
     #[test]
-    fn cancelled_evict_mid_punch_does_not_resurrect_part() {
+    fn cancelled_evict_before_punch_restores_part_and_bytes() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -1389,7 +1401,8 @@ mod tests {
             };
 
             // Hold the per-key read lock so `evict` sets `guard.current = Some(Punch(0))` and
-            // suspends inside `Files::punch` before punching part 0; dropping `fut` cancels it.
+            // suspends waiting on `io_lock.write().await` before `punch_hole` starts; dropping
+            // `fut` must restore part 0 (and queued part 1) without leaking its byte charge.
             let io_read = shard.files.io_lock(KEY).read().await;
             let mut fut = Box::pin(shard.evict(evicted));
             let waker = Waker::noop();
@@ -1399,15 +1412,23 @@ mod tests {
             drop(io_read);
 
             assert!(
-                !shard.holds_readable_part(KEY, 0),
-                "in-flight cancelled punch for part 0 must not be resurrected into object.kept"
+                shard.holds_readable_part(KEY, 0),
+                "pre-I/O lock-wait cancellation must restore untouched part 0 into object.kept"
             );
             assert!(
                 shard.holds_readable_part(KEY, 1),
                 "queued unstarted punch for part 1 must be restored cleanly"
             );
             assert!(shard.kept.lock().unwrap().objects[KEY].busy.is_empty());
-            assert_eq!(cache.bytes(), before_bytes - part0_len);
+            assert_eq!(cache.bytes(), before_bytes);
+
+            // Repeating `set_limit` with the tight limit must still see the charged bytes and
+            // reclaim part 0 rather than thinking the cache already fits.
+            let tight = before_bytes - part0_len;
+            cache.set_limit(tight).await.unwrap();
+            assert!(!shard.holds_readable_part(KEY, 0));
+            assert!(shard.holds_readable_part(KEY, 1));
+            assert_eq!(cache.bytes(), tight);
         });
     }
 }

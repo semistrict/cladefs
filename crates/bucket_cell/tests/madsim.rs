@@ -425,3 +425,71 @@ async fn cancelled_evict_after_punch_matches_fresh_cache() {
         "fresh cache must agree on cached bytes after mid-punch cancel"
     );
 }
+
+/// Regression test for review `rev_ZhC-BusgS8CDwMpd` finding #2: if an in-flight punch is
+/// cancelled after `punch_started` was set (recording `object.left`) and a subsequent whole-object
+/// eviction unlink fails and rolls back via `restore_object`, the `object.left` marker must be
+/// preserved rather than discarded by `take_idle_object`.
+#[madsim::test]
+async fn failed_whole_object_eviction_preserves_cancelled_punch_left_marker() {
+    use bucket_cell::cache::Cache;
+    use bucket_cell::layout;
+    use extent_device::ExtentId;
+    use std::path::PathBuf;
+
+    const KEY: &str = "tenants/0000000000001/cells/0000000000001/\
+                       e/0000000000001/seg/0000000000001";
+
+    let dir = PathBuf::from("/rollback-left-marker-test");
+    host_fs::aio::create_dir_all(&dir).await.unwrap();
+    let host = bucket_cell::Host::new();
+    let budget = 8 * extent_frame::PART;
+
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let data: Vec<u8> = (0..(2 * extent_frame::PART) as usize)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let contents = layout::Contents {
+        extents: vec![(ExtentId::new(1, 1), 0, data.len() as u64)],
+        ..layout::Contents::default()
+    };
+    let footer = layout::Chain::new(layout::test_cell(1), 1, 0, 0).close(contents);
+    let framed = layout::Segment { data, footer }
+        .encode(bucket_cell::testing::encrypting(layout::test_cell(1)));
+
+    let cache = Cache::open_on(&host, &dir, budget).await.unwrap();
+    assert!(cache.keep_framed_object(KEY, &framed).await.unwrap());
+
+    // Cancel `set_limit` after `punch_hole` enters `run_blocking_async` so `cancel_punch` records
+    // `left = {0}` on the surviving object.
+    host_fs::faults::set_latency(host_fs::faults::Latency {
+        write_us: (20_000, 20_000),
+        ..host_fs::faults::Latency::NONE
+    });
+    let tight = extent_frame::PART + 64 * 1024;
+    let timed_out = madsim::time::timeout(Duration::from_millis(5), cache.set_limit(tight)).await;
+    host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+    assert!(timed_out.is_err(), "set_limit must be cancelled mid-punch by timeout");
+    assert!(
+        cache.holdings().left.contains(&(0, KEY.to_owned(), 0)),
+        "cancelled in-flight punch must record part 0 in Holdings::left"
+    );
+
+    // Now force whole-object eviction (`set_limit(0)`) to fail with an I/O error before unlink so
+    // `Evicted::Remove` rolls back through `take_idle_object` -> `restore_object`.
+    host_fs::faults::set(host_fs::faults::Odds { fail: 1.0, reads: 0.0 });
+    let err = cache.set_limit(0).await;
+    host_fs::faults::set(host_fs::faults::Odds::NONE);
+    assert!(err.is_err(), "injected remove fault must force whole-object rollback");
+
+    let after = cache.holdings();
+    assert!(
+        after.left.contains(&(0, KEY.to_owned(), 0)),
+        "whole-object rollback must preserve object.left marker: {after:?}"
+    );
+}

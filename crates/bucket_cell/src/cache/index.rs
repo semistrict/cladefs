@@ -100,16 +100,26 @@ impl Object {
     }
 }
 
+/// Idle object metadata saved across a fallible whole-object eviction unlink or replacing
+/// adoption rename so rollback preserves both kept parts and any MadSim `left` markers.
+#[derive(Debug)]
+pub(super) struct SavedObject {
+    pub(super) parts: Parts,
+    pub(super) kept: Vec<u64>,
+    #[cfg(madsim)]
+    pub(super) left: std::collections::BTreeSet<u64>,
+}
+
 /// What evicting a part leaves to do with its object's file, outside the cache's lock.
 #[derive(Debug)]
 pub(super) enum Evicted {
     /// Punch the part's hole: where it is in the file.
     Punch { key: String, part: u64, place: Range<u64> },
-    /// Remove the file of the object, whose last part it was. `rollback` is `Some((epoch, parts,
-    /// kept))` when evicting a valid object for space, so if `remove_file` fails with `EIO` the
+    /// Remove the file of the object, whose last part it was. `rollback` is `Some((epoch,
+    /// saved))` when evicting a valid object for space, so if `remove_file` fails with `EIO` the
     /// object is restored to the index only if `Index::epoch` has not advanced due to a
     /// cold-recovery invalidation (board 15049, review 353 #2077).
-    Remove { key: String, rollback: Option<(u64, Parts, Vec<u64>)> },
+    Remove { key: String, rollback: Option<(u64, SavedObject)> },
 }
 
 impl Index {
@@ -246,21 +256,18 @@ impl Index {
     }
 
     /// Drops a whole, idle, valid object at `key` for space reclamation, keeping its `(epoch,
-    /// Parts, kept)` on the returned [`Evicted::Remove`] so a failed unlink restores it only if
+    /// SavedObject)` on the returned [`Evicted::Remove`] so a failed unlink restores it only if
     /// the shard was not invalidated meanwhile (board 15049, review 353 #2077).
     pub(super) fn evict_object(&mut self, key: &str) -> Option<Evicted> {
-        let (parts, kept_parts) = self.take_idle_object(key)?;
+        let saved = self.take_idle_object(key)?;
         self.evicting.insert(key.to_owned());
-        Some(Evicted::Remove {
-            key: key.to_owned(),
-            rollback: Some((self.epoch, parts, kept_parts)),
-        })
+        Some(Evicted::Remove { key: key.to_owned(), rollback: Some((self.epoch, saved)) })
     }
 
     /// Removes an idle object at `key` from `objects` and `by_use`, subtracts its bytes, marks it
-    /// `removing`, and returns its `(Parts, kept_parts)` in original LRU order so callers can
-    /// restore it deterministically on failure.
-    pub(super) fn take_idle_object(&mut self, key: &str) -> Option<(Parts, Vec<u64>)> {
+    /// `removing`, and returns its [`SavedObject`] (parts, kept parts in original LRU order, and
+    /// any MadSim `left` markers) so callers can restore it deterministically on failure.
+    pub(super) fn take_idle_object(&mut self, key: &str) -> Option<SavedObject> {
         let object = self.objects.remove(key)?;
         debug_assert!(object.busy.is_empty(), "evicting busy object {key}");
         let mut kept_parts: Vec<(u64, u64)> = Vec::with_capacity(object.kept.len());
@@ -273,24 +280,36 @@ impl Index {
         kept_parts.sort_unstable_by_key(|&(_, used)| used);
         self.give(gone);
         self.removing.insert(key.to_owned());
-        Some((object.parts, kept_parts.into_iter().map(|(part, _)| part).collect()))
+        Some(SavedObject {
+            parts: object.parts,
+            kept: kept_parts.into_iter().map(|(part, _)| part).collect(),
+            #[cfg(madsim)]
+            left: object.left,
+        })
     }
 
     /// Restores a valid object at `key` whose eviction unlink or replacing rename failed, so memory
     /// stays consistent with the file still on disk (board 15049).
-    pub(super) fn restore_object(&mut self, key: &str, parts: Parts, kept_parts: Vec<u64>) {
+    pub(super) fn restore_object(&mut self, key: &str, saved: SavedObject) {
         self.removing.remove(key);
-        let object = Object::idle(parts);
-        let bytes: u64 = kept_parts.iter().map(|&part| object.len(part)).sum();
+        let object = Object {
+            parts: saved.parts,
+            kept: HashMap::new(),
+            busy: HashMap::new(),
+            forgotten: false,
+            #[cfg(madsim)]
+            left: saved.left,
+        };
+        let bytes: u64 = saved.kept.iter().map(|&part| object.len(part)).sum();
         self.objects.insert(key.to_owned(), object);
         self.take(bytes);
         // Non-tail parts first, then TAIL, so `used < object.kept[&TAIL]` holds.
-        for &part in &kept_parts {
+        for &part in &saved.kept {
             if part != TAIL {
                 self.keep(key, part);
             }
         }
-        if kept_parts.contains(&TAIL) {
+        if saved.kept.contains(&TAIL) {
             self.keep(key, TAIL);
         }
     }
