@@ -195,11 +195,6 @@ TOML
 zone = "${CLADEFSD_ZONE}"
 TOML
     fi
-    if [ -n "${CLADEFSD_WAL_RECOVERY_LIMIT:-}" ]; then
-        cat >> /tmp/cladefsd.toml <<TOML
-wal_recovery_limit = "${CLADEFSD_WAL_RECOVERY_LIMIT}"
-TOML
-    fi
     export CLADEFS_CONFIG="/tmp/cladefsd.toml"
     if [ -n "${CLADEFSD_NOFILE:-}" ]; then
         (ulimit -n "$CLADEFSD_NOFILE" && exec cladefsd --config /tmp/cladefsd.toml) >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &

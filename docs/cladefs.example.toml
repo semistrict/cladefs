@@ -141,10 +141,6 @@ tls_dir = "/etc/cladefs/peer-tls"
 # unauthenticated. Set alike on every host sharing the bucket.
 # insecure_disable_mtls = true
 migration_idle_secs = 300
-# Optional per-cell ceiling on un-uploaded Peer WAL backlog held by a backup peer
-# (capped by the bucket's storage-version limit: 1GiB from storage 14 on).
-# Set alike on every host sharing the bucket.
-# wal_recovery_limit = "1GiB"
 
 [telemetry]
 metrics = "127.0.0.1:9184"

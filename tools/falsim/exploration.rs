@@ -1366,8 +1366,9 @@ fn writer_mark(body: &str) -> Option<u64> {
 /// Requires the two Peer WAL goals that no other suite's workload reaches:
 /// 1. `peer_wal.recovery_with_own_extents`: a 4 MiB own extent is acknowledged by the backup peer,
 ///    the writer is killed and its disk wiped, and the peer's host takes the cell over.
-/// 2. `peer_wal.sent_after_waiting_for_room`: commits pass a 6 MiB `[peers].wal_recovery_limit`
-///    while earlier segments upload, so that one waits for room and then goes to the peer.
+/// 2. `peer_wal.sent_after_waiting_for_room`: commits pass a recovery limit of 6 MiB, which a
+///    daemon built for Falsim alone can be given, while earlier segments upload, so that one waits
+///    for room and then goes to the peer.
 ///
 /// Every acknowledged commit is read back after each. The faults stop early enough for that and the
 /// audit to end within the branch's own limit, which would pass a cell that never opens for a slow
@@ -1376,7 +1377,7 @@ fn writer_mark(body: &str) -> Option<u64> {
     Cluster::standard("peer_wal_reachability")
         .host_disk_mib(512)
         .bucket_disk_mib(768)
-        .host_env(&["CLADEFSD_WAL_RECOVERY_LIMIT=6MiB"])
+        .host_env(&["CLADEFSD_FALSIM_WAL_RECOVERY_LIMIT=6291456"])
         .virtual_ms(200_000)
         .check_coverage(|c| check(
             c,
