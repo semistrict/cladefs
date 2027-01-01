@@ -20,16 +20,19 @@ use spec_models::peer_wal_trace::{
 use spec_models::trace::{AttemptFailure, TraceCoverage, TraceMismatch, TraceReport};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TRACE_COLLECTOR_PORT: u16 = 9199;
 pub const TRACE_COLLECTOR_ADDR: &str = "10.0.0.10:9199";
+const MAX_COLLECTOR_CONNS: usize = 64;
+const MAX_COLLECTOR_EVENTS: usize = 100_000;
+const MAX_ENVELOPE_LINE_BYTES: usize = 65_536;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum RawWalId {
     Boot(u64),
     LegacyUuid([u8; 16]),
@@ -207,10 +210,11 @@ pub enum RawPeerWalEventKind {
 
 #[derive(Clone, Debug)]
 struct RawEnvelope {
+    proc_id: u64,
     ts_ns: u64,
     seq: u64,
+    dropped: u64,
     arrival: u64,
-    conn_id: u64,
     event: RawPeerWalEvent,
 }
 
@@ -417,10 +421,12 @@ fn parse_event_kind(v: &Value) -> Result<RawPeerWalEventKind> {
     })
 }
 
-fn parse_envelope(line: &str, arrival: u64, conn_id: u64) -> Result<RawEnvelope> {
+fn parse_envelope(line: &str, arrival: u64) -> Result<RawEnvelope> {
     let val: Value = serde_json::from_str(line.trim())?;
+    let proc_id = req_u64(&val, "proc_id")?;
     let ts_ns = req_u64(&val, "ts_ns")?;
     let seq = req_u64(&val, "seq")?;
+    let dropped = req_u64(&val, "dropped")?;
     let ev = val.get("event").context("envelope missing event")?;
     let cell = match ev.get("cell") {
         None | Some(Value::Null) => None,
@@ -428,7 +434,14 @@ fn parse_envelope(line: &str, arrival: u64, conn_id: u64) -> Result<RawEnvelope>
     };
     let host = req_u64(ev, "host")?;
     let kind = parse_event_kind(ev.get("kind").context("event missing kind")?)?;
-    Ok(RawEnvelope { ts_ns, seq, arrival, conn_id, event: RawPeerWalEvent { cell, host, kind } })
+    Ok(RawEnvelope {
+        proc_id,
+        ts_ns,
+        seq,
+        dropped,
+        arrival,
+        event: RawPeerWalEvent { cell, host, kind },
+    })
 }
 
 fn now_wall_ns() -> u64 {
@@ -438,11 +451,38 @@ fn now_wall_ns() -> u64 {
         .unwrap_or(0)
 }
 
+struct CollectorShared {
+    events: Mutex<Vec<RawEnvelope>>,
+    arrival_seq: AtomicU64,
+    parse_errors: AtomicU64,
+    first_parse_error: Mutex<Option<String>>,
+    overflowed: AtomicBool,
+    active_conns: AtomicUsize,
+    stop: AtomicBool,
+}
+
+impl CollectorShared {
+    fn note_parse_error(&self, msg: String) {
+        let mut first =
+            self.first_parse_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first.is_none() {
+            *first = Some(msg);
+        }
+        drop(first);
+        self.parse_errors.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct ConnGuard(Arc<CollectorShared>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// TCP trace collector running inside the `driver` VM on `0.0.0.0:9199`.
 pub struct PeerWalTraceCollector {
-    events: Arc<Mutex<Vec<RawEnvelope>>>,
-    arrival_seq: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<CollectorShared>,
 }
 
 impl PeerWalTraceCollector {
@@ -451,22 +491,30 @@ impl PeerWalTraceCollector {
             format!("binding Peer WAL trace collector on {TRACE_COLLECTOR_PORT}")
         })?;
         listener.set_nonblocking(true)?;
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let arrival_seq = Arc::new(AtomicU64::new(1));
-        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(CollectorShared {
+            events: Mutex::new(Vec::new()),
+            arrival_seq: AtomicU64::new(1),
+            parse_errors: AtomicU64::new(0),
+            first_parse_error: Mutex::new(None),
+            overflowed: AtomicBool::new(false),
+            active_conns: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
 
-        let events_bg = Arc::clone(&events);
-        let arrival_bg = Arc::clone(&arrival_seq);
-        let stop_bg = Arc::clone(&stop);
-        let next_conn_id = Arc::new(AtomicU64::new(1));
+        let bg = Arc::clone(&shared);
         std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::Acquire) {
+            while !bg.stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let evs = Arc::clone(&events_bg);
-                        let arr = Arc::clone(&arrival_bg);
-                        let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
-                        std::thread::spawn(move || handle_trace_conn(stream, evs, arr, cid));
+                        let prev = bg.active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_COLLECTOR_CONNS {
+                            bg.active_conns.fetch_sub(1, Ordering::AcqRel);
+                            bg.overflowed.store(true, Ordering::Release);
+                            drop(stream);
+                            continue;
+                        }
+                        let conn_shared = Arc::clone(&bg);
+                        std::thread::spawn(move || handle_trace_conn(stream, conn_shared));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -476,43 +524,49 @@ impl PeerWalTraceCollector {
             }
         });
 
-        Ok(Self { events, arrival_seq, stop })
+        Ok(Self { shared })
     }
 
     pub fn mark(&self) -> usize {
-        self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+        self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
     pub fn record_host_boot(&self, host: u8, boot_id: u64) {
         if boot_id == 0 {
             return;
         }
-        let arrival = self.arrival_seq.fetch_add(1, Ordering::Relaxed);
+        let arrival = self.shared.arrival_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard =
+            self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_ts = guard.iter().map(|e| e.ts_ns).max().unwrap_or(0);
         let env = RawEnvelope {
-            ts_ns: 0,
-            seq: 0,
+            proc_id: 0,
+            ts_ns: now_wall_ns().max(max_ts.saturating_add(1)),
+            seq: u64::MAX,
+            dropped: 0,
             arrival,
-            conn_id: 0,
             event: RawPeerWalEvent {
                 cell: None,
                 host: u64::from(host),
                 kind: RawPeerWalEventKind::RegisterHost { incarnation: RawWalId::Boot(boot_id) },
             },
         };
-        self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(env);
+        guard.push(env);
     }
 
     pub fn record_crash_host(&self, host: u8) {
         // Let any in-flight TCP trace packets from the dying host arrive before stamping CrashHost.
         std::thread::sleep(Duration::from_millis(30));
-        let arrival = self.arrival_seq.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let arrival = self.shared.arrival_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard =
+            self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let max_ts = guard.iter().map(|e| e.ts_ns).max().unwrap_or(0);
         let env = RawEnvelope {
+            proc_id: 0,
             ts_ns: now_wall_ns().max(max_ts.saturating_add(1)),
             seq: u64::MAX,
+            dropped: 0,
             arrival,
-            conn_id: 0,
             event: RawPeerWalEvent {
                 cell: None,
                 host: u64::from(host),
@@ -526,13 +580,30 @@ impl PeerWalTraceCollector {
         &self,
         start_idx: usize,
         seed_boots: &[(u8, u64)],
-    ) -> Vec<RawPeerWalEvent> {
+    ) -> Result<Vec<RawPeerWalEvent>> {
         std::thread::sleep(Duration::from_millis(35));
+        let parse_errs = self.shared.parse_errors.load(Ordering::Acquire);
+        if parse_errs > 0 {
+            let sample = self
+                .shared
+                .first_parse_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default();
+            bail!("Peer WAL trace collector observed {parse_errs} parse/frame error(s): {sample}");
+        }
+        ensure!(
+            !self.shared.overflowed.load(Ordering::Acquire),
+            "Peer WAL trace collector overflowed (event or connection limit exceeded)"
+        );
         let slice: Vec<RawEnvelope> = {
-            let guard = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard =
+                self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.get(start_idx..).unwrap_or(&[]).to_vec()
         };
-        let ordered = causal_sort_envelopes(slice);
+        check_envelope_completeness(&slice)?;
+        let ordered = causal_sort_envelopes(slice)?;
         let mut out = Vec::with_capacity(seed_boots.len() + ordered.len());
         for &(host, boot_id) in seed_boots {
             if boot_id != 0 {
@@ -546,7 +617,7 @@ impl PeerWalTraceCollector {
             }
         }
         out.extend(ordered.into_iter().map(|e| e.event));
-        out
+        Ok(out)
     }
 
     pub fn wait_for<F>(&self, start_idx: usize, timeout: Duration, pred: F) -> bool
@@ -556,7 +627,8 @@ impl PeerWalTraceCollector {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             {
-                let guard = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let guard =
+                    self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if guard.get(start_idx..).unwrap_or(&[]).iter().any(|e| pred(&e.event)) {
                     return true;
                 }
@@ -569,34 +641,74 @@ impl PeerWalTraceCollector {
 
 impl Drop for PeerWalTraceCollector {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::Release);
     }
 }
 
-fn handle_trace_conn(
-    stream: TcpStream,
-    events: Arc<Mutex<Vec<RawEnvelope>>>,
-    arrival_seq: Arc<AtomicU64>,
-    conn_id: u64,
-) {
-    // Non-zero timeout keeps reader threads bounded if a guest VM crashes mid-connection.
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let arrival = arrival_seq.fetch_add(1, Ordering::Relaxed);
-                if let Ok(env) = parse_envelope(&line, arrival, conn_id) {
-                    events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(env);
+fn handle_trace_conn(mut stream: TcpStream, shared: Arc<CollectorShared>) {
+    let _guard = ConnGuard(Arc::clone(&shared));
+    // Short read timeout so reader threads check `stop` promptly and never leak on shutdown.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut pending: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut idle_ticks = 0u32;
+    while !shared.stop.load(Ordering::Acquire) {
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    shared.note_parse_error(format!(
+                        "truncated trailing frame ({} bytes without newline)",
+                        pending.len()
+                    ));
+                }
+                break;
+            }
+            Ok(n) => {
+                idle_ticks = 0;
+                pending.extend_from_slice(&chunk[..n]);
+                while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                    let frame: Vec<u8> = pending.drain(..=nl).collect();
+                    let line = match std::str::from_utf8(&frame) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            shared.note_parse_error(format!("non-UTF-8 trace frame: {err}"));
+                            continue;
+                        }
+                    };
+                    let arrival = shared.arrival_seq.fetch_add(1, Ordering::Relaxed);
+                    match parse_envelope(line, arrival) {
+                        Ok(env) => {
+                            let mut guard = shared
+                                .events
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.len() >= MAX_COLLECTOR_EVENTS {
+                                shared.overflowed.store(true, Ordering::Release);
+                            } else {
+                                guard.push(env);
+                            }
+                        }
+                        Err(err) => {
+                            shared.note_parse_error(format!("parse_envelope failed: {err}"));
+                        }
+                    }
+                }
+                if pending.len() > MAX_ENVELOPE_LINE_BYTES {
+                    shared.note_parse_error(format!(
+                        "trace frame exceeded {MAX_ENVELOPE_LINE_BYTES} bytes"
+                    ));
+                    break;
                 }
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                idle_ticks = idle_ticks.saturating_add(1);
+                // Bound stalled connections (~120s idle) while keeping active daemon streams alive.
+                if idle_ticks > 480 {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
@@ -604,13 +716,45 @@ fn handle_trace_conn(
     }
 }
 
-/// Orders envelopes collected from independent guest VMs by per-process FIFO sequence plus strict
-/// cross-VM message-passing happens-before causality, breaking concurrent ties by `(ts_ns, seq,
-/// arrival)`. Never adds, drops, or modifies events or post-states.
-fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
+/// Verifies that no daemon dropped events and that every process's `seq` numbers are strictly
+/// contiguous with no gaps or duplicates.
+fn check_envelope_completeness(slice: &[RawEnvelope]) -> Result<()> {
+    let mut seqs_by_proc: HashMap<u64, Vec<u64>> = HashMap::new();
+    for env in slice {
+        if env.dropped > 0 {
+            bail!(
+                "Peer WAL trace sender proc_id={} reported {} dropped event(s) at seq={}",
+                env.proc_id,
+                env.dropped,
+                env.seq
+            );
+        }
+        if env.proc_id > 0 {
+            seqs_by_proc.entry(env.proc_id).or_default().push(env.seq);
+        }
+    }
+    for (proc_id, mut seqs) in seqs_by_proc {
+        seqs.sort_unstable();
+        for pair in seqs.windows(2) {
+            if pair[0] == pair[1] {
+                bail!("Peer WAL trace duplicate seq={} for proc_id={proc_id}", pair[0]);
+            }
+            if pair[0].saturating_add(1) != pair[1] {
+                bail!("Peer WAL trace seq gap for proc_id={proc_id}: {} -> {}", pair[0], pair[1]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Orders envelopes collected from independent guest VMs by per-process FIFO sequence (`proc_id`)
+/// plus strictly physical cross-VM send->receive causality, breaking concurrent ties by
+/// `(ts_ns, seq, arrival)`. Never reorders protocol safety checks (`PeerAppend` vs `AckViaPeer`,
+/// `FenceAndRead` vs `FinishRecovery`, or `DropReplica`), and fails hard on any cycle.
+fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
     let n = slice.len();
     if n <= 1 {
-        return slice;
+        return Ok(slice);
     }
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg: Vec<usize> = vec![0; n];
@@ -621,23 +765,29 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
         }
     };
 
-    // 1. Exact per-process FIFO order along each TCP connection.
-    let mut by_conn: HashMap<u64, Vec<usize>> = HashMap::new();
+    // 1. Exact per-process FIFO order across reconnects, keyed by `proc_id`.
+    let mut by_proc: HashMap<u64, Vec<usize>> = HashMap::new();
     for (idx, env) in slice.iter().enumerate() {
-        if env.conn_id > 0 {
-            by_conn.entry(env.conn_id).or_default().push(idx);
+        if env.proc_id > 0 {
+            by_proc.entry(env.proc_id).or_default().push(idx);
         }
     }
-    for mut idxs in by_conn.into_values() {
+    for mut idxs in by_proc.into_values() {
         idxs.sort_by_key(|&i| (slice[i].seq, slice[i].arrival));
         for pair in idxs.windows(2) {
             add_edge(pair[0], pair[1]);
         }
     }
 
-    // 2. Synchronous driver-issued CrashHost happens after all events already delivered before it.
+    // 2. Synchronous driver-stamped CrashHost and post-restart RegisterHost happen after all
+    //    events already delivered before the driver recorded them.
     for (c_idx, env) in slice.iter().enumerate() {
-        if matches!(env.event.kind, RawPeerWalEventKind::CrashHost { .. }) {
+        if env.proc_id == 0
+            && matches!(
+                env.event.kind,
+                RawPeerWalEventKind::CrashHost { .. } | RawPeerWalEventKind::RegisterHost { .. }
+            )
+        {
             for (u_idx, prev) in slice.iter().enumerate() {
                 if prev.arrival < env.arrival {
                     add_edge(u_idx, c_idx);
@@ -646,7 +796,9 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
         }
     }
 
-    // 3. Cross-VM RPC happens-before (send -> receive on distinct guest clocks).
+    // 3. Strictly physical cross-VM RPC happens-before edges (never ordering protocol safety
+    //    properties such as PeerAppend -> AckViaPeer, FenceAndRead -> FinishRecovery, or
+    //    DropReplica).
     for (u, eu) in slice.iter().enumerate() {
         for (v, ev) in slice.iter().enumerate() {
             if u == v {
@@ -654,15 +806,10 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
             }
             let same_cell = eu.event.cell.is_some() && eu.event.cell == ev.event.cell;
             let causal = match (&eu.event.kind, &ev.event.kind) {
-                // Writer commits locally before sending PeerWalAppend(seq) to backup.
+                // Writer constructs ReplicaRecord bytes at LocalCommit(seq) before sending Append.
                 (
                     RawPeerWalEventKind::LocalCommit { writer_epoch: e1, seq: s1, .. },
                     RawPeerWalEventKind::PeerAppend { writer_epoch: e2, seq: s2, .. },
-                ) => same_cell && e1 == e2 && s1 == s2,
-                // Backup appends seq before writer receives PeerWalAck(seq).
-                (
-                    RawPeerWalEventKind::PeerAppend { writer_epoch: e1, seq: s1, .. },
-                    RawPeerWalEventKind::AckViaPeer { writer_epoch: e2, seq: s2, .. },
                 ) => same_cell && e1 == e2 && s1 == s2,
                 // Writer opens stream / starts attach before backup appends for that epoch.
                 (
@@ -674,26 +821,21 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
                     RawPeerWalEventKind::StartHandoff { writer_epoch: e1, new_peer, .. },
                     RawPeerWalEventKind::PeerAppend { backup_inc, writer_epoch: e2, .. },
                 ) => same_cell && e1 == e2 && new_peer.incarnation == *backup_inc,
-                // Backup enters drain before writer starts handoff off that backup.
+                // Backup enters drain before sending DrainRequested that initiates StartHandoff.
                 (
                     RawPeerWalEventKind::StartBackupDrain { backup_inc, .. },
                     RawPeerWalEventKind::StartHandoff { old_peer, .. },
                 ) => old_peer.incarnation == *backup_inc,
-                // Taker takes head at epoch e before calling FenceAndRead(e) on backup.
+                // Taker mints head_epoch before calling FenceAndRead(new_epoch = head_epoch).
                 (
                     RawPeerWalEventKind::Take { head_epoch: e1, .. },
                     RawPeerWalEventKind::FenceAndRead { writer_epoch: e2, .. },
                 ) => same_cell && e1 == e2,
-                // Backup completes FenceAndRead(e) before taker finishes recovery at epoch e.
-                (
-                    RawPeerWalEventKind::FenceAndRead { writer_epoch: e1, .. },
-                    RawPeerWalEventKind::FinishRecovery { writer_epoch: e2, .. },
-                ) => same_cell && e1 == e2,
-                // Operator declares peer lost synchronously before forced Take.
+                // Driver synchronously completed declare-wal-lost before calling forced Take.
                 (
                     RawPeerWalEventKind::DeclarePeerLoss { .. },
                     RawPeerWalEventKind::Take { forced_lost: true, .. },
-                ) => true,
+                ) => eu.arrival < ev.arrival,
                 _ => false,
             };
             if causal {
@@ -723,13 +865,26 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
         }
     }
     if order.len() < n {
-        let mut rest: Vec<usize> = (0..n).filter(|&i| !seen[i]).collect();
-        rest.sort_by_key(|&i| (slice[i].ts_ns, slice[i].seq, slice[i].arrival));
-        order.extend(rest);
+        let cyclic: Vec<String> = (0..n)
+            .filter(|&i| !seen[i])
+            .take(8)
+            .map(|i| {
+                format!(
+                    "#{i}(proc={},seq={},kind={:?})",
+                    slice[i].proc_id, slice[i].seq, slice[i].event.kind
+                )
+            })
+            .collect();
+        bail!(
+            "Peer WAL trace causal cycle detected ({}/{} envelopes unorderable): {}",
+            n - order.len(),
+            n,
+            cyclic.join(", ")
+        );
     }
 
     let mut slots: Vec<Option<RawEnvelope>> = slice.into_iter().map(Some).collect();
-    order.into_iter().filter_map(|i| slots[i].take()).collect()
+    Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
 }
 
 /// Normalizes a raw real-VM Peer WAL trace for `cell` into `PeerWalTraceEvent`s (exact counterpart
@@ -1220,8 +1375,20 @@ pub fn check_preserve_on_take_trace(trace: &[PeerWalTraceEvent]) -> PreserveOnTa
     match validate_peer_wal_trace(ModelRules::ALL, trace) {
         Ok(report) => PreserveOnTakeVerdict::IntactValid(report),
         Err(intact_err) => {
+            let take_host = match trace.get(intact_err.failed_at) {
+                Some(PeerWalTraceEvent::Take {
+                    host, head_peer: None, forced_lost: false, ..
+                }) => *host,
+                _ => return PreserveOnTakeVerdict::OtherMismatch(format!("{intact_err}")),
+            };
             let missing_head_peer = intact_err.failures.iter().any(|f| {
-                matches!(f, AttemptFailure::PostStateMismatch { reason, .. } if reason.contains("head_peer"))
+                matches!(
+                    f,
+                    AttemptFailure::PostStateMismatch { action: Action::Take { h, .. }, reason }
+                        if *h == take_host
+                            && reason.contains("Take head_peer: model=Some(")
+                            && reason.contains("impl=None")
+                )
             });
             if !missing_head_peer {
                 return PreserveOnTakeVerdict::OtherMismatch(format!("{intact_err}"));
@@ -1229,12 +1396,16 @@ pub fn check_preserve_on_take_trace(trace: &[PeerWalTraceEvent]) -> PreserveOnTa
             let mutated_rules = ModelRules { preserve_peer_on_take: false, ..ModelRules::ALL };
             match validate_peer_wal_trace(mutated_rules, trace) {
                 Err(defect_err)
-                    if defect_err.failures.iter().any(|f| {
-                        matches!(
-                            f,
-                            AttemptFailure::InvariantViolated { property: "AckedNeverLost", .. }
-                        )
-                    }) =>
+                    if defect_err.failed_at == intact_err.failed_at
+                        && defect_err.failures.iter().any(|f| {
+                            matches!(
+                                f,
+                                AttemptFailure::InvariantViolated {
+                                    action: Action::Take { h, .. },
+                                    property: "AckedNeverLost",
+                                } if *h == take_host
+                            )
+                        }) =>
                 {
                     PreserveOnTakeVerdict::BrokenPreserveOnTake {
                         intact_err: format!("{intact_err}"),
@@ -1242,10 +1413,12 @@ pub fn check_preserve_on_take_trace(trace: &[PeerWalTraceEvent]) -> PreserveOnTa
                     }
                 }
                 Err(other_err) => PreserveOnTakeVerdict::OtherMismatch(format!(
-                    "intact rejected head_peer ({intact_err}), but mutated model did not flag AckedNeverLost ({other_err})"
+                    "intact rejected missing head_peer at step {} ({intact_err}), but mutated model did not flag AckedNeverLost at the same Take ({other_err})",
+                    intact_err.failed_at
                 )),
                 Ok(_) => PreserveOnTakeVerdict::OtherMismatch(format!(
-                    "intact rejected head_peer ({intact_err}), but mutated model unexpectedly passed"
+                    "intact rejected missing head_peer at step {} ({intact_err}), but mutated model unexpectedly passed",
+                    intact_err.failed_at
                 )),
             }
         }

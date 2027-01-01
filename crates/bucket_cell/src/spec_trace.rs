@@ -53,8 +53,10 @@ impl From<&WalPeer> for PeerSnap {
 /// configured so the driver VM can order and validate real multi-host Peer WAL traces.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerWalTraceEnvelope {
+    pub proc_id: u64,
     pub ts_ns: u64,
     pub seq: u64,
+    pub dropped: u64,
     pub event: PeerWalEvent,
 }
 
@@ -196,13 +198,12 @@ mod falsim {
     use std::collections::VecDeque;
     use std::io::Write as _;
     use std::net::{SocketAddr, TcpStream};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    const MAX_PENDING_LINES: usize = 4096;
+    const MAX_PENDING_LINES: usize = 16_384;
 
-    // Per-process Falsim host ID configured by the cluster spec (`1`, `2`, `3`, ...).
+    // Per-process Falsim host ID configured by the cluster spec (`1`, `2`, `3`, ...; 0 for CLI).
     static HOST_ID: LazyLock<u64> = LazyLock::new(|| {
         std::env::var("CLADEFS_FALSIM_HOST_ID")
             .ok() // Absent when trace streaming is unused; default to 0.
@@ -217,47 +218,89 @@ mod falsim {
             .and_then(|raw| raw.trim().parse::<SocketAddr>().ok()) // Invalid address disables tracing.
     });
 
-    // Per-process monotonic sequence number breaking ties within the same virtual nanosecond.
-    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    // Per-process unique identifier (survives TCP reconnects; distinct across daemon restarts).
+    static PROC_ID: LazyLock<u64> = LazyLock::new(|| {
+        // Falsim guest virtual clock combined with PID to disambiguate processes across restarts.
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        let id = ns ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (*HOST_ID).rotate_left(17);
+        id.max(1)
+    });
 
-    struct TraceSink {
-        stream: Option<TcpStream>,
+    struct TraceQueue {
+        next_seq: u64,
+        dropped: u64,
         pending: VecDeque<Vec<u8>>,
     }
 
-    // Per-process TCP sink and bounded boot-time queue for Falsim Peer WAL trace events.
-    static SINK: LazyLock<Mutex<TraceSink>> =
-        LazyLock::new(|| Mutex::new(TraceSink { stream: None, pending: VecDeque::new() }));
+    // Per-process non-blocking queue drained by a dedicated background writer thread so daemon
+    // callers holding WAL locks never perform synchronous TCP I/O.
+    static WORKER: LazyLock<Arc<(Mutex<TraceQueue>, Condvar)>> = LazyLock::new(|| {
+        let shared = Arc::new((
+            Mutex::new(TraceQueue { next_seq: 1, dropped: 0, pending: VecDeque::new() }),
+            Condvar::new(),
+        ));
+        if let Some(addr) = *TRACE_ADDR
+            && *HOST_ID != 0
+        {
+            let bg = Arc::clone(&shared);
+            // Process-lifetime Falsim trace flusher thread; spawn failure degrades to queue only.
+            let _ = std::thread::Builder::new()
+                .name("peer-wal-trace".to_owned())
+                .spawn(move || worker_loop(addr, bg));
+        }
+        shared
+    });
 
     pub fn host_id() -> u64 {
         *HOST_ID
     }
 
-    fn flush_sink(addr: SocketAddr, sink: &mut TraceSink) {
-        if sink.pending.is_empty() {
-            return;
-        }
-        if sink.stream.is_none() {
-            let timeout = Duration::from_millis(100);
-            if let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) {
-                // Best-effort low-latency TCP options on trace socket.
-                let _ = stream.set_nodelay(true);
-                // Best-effort bounded write timeout so trace I/O never stalls daemon tasks.
-                let _ = stream.set_write_timeout(Some(timeout));
-                sink.stream = Some(stream);
-            } else {
-                return;
-            }
-        }
-        while let Some(front) = sink.pending.front() {
-            let Some(stream) = sink.stream.as_mut() else {
-                break;
+    fn connect_stream(addr: SocketAddr) -> Option<TcpStream> {
+        let timeout = Duration::from_millis(100);
+        let stream = TcpStream::connect_timeout(&addr, timeout).ok()?; // Collector may still be starting.
+        // Best-effort low-latency TCP options on trace socket.
+        let _ = stream.set_nodelay(true);
+        // Best-effort bounded write timeout so trace flusher retries cleanly on broken pipes.
+        let _ = stream.set_write_timeout(Some(timeout));
+        Some(stream)
+    }
+
+    fn worker_loop(addr: SocketAddr, shared: Arc<(Mutex<TraceQueue>, Condvar)>) {
+        let (lock, cvar) = &*shared;
+        let mut stream: Option<TcpStream> = None;
+        loop {
+            let line = {
+                let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                while q.pending.is_empty() {
+                    q = cvar.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                q.pending.front().cloned()
             };
-            if stream.write_all(front).is_err() {
-                sink.stream = None;
-                break;
+            let Some(bytes) = line else {
+                continue;
+            };
+            if stream.is_none() {
+                stream = connect_stream(addr);
+                if stream.is_none() {
+                    // Brief backoff before retrying collector connection during early boot.
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
             }
-            sink.pending.pop_front();
+            if let Some(s) = stream.as_mut() {
+                if s.write_all(&bytes).is_ok() {
+                    let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Front item was just flushed to TCP; remove it (queue may have rotated on cap).
+                    let _ = q.pending.pop_front();
+                } else {
+                    stream = None;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
     }
 
@@ -265,23 +308,48 @@ mod falsim {
         let Some(addr) = *TRACE_ADDR else {
             return;
         };
-        // Falsim guest virtual clock shared across VMs for cross-host causal trace ordering.
-        let ts_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let envelope = PeerWalTraceEnvelope { ts_ns, seq, event: make() };
-        let Ok(mut line) = serde_json::to_vec(&envelope) else {
-            return;
+        let (lock, cvar) = &**WORKER;
+        let cli_bytes = {
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Falsim guest virtual clock captured under the queue lock in exact `seq` order.
+            let ts_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let seq = q.next_seq;
+            q.next_seq = q.next_seq.saturating_add(1);
+            let envelope = PeerWalTraceEnvelope {
+                proc_id: *PROC_ID,
+                ts_ns,
+                seq,
+                dropped: q.dropped,
+                event: make(),
+            };
+            let Ok(mut line) = serde_json::to_vec(&envelope) else {
+                q.dropped = q.dropped.saturating_add(1);
+                return;
+            };
+            line.push(b'\n');
+            if *HOST_ID == 0 {
+                // Short-lived CLI processes (e.g. `cladefsctl declare-wal-lost`) hold no WAL locks
+                // and exit immediately after emitting; flush synchronously so the event is never lost.
+                Some(line)
+            } else {
+                if q.pending.len() >= MAX_PENDING_LINES {
+                    q.pending.pop_front();
+                    q.dropped = q.dropped.saturating_add(1);
+                }
+                q.pending.push_back(line);
+                cvar.notify_one();
+                None
+            }
         };
-        line.push(b'\n');
-        let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sink.pending.len() >= MAX_PENDING_LINES {
-            sink.pending.pop_front();
+        if let Some(bytes) = cli_bytes
+            && let Some(mut stream) = connect_stream(addr)
+        {
+            // Best-effort flush before CLI exit; collector detects any gap or missing event.
+            let _ = stream.write_all(&bytes);
         }
-        sink.pending.push_back(line);
-        flush_sink(addr, &mut sink);
     }
 }
 

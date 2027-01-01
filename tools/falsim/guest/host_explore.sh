@@ -201,6 +201,7 @@ TOML
     echo "$CLADEFSD_PID" > /run/cladefsd/cladefsd.pid
     wait "$CLADEFSD_PID"
     RC=$?
+    echo "$RC" > /tmp/last-cladefsd-rc
     rm -f /run/cladefsd/cladefsd.pid
     set -e
 
@@ -225,8 +226,10 @@ TOML
     fi
     if [ -f /tmp/pod-wipe-on-restart ]; then
         rm -f /tmp/pod-wipe-on-restart
-        rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
-        mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+        if [ "$RC" -eq 0 ]; then
+            rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+            mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+        fi
         sleep 0.05
         continue
     fi
