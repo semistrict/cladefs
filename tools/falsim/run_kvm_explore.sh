@@ -134,7 +134,7 @@ done
 
 if [[ "$FALSIM_BACKEND" == local ]]; then
     if [[ -z "${FALSIM_BIN:-}" ]]; then
-        rev="${FALSIM_REV:-$(git -C "$REPO_ROOT/vendor/falsim" rev-parse HEAD)}"
+        rev="${FALSIM_REV:-$(git -C "$REPO_ROOT/vendor/falsim" describe --tags --exact-match HEAD 2>/dev/null || git -C "$REPO_ROOT/vendor/falsim" rev-parse HEAD)}"
         fetch=(python3 tools/falsim/prebuilt.py --rev "$rev"
             --cache-dir "$FALSIM_CACHE_DIR" --git-url "$FALSIM_GIT_URL")
         if [[ -n "${FALSIM_RELEASE_BASE_URL:-}" ]]; then

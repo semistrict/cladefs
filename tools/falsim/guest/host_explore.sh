@@ -43,6 +43,12 @@ export AWS_REGION="${AWS_REGION:-us-east-1}"
 export AWS_DEFAULT_REGION="$AWS_REGION"
 export AWS_ENDPOINT="${AWS_ENDPOINT:-http://10.0.0.1:9000}"
 export AWS_ALLOW_HTTP="true"
+# Bound S3 connect and request timeouts well below `--check-drain-ms` (3000 ms) and the branch's
+# 20 s virtual-time budget so an established TCP socket pushed into multi-second Linux RTO backoff
+# by a nemesis partition aborts and retries on a fresh socket once the partition heals instead of
+# waiting out `bucket_cell::client::Client::DEFAULT.stall` (30 s).
+export AWS_CONNECT_TIMEOUT="${AWS_CONNECT_TIMEOUT:-500ms}"
+export AWS_TIMEOUT="${AWS_TIMEOUT:-1200ms}"
 export SSL_CERT_FILE="/app/peer-tls/ca.crt"
 
 mkdir -p /run/cladefsd /data/cells /data/ephemeral /tmp/logs

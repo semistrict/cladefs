@@ -435,11 +435,19 @@ impl Files {
     }
 
     /// Frees the blocks wholly within `place` in the file of the object at `key`, which reads
-    /// zeros there after.
-    pub(super) async fn punch(&self, key: &str, place: Range<u64>) -> io::Result<()> {
+    /// zeros there after. Sets `started` only after acquiring the per-key I/O lock and opening
+    /// the file, right before issuing the first `punch_hole` syscall, so cancellation while
+    /// waiting on the lock or `open` is distinguishable from a potentially-punched file.
+    pub(super) async fn punch(
+        &self,
+        key: &str,
+        place: Range<u64>,
+        started: &AtomicBool,
+    ) -> io::Result<()> {
         let _io = self.io_lock(key).write().await;
         let file = aio::OpenOptions::new().write(true).open(self.path(key)).await?;
         for piece in self.pieces(Change::Punch, place) {
+            started.store(true, Ordering::Release);
             punch(&file, piece.start, piece.end - piece.start).await?;
         }
         Ok(())
