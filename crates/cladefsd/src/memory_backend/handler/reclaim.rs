@@ -1647,7 +1647,8 @@ impl Vm {
             return false;
         }
         match &req.change {
-            window::Change::Disk { .. } => false,
+            // A drain touches neither the window nor the image.
+            window::Change::Disk { .. } | window::Change::Drain => false,
             window::Change::ResizeDisk { .. }
             | window::Change::Discard { .. }
             | window::Change::DetachDisk

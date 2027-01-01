@@ -414,6 +414,7 @@ fn fuzz_local_cell_stateful_crash_recovery() {
         vec![0, 1, 2, 1, 4, 3, 2, 7, 1, 0, 2, 5, 8, 1, 2],
         vec![0, 3, 0, 1, 1, 0, 4, 6, 7, 2, 0, 2, 3, 8, 3],
         vec![0, 2, 0, 2, 5, 9, 4, 8, 2, 0, 1, 4, 2, 8, 0],
+        vec![0, 0, 0, 11, 0, 0, 4, 0, 3, 0, 11, 9, 8, 1, 2],
     ];
 
     let cfg = FuzzConfig::new("local_cell_stateful_crash")
@@ -443,7 +444,7 @@ fn fuzz_local_cell_stateful_crash_recovery() {
                 if cur.is_empty() {
                     break;
                 }
-                let op = cur.u8() % 11;
+                let op = cur.u8() % 12;
                 match op {
                     // 0: Write new extent (small or large -> exercises both segments & own files).
                     0 => {
@@ -605,6 +606,23 @@ fn fuzz_local_cell_stateful_crash_recovery() {
                             }
                             Err(err) if err.is::<NotQuiescent>() => {}
                             Err(err) => panic!("commit_version failed unexpectedly: {err:?}"),
+                        }
+                    }
+                    // 11: Commit the frees alone (`commit_frees`): nothing with an extent open, which
+                    // stays open; else the cell is at rest.
+                    11 => {
+                        let was_at_rest = cell.at_rest().expect("at_rest");
+                        let committed = cell.commit_frees().await.expect("commit_frees");
+                        assert_eq!(committed, open_extents.is_empty() && !was_at_rest);
+                        assert_eq!(cell.at_rest().expect("at_rest"), open_extents.is_empty());
+                        if committed {
+                            epochs.push(model.clone());
+                        }
+                        if let Some(&extent) = cur.choose(&open_extents) {
+                            let data = make_block_payload(&mut cur, 1);
+                            cell.write(extent, 0, &data).await.expect("write still open extent");
+                            let entry = model.extents.get_mut(&extent).expect("model extent");
+                            entry[..data.len()].copy_from_slice(&data);
                         }
                     }
                     // 10: Simulate write-then-discard (truncation/abort of uncommitted extent).

@@ -12,6 +12,52 @@
 use super::*;
 use cladefs_core::extent_requests::protocol::{MAX_COMMIT_DIRTY_DATA, VIRTIO_EXTENT_COMMIT_DIRTY};
 
+/// Holds every thread of the daemon's flush pool ([`DiskFlushPool`]), as that many VMs' disks do that
+/// stall, until dropped: what other disks have queued waits, answered for.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) struct HeldFlushPool {
+    /// How many of its threads are held, and whether they are to go on.
+    gate: Arc<(Mutex<(usize, bool)>, Condvar)>,
+    /// The pool holds each weakly.
+    _drivers: Vec<Arc<dyn FlushDriver>>,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+struct Holding(Arc<(Mutex<(usize, bool)>, Condvar)>);
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl FlushDriver for Holding {
+    fn drive(self: Arc<Self>, _: &mut Vec<u8>) {
+        let (gate, changed) = &*self.0;
+        gate.lock().unwrap().0 += 1;
+        changed.notify_all();
+        drop(changed.wait_while(gate.lock().unwrap(), |(_, done)| !*done).unwrap());
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) fn hold_flush_pool() -> HeldFlushPool {
+    let gate = Arc::new((Mutex::new((0, false)), Condvar::new()));
+    let threads = commit_worker::disk_pool_threads();
+    let drivers: Vec<Arc<dyn FlushDriver>> = (0..threads)
+        .map(|_| Arc::new(Holding(Arc::clone(&gate))) as Arc<dyn FlushDriver>)
+        .collect();
+    for driver in &drivers {
+        DiskFlushPool::global().schedule_ready(Arc::clone(driver));
+    }
+    let (held, changed) = &*gate;
+    drop(changed.wait_while(held.lock().unwrap(), |(held, _)| *held < threads).unwrap());
+    HeldFlushPool { gate, _drivers: drivers }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl Drop for HeldFlushPool {
+    fn drop(&mut self) {
+        self.gate.0.lock().unwrap().1 = true;
+        self.gate.1.notify_all();
+    }
+}
+
 fn encode_desc(addr: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..8].copy_from_slice(&addr.to_le_bytes());

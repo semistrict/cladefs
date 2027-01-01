@@ -813,6 +813,7 @@ where
                         s.unflushed_group.remove(&disk_id);
                         let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
                         s.flushed_seq.insert(disk_id, prev.max(max_seq));
+                        s.answer_flush_waiters(disk_id);
                         if had_urgent {
                             let has_more = s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
                             s.urgent_batchers.entry(disk_id).or_default().observe(

@@ -32,6 +32,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(65);
 pub(super) const SLOT: usize = 8 << 20;
 pub(super) const SLOTS: usize = 8;
 const SIZE: usize = SLOTS * SLOT;
+/// The region of a VM's guest memory, of one that has any ([`How::queue`]), after its disks' windows.
+const RAM: usize = DEVICES.len();
+const RAM_BYTES: usize = 1 << 20;
+/// Where its guest finds it.
+const RAM_GPA: u64 = 1 << 30;
+
+/// A VM's disks' windows, and its guest memory.
+const RESERVED: usize = DEVICES.len() * SIZE + RAM_BYTES;
 
 /// The windows of a VM's disks, one after the other.
 struct Window {
@@ -41,12 +49,14 @@ struct Window {
     /// How many times the daemon let go of the whole of [`Disk`]'s window (`Entry::None` over all of
     /// it), as a detach ends: the sign one has.
     released: AtomicUsize,
+    /// Whether the VM has guest memory, its region [`RAM`].
+    ram: bool,
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: Last owner of the entire reservation, including all replacement VMAs.
-        assert_eq!(unsafe { libc::munmap(self.base as *mut _, DEVICES.len() * SIZE) }, 0);
+        assert_eq!(unsafe { libc::munmap(self.base as *mut _, RESERVED) }, 0);
     }
 }
 
@@ -90,6 +100,15 @@ impl Window {
         // SAFETY: The guest owns this slot until detach and only reads it during this call.
         unsafe { std::ptr::copy_nonoverlapping(self.address(disk, slot), data.as_mut_ptr(), SLOT) };
         data
+    }
+
+    /// The guest writes the first page of `slot`, as a database does its log's.
+    fn write_page(&self, disk: usize, slot: usize, seed: u64) {
+        let data = page_of(seed);
+        // SAFETY: As in `write`: a page of the slot.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.address(disk, slot), data.len())
+        };
     }
 
     fn check(&self, disk: usize, slot: usize, seed: u64) {
@@ -160,8 +179,21 @@ impl Window {
         }
     }
 
-    fn maps(&self, socket: UnixStream, ready: std::sync::mpsc::Sender<()>) {
+    fn maps(
+        &self,
+        socket: UnixStream,
+        ready: std::sync::mpsc::Sender<()>,
+        replies: std::sync::mpsc::Sender<ToVmm>,
+    ) {
         let uffd = userfaultfd();
+        let ram = self.ram.then(|| GuestRegion {
+            base_host_virt_addr: self.base_of(RAM) as u64,
+            size: RAM_BYTES,
+            offset: 0,
+            page_size: super::page_size() as usize,
+            pmem_id: None,
+            guest_phys_addr: Some(RAM_GPA),
+        });
         let regions = (DEVICES.iter().enumerate())
             .map(|(disk, device)| GuestRegion {
                 base_host_virt_addr: self.base_of(disk) as u64,
@@ -171,23 +203,42 @@ impl Window {
                 pmem_id: Some((*device).into()),
                 guest_phys_addr: None,
             })
+            .chain(ram)
             .collect();
         send(&socket, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
         loop {
             match recv::<ToVmm>(&socket) {
                 Ok((ToVmm::Map { id, region: disk, entries }, files)) => {
-                    assert!(disk < DEVICES.len(), "a map of region {disk}");
+                    assert!(disk < DEVICES.len() + usize::from(self.ram), "a map of region {disk}");
                     for entry in entries {
                         self.apply(&uffd, disk, entry, &files);
                     }
                     send(&socket, &FromVmm::Mapped { id }, &[]).unwrap();
                 }
                 Ok((ToVmm::Ready, _)) => ready.send(()).unwrap(),
+                // Unheard by a test that stopped waiting for it.
+                Ok((
+                    reply @ (ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. }),
+                    _,
+                )) => drop(replies.send(reply)),
                 Err(FrameError::Gone) => break,
                 other => panic!("unexpected memory backend message: {other:?}"),
             }
         }
     }
+}
+
+/// A page a guest writes, of `seed`.
+pub(super) fn page_of(seed: u64) -> Vec<u8> {
+    noise(seed, super::page_size() as usize)
+}
+
+/// The dirty run of a commit of the first page of `slot`.
+fn page_run(slot: usize) -> doc4::DirtyRun {
+    assert!(slot < SLOTS);
+    doc4::DirtyRun { offset: ((slot * SLOT) as u64).to_le(), len: super::page_size().to_le() }
 }
 
 struct Attachment {
@@ -198,7 +249,12 @@ struct Attachment {
 
 impl Attachment {
     fn open(path: &Path, disk: usize) -> Self {
-        let (client, served) = super::connect(path, SIZE as u64);
+        Self::open_sized(path, disk, SLOTS)
+    }
+
+    /// Of a disk of `slots`, if it is new, which its window has more room than.
+    fn open_sized(path: &Path, disk: usize, slots: usize) -> Self {
+        let (client, served) = super::connect(path, (slots * SLOT) as u64);
         Self::stream(path, disk, client, served).unwrap()
     }
 
@@ -263,6 +319,7 @@ pub(super) struct HungUp {
     path: PathBuf,
     window: Arc<Window>,
     socket: UnixStream,
+    replies: std::sync::mpsc::Receiver<ToVmm>,
     maps: JoinHandle<()>,
     backend: JoinHandle<Result<(), memory_backend::Error>>,
 }
@@ -291,10 +348,10 @@ impl HungUp {
     }
 
     fn attach_as(self, open: impl FnOnce(&Path) -> Attachment) -> Disk {
-        let Self { path, window, socket, maps, backend } = self;
+        let Self { path, window, socket, replies, maps, backend } = self;
         let before = window.lazy.load(Ordering::Relaxed);
         let attached = open(&path);
-        let disk = Disk { path, window, socket, maps, backend, attached };
+        let disk = Disk { path, window, socket, replies, maps, backend, attached };
         assert!(disk.reclaimed() > before, "no populated image to fault back in");
         disk
     }
@@ -304,20 +361,59 @@ pub(super) struct Disk {
     pub path: PathBuf,
     window: Arc<Window>,
     socket: UnixStream,
+    replies: std::sync::mpsc::Receiver<ToVmm>,
     maps: JoinHandle<()>,
     backend: JoinHandle<Result<(), memory_backend::Error>>,
     attached: Attachment,
 }
 
+/// How a [`Disk`] is, other than [`Disk::new`]'s.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct How {
+    /// What its cell's commits wait for.
+    pub fsync: bucket_cell::layout::Fsync,
+    /// Its size, of its window's [`SLOTS`].
+    pub slots: usize,
+    /// Whether its VM has guest memory, where its commit virtqueue is ([`Disk::queue`]).
+    pub queue: bool,
+}
+
+impl Default for How {
+    fn default() -> Self {
+        Self { fsync: bucket_cell::layout::Fsync::Ordered, slots: SLOTS, queue: false }
+    }
+}
+
 impl Disk {
     pub fn new(dir: &Path, private_bytes: u64) -> Self {
-        Self::attaching(dir, dir.join("image"), private_bytes, |path| Attachment::open(path, DISK))
+        Self::new_as(dir, private_bytes, How::default())
+    }
+
+    pub fn new_as(dir: &Path, private_bytes: u64, how: How) -> Self {
+        let How { fsync, slots, queue } = how;
+        Self::attaching(dir, dir.join("image"), private_bytes, queue, |path| {
+            if fsync == bucket_cell::layout::Fsync::Wal {
+                // Made by the control plane (`CreateCell`), which says its level.
+                let daemon = crate::Daemon::process();
+                let made = crate::cells::create_with_wal(
+                    daemon,
+                    path.to_owned(),
+                    (slots * SLOT) as u64,
+                    cladefs_core::CellOf::New(0),
+                    (None, bucket_cell::cell::Kind::Disk, None, false),
+                    fsync,
+                    false,
+                );
+                daemon.block_on(made).unwrap();
+            }
+            Attachment::open_sized(path, DISK, slots)
+        })
     }
 
     /// A VM of its own in `dir`, its disk the one at `path`, another's until its VM was killed as
     /// what it is on refused its last commits with `trouble`, and working again.
     pub fn of_a_killed_vm(dir: &Path, path: PathBuf, private_bytes: u64, trouble: Errno) -> Self {
-        Self::attaching(dir, path, private_bytes, |path| {
+        Self::attaching(dir, path, private_bytes, false, |path| {
             Attachment::open_after(path, DISK, trouble)
         })
     }
@@ -326,6 +422,7 @@ impl Disk {
         dir: &Path,
         path: PathBuf,
         private_bytes: u64,
+        ram: bool,
         open: impl FnOnce(&Path) -> Attachment,
     ) -> Self {
         let daemon = crate::Daemon::process();
@@ -358,18 +455,19 @@ impl Disk {
         );
         let socket = UnixStream::connect(backend_socket).unwrap();
         let window = Arc::new(Window {
-            base: super::memory(DEVICES.len() * SIZE / super::page_size() as usize).as_ptr()
-                as usize,
+            base: super::memory(RESERVED / super::page_size() as usize).as_ptr() as usize,
             lazy: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
+            ram,
         });
         let mapper = window.clone();
         let stream = socket.try_clone().unwrap();
         let (ready, wait) = std::sync::mpsc::channel();
-        let maps = std::thread::spawn(move || mapper.maps(stream, ready));
+        let (replied, replies) = std::sync::mpsc::channel();
+        let maps = std::thread::spawn(move || mapper.maps(stream, ready, replied));
         wait.recv_timeout(Duration::from_secs(10)).expect("ServeMemory handshake");
         let attached = open(&path);
-        Self { path, window, socket, maps, backend, attached }
+        Self { path, window, socket, replies, maps, backend, attached }
     }
 
     /// An Ordered reply can legitimately wait through the entire scripted outage.
@@ -417,6 +515,61 @@ impl Disk {
         self.attached.commit(doc4::VIRTIO_EXTENT_COMMIT_UPLOADED, &[])
     }
 
+    /// The guest writes the first page of `slot`, which [`Self::ordered_page`] commits: its `fsync`.
+    pub fn write_page(&mut self, slot: usize, seed: u64) {
+        self.window.write_page(DISK, slot, seed);
+    }
+
+    pub fn ordered_page(&mut self, slot: usize) -> Result<(), Failure> {
+        self.attached.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, page_run(slot).as_bytes())
+    }
+
+    /// Whether its VM's connection to its memory backend is gone, which ends the VM.
+    pub fn vm_ended(&self) -> bool {
+        self.maps.is_finished() || self.backend.is_finished()
+    }
+
+    /// What its VM's memory backend ended with.
+    pub fn ended_with(self) -> Result<(), String> {
+        let Self { socket, maps, backend, attached, .. } = self;
+        attached.close();
+        // Shut already, if the backend ended first.
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        maps.join().unwrap();
+        backend.join().unwrap().map_err(|err| err.to_string())
+    }
+
+    /// Attaches its guest's commit virtqueue, as its VMM does once its driver has set it up.
+    pub fn queue(&self) -> CommitQueue {
+        let eventfd = || {
+            // SAFETY: Makes an eventfd, owned below.
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: Just made, owned here.
+            unsafe { File::from_raw_fd(fd) }
+        };
+        let queue = CommitQueue {
+            window: Arc::clone(&self.window),
+            kick: eventfd(),
+            call: eventfd(),
+            sent: 0,
+        };
+        let attach = FromVmm::AttachCommitQueue {
+            id: 1,
+            device: DEVICES[DISK].into(),
+            size: doc4::VIRTIO_EXTENT_COMMIT_VQ_SIZE,
+            desc_table: RAM_GPA + CommitQueue::DESCRIPTORS as u64,
+            avail_ring: RAM_GPA + CommitQueue::AVAILABLE as u64,
+            used_ring: RAM_GPA + CommitQueue::USED as u64,
+            next_avail: 0,
+            next_used: 0,
+        };
+        send(&self.socket, &attach, &[queue.kick.as_raw_fd(), queue.call.as_raw_fd()]).unwrap();
+        let attached = self.replies.recv_timeout(REPLY_TIMEOUT).unwrap();
+        assert_eq!(attached, ToVmm::CommitQueueAttached { id: 1 });
+        queue
+    }
+
     /// Detach drains queued snapshots without a full scan that could rewrite lost data.
     pub fn cold(self) -> Self {
         self.hang_up().attach()
@@ -424,9 +577,9 @@ impl Disk {
 
     /// Hangs up its cell, and returns once the daemon let go of it.
     pub fn hang_up(self) -> HungUp {
-        let Self { path, window, socket, maps, backend, attached } = self;
+        let Self { path, window, socket, replies, maps, backend, attached } = self;
         attached.close();
-        HungUp { path, window, socket, maps, backend }
+        HungUp { path, window, socket, replies, maps, backend }
     }
 
     /// Reuse the same VM memory backend across a cold version open. The caller
@@ -482,6 +635,102 @@ impl Disk {
         self.socket.shutdown(std::net::Shutdown::Both).unwrap();
         self.maps.join().unwrap();
         self.backend.join().unwrap().unwrap();
+    }
+}
+
+/// The guest's end of its disk's commit virtqueue (`F_COMMIT_VQ`), a split ring in its memory: what
+/// its driver's `fsync` goes by, and not by the stream [`Disk::ordered`] asks on.
+pub(super) struct CommitQueue {
+    window: Arc<Window>,
+    kick: File,
+    /// What the daemon interrupts the guest by, which polls here. Held open for it.
+    call: File,
+    sent: u16,
+}
+
+impl CommitQueue {
+    const DESCRIPTORS: usize = 0;
+    const AVAILABLE: usize = 0x1000;
+    const USED: usize = 0x2000;
+    const REQUESTS: usize = 0x3000;
+    /// A request's bytes, its response's after them.
+    const REQUEST: usize = 64;
+    const RESPONSE: usize = 32;
+    const UNANSWERED: u32 = u32::MAX;
+
+    fn at<T>(&self, offset: usize) -> *mut T {
+        assert!(offset + size_of::<T>() <= RAM_BYTES);
+        (self.window.base_of(RAM) + offset) as *mut T
+    }
+
+    fn put<T>(&self, offset: usize, value: T) {
+        // SAFETY: In the guest's memory, mapped as long as its window, aligned by its callers. The
+        // daemon reads and writes it by system calls alone.
+        unsafe { self.at::<T>(offset).write_volatile(value) };
+    }
+
+    fn get<T: Copy>(&self, offset: usize) -> T {
+        // SAFETY: As in `put`.
+        unsafe { self.at::<T>(offset).read_volatile() }
+    }
+
+    fn request(sent: u16) -> usize {
+        Self::REQUESTS + usize::from(sent) * Self::REQUEST
+    }
+
+    /// Commits the first page of `slot`, returning which commit it is, for [`Self::answer`].
+    pub fn commit_page(&mut self, slot: usize) -> u16 {
+        const NEXT: u16 = 1;
+        const WRITE: u16 = 2;
+        let sent = self.sent;
+        let (head, at) = (sent * 2, Self::request(sent));
+        assert!(head + 1 < doc4::VIRTIO_EXTENT_COMMIT_VQ_SIZE, "more commits than descriptors");
+        let request = doc4::VqCommitReq {
+            flags: doc4::VIRTIO_EXTENT_COMMIT_DIRTY.to_le(),
+            nr_runs: 1u32.to_le(),
+        };
+        self.put(at, request);
+        self.put(at + size_of_val(&request), page_run(slot));
+        self.put(at + Self::RESPONSE, Self::UNANSWERED);
+        let readable = size_of_val(&request) + size_of::<doc4::DirtyRun>();
+        let describe = |index: u16, at: usize, len: usize, flags: u16, next: u16| {
+            let descriptor = Self::DESCRIPTORS + usize::from(index) * 16;
+            self.put(descriptor, RAM_GPA + at as u64);
+            self.put(descriptor + 8, len as u32);
+            self.put(descriptor + 12, flags);
+            self.put(descriptor + 14, next);
+        };
+        describe(head, at, readable, NEXT, head + 1);
+        describe(head + 1, at + Self::RESPONSE, size_of::<u32>(), WRITE, 0);
+        self.put(Self::AVAILABLE + 4 + usize::from(sent) * 2, head);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.sent += 1;
+        self.put(Self::AVAILABLE + 2, self.sent);
+        std::io::Write::write_all(&mut &self.kick, &1u64.to_ne_bytes()).unwrap();
+        sent
+    }
+
+    /// What the daemon answered commit `sent`, if it did.
+    pub fn answer(&self, sent: u16) -> Option<Result<(), Errno>> {
+        let used: u16 = self.get(Self::USED + 2);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        (used > sent).then(|| match self.get(Self::request(sent) + Self::RESPONSE) {
+            0 => Ok(()),
+            Self::UNANSWERED => panic!("commit {sent} used, and not answered"),
+            status => Err(Errno::from_raw(status.cast_signed())),
+        })
+    }
+
+    /// [`Self::answer`], once there is one within `timeout`.
+    pub fn answered(&self, sent: u16, timeout: Duration) -> Option<Result<(), Errno>> {
+        let mut answer = None;
+        super::eventually(timeout, super::Poll::Sleep(1), || {
+            answer = self.answer(sent);
+            answer.is_some()
+        });
+        // Its interrupt, by which a guest would hear of it, is not waited for.
+        let _ = &self.call;
+        answer
     }
 }
 

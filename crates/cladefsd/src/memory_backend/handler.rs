@@ -2700,6 +2700,11 @@ impl Vm {
         extra_answers: Vec<tokio::sync::oneshot::Sender<Result<u64, Errno>>>,
     ) -> Result<(), Error> {
         let window::Request { device, cell, change, answer } = request;
+        #[cfg(target_os = "linux")]
+        if matches!(change, window::Change::Drain) {
+            self.drain_answered(&device, cell, answer);
+            return Ok(());
+        }
 
         let unit = |res: Result<Result<(), Errno>, Error>| res.map(|inner| inner.map(|()| 0));
         let changed = match (change, cell.live_cell()) {
@@ -2712,6 +2717,8 @@ impl Vm {
             (window::Change::Commit { runs, sync }, Some(live)) => {
                 unit(self.commit_disk(&device, live, runs, sync))
             }
+            #[cfg(target_os = "linux")]
+            (window::Change::Drain, Some(_)) => unreachable!("answered above, once it is drained"),
             (window::Change::Discard { at, len }, Some(live)) => {
                 unit(self.discard_disk(&device, live, at, len))
             }
@@ -3571,6 +3578,8 @@ fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), Error> {
 #[cfg(test)]
 #[path = "handler_tests.rs"]
 mod tests;
+#[cfg(all(test, target_os = "linux", not(madsim)))]
+pub(crate) use tests::hold_flush_pool;
 
 /// `VqDiskFastPath`'s races with the VM's pause, reclaim and revoke: Linux's alone, as the fast path
 /// is (`RevocationFence` itself is `cladefs_core::dax::tracker`'s, its Shuttle tests there).

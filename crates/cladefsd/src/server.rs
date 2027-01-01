@@ -213,8 +213,25 @@ impl cells::CellWriter for Connection {
                     BlockImageSlot::ClosedFailed(err) => Err(*err),
                 }
             };
-            if let Some(image) = state? {
+            let image = state?;
+            if let Some(image) = &image {
                 image.drain().await?;
+            }
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            let is_disk = self.is_disk();
+            #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+            let is_disk = false;
+            if (image.is_some() || is_disk)
+                && !self.is_read_only()
+                && let Some(open_cell) = self.cell()
+            {
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                if is_disk {
+                    self.drain_disk(Arc::clone(open_cell)).await?;
+                }
+                // Its image's guest may be idle from now on, which would leave them to its next
+                // commit: no version could be made until then.
+                open_cell.commit_image_frees().await?;
             }
             Ok(())
         })

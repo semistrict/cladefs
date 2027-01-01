@@ -229,6 +229,8 @@ pub(super) struct FlushState<B = CellBlocks> {
     pub(super) next_seq: u64,
     pub(super) enqueued_seq: HashMap<u64, u64>,
     pub(super) flushed_seq: HashMap<u64, u64>,
+    /// Who waits for a disk's commits to reach its cell ([`FlushShared::answer_once_flushed`]).
+    pub(super) flush_waiters: Vec<FlushWaiter>,
     pub(super) in_flight: Option<u64>,
     /// True when the currently `in_flight` batch ends with `flush == true` (so
     /// [`CommitWorker::abort_partial_commit`] distinguishes an in-flight complete commit from an
@@ -290,6 +292,7 @@ impl<B> Default for FlushState<B> {
             next_seq: 1,
             enqueued_seq: HashMap::new(),
             flushed_seq: HashMap::new(),
+            flush_waiters: Vec::new(),
             in_flight: None,
             in_flight_flushes: false,
             in_flight_bytes: 0,
@@ -404,6 +407,15 @@ impl<B> Drop for HangingUp<B> {
         let mut s = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.hung_up.remove(&self.disk);
     }
+}
+
+/// Who waits for `disk`'s commits up to `through` to reach its cell
+/// ([`FlushShared::answer_once_flushed`]). The queue doesn't linger while one waits.
+#[cfg(target_os = "linux")]
+pub(super) struct FlushWaiter {
+    pub(super) disk: u64,
+    through: u64,
+    answer: tokio::sync::oneshot::Sender<Result<u64, Errno>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -581,6 +593,27 @@ impl<B> FlushShared<B> {
         Ok(Ok(s.flushed_seq.get(&disk_id).copied().unwrap_or(0)))
     }
 
+    /// Sends `answer` once every commit of `disk_id` queued so far is its cell's: `EIO` if one can't
+    /// be, its disk failed. It holds no thread, and nothing back: those queued after it are not
+    /// waited for, and a commit in flight that waits for a bucket out of reach keeps only `answer`
+    /// waiting. To ask between commits, when the last queued is no part of one.
+    pub(super) fn answer_once_flushed(
+        &self,
+        disk_id: u64,
+        answer: tokio::sync::oneshot::Sender<Result<u64, Errno>>,
+    ) {
+        {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // Those who asked and are gone, as a caller that timed out and asks again.
+            s.retain_flush_waiters(|waiter| !waiter.answer.is_closed());
+            let through = s.enqueued_seq.get(&disk_id).copied().unwrap_or(0);
+            s.urgent_flush += 1;
+            s.flush_waiters.push(FlushWaiter { disk: disk_id, through, answer });
+            s.answer_flush_waiters(disk_id);
+        }
+        self.notify_pool();
+    }
+
     /// Non-blocking bounded enqueue used by `CommitVqWorker` fast path: enqueues immediately if
     /// within backpressure limits, returns `QueueFull(commit)` if the caller should fall back to
     /// `Vm` backpressure waiting, or `DiskFailed` if `commit.disk_id` already failed.
@@ -733,6 +766,7 @@ impl FlushShared<CellBlocks> {
                     s.outcomes.entry(disk_id).or_default().stats.add(&stats);
                     let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
                     s.flushed_seq.insert(disk_id, prev.max(seq));
+                    s.answer_flush_waiters(disk_id);
                     let has_more = s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
                     s.urgent_batchers.entry(disk_id).or_default().observe(
                         1,
@@ -848,6 +882,31 @@ where
 
 #[cfg(target_os = "linux")]
 impl<B> FlushState<B> {
+    /// Answers those of [`Self::flush_waiters`] that wait for `disk` no more: what they waited for
+    /// reached its cell, or never will.
+    pub(super) fn answer_flush_waiters(&mut self, disk: u64) {
+        let failed = self.panicked
+            || self.failed_disks.contains(&disk)
+            || self.reject_new_enqueues.contains(&disk);
+        let flushed = self.flushed_seq.get(&disk).copied().unwrap_or(0);
+        let waits =
+            |waiter: &FlushWaiter| waiter.disk != disk || (waiter.through > flushed && !failed);
+        for waiter in self.retain_flush_waiters(waits) {
+            let answer = if waiter.through <= flushed { Ok(0) } else { Err(Errno::EIO) };
+            // Its caller may be gone: none waits for the answer then.
+            let _ = waiter.answer.send(answer);
+        }
+    }
+
+    /// Keeps those of [`Self::flush_waiters`] that `keep` says, and returns the others.
+    fn retain_flush_waiters(&mut self, keep: impl Fn(&FlushWaiter) -> bool) -> Vec<FlushWaiter> {
+        let (kept, gone): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.flush_waiters).into_iter().partition(keep);
+        self.flush_waiters = kept;
+        self.urgent_flush = self.urgent_flush.saturating_sub(gone.len());
+        gone
+    }
+
     pub(super) fn clear_buf_pool(&mut self, memory: &DiskCommitMemory) {
         let cap = self.buf_pool_cap;
         self.buf_pool.clear();

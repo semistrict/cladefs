@@ -78,6 +78,9 @@ pub(super) enum Change {
     /// snapshots dirty pages from guest RAM before replying and coalesces/flushes them
     /// asynchronously into the disk's `BlockDevice` (board 15487).
     Commit { runs: Option<Vec<std::ops::Range<u64>>>, sync: bool },
+    /// Waits for what its disk's queue holds of its guest's commits ([`Window::drain`]).
+    #[cfg(target_os = "linux")]
+    Drain,
     /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
     Discard { at: u64, len: u64 },
     /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
@@ -232,6 +235,15 @@ impl Window {
         runs: Vec<std::ops::Range<u64>>,
     ) -> Result<(), Errno> {
         self.ask(device, cell, Change::Commit { runs: Some(runs), sync: true }).await
+    }
+
+    /// Returns once the disk of extent device `device`, serving `cell`, has every commit its guest was
+    /// answered for before the call in its cell, as those queued ([`Window::commit_dirty`]) come to
+    /// be behind it. Commits nothing the guest didn't, and holds back neither its memory backend nor
+    /// its commits meanwhile, as [`Window::commit`] does. `EIO` if the disk failed.
+    #[cfg(target_os = "linux")]
+    pub async fn drain(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Drain).await
     }
 
     /// Discards `len` bytes at `at` of the disk of extent device `device`, serving `cell`, whole

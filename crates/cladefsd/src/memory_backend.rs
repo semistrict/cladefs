@@ -40,6 +40,8 @@ use cladefs_wire::memory_backend as protocol;
 #[cfg(target_os = "linux")]
 mod uffd;
 mod window;
+#[cfg(all(test, target_os = "linux", not(madsim)))]
+pub(crate) use handler::hold_flush_pool;
 
 pub use error::Error;
 #[cfg(target_os = "macos")]

@@ -85,6 +85,17 @@ impl Connection {
         window.commit(device, open_cell).await
     }
 
+    /// Waits for the commits its guest was answered for to reach `open_cell`, its disk's
+    /// ([`crate::memory_backend::Window::drain`]).
+    pub(in crate::server) async fn drain_disk(
+        &self,
+        open_cell: Arc<OpenCell>,
+    ) -> Result<(), Errno> {
+        let (window, _) = self.window()?;
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.drain(device, open_cell).await
+    }
+
     /// Verifies that every live private page in this connection's attached `F_DISK` DAX window
     /// matches its committed `BlockDevice` state byte-for-byte.
     pub(crate) async fn verify_disk_dax(
