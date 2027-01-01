@@ -1087,7 +1087,7 @@ impl HostKmses {
                 );
                 return futures::future::Either::Left(std::future::ready(Err(why)));
             }
-            seen.extend(cell.as_ref().ok().copied());
+            seen.extend(cell.iter().copied());
             futures::future::Either::Right(async move {
                 let cell = cell.map_err(|refused| refused.to_string())?;
                 if !new {
