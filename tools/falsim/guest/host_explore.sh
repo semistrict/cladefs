@@ -138,7 +138,6 @@ bytes = "${DAEMON_MEM_BYTES}"
 headroom = "${DAEMON_HEADROOM_BYTES}"
 
 [disk]
-headroom = "${CLADEFSD_DISK_HEADROOM}"
 cache_cap = "${CLADEFSD_PART_CACHE_BYTES}"
 ephemeral_journal = "/data/ephemeral"
 part_cache = true
