@@ -626,17 +626,10 @@ jobs:
         if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/apt-install
         with:
-          # Prebuilt GitHub Release binaries eliminate Nix and Rust compilation on normal runs;
-          # run_kvm_explore.sh installs nix-bin on demand if a revision ever falls back to source.
           packages: erofs-utils busybox-static e2fsprogs libarchive13t64 ca-certificates
       - name: e2fsprogs, new enough for disk imports
         if: ${{ env.HOTBED_CI != 'true' }}
         uses: ./.github/actions/e2fsprogs
-      - name: Set up Node 24 for Falsim TypeScript runner
-        if: ${{ env.HOTBED_CI != 'true' }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -646,15 +639,15 @@ jobs:
           r2-access-key-id: ${{ secrets.R2_BAZEL_CACHE_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_BAZEL_CACHE_SECRET_ACCESS_KEY }}
           save-cache: ${{ needs.changes.outputs.save_cache }}
-      - name: Restore Falsim prebuilt and SDK cache
+      - name: Restore Falsim runtime cache
         if: ${{ env.HOTBED_CI != 'true' }}
         id: falsim-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim
-          key: falsim-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/run_kvm_explore.sh', 'tools/falsim/prebuilt.py') }}
-          restore-keys: |
-            falsim-v2-${{ runner.os }}-${{ runner.arch }}-
+          key: falsim-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/prebuilt.py', 'tools/falsim/run_kvm_explore.sh') }}
+      - name: Native Falsim harness and Hotbed bridge
+        run: bazel test --config=musl-x86_64 //scripts/tests:test_falsim_native
       - name: Falsim smoke (uffd_commit_vq)
         env:
           EXPLORE_SUITES: uffd_commit_vq
@@ -665,18 +658,8 @@ jobs:
           EXPLORE_EDGE_PAUSE_PPM: 1000
         run: |
           FALSIM_CACHE_DIR="$HOME/.cache/falsim" tools/falsim/run_kvm_explore.sh
-      - name: Prune Falsim build intermediates before caching
-        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
-        run: |
-          rm -rf "$HOME/.cache/falsim/prebuilt"/.stage-* \
-                 "$HOME/.cache/falsim/src/target/release/deps" \
-                 "$HOME/.cache/falsim/src/target/release/build" \
-                 "$HOME/.cache/falsim/src/target/release/incremental" \
-                 "$HOME/.cache/falsim/src/target/release/.fingerprint" \
-                 "$HOME/.cache/falsim/guest-x86_64/kernel-out" \
-                 "$HOME/.cache/falsim/guest-x86_64/initrd-out"
-      - name: Save Falsim prebuilt and SDK cache
-        if: ${{ always() && env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
+      - name: Save Falsim runtime cache
+        if: ${{ env.HOTBED_CI != 'true' && steps.falsim-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/falsim
@@ -687,9 +670,9 @@ jobs:
         with:
           name: falsim-smoke-artifacts
           path: |
-            target/falsim-artifacts/kvm-*-report.json
-            target/falsim-artifacts/kvm-*-report.html
-            target/falsim-artifacts/kvm-*-repro.json
+            target/falsim-artifacts/*/falsim-explore-*/report.json
+            target/falsim-artifacts/*/falsim-explore-*/report.html
+            target/falsim-artifacts/*/falsim-explore-*/repro.json
           if-no-files-found: ignore
 
   # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both

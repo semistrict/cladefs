@@ -936,7 +936,7 @@ mod host {
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
         let log = spec.work.join("firecracker.log");
         std::fs::File::create(&log)?;
-        let mut process = Command::new("/bin/firecracker")
+        let mut process = Command::new("firecracker")
             .args(["--no-api", "--enable-pci", "--level", "Info", "--config-file"])
             .arg(&config_path)
             .arg("--log-path")

@@ -547,3 +547,29 @@ http_file(
     sha256 = "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834",
     urls = ["https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r32.apk"],
 )
+
+# Keep the Falsim Rust test harness separate from cladefs's MadSim-specific
+# Tokio and tonic dependencies.
+falsim = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+falsim.render_config(platforms_template = "@@//tools/platforms:{triple}")
+[
+    falsim.spec(
+        package = package,
+        version = version,
+        default_features = defaults,
+        features = features,
+    )
+    for package, version, defaults, features in [
+        ("anyhow", "=1.0.104", True, []),
+        ("falsim-test", "=0.10.0", True, []),
+        ("serde_json", "=1.0.151", True, []),
+    ]
+]
+falsim.from_specs(
+    name = "falsim_crates",
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+    ],
+)
+use_repo(falsim, "falsim_crates")

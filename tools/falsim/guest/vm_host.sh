@@ -8,7 +8,7 @@
 # disk kept. The node ends as cladefs-vm-crash does.
 set -eu
 
-export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
+export PATH="/app/bin:/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 export CLADEFS_MASTER_KEY="0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 export CLADEFS_DISK_PRIVATE_BYTES="${CLADEFS_DISK_PRIVATE_BYTES:-16384}"
 export CLADEFS_LOG_LEVEL="${CLADEFS_LOG_LEVEL:-info}"
@@ -50,13 +50,13 @@ part_cache = true
 id = "disk-0"
 path = "/data/cells"
 TOML
-/bin/cladefsctl format-bucket file:///data/bucket
+cladefsctl format-bucket file:///data/bucket
 # Run cladefsd with injected failures enabled (board #19967): cladefs-vm-crash detects when a
 # round's disk failed and checks that the disk holds a valid ordered prefix of acknowledged steps.
-/bin/cladefsd --config /tmp/cladefsd.toml > /tmp/logs/cladefsd.log 2>&1 < /dev/null &
+cladefsd --config /tmp/cladefsd.toml > /tmp/logs/cladefsd.log 2>&1 < /dev/null &
 DAEMON=$!
 tries=0
-until /bin/cladefsctl --socket /run/cladefsd/control.sock cells > /dev/null 2>&1; do
+until cladefsctl --socket /run/cladefsd/control.sock cells > /dev/null 2>&1; do
     kill -0 "$DAEMON" 2>/dev/null || fail cladefsd_exited "before it served"
     tries=$((tries + 1))
     [ "$tries" -lt 200 ] || fail cladefsd_unready "after $tries tries"
@@ -65,8 +65,8 @@ done
 
 rc=0
 # Edge coverage is the daemon's, not the harness's; its probes count all the same.
-CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash host \
-    /run/cladefsd/control.sock /run/cladefsd/vms.sock /vm /run/vm \
+CLADEFS_FALSIM_NO_SANCOV=1 cladefs-vm-crash host \
+    /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm \
     --rounds "${VM_ROUNDS:-3}" --steps "${VM_STEPS:-24}" \
     --vcpus "${VM_VCPUS:-2}" --daemon-log /tmp/logs/cladefsd.log || rc=$?
 [ "$rc" = 0 ] || tail -n 40 /run/vm/firecracker.log /tmp/logs/cladefsd.log >&2

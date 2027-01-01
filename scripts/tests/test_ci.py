@@ -241,6 +241,9 @@ class Ci(unittest.TestCase):
         self.assertTrue(alerts_pr["run_ops_examples"])
         self.assertEqual(alerts_pr["linux"], [])
 
+        for path in ("tools/falsim/fixture.rs", "scripts/tests/falsim_native.py"):
+            self.assertTrue(CI_MATRIX.compute("pull_request", [path])["run_falsim_smoke"])
+
         fc_pr = CI_MATRIX.compute("pull_request", ["vendor/firecracker"])
         self.assertTrue(fc_pr["run_firecracker_series"])
         self.assertTrue(fc_pr["run_firecracker_lock"])

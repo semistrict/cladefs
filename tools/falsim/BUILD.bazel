@@ -2,8 +2,36 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//tools/bazel:rust.bzl", "cladefs_rust_test")
+
 filegroup(
     name = "all_files",
     srcs = glob(["**"]),
     visibility = ["//visibility:public"],
+)
+
+_LINUX_X86_64 = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+# The same static test binary is the host runner and the in-guest driver.
+cladefs_rust_test(
+    name = "exploration",
+    srcs = [
+        "exploration.rs",
+        "fixture.rs",
+    ],
+    crate_root = "exploration.rs",
+    tags = [
+        "manual",
+        "requires-kvm",
+    ],
+    target_compatible_with = _LINUX_X86_64,
+    visibility = ["//scripts/tests:__pkg__"],
+    deps = [
+        "@falsim_crates//:anyhow",
+        "@falsim_crates//:falsim-test",
+        "@falsim_crates//:serde_json",
+    ],
 )

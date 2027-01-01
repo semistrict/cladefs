@@ -35,7 +35,24 @@ Every tool below runs through Bazel (never raw `cargo`):
 - **Fault injection & crash testing (`host_fs::Fs`, `fault_injection`, `bucket_cell::fault_proxy`):** Seccomp syscall faults/stalls (`cladefsd`'s `tests::transient`), S3 proxy outages/5xx/resets, and `host_fs::crash` power-loss recovery.
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
 - **Falsim (`--config=falsim-x86_64`, `falsim-sancov-x86_64`):** Full-VM deterministic record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost no-ops in normal builds).
-  `tools/falsim/run_kvm_explore.sh` runs it on a KVM host (hotbed schedule `falsim-explore-nightly`); its guests run `//:falsim_bins`, so a change that breaks a harness binary breaks CI's build.
+  The Hotbed schedule `falsim-explore-nightly` selects individual Rust tests in `//tools/falsim:exploration`.
+  The same static libtest binary selects the test on the host and runs its body on the guest alongside `//:falsim_bins`.
+  Run `FALSIM_BACKEND=hotbed EXPLORE_SUITES=mixed EXPLORE_BRANCHES=8 tools/falsim/run_kvm_explore.sh` on a signed-in Linux x86_64 workstation or inside a Hotbed workspace.
+  Hotbed syncs the stable base OS image (`cladefs-rootfs-os-x86_64`) and mounts the built application runtime tree (`FALSIM_RUNTIME_DIR`) plus the test executable read-only at `/app`.
+  Inside a workspace the SDK uses the built-in bridge.
+  On a workstation it uses the signed-in CLI with `HOTBED_PROJECT` defaulting to `cladefs`.
+  Use `EXPLORE_SHARDS` for multiple Hotbed workers and `EXPLORE_JOBS` for concurrent branches per worker.
+  Use `FALSIM_BACKEND=local` on a KVM machine for the checksum-verified v0.10.0 runtime, or set `FALSIM_BIN`, `FALSIM_KERNEL` and `FALSIM_INITRD` together.
+  List cases with `bazel run --config=musl-x86_64 //tools/falsim:exploration -- --list` (or run `bazel-bin/tools/falsim/exploration --list` after the first build).
+  To rerun one test directly, set `HOTBED_PROJECT=cladefs FALSIM_BACKEND=hotbed FALSIM_ROOTFS=target/falsim-artifacts/cladefs-rootfs-os-x86_64.snapshot FALSIM_RUNTIME_DIR=target/falsim-artifacts/runtime-falsim-sancov-x86_64` and run `bazel-bin/tools/falsim/exploration --exact mixed --nocapture`.
+  Use `runtime-falsim-sancov-x86_64-vm` for `vm_*` tests.
+  Use `SKIP_ROOTFS_BUILD=1` to skip rebuilding the shared OS image when only application binaries or test code changed.
+  Each attempt saves its report and any failure reproducer under `target/falsim-artifacts/<test>/`.
+  Readiness precedes `sim::checkpoint()`.
+  A branch that started the selected test and failed solely by exhausting virtual time counts as inconclusive.
+  At least one branch must finish successfully, all required probes must fire, and any assertion, worker failure or host timeout fails the test.
+  The saved engine report keeps the original verdict and outcomes, including inconclusive branches.
+  A short run can miss required coverage, especially in `online_sweep` and `k8s_rolling_churn`.
   Its suite `vm_crash` runs the guest side too: our Firecracker and guest kernel on nested KVM, killed in the midst of ext4 writes on a disk cell; one vCPU a VM, as an inner guest that spins stops Falsim's clock.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
 - **CI and nightly hunters (`ci.yml`, `release.yml`, `nightly.yml`, `hunt.yml`):** `ci.yml` and `release.yml` run on GitHub Actions only: do not register them on hotbed or duplicate GitHub CI checks on hotbed.

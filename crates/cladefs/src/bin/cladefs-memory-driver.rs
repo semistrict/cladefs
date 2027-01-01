@@ -434,7 +434,8 @@ mod imp {
     async fn cmd_move(args: &[String]) -> Result<()> {
         const USAGE: &str = "usage: move incarnation GRPC_SOCK | \
              move plan GRPC_SOCK CELL TARGET_INCARNATION SOURCE_PEER | \
-             move pre-copy|start|receive|finish|abort GRPC_SOCK MOVE";
+             move plan-persistent GRPC_SOCK CELL SOURCE_PEER SOURCE_TOKEN TARGET_TOKEN | \
+             move pre-copy|quiesce|start|receive|finish|abort GRPC_SOCK MOVE";
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let [step, grpc_sock, ref rest @ ..] = args[..] else { bail!(USAGE) };
         let planned = |hex: &str| CellMove::from_hex(hex).context("MOVE is none this printed");
@@ -451,8 +452,27 @@ mod imp {
                 moving.allow(&mut daemon).await.context("AllowCellPreCopy")?;
                 println!("{}", moving.to_hex());
             }
+            ("plan-persistent", &[cell, peer, source_token, target_token]) => {
+                let moving = CellMove::new_persistent(
+                    parse_cell(cell)?,
+                    peer,
+                    source_token.parse()?,
+                    target_token.parse()?,
+                );
+                moving.allow(&mut daemon).await.context("AllowCellPreCopy")?;
+                println!("{}", moving.to_hex());
+            }
             ("pre-copy", &[moving]) => {
                 planned(moving)?.pre_copy(&mut daemon, 2).await.context("PreCopyCellHandover")?;
+            }
+            ("quiesce", &[moving]) => {
+                let mut moving = planned(moving)?;
+                match moving.quiesce(&mut daemon).await {
+                    Ok(_) => {}
+                    Err(status) if control::errno(&status) == Some(cladefs::Errno::ENOENT) => {}
+                    Err(status) => return Err(status).context("QuiesceCellHandover"),
+                }
+                println!("{}", moving.to_hex());
             }
             ("start", &[moving]) => {
                 let mut moving = planned(moving)?;
@@ -1573,7 +1593,7 @@ mod imp {
         let mut final_disk_size = disk_size;
         if do_resize && !discard_crash_check && disk_size < window_bytes {
             let new_size = window_bytes;
-            let status = std::process::Command::new("/bin/cladefsctl")
+            let status = std::process::Command::new("cladefsctl")
                 .args(["--timeout", "2", "resize", &disk_cell.to_string(), &new_size.to_string()])
                 .status()
                 .context("spawning cladefsctl resize")?;
