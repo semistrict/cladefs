@@ -97,6 +97,8 @@ When backup `B1` receives `SIGTERM`:
      Such a commit waits for S3.
    - Once the CAS succeeds, `W` stops sending to `B1` and sends `Drop` (`drop_after_cas`).
    - `W` may give a handoff up only before the CAS is issued (`abort_only_before_cas`): after, which peer the head names is not known until the CAS answers.
+     A CAS that fails, as another host took the cell, may have landed before that, and its answer been lost: `W` then closes its stream to `B2` without a `Drop`, and `B2` deletes the replica itself if the head doesn't name it (section 6).
+     The same goes for the CAS that names a first peer.
    - With no `B2` to be had, `W` stops sending to `B1`, waits for S3 to have every commit, clears `wal_peer`, and drops `B1`.
      Its stream to `B1` stays open meanwhile: closed, `B1` would take the cell for an orphan (section 6) and fence `W`.
 3. Beside all this, `B1` closes and uploads the cells it is itself the writer of.
