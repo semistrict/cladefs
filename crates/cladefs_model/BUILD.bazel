@@ -1,0 +1,50 @@
+# Copyright 2027 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@cladefs_crate_deps//:defs.bzl", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*", "examples/**/*"], allow_empty = True),
+)
+
+cladefs_rust_library(
+    name = "cladefs_model",
+    srcs = glob(["src/**/*.rs"]),
+    # Decoder and oracle branches must never count toward daemon edge coverage.
+    sancov = False,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/cladefs_config",
+        "//crates/extent_device",
+        "//crates/formats",
+        "//crates/fuzz_engine",
+    ] + all_crate_deps(normal = True),
+)
+
+cladefs_rust_binary(
+    name = "corpus_inventory",
+    srcs = ["examples/corpus_inventory.rs"],
+    sancov = False,
+    deps = [":cladefs_model"] + all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "corpus_inventory_test",
+    crate = ":corpus_inventory",
+)
+
+cladefs_rust_test(
+    name = "cladefs_model_test",
+    srcs = ["tests/replay.rs"],
+    deps = [
+        ":cladefs_model",
+        "//crates/extent_device",
+    ] + all_crate_deps(normal_dev = True),
+)

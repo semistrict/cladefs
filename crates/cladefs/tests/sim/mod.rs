@@ -17,23 +17,19 @@
 pub mod bound;
 pub mod cluster;
 pub mod config;
-pub mod corpus;
 pub mod coverage_guards;
 pub mod executor;
 pub mod heal;
-pub mod logs;
 pub mod model;
 mod moves;
 pub mod observer;
-pub mod ops;
 pub mod reopening;
 pub mod rpc;
 pub mod rpc_inventory;
 pub mod rules;
-pub mod seed_gen;
-pub mod tape;
 
 pub use bound::{Bound, within};
+pub use cladefs_model::{corpus, ops, seed_gen, tape};
 pub use cluster::{
     CONTROL, Cluster, Cut, Cuts, DISK_FAULTS, GCS_ADDRESS, HARNESS_IP, Home, Kept, ODDS, PEERS,
     ROOTS, SCHEDULED_EVERY, STARTED_WITHIN, Seat, boot, boot_at, connect, connect_with, control,
@@ -42,7 +38,7 @@ pub use cluster::{
 };
 pub use config::{BucketFaultLevel, ClusterConfig};
 pub use coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
-pub use executor::{run_schedule, run_schedule_with_rules, run_tape};
+pub use executor::{run_schedule, run_tape};
 pub use observer::{CoverageReport, WalPhase};
 pub use ops::{Op, Schedule};
 pub use seed_gen::SeedProfile;
@@ -70,10 +66,6 @@ pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) 
     cfg
 }
 
-/// The most seeds that [`replay_corpus_and_report`] tries a [`corpus::Sought`] schedule with. One in
-/// a hundred reaches what the rarest is for, a run of which takes some 30 ms.
-const SOUGHT_AMONG: u64 = 2000;
-
 /// What replaying the seed corpus came to.
 pub struct Replayed {
     pub report: CoverageReport,
@@ -85,6 +77,8 @@ pub struct Replayed {
 /// Replays the entire programmatic seed corpus through the unified simulator, measuring live LLVM
 /// SanCov edge coverage, and merges what its schedules report.
 pub fn replay_corpus_and_report() -> Replayed {
+    use corpus::SOUGHT_AMONG;
+
     let mut cov = fuzz_engine::CoverageMap::new();
     let mut merged = CoverageReport::default();
     let mut astray = Vec::new();

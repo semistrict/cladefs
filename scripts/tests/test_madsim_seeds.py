@@ -39,6 +39,8 @@ FAKE_BIN_TESTS = {
         "cold_base::cold_base_hydration",
         "sim_corpus_reaches_all_modes_and_buggify_sites",
         "sim_coverage_guided_smoke",
+        "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take",
+        "logs_need_to_follow_needs_wal_follows",
         "workloads::zombies::takes_needs_x",
         "workloads::zombies::takes_needs_y",
     ],
@@ -70,6 +72,8 @@ class ParseTest(unittest.TestCase):
             (71, None),
             (115, ("a_test", "b_test")),
         ])
+        self.assertEqual(seeds.regression_cases("60 @swarm PR #336: backoff"),
+                         [(60, ("swarm",), "PR #336: backoff")])
         with self.assertRaisesRegex(ValueError, r"madsim-seeds:1: empty @target selector"):
             seeds.regression_entries("3 @ empty\n")
 
@@ -213,7 +217,8 @@ tests = json.loads((state_dir / "tests.json").read_text())[bin_name]
 
 if "--list" in sys.argv:
     for name in tests:
-        print(f"{name}: test")
+        if "--ignored" not in sys.argv or name == os.environ.get("FAKE_IGNORED"):
+            print(f"{name}: test")
     sys.exit(0)
 
 test_name = sys.argv[-1]
@@ -337,6 +342,12 @@ class RunTest(unittest.TestCase):
             phases[-1][1].add(call["test"])
         return phases
 
+    def test_ignored_mutation_fails_even_when_searches_are_skipped(self):
+        with mock.patch.dict(os.environ, {"FAKE_IGNORED": "logs_need_to_follow_needs_wal_follows"}):
+            status, _, calls, _ = self.run_seeds({}, "--no-searches")
+        self.assertIn("missing active negative test for wal_follows", str(status))
+        self.assertEqual(calls, [])
+
     def test_every_seed_runs_and_only_known_failures_pass(self):
         known = ("cladefs::madsim", "ephemeral_cells_survive_disk_faults",
                  panic("round 3: handing over: Errno(ENOENT)", 71))
@@ -345,7 +356,9 @@ class RunTest(unittest.TestCase):
         phases = self.phase_sequence(calls)
         self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1", "searches"])
         self.assertEqual(phases[-2][1], ONCE)
-        self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
+        self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x",
+                                         "workloads::zombies::takes_needs_y",
+                                         "logs_need_to_follow_needs_wal_follows"})
         self.assertEqual(bazel_calls[0][0], "build")
         self.assertEqual(calls[0]["headroom"], "0")
         self.assertEqual(calls[0]["peer_tls"], "crates/cladefs/tests/peer-tls")
@@ -397,7 +410,9 @@ class RunTest(unittest.TestCase):
         self.assertEqual(status, 0, said)
         phases = self.phase_sequence(calls)
         self.assertEqual(phases[-1][0][0], "searches")
-        self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
+        self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x",
+                                         "workloads::zombies::takes_needs_y",
+                                         "logs_need_to_follow_needs_wal_follows"})
         self.assertEqual(phases[-2][1], ONCE)
         for _, test_set in phases[:-2]:
             self.assertFalse(any("_needs_" in t for t in test_set) or test_set & ONCE)
@@ -513,8 +528,8 @@ class RunTest(unittest.TestCase):
     def test_pipelined_pool_runs_all_phases_with_multiple_workers(self):
         status, said, calls, _ = self.run_seeds({}, "--no-searches", "--jobs", "3")
         self.assertEqual(status, 0, said)
-        # 4 seeds * 7 simulated tests, and those run once.
-        self.assertEqual(len(calls), 4 * 7 + len(ONCE))
+        # 4 seeds * 8 simulated tests, and those run once.
+        self.assertEqual(len(calls), 4 * 8 + len(ONCE))
         self.assertIn("madsim: 4 seeds, 0 new failures, 0 known", said)
 
     def test_rule_searches_use_search_timeout_not_seed_timeout(self):

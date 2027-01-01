@@ -1,0 +1,19 @@
+[package]
+name = "cladefs_model"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cladefs_config.workspace = true
+extent_device.workspace = true
+formats.workspace = true
+fuzz_engine.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.157"
+
+[lints]
+workspace = true

@@ -9,7 +9,6 @@
   "crates/cladefs/tests/madsim/cold_base.rs": 11,
   "crates/cladefs/tests/madsim/read_only.rs": 12,
   "crates/cladefs/tests/sim/cluster.rs": 2,
-  "crates/cladefs/tests/sim/ops.rs": 7,
   "crates/cladefs_fskit/src/ffi.rs": 1,
   "crates/cladefs_lisafs_guest/src/file_stress.rs": 7,
   "crates/machined/src/checks.rs": 4,

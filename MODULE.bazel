@@ -152,6 +152,7 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs_gofer:Cargo.toml",
     "//crates/cladefs_guest:Cargo.toml",
     "//crates/cladefs_lisafs_guest:Cargo.toml",
+    "//crates/cladefs_model:Cargo.toml",
     "//crates/cladefs_nfs_guest:Cargo.toml",
     "//crates/cladefs_config:Cargo.toml",
     "//crates/cladefs_core:Cargo.toml",

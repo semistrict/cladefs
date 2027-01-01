@@ -5,7 +5,7 @@
 //! Where a cell's commits may be that its bucket may lack, as the model knows it: what a host may
 //! bring back that no other host reads.
 
-use cladefs_core::ExtentId;
+use extent_device::ExtentId;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The logs of a cell, each with the extents that a commit it may hold wrote or freed, but for those

@@ -24,6 +24,7 @@ CLADEFS_MADSIM_PREBUILT=DIR runs DIR's, building nothing: so that a night's shar
 run one build's binaries rather than each building them again (Nightly, board 17468).
 
 Usage: scripts/madsim-seeds.py --first FIRST --count COUNT [OPTIONS]
+       scripts/madsim-seeds.py parity  # JSON checklist, including the separate fuzz target
 """
 
 import argparse
@@ -39,6 +40,7 @@ import sys
 import threading
 
 from pylib.repo import ROOT
+from pylib.sim_inventory import require_mutations
 
 REGRESSIONS = ROOT / "crates" / "cladefs" / "tests" / "madsim-seeds"
 KNOWN = ROOT / "crates" / "cladefs" / "tests" / "madsim-known"
@@ -82,8 +84,8 @@ def default_bazel_config():
     return os.environ.get("CLADEFS_MADSIM_BAZEL_CONFIG") or "madsim"
 
 
-def regression_entries(text):
-    """The regression entries crates/cladefs/tests/madsim-seeds lists: `(seed, targets)` where
+def regression_cases(text):
+    """The regression cases in madsim-seeds: `(seed, targets, description)` where
     `targets` is an optional tuple of exact test names given by a second `@test[,test...]` word,
     or `None` when the line targets the whole simulated suite."""
     entries = []
@@ -98,8 +100,17 @@ def regression_entries(text):
             if not names:
                 raise ValueError(f"madsim-seeds:{number}: empty @target selector: {line!r}")
             targets = names
-        entries.append((seed, targets))
+        # Preserve references such as "PR #336" in the description. Only the seed
+        # and selector above use the runner's comment-stripping convention.
+        fields = 2 if targets else 1
+        parts = line.split(None, fields)
+        bug = parts[fields] if len(parts) > fields else ""
+        entries.append((seed, targets, bug))
     return entries
+
+
+def regression_entries(text):
+    return [(seed, targets) for seed, targets, _ in regression_cases(text)]
 
 
 def regression_seeds(text):
@@ -175,9 +186,9 @@ class Failure:
         return f"{said}: {self.replay()}"
 
 
-def build_binaries(config):
+def build_binaries(config, targets=TARGETS):
     """Builds all madsim_test targets once via Bazel and returns `[(binary_name, Path)]`."""
-    labels = [label for _, label in TARGETS]
+    labels = [label for _, label in targets]
     build_cmd = ["bazel", "build", f"--config={config}", *labels]
     status = subprocess.run(build_cmd, cwd=ROOT).returncode
     if status != 0:
@@ -208,7 +219,7 @@ def build_binaries(config):
         by_label[norm_label] = path
 
     built = []
-    for binary_name, label in TARGETS:
+    for binary_name, label in targets:
         path = by_label.get(label)
         if path is None or not path.exists():
             sys.exit(f"madsim: bazel cquery did not resolve executable for {label}")
@@ -242,12 +253,14 @@ def prebuilt(directory):
     return found
 
 
-def list_tests(binaries):
-    """Lists runnable (non-ignored) libtest cases across all built madsim test binaries."""
+def list_tests(binaries, *, ignored_only=False):
+    """Lists all libtest cases or just the ignored ones across the built binaries."""
     discovered = []
     for binary_name, path in binaries:
-        proc = subprocess.run([str(path), "--list", "--format", "terse"],
-                              cwd=ROOT, capture_output=True, text=True)
+        args = [str(path), "--list", "--format", "terse"]
+        if ignored_only:
+            args.append("--ignored")
+        proc = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             sys.exit(f"madsim: failed to list tests in {binary_name} ({path}): exit {proc.returncode}")
@@ -509,7 +522,32 @@ def parse_shard(spec):
     return index, total
 
 
+def parity():
+    """List the current suite without running it or changing seed-runner selection."""
+    import json
+    from pylib.sim_inventory import checklist
+
+    fuzz = "cladefs::madsim_fuzz"
+    targets = (*TARGETS, (fuzz, "//crates/cladefs:madsim_fuzz_test"),
+               ("corpus", "//crates/cladefs_model:corpus_inventory"))
+    binaries = build_binaries(default_bazel_config(), targets)
+    _, exporter = binaries.pop()
+    corpus = json.loads(subprocess.check_output([exporter], cwd=ROOT))
+    discovered = list_tests(binaries)
+    ignored = set(list_tests(binaries, ignored_only=True))
+    phases = {}
+    for selection in (SIMULATED, ONCE, SEARCHES):
+        for item in select_tests(discovered, selection):
+            binary, _, test = item
+            phase = "fuzz" if binary == fuzz else selection
+            phases[binary, test] = "ignored" if item in ignored else phase
+    print(json.dumps(checklist(regression_cases(REGRESSIONS.read_text()), phases, corpus), indent=2))
+    return 0
+
+
 def main(argv):
+    if argv == ["parity"]:
+        return parity()
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--first", type=int, required=True)
     parser.add_argument("--count", type=int, required=True)
@@ -593,6 +631,12 @@ def main(argv):
         return 0
     binaries = prebuilt(from_dir) if from_dir else build_binaries(config)
     discovered = list_tests(binaries)
+    # Check both standing mutations before sharding, even on PRs that skip searches.
+    ignored = set(list_tests([item for item in binaries if item[0] == BINARY], ignored_only=True))
+    try:
+        require_mutations({item[2] for item in discovered if item[0] == BINARY and item not in ignored})
+    except ValueError as error:
+        sys.exit(f"madsim: {error}")
     by_selection = {
         SIMULATED: select_tests(discovered, SIMULATED),
         ONCE: select_tests(discovered, ONCE),

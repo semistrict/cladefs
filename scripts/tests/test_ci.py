@@ -171,6 +171,9 @@ class Ci(unittest.TestCase):
         self.assertIn("unit", {e["name"] for e in crate_bazel_pr["linux"]})
         self.assertIn("madsim", {e["name"] for e in crate_bazel_pr["linux"]})
 
+        model_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs_model/src/model.rs"])
+        self.assertIn("madsim", {e["name"] for e in model_pr["linux"]})
+
         # Mutant-only edits under crates/ run scripts alone (not heavy Rust/madsim jobs).
         mutant_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/mutants/foo.patch"])
         self.assertEqual([e["name"] for e in mutant_pr["linux"]], ["scripts"])

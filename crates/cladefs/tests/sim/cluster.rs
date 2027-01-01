@@ -440,7 +440,7 @@ impl Cluster {
     /// Boots a fresh simulated cluster according to `config`.
     pub async fn boot(config: ClusterConfig) -> Self {
         let _ = cladefs::cladefsd::logging::to_stderr();
-        let initial_odds = config.initial_bucket_faults.odds();
+        let initial_odds = super::config::odds(config.initial_bucket_faults);
         let mut background = Vec::new();
 
         let (bucket, faults, objects, gcs) = match config.bucket {
@@ -459,7 +459,7 @@ impl Cluster {
                 (b, g, Some(objs), None)
             }
             BucketBackend::GcsRegional | BucketBackend::GcsZonal => {
-                let layout = config.bucket.gcs_layout().unwrap();
+                let layout = super::coverage_guards::gcs_layout(config.bucket).unwrap();
                 let server =
                     Arc::new(bucket_cell::gcs_server::GcsServer::new(&[("cells", layout)]));
                 let address: SocketAddr = GCS_ADDRESS.parse().unwrap();

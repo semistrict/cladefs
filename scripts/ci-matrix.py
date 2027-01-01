@@ -91,7 +91,7 @@ PATTERNS = {
     ),
     "madsim": re.compile(
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
-        r"cladefs_wire|cladefsd|cladefs|libcladefs|sqlite_cladefs|extent_frame|extent_keys|formats|"
+        r"cladefs_wire|cladefsd|cladefs|cladefs_model|libcladefs|sqlite_cladefs|extent_frame|extent_keys|formats|"
         r"formats_macros|base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
         rf"gcs_proto|fault_injection|unkernel_host)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
@@ -154,7 +154,7 @@ PATTERNS = {
     # Real-kernel Falsim smoke (`uffd_commit_vq`): covers Linux UFFD + F_COMMIT_VQ + O_DIRECT +
     # VirtIO disk power-loss faults + tools/falsim harness packaging without overlapping MadSim.
     "falsim_smoke": re.compile(
-        r"^(tools/falsim/|vendor/falsim$|scripts/tests/falsim_native\.py$|crates/(cladefsd|local_cell|bucket_cell|cladefs_core|cladefs|"
+        r"^(tools/falsim/|vendor/falsim$|scripts/tests/falsim_native\.py$|crates/(cladefsd|local_cell|bucket_cell|cladefs_core|cladefs|cladefs_model|"
         r"sqlite_cladefs|cladefs_wire|cladefs_proto|extent_frame|extent_keys|formats|"
         rf"formats_macros|base32_id|extent_device|block_device|cladefs_config)/|"
         rf"{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
