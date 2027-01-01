@@ -34,9 +34,10 @@
 //!   refuses to start with, naming both (TASK-411.28: every cell is encrypted).
 
 use crate::bucket::{self, Bucket, Created, Updated};
+use crate::head;
 use crate::identity::{self, NAMED};
 use crate::keys::{KmsKey, Kmses, Unfound};
-use crate::layout;
+use crate::layout::{self, CellId};
 use crate::object_bucket::ObjectBucket;
 use extent_keys::kms::bucket::{self as formats, KekObject, TenantKek};
 use extent_keys::kms::master::{MASTER_KEY_FILE_VAR, MASTER_KEY_VAR, MasterKeyId, MasterKeys};
@@ -1044,16 +1045,34 @@ impl HostKmses {
         }
     }
 
-    /// Refuses renaming `tenant`'s KEK if the tenant has cells in the host's bucket.
+    /// Refuses renaming `tenant`'s KEK if the tenant has cells in the host's bucket, but for those
+    /// whose heads say that nothing is wrapped under its name ([`keyless`]).
     async fn cell_less(&self, tenant: u64) -> Result<(), Unreloaded> {
+        /// Heads read at once: a caller that kept asking for a cell left one each time.
+        const AT_ONCE: usize = 16;
         let bucket_name = "the host's bucket".to_owned();
         let unreached = |why: String| Unreloaded::Unreached(format!("{bucket_name}: {why}"));
-        let first =
-            async { std::pin::pin!(crate::cell::of_tenant(&*self.home, tenant)).next().await };
-        match within(bucket_name.clone(), first).await? {
+        let first = async {
+            let read = async |cell: Result<CellId, bucket::Refused>| {
+                let cell = cell.map_err(|refused| refused.to_string())?;
+                let head = head::get_record(&*self.home, cell).await;
+                let head = head.map_err(|err| format!("the head of cell {cell}: {err}"))?;
+                Ok((cell, head.is_some_and(|head| keyless(&head))))
+            };
+            let cells = crate::cell::of_tenant(&*self.home, tenant);
+            let mut cells = std::pin::pin!(cells.map(read).buffered(AT_ONCE));
+            while let Some(read) = cells.next().await {
+                match read {
+                    Ok((_, true)) => {}
+                    Ok((cell, false)) => return Ok(Some(cell)),
+                    Err(why) => return Err(why),
+                }
+            }
+            Ok(None)
+        };
+        match within(bucket_name.clone(), first).await?.map_err(unreached)? {
             None => Ok(()),
-            Some(Err(refused)) => Err(unreached(refused.to_string())),
-            Some(Ok(cell)) => Err(Unreloaded::InUse(format!(
+            Some(cell) => Err(Unreloaded::InUse(format!(
                 "{}: tenant {tenant}'s KEK would be renamed, and it has cells in \
                  {bucket_name} ({cell} among them), whose KEKs are wrapped under its \
                  name now and would open no more (board 2062): keep its name",
@@ -1069,6 +1088,13 @@ impl HostKmses {
             HostKms::Bucket(kms) => (self.own_key.clone(), kms.clone()),
         }
     }
+}
+
+/// cladefs: whether `head` is of a cell that is gone and never had a key: what is left of one whose
+/// making failed (`lifecycle::delete_untold`), as its tenant's KEK was not to be had. A cell deleted
+/// with its keys isn't: they are wrapped until the collector removes it.
+fn keyless(head: &layout::Head) -> bool {
+    head.deleted() && head.keks.is_empty() && head.deks.is_empty() && head.inherited.is_empty()
 }
 
 /// cladefs: how long [`HostKmses::shred`] waits for events publishing before reporting failure.
@@ -1228,5 +1254,58 @@ mod tests {
             assert!(bucket.get(&kek_key).await.is_ok());
             assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE);
         });
+    }
+
+    /// A making that failed as its tenant's key was not to be had leaves an ended head, which must
+    /// not keep the tenant from being given the right key: every making that failed would (board
+    /// 19989's heads, board 8487's reload). A cell with keys does, deleted or not, as does a live
+    /// one yet to be given any.
+    #[tokio::test]
+    async fn a_making_that_failed_keeps_no_tenant_from_another_key() {
+        use crate::key_records::Kek;
+        use crate::lifecycle::{self, Maker, OnHost};
+        use extent_keys::kms::openbao::TOKEN_ENV;
+        const TENANT: u64 = 7;
+        let cell = |id| CellId { tenant: TENANT, id };
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let name = |key: &str| {
+            std::fs::write(&keys, format!("{} {key}\n", base32_id::Short(TENANT))).unwrap();
+        };
+        name("first");
+        // No server: a reload asks none.
+        let url = format!("openbao://127.0.0.1:1/transit?key=t-{{tenant}}&keys={}", keys.display());
+        let vars = Arc::new(Vars::new([(TOKEN_ENV.to_owned(), "token".to_owned())]));
+        let kms = kms::from_url_with(&url, &vars, Origin::Host).unwrap();
+        let home = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+        let kmses = HostKmses::new(home.clone(), HostKms::Named(url, kms), vars, None);
+
+        // More than are read at once.
+        for id in 1..=40 {
+            let maker = Maker { on: OnHost { incarnation: 101, copy: 1 }, token: 20, takings: &[] };
+            assert!(lifecycle::delete_untold(&*home, cell(id), 5, maker).await.unwrap());
+        }
+        name("second");
+        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT]);
+
+        name("third");
+        let refused = async |why: &str| {
+            let refused = kmses.reload().await.unwrap_err();
+            let named = format!("{} among them", cell(50));
+            assert!(
+                matches!(&refused, Unreloaded::InUse(said) if said.contains(&named)),
+                "{why}: {refused:?}"
+            );
+        };
+        assert!(lifecycle::create(&*home, cell(50), 5).await.unwrap());
+        refused("a live cell yet to be given keys").await;
+        // Its keys as a taking gives them.
+        let mut head = head::get_record(&*home, cell(50)).await.unwrap().unwrap();
+        head.keks = vec![Kek { generation: 1, wrapped: Wrapped(vec![1, 2, 3, 4]) }];
+        let record = layout::Record::of(&head).encode().unwrap();
+        home.put(&layout::head(cell(50)), record.into(), PutMode::Overwrite).await.unwrap();
+        refused("a live cell").await;
+        lifecycle::delete(&*home, cell(50), 5, 1).await.unwrap();
+        refused("a deleted cell with its keys").await;
     }
 }
