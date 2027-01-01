@@ -376,7 +376,9 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
     match err {
         Error::Fenced | Error::Deleted => Some(Errno::EROFS),
         Error::Stale | Error::Diverged => Some(Errno::ESTALE),
-        Error::WalHeld { .. } | Error::WalUnreadable { .. } => Some(Errno::EBUSY),
+        Error::WalHeld { .. } | Error::WalRestarted { .. } | Error::WalUnreadable { .. } => {
+            Some(Errno::EBUSY)
+        }
         Error::WalUnavailable { .. } => Some(Errno::ENOTSUP),
         Error::NoCell => Some(Errno::ENOENT),
         Error::IdTaken(_) | Error::OtherKind(_) => Some(Errno::EEXIST),

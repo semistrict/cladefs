@@ -65,7 +65,7 @@ pub(crate) async fn read_trusted(
         log::warn!("cladefsd: reading head of {cell}: {err}");
         let failure = local_cell::upload::Failure::Bucket(err);
         let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-        CellError { errno, reason: Some(failure.to_string()) }
+        CellError { errno, reason: Some(failure.to_string()), wal_restarted: false }
     })
 }
 
@@ -73,7 +73,11 @@ pub(crate) async fn read_trusted(
 pub(crate) fn read_head(
     read: &bucket_cell::head::Read,
 ) -> Result<Option<bucket_cell::layout::Head>, CellError> {
-    read.head().map_err(|err| CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
+    read.head().map_err(|err| CellError {
+        errno: Errno::EIO,
+        reason: Some(err.to_string()),
+        wal_restarted: false,
+    })
 }
 
 pub(crate) async fn authorize_cross_tenant_version(
@@ -127,7 +131,7 @@ pub(crate) async fn upload_pending(
             .map_err(|err| {
                 let reason = format!("waiting for {} to close: {err}", of.display());
                 log::warn!("cladefsd: {reason}");
-                CellError { errno: Errno::EBUSY, reason: Some(reason) }
+                CellError { errno: Errno::EBUSY, reason: Some(reason), wal_restarted: false }
             })?;
     }
 

@@ -1820,3 +1820,99 @@ async fn peer_wal_cut_short_interrupts_stalled_detach() {
         .unwrap();
     wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
 }
+
+/// Regression test for the orphan self-drainer wedge found by Falsim `k8s_rolling_churn`:
+/// when `drain_one_orphan` takes `<C>head` (`E1 -> E2`, keeping `<C>head.wal_peer` at `E1`) and
+/// its upload then hits a transient failure (`upload::gather` -> `EIO`), the next drain iteration
+/// must recognize `<C>head.holder` as its own prior self-drain take and retry `E2 -> E3` instead
+/// of mistaking `E2` for a replacement writer and wedging `SIGTERM` drain forever.
+#[madsim::test]
+async fn peer_wal_orphan_drain_retries_after_transient_upload_failure() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peer_wal(3));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    mgr.spawn(async {
+        for h in 1..=3 {
+            let _ = connect(h).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let cell = create_wal_disk(&mgr).await;
+    let (baseline_tx, baseline_rx) = futures::channel::oneshot::channel();
+    let (tail_tx, tail_rx) = futures::channel::oneshot::channel();
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+
+    let writer = nodes[0].spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await);
+        let s1 = g.next_sequence().await.unwrap();
+        let b1 = wal_block(801, s1, 4096);
+        g.write(cladefs::ExtentId { cell, sequence: s1 }, 0, &b1).await.unwrap();
+        g.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let s2 = g.next_sequence().await.unwrap();
+        let b2 = wal_block(802, s2, 4096);
+        g.write(cladefs::ExtentId { cell, sequence: s2 }, 0, &b2).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        baseline_tx.send((s1, b1, s2, b2)).unwrap();
+
+        tail_rx.await.unwrap();
+        let s3 = g.next_sequence().await.unwrap();
+        let b3 = wal_block(803, s3, 4096);
+        g.write(cladefs::ExtentId { cell, sequence: s3 }, 0, &b3).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        ready_tx.send((s3, b3)).unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let (s1, b1, s2, b2) = baseline_rx.await.unwrap();
+    let backup = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    let b1_host = host_index_for_addr(&backup.addr, 3);
+    let survivor = if b1_host == 2 { 3 } else { 2 };
+
+    // Hold cold uploads so `s3` lives ONLY on the backup peer when Host 1 crashes.
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    tail_tx.send(()).unwrap();
+    let (s3, b3) = ready_rx.await.unwrap();
+
+    // Crash Host 1 without dropping its backup replica on `b1_host`.
+    writer.abort();
+    kill_down(nodes[0].id()).await;
+    faults.set(Odds::NONE);
+
+    // Fail the FIRST `upload::gather` call after `drain_one_orphan` takes `<C>head` (`E1 -> E2`),
+    // forcing `open_cell.wait_uploaded()` to return `Errno(EIO)` while `wal_peer` is still set.
+    let _clear_gather = RemoveFailpoint("upload::gather");
+    fail::cfg("upload::gather", "1*return").unwrap();
+
+    // Controlled drain on the backup peer must retry orphan self-drain (`E2 -> E3`), upload `s3`,
+    // clear `<C>head.wal_peer`, drop its replica, and finish cleanly instead of wedging.
+    let b1_handle = nodes[(b1_host - 1) as usize].clone();
+    let b1_node = b1_handle.id();
+    let drained = b1_handle
+        .spawn(async move { daemon_on(b1_node).unwrap().drain(Duration::from_secs(15)).await })
+        .await
+        .unwrap();
+    assert!(
+        drained.is_ok(),
+        "backup peer wedged during SIGTERM drain after transient upload::gather failure: {drained:?}"
+    );
+    drop(_clear_gather);
+
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
+
+    // Confirm the survivor reads all three commits (including Peer-WAL-only `s3`) from the bucket
+    // after `b1_host` has drained and shut down.
+    mgr.spawn(async move { take_wal_cell(survivor, cell, 20, false).await.unwrap() })
+        .await
+        .unwrap();
+    let mut expected = BTreeMap::new();
+    expected.insert(s1, b1);
+    expected.insert(s2, b2);
+    expected.insert(s3, b3);
+    verify_blocks(nodes[(survivor - 1) as usize].clone(), cell, expected).await;
+}

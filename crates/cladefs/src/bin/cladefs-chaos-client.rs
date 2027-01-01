@@ -5790,7 +5790,7 @@ mod linux_main {
                     tenant,
                     cell,
                     kind: proto::CellKind::Disk as i32,
-                    fsync: proto::FsyncLevel::Ordered as i32,
+                    fsync: parse_fsync_level(req),
                     upload_interval_ms: None,
                     ephemeral: false,
                     force_drop_wal: false,

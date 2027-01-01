@@ -91,7 +91,11 @@ pub(crate) async fn check_whole(daemon: &Daemon, path: &Path) -> Result<(), Cell
     unclaimed(daemon, path).await?;
     match host_fs::blocking_async(|| daemon.host.local().lost_commits(path)).await {
         None => Ok(()),
-        Some(lost) => Err(CellError { errno: Errno::EIO, reason: Some(lost.to_string()) }),
+        Some(lost) => Err(CellError {
+            errno: Errno::EIO,
+            reason: Some(lost.to_string()),
+            wal_restarted: false,
+        }),
     }
 }
 
@@ -203,7 +207,11 @@ impl Here {
         // Convert task failure into an error for the caller below.
         let res = guard.task.as_mut().expect("open task present").await.unwrap_or_else(|err| {
             log::error!("cladefsd: opening cell task: {err}");
-            Err(CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
+            Err(CellError {
+                errno: Errno::EIO,
+                reason: Some(err.to_string()),
+                wal_restarted: false,
+            })
         });
         guard.task = None;
         Ok(Self { daemon: Arc::clone(daemon), held: Some(res?) })

@@ -598,6 +598,53 @@ async fn a_backup_peer_that_uploads_leaves_the_cell_to_a_restarted_host() {
     a_backup_peer_that_uploads_takes_no_cell_away(true).await;
 }
 
+/// Regression test for review rev_Hd1h0vIN4DzcIBd- (#1/#4): if a backup peer's orphan self-drain
+/// retries after a transient upload failure (bumping `<C>head.epoch` to `E + 2` or higher while
+/// keeping `head.copy` on `SOURCE` and `head.wal_peer.epoch == E`), and the backup peer then dies
+/// permanently before uploading, `SOURCE` must still recognize its own closed log as whole and
+/// upload every commit without requiring `declare-wal-lost`.
+#[madsim::test]
+async fn a_backup_peer_that_retries_orphan_drain_leaves_the_cell_to_its_host() {
+    struct ClearFailpoint(&'static str);
+    impl Drop for ClearFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    let scene = Scene::new(4).await;
+    bucket_cell::buggify::disable();
+    let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
+    let (backup, [_, reader]) = around(&scene, &cell).await;
+    let epoch = plan.cells[0].writer_epoch;
+
+    // Force orphan self-drain uploads to fail so `backup` takes the head at least twice
+    // (`E -> E + 1 -> E + 2`) before dying.
+    let _clear = ClearFailpoint("upload::gather");
+    fail::cfg("upload::gather", "return").unwrap();
+    let draining = scene.node(backup).spawn(async { serving().await.drain(DRAIN).await });
+    let bound = Bound::new(UPLOADED_WITHIN);
+    while scene.head(&cell).await.epoch < epoch + 2 {
+        assert!(!bound.passed(), "backup peer did not retry orphan drain to epoch >= E+2: {bound}");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mid = scene.head(&cell).await;
+    assert_eq!(
+        mid.wal_peer.as_ref().map(|p| p.epoch),
+        Some(epoch),
+        "repeated orphan self-drain must preserve wal_peer.epoch"
+    );
+    drop(_clear);
+
+    // Permanently lose the backup peer after >= 2 unseen orphan takes: `SOURCE` still holds the
+    // whole closed log and must drain cleanly without operator loss declaration.
+    scene.gone(backup).await;
+    drop(draining);
+    scene.retired(SOURCE).await;
+    assert_eq!(scene.head(&cell).await.wal_peer, None);
+    scene.found_by(reader, &cell).await;
+}
+
 /// The same with both told to drain at once, as a deployment's end tells them.
 #[madsim::test]
 async fn a_moved_cell_and_its_backup_peer_can_drain_together() {
@@ -1320,6 +1367,100 @@ async fn cut_short_wal_close_with_uploaded_commits_still_detaches_on_drain() {
     scene.retired(SOURCE).await;
     assert_eq!(scene.head(&written).await.wal_peer, None);
     scene.retired(backup_host).await;
+    scene.found_by(reader, &written).await;
+}
+
+/// Regression test for the Falsim `concurrent_control` Peer WAL drain wedge: if a `Fsync::Wal`
+/// cell has un-uploaded Peer WAL commits, its backup peer restarts (new incarnation, wiping its
+/// `<disk>/peer-wal/` scratch), and the writer host also restarts with un-uploaded local commits
+/// (losing `WholeLogs` in memory), `unattended::upload` receives `WalRestarted` (`WrongIncarnation`)
+/// on preflight. A subsequent `SIGTERM` drain must finish promptly without spinning in
+/// `unattended::finish` until the shutdown deadline, while still reporting the un-uploaded cell in
+/// `Left`.
+#[madsim::test]
+async fn unattended_drain_does_not_wedge_when_backup_peer_restarted() {
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let (written, guest) = scene.writing(FsyncLevel::Wal, 1).await.remove(0);
+    let stat = scene.stat(SOURCE, &written).await.expect("the source's cell");
+    assert!(stat.uploaded < stat.committed, "expected un-uploaded Peer WAL commits: {stat:?}");
+
+    // Kill SOURCE while the bucket is still gated so its live uploader cannot upload the tail or
+    // clear `wal_peer`, then restore the bucket, read which backup peer holds the tail, restart
+    // `backup_host` (minting a fresh incarnation and wiping its `peer-wal/` scratch), and restart
+    // SOURCE on its preserved disk (losing in-memory `WholeLogs`).
+    let source_node = scene.node(SOURCE).id();
+    node_local::kill_now(source_node);
+    std::mem::forget(guest);
+    host_fs::copy_disk(source_node, source_node);
+    scene.gate.set(Odds::NONE);
+    let backup = scene.head(&written).await.wal_peer.expect("wal commit attached a backup peer");
+    let backup_host = (2..=3)
+        .find(|&h| peer(h).to_string() == backup.addr)
+        .expect("backup peer matches a cluster host");
+    scene.restarts_its_daemon(backup_host).await;
+    restart_host(source_node).await;
+    scene.serves(SOURCE).await;
+    assert_eq!(
+        scene.head(&written).await.wal_peer.as_ref().map(|p| p.incarnation),
+        Some(backup.incarnation),
+        "head still names the restarted backup peer's old incarnation"
+    );
+
+    let started = madsim::time::Instant::now();
+    let drain_budget = Duration::from_secs(10);
+    let left = scene
+        .drained(SOURCE, drain_budget)
+        .await
+        .expect_err("WalRestarted cell remains unuploaded on SOURCE");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "drain wedged on restarted backup peer (took {elapsed:?}, budget {drain_budget:?}): {left}"
+    );
+    assert!(left.unuploaded > 0, "WalRestarted cell must still be reported as unuploaded: {left}");
+}
+
+/// Regression test for review rev_Hd1h0vIN4DzcIBd- (#2/#5): a transient backup-peer disk read
+/// error (`PeerWalError::Io` -> `WalUnreadable`) during the final drain pass (`Ending::NoneComes`)
+/// must be retried rather than giving up permanently like `WalRestarted` (`WrongIncarnation`).
+#[madsim::test]
+async fn unattended_drain_retries_transient_peer_wal_read_error() {
+    struct ClearFailpoint(&'static str);
+    impl Drop for ClearFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let (written, guest) = scene.writing(FsyncLevel::Wal, 1).await.remove(0);
+    let stat = scene.stat(SOURCE, &written).await.expect("the source's cell");
+    assert!(stat.uploaded < stat.committed, "expected un-uploaded Peer WAL commits: {stat:?}");
+
+    // Crash and restart SOURCE (preserving its disk but losing in-memory `WholeLogs`) while
+    // keeping `backup_host` alive so SOURCE must stream the tail from `backup_host` on drain.
+    let source_node = scene.node(SOURCE).id();
+    node_local::kill_now(source_node);
+    std::mem::forget(guest);
+    host_fs::copy_disk(source_node, source_node);
+    scene.gate.set(Odds::NONE);
+    let backup = scene.head(&written).await.wal_peer.expect("wal commit attached a backup peer");
+    let backup_host = (2..=3)
+        .find(|&h| peer(h).to_string() == backup.addr)
+        .expect("backup peer matches a cluster host");
+    let reader = if backup_host == 2 { 3 } else { 2 };
+    restart_host(source_node).await;
+    scene.serves(SOURCE).await;
+
+    // Inject two transient `PeerWalError::Io` failures on `backup_host`'s replica reads: SOURCE's
+    // final drain must retry past them and upload every acknowledged commit cleanly.
+    let _clear = ClearFailpoint("peer_wal::read");
+    fail::cfg("peer_wal::read", "2*return->off").unwrap();
+    scene.retired(SOURCE).await;
+    drop(_clear);
+    assert_eq!(scene.head(&written).await.wal_peer, None);
     scene.found_by(reader, &written).await;
 }
 

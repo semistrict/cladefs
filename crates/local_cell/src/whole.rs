@@ -17,9 +17,11 @@
 //! In memory alone: whether a cell closed so is what a crash of its host leaves in doubt.
 //!
 //! A log is whole only as long as no other directory's writer took the cell since. The cell's head
-//! says so: it names the directory still, and its epoch is at most one past the one the log was
-//! whole at, that one a taking for this very directory which never got to open the cell, or the
-//! move that brought it.
+//! says so: it names the directory still, and either its epoch is at most one past the one the log
+//! was whole at (a taking for this very directory which never got to open the cell, or the move
+//! that brought it), or `head.wal_peer` still names the same writer epoch this closed log ended at
+//! (one or more orphan self-drain attempts by the cell's own backup peer, which keep `head.copy`
+//! unchanged and commit nothing beyond what this closed log already holds).
 
 use crate::by_dir::ByDir;
 use bucket_cell::layout::Head;
@@ -32,8 +34,10 @@ enum Log {
     /// by the writer of `epoch`.
     Open { epoch: u64 },
     /// Its cell is closed, and with the bucket it holds every commit of the cell's up to `through`,
-    /// the last of any writer's up to that of `epoch`.
-    Whole { through: u64, epoch: u64 },
+    /// the last of any writer's up to that of `epoch`. When closed locally, `wal_epoch` remembers
+    /// that writer's epoch so repeated orphan self-drain takes by its own backup peer (which keep
+    /// `head.copy` and `head.wal_peer.epoch == wal_epoch`) never disown this complete local log.
+    Whole { through: u64, epoch: u64, wal_epoch: Option<u64> },
 }
 
 /// The logs of a host's cells known to be whole, by their directories. See the module docs.
@@ -51,7 +55,7 @@ impl WholeLogs {
     /// them `through`. Says nothing of one that no writer opened.
     pub(crate) fn closed(&self, dir: &Path, through: u64) {
         self.0.update(dir, |log| match log {
-            Log::Open { epoch } => Log::Whole { through, epoch },
+            Log::Open { epoch } => Log::Whole { through, epoch, wal_epoch: Some(epoch) },
             whole @ Log::Whole { .. } => whole,
         });
     }
@@ -59,7 +63,7 @@ impl WholeLogs {
     /// The log a hand-over is bringing to the directory of the key `dir` is whole up to `through`,
     /// at `epoch`. Of a cell that opened here since, what its opening says holds.
     pub(crate) fn brought(&self, dir: &Path, through: u64, epoch: u64) {
-        self.0.set_if_none(dir, Log::Whole { through, epoch });
+        self.0.set_if_none(dir, Log::Whole { through, epoch, wal_epoch: None });
     }
 
     pub(crate) fn remove(&self, dir: &Path) {
@@ -69,15 +73,19 @@ impl WholeLogs {
     /// The last commit of the log in the directory of the key `dir`, which is `copy`, if the log is
     /// whole by `head`, its cell's.
     pub(crate) fn through(&self, dir: &Path, copy: Option<u64>, head: &Head) -> Option<u64> {
-        let Some(Log::Whole { through, epoch }) = self.0.get(dir) else { return None };
+        let Some(Log::Whole { through, epoch, wal_epoch }) = self.0.get(dir) else { return None };
         let taken_once = epoch.checked_add(1).is_some_and(|next| head.epoch <= next);
-        if !head.is_in(copy) || head.epoch < epoch || !taken_once {
+        let same_wal_epoch =
+            wal_epoch.is_some_and(|we| head.wal_peer.as_ref().is_some_and(|peer| peer.epoch == we));
+        if !head.is_in(copy) || head.epoch < epoch || !(taken_once || same_wal_epoch) {
             return None;
         }
         // Whole at that taking too, which committed nothing: so that several in a row that fail to
         // open the cell, their bucket's trouble passing, don't leave it in doubt.
         self.0.update(dir, |log| match log {
-            Log::Whole { through, .. } => Log::Whole { through, epoch: head.epoch },
+            Log::Whole { through, wal_epoch, .. } => {
+                Log::Whole { through, epoch: head.epoch, wal_epoch }
+            }
             open @ Log::Open { .. } => open,
         });
         Some(through)

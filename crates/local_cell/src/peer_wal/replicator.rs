@@ -717,6 +717,7 @@ impl PeerWalReplicator {
                 stream.close(false).await;
                 return Ok(false);
             }
+            bucket_cell::buggify::probe("peer_wal.peer_attached");
             self.state_changed.notify_waiters();
             self.spawn_drain_watcher(&stream);
             return Ok(true);
@@ -935,6 +936,7 @@ impl PeerWalReplicator {
                             let max_peer_acked = g.max_peer_acked;
                             if completes_commit {
                                 self.note_durable(seq);
+                                bucket_cell::buggify::probe("peer_wal.ack_via_peer");
                                 bucket_cell::trace_peer_wal!(
                                     Some(self.cell),
                                     bucket_cell::spec_trace::PeerWalEventKind::AckViaPeer {
@@ -1010,6 +1012,7 @@ impl PeerWalReplicator {
                             let max_peer_acked = g.max_peer_acked;
                             if completes_commit {
                                 self.note_durable(seq);
+                                bucket_cell::buggify::probe("peer_wal.ack_via_peer");
                                 bucket_cell::trace_peer_wal!(
                                     Some(self.cell),
                                     bucket_cell::spec_trace::PeerWalEventKind::AckViaPeer {
@@ -1110,6 +1113,7 @@ impl PeerWalReplicator {
                             let max_peer_acked = g.max_peer_acked;
                             if completes_commit {
                                 self.note_durable(seq);
+                                bucket_cell::buggify::probe("peer_wal.ack_via_peer");
                                 bucket_cell::trace_peer_wal!(
                                     Some(self.cell),
                                     bucket_cell::spec_trace::PeerWalEventKind::AckViaPeer {

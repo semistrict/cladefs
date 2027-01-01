@@ -190,13 +190,25 @@ struct Turn {
 struct Turns {
     of: BTreeMap<PathBuf, Turn>,
     due: BTreeSet<(Instant, PathBuf)>,
+    /// Cells whose `open_to_upload` failed permanently with `WalRestarted` (backup peer restarted
+    /// with a new incarnation) during the final drain pass (`Ending::NoneComes`): waiting cannot
+    /// recover them, so drain stops retrying them rather than wedging until the shutdown deadline.
+    /// Transient `WalHeld` (`Unavailable` / `Draining`) and `WalUnreadable` (e.g. peer disk `Io`)
+    /// refusals continue retrying normally.
+    wal_blocked: BTreeSet<PathBuf>,
     draining: bool,
     ending: Ending,
 }
 
 impl Turns {
     fn new() -> Self {
-        Self { of: BTreeMap::new(), due: BTreeSet::new(), draining: false, ending: Ending::Not }
+        Self {
+            of: BTreeMap::new(),
+            due: BTreeSet::new(),
+            wal_blocked: BTreeSet::new(),
+            draining: false,
+            ending: Ending::Not,
+        }
     }
 
     /// When a cell that was `left` just now is seen to first.
@@ -225,6 +237,9 @@ impl Turns {
 
     /// The cell in the directory at `path` is `left` so now, or none's to see to.
     fn hear(&mut self, path: PathBuf, left: Option<Unattended>) {
+        if self.ending == Ending::NoneComes && self.wal_blocked.contains(&path) {
+            return;
+        }
         let known = self.of.get(&path);
         match left {
             // Looked at again as it ends.
@@ -290,6 +305,13 @@ impl Turns {
         self.set(path, Turn { left, at, retry: retry * 2 });
     }
 
+    /// Stops retrying `path` during the final drain pass because its Peer WAL backup restarted
+    /// with a new incarnation (`WalRestarted`).
+    fn give_up_wal(&mut self, path: PathBuf) {
+        self.forget(&path);
+        self.wal_blocked.insert(path);
+    }
+
     /// Returns once the next is due.
     async fn due(&self) {
         match self.due.first() {
@@ -345,17 +367,38 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
             biased;
             Some((cell, path, ended)) = under_way.next() => {
                 let ended = ended.unwrap_or_else(|err| {
-                    Err(CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
+                    Err(CellError {
+                        errno: Errno::EIO,
+                        reason: Some(err.to_string()),
+                        wal_restarted: false,
+                    })
                 });
+                let ending_now = *told.ending.borrow_and_update();
+                let wal_blocked = matches!(&ended, Err(CellError { wal_restarted: true, .. }))
+                    && ending_now == Ending::NoneComes;
                 if let Err(why) = ended {
-                    log::warn!(
-                        "cladefsd: uploading what {} alone has of cell {cell}, for later: {why}",
-                        path.display()
-                    );
+                    if wal_blocked {
+                        bucket_cell::buggify::probe("unattended_drain_wal_restarted");
+                        log::error!(
+                            "cladefsd: drain giving up on cell {cell} at {}: backup peer \
+                             restarted with a new incarnation ({why}); recover via \
+                             declare-wal-lost or --force-drop-wal",
+                            path.display()
+                        );
+                    } else {
+                        log::warn!(
+                            "cladefsd: uploading what {} alone has of cell {cell}, for later: {why}",
+                            path.display()
+                        );
+                    }
                 }
                 let Some(d) = d.upgrade() else { return };
-                let left = left_at(&d, &path);
-                turns.ended(path, left);
+                if wal_blocked {
+                    turns.give_up_wal(path);
+                } else {
+                    let left = left_at(&d, &path);
+                    turns.ended(path, left);
+                }
             }
             changed = told.phase.changed() => {
                 // The daemon went, and its cells' uploaders with it.

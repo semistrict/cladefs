@@ -248,10 +248,13 @@ impl PeerWalError {
     pub(crate) fn refusing_take(self, cell: CellId, peer: &WalPeer) -> bucket_cell::Error {
         let wal = peer.incarnation;
         match self {
-            // The peer isn't there, or isn't the one that has them.
-            Self::Unavailable(_) | Self::WrongIncarnation | Self::Draining => {
-                bucket_cell::Error::WalHeld { cell, wal }
-            }
+            // The peer isn't reachable right now, or is draining: waiting may resolve it.
+            Self::Unavailable(_) | Self::Draining => bucket_cell::Error::WalHeld { cell, wal },
+            // The peer restarted with a new incarnation (wiping its process-scoped NVMe WAL):
+            // waiting can never recover this replica.
+            Self::WrongIncarnation => bucket_cell::Error::WalRestarted { cell, wal },
+            // Any other refusal (including transient peer disk `Io`): report why it failed while
+            // letting unattended drain keep retrying transient errors.
             Self::Fenced { .. }
             | Self::EpochConflict { .. }
             | Self::NotOpen { .. }
@@ -651,6 +654,15 @@ struct ActiveReplica {
     disconnected_at: Option<Instant>,
     /// Notifies the active writer stream when this backup enters controlled `SIGTERM` drain.
     drain_tx: DrainSender,
+    /// Stable random holder ID minted for this host's orphan self-drain attempts on this replica,
+    /// reused across retries so a retry after a transient upload/detach failure recognizes
+    /// `<C>head` as its own take (bounded O(1) state per replica; exact `head.epoch` CAS protects
+    /// against fencing any replacement writer).
+    self_drain_holder: Option<u64>,
+    /// Earliest instant the orphan self-drainer may retry this replica after a failed attempt.
+    drain_retry_at: Option<Instant>,
+    /// Current exponential backoff between failed orphan self-drain attempts.
+    drain_backoff: Duration,
 }
 
 impl ActiveReplica {
@@ -862,6 +874,8 @@ impl PeerWalStore {
                 active.reopened = true;
                 active.stream_connected = true;
                 active.disconnected_at = None;
+                active.drain_retry_at = None;
+                active.drain_backoff = Duration::ZERO;
                 return Ok(active.session_of(cell));
             }
         }
@@ -888,6 +902,9 @@ impl PeerWalStore {
             stream_connected: true,
             disconnected_at: None,
             drain_tx: drain_channel().0,
+            self_drain_holder: None,
+            drain_retry_at: None,
+            drain_backoff: Duration::ZERO,
         });
         Ok(active.session_of(cell))
     }
@@ -1162,10 +1179,14 @@ impl PeerWalStore {
                 backup_inc,
             }
         );
-        let cells = self.lock_cells();
-        for entry in cells.values() {
-            if let Some(active) = &entry.active {
+        let mut cells = self.lock_cells();
+        for entry in cells.values_mut() {
+            if let Some(active) = &mut entry.active {
                 active.drain_tx.trigger();
+                // Entering drain resets any serving-mode backoff so orphaned replicas retry
+                // promptly at draining cadence.
+                active.drain_retry_at = None;
+                active.drain_backoff = Duration::ZERO;
             }
         }
         self.notify_if_empty(&cells);
@@ -1224,10 +1245,64 @@ impl PeerWalStore {
         })
     }
 
+    /// Returns this replica's stable orphan self-drain holder ID, minting and storing one via
+    /// `mint` on the first attempt for `(cell, writer_epoch)`.
+    pub fn get_or_set_self_drain_holder(
+        &self,
+        cell: CellId,
+        writer_epoch: u64,
+        mint: impl FnOnce() -> u64,
+    ) -> Option<u64> {
+        let mut cells = self.lock_cells();
+        let active = cells.get_mut(&cell).and_then(|e| e.active.as_mut())?;
+        if active.writer_epoch != writer_epoch {
+            return None;
+        }
+        Some(*active.self_drain_holder.get_or_insert_with(|| mint().max(1)))
+    }
+
+    /// Returns whether `holder` matches the orphan self-drain holder ID for the active replica
+    /// `(cell, writer_epoch)`.
+    pub fn is_self_drain_holder(&self, cell: CellId, writer_epoch: u64, holder: u64) -> bool {
+        if holder == 0 {
+            return false;
+        }
+        let cells = self.lock_cells();
+        cells
+            .get(&cell)
+            .and_then(|e| e.active.as_ref())
+            .is_some_and(|a| a.writer_epoch == writer_epoch && a.self_drain_holder == Some(holder))
+    }
+
+    /// Schedules the next orphan self-drain check for `(cell, writer_epoch)` with bounded
+    /// exponential backoff (`50ms..=500ms` while draining, `2s..=30s` while serving), whether
+    /// because an attempt failed or because another writer currently holds `<C>head`. Reads
+    /// `is_draining()` under `self.cells` so a concurrent `start_drain()` reset is never
+    /// overwritten with serving-mode delays.
+    pub fn defer_orphan_drain(&self, cell: CellId, writer_epoch: u64) {
+        let mut cells = self.lock_cells();
+        let (first, max) = if self.is_draining() {
+            (Duration::from_millis(50), Duration::from_millis(500))
+        } else {
+            (Duration::from_secs(2), Duration::from_secs(30))
+        };
+        if let Some(active) = cells.get_mut(&cell).and_then(|e| e.active.as_mut())
+            && active.writer_epoch == writer_epoch
+        {
+            let next = if active.drain_backoff.is_zero() {
+                first
+            } else {
+                active.drain_backoff.saturating_mul(2).clamp(first, max)
+            };
+            active.drain_backoff = next;
+            active.drain_retry_at = Some(Instant::now() + next);
+        }
+    }
+
     /// The sessions whose writer's stream ended at least `min_age` ago without its replica
-    /// dropped. A writer back since has another session. The replica of one may be fenced: what
-    /// fenced it drops it once done, but may die first, or its `Drop` be lost, which nothing sends
-    /// again (rule `sweep_fenced`, board 20059).
+    /// dropped, and whose retry backoff (if any) has elapsed. A writer back since has another
+    /// session. The replica of one may be fenced: what fenced it drops it once done, but may die
+    /// first, or its `Drop` be lost, which nothing sends again (rule `sweep_fenced`, board 20059).
     pub fn orphaned_since(&self, min_age: Duration) -> Vec<ReplicaSession> {
         let now = Instant::now();
         let cells = self.lock_cells();
@@ -1238,6 +1313,7 @@ impl PeerWalStore {
                 && active
                     .disconnected_at
                     .is_some_and(|at| now.saturating_duration_since(at) >= min_age)
+                && active.drain_retry_at.is_none_or(|at| now >= at)
             {
                 out.push(active.session_of(cell));
             }

@@ -496,8 +496,15 @@ pub enum Error {
          back, or pass force_drop_wal to drop them"
     )]
     WalHeld { cell: layout::CellId, wal: layout::WalId },
+    /// cladefs: as [`Error::WalHeld`], but the backup peer is live with a fresh incarnation (it
+    /// restarted and wiped its process-scoped NVMe WAL), so waiting will never recover the tail.
+    #[error(
+        "cell {cell} has un-uploaded commits on backup peer {wal}, which restarted with a new \
+         incarnation; pass force_drop_wal to drop them"
+    )]
+    WalRestarted { cell: layout::CellId, wal: layout::WalId },
     /// cladefs: as [`Error::WalHeld`], but the backup peer is there, and answered that it can't
-    /// give what it holds, for `why`, which waiting doesn't change.
+    /// give what it holds, for `why`, which may still be transient (e.g. a local disk read error).
     #[error(
         "cell {cell} has un-uploaded commits on backup peer {wal}, which can't give them: {why}; \
          pass force_drop_wal to drop them"
