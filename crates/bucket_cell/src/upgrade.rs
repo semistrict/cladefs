@@ -1676,7 +1676,6 @@ where
     let ready_framed: BTreeMap<CellId, Reframing<'_>> = framed_plan
         .into_iter()
         .filter(|(cell, _)| !bad_cells.contains(cell) && !raced_cells.contains(cell))
-        .map(|(cell, mut r)| (cell, r))
         .filter(|(_, r)| !r.objects.is_empty())
         .collect();
     let old_framed_count: usize = ready_framed.values().map(|of| of.objects.len()).sum();
