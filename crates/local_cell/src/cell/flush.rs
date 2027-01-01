@@ -337,11 +337,14 @@ impl<D: Dir> LocalCell<D> {
             .flat_map(|pending| &pending.records)
             .map(|(_, _, contents)| LogRecord::run_bytes(contents))
             .sum();
+        let answered_by_peer = self.peer_wal_capture.load(std::sync::atomic::Ordering::Acquire);
         let result = (|| -> Result<Vec<(SegmentId, LogRecord)>, Error> {
-            if self.peer_wal_capture.load(std::sync::atomic::Ordering::Acquire) {
+            if answered_by_peer {
                 // Peer WAL (`Fsync::Wal`, `docs/design/peer-wal.md`): capture `Runs::Held` records
                 // and any framed own extents without local `fdatasync`; durability comes from the
-                // backup peer's NVMe copy or object storage.
+                // backup peer's NVMe copy or object storage. What `syncs` names is left to the
+                // framing of its segment, which goes by what was synced, and recovery takes none
+                // of it for durable (`LogRecord::holds_own`).
                 let records = self
                     .records(commits, Runs::Held(Default::default()))
                     .context("reading back runs for peer WAL replication")?;
@@ -414,7 +417,11 @@ impl<D: Dir> LocalCell<D> {
         // they closed, as one taking those ordered as the uploader closed the segment does.
         let mut state = self.lock();
         let created_logs = std::mem::take(&mut logs.unsynced_log_entries);
-        if !created_logs.is_empty() {
+        if answered_by_peer {
+            // Nothing synced them: framed segments are made durable in their order without them
+            // (`Segments::has_durable_log`, `Segments::unsynced_entries`).
+            commits.iter_mut().for_each(|pending| pending.entries.clear());
+        } else if !created_logs.is_empty() {
             state.segments.log_entries_synced(&created_logs);
         }
         logs.by_segment.retain(|segment, _| state.segments.has_log(*segment));

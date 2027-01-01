@@ -73,7 +73,7 @@ struct State {
     /// cladefs: the thread whose operation the file system failed first since the budget was last
     /// set, if any.
     failed_on: Option<thread::ThreadId>,
-    /// The file whose syncs fail, what was written to it left unsynced, if any
+    /// The file or directory whose syncs fail, what was written to it left unsynced, if any
     /// ([`MemDir::fail_syncs_of`]), and how many failed.
     failing_syncs: Option<(String, u64)>,
     /// The bytes read and written since it was made, or crashed, and the files opened.
@@ -132,13 +132,15 @@ impl State {
         }
     }
 
-    /// Fails a sync of `inode` if it is the file's whose syncs fail ([`MemDisk::fail_syncs_of`]).
+    /// Fails a sync of `inode` if its syncs are those that fail ([`MemDisk::fail_syncs_of`]).
     fn fails_sync(&mut self, inode: u64) -> io::Result<()> {
         if let Some((path, failed)) = &mut self.failing_syncs
             && self.fs.lookup(Path::new(path)).is_ok_and(|found| found == inode)
         {
             *failed += 1;
-            self.fs.sync_failed(inode)?;
+            if !self.fs.stat(inode)?.dir {
+                self.fs.sync_failed(inode)?;
+            }
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         Ok(())
@@ -228,7 +230,9 @@ impl MemDisk {
     /// Makes every sync of the file at `path` fail with `EIO` from now on, as a disk failing for a
     /// while fails one: what was written before it stays written, read back by whoever opens the
     /// file while the host is up, and at a power loss's mercy, a later sync's success
-    /// notwithstanding ([`host_fs::mem::Fs::sync_failed`]); or none, if `None`.
+    /// notwithstanding ([`host_fs::mem::Fs::sync_failed`]); or every sync of the directory there,
+    /// its entries changed since its last one at a power loss's mercy until one succeeds; or none,
+    /// if `None`.
     pub fn fail_syncs_of(&self, path: Option<&str>) {
         self.state.lock().unwrap().failing_syncs = path.map(|path| (path.to_owned(), 0));
     }
@@ -513,6 +517,7 @@ impl Dir for MemDisk {
         if !state.fs.stat(inode)?.dir {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
+        state.fails_sync(inode)?;
         state.fs.sync(inode)?;
         state.io.synced_dirs += 1;
         Ok(())

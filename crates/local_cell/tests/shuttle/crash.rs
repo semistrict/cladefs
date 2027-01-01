@@ -21,7 +21,7 @@ mod rounds;
 
 use super::config;
 use local_cell::{MemDir, Rules, set_rules};
-use rounds::{ROUNDS, recovering, same, twice};
+use rounds::{First, Kept, ROUNDS, recovering, recovering_after, same, twice};
 use shuttle::Runner;
 use shuttle::future::block_on;
 use shuttle::scheduler::RandomScheduler;
@@ -60,4 +60,17 @@ fn crashes_recover_prefixes_of_their_commits_concurrently() {
     // I/O, a framing's or a flush's syncs, as well as the workload's.
     assert!(crashes_mid_commit > ROUNDS / 10, "{crashes_mid_commit} crashes in commits");
     assert!(crashes_elsewhere > ROUNDS / 30, "{crashes_elsewhere} crashes in the cell's threads");
+}
+
+/// A cell whose commits a backup peer answers for recovers a prefix of them too, whatever of its
+/// threads' I/O its crash keeps: its flushes sync nothing, and its framings must
+/// (`docs/design/peer-wal.md`).
+#[test]
+fn crashes_recover_prefixes_of_commits_a_peer_answers_for_concurrently() {
+    set_rules(Rules::ALL);
+    for round in 0..ROUNDS {
+        concurrently(round, |round, dir| {
+            block_on(recovering_after(round, dir, First::PowerLoss, Kept::PeerWal)).mid_commit
+        });
+    }
 }

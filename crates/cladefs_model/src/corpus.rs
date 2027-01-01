@@ -510,6 +510,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
+    out.push(crash_keeping_a_record_without_its_extents());
     out.extend(far_behind_bucket_seeds());
     out.extend(model_bookkeeping_seeds());
     out.extend(uploaded_extent_freed_seeds());
@@ -517,6 +518,55 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     // One of each: what the others reach is the same.
     out.extend(sought().iter().map(|sought| (sought.schedule)(1)));
     out
+}
+
+/// A writer whose host loses power with a commit's record on its disk, and not all of the large
+/// extents the record names, its flush having synced neither: its own log is not whole, and its
+/// backup has the commit. The schedule as `ci-cbda1dc1` found it, by a cell that no host took again.
+fn crash_keeping_a_record_without_its_extents() -> Vec<u8> {
+    let created = |fsync| Op::CreateCell {
+        host: 1,
+        tenant: 0,
+        kind: SimCellKind::Disk,
+        fsync,
+        ephemeral: false,
+        large_cap: false,
+        short_upload_interval: false,
+    };
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.scoped_site = true;
+    cfg.part_cache = false;
+    cfg.compress_segments = false;
+    cfg.defer_warm = true;
+    cfg.inline_cleanup = false;
+    cfg.initial_storage = Some(INITIAL_STORAGE_VERSIONS[0]);
+    cfg.nvme_latency = true;
+    cfg.background_collector = true;
+    let ops = vec![
+        created(SimFsync::Wal),
+        Op::RatchetBucket,
+        Op::StaleManagerAsk { cell_idx: 238, host: 2, ask: StaleAsk::Delete, pause: true },
+        Op::GuestWriteCommit {
+            cell_idx: 3,
+            commit: SimCommit::Ordered,
+            size: WriteSize::LargeExtent,
+            burst_len: 2,
+            salt: 226,
+        },
+        Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
+        Op::PlaceCell { cell_idx: 0 },
+        created(SimFsync::Ordered),
+        Op::CollectPass { cell_idx: 0, one_cell: false, kill_midway: false },
+        created(SimFsync::Ordered),
+        Op::RestartHost { host: 1 },
+    ];
+    tape::encode_schedule(&Schedule {
+        madsim_seed: 2_164_129_839,
+        buggify_salt: 0x1dff,
+        config: cfg,
+        ops,
+        verify_gc_quiet: false,
+    })
 }
 
 /// A cell whose backup died with commits the bucket lacks, its owner still at a take that its caller

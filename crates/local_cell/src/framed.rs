@@ -10,7 +10,7 @@ use crate::raw::RawFile;
 use anyhow::{Context as _, Error, bail};
 use bucket_cell::fetch::{PartBytes, PartMemory};
 use bucket_cell::lru::LruMap;
-use extent_frame::{ALIGN, Corrupt, Encoding, Frame, Keys, PART, Parts, Stored, TRAILER};
+use extent_frame::{ALIGN, Corrupt, Encoding, Frame, Keys, NoKeys, PART, Parts, Stored, TRAILER};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -408,6 +408,20 @@ pub(crate) fn read_frame<F: File>(
         return Ok(None);
     };
     let footer = footer.to_vec();
+    Ok(Some((parts, footer)))
+}
+
+/// The parts of the framed file `file`, and its footer, if all of it is whole: as [`read_frame`]
+/// finds them, holding no key, its parts' stored bytes matching their CRCs too, read one at a time.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn read_checked<F: File>(file: &F) -> Result<Option<(Parts, Vec<u8>)>, Error> {
+    let Some((parts, footer)) = read_frame(file, &NoKeys)? else { return Ok(None) };
+    for stored in &parts.stored {
+        let len = usize::try_from(stored.len).context("a part's stored length")?;
+        if stored.check(read_aligned(file, stored.offset, len)?.as_slice()).is_err() {
+            return Ok(None);
+        }
+    }
     Ok(Some((parts, footer)))
 }
 

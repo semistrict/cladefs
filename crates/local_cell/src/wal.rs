@@ -37,9 +37,10 @@
 //! crash, from its raw data and the records of its log that are whole, which are the commits made
 //! durable, at least; cladefs: and, after the first segment not whole, each whose raw data and log
 //! are still there, whole or not, as segments are made durable several at once (TASK-310), what
-//! it keeps ending at a log refusing a record's runs, at a segment holding no durable commit, or at
-//! a log not following the last commit kept (TASK-334); framed files left being made durable,
-//! `framing-` ones, it removes: a footer
+//! it keeps ending at a log refusing a record's runs, or the extents stored on their own it names
+//! ([`LogRecord::holds_own`]), at a segment holding no durable commit, or at a log not following
+//! the last commit kept (TASK-334); framed files left being made durable, `framing-` ones, it
+//! removes: a footer
 //! of their contents folded, as the segment's closing would have; one whose log holds none held no
 //! durable commit, and goes. A log may lack its segment's last
 //! commits, those not durable, as flushes append records in their commits' order: the next segment
@@ -55,16 +56,18 @@
 //! after the cell's end by its commits (`bucket_cell::Wal::rebase`), and stamps them anew.
 
 use crate::dir::{Dir, File, not_found, read_file};
-use crate::framed::{read_frame, read_whole};
+use crate::framed::{read_checked, read_frame, read_whole};
 use crate::layout::{
     FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
     format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
     segment_path, versioned_as,
 };
 use crate::raw::{RawEncryption, SECTOR};
-use crate::segments::{fold, footer_last, segment_footer};
+use crate::segments::{fold, footer_last, segment_footer, sync_own_extents};
 use crate::untrusted::Cursor;
 use anyhow::{Context as _, Error, ensure};
+use bucket_cell::layout::decode_own_extent_footer;
+use extent_device::ExtentId;
 use extent_frame::segment::{CellId, Chain, Contents, Footer, epoch_of, writer_of};
 use extent_frame::{KeyId, Salt};
 use extent_keys::{MAC_LEN, SALT_LEN};
@@ -493,6 +496,41 @@ impl LogRecord {
         }
     }
 
+    /// Whether the extents stored on their own that it names, `cell`'s, are in `dir`, each whole.
+    ///
+    /// A record that says its data was synced before it ([`Runs::Synced`]) is taken at its word:
+    /// one of those gone is a disk's loss, which opening the cell refuses. Any other is a Peer WAL
+    /// flush's, which syncs nothing (`docs/design/peer-wal.md`): a power loss may keep the record,
+    /// and lose or tear a file it names. Its commit is not durable here then, nor those after it.
+    /// Until the bucket has the commit, nothing else takes the file away, an extent freed since
+    /// kept for the uploader; `start`, the WAL's, says which commits the bucket has.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn holds_own<D: Dir>(&self, dir: &D, cell: u64, start: Option<u64>) -> Result<bool, Error> {
+        let in_bucket = last_commit(&self.contents)
+            .zip(start)
+            .is_some_and(|(last, start)| epoch_of(last) <= epoch_of(start));
+        if in_bucket || matches!(self.runs, Runs::Synced) {
+            return Ok(true);
+        }
+        for &(sequence, len) in &self.contents.own {
+            let extent = ExtentId { cell, sequence };
+            let path = extent_path(extent);
+            let file = match dir.open(&path, true) {
+                Ok(file) => file,
+                Err(err) if not_found(&err) => return Ok(false),
+                Err(err) => return Err(Error::new(err).context(format!("opening {path}"))),
+            };
+            let checked = read_checked(&file).with_context(|| format!("reading {path}"))?;
+            let Some((parts, footer)) = checked else { return Ok(false) };
+            let (named, held) = (decode_own_extent_footer(&footer)?, parts.frame.data_len);
+            ensure!(
+                (named, held) == (extent, len),
+                "{path} holds {held} bytes of {named:?}, not the {len} of {extent:?}"
+            );
+        }
+        Ok(true)
+    }
+
     /// The records of `bytes`, `segment`'s log, that are whole: those of any kind, after its
     /// header, salted as it says ([`LOG_MAGIC`]), as a log reused does, whose records from before
     /// are torn then; none if its header isn't `segment`'s ([`log_salt`]). cladefs: each followed
@@ -900,7 +938,8 @@ impl Recovered {
     /// `cell`, holding `keys`, the cell's: encrypted under its cell's newest DEK, or as in-place
     /// `Encryption::Sectors` if `sectors` (for ephemeral cells, board 6905); each from its raw
     /// data and its log's records read again, which must still be those recovery kept, with the
-    /// footer recovery folded them into, and synced; then the directory of framed files synced, and
+    /// footer recovery folded them into, and synced, after the extents stored on their own that it
+    /// names, which its log's flush may not have; then the directory of framed files synced, and
     /// their raw files and logs removed, as the commits they hold are durable in the framed files
     /// then. Recovery frames nothing itself: it holds no key yet, and a sealed cell's segment
     /// framed in the clear and resealed later left its data on the host's disk in the clear
@@ -919,7 +958,7 @@ impl Recovered {
             let segment = SegmentId { cell: cell.id, number: *number };
             if let Some(kept) = self.closing.get(number) {
                 let Logged { records, data_len, encryption, _permit, .. } =
-                    log_records(dir, segment, Some(keys), false)?;
+                    log_records(dir, segment, Some(keys), Reading::Checking)?;
                 ensure!(
                     records.get(..kept.len()) == Some(&kept[..]),
                     "{segment:?}'s log changed since its recovery"
@@ -987,7 +1026,7 @@ impl Recovered {
             let Some(kept) = self.closing.get(number) else { continue };
             let segment = SegmentId { cell: cell.id, number: *number };
             let Logged { records, mut data, encryption, _permit, .. } =
-                log_records(dir, segment, Some(keys), true)?;
+                log_records(dir, segment, Some(keys), Reading::Framing)?;
             ensure!(
                 records.get(..kept.len()) == Some(&kept[..]),
                 "{segment:?}'s log changed since its recovery"
@@ -1019,6 +1058,7 @@ impl Recovered {
                 "{segment:?}'s runs end at {}, inside a sector",
                 data.len()
             );
+            sync_own_extents(dir, footer)?;
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
@@ -1159,6 +1199,7 @@ fn recover_mode<D: Dir>(
         if read_only { "wal_recover_ro" } else { "wal_recover" },
     );
     let (start_file, start) = StartFile::read(dir)?;
+    let recovering = Reading::Recovering { start };
     let removals = Removals { dir, start_file: RefCell::new(start_file), read_only };
     let listed = |kind| -> Result<BTreeSet<u64>, Error> {
         Ok(list_numbers(dir, &cell_dir(kind, cell.id))?.into_iter().collect())
@@ -1264,7 +1305,7 @@ fn recover_mode<D: Dir>(
         let records = match (&footer, raw.contains(&number)) {
             (None, true) => {
                 let Logged { records, refused, .. } =
-                    log_records(dir, segment, read_only_keys, false)?;
+                    log_records(dir, segment, read_only_keys, recovering)?;
                 if refused {
                     refusing.insert(number);
                 }
@@ -1278,7 +1319,7 @@ fn recover_mode<D: Dir>(
             // commits.
             (Some(found_footer), true) if acknowledged(found_footer) && own.contains(&number) => {
                 let Logged { records, refused, .. } =
-                    log_records(dir, segment, read_only_keys, false)?;
+                    log_records(dir, segment, read_only_keys, recovering)?;
                 if after_start(&records) {
                     footer = None;
                     if refused {
@@ -1335,6 +1376,19 @@ fn recover_mode<D: Dir>(
     // go, durably, first (see the module's docs). cladefs: and one going on with a commit that no
     // segment after it ends is the last, closed again without it, from its raw data and log, which
     // stay until the commit is durable: the commit is not.
+    //
+    // What closes one again that was framed whole: its log's records, which hold only with its raw
+    // data. None, its raw file gone: its log went too, but for a crash that kept the one removal
+    // and not the other. Its files go once the commit it goes on with is answered for, which makes
+    // that commit durable here only if this disk is what answers: not a cache-only directory's
+    // (a fast WAL cell's, doc-29), nor a cell's whose backup peer does (`docs/design/peer-wal.md`).
+    let to_close_again = |number: u64| -> Result<Vec<Contents>, Error> {
+        if !raw.contains(&number) {
+            return Ok(Vec::new());
+        }
+        let segment = SegmentId { cell: cell.id, number };
+        Ok(log_records(dir, segment, read_only_keys, recovering)?.records)
+    };
     let mut segments: Vec<(Footer, u64)> = Vec::new();
     let mut closing = BTreeMap::new();
     // cladefs: the segments kept framed whole, whose raw files and logs go once what is kept is
@@ -1370,7 +1424,7 @@ fn recover_mode<D: Dir>(
             // commit is the bucket's, whole, whatever is left of the segments after it.
             Found::Whole(footer) => match &footer.contents.continued {
                 Some(continued) if !acknowledged(footer) && !ended(at, continued.commit) => {
-                    (log_records(dir, segment, read_only_keys, false)?.records, true)
+                    (to_close_again(number)?, true)
                 }
                 _ => {
                     framed_whole.push(number);
@@ -1451,12 +1505,9 @@ fn recover_mode<D: Dir>(
     {
         let number = *number;
         let segment = SegmentId { cell: cell.id, number };
-        // Its log's records hold only with its raw data, as those of a segment found (above): a
-        // crash may keep a cache-only directory's log, its raw file's removal kept too.
         let mut records = match closing.remove(&number) {
             Some(records) => records,
-            None if raw.contains(&number) => log_records(dir, segment, None, false)?.records,
-            None => Vec::new(),
+            None => to_close_again(number)?,
         };
         if records.last().is_some_and(|record| record.continued.is_some()) {
             records.pop();
@@ -1638,10 +1689,22 @@ impl Found {
     }
 }
 
+/// What a segment's log is read for ([`log_records`]).
+#[derive(Clone, Copy)]
+enum Reading {
+    /// To recover the WAL whose start is `start`: which of its records hold.
+    Recovering { start: Option<u64> },
+    /// To check what its recovery kept, under the cell's keys.
+    Checking,
+    /// To frame what its recovery kept: its raw data too, with the runs the records hold in it.
+    Framing,
+}
+
 /// What a segment's log and raw file hold ([`log_records`]).
 struct Logged<'a> {
     /// The whole records of its log, the commits it holds, up to the first whose runs its raw data
-    /// doesn't hold ([`LogRecord`]).
+    /// doesn't hold ([`LogRecord`]), or, as recovery reads it, whose extents stored on their own
+    /// its directory doesn't ([`LogRecord::holds_own`]).
     records: Vec<Contents>,
     /// Its raw data, as stored, with the runs the records hold written into it (when materialized).
     data: Vec<u8>,
@@ -1650,7 +1713,7 @@ struct Logged<'a> {
     data_len: u64,
     /// cladefs: whether there is such a record, whose commit is then not durable, nor those after
     /// it: a flush makes a commit durable only once its record and its runs' data both are
-    /// (TASK-334).
+    /// (TASK-334), and the extents it names.
     refused: bool,
     /// cladefs: what its raw data is encrypted under and its log authenticated with, read holding
     /// the cell's keys; none read holding no key (TASK-411.5).
@@ -1663,14 +1726,14 @@ struct Logged<'a> {
 /// What the log of `segment` and its raw file hold ([`Logged`]); none if it has no log. Read
 /// holding no key, as recovery reads, its records' MACs unchecked if it is encrypted, its data as
 /// stored; cladefs: or holding `keys`, the cell's, which give its encryption, and which its header
-/// and records must be authentic under (TASK-411.5). When `materialize` is false, `Runs::Held`
-/// records are validated against `MAX_RAW_SEGMENT_BYTES` and exact payload length without resizing
-/// `data`, preventing unauthenticated/unbounded heap allocation during recovery.
+/// and records must be authentic under (TASK-411.5). Unless read to be framed, `Runs::Held` records
+/// are validated against `MAX_RAW_SEGMENT_BYTES` and exact payload length without resizing `data`,
+/// preventing unauthenticated/unbounded heap allocation during recovery.
 fn log_records<'a, D: Dir>(
     dir: &'a D,
     segment: SegmentId,
     keys: Option<&bucket_cell::keys::Ring>,
-    materialize: bool,
+    reading: Reading,
 ) -> Result<Logged<'a>, Error> {
     let bytes = match dir.open(&log_path(segment), false) {
         Ok(log) => read_file(&log, crate::MAX_LOG_BYTES)?,
@@ -1702,12 +1765,18 @@ fn log_records<'a, D: Dir>(
     for record in &records {
         record.check_synced(disk_len).with_context(|| format!("{segment:?}'s log"))?;
     }
+    let materialize = matches!(reading, Reading::Framing);
     let mut whole = 0usize;
     for record in &records {
-        if !record
-            .restore(&mut data, disk_len, &mut data_len, materialize)
-            .with_context(|| format!("{segment:?}'s log"))?
-        {
+        let mut holds = || -> Result<bool, Error> {
+            if let Reading::Recovering { start } = reading
+                && !record.holds_own(dir, segment.cell, start)?
+            {
+                return Ok(false);
+            }
+            record.restore(&mut data, disk_len, &mut data_len, materialize)
+        };
+        if !holds().with_context(|| format!("{segment:?}'s log"))? {
             break;
         }
         whole += 1;

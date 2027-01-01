@@ -1857,15 +1857,7 @@ impl<F: File> Unframed<F> {
     ) -> Result<Arc<Framed<F>>, Error> {
         // cladefs: timed, phase by phase (TASK-165.9), with its waits to run (TASK-336).
         let mut timing = Timing::since(Instant::now());
-        // The extents stored on their own it names, durable before it is, as a flush syncs them,
-        // several at once: synced by path so a segment naming many large extents never holds
-        // unbounded open FDs at once (board 12887).
-        let mut own = Syncs::default();
-        for extent in self.footer.own_extents() {
-            own.own_file(extent_path(extent), std::sync::Weak::new());
-            own.dir(cell_dir(EXTENTS, self.number.cell));
-        }
-        own.sync(dir)?;
+        sync_own_extents(dir, &self.footer)?;
         timing.took(framing_phase::OWN);
         let footer = bucket_cell::layout::encode_segment_footer_as(&self.footer, bucket_format);
         let (path, raw_path) = (framing_path(self.number), open_segment_path(self.number));
@@ -1891,6 +1883,19 @@ impl<F: File> Unframed<F> {
         timings::framed(self.number, how, timing.end());
         Ok(framed)
     }
+}
+
+/// Makes the extents stored on their own that `footer` names durable in `dir`, as a framed file of
+/// that footer needs them before it is: a flush may have synced them, or not (a Peer WAL one,
+/// `docs/design/peer-wal.md`). Several at once, as a flush syncs them, and by path, so that a
+/// segment naming many large extents never holds unbounded open FDs at once (board 12887).
+pub(crate) fn sync_own_extents<D: Dir>(dir: &D, footer: &Footer) -> Result<(), Error> {
+    let mut own = Syncs::default();
+    for extent in footer.own_extents() {
+        own.own_file(extent_path(extent), std::sync::Weak::new());
+        own.dir(cell_dir(EXTENTS, extent.cell));
+    }
+    own.sync(dir)
 }
 
 /// cladefs: makes `framed`, segments of `cell` framed since the last such call, whose framings

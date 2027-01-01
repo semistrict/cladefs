@@ -51,14 +51,18 @@ pub enum Kept {
         reason = "the crash test's rounds have some; Shuttle's, sharing these, none"
     )]
     Ephemeral,
+    /// A persistent cell whose commits a backup peer answers for (`Fsync::Wal`,
+    /// `docs/design/peer-wal.md`): its flushes sync nothing, so that a power loss may keep any
+    /// prefix of its commits, or none, which its cell opens to all the same.
+    PeerWal,
 }
 
 impl Kept {
     /// A new cell in `dir`.
-    fn made(self, dir: MemDir) -> LocalCell<MemDir> {
+    pub fn made(self, dir: MemDir) -> LocalCell<MemDir> {
         let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
-        if self == Self::Persistent {
-            return LocalCell::create(dir, description, OPTIONS).unwrap();
+        if self != Self::Ephemeral {
+            return self.answered(LocalCell::create(dir, description, OPTIONS).unwrap());
         }
         let checkpoint = LocalCheckpoint::root(description.capacity, Vec::new());
         let encrypting = bucket_cell::testing::encrypting(CELL);
@@ -72,13 +76,30 @@ impl Kept {
     }
 
     /// The cell in `dir`, opened.
-    fn opened(self, dir: MemDir) -> anyhow::Result<LocalCell<MemDir>> {
-        if self == Self::Persistent {
-            return LocalCell::open(dir, OPTIONS);
+    pub fn opened(self, dir: MemDir) -> anyhow::Result<LocalCell<MemDir>> {
+        if self != Self::Ephemeral {
+            return Ok(self.answered(LocalCell::open(dir, OPTIONS)?));
         }
         let keys = bucket_cell::testing::ring([CELL]);
         let opening = EphemeralOpening { parent: None, keys, cache: None, held: None };
         LocalCell::recover_unmade(dir)?.open_ephemeral(OPTIONS, opening)
+    }
+
+    /// `cell`, its commits answered for as this kind's are: by a backup peer, or its own disk.
+    fn answered(self, cell: LocalCell<MemDir>) -> LocalCell<MemDir> {
+        if self == Self::PeerWal {
+            cell.enable_peer_wal_capture();
+        }
+        cell
+    }
+
+    /// The first commit a cell of this kind may recover to, `flushed` the last it flushed before
+    /// `first` stopped it, and `opened` the one it last opened at.
+    fn keeps(self, first: First, (opened, flushed): (usize, usize)) -> usize {
+        match (self, first) {
+            (Self::PeerWal, First::PowerLoss | First::TornPowerLoss) => opened,
+            (Self::PeerWal, First::Kill) | (Self::Persistent | Self::Ephemeral, _) => flushed,
+        }
     }
 }
 
@@ -397,7 +418,7 @@ async fn run(
 }
 
 /// What `cell` holds.
-fn contents(cell: &LocalCell<MemDir>) -> Model {
+pub fn contents(cell: &LocalCell<MemDir>) -> Model {
     let mut extents = BTreeMap::new();
     for (extent, len) in cell.extents().unwrap() {
         let mut data = vec![0; len as usize];
@@ -453,6 +474,16 @@ pub enum First {
     TornPowerLoss,
 }
 
+impl First {
+    /// How a round's cell stops again after it stopped so: by a power loss, torn if it was.
+    fn again(self) -> Self {
+        match self {
+            Self::TornPowerLoss => Self::TornPowerLoss,
+            Self::PowerLoss | Self::Kill => Self::PowerLoss,
+        }
+    }
+}
+
 /// cladefs: `dir` as `first` leaves it, its crash's seed `seed`.
 fn stopped(dir: &MemDir, first: First, seed: u64) -> MemDir {
     match first {
@@ -465,10 +496,7 @@ fn stopped(dir: &MemDir, first: First, seed: u64) -> MemDir {
 /// cladefs: `dir` as a second crash after `first` leaves it, its seed `seed`: torn as the first
 /// was, or not.
 fn crashed_again(dir: &MemDir, first: First, seed: u64) -> MemDir {
-    match first {
-        First::TornPowerLoss => dir.crash_corrupting(seed),
-        First::PowerLoss | First::Kill => dir.crash(seed),
-    }
+    stopped(dir, first.again(), seed)
 }
 
 /// What a directory holds: each file's path, with its length and a hash of its contents; and each
@@ -579,24 +607,26 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept)
     if swept(round, kept) && !unsynced_checkpoint {
         return Recovered { left, mid_commit, unsynced_checkpoint };
     }
-    let recovered = |dir: MemDir, after: &str| {
+    let recovered = |dir: MemDir, least: usize, after: &str| {
         let cell = (kept.opened(dir))
             .unwrap_or_else(|e| panic!("round {round}, {after}: the cell doesn't open: {e:?}"));
         let epoch = cell.last_commit().unwrap() as usize;
         assert!(
-            (durable..epochs.len()).contains(&epoch),
-            "round {round}, {after}: recovered epoch {epoch}, of {durable}..{}",
+            (least..epochs.len()).contains(&epoch),
+            "round {round}, {after}: recovered epoch {epoch}, of {least}..{}",
             epochs.len()
         );
         assert_eq!(contents(&cell), epochs[epoch], "round {round}, {after}: epoch {epoch} differs");
         (cell, epoch)
     };
-    let (cell, epoch) = recovered(crashed.clone(), "crashed");
+    let (cell, epoch) = recovered(crashed.clone(), kept.keeps(first, (0, durable)), "crashed");
+    // However it stopped first, its host loses power from now on.
+    let crashing = first.again();
     // Of what recovering from a checkpoint not synced left, a power loss keeps what it will: the
     // checkpoint before it, say, and the removal of a segment that one alone names.
     for seed in 0..if unsynced_checkpoint { 64 } else { 1 } {
         let lost = crashed_again(&crashed, first, round + (2 + seed) * ROUNDS);
-        drop(recovered(lost, "crashed as it recovered"));
+        drop(recovered(lost, kept.keeps(crashing, (epoch, durable)), "crashed as it recovered"));
     }
     // What it recovered is sealed, and minting resumes past it.
     let info = cell.info().unwrap();
@@ -610,6 +640,7 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept)
     // log's footers, the open segment closed by a last commit of what it wrote since, say what
     // it holds, and spent: the frees of extents freed while open among them (TASK-160.15), which
     // the cell's audit replays at each closing (TASK-165.9).
+    let opened = epoch;
     let recovered = epochs[epoch].clone();
     let mut epochs = vec![recovered.clone()];
     let (_, model) = workload(&mut rng, &cell, &mut epochs, recovered, 0).await;
@@ -620,8 +651,14 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept)
     drop(cell);
     let crashed = crashed_again(&crashed, first, round + ROUNDS);
     left.push(("its second crash", digest(&crashed)));
-    let cell = kept.opened(crashed.clone()).unwrap();
-    assert_eq!(contents(&cell), epochs[durable], "round {round}: carrying on");
+    let cell = (kept.opened(crashed.clone()))
+        .unwrap_or_else(|e| panic!("round {round}, carrying on: the cell doesn't open: {e:?}"));
+    let (last, least) = (cell.last_commit().unwrap() as usize, kept.keeps(crashing, (0, durable)));
+    assert!(
+        (opened + least..=opened + durable).contains(&last),
+        "round {round}, carrying on: recovered commit {last}, of {opened} and {least}..={durable}"
+    );
+    assert_eq!(contents(&cell), epochs[last - opened], "round {round}: carrying on");
     // And closing its open segment, its footers say what it holds.
     rebuilds(round, &cell).await;
     drop(cell);

@@ -2143,7 +2143,7 @@ impl<D: Dir> LocalCell<D> {
     /// Enables Peer WAL capture on this cell: `flush` produces `Runs::Held` records without
     /// blocking on local `fdatasync` and queues [`crate::peer_wal::ReplicaRecord`]s for shipment
     /// to the active backup peer.
-    pub(crate) fn enable_peer_wal_capture(&self) {
+    pub fn enable_peer_wal_capture(&self) {
         self.peer_wal_capture.store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -2393,6 +2393,7 @@ fn remove_unheld<D: Dir>(
     named: &BTreeSet<ExtentId>,
 ) -> Result<(), Error> {
     let held = files_of(extents.own());
+    let mut removed = false;
     for number in list_numbers(dir, &cell_dir(EXTENTS, cell))? {
         let extent = ExtentId::new(cell, number);
         if held.contains(&FileKey::Own(extent)) || named.contains(&extent) {
@@ -2400,6 +2401,12 @@ fn remove_unheld<D: Dir>(
         }
         let path = numbered_path(EXTENTS, cell, number);
         dir.remove(&path).with_context(|| format!("removing {path}"))?;
+        removed = true;
+    }
+    // One of a commit lost gives its number to another, whose file a power loss may then lose, and
+    // bring this one back under the name a Peer WAL flush's record, kept, has the other by.
+    if removed {
+        dir.sync_dir(&cell_dir(EXTENTS, cell))?;
     }
     // Open-extent raw files carry an opening suffix (`<seq>-<opening>`) and never survive crash
     // recovery, so remove every entry in `open-extents/<cell>/` regardless of naming scheme.

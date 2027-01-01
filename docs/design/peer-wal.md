@@ -136,6 +136,18 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
 7. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
    Until then its own commits wait for S3; after, the next one attaches a fresh backup.
 
+**What a power loss leaves of `W`'s own log is a prefix of its commits**, and may be none of them.
+A `Wal` flush syncs nothing, so a power loss may keep any of its writes and lose the rest, in any order.
+An opening takes nothing it finds for durable because something written after it is there:
+
+- A commit's record may be there without a large extent it names, which is a file of its own, or with one that is torn.
+  Recovery reads each such extent that the bucket may lack, and ends the log before the first record that lacks one (`LogRecord::holds_own`).
+  Only a record that says its data was synced before it is taken at its word, as an ordinary flush's are: an extent missing then is a disk's loss, and the cell does not open.
+- Several segments are framed and made durable together, and a later one's framed file may be there without an earlier one's.
+  Recovery tells so by the earlier segment's raw file and log, which an ordinary flush has synced.
+  A `Wal` flush has not, and says so, and the framing syncs what it needs first (`Segments::unsynced_entries`, `Segments::has_durable_log`).
+- What recovery keeps, it makes durable before it removes what it kept it from, the extents it names among it: from then on this disk may be the only one that has it.
+
 **A host whose own log is whole needs no `B1`** (`skip_peer_only_if_whole`).
 A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.
 But a host that closed the cell with every commit local knows that its log and S3 hold all there is, and remembers it in memory (`local_cell`'s `WholeLogs`); a hand-over's offer carries it to the target with the log (`whole_through`, the log's last commit).

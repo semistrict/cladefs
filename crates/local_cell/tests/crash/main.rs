@@ -19,13 +19,17 @@ mod host_runtime;
 mod kept;
 mod rounds;
 
+use extent_device::ExtentId;
 use kept::{
     CUT_ROUNDS, KEPT_ROUNDS, an_unsynced_start_survives_a_cut_reopening, cut, kept, kept_crashing,
     reused_segment_number_after_unsynced_unlink_survives_power_loss,
     stale_acknowledged_framed_segment_does_not_shadow_newer_log,
 };
-use local_cell::MemDir;
-use rounds::{FAILING, First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning};
+use local_cell::{Dir as _, MemDir};
+use rounds::{
+    BLOCK, CELL, FAILING, First, Kept, ROUNDS, contents, recovering, recovering_after, same, twice,
+    versioning,
+};
 
 /// cladefs: each round runs twice, at once, and its two runs' crashes leave the same directories,
 /// and they end with the same: a round is a function of its seed alone, so that a round that failed
@@ -53,6 +57,69 @@ async fn recovers_a_prefix_of_its_commits() {
 async fn keeps_what_it_recovered_after_a_kill_through_a_power_loss() {
     for round in 0..ROUNDS {
         recovering_after(round, MemDir::serial(), First::Kill, Kept::Persistent).await;
+    }
+}
+
+/// A cell whose commits a backup peer answers for opens however it stopped, to a prefix of its
+/// commits: its flushes sync nothing (`docs/design/peer-wal.md`), so that a power loss keeps any of
+/// what they wrote, a commit's record without the extents it names among it. What an opening
+/// recovered, it keeps: the peer may let go of what it has from then on.
+async fn answered_for_by_a_peer(first: First) {
+    for round in 0..ROUNDS {
+        recovering_after(round, MemDir::serial(), first, Kept::PeerWal).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_a_peer_answers_for_recovers_after_a_kill() {
+    answered_for_by_a_peer(First::Kill).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_a_peer_answers_for_recovers_after_a_power_loss() {
+    answered_for_by_a_peer(First::PowerLoss).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_a_peer_answers_for_recovers_after_a_torn_power_loss() {
+    answered_for_by_a_peer(First::TornPowerLoss).await;
+}
+
+/// Segments framed while the disk refuses to sync their directory are made durable together once it
+/// takes one: a power loss before then may keep a later one's framed file, and lose an earlier
+/// one's. An opening tells so by the earlier's raw file and log, which must be durable before the
+/// later's framed file can be: a flush synced them, or, where a peer answers for its commits
+/// instead, their framing must.
+#[tokio::test(flavor = "multi_thread")]
+async fn segments_framed_together_survive_a_power_loss_in_order() {
+    /// How many segments are framed, a commit in each.
+    const SEGMENTS: u64 = 3;
+    /// How many power losses, each keeping other writes, the cell is opened after.
+    const LOSSES: u64 = 64;
+
+    for kept in [Kept::Persistent, Kept::PeerWal] {
+        let dir = MemDir::serial();
+        let cell = kept.made(dir.clone());
+        let of_cells = dir.list("segments").unwrap();
+        dir.fail_syncs_of(Some(&format!("segments/{}", of_cells[0])));
+        let mut held = vec![contents(&cell)];
+        for number in 0..SEGMENTS {
+            let sequence = cell.info().unwrap().next_sequence;
+            let data = [0x51 + number as u8; BLOCK];
+            cell.write(ExtentId::new(CELL.id, sequence), 0, &data).await.unwrap();
+            cell.commit(None).await.unwrap();
+            held.push(contents(&cell));
+            cell.close_now().await.expect_err("its framed file's directory isn't synced");
+        }
+        assert!(dir.failed_syncs() >= SEGMENTS, "{kept:?}: {} syncs failed", dir.failed_syncs());
+        for loss in 0..LOSSES {
+            let opened = (kept.opened(dir.crash(loss)))
+                .unwrap_or_else(|e| panic!("{kept:?}, loss {loss}: the cell doesn't open: {e:?}"));
+            let last = opened.last_commit().unwrap() as usize;
+            assert_eq!(contents(&opened), held[last], "{kept:?}, loss {loss}: commit {last}");
+            let durable = if kept == Kept::Persistent { held.len() - 1 } else { 0 };
+            assert!(last >= durable, "{kept:?}, loss {loss}: commit {last}, of {durable} durable");
+        }
     }
 }
 
