@@ -508,9 +508,18 @@ impl<F: File> Segments<F> {
         // Without syncing `SEGMENTS` and `LOGS` here, a power loss can resurrect an older
         // acknowledged `segments/<cell>/<n>` or `logs/<cell>/<n>` beside this opening's files for
         // the same number, causing `wal::recover` to discard durable commits.
+        //
+        // And those in `extents/`, whoever removed them, this opening or one cut short before: an
+        // extent's number too is given out again, if its commit was lost. A Peer WAL flush syncs
+        // neither the new extent's file nor its entry, and a power loss could bring the old one
+        // back under the name that the new one's commit, kept, has it by. An ephemeral cell has
+        // none there.
         let mut syncs = Syncs::<F>::default();
         for kind in [SEGMENTS, OPEN_SEGMENTS, LOGS] {
             syncs.dir(cell_dir(kind, cell));
+        }
+        if !ephemeral {
+            syncs.dir(cell_dir(EXTENTS, cell));
         }
         syncs.sync_dirs(dir)?;
         dir.barrier()?;

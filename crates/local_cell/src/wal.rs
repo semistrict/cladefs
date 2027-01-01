@@ -59,8 +59,8 @@ use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_checked, read_frame, read_whole};
 use crate::layout::{
     FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
-    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
-    segment_path, versioned_as,
+    format_for_dir, frame_salted, framing_path, list_numbers, log_path, open_segment_path,
+    read_versioned, segment_path, versioned_as,
 };
 use crate::raw::{RawEncryption, SECTOR};
 use crate::segments::{fold, footer_last, segment_footer, sync_own_extents};
@@ -934,15 +934,6 @@ pub(crate) struct Recovered {
 }
 
 impl Recovered {
-    /// cladefs: frames the segments recovery closed again ([`Recovered::closing`]), in `dir`, of
-    /// `cell`, holding `keys`, the cell's: encrypted under its cell's newest DEK, or as in-place
-    /// `Encryption::Sectors` if `sectors` (for ephemeral cells, board 6905); each from its raw
-    /// data and its log's records read again, which must still be those recovery kept, with the
-    /// footer recovery folded them into, and synced, after the extents stored on their own that it
-    /// names, which its log's flush may not have; then the directory of framed files synced, and
-    /// their raw files and logs removed, as the commits they hold are durable in the framed files
-    /// then. Recovery frames nothing itself: it holds no key yet, and a sealed cell's segment
-    /// framed in the clear and resealed later left its data on the host's disk in the clear
     /// Authenticates every recovered segment (both unframed raw/log segments in `self.closing` AND
     /// whole framed segments) strictly in memory under `keys` without mutating or syncing any local
     /// files, returning each segment's verified data length (including bytes restored from
@@ -1009,7 +1000,10 @@ impl Recovered {
     /// files and logs, which the next recovery closes again alike. cladefs: an encrypted cell's raw
     /// data is decrypted first, under the DEK and salt its log's header names, which the header's
     /// MAC and each record's must be authentic under, as recovery read them holding no key
-    /// (TASK-411.5).
+    /// (TASK-411.5). Framed under its cell's newest DEK, or as in-place `Encryption::Sectors` if
+    /// `sectors` (for ephemeral cells, board 6905), with the footer recovery folded its records
+    /// into, which must still be those it kept. Each is durable, after the extents stored on their
+    /// own that it names, which its log's flush may not have synced, before the next is there.
     pub fn close<D: Dir>(
         &mut self,
         dir: &D,
@@ -1059,9 +1053,9 @@ impl Recovered {
                 data.len()
             );
             sync_own_extents(dir, footer)?;
-            let path = segment_path(segment);
-            remove(dir, &path)?;
-            let file = dir.create(&path, true)?;
+            let (framing, path) = (framing_path(segment), segment_path(segment));
+            remove(dir, &framing)?;
+            let file = dir.create(&framing, true)?;
             let storage = crate::layout::storage_for(|| dir.host(), bucket_ratchet);
             let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
                 &footer,
@@ -1107,9 +1101,16 @@ impl Recovered {
                 );
             }
             file.sync()?;
+            // Named its segment's once whole, and durably so before the next one is. Nothing may
+            // have made its raw file's and log's entries durable: a Peer WAL flush doesn't, nor one
+            // whose process was killed first. An opening after a power loss that takes them reads
+            // the framed file unchecked, and the next one's with no sign of one lost before it
+            // (`recover`), as `segments::make_durable` minds too.
+            remove(dir, &path)?;
+            dir.rename(&framing, &path).with_context(|| format!("renaming {framing} {path}"))?;
+            dir.sync_dir(&cell_dir(SEGMENTS, cell.id))?;
+            dir.barrier()?;
         }
-        dir.sync_dir(&cell_dir(SEGMENTS, cell.id))?;
-        dir.barrier()?;
         for number in std::mem::take(&mut self.closing).into_keys() {
             let segment = SegmentId { cell: cell.id, number };
             remove(dir, &open_segment_path(segment))?;

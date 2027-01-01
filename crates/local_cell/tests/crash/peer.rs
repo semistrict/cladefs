@@ -1,0 +1,160 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Crashes of a cell whose commits a backup peer answers for (`docs/design/peer-wal.md`), behind on
+//! framing several segments, which its flushes synced nothing of, then of an opening after one,
+//! every write of it the last in turn. The rounds (`rounds`) come on few such states, each at
+//! random. A cell whose own disk answers for its commits goes through the same.
+
+use super::rounds::{BLOCK, CELL, Kept, Model, OPTIONS, contents, random_blocks};
+use extent_device::ExtentId;
+use local_cell::{Dir as _, LocalCell, MemDir};
+use rand::SeedableRng as _;
+use rand::rngs::StdRng;
+
+/// The bytes of an extent stored on its own, and of the most one stored in a segment takes.
+const OWN: usize = OPTIONS.large_extent as usize;
+const MOST: usize = OWN - BLOCK;
+
+/// How many commits the cell closes a segment after, before one that spans two: with one framed
+/// (`Refused::Raw`), two more, of which a power loss may keep the later's alone.
+const CLOSED: usize = 3;
+
+/// Commits extents of `lens` bytes, which `seed` draws, and adds what `cell` holds then to `held`,
+/// what it held at each commit. Some don't compress: a segment of those alone that do is framed in
+/// a sector with its footer, which a power loss keeps whole or not at all, and never torn.
+async fn commit(cell: &LocalCell<MemDir>, held: &mut Vec<Model>, seed: u64, lens: &[usize]) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let next = cell.info().unwrap().next_sequence;
+    for (sequence, &len) in (next..).zip(lens) {
+        let data = random_blocks(&mut rng, len / BLOCK);
+        cell.write(ExtentId::new(CELL.id, sequence), 0, &data).await.unwrap();
+    }
+    cell.commit(None).await.unwrap();
+    held.push(contents(cell));
+}
+
+/// What the cell's disk refuses to sync, as it frames its segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Nothing: each segment closed is framed, durably.
+    Nothing,
+    /// The directory of framed files: the first segment is framed, its name not durable, and those
+    /// after it wait for it.
+    Framed,
+    /// That of raw files, which goes first: none is framed but the first, whose entry its opening
+    /// synced, and nothing says durably that there are others, if no flush synced theirs.
+    Raw,
+}
+
+/// A cell stopped behind on framing its segments.
+struct Behind {
+    dir: MemDir,
+    /// What it held at each commit.
+    held: Vec<Model>,
+    /// The last of them that its own disk keeps through a power loss.
+    durable: usize,
+}
+
+/// A cell that closed a segment after each of some commits, its disk refusing the syncs of
+/// `refused`, and then made one that spans two, the second open still: nothing after it says where
+/// its commits end.
+async fn behind(kept: Kept, refused: Refused) -> Behind {
+    let dir = MemDir::serial();
+    let cell = kept.made(dir.clone());
+    let failing = match refused {
+        Refused::Nothing => None,
+        Refused::Framed => Some("segments"),
+        Refused::Raw => Some("open-segments"),
+    };
+    dir.fail_syncs_of(
+        failing.map(|kind| format!("{kind}/{}", dir.list(kind).unwrap()[0])).as_deref(),
+    );
+    let (mut held, mut framed) = (vec![contents(&cell)], 0);
+    for closing in 1..=CLOSED {
+        // The one on its own first: its number is the next one's if its commit is lost.
+        commit(&cell, &mut held, closing as u64, &[OWN, BLOCK]).await;
+        framed += usize::from(cell.close_now().await.is_ok());
+    }
+    let expected = match refused {
+        Refused::Nothing => CLOSED,
+        Refused::Framed => 0,
+        Refused::Raw => 1,
+    };
+    assert_eq!(framed, expected, "segments framed, {refused:?} refused");
+    // As many as a segment takes, then little enough in the next that the commit leaves it open.
+    let mut spanning = vec![MOST; OPTIONS.segment_limit() as usize / MOST];
+    spanning.extend([2 * BLOCK, OWN]);
+    let before = local_cell::commits_spanning_segments();
+    commit(&cell, &mut held, 0, &spanning).await;
+    assert!(local_cell::commits_spanning_segments() > before, "the last commit spans no segments");
+    let durable = if kept == Kept::PeerWal { framed } else { held.len() - 1 };
+    // As it is now: dropped, the cell tries once more.
+    Behind { dir: dir.killed(), held, durable }
+}
+
+/// The cell in `dir`, opened, which holds what it held at one of the commits of `held`, at `least`
+/// or later; and which one.
+fn reopened(
+    kept: Kept,
+    dir: MemDir,
+    held: &[Model],
+    least: usize,
+    at: &str,
+) -> (LocalCell<MemDir>, usize) {
+    let cell = kept.opened(dir).unwrap_or_else(|e| panic!("{at}: the cell doesn't open: {e:?}"));
+    let last = cell.last_commit().unwrap() as usize;
+    assert!((least..held.len()).contains(&last), "{at}: commit {last}, not {least} or later");
+    assert_eq!(contents(&cell), held[last], "{at}: what it holds at commit {last}");
+    (cell, last)
+}
+
+/// Opens the cell in `dir` as [`reopened`] does, commits an extent stored on its own, under the
+/// number of one of a commit lost, if any was, and loses power, in each of `losses` ways. What the
+/// opening found is durable by then.
+async fn goes_on(kept: Kept, dir: MemDir, held: &[Model], least: usize, (at, losses): (&str, u64)) {
+    let (cell, last) = reopened(kept, dir.clone(), held, least, at);
+    let mut held = held[..=last].to_vec();
+    commit(&cell, &mut held, u64::MAX, &[OWN]).await;
+    let least = if kept == Kept::PeerWal { last } else { last + 1 };
+    for loss in 0..losses {
+        let at = format!("{at}, going on, loss {loss}");
+        drop(reopened(kept, dir.crash(loss), &held, least, &at));
+    }
+}
+
+/// A power loss keeps any of what the cell wrote since its last syncs, torn or not.
+pub async fn a_power_loss_leaves_a_prefix(kept: Kept, refused: Refused) {
+    let Behind { dir, held, durable } = behind(kept, refused).await;
+    for loss in 0..64 {
+        for (crashed, how) in [(dir.crash(loss), "lost"), (dir.crash_corrupting(loss), "torn")] {
+            let at = format!("{kept:?}, {refused:?}, {how} {loss}");
+            goes_on(kept, crashed, &held, durable, (&at, 8)).await;
+        }
+    }
+}
+
+/// An opening after the cell's process was killed, all it wrote there, little of it durable, is cut
+/// short at each of its writes, killed there, or its host losing power. Once one is done, what it
+/// found is durable: a peer may let go of what it has.
+pub async fn an_opening_cut_short_leaves_a_prefix(kept: Kept, refused: Refused) {
+    let Behind { dir, held, durable } = behind(kept, refused).await;
+    let all = held.len() - 1;
+    for writes in 0.. {
+        let cut = dir.killed();
+        cut.fail_after(Some(writes));
+        drop(kept.opened(cut.clone()));
+        let whole = !cut.has_failed();
+        let at = format!("{kept:?}, {refused:?}, cut at {writes}");
+        let least = if whole { all } else { durable };
+        for loss in 0..32 {
+            drop(reopened(kept, cut.crash(loss), &held, least, &format!("{at}, loss {loss}")));
+        }
+        goes_on(kept, cut.killed(), &held, all, (&format!("{at}, killed"), 8)).await;
+        if whole {
+            assert!(writes > 0, "{at}: the opening wrote nothing");
+            break;
+        }
+    }
+}

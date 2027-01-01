@@ -139,7 +139,7 @@ fn random_data(rng: &mut StdRng, most: usize) -> Vec<u8> {
 }
 
 /// `blocks` blocks of data, which compress, or, half the time, don't.
-fn random_blocks(rng: &mut StdRng, blocks: usize) -> Vec<u8> {
+pub fn random_blocks(rng: &mut StdRng, blocks: usize) -> Vec<u8> {
     if rng.random_bool(0.5) {
         return (0..blocks * BLOCK).map(|_| rng.random()).collect();
     }

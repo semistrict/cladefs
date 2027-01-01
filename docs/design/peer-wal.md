@@ -147,6 +147,9 @@ An opening takes nothing it finds for durable because something written after it
   Recovery tells so by the earlier segment's raw file and log, which an ordinary flush has synced.
   A `Wal` flush has not, and says so, and the framing syncs what it needs first (`Segments::unsynced_entries`, `Segments::has_durable_log`).
 - What recovery keeps, it makes durable before it removes what it kept it from, the extents it names among it: from then on this disk may be the only one that has it.
+  It frames one segment after another, each durable before the next, since nothing else may say that an earlier one is missing (`Recovered::close`).
+- An extent of a commit that was lost leaves its number to another.
+  An opening makes the old file's removal durable before it gives the number out, or a power loss could bring the old file back for the new commit's record (`Segments::open`).
 
 **A host whose own log is whole needs no `B1`** (`skip_peer_only_if_whole`).
 A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.
