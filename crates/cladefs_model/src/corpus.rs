@@ -1601,6 +1601,104 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(219, cfg, ops)));
     }
 
+    // 11. ci-57fc4c23 / ci-cbda1dc1: exact decoded schedule that cancelled `Shard::evict`
+    //     mid-`punch_hole` under `nvme_part_cache` + `tight_part_cache` + `nvme_latency`.
+    //     `EvictGuard::drop` must call `cancel_punch` rather than `restore_punched` once
+    //     `punch_hole` has started so end-of-schedule reopen equivalence stays in sync with disk.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 2;
+        cfg.peers = false;
+        cfg.part_cache = true;
+        cfg.nvme_part_cache = true;
+        cfg.tight_part_cache = true;
+        cfg.compress_segments = true;
+        cfg.defer_warm = true;
+        cfg.inline_cleanup = true;
+        cfg.initial_storage = Some(INITIAL_STORAGE_VERSIONS[0]);
+        cfg.buggify = false;
+        cfg.initial_bucket_faults = BucketFaultLevel::Light;
+        cfg.nvme_latency = true;
+        let ops = vec![
+            Op::CreateCell {
+                host: 2,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestOpen { cell_idx: 0 },
+            Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 4,
+                salt: 51,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 48,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::LargeExtent,
+                burst_len: 3,
+                salt: 219,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 4,
+                salt: 33,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 4,
+                salt: 33,
+            },
+            Op::TakeCell { cell_idx: 100, target_host: 1, force_drop_wal: true },
+            Op::BucketFault { level: BucketFaultLevel::Healthy },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 33,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 33,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 33,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 1,
+                salt: 167,
+            },
+        ];
+        out.push(tape::encode_schedule(&Schedule {
+            madsim_seed: 126,
+            buggify_salt: 0x1234,
+            config: cfg,
+            ops,
+            verify_gc_quiet: false,
+        }));
+    }
+
     out
 }
 
@@ -1753,6 +1851,59 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
             Op::DeleteCell { cell_idx: 0 },
         ];
         out.push(tape::encode_schedule(&base_schedule(308, cfg, ops)));
+    }
+
+    // 4. ci-57fc4c23 (`madsim_gc_forks_and_cleanup`): exact decoded schedule that shredded an
+    //    open cell (halting it into `held.failed` with `EACCES`), followed by end-of-schedule
+    //    reopen equivalence where the fresh shadow daemon also returns `EACCES`.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 2;
+        cfg.peers = false;
+        cfg.part_cache = false;
+        cfg.compress_segments = false;
+        cfg.defer_warm = true;
+        cfg.inline_cleanup = false;
+        cfg.initial_storage = Some(INITIAL_STORAGE_VERSIONS[0]);
+        cfg.buggify = true;
+        cfg.initial_bucket_faults = BucketFaultLevel::Heavy;
+        cfg.nvme_latency = true;
+        cfg.background_collector = true;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 0,
+            },
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::ShredCell { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&Schedule {
+            madsim_seed: 4_261_412_911,
+            buggify_salt: 0x1dff,
+            config: cfg,
+            ops,
+            verify_gc_quiet: false,
+        }));
     }
 
     out
