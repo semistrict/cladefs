@@ -2568,3 +2568,128 @@ fn sweep_rejects_offered_marker_without_swaps() {
     assert!(path.join(OFFERED).exists(), "ahead OFFERED marker must remain after reclaim");
     assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
 }
+
+/// Each read of a file's bytes failing with `errno`.
+fn failing_reads(errno: i32) -> Rule {
+    let calls = fault_injection::syscalls::read_calls();
+    Rule::new(calls.into_iter().map(|call| (call, vec![errno]))).threads(the_daemons())
+}
+
+/// The sizes of the segments `bucket` holds, by their keys.
+fn segment_sizes(bucket: &Bucket) -> BTreeMap<String, u64> {
+    let held = bucket.server.bucket("cells");
+    let listed = bucket._runtime.block_on(bucket_cell::bucket::list(&*held, "")).unwrap();
+    let segments = listed.into_iter().filter(|m| m.key.contains(bucket_cell::layout::SEGMENTS));
+    segments.map(|meta| (meta.key, meta.size)).collect()
+}
+
+/// A cell's guest writes 128 KiB and commits, then writes and commits as much again, freeing the
+/// first if `overwrites`, as a disk's does that writes a block again: one segment, repacked for its
+/// upload if half of it is dead. The first read of its framed file for that, its pages in memory
+/// evicted as on a host short of it, fails with `errno`, if given; those after it don't. The commit
+/// is uploaded all the same, and the next. Returns the size of the object it went in.
+///
+/// What the test scripts: that the pages are out of memory, and the disk fails, just as the
+/// bucket's writer is about to read the segment (`writer::upload`).
+fn a_read_for_an_upload_fails_once(overwrites: bool, errno: Option<i32>) -> u64 {
+    const LEN: usize = 128 << 10;
+    let bucket = Bucket::host();
+    let rule = failing_reads(errno.unwrap_or(libc::EIO));
+    let injector = Injector::install([&rule], fault_injection::seed());
+    injector.exempt();
+    let mut rig = Rig::start(injector);
+    rig.commit().unwrap();
+    let before = segment_sizes(&bucket);
+
+    let files = rig.dir.path().join("cell");
+    let met = Arc::new(Mutex::new(None));
+    let (meets, faults) = (met.clone(), rig.injector.clone());
+    fail::cfg_callback("writer::upload", move || {
+        let mut met = meets.lock().unwrap();
+        if met.is_none() {
+            let pages = local_cell::pages::shared();
+            host_fs::may_block(|| pages.write_back_all()).unwrap();
+            let left = pages.evict_to(0);
+            let window = errno.map(|_| faults.fault(rule.clone().under(&files)));
+            *met = Some((left, window));
+        }
+    })
+    .unwrap();
+
+    let (first, second) = (rig.extent(), rig.extent());
+    let data = |extent: ExtentId| cladefs_core::test_data::noise(extent.sequence, LEN);
+    write(&rig.cell, first, 0, &data(first)).unwrap();
+    rig.cell.commit_ordered(None).unwrap();
+    if overwrites {
+        rig.cell.free(first).unwrap();
+    } else {
+        rig.told.insert(first, data(first));
+    }
+    write(&rig.cell, second, 0, &data(second)).unwrap();
+    let committing = rig.cell.clone();
+    let uploading = std::thread::spawn(move || committing.commit(None));
+    let came = || {
+        met.lock().unwrap().as_ref().is_some_and(|(_, window): &(u64, Option<_>)| {
+            let failed = |window: &fault_injection::syscalls::FaultWindow| window.failed().total();
+            window.as_ref().is_none_or(|window| failed(window) > 0)
+        })
+    };
+    assert!(eventually(UPLOADED_WITHIN, Poll::Sleep(1), came), "no read of a segment failed");
+    let (left, window) = met.lock().unwrap().as_mut().map(|(left, w)| (*left, w.take())).unwrap();
+    let failed = window.map(fault_injection::syscalls::FaultWindow::end);
+    fail::remove("writer::upload");
+    eprintln!(
+        "overwritten: {overwrites}, {errno:?}: {left} bytes left in memory, failed {failed:?}"
+    );
+
+    let uploaded = super::within(UPLOADED_WITHIN, move || uploading.join().unwrap());
+    let size = match uploaded {
+        Ok(Ok(())) => {
+            rig.told.insert(second, data(second));
+            let after = segment_sizes(&bucket);
+            let new: Vec<u64> = (after.iter().filter(|(key, _)| !before.contains_key(*key)))
+                .map(|(_, size)| *size)
+                .collect();
+            assert_eq!(new.len(), 1, "one segment, not {new:?}");
+            new[0]
+        }
+        _ => 0,
+    };
+    let next = super::within(UPLOADED_WITHIN, {
+        let (cell, extent) = (rig.cell.clone(), rig.extent());
+        move || write(&cell, extent, 0, &written(extent)).and_then(|()| cell.commit(None))
+    });
+    assert!(
+        uploaded == Ok(Ok(())) && next == Ok(Ok(())),
+        "the disk works again, but the open cell's uploads ended for good, its segment overwritten: \
+         {overwrites}, a read of it failing {failed:?}: the commit waiting for it: {uploaded:?}; \
+         the next: {next:?}"
+    );
+    rig.told_reads_back();
+    size
+}
+
+/// The reads of a segment repacked for its upload are tried again as any other's are.
+#[test]
+fn an_overwritten_segment_uploads_though_a_read_of_it_fails_once() {
+    a_read_for_an_upload_fails_once(true, Some(libc::EIO));
+}
+
+#[test]
+fn an_overwritten_segment_uploads_though_a_read_of_it_is_short_of_memory() {
+    a_read_for_an_upload_fails_once(true, Some(libc::ENOMEM));
+}
+
+/// Its controls: no read fails, and what was written over is not in the object; or a read of a
+/// segment that goes as it is fails.
+#[test]
+fn an_overwritten_segment_is_uploaded_repacked() {
+    let size = a_read_for_an_upload_fails_once(true, None);
+    assert!((128 << 10..192 << 10).contains(&size), "{size} bytes");
+}
+
+#[test]
+fn a_whole_segment_uploads_though_a_read_of_it_fails_once() {
+    let size = a_read_for_an_upload_fails_once(false, Some(libc::EIO));
+    assert!(size >= 256 << 10, "{size} bytes");
+}
