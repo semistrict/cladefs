@@ -116,13 +116,22 @@ The intact replay must verify that same extent without faults at that step.
 An unrelated panic or a later recovery read cannot satisfy the check.
 The complementary control in the shared model keeps the old log possible after a sync that uploaded no change (board 20040).
 
-The VM equivalent still needs a driver that performs this exact local free and commit during a bucket blackout and reports each outcome, including the fault-free read of the original extent.
-It needs to retain A's disk for this particular failure while B publishes, then restart A and check both builds.
-The test-only `bucket_cell::set_rules` applies to its calling thread.
-Calling it from a driver cannot disable a rule in a remote daemon.
-Build a paired daemon with only the rebase guard disabled for this experiment and preserve the intact independent oracle.
-For the other negative test, `wal_preserve_on_take`, the VM must emit the actual head after takeover so the intact trace model can reject the missing backup before testing the loss invariant.
+The VM equivalent now lives in [tools/falsim/model_exploration.rs](../tools/falsim/model_exploration.rs) (`//tools/falsim:model_exploration`), driving `cladefs_model` directly through Falsim `v0.10.0` `Explore::operations()` / `sim::operations(...)` and named probe ordering against real `cladefsd` hosts and `cladefs-falsim-s3`.
+Under `--config=falsim*` on Linux only (never compiled into production builds), `CLADEFS_FALSIM_DISABLE_RULE=wal_follows` disables only the rebase guard inside the guest daemon while keeping the driver's `ClusterModel` oracle intact.
+For the other negative test, `wal_preserve_on_take`, the VM must still emit the actual head after takeover so the intact trace model can reject the missing backup before testing the loss invariant.
 A named ordering alone proves neither defect.
+
+### Measured real-VM parity on Hotbed L0 (`v0.10.0`, no overrides)
+
+All runs below executed on `vultr-ord-b92f` (`amd64`, `SANCOV=1`, `EXPLORE_JOBS=2`, `EXPLORE_SEED=1`, `EXPLORE_MINIMIZE=1`) with the managed Hotbed Falsim `v0.10.0` (`852fd1954a03`) runtime and `cladefs-snap://fsnap-d3729ba9384d00e7`.
+
+| Test case | Hotbed run ID | Result | Branches | Features | Probe orders / forks | Notes |
+|---|---|---|---:|---:|---:|---|
+| `wal_follows_intact` | `fsim-8209050a1505b673` | Passed | 8 / 8 | 17,587 | 34 / 2 | Intact `cladefsd` rejects the diverged local WAL with `ESTALE` on `OpenCell`, drops the stale local copy, recovers from the bucket, and verifies the locally freed extent survives. |
+| `wal_follows_mutant_needs_rule` | `fsim-1e1222563e61aa14` | Failed (expected) | 4 (1 failed) | 16,663 | — | With `CLADEFS_FALSIM_DISABLE_RULE=wal_follows`, `always "lost-durable-extent"` fails on `LOST DURABLE EXTENT ... Errno(ENOENT)` (recorded run `38af5dbba7869f90`); `report.json` preserves the 16-op original sequence in `first_failure.lineage[0].operations` and `repro.json` shrinks it to 12 ops. |
+| `wal_follows_mutant` replay | `fsim-baf837bd75fabeb5` | Reproduced | 1 | — | — | Fresh `hotbed falsim replay-repro` of the minimized 12-op `repro.json` reproduced the exact `lost-durable-extent` `ENOENT` failure in 1,186 ms wall time (`reproduced: true`). |
+| `fencing_probe_ordering` | `fsim-e6159e5e8b1642e9` | Passed | 16 / 16 | 15,829 | 100 / 6 | Concurrent upload conditional head publish vs forced takeover ownership CAS reached `bucket_head_count_check`, `bucket_head_swap_cas`, `bucket_head_take_cas`, `bucket_head_fenced`, `upload_fail_fenced`, and `wal_recover` with 6 synchronous probe-ordering forks (`HDR_POINT_PROBES`) and zero invariant violations. |
+| `model_corpus_ops` | `fsim-2fc0c2279268f06b` | Passed | 12 / 12 | 21,198 | 77 / 4 | Structured exploration seeded from decoded `cladefs_model::corpus` tapes and `SeedProfile::{Plain, Zombies}` under nemesis and disk faults passed with full final recovery verification. |
 
 ## Cost sample
 

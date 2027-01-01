@@ -796,9 +796,32 @@ rules! {
 }
 
 /// The rules the protocol keeps: all of them (cladefs: public, as `local_cell` keeps one too).
-#[cfg(not(any(test, feature = "testing")))]
+#[cfg(not(any(test, feature = "testing", all(falsim_cov, target_os = "linux"))))]
 pub fn rules() -> Rules {
     Rules::ALL
+}
+
+/// Under `--config=falsim*` on Linux (never in production builds), allows paired negative-rule
+/// mutant proofs (`docs/madsim-parity.md`) to disable a single named safety rule in a guest daemon
+/// via `CLADEFS_FALSIM_DISABLE_RULE` while keeping the driver oracle intact.
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+pub fn rules() -> Rules {
+    // The process's environment, read once: Falsim runs each host as processes of its own.
+    static FALSIM_RULES: std::sync::LazyLock<Rules> = std::sync::LazyLock::new(|| {
+        let Some(raw) = std::env::var_os("CLADEFS_FALSIM_DISABLE_RULE") else {
+            return Rules::ALL;
+        };
+        let rule = raw.to_string_lossy();
+        match rule.as_ref() {
+            "" => Rules::ALL,
+            "wal_follows" => {
+                log::warn!("FALSIM MUTANT: disabled protocol rule wal_follows");
+                Rules { wal_follows: false, ..Rules::ALL }
+            }
+            other => panic!("unknown CLADEFS_FALSIM_DISABLE_RULE={other:?}"),
+        }
+    });
+    *FALSIM_RULES
 }
 
 #[cfg(any(test, feature = "testing"))]

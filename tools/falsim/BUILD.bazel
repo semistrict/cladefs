@@ -35,3 +35,28 @@ cladefs_rust_test(
         "@falsim_crates//:serde_json",
     ],
 )
+
+# Structured cladefs_model + sim::operations & named-probe ordering Falsim tests.
+cladefs_rust_test(
+    name = "model_exploration",
+    srcs = [
+        "model_exploration.rs",
+    ],
+    aliases = {
+        "@crates//:serde_json": "model_serde_json",
+    },
+    crate_root = "model_exploration.rs",
+    tags = [
+        "manual",
+        "requires-kvm",
+    ],
+    target_compatible_with = _LINUX_X86_64,
+    deps = [
+        "//crates/cladefs_model",
+        "//crates/extent_device",
+        "@crates//:serde_json",
+        "@falsim_crates//:anyhow",
+        "@falsim_crates//:falsim-test",
+        "@falsim_crates//:serde_json",
+    ],
+)

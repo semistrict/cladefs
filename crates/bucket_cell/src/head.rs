@@ -581,6 +581,8 @@ pub(crate) async fn take_cancellable(
                 (next.deks, next.inherited) = (deks, inherited);
             }
         }
+        #[cfg(feature = "full")]
+        crate::buggify::probe("bucket_head_take_cas");
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
                 if lost && let Some(peer) = &head.wal_peer {
@@ -625,6 +627,8 @@ pub async fn swap(
     held: &Held,
     next: Head,
 ) -> Result<Held, Error> {
+    #[cfg(feature = "full")]
+    crate::buggify::probe("bucket_head_swap_cas");
     write(bucket, cell, &held.read(), next).await.map_err(swap_error)
 }
 
