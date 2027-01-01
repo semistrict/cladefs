@@ -344,9 +344,9 @@ pub(crate) async fn serve_stream(
                         Some(proto::peer_wal_client_msg::Body::Trim(trim)) => {
                             store.trim(&session, trim.through_segment).await;
                         }
-                        Some(proto::peer_wal_client_msg::Body::Drop(_)) => {
+                        Some(proto::peer_wal_client_msg::Body::Drop(drop)) => {
                             dropped_cleanly = true;
-                            store.drop_session(&session).await;
+                            store.drop_session_with_id(&session, drop.drop_id).await;
                             break;
                         }
                         Some(proto::peer_wal_client_msg::Body::Open(_)) | None => {
@@ -450,7 +450,10 @@ pub(crate) async fn serve_drop(
     let store = daemon
         .peer_wal_store()
         .ok_or_else(|| Status::unavailable("peer WAL store is not enabled on this host"))?;
-    store.drop_replica(cell, expected, req.writer_epoch).await.map_err(peer_wal_err_to_status)?;
+    store
+        .drop_replica_with_id(cell, expected, req.writer_epoch, req.drop_id)
+        .await
+        .map_err(peer_wal_err_to_status)?;
     Ok(Response::new(proto::PeerWalDropResponse {}))
 }
 
@@ -475,6 +478,7 @@ impl Unanswered {
 
 /// Live gRPC stream handle implementing [`PeerWalStream`].
 struct GrpcPeerWalStream {
+    cell: CellId,
     peer: WalPeer,
     tx: mpsc::Sender<proto::PeerWalClientMsg>,
     unanswered: Arc<Mutex<Unanswered>>,
@@ -537,14 +541,31 @@ impl PeerWalStream for GrpcPeerWalStream {
 
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
         let tx = self.tx.clone();
+        let cell = self.cell;
+        let peer = self.peer.clone();
         Box::pin(async move {
-            // Lost: the writer gone before it is sent, or the connection.
-            if drop_replica && !bucket_cell::buggify!(0.25) {
-                let msg = proto::PeerWalClientMsg {
-                    body: Some(proto::peer_wal_client_msg::Body::Drop(proto::PeerWalStreamDrop {})),
-                };
-                // Best-effort drop on stream close; peer drops on disconnect or next GC pass.
-                let _ = tx.send(msg).await;
+            if drop_replica {
+                let drop_id = bucket_cell::spec_trace::next_drop_id();
+                if drop_id != 0 {
+                    bucket_cell::trace_peer_wal!(
+                        Some(cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::SendDropReplica {
+                            backup_inc: peer.incarnation,
+                            writer_epoch: peer.epoch,
+                            drop_id,
+                        }
+                    );
+                }
+                // Lost: the writer gone before it is sent, or the connection.
+                if !bucket_cell::buggify!(0.25) {
+                    let msg = proto::PeerWalClientMsg {
+                        body: Some(proto::peer_wal_client_msg::Body::Drop(
+                            proto::PeerWalStreamDrop { drop_id },
+                        )),
+                    };
+                    // Best-effort drop on stream close; peer drops on disconnect or next GC pass.
+                    let _ = tx.send(msg).await;
+                }
             }
         })
     }
@@ -839,6 +860,7 @@ impl PeerWalClient for GrpcPeerWalClient {
             }));
 
             Ok(Arc::new(GrpcPeerWalStream {
+                cell,
                 peer: wal_peer,
                 tx,
                 unanswered,
@@ -859,6 +881,17 @@ impl PeerWalClient for GrpcPeerWalClient {
         let site = self.site.clone();
         let (home, root) = self.region_fields();
         Box::pin(async move {
+            let drop_id = bucket_cell::spec_trace::next_drop_id();
+            if drop_id != 0 {
+                bucket_cell::trace_peer_wal!(
+                    Some(cell),
+                    bucket_cell::spec_trace::PeerWalEventKind::SendDropReplica {
+                        backup_inc: peer.incarnation,
+                        writer_epoch: peer.epoch,
+                        drop_id,
+                    }
+                );
+            }
             // Sent once, and lost as its peer or its sender is: the peer then sees to it itself
             // (`spawn_orphan_drainer`).
             fail::fail_point!("peer_wal::drop", |_| {
@@ -874,7 +907,9 @@ impl PeerWalClient for GrpcPeerWalClient {
                 let store = daemon
                     .peer_wal_store()
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
-                return store.drop_replica(cell, peer.incarnation, peer.epoch).await;
+                return store
+                    .drop_replica_with_id(cell, peer.incarnation, peer.epoch, drop_id)
+                    .await;
             }
             let (mut client, _channel) =
                 peers::client_on(&daemon, &peer.addr).map_err(PeerWalError::Unavailable)?;
@@ -888,6 +923,7 @@ impl PeerWalClient for GrpcPeerWalClient {
                 writer_epoch: peer.epoch,
                 expected_incarnation: peer.incarnation.to_wire_uuid().to_vec(),
                 expected_boot_id: peer.incarnation.boot_id().unwrap_or(0),
+                drop_id,
             });
             req.set_timeout(UNARY_DEADLINE);
             client.peer_wal_drop(req).await.map_err(status_to_peer_wal_err)?;
@@ -974,8 +1010,8 @@ async fn drain_one_orphan(
     let head = match read.head() {
         Ok(Some(head)) if !head.deleted() => head,
         Ok(_) => {
-            // Cell deleted or absent.
-            store.drop_session(orphan).await;
+            // Cell deleted or absent: orphan background sweep, no writer drop RPC.
+            store.sweep_session(orphan).await;
             return;
         }
         Err(err) => {

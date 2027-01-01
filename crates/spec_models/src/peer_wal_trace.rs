@@ -177,6 +177,12 @@ pub enum PeerWalTraceEvent {
         cold: u8,
         head_peer: Option<PeerRef>,
     },
+    SendDropReplica {
+        host: u8,
+        backup_host: u8,
+        backup_inc: u8,
+        writer_epoch: u8,
+    },
     DropReplica {
         backup_host: u8,
         backup_inc: u8,
@@ -355,11 +361,44 @@ impl PeerWalTraceAdapter {
         None
     }
 
+    /// Returns true if any active writer in `state` still depends on `target` for durability
+    /// (meaning sending a drop to `target` before the head CAS completes would violate
+    /// `drop_after_cas`). Excludes unpublished `Attaching.target` and pre-CAS `Handoff.new_peer`
+    /// which may be dropped on abort.
+    fn writer_still_depends_on_peer(state: &State, target: PeerRef) -> bool {
+        for w in state.writer.iter().flatten() {
+            match *w {
+                // Fenced by a newer take: the model keeps it until it next acts, but it can
+                // acknowledge nothing more, and the head says what the newer writer needs.
+                WriterPhase::Recovering { epoch, .. } | WriterPhase::Serving { epoch, .. }
+                    if epoch != state.head_epoch => {}
+                WriterPhase::Recovering { prev_peer, .. } if prev_peer == target => return true,
+                WriterPhase::Serving { ctrl, .. } => match ctrl {
+                    PeerCtrl::Attached { peer: p }
+                    | PeerCtrl::Failover { old: p }
+                    | PeerCtrl::Detaching { old: p, .. }
+                    | PeerCtrl::Handoff { old: p, .. }
+                        if p == target =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns true if any active writer in `state` still references `target` in its control
     /// state (meaning a non-sweep drop of `target` would be premature).
     fn writer_still_holds_peer(state: &State, target: PeerRef) -> bool {
         for w in state.writer.iter().flatten() {
             match *w {
+                // Fenced by a newer take: the model keeps it until it next acts, but it can
+                // acknowledge nothing more, and the head says what the newer writer needs.
+                WriterPhase::Recovering { epoch, .. } | WriterPhase::Serving { epoch, .. }
+                    if epoch != state.head_epoch => {}
                 WriterPhase::Recovering { prev_peer, .. } if prev_peer == target => return true,
                 WriterPhase::Serving { ctrl, .. } => match ctrl {
                     PeerCtrl::Attaching { target: p, .. }
@@ -405,6 +444,7 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 candidates.push(Action::Take { h: host, as_orphan_drain });
             }
             PeerWalTraceEvent::Take { forced_lost: true, .. }
+            | PeerWalTraceEvent::SendDropReplica { .. }
             | PeerWalTraceEvent::DropReplica { .. } => {
                 // Handled in `match_event_steps` (composite atomic Take+ForceRecover, or
                 // post-CAS drop correlation).
@@ -507,6 +547,23 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     Action::Take { h: host, as_orphan_drain },
                     Action::ForceRecover { h: host },
                 ]);
+            }
+            PeerWalTraceEvent::SendDropReplica { host, backup_host, backup_inc, writer_epoch } => {
+                let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
+                if state.head_peer == Some(target)
+                    || Self::writer_still_depends_on_peer(state, target)
+                {
+                    // Writer issued a drop request before `<C>head` cleared/replaced this peer
+                    // (or while still depending on it in Handoff/Detaching/Failover/Recovering):
+                    // emit `Action::DropReplica`, disabled under `Rules::ALL` (`drop_after_cas`)
+                    // and violating `SingleFaultDurable` / `AckedNeverLost` when mutated off.
+                    let writer_h = Self::writer_host_for_epoch(state, writer_epoch).unwrap_or(host);
+                    candidates.push(vec![Action::DropReplica { h: writer_h, b: backup_host }]);
+                } else {
+                    // Post-CAS (or unpublished-stream) drop request; post-state invariants are
+                    // checked in `validate_post_state_steps`.
+                    candidates.push(Vec::new());
+                }
             }
             PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } => {
                 let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
@@ -1098,6 +1155,35 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 }
                 Ok(())
             }
+            PeerWalTraceEvent::SendDropReplica { host, backup_host, backup_inc, writer_epoch } => {
+                if !(1..=(NUM_HOSTS as u8)).contains(&host) {
+                    return Err(format!("SendDropReplica invalid host={host}"));
+                }
+                if !(1..=(NUM_HOSTS as u8)).contains(&backup_host) {
+                    return Err(format!("SendDropReplica invalid backup_host={backup_host}"));
+                }
+                if backup_inc == 0 || backup_inc == u8::MAX {
+                    return Err(format!("SendDropReplica invalid backup_inc={backup_inc}"));
+                }
+                let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
+                if writer_epoch == 0 || writer_epoch > next.head_epoch {
+                    return Err(format!(
+                        "SendDropReplica writer_epoch={writer_epoch} invalid for head_epoch={}",
+                        next.head_epoch
+                    ));
+                }
+                if next.head_peer == Some(target) {
+                    return Err(format!(
+                        "SendDropReplica premature: head_peer still names {target:?}"
+                    ));
+                }
+                if actions.is_empty() && Self::writer_still_depends_on_peer(next, target) {
+                    return Err(format!(
+                        "SendDropReplica premature: active writer still depends on {target:?}"
+                    ));
+                }
+                Ok(())
+            }
             PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } => {
                 let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
                 if next.inc[hidx(backup_host)] != backup_inc {
@@ -1487,5 +1573,183 @@ mod tests {
             PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
         ];
         assert!(validate_peer_wal_trace(Rules::ALL, &fenced_detach).is_err());
+    }
+
+    #[test]
+    fn send_drop_replica_must_follow_cas_and_rejects_premature_detach_drop() {
+        let p = peer(1, 2, 1);
+        let p2 = peer(1, 3, 1);
+
+        // Legal post-detach SendDropReplica -> DropReplica passes.
+        let valid_detach = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::StartDetach {
+                host: 1,
+                writer_epoch: 1,
+                committed: 0,
+                max_peer_acked: 0,
+            },
+            PeerWalTraceEvent::FinishDetach { host: 1, writer_epoch: 1, cold: 0, head_peer: None },
+            PeerWalTraceEvent::SendDropReplica {
+                host: 1,
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 1,
+            },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        validate_peer_wal_trace(Rules::ALL, &valid_detach)
+            .expect("post-detach SendDropReplica + DropReplica must succeed");
+
+        // Premature SendDropReplica before FinishDetach MUST fail even if DropReplica lands after
+        // FinishDetach (F13 scenario).
+        let premature_detach = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::StartDetach {
+                host: 1,
+                writer_epoch: 1,
+                committed: 0,
+                max_peer_acked: 0,
+            },
+            PeerWalTraceEvent::SendDropReplica {
+                host: 1,
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 1,
+            },
+            PeerWalTraceEvent::FinishDetach { host: 1, writer_epoch: 1, cold: 0, head_peer: None },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        let err = validate_peer_wal_trace(Rules::ALL, &premature_detach)
+            .expect_err("premature SendDropReplica before FinishDetach must fail");
+        assert_eq!(err.failed_at, 5, "must fail right at premature SendDropReplica: {err}");
+
+        // Premature SendDropReplica of old peer between IssueHandoffCas and LandHandoffCas MUST
+        // fail even though model head_peer already points at new_peer.
+        let premature_handoff_drop = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::StartBackupDrain { backup_host: 2 },
+            PeerWalTraceEvent::StartHandoff {
+                host: 1,
+                writer_epoch: 1,
+                old_peer: p,
+                new_peer: p2,
+                watermark: 1,
+                need_cold: 0,
+            },
+            PeerWalTraceEvent::IssueHandoffCas {
+                host: 1,
+                writer_epoch: 1,
+                old_peer: p,
+                new_peer: p2,
+                cold: 0,
+                need_cold: 0,
+            },
+            PeerWalTraceEvent::SendDropReplica {
+                host: 1,
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 1,
+            },
+            PeerWalTraceEvent::LandHandoffCas {
+                host: 1,
+                writer_epoch: 1,
+                old_peer: p,
+                new_peer: p2,
+            },
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 },
+        ];
+        let err = validate_peer_wal_trace(Rules::ALL, &premature_handoff_drop)
+            .expect_err("premature SendDropReplica before LandHandoffCas must fail");
+        assert_eq!(err.failed_at, 7, "must fail right at premature handoff drop: {err}");
+    }
+
+    #[test]
+    fn taker_may_drop_old_backup_while_the_fenced_writer_still_runs() {
+        // Host 3 takes the cell from host 1, which has not crashed and has not noticed. The
+        // model keeps host 1 attached to the old backup, which must not make the taker's
+        // post-CAS drop look premature.
+        let p = peer(1, 2, 1);
+        let taken = vec![
+            PeerWalTraceEvent::Take {
+                host: 1,
+                head_epoch: 1,
+                head_peer: None,
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::StartAttach { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::IssueAttachCas { host: 1, writer_epoch: 1, target: p },
+            PeerWalTraceEvent::LandAttachCas { host: 1, writer_epoch: 1, peer: p },
+            PeerWalTraceEvent::Take {
+                host: 3,
+                head_epoch: 2,
+                head_peer: Some(p),
+                as_orphan_drain: false,
+                forced_lost: false,
+            },
+            PeerWalTraceEvent::FenceAndRead {
+                backup_host: 2,
+                backup_inc: 1,
+                writer_epoch: 2,
+                promised_epoch: 2,
+                replica_end: 0,
+            },
+        ];
+        let finish = PeerWalTraceEvent::FinishRecovery {
+            host: 3,
+            writer_epoch: 2,
+            old_peer: p,
+            orphan_drain: false,
+            cold: 0,
+            head_peer: None,
+        };
+        let send = PeerWalTraceEvent::SendDropReplica {
+            host: 3,
+            backup_host: 2,
+            backup_inc: 1,
+            writer_epoch: 1,
+        };
+        let drop =
+            PeerWalTraceEvent::DropReplica { backup_host: 2, backup_inc: 1, writer_epoch: 1 };
+
+        let mut legal = taken.clone();
+        legal.extend([finish.clone(), send.clone(), drop.clone()]);
+        validate_peer_wal_trace(Rules::ALL, &legal)
+            .expect("the taker's post-CAS drop must pass with the fenced writer still running");
+
+        // Before the taker clears the head, the same drop is premature.
+        let mut premature = taken;
+        premature.extend([send, finish, drop]);
+        let err = validate_peer_wal_trace(Rules::ALL, &premature)
+            .expect_err("the taker's drop before FinishRecovery must fail");
+        assert_eq!(err.failed_at, 6, "must fail right at the premature SendDropReplica: {err}");
     }
 }
