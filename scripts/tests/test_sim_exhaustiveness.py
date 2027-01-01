@@ -13,6 +13,7 @@ justification). Adding a new RPC without wiring it into the unified simulator fa
 import unittest
 from pathlib import Path
 
+import script  # Put scripts/ on sys.path for standalone unittest discovery.
 from pylib.sim_inventory import (
     CLADEFSD_PROTO, OPS_RS, PEER_PROTO, RPC_INVENTORY,
     checklist, extract_inventory_table, extract_op_variants, extract_proto_rpcs,
