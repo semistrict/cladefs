@@ -677,8 +677,10 @@ struct Refusals {
 struct Unreadable {
     /// The last commit that can be acknowledged without it: none after is, until it is read.
     after: u64,
-    /// Which of [`Progress::unread`] its last failure was, and how it failed.
+    /// Which of [`Progress::unread`] its last failure was, how many of them were its, and how it
+    /// failed.
     last: u64,
+    times: u64,
     why: Failure,
 }
 
@@ -711,7 +713,9 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::Reading for ReadsSegment<D, B>
             let error = std::io::Error::from_raw_os_error(libc::EIO);
             let why = Failure::local(error, format!("reading {} for its upload", unread.key));
             progress.unread += 1;
-            let unreadable = Unreadable { after: self.after, last: progress.unread, why };
+            let last = progress.unread;
+            let times = progress.unreadable.get(unread.key).map_or(0, |before| before.times) + 1;
+            let unreadable = Unreadable { after: self.after, last, times, why };
             progress.unreadable.insert(unread.key.to_owned(), unreadable);
         }
         shared.changed.notify(usize::MAX);
@@ -1909,22 +1913,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// Returns how the cell's disk failed a read that the upload of the commits up to `through` waits
-    /// for, once it did twice meanwhile, seconds apart: longer than a backup peer that works takes to
-    /// have them, which needs no upload.
+    /// for, once it failed one object twice meanwhile, a pause of the bucket's writer apart, which is
+    /// seconds by then: longer than a backup peer that works takes to have them, which needs no upload.
     async fn unread_twice(&self, through: u64) -> Failure {
-        let unread = self.progress().unread;
-        let mut first = None;
+        let before: BTreeMap<String, u64> = (self.progress().unreadable.iter())
+            .map(|(key, unreadable)| (key.clone(), unreadable.times))
+            .collect();
         loop {
             let changed = self.changed.listen();
             {
                 let progress = self.progress();
-                let since = first.unwrap_or(unread);
-                if let Some(why) = progress.unread_since(since, Awaited::Uploaded(through)) {
-                    if first.is_some() {
-                        return why;
-                    }
-                    first = Some(progress.unread);
-                    continue;
+                let twice = progress.unreadable.iter().find(|(key, unreadable)| {
+                    let before = before.get(*key).copied().unwrap_or(0);
+                    unreadable.after < through && unreadable.times >= before + 2
+                });
+                if let Some((_, unreadable)) = twice {
+                    return unreadable.why.clone();
                 }
             }
             changed.await;
