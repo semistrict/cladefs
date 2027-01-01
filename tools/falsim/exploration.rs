@@ -20,7 +20,7 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::os::unix::fs::FileTypeExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MASTER_KEY: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
@@ -1052,9 +1052,20 @@ fn is_verify_corruption(body: &str) -> bool {
 /// without what it held. `WalHeld` and `WalUnreadable` may pass, so they are retried.
 const WAL_RESTARTED: &str = "which restarted with a new incarnation";
 
-/// Shell that names the daemon about to acknowledge commits, as `WRITER pid=N`, and marks its boot
-/// (`/tmp` goes with the VM), so that [`PeerWalCell::writer_is_gone`] can tell it from a later one.
-const NAME_WRITER: &str = r#"PID=$(cat /run/cladefsd/cladefsd.pid) && [ -n "$PID" ] && kill -0 "$PID" && : > "/tmp/peer-wal-writer.$PID" && echo "WRITER pid=$PID" || exit 3; "#;
+/// What the daemon logs of a cell whose backup peer answered `PeerWalError::WrongIncarnation`, which
+/// is what makes [`WAL_RESTARTED`]: the one trace of it where a cell already here is opened.
+const PEER_RESTARTED: &str = "failed: backup peer incarnation mismatch (peer restarted)";
+
+/// Shell that leaves a mark of its own, printed as `WRITER mark=N`, for the daemon about to
+/// acknowledge commits, so that [`PeerWalCell::writer_is_gone`] can tell it from a later one. Not
+/// its PID, which each boot gives its daemon again; `/tmp` goes with the boot.
+fn mark_writer() -> String {
+    static MARKS: AtomicU64 = AtomicU64::new(1);
+    let mark = MARKS.fetch_add(1, Ordering::Relaxed);
+    format!(
+        r#"PID=$(cat /run/cladefsd/cladefsd.pid) && [ -n "$PID" ] && kill -0 "$PID" && echo "$PID" > /tmp/peer-wal-writer.{mark} && echo "WRITER mark={mark}" || exit 3; "#
+    )
+}
 
 /// A cell of [`peer_wal_reachability`]'s, and what its guest was told is durable.
 struct PeerWalCell {
@@ -1063,7 +1074,7 @@ struct PeerWalCell {
     committed: u64,
     /// Those of them acknowledged from the bucket, which outlive both the writer and its peer.
     uploaded: u64,
-    /// The host and daemon that acknowledged the last of them.
+    /// The host of the daemon that acknowledged the last of them, and that daemon's mark.
     writer: (Ipv4Addr, u64),
     next_token: u64,
 }
@@ -1132,12 +1143,12 @@ impl PeerWalCell {
         flags: &str,
         after: &str,
     ) -> ExecReply {
-        let id = &self.id;
+        let (id, mark) = (&self.id, mark_writer());
         let reply = agent_exec(
             host,
             timeout_ms,
             &format!(
-                "{NAME_WRITER}{before}CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
+                "{mark}{before}CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
                  /run/cladefsd/vms.sock {id} {flags} || exit 4; {after}"
             ),
         );
@@ -1149,37 +1160,58 @@ impl PeerWalCell {
             .max();
         if let Some(acked) = acked {
             self.committed = self.committed.max(acked);
-            if let Some(pid) = writer_pid(body) {
-                self.writer = (host, pid);
+            if let Some(mark) = writer_mark(body) {
+                self.writer = (host, mark);
             }
         }
         reply
     }
 
-    /// Whether the daemon that acknowledged the last commits is known to have ended.
-    fn writer_is_gone(&self) -> bool {
-        let (host, pid) = self.writer;
+    /// Whether the daemon that acknowledged the last commits has ended; none if its host can't say.
+    fn writer_is_gone(&self) -> Option<bool> {
+        let (host, mark) = self.writer;
         let same = format!(
-            r#"if [ -e /tmp/peer-wal-writer.{pid} ] && [ "$(cat /run/cladefsd/cladefsd.pid 2>/dev/null)" = {pid} ] && kill -0 {pid} 2>/dev/null; then echo SAME; else echo GONE; fi"#
+            r#"if PID=$(cat /tmp/peer-wal-writer.{mark} 2>/dev/null) && [ "$(cat /run/cladefsd/cladefsd.pid 2>/dev/null)" = "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo SAME; else echo GONE; fi"#
         );
-        matches!(agent_exec(host, 2_000, &same), ExecReply::Ok(0, body) if body.contains("GONE"))
+        match agent_exec(host, 2_000, &same) {
+            ExecReply::Ok(0, body) if body.contains("GONE") => Some(true),
+            ExecReply::Ok(0, body) if body.contains("SAME") => Some(false),
+            ExecReply::Ok(..)
+            | ExecReply::Timeout(_)
+            | ExecReply::Truncated { .. }
+            | ExecReply::Unreachable(_) => None,
+        }
     }
 
     /// Reads every acknowledged commit back on `host`, taking the cell there if it isn't there.
     ///
-    /// Faults pass, so it goes on until `deadline`, and a cell that can't be read by then fails the
-    /// branch: it is one that never opens again. Only a proven [`Readback::DoubleLoss`] excuses it.
+    /// The nemesis ends a host every few seconds, which may be less than a readback takes: what
+    /// `faults` doesn't let through is read again with none. A cell that healthy hosts can't read
+    /// fails the branch: it is one that never opens again. Only a proven [`Readback::DoubleLoss`]
+    /// excuses it.
     fn read_back(
         &mut self,
         hosts: &[Ipv4Addr],
         host: Ipv4Addr,
         expect_tag: Option<&str>,
-        deadline: Instant,
+        faults: &mut Faults,
     ) -> Result<Readback> {
         let id = self.id.clone();
         let mut last = String::new();
-        while Instant::now() < deadline {
+        let calm_limit = Duration::from_secs(40);
+        let mut deadline = match faults.calm {
+            true => Instant::now() + calm_limit,
+            false => faults.until.min(Instant::now() + Duration::from_secs(12)),
+        };
+        loop {
             check_panics(hosts)?;
+            if Instant::now() >= deadline {
+                if faults.calm {
+                    break;
+                }
+                faults.stop(hosts)?;
+                deadline = Instant::now() + calm_limit;
+            }
             let expect = expect_tag.map(|tag| format!("--expect-tag {tag}")).unwrap_or_default();
             let verified = agent_exec(
                 host,
@@ -1204,25 +1236,29 @@ impl PeerWalCell {
             }
 
             // Refused if the host has the cell's directory, whose log a take must not pass over.
-            // `sync` then opens the cell, and says why it can't be where the VM socket has an errno.
-            let token = self.next_token;
+            // `sync` then opens the cell, and answers an errno alone: why is in the daemon's log,
+            // which its own attempts to upload the cell write to.
+            let (token, mark) = (self.next_token, mark_writer());
             self.next_token += 1;
             let taken = agent_exec(
                 host,
                 18_000,
                 &format!(
-                    "{NAME_WRITER}cladefsctl --socket /run/cladefsd/control.sock --timeout 8 \
+                    "{mark}cladefsctl --socket /run/cladefsd/control.sock --timeout 8 \
                      take --fsync wal {} {id} {token} 2>&1 && echo TAKEN || \
-                     cladefsctl --socket /run/cladefsd/control.sock --timeout 8 sync {id} 2>&1",
+                     {{ cladefsctl --socket /run/cladefsd/control.sock --timeout 8 sync {id} 2>&1; \
+                     grep -F {id} /tmp/logs/cladefsd.log | tail -n 1; }}",
                     256u64 << 20
                 ),
             );
             let took = exec_text(&taken);
             if took.contains("TAKEN")
-                && let Some(pid) = writer_pid(took)
+                && let Some(mark) = writer_mark(took)
             {
-                self.writer = (host, pid);
-            } else if took.contains(WAL_RESTARTED) && self.writer_is_gone() {
+                self.writer = (host, mark);
+            } else if (took.contains(WAL_RESTARTED) || took.contains(PEER_RESTARTED))
+                && self.writer_is_gone() == Some(true)
+            {
                 eprintln!("peer_wal_reachability: cell {id} lost its writer and its peer: {took}");
                 falsim_device::probe("peer_wal_double_loss");
                 self.committed = self.uploaded;
@@ -1231,9 +1267,29 @@ impl PeerWalCell {
             last = format!("verify: {} take: {took}", exec_text(&verified));
             std::thread::sleep(Duration::from_millis(200));
         }
-        let msg = format!("cell={id} host={host} committed={} {last}", self.committed);
+        let msg = format!(
+            "cell={id} host={host} writer={:?} gone={:?} committed={} {last}{}",
+            self.writer,
+            self.writer_is_gone(),
+            self.committed,
+            self.logged(hosts)
+        );
         report_fail("peer_wal_cell_stuck", "DRIVER_FAIL", &msg);
         bail!("peer_wal_cell_stuck {msg}")
+    }
+
+    /// What each host's daemon logged of the cell, and last, with how long the host has been up.
+    fn logged(&self, hosts: &[Ipv4Addr]) -> String {
+        let id = &self.id;
+        let show = format!(
+            "cat /proc/uptime; ls -d /data/*/*/* 2>&1 | tail -n 8; \
+             grep -F {id} /tmp/logs/cladefsd.log | tail -n 8 | cut -c1-500; \
+             echo ...; tail -n 6 /tmp/logs/cladefsd.log | cut -c1-300"
+        );
+        hosts
+            .iter()
+            .map(|&host| format!(" [{host}: {}]", exec_text(&agent_exec(host, 3_000, &show))))
+            .collect()
     }
 
     fn model(&self) -> Value {
@@ -1243,6 +1299,51 @@ impl PeerWalCell {
             "expected_min_commits": self.committed,
             "owner_host": self.writer.0.to_string(),
         })
+    }
+}
+
+/// The branch's faults, which the suite stops where it asks what must hold once they are over.
+struct Faults {
+    /// When they stop for good, so that the branch ends within its own limit.
+    until: Instant,
+    calm: bool,
+}
+
+impl Faults {
+    /// Stops the nemesis and BUGGIFY, undoes what they did, and waits for every host to serve.
+    fn stop(&mut self, hosts: &[Ipv4Addr]) -> Result<()> {
+        sim::call("set-nemesis", json!({ "enabled": false }))?;
+        sim::call("set-buggify", json!({ "enabled": false }))?;
+        sim::call("heal", json!({}))?;
+        self.calm = true;
+        for (&host, name) in hosts.iter().zip(["host-a", "host-b", "host-c"]) {
+            if let Err(err) = sim::call("resume", json!({ "node": name })) {
+                // One that is down has nothing to resume.
+                eprintln!("peer_wal_reachability: resuming {name}: {err}");
+            }
+            // Its agent answers from boot on, whatever its daemon does. Restarting a host that is
+            // up would crash it: only one that stays silent is down.
+            let silent_from = Instant::now();
+            while agent_health(host).is_err() {
+                if silent_from.elapsed() >= Duration::from_secs(3) {
+                    sim::call("restart", json!({ "node": name }))?;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            wait_host_ready(host, 200)?;
+        }
+        Ok(())
+    }
+
+    /// Lets faults on again for the next phase, if it is not too late.
+    fn resume(&mut self) -> Result<()> {
+        if self.calm && Instant::now() < self.until {
+            sim::call("set-buggify", json!({ "enabled": true }))?;
+            sim::call("set-nemesis", json!({ "enabled": true }))?;
+            self.calm = false;
+        }
+        Ok(())
     }
 }
 
@@ -1256,8 +1357,10 @@ fn exec_text(reply: &ExecReply) -> &str {
     }
 }
 
-fn writer_pid(body: &str) -> Option<u64> {
-    body.lines().find(|line| line.starts_with("WRITER ")).and_then(|line| parse_kv_u64(line, "pid"))
+fn writer_mark(body: &str) -> Option<u64> {
+    body.lines()
+        .find(|line| line.starts_with("WRITER "))
+        .and_then(|line| parse_kv_u64(line, "mark"))
 }
 
 /// Requires the two Peer WAL goals that no other suite's workload reaches:
@@ -1266,8 +1369,9 @@ fn writer_pid(body: &str) -> Option<u64> {
 /// 2. `peer_wal.sent_after_waiting_for_room`: commits pass a 6 MiB `[peers].wal_recovery_limit`
 ///    while earlier segments upload, so that one waits for room and then goes to the peer.
 ///
-/// Every acknowledged commit is read back after each. The workload's deadline leaves the audit time
-/// before the branch's own limit, which would pass a cell that never opens for a slow branch.
+/// Every acknowledged commit is read back after each. The faults stop early enough for that and the
+/// audit to end within the branch's own limit, which would pass a cell that never opens for a slow
+/// branch.
 #[falsim_test::test(
     Cluster::standard("peer_wal_reachability")
         .host_disk_mib(512)
@@ -1292,7 +1396,9 @@ fn writer_pid(body: &str) -> Option<u64> {
 fn peer_wal_reachability() -> Result<()> {
     let hosts = wait_and_checkpoint()?;
     let &[host_a, host_b, ..] = hosts.as_slice() else { bail!("two hosts are needed") };
-    let deadline = Instant::now() + Duration::from_secs(110);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(110);
+    let mut faults = Faults { until: start + Duration::from_secs(60), calm: false };
 
     // Phase 1. Killed as soon as the commit is acknowledged, before the 1 s upload interval.
     let mut own = PeerWalCell::create(&hosts, host_a, deadline)?;
@@ -1329,9 +1435,11 @@ fn peer_wal_reachability() -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     let tag = (own.committed > own.uploaded).then_some("own_ext");
-    if own.read_back(&hosts, host_b, tag, deadline)? == Readback::Verified && crashed {
+    if own.read_back(&hosts, host_b, tag, &mut faults)? == Readback::Verified && crashed {
         falsim_device::probe("peer_wal_own_extent_verified");
     }
+
+    faults.resume()?;
 
     // Phase 2, with the replacement pod on `host_a` for a backup peer.
     while let Err(err) = wait_host_ready(host_a, 20) {
@@ -1356,13 +1464,27 @@ fn peer_wal_reachability() -> Result<()> {
         let reply = room.write(host_b, 15_000, &syncs, &flags, "");
         let complete =
             matches!(&reply, ExecReply::Ok(0, body) if body.contains("EXTENT_WRITE_OK"));
-        if !complete {
-            // A crash, a pause or an injected I/O error may end a burst, but not every one.
-            eprintln!("peer_wal_reachability: burst {attempt} ended: {}", exec_text(&reply));
+        // A crash, a pause or an injected I/O error may end a burst, but not every one.
+        let refused = exec_text(&reply).contains("WRITE_ERR");
+        if refused && faults.calm {
+            let msg = format!("{}{}", exec_text(&reply), room.logged(&hosts));
+            report_fail("peer_wal_commit_refused_without_faults", "DRIVER_FAIL", &msg);
+            bail!("peer_wal_commit_refused_without_faults {msg}");
         }
-        if room.read_back(&hosts, host_b, None, deadline)? == Readback::DoubleLoss {
+        // The next to use the cell opens it again, which mends one that an error stopped for good:
+        // say so, as nothing else would show it. A failpoint's error is meant to stop it.
+        let stopped = (refused && room.writer_is_gone() == Some(false))
+            .then(|| room.logged(&hosts))
+            .filter(|log| log.contains(&id) && !log.contains("buggify failpoint"));
+        if room.read_back(&hosts, host_b, None, &mut faults)? == Readback::DoubleLoss {
             break;
         }
+        if let Some(log) = stopped {
+            falsim_device::probe("peer_wal_cell_mended_by_reopening");
+            let said = exec_text(&reply);
+            eprintln!("peer_wal_reachability: {id} took commits only once reopened: {said}{log}");
+        }
+        faults.resume()?;
         if complete {
             bursts += 1;
         }
