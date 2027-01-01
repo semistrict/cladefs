@@ -490,7 +490,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         return Err(saying(Errno::ESTALE, "the plan moves its cell from another host".to_owned()));
     }
     // Under the lock that an offer and a move of the cell hold to their end.
-    let _taking = target::taking(d, p.cell).await;
+    let _taking = target::taking_cancelable(d, p.cell).await.map_err(errno)?;
     let pool = pool(d)?;
     pool.list_rest().await;
     if bucket_cell::buggify!(0.25) {
@@ -498,7 +498,11 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
     }
     copies::sweep(d, p.cell).await.map_err(errno)?;
     // After the sweep: a directory that the head names no more, it never names again.
-    let head = head::get(&*b, p.cell).await.map_err(failed)?.filter(|head| !head.deleted());
+    let head = cladefs_core::caller::until_gone(head::get(&*b, p.cell))
+        .await
+        .ok_or_else(|| errno(Errno::ECONNABORTED))?
+        .map_err(failed)?
+        .filter(|head| !head.deleted());
     let (copies, whole) = pool.look(p.cell);
     let named =
         |copy: &CellCopy| head.as_ref().is_some_and(|head| head.copy == Some(copy_at(&copy.path)));

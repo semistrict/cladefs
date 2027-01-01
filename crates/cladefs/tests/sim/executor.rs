@@ -393,10 +393,16 @@ impl ExecCtx {
         idx: usize,
         host: u8,
     ) -> Result<(), Option<tonic::Status>> {
+        let boots = self.cluster.state.boots(host);
         let cell = &mut self.model.cells[idx];
         cell.copy_in_doubt(host);
         let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
-        self.ask(cli.drop_cell(dropping)).await?;
+        if let Err(err) = self.ask(cli.drop_cell(dropping)).await {
+            if err.is_none() && self.cluster.state.boots(host) == boots {
+                self.model.cells[idx].drop_unanswered(host);
+            }
+            return Err(err);
+        }
         self.model.cells[idx].copy_gone(host);
         Ok(())
     }
@@ -411,7 +417,7 @@ impl ExecCtx {
     }
 
     /// The bucket's objects as they are, whatever its faults.
-    async fn bucket_beneath_faults(&self) -> Arc<ObjectBucket> {
+    pub(super) async fn bucket_beneath_faults(&self) -> Arc<ObjectBucket> {
         let ObjectsCopy { bucket, writing } = self.cluster.copy_objects();
         writing.await;
         bucket
@@ -1170,6 +1176,7 @@ impl ExecCtx {
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
+            let boots = self.cluster.state.boots(h);
             match self.ask(cli.drop_cell(DropCellRequest { tenant, cell: cell_id })).await {
                 Ok(_) => {
                     let c = &mut self.model.cells[idx];
@@ -1178,7 +1185,11 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Err(refused) => {
-                    self.model.cells[idx].maybe_dropped();
+                    if refused.is_none() && self.cluster.state.boots(h) == boots {
+                        self.model.cells[idx].drop_unanswered(h);
+                    } else {
+                        self.model.cells[idx].maybe_dropped();
+                    }
                     not_done(refused)
                 }
             }

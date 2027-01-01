@@ -1144,9 +1144,14 @@ impl ExecCtx {
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
         let c = &self.model.cells[idx];
-        if !c.is_ephemeral() && !c.contested && self.drop_copy(&mut dst_cli, idx, dst).await.is_ok()
-        {
-            self.observer().milestone("stale_copy_dropped");
+        if !c.is_ephemeral() && !c.contested {
+            match self.drop_copy(&mut dst_cli, idx, dst).await {
+                Ok(()) => self.observer().milestone("stale_copy_dropped"),
+                // Unanswered: `DropCell` names no plan and must not be raced with a hand-over onto
+                // `dst` (`docs/operating.md`).
+                Err(None) => return Outcome::GaveUp,
+                Err(Some(_)) => {}
+            }
         }
 
         if matches!(
@@ -1238,9 +1243,31 @@ impl ExecCtx {
             Err(None) => Err(Outcome::GaveUp),
         };
         if action == HandoverAction::StartAndAbort && started.is_ok() {
-            // Finished before its target has it, the source would lose the one copy of the cell.
+            // Finished before its target has it, the source would lose the one copy of the cell —
+            // unless a concurrent take or deletion already moved or ended the cell in the bucket
+            // (`FinishCellHandover` removes any offered copy that `head` no longer names).
             match self.ask_to_finish(idx, src, &plan).await {
-                Some(Ok(())) => panic!("finished, never received: {:?}", self.model.cells[idx]),
+                Some(Ok(())) => {
+                    let bucket = self.bucket_beneath_faults().await;
+                    let head = bucket_cell::head::get(&*bucket, self.cell_of(idx))
+                        .await
+                        .expect("a bucket of no faults reads")
+                        .filter(|head| !head.deleted());
+                    let c = &self.model.cells[idx];
+                    let taken_or_deleted = match &head {
+                        None => c.maybe_deleted,
+                        Some(head) if !c.is_ephemeral() => {
+                            c.contested
+                                && head.token != c.token
+                                && c.takes_asked.contains(&head.token)
+                        }
+                        Some(_) => false,
+                    };
+                    assert!(taken_or_deleted, "finished, never received (head={head:?}): {c:?}");
+                    if self.dirs_of(src, idx).is_empty() {
+                        self.model.cells[idx].copy_gone(src);
+                    }
+                }
                 Some(Err(Refused(Some(Errno::EBUSY), _))) => {
                     self.observer().milestone("handover_finished_too_soon");
                 }

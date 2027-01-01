@@ -2759,7 +2759,13 @@ async fn finishing_a_move_removes_only_the_copy_it_left() {
         };
         moved_by(&mgr, &placed(0x72, (12, 14), (there, here)), (2, 1)).await;
         assert_eq!(finish_of(&mgr, &away, 1).await, Err(Some(Errno::ESTALE)), "{id}, back");
-        there_are(1, 1, "finished once it came back");
+        if ephemeral {
+            // Host 1 keeps the live copy; host 2's old ephemeral copy may already be swept.
+            assert_eq!(dirs_of(nodes[0].id(), id).len(), 1, "{id}, finished once it came back");
+            assert!(dirs_of(nodes[1].id(), id).len() <= 1, "{id}, finished once it came back");
+        } else {
+            there_are(1, 1, "finished once it came back");
+        }
         cell.check(&nodes[0]).await;
 
         // Away and back once more, neither move finished: a persistent cell's two old directories
