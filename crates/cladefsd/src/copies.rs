@@ -178,7 +178,18 @@ pub(crate) async fn take_back(
     let offer = Offer { copy: copies::at(path), swaps, epoch: 0, whole_through: None };
     let withdrawn = withdraw(&*daemon_bucket_on(d)?, cell, &offer).await;
     match withdrawn.map_err(|err| failed("withdrawing the offer of", cell, err))? {
-        Withdrawn::Kept(_) => unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some),
+        Withdrawn::Kept(held) if held.head.swaps > swaps => {
+            unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some)
+        }
+        Withdrawn::Kept(held) => {
+            log::warn!(
+                "cladefsd: offered marker in {} for cell {cell} has swaps {swaps} ahead of \
+                 head swaps {}; refusing to clear OFFERED unfenced",
+                path.display(),
+                held.head.swaps
+            );
+            Err(Errno::EIO)
+        }
         Withdrawn::Left(_) => Ok(None),
     }
 }
@@ -245,17 +256,35 @@ fn fate(copy: u64, here: u64, said: &Said, head: Option<&Head>, winner_dead: boo
     Fate::Gone
 }
 
+/// Whether [`swept`] runs during live service or during final daemon drain (after `calls_work`
+/// and `peers_stopped` have completed, so no handover plan can outlive this host).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SweepMode {
+    Live,
+    Draining,
+}
+
 /// Sees to the directories of `cell` that a hand-over closed or brought: removes what its head
 /// names no more, and no move will, but for what is kept. One in use is left for later.
 pub(crate) async fn sweep(d: &Arc<Daemon>, cell: CellId) -> Result<(), Errno> {
+    sweep_with(d, cell, SweepMode::Live).await
+}
+
+async fn sweep_with(d: &Arc<Daemon>, cell: CellId, mode: SweepMode) -> Result<(), Errno> {
     let pool = pool(d)?;
     for CellCopy { path, .. } in pool.copies(cell) {
-        swept(d, pool, cell, &path).await?;
+        swept(d, pool, cell, &path, mode).await?;
     }
     Ok(())
 }
 
-async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> Result<(), Errno> {
+async fn swept(
+    d: &Arc<Daemon>,
+    pool: &DiskPool,
+    cell: CellId,
+    path: &Path,
+    mode: SweepMode,
+) -> Result<(), Errno> {
     let marked = || matches!(pool.state(cell, path), Some(CopyState::Offered | CopyState::Staged));
     if !marked() {
         return Ok(());
@@ -290,12 +319,43 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
     match fate(copies::at(path), d.boot_id(), &said, head, dead) {
         Fate::Cell => match (&said.offered, head) {
             (None, _) => unmark(d, pool, cell, path, STAGED).await,
+            // An `OFFERED` marker always records which `head.swaps` it was made of; one missing
+            // `swaps` or ahead of the monotonic head is corrupt and must not clear `OFFERED`
+            // without fencing.
+            (Some(offered), head)
+                if offered.swaps.is_none_or(|swaps| head.is_some_and(|h| h.swaps < swaps)) =>
+            {
+                log::warn!(
+                    "cladefsd: offered marker in {} for cell {cell} has invalid swaps {:?} \
+                     (head swaps {:?})",
+                    path.display(),
+                    offered.swaps,
+                    head.map(|h| h.swaps)
+                );
+                Err(Errno::EIO)
+            }
             // Its offer ended, and the cell is here still: open to all again.
-            (Some(offered), Some(head)) if offered.swaps != Some(head.swaps) => {
+            (Some(offered), Some(head)) if offered.swaps.is_some_and(|s| head.swaps > s) => {
                 unmark(d, pool, cell, path, OFFERED).await
+            }
+            // During final drain (after `calls_work` and `peers_stopped`), no handover plan can
+            // outlive this daemon: atomically withdraw the standing offer on `<C>head` so local
+            // commits upload before exit (or, if a target already landed the swap, let the next
+            // `unattended::settled` pass observe the moved head and settle this copy).
+            (Some(offered), Some(_)) if mode == SweepMode::Draining => {
+                if take_back(d, cell, path, offered).await?.is_none() {
+                    log::info!(
+                        "cladefsd: drain withdrawal of {} found cell {cell} already moved",
+                        path.display()
+                    );
+                }
+                Ok(())
             }
             _ => Ok(()),
         },
+        Fate::Wait if mode == SweepMode::Draining => {
+            fence_and_remove_staged(d, pool, cell, path, &bucket, &said, head).await
+        }
         Fate::Wait => Ok(()),
         Fate::Left => {
             if dead {
@@ -313,6 +373,64 @@ async fn swept(d: &Arc<Daemon>, pool: &DiskPool, cell: CellId, path: &Path) -> R
             remove(d, pool, cell, path).await
         }
     }
+}
+
+/// Fences any delayed conditional `move_cell` targeting an unlanded `Fate::Wait` staged copy
+/// before removing it during final drain (`spec_models::handover` `sweep_waits_for_plan`).
+///
+/// Waiting for `calls_work` and `peers_stopped` only stops local RPCs; a delayed conditional PUT
+/// sent by a prior crashed daemon on this disk could still land against the unchanged `head.swaps`.
+/// Advancing `head.swaps` via `withdraw` on the current owner's copy atomically fences any such
+/// in-flight move (`Error::Stale`); if the head already moved before our fence landed, keep the
+/// directory so the next `unattended::settled` pass re-reads `<C>head`, unmarks `STAGED` if this
+/// copy now owns the cell, and uploads its commits.
+async fn fence_and_remove_staged(
+    d: &Arc<Daemon>,
+    pool: &DiskPool,
+    cell: CellId,
+    path: &Path,
+    bucket: &ObjectBucket,
+    said: &Said,
+    head: Option<&Head>,
+) -> Result<(), Errno> {
+    let (Some(staged), Some(head)) = (&said.staged, head) else {
+        return Ok(());
+    };
+    let Some(staged_swaps) = staged.swaps else {
+        return Ok(());
+    };
+    if head.swaps < staged_swaps {
+        log::warn!(
+            "cladefsd: staged copy {} has swaps {staged_swaps} ahead of head swaps {} for cell \
+             {cell}; leaving staged",
+            path.display(),
+            head.swaps
+        );
+        return Err(Errno::EIO);
+    }
+    if let Some(source_copy) = head.copy {
+        let offer = Offer { copy: source_copy, swaps: staged_swaps, epoch: 0, whole_through: None };
+        match withdraw(bucket, cell, &offer)
+            .await
+            .map_err(|err| failed("fencing late move to staged copy of", cell, err))?
+        {
+            Withdrawn::Kept(held)
+                if held.head.swaps > staged_swaps && held.head.copy != Some(copies::at(path)) => {}
+            Withdrawn::Kept(_) | Withdrawn::Left(_) => {
+                log::info!(
+                    "cladefsd: drain fence of staged copy {} observed head change for cell {cell}; \
+                     deferring to next sweep",
+                    path.display()
+                );
+                return Ok(());
+            }
+        }
+    }
+    log::info!(
+        "cladefsd: removing fenced unlanded staged copy {} during drain of cell {cell}",
+        path.display()
+    );
+    remove(d, pool, cell, path).await
 }
 
 /// Whether the plan of the ID `plan` offered the cell in the directory `copy`, or something began to
@@ -494,9 +612,20 @@ async fn sweep_unsettled(d: &Arc<Daemon>) {
 
 /// [`sweep`]s each of `cells`: what fails is left for the next sweep.
 pub(crate) async fn sweep_each(d: &Arc<Daemon>, cells: Vec<CellId>) {
+    sweep_each_with(d, cells, SweepMode::Live).await;
+}
+
+/// Final-drain sweep used by [`crate::unattended::finish`] once `calls_work` and `peers_stopped`
+/// have completed: withdraws standing offers on cells still owned here (so unuploaded commits
+/// upload before exit) and fences then removes unlanded staged copies (`Fate::Wait`).
+pub(crate) async fn sweep_each_draining(d: &Arc<Daemon>, cells: Vec<CellId>) {
+    sweep_each_with(d, cells, SweepMode::Draining).await;
+}
+
+async fn sweep_each_with(d: &Arc<Daemon>, cells: Vec<CellId>, mode: SweepMode) {
     futures::stream::iter(cells)
         .for_each_concurrent(SWEPT_AT_ONCE, |cell| async move {
-            if let Err(err) = sweep(d, cell).await {
+            if let Err(err) = sweep_with(d, cell, mode).await {
                 log::warn!("cladefsd: sweeping the directories of cell {cell}, for later: {err}");
             }
         })

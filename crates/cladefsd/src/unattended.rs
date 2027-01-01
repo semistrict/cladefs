@@ -125,7 +125,7 @@ pub(crate) fn start(d: &Arc<Daemon>) -> std::io::Result<()> {
 pub(crate) async fn flush(d: &Arc<Daemon>) {
     d.unattended.advance(Ending::NoneOpens);
     // Best-effort first sweep while `peers_stopped` runs; `finish` loops until `settled` is true.
-    let _ = settled(d).await;
+    let _ = settled(d, false).await;
 }
 
 /// Returns once no cell of `d`'s is left with commits that only this host has, but those whose
@@ -133,7 +133,7 @@ pub(crate) async fn flush(d: &Arc<Daemon>) {
 /// new cells from peers, any more.
 pub(crate) async fn finish(d: &Arc<Daemon>) {
     d.unattended.advance(Ending::NoneOpens);
-    while !settled(d).await {
+    while !settled(d, true).await {
         tokio::time::sleep(SETTLED_AGAIN).await;
     }
     d.unattended.advance(Ending::NoneComes);
@@ -143,7 +143,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>) {
 /// Whether every cell of `d`'s that a hand-over closed or brought is known to be here or not, as its
 /// head says by now, and every disk that can be is listed. A cell offered is its target's to upload
 /// once it moved, and one staged is this host's.
-async fn settled(d: &Arc<Daemon>) -> bool {
+async fn settled(d: &Arc<Daemon>, final_pass: bool) -> bool {
     let Some(pool) = d.disk_pool() else { return true };
     pool.list_rest().await;
     let unsettled = || -> Vec<CellId> {
@@ -152,7 +152,11 @@ async fn settled(d: &Arc<Daemon>) -> bool {
         let unsettled = unattended.filter(|(path, left)| handed(pool.state(left.cell, path)));
         unsettled.map(|(_, left)| left.cell).collect()
     };
-    copies::sweep_each(d, unsettled()).await;
+    if final_pass {
+        copies::sweep_each_draining(d, unsettled()).await;
+    } else {
+        copies::sweep_each(d, unsettled()).await;
+    }
     unsettled().is_empty() && !pool.unlisted()
 }
 
@@ -380,10 +384,15 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
 /// anything, or strikes it off the host's record. `Ok` too if somebody else has the cell by now, or
 /// wants it: it is theirs to upload, and if they leave it undone, on the record still.
 async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), CellError> {
-    // Only inject the 3 s pre-claim hold while serving guests; during drain no guest can open
-    // the cell, and sleeping for 3 s stalls shutdown past `--check-drain-ms`.
+    // Only inject the 3 s pre-claim hold while serving guests; if drain starts mid-hold, wake
+    // immediately so shutdown does not stall past `--check-drain-ms`.
     if !d.drain_phase.reached(Phase::Draining) && bucket_cell::buggify!() {
-        bucket_cell::buggify::hold(CLAIM_HOLD).await;
+        let mut phase = d.drain_phase.subscribe();
+        tokio::select! {
+            biased;
+            _ = phase.wait_for(|p| *p >= Phase::Draining) => {}
+            () = bucket_cell::buggify::hold(CLAIM_HOLD) => {}
+        }
     }
     let cell = left.cell;
     // As a connection whose VM process is gone, which lets the cell go to whoever asks.
