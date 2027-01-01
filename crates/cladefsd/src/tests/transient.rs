@@ -2798,7 +2798,12 @@ fn a_held_flush_is_waited_for(
         Ok(None) => next.page_once_taken(cell_of(&disk), 1),
     };
     let page = match early {
-        Some(asked) => look(asked),
+        Some(asked) => {
+            let page = look(asked);
+            // The disk hangs up once its queue is empty.
+            drop(held);
+            page
+        }
         None => {
             drop(held);
             look(answered.recv_timeout(UPLOADED_WITHIN).expect("never answered once it is flushed"))
