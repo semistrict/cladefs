@@ -19,6 +19,3 @@
 	url = https://github.com/semistrict/workerd.git
 	branch = cladefs
 	update = none
-[submodule "vendor/falsim"]
-	path = vendor/falsim
-	url = https://github.com/semistrict/falsim.git

@@ -614,8 +614,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out the native Rust test framework
-        run: git submodule update --init vendor/falsim vendor/firecracker
       - name: Let the runner's user have KVM
         if: ${{ env.HOTBED_CI != 'true' }}
         run: |
@@ -649,7 +647,7 @@ jobs:
           path: ~/.cache/falsim
           key: falsim-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/falsim/prebuilt.py', 'tools/falsim/run_kvm_explore.sh') }}
       - name: Native Falsim harness and Hotbed bridge
-        run: bazel test --config=musl-x86_64 //tools/falsim:framework_test //scripts/tests:test_falsim_native
+        run: bazel test --config=musl-x86_64 //scripts/tests:test_falsim_native
       - name: Falsim smoke (uffd_commit_vq)
         env:
           EXPLORE_SUITES: uffd_commit_vq

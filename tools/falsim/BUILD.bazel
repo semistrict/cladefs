@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@falsim_crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library")
 load("//tools/bazel:rust.bzl", "cladefs_rust_test")
 
 filegroup(
@@ -17,79 +15,23 @@ _LINUX_X86_64 = [
     "@platforms//cpu:x86_64",
 ]
 
-rust_library(
-    name = "falsim_sdk",
-    srcs = ["//vendor:falsim_sdk_srcs"],
-    crate_root = "//vendor:falsim/sdk/rust/src/lib.rs",
-    edition = "2021",
-    tags = ["manual"],
-    target_compatible_with = _LINUX_X86_64,
-    deps = [
-        "@falsim_crates//:serde_json",
-    ],
-)
-
-rust_library(
-    name = "falsim_trace",
-    srcs = ["//vendor:falsim_trace_srcs"],
-    crate_root = "//vendor:falsim/crates/falsim-trace/src/lib.rs",
-    edition = "2024",
-    tags = ["manual"],
-    target_compatible_with = _LINUX_X86_64,
-    deps = [
-        "@falsim_crates//:falsim-init",
-        "@falsim_crates//:serde",
-        "@falsim_crates//:serde_json",
-        "@falsim_crates//:tar",
-        "@falsim_crates//:thiserror",
-    ],
-)
-
-rust_library(
-    name = "falsim_test",
-    srcs = ["//vendor:falsim_test_srcs"],
-    crate_root = "//vendor:falsim/crates/falsim-test/src/lib.rs",
-    edition = "2024",
-    proc_macro_deps = all_crate_deps(package_name = "", proc_macro = True),
-    tags = ["manual"],
-    target_compatible_with = _LINUX_X86_64,
-    deps = [
-        ":falsim_sdk",
-        ":falsim_trace",
-    ] + all_crate_deps(package_name = "", normal = True),
-)
-
-cladefs_rust_test(
-    name = "framework_test",
-    crate = ":falsim_test",
-    tags = ["manual"],
-    target_compatible_with = _LINUX_X86_64,
-)
-
-cladefs_rust_test(
-    name = "guided",
-    srcs = ["//vendor:falsim/crates/falsim-test/tests/guided.rs"],
-    crate_root = "//vendor:falsim/crates/falsim-test/tests/guided.rs",
-    tags = ["manual"],
-    target_compatible_with = _LINUX_X86_64,
-    deps = [
-        ":falsim_test",
-        "@falsim_crates//:serde_json",
-        "@falsim_crates//:tempfile",
-    ],
-)
-
 # The same static test binary is the host runner and the in-guest driver.
 cladefs_rust_test(
     name = "exploration",
-    srcs = ["exploration.rs", "fixture.rs"],
+    srcs = [
+        "exploration.rs",
+        "fixture.rs",
+    ],
     crate_root = "exploration.rs",
-    tags = ["manual", "requires-kvm"],
-    visibility = ["//scripts/tests:__pkg__"],
+    tags = [
+        "manual",
+        "requires-kvm",
+    ],
     target_compatible_with = _LINUX_X86_64,
+    visibility = ["//scripts/tests:__pkg__"],
     deps = [
-        ":falsim_test",
         "@falsim_crates//:anyhow",
+        "@falsim_crates//:falsim-test",
         "@falsim_crates//:serde_json",
     ],
 )

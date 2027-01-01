@@ -115,9 +115,6 @@ if [[ -n "$EXPLORE_EXTRA_ARGS" || "${FALSIM_REBUILD:-0}" != 0 ]]; then
     echo "Use native test settings or set FALSIM_BIN, FALSIM_KERNEL and FALSIM_INITRD for a custom engine." >&2
     exit 2
 fi
-if [[ ! -f vendor/falsim/crates/falsim-test/src/lib.rs ]]; then
-    git submodule update --init vendor/falsim
-fi
 ARTIFACTS_DIR="$REPO_ROOT/target/falsim-artifacts"
 mkdir -p "$ARTIFACTS_DIR"
 export FALSIM_ARTIFACTS="$ARTIFACTS_DIR"
@@ -134,8 +131,7 @@ done
 
 if [[ "$FALSIM_BACKEND" == local ]]; then
     if [[ -z "${FALSIM_BIN:-}" ]]; then
-        rev="${FALSIM_REV:-$(git -C "$REPO_ROOT/vendor/falsim" describe --tags --exact-match HEAD 2>/dev/null || git -C "$REPO_ROOT/vendor/falsim" rev-parse HEAD)}"
-        fetch=(python3 tools/falsim/prebuilt.py --rev "$rev"
+        fetch=(python3 tools/falsim/prebuilt.py --rev "${FALSIM_REV:-v0.10.0}"
             --cache-dir "$FALSIM_CACHE_DIR" --git-url "$FALSIM_GIT_URL")
         if [[ -n "${FALSIM_RELEASE_BASE_URL:-}" ]]; then
             fetch+=(--release-base-url "$FALSIM_RELEASE_BASE_URL")
