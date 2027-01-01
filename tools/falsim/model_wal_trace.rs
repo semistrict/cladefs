@@ -845,15 +845,53 @@ fn check_envelope_completeness(
 struct PrefixDropState {
     send_drops: HashMap<u64, ((u64, u64), u64, RawWalId)>,
     matched_drops: HashSet<u64>,
-    /// Replicas `(cell, writer_epoch, backup_inc)` dropped or swept: two requests may name one
-    /// replica, and only the first finds it.
-    removed: HashSet<((u64, u64), u64, RawWalId)>,
+    replicas: ReplicaCounts,
+}
+
+/// How often each replica `(cell, writer_epoch, backup_inc)` was opened and removed. Two requests
+/// may name one replica, and only the first finds it.
+#[derive(Clone, Default)]
+struct ReplicaCounts(HashMap<((u64, u64), u64, RawWalId), (usize, usize)>);
+
+impl ReplicaCounts {
+    /// Counts need no order between hosts: a writer's own events come in order, which tells a
+    /// stream it gave up before any event named it from one it opened.
+    fn note(&mut self, event: &RawPeerWalEvent) {
+        let Some(cell) = event.cell else { return };
+        match &event.kind {
+            RawPeerWalEventKind::StartAttach { writer_epoch, target: peer, .. }
+            | RawPeerWalEventKind::StartHandoff { writer_epoch, new_peer: peer, .. } => {
+                self.0.entry((cell, *writer_epoch, peer.incarnation)).or_default().0 += 1;
+            }
+            RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, .. } => {
+                let opened = &mut self.0.entry((cell, *writer_epoch, *backup_inc)).or_default().0;
+                *opened = (*opened).max(1);
+            }
+            RawPeerWalEventKind::DropReplica { backup_inc, writer_epoch, .. } => {
+                self.0.entry((cell, *writer_epoch, *backup_inc)).or_default().1 += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// The model sees no cell whose history a snapshot splits, so this checks those of `prefix`.
+    fn check_split_cells(&self, prefix: &Self) -> Result<()> {
+        let cells: HashSet<(u64, u64)> = prefix.0.keys().map(|(cell, ..)| *cell).collect();
+        for (replica, &(opened, removed)) in &self.0 {
+            ensure!(
+                !cells.contains(&replica.0) || removed <= opened.max(1),
+                "Peer WAL trace removes replica {replica:?} {removed} times, opened {opened} times"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl PrefixDropState {
     fn scan(prefix: &[RawEnvelope]) -> Result<Self> {
         let mut state = Self::default();
         for env in prefix {
+            state.replicas.note(&env.event);
             match &env.event.kind {
                 RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, drop_id } => {
                     let cell = env.event.cell.with_context(|| {
@@ -867,16 +905,11 @@ impl PrefixDropState {
                         "Peer WAL trace duplicate SendDropReplica drop_id={drop_id}"
                     );
                 }
-                RawPeerWalEventKind::DropReplica { backup_inc, writer_epoch, drop_id, .. } => {
-                    if let Some(did) = drop_id {
-                        ensure!(
-                            state.matched_drops.insert(*did),
-                            "Peer WAL trace duplicate DropReplica for drop_id={did}"
-                        );
-                    }
-                    if let Some(cell) = env.event.cell {
-                        state.removed.insert((cell, *writer_epoch, *backup_inc));
-                    }
+                RawPeerWalEventKind::DropReplica { drop_id: Some(did), .. } => {
+                    ensure!(
+                        state.matched_drops.insert(*did),
+                        "Peer WAL trace duplicate DropReplica for drop_id={did}"
+                    );
                 }
                 _ => {}
             }
@@ -896,6 +929,9 @@ fn causal_sort_envelopes(
     slice: Vec<RawEnvelope>,
     prefix_drops: &PrefixDropState,
 ) -> Result<Vec<RawEnvelope>> {
+    let mut replicas = prefix_drops.replicas.clone();
+    slice.iter().for_each(|env| replicas.note(&env.event));
+    replicas.check_split_cells(&prefix_drops.replicas)?;
     let n = slice.len();
     if n == 0 {
         return Ok(slice);
@@ -1038,7 +1074,6 @@ fn causal_sort_envelopes(
     }
 
     let mut matched_drop_ids: HashSet<u64> = HashSet::new();
-    let mut trailing_removed: HashSet<((u64, u64), u64, RawWalId)> = HashSet::new();
     for (v, ev) in slice.iter().enumerate() {
         let cell = ev.event.cell;
         match &ev.event.kind {
@@ -1120,12 +1155,6 @@ fn causal_sort_envelopes(
                         ensure!(
                             !active_cas_cells.contains(&c),
                             "Peer WAL trace ambiguous cross-snapshot DropReplica drop_id={did} for active cell {c:?}: SendDropReplica occurred before snapshot boundary"
-                        );
-                        let replica = (c, *writer_epoch, *backup_inc);
-                        ensure!(
-                            !prefix_drops.removed.contains(&replica)
-                                && trailing_removed.insert(replica),
-                            "Peer WAL trace DropReplica drop_id={did} removes a replica already removed: {replica:?}"
                         );
                     } else {
                         bail!(
@@ -2200,7 +2229,7 @@ mod tests {
                 },
             )
         };
-        let receipt = |seq, drop_id| {
+        let removal = |seq, drop_id: Option<u64>| {
             env(
                 BACKUP_PROC,
                 1000,
@@ -2212,17 +2241,25 @@ mod tests {
                     backup_host: 2,
                     backup_inc: BACKUP_INC,
                     writer_epoch: 1,
-                    is_sweep: false,
-                    drop_id: Some(drop_id),
+                    is_sweep: drop_id.is_none(),
+                    drop_id,
                 },
             )
         };
-        let both_sent = PrefixDropState::scan(&[send(1, 701), send(2, 702)]).unwrap();
-        assert!(causal_sort_envelopes(vec![receipt(1, 701)], &both_sent).is_ok());
-        assert!(causal_sort_envelopes(vec![receipt(1, 701), receipt(2, 702)], &both_sent).is_err());
-        let one_removed =
-            PrefixDropState::scan(&[send(1, 701), send(2, 702), receipt(1, 701)]).unwrap();
-        assert!(causal_sort_envelopes(vec![receipt(2, 702)], &one_removed).is_err());
+        for first in [Some(701), None] {
+            let history = [send(1, 701), send(2, 702), removal(1, first), removal(2, Some(702))];
+            for split in 1..=history.len() {
+                let (before, after) = history.split_at(split);
+                let prefix = PrefixDropState::scan(before).unwrap();
+                let err = causal_sort_envelopes(after.to_vec(), &prefix)
+                    .expect_err("one replica must not be removed twice");
+                assert!(err.to_string().contains("removes replica"), "split {split}: {err}");
+                // Without the second removal, it is legal wherever the snapshot falls.
+                if let Some((_, legal)) = after.split_last() {
+                    causal_sort_envelopes(legal.to_vec(), &prefix).unwrap();
+                }
+            }
+        }
 
         let mut active_prefix = PrefixDropState::default();
         active_prefix.send_drops.insert(601, (CELL, 1, BACKUP_INC));

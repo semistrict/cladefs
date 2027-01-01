@@ -315,9 +315,7 @@ fn verify_drop_requests(
                     opened.push(target);
                     replicas.push(target);
                 }
-                if sender.published != Some(target)
-                    && (unnamed || sender.droppable.contains(&target))
-                {
+                if unnamed || sender.droppable.contains(&target) {
                     requested.push(target);
                     Ok(())
                 } else {
