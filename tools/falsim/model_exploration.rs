@@ -8073,8 +8073,8 @@ fn run_peer_wal_corpus_workload() -> Result<()> {
     let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
     // A search runs its schedules in order, one a branch: those for what none else reaches first.
     let mut seeds: Vec<Vec<Op>> = Vec::new();
-    // As `peer_wal_gone_seeds` has it, but for the bucket, back only once both hosts are lost: a
-    // real uploader empties the Peer WAL in the time that a crash takes here.
+    // As `peer_wal_gone_seeds` has it, but with the bucket back only once both hosts are lost, so
+    // that the last commits are surely nowhere but in the Peer WAL.
     let lose = |host| Op::CrashHost { host, lose_disk: true, restart_now: false };
     let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
     seeds.push(vec![
