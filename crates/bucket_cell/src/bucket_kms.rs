@@ -948,7 +948,7 @@ impl HostKmses {
                 else {
                     return Ok(reloaded);
                 };
-                self.cell_less(staged.renamed()).await?;
+                self.cell_less(staged.renamed(), SEEN).await?;
                 reloaded.renamed = staged.renamed().to_vec();
                 kms::Staged::apply_all([staged]).expect("reloads are one at a time");
                 reloaded.renamed.sort_unstable();
@@ -1044,8 +1044,8 @@ impl HostKmses {
     }
 
     /// Refuses renaming the KEKs of `tenants` if one has cells in the host's bucket, but for those
-    /// whose heads say that nothing is wrapped under its name ([`keyless`]).
-    async fn cell_less(&self, tenants: &[u64]) -> Result<(), Unreloaded> {
+    /// whose heads say that nothing is wrapped under its name ([`keyless`]), `most` of them at most.
+    async fn cell_less(&self, tenants: &[u64], most: usize) -> Result<(), Unreloaded> {
         /// Passes at most: each but the last found a cell made since the one before.
         const PASSES: usize = 16;
         // All of them again until nothing is new, so that a cell made while the heads were read,
@@ -1054,7 +1054,7 @@ impl HostKmses {
         for _ in 0..PASSES {
             let before = seen.len();
             for &tenant in tenants {
-                self.look_over(tenant, &mut seen).await?;
+                self.look_over(tenant, &mut seen, most).await?;
             }
             if seen.len() == before {
                 return Ok(());
@@ -1066,24 +1066,28 @@ impl HostKmses {
     }
 
     /// Reads the heads of `tenant`'s cells in the host's bucket that aren't in `seen`, and adds them
-    /// to it: refused at the first that isn't [`keyless`].
-    async fn look_over(&self, tenant: u64, seen: &mut HashSet<CellId>) -> Result<(), Unreloaded> {
-        /// The most cells `seen` holds: about 9 MiB.
-        const SEEN: usize = 1 << 18;
+    /// to it, which holds `most` at most: refused at the first that isn't [`keyless`].
+    async fn look_over(
+        &self,
+        tenant: u64,
+        seen: &mut HashSet<CellId>,
+        most: usize,
+    ) -> Result<(), Unreloaded> {
         /// Heads read at once: a caller that kept asking for a cell left one each time, for good.
         const AT_ONCE: usize = 16;
         let bucket_name = "the host's bucket".to_owned();
         let unreached = |why: String| Unreloaded::Unreached(format!("{bucket_name}: {why}"));
         let before = seen.len();
         let read = |cell: Result<CellId, bucket::Refused>| {
-            if seen.len() >= SEEN {
+            let new = cell.as_ref().is_ok_and(|cell| !seen.contains(cell));
+            if new && seen.len() >= most {
                 let why = format!(
-                    "more than {SEEN} deleted cells to look past: a restart reads the overrides \
-                     without this check, which is safe only if the tenants renamed have no others"
+                    "more than {most} cells to look at: a restart reads the overrides without \
+                     looking, which is safe only if the tenants renamed have no cells left"
                 );
                 return futures::future::Either::Left(std::future::ready(Err(why)));
             }
-            let new = cell.as_ref().is_ok_and(|cell| seen.insert(*cell));
+            seen.extend(cell.as_ref().ok().copied());
             futures::future::Either::Right(async move {
                 let cell = cell.map_err(|refused| refused.to_string())?;
                 if !new {
@@ -1124,15 +1128,19 @@ impl HostKmses {
     }
 }
 
-/// cladefs: whether `head` is of a cell that is gone and never had a key: what is left of one whose
-/// making failed (`lifecycle::delete_untold`), as its tenant's KEK was not to be had. A cell deleted
-/// with its keys isn't: they are wrapped until the collector removes it.
+/// cladefs: whether `head` is of a cell that is gone and has no key, wrapped under its tenant's KEK
+/// or under its own: what is left of one whose making failed (`lifecycle::delete_untold`) as its
+/// tenant's KEK was not to be had, or of one shredded. A cell deleted with its keys isn't.
 fn keyless(head: &layout::Head) -> bool {
     head.deleted() && head.keks.is_empty() && head.deks.is_empty() && head.inherited.is_empty()
 }
 
 /// cladefs: how long [`HostKmses::shred`] waits for events publishing before reporting failure.
 pub const SHRED_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// cladefs: the most cells [`HostKmses::reload`] looks at to rename tenants' KEKs: it keeps their IDs,
+/// about 9 MiB.
+const SEEN: usize = 1 << 18;
 
 /// cladefs: how long [`HostKmses::reload`] waits for the bucket before refusing.
 pub const RELOAD_WITHIN: Duration = Duration::from_secs(30);
@@ -1414,6 +1422,19 @@ mod tests {
                 "made at {nth}: {refused:?}"
             );
         }
+    }
+
+    /// As many cells as a reload looks at pass, its second pass over them among them; one more is
+    /// refused.
+    #[tokio::test]
+    async fn a_reload_looks_at_so_many_cells_and_no_more() {
+        let Renaming { home, kmses, .. } = Renaming::new(Arc::new(InMemory::new()));
+        for id in 1..=3 {
+            failed_making(&home, cell(id)).await;
+        }
+        kmses.cell_less(&[TENANT, OTHER], 3).await.unwrap();
+        let refused = kmses.cell_less(&[TENANT, OTHER], 2).await.unwrap_err();
+        assert!(matches!(&refused, Unreloaded::Unreached(_)), "{refused:?}");
     }
 
     /// Failed makings that take longer to read than a reload waits for an answer, each answered in
