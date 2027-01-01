@@ -2656,6 +2656,7 @@ fn synced_disks_outlive_their_host(settles: Duration) {
         let _ = disk.ended_with();
     }
     eprintln!("SyncCell after {settles:?}: {} of {RACES} lost, refused {refused:?}", lost.len());
+    assert_eq!(refused, [], "SyncCell of a cell nothing is wrong with");
     assert!(
         lost.is_empty(),
         "SyncCell returned without an fsync the guest was told is done, {} of {RACES} times: the \
@@ -2704,6 +2705,8 @@ fn versions_have_the_fsyncs_before_them(settles: Duration) {
         lacking.len()
     );
     disk.finish();
+    assert!(refused.iter().all(|errno| *errno == Errno::EBUSY), "{refused:?}");
+    assert!(refused.len() < RACES as usize / 2, "hardly a version made: {refused:?}");
     assert!(
         lacking.is_empty(),
         "a version made after an fsync the guest was told is done lacks it, {} of {RACES} times",
@@ -2778,24 +2781,38 @@ fn a_held_flush_is_waited_for(
     disk.write_page(1, 2);
     disk.ordered_page(1).unwrap();
     let path = disk.path.clone();
-    let asked = super::within(Duration::from_secs(5), move || ask(crate::Daemon::process(), path));
-    let page = match asked {
-        // Waiting for the pool, as it should.
-        Err(_) => None,
-        Ok(Err(errno)) => panic!("{what} refused: {errno}"),
-        Ok(Ok(Some(version))) => Some(next.page_of_version(cell_of(&disk), version, 1)),
-        Ok(Ok(None)) => Some(next.page_once_taken(cell_of(&disk), 1)),
+    let (answer, answered) = std::sync::mpsc::channel();
+    let asking = std::thread::spawn(move || {
+        // Unheard if the test failed meanwhile.
+        let _ = answer.send(ask(crate::Daemon::process(), path));
+    });
+    // Waiting for the pool, as it should; or answered without the commit, which is looked for below.
+    let early = answered.recv_timeout(Duration::from_secs(5)).ok();
+    let was_early = early.is_some();
+    if was_early {
+        eprintln!("{what} answered {early:?} with the guest's commit held in its disk's queue");
+    }
+    let mut look = |asked: Result<Option<u64>, Errno>| match asked {
+        Err(errno) => panic!("{what} refused: {errno}"),
+        Ok(Some(version)) => next.page_of_version(cell_of(&disk), version, 1),
+        Ok(None) => next.page_once_taken(cell_of(&disk), 1),
     };
-    eprintln!("{what} with the guest's commit held in its disk's queue: {asked:?}");
-    drop(held);
+    let page = match early {
+        Some(asked) => look(asked),
+        None => {
+            drop(held);
+            look(answered.recv_timeout(UPLOADED_WITHIN).expect("never answered once it is flushed"))
+        }
+    };
+    asking.join().unwrap();
     // Its cell may be the other host's now.
     let _ = disk.ended_with();
-    let stale = page.is_some_and(|page| page != page_of(2));
     assert!(
-        !stale,
+        page == page_of(2),
         "{what} succeeded without the fsync its guest was told is done: another host reads the \
          page as of the fsync before"
     );
+    assert!(!was_early);
 }
 
 #[test]
@@ -2882,6 +2899,50 @@ fn f_disk_syncs_and_versions_keep_up_with_a_busy_guest() {
     disk.finish();
 }
 
+/// What asks nothing of a disk's state as of now doesn't wait for its queue, which may be stuck, or
+/// its disk failed: no longer sharing a version, and dropping it. And a version asked for then is
+/// given up with its caller, leaving nothing behind that waits.
+#[test]
+fn f_disk_versions_are_unshared_and_dropped_with_a_flush_held() {
+    host();
+    let dir = super::isolated_test_dir();
+    let mut disk = Disk::new(dir.path(), 64 << 20);
+    disk.write_page(1, 1);
+    disk.uploaded().unwrap();
+    let (daemon, path) = (crate::Daemon::process(), disk.path.clone());
+    let version = daemon.block_on(crate::cells::make_version(daemon, path.clone(), None)).unwrap();
+    daemon.block_on(crate::cells::share_version(daemon, path.clone(), version, true)).unwrap();
+    let held = crate::memory_backend::hold_flush_pool();
+    disk.write_page(1, 2);
+    disk.ordered_page(1).unwrap();
+    daemon.block_on(async {
+        for keep_last in [None, Some(6)] {
+            let (cancel, cancelled) = futures::channel::oneshot::channel::<()>();
+            let path = path.clone();
+            let call = tokio::spawn(cladefs_core::caller::with_cancel(cancelled, async move {
+                crate::cells::make_version(crate::Daemon::process(), path, keep_last).await
+            }));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!call.is_finished(), "a version made without the commit held");
+            drop(cancel);
+            let given_up = tokio::time::timeout(ANSWERED_WITHIN, call).await;
+            let given_up = given_up.expect("waits on, its caller gone").unwrap();
+            assert_eq!(given_up.unwrap_err().errno, Errno::ECONNABORTED);
+        }
+        let left = tokio::time::timeout(ANSWERED_WITHIN, daemon.cleanup_work.done()).await;
+        left.expect("work of a call given up is left");
+        let asked = async {
+            crate::cells::share_version(daemon, path.clone(), version, false).await.unwrap();
+            crate::cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
+            crate::cells::versions(daemon, path.clone()).await.unwrap()
+        };
+        let left = tokio::time::timeout(ANSWERED_WITHIN, asked).await.expect("waits for the disk");
+        assert!(left.is_empty(), "{left:?}");
+    });
+    drop(held);
+    disk.finish();
+}
+
 /// Has the daemon's `Fsync::Wal` cells go by its own peer service, over gRPC, which knows of no
 /// other host: there is no backup peer to be had, and the bucket makes each commit durable. Before
 /// any cell opens.
@@ -2928,10 +2989,10 @@ fn a_vm_outlives_a_bucket_outage(outage: Duration, asks: Asks) {
     let path = disk.path.clone();
     let asking = std::thread::spawn(move || {
         let answer = match asks {
-            Asks::Nothing => "nothing asked".to_owned(),
+            Asks::Nothing => Ok(()),
             Asks::SyncCell => {
                 let daemon = crate::Daemon::process();
-                format!("{:?}", daemon.block_on(crate::cells::sync(daemon, path)))
+                daemon.block_on(crate::cells::sync(daemon, path))
             }
         };
         (disk, answer, began.elapsed())
@@ -2944,13 +3005,13 @@ fn a_vm_outlives_a_bucket_outage(outage: Duration, asks: Asks) {
         super::within(UPLOADED_WITHIN, move || asking.join().unwrap()).expect("never answered");
     let vm_ended = disk.vm_ended();
     eprintln!(
-        "{asks:?} in an outage of {outage:?}: answered {answer} after {after:?}; the fsync \
+        "{asks:?} in an outage of {outage:?}: answered {answer:?} after {after:?}; the fsync \
          {meanwhile:?} before the bucket was back, {answered:?} after; the VM's memory backend \
          ended: {vm_ended}"
     );
     let ended = disk.ended_with();
     assert!(
-        !vm_ended && answered == Some(Ok(())),
+        !vm_ended && answered == Some(Ok(())) && answer == Ok(()),
         "{asks:?} while an fsync waited out {outage:?} of bucket outage: the VM's memory backend \
          ended: {vm_ended}, with {ended:?}; the fsync was answered {answered:?}"
     );

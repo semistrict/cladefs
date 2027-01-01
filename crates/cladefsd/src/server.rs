@@ -213,24 +213,36 @@ impl cells::CellWriter for Connection {
                     BlockImageSlot::ClosedFailed(err) => Err(*err),
                 }
             };
-            let image = state?;
-            if let Some(image) = &image {
+            if let Some(image) = state? {
                 image.drain().await?;
             }
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            if self.is_disk()
+                && !self.is_read_only()
+                && let Some(open_cell) = self.cell()
+            {
+                self.drain_disk(Arc::clone(open_cell)).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn bring_to_rest(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
+        Box::pin(async move {
+            // Given up with its caller: what is queued may wait for a disk in trouble for long.
+            cladefs_core::caller::until_gone(self.drain_pending())
+                .await
+                .ok_or(Errno::ECONNABORTED)??;
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             let is_disk = self.is_disk();
             #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
             let is_disk = false;
-            if (image.is_some() || is_disk)
+            if (is_disk || self.block_image().is_some())
                 && !self.is_read_only()
                 && let Some(open_cell) = self.cell()
             {
-                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                if is_disk {
-                    self.drain_disk(Arc::clone(open_cell)).await?;
-                }
-                // Its image's guest may be idle from now on, which would leave them to its next
-                // commit: no version could be made until then.
                 open_cell.commit_image_frees().await?;
             }
             Ok(())
@@ -666,6 +678,12 @@ impl Connection {
                     return Err(Errno::EROFS);
                 }
                 if self.has_block_image() {
+                    return Err(Errno::EBUSY);
+                }
+                // Its root names what a disk's image holds: a free of the client's own would be
+                // committed beside it, as one of the image's is ([`OpenCell::commit_image_frees`]).
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                if self.is_disk() {
                     return Err(Errno::EBUSY);
                 }
                 let mut extents = std::iter::once(first).chain(rest.iter());

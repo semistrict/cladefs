@@ -1783,8 +1783,9 @@ impl OpenCell {
                 }
                 self.uploading()
             }
-            // Told to nobody: what comes after it makes it durable, if it must be.
-            CommitRequest::Barrier | CommitRequest::ImageFrees => self.within_lag().await,
+            CommitRequest::Barrier => self.within_lag().await,
+            // Told to nobody, and of no bytes: what comes after it waits for what it must.
+            CommitRequest::ImageFrees => self.uploading(),
             CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
             CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => {
                 self.make_wal_durable().await
