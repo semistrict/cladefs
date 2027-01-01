@@ -313,9 +313,9 @@ async fn swept(
     let dead = match winner(&said, head) {
         Some(host) => {
             let origin = head.and_then(Head::origin);
-            cladefs_core::caller::until_gone(
-                bucket_cell::lifecycle::incarnation_decommissioned(&*bucket, host, cell, origin),
-            )
+            cladefs_core::caller::until_gone(bucket_cell::lifecycle::incarnation_decommissioned(
+                &*bucket, host, cell, origin,
+            ))
             .await
             .ok_or(Errno::ECONNABORTED)?
             .map_err(|err| failed("looking for the tombstone of the host of", cell, err))?
