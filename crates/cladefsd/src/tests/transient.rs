@@ -2927,12 +2927,18 @@ fn f_disk_versions_are_unshared_and_dropped_with_a_flush_held() {
             let call = tokio::spawn(cladefs_core::caller::with_cancel(cancelled, async move {
                 crate::cells::make_version(crate::Daemon::process(), path, keep_last).await
             }));
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(!call.is_finished(), "a version made without the commit held");
+            let waits = async {
+                while daemon.memory_backends.flush_waiters() == 0 {
+                    assert!(!call.is_finished(), "a version made without the commit held");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(ANSWERED_WITHIN, waits).await.expect("never waits for the disk");
             drop(cancel);
             let given_up = tokio::time::timeout(ANSWERED_WITHIN, call).await;
             let given_up = given_up.expect("waits on, its caller gone").unwrap();
             assert_eq!(given_up.unwrap_err().errno, Errno::ECONNABORTED);
+            assert_eq!(daemon.memory_backends.flush_waiters(), 0, "left behind");
         }
         let left = tokio::time::timeout(ANSWERED_WITHIN, daemon.cleanup_work.done()).await;
         left.expect("work of a call given up is left");
@@ -2946,6 +2952,30 @@ fn f_disk_versions_are_unshared_and_dropped_with_a_flush_held() {
     });
     drop(held);
     disk.finish();
+}
+
+/// What its VM process freed of a disk's cell itself, and didn't commit, a version isn't made over by
+/// committing it: the image's root may name it still.
+#[test]
+fn f_disk_make_version_commits_no_free_of_its_vm_process() {
+    host();
+    let dir = super::isolated_test_dir();
+    let mut disk = Disk::new(dir.path(), 64 << 20);
+    disk.write_page(1, 1);
+    disk.uploaded().unwrap();
+    let daemon = crate::Daemon::process();
+    let version = || daemon.block_on(crate::cells::make_version(daemon, disk.path.clone(), None));
+    version().unwrap();
+    let open = (daemon.table.instances().into_iter())
+        .find_map(|(_, open)| (open.cell().id == disk.cell()).then_some(open))
+        .expect("the daemon has the cell open");
+    let (extent, _) = open.local().extents().unwrap()[0];
+    disk.free(extent).unwrap();
+    assert_eq!(version().map_err(|err| err.errno), Err(Errno::EBUSY));
+    assert!(!open.local().at_rest().unwrap(), "the free was committed");
+    drop(open);
+    // Its image may lack what it freed: how the VM ends is not what is tested.
+    let _ = disk.ended_with();
 }
 
 /// Has the daemon's `Fsync::Wal` cells go by its own peer service, over gRPC, which knows of no

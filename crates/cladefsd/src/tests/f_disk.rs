@@ -480,6 +480,11 @@ impl Disk {
         self.attached.client.cell()
     }
 
+    /// Its VM process frees `extent` of its cell itself, committing nothing.
+    pub fn free(&self, extent: cladefs_core::ExtentId) -> Result<(), Errno> {
+        self.attached.client.free(extent)
+    }
+
     pub fn reclaimed(&self) -> usize {
         self.window.lazy.load(Ordering::Relaxed)
     }

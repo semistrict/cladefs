@@ -614,6 +614,13 @@ impl<B> FlushShared<B> {
         self.notify_pool();
     }
 
+    /// How many of [`FlushState::flush_waiters`] are still there to be answered.
+    #[cfg(test)]
+    pub(in crate::memory_backend) fn waiting(&self) -> usize {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.flush_waiters.iter().filter(|waiter| !waiter.answer.is_closed()).count()
+    }
+
     /// Non-blocking bounded enqueue used by `CommitVqWorker` fast path: enqueues immediately if
     /// within backpressure limits, returns `QueueFull(commit)` if the caller should fall back to
     /// `Vm` backpressure waiting, or `DiskFailed` if `commit.disk_id` already failed.
