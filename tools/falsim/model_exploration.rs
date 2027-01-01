@@ -424,11 +424,37 @@ fn parse_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
 
 #[derive(Default)]
 struct WalFollowsWitness {
-    freed: Option<ExtentId>,
+    owner_a: Option<u8>,
+    /// True once host A recorded an un-uploaded local `Ordered` commit (free under bucket blackout
+    /// or local write) before a disk-preserving crash.
+    local_wal_dirty_on_a: bool,
+    crashed_a_with_disk: bool,
+    owner_b: Option<u8>,
     read_on_b: bool,
-    checked_on_a: bool,
+    uploaded_on_b: bool,
+    restarted_a: bool,
+    taken_back_on_a: bool,
+    /// Non-`None` strictly during the designated post-take-back `Op::GuestReadVerify` on host A
+    /// (never during `heal_and_verify_all`), so shrinking must preserve every witness precondition.
+    designated_extents: Option<BTreeSet<ExtentId>>,
     verified_on_a: bool,
     finished: bool,
+}
+
+/// Checks whether a host reply represents protocol-level fencing:
+/// `bucket_cell::Error::Fenced` maps to `EROFS` on active writers, while
+/// `bucket_cell::Error::{Stale, Diverged}` map to `ESTALE` (see `cladefs_core::bucket::bucket_error_errno`).
+fn is_fenced_reply(resp: &Value) -> bool {
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    matches!(resp.get("errno").and_then(Value::as_str), Some("ESTALE" | "EROFS"))
+        || resp.get("stale_fenced").and_then(Value::as_bool) == Some(true)
+        || resp.get("code").and_then(Value::as_str) == Some("FailedPrecondition")
+        || resp.get("error").and_then(Value::as_str).is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            lower.contains("estale") || lower.contains("erofs") || lower.contains("fenced")
+        })
 }
 
 struct CreateArgs {
@@ -459,6 +485,7 @@ struct VmExecutor {
     down_hosts: BTreeSet<u8>,
     bucket_fault: BucketFaultLevel,
     net_partitioned: bool,
+    nemesis: bool,
     model: ClusterModel<u64>,
     report: CoverageReport,
     open_guests: BTreeMap<u64, u8>,
@@ -466,13 +493,14 @@ struct VmExecutor {
 }
 
 impl VmExecutor {
-    fn new(hosts: Vec<(String, Ipv4Addr)>, track_wal_follows: bool) -> Self {
+    fn new(hosts: Vec<(String, Ipv4Addr)>, track_wal_follows: bool, nemesis: bool) -> Self {
         let host_count = u8::try_from(hosts.len()).expect("host count fits u8");
         Self {
             hosts,
             down_hosts: BTreeSet::new(),
             bucket_fault: BucketFaultLevel::Healthy,
             net_partitioned: false,
+            nemesis,
             model: ClusterModel::new(host_count),
             report: CoverageReport::default(),
             open_guests: BTreeMap::new(),
@@ -734,6 +762,21 @@ impl VmExecutor {
         }
     }
 
+    fn close_temp_handle(&self, host: u8, tenant: u64, cell_id: u64) {
+        if !self.is_host_down(host) && !self.open_guests.contains_key(&cell_id) {
+            // Release any temporary agent handle when the model does not hold an open guest.
+            let _ = self.call_host(
+                host,
+                &json!({
+                    "op": "CloseCell",
+                    "tenant": tenant,
+                    "cell": cell_id,
+                    "drop_local": false,
+                }),
+            );
+        }
+    }
+
     /// Ensures cell `idx` can be opened on its current owner, mirroring MadSim's
     /// `ExecCtx::open_guest_on_cell`: when `PlaceCell` left the cell on an old local copy
     /// (`on_left_copy`) and `OpenCell` returns `ESTALE` (because `Wal::rebase` detected
@@ -742,6 +785,7 @@ impl VmExecutor {
     fn ensure_open_on_cell(
         &mut self,
         idx: usize,
+        keep_open: bool,
     ) -> Result<std::result::Result<(), Option<Value>>> {
         let owner = self.model.cells[idx].owner;
         let tenant = self.model.cells[idx].tenant;
@@ -750,6 +794,7 @@ impl VmExecutor {
             "op": "OpenCell",
             "tenant": tenant,
             "cell": cell_id,
+            "keep_open": keep_open,
         });
         let mut resp = match self.call_host(owner, &open_req) {
             Ok(v) => v,
@@ -844,21 +889,37 @@ impl VmExecutor {
             return self.dispatch_op(op, target_cell);
         }
         let is_read = matches!(op, Op::GuestReadVerify { .. });
-        let read_on_b = self.wal_follows_witness.as_ref().is_some_and(|w| w.read_on_b);
-        let freed = self.wal_follows_witness.as_ref().and_then(|w| w.freed);
-        if is_read && read_on_b {
-            if let Some(w) = self.wal_follows_witness.as_mut() {
-                w.finished = true;
-            }
-            if let (Some(ext), Some(cell)) = (freed, self.model.cells.first())
-                && cell.owner == 1
-                && self.fault_free(1)
-                && cell.must_read_extents(true).contains_key(&ext)
+        let ready_for_designated = self.wal_follows_witness.as_ref().is_some_and(|w| {
+            w.owner_a.is_some()
+                && w.local_wal_dirty_on_a
+                && w.crashed_a_with_disk
+                && w.read_on_b
+                && w.uploaded_on_b
+                && w.restarted_a
+                && w.taken_back_on_a
+        });
+        let owner_a = self.wal_follows_witness.as_ref().and_then(|w| w.owner_a);
+        if is_read && ready_for_designated {
+            let expected_extents: BTreeSet<ExtentId> = self
+                .model
+                .cells
+                .first()
+                .map(|c| c.must_read_extents(true).into_keys().collect())
+                .unwrap_or_default();
+            if let (Some(a), Some(cell)) = (owner_a, self.model.cells.first())
+                && cell.owner == a
+                && self.fault_free(a)
+                && !expected_extents.is_empty()
             {
                 if let Some(w) = self.wal_follows_witness.as_mut() {
-                    w.checked_on_a = true;
+                    w.designated_extents = Some(expected_extents);
+                    w.finished = true;
                 }
-                let outcome = self.dispatch_op(op, target_cell)?;
+                let res = self.dispatch_op(op, target_cell);
+                if let Some(w) = self.wal_follows_witness.as_mut() {
+                    w.designated_extents = None;
+                }
+                let outcome = res?;
                 if outcome == Outcome::Done {
                     if let Some(w) = self.wal_follows_witness.as_mut() {
                         w.verified_on_a = true;
@@ -868,22 +929,94 @@ impl VmExecutor {
                 return Ok(outcome);
             }
         }
+        let blackholed_before = self.bucket_fault == BucketFaultLevel::BlackHole;
         let outcome = self.dispatch_op(op, target_cell)?;
         if !matches!(outcome, Outcome::Done | Outcome::Committed { .. }) {
-            if let Some(w) = self.wal_follows_witness.as_mut() {
-                w.finished = true;
+            // Do not disarm the witness when an unrelated/intermediate op fails or skips (e.g.
+            // an upload attempt on host A's stale copy before the final GuestReadVerify).
+            return Ok(outcome);
+        }
+        match op {
+            Op::GuestFreeCommit { commit: SimCommit::Ordered, .. } => {
+                if self.wal_follows_witness.as_ref().is_some_and(|w| !w.crashed_a_with_disk)
+                    && blackholed_before
+                    && let Some(cell) = self.model.cells.first()
+                    && !cell.ordered_freed.is_empty()
+                {
+                    let a = cell.owner;
+                    if let Some(w) = self.wal_follows_witness.as_mut() {
+                        w.owner_a = Some(a);
+                        w.local_wal_dirty_on_a = true;
+                    }
+                }
             }
-        } else if matches!(op, Op::GuestFreeCommit { .. }) {
-            let ext = self.model.cells.first().and_then(|c| c.ordered_freed.keys().next().copied());
-            if let Some(w) = self.wal_follows_witness.as_mut() {
-                w.freed = ext;
+            Op::GuestWriteCommit { commit: SimCommit::Ordered, .. } => {
+                if self.wal_follows_witness.as_ref().is_some_and(|w| !w.crashed_a_with_disk)
+                    && let Some(cell) = self.model.cells.first()
+                    && !cell.ordered_pending.is_empty()
+                {
+                    let a = cell.owner;
+                    if let Some(w) = self.wal_follows_witness.as_mut() {
+                        w.owner_a = Some(a);
+                        w.local_wal_dirty_on_a = true;
+                    }
+                }
             }
-        } else if is_read {
-            let on_b = self.model.cells.first().is_some_and(|c| c.owner == 2 && self.fault_free(2));
-            if let Some(w) = self.wal_follows_witness.as_mut() {
-                w.read_on_b = on_b;
-                w.finished = !on_b;
+            Op::CrashHost { host, lose_disk, .. } => {
+                let crashed_host = self.pick_host(host);
+                if let Some(w) = self.wal_follows_witness.as_mut()
+                    && w.local_wal_dirty_on_a
+                    && w.owner_a == Some(crashed_host)
+                    && !lose_disk
+                {
+                    w.crashed_a_with_disk = true;
+                }
             }
+            Op::GuestReadVerify { .. } => {
+                if let Some(cell) = self.model.cells.first() {
+                    let cur_owner = cell.owner;
+                    let fault_free = self.fault_free(cur_owner);
+                    if let Some(w) = self.wal_follows_witness.as_mut()
+                        && w.crashed_a_with_disk
+                        && !w.read_on_b
+                        && w.owner_a.is_some_and(|a| cur_owner != a)
+                        && fault_free
+                    {
+                        w.owner_b = Some(cur_owner);
+                        w.read_on_b = true;
+                    }
+                }
+            }
+            Op::GuestWriteCommit { commit: SimCommit::Uploaded, .. } => {
+                if let Some(cell) = self.model.cells.first() {
+                    let cur_owner = cell.owner;
+                    if let Some(w) = self.wal_follows_witness.as_mut()
+                        && w.read_on_b
+                        && w.owner_b == Some(cur_owner)
+                    {
+                        w.uploaded_on_b = true;
+                    }
+                }
+            }
+            Op::RestartHost { host } => {
+                let restarted = self.pick_host(host);
+                if let Some(w) = self.wal_follows_witness.as_mut()
+                    && w.uploaded_on_b
+                    && w.owner_a == Some(restarted)
+                {
+                    w.restarted_a = true;
+                }
+            }
+            Op::TakeCell { target_host, .. } => {
+                let dst = self.pick_host(target_host);
+                if let Some(w) = self.wal_follows_witness.as_mut()
+                    && w.restarted_a
+                    && w.owner_a == Some(dst)
+                {
+                    w.taken_back_on_a = true;
+                }
+            }
+            _ => {}
         }
         Ok(outcome)
     }
@@ -1280,6 +1413,7 @@ impl VmExecutor {
         } else {
             parent_tenant
         };
+        let eff_fsync = if persistent { fsync } else { SimFsync::Ordered };
         let req = json!({
             "op": "ForkCell",
             "tenant": parent_tenant,
@@ -1287,6 +1421,12 @@ impl VmExecutor {
             "version": ver.id,
             "ephemeral": !persistent,
             "warm": warm,
+            "token": if persistent { Value::from(token) } else { Value::Null },
+            "capacity": if persistent { Value::from(self.model.cells[idx].capacity) } else { Value::Null },
+            "fsync": match eff_fsync {
+                SimFsync::Ordered => "ordered",
+                SimFsync::Wal => "wal",
+            },
             "target_tenant": if dst_tenant != parent_tenant { Value::from(dst_tenant) } else { Value::Null },
         });
         let resp = match self.call_host(dst, &req) {
@@ -1299,7 +1439,6 @@ impl VmExecutor {
         let child_id = resp.get("cell").and_then(Value::as_u64).context("missing fork cell id")?;
         let cross_host = dst != self.model.cells[idx].owner;
         let cross_tenant = dst_tenant != parent_tenant;
-        let eff_fsync = if persistent { fsync } else { SimFsync::Ordered };
         let child = self.model.cells[idx].fork_from(
             &ver,
             child_id,
@@ -1326,7 +1465,7 @@ impl VmExecutor {
         if self.open_guests.contains_key(&cell_id) {
             return Ok(Outcome::Skipped);
         }
-        match self.ensure_open_on_cell(idx)? {
+        match self.ensure_open_on_cell(idx, true)? {
             Ok(()) => {
                 self.open_guests.insert(cell_id, owner);
                 self.model.cells[idx].guest_open = true;
@@ -1368,7 +1507,7 @@ impl VmExecutor {
         let is_wal = self.model.cells[idx].is_wal();
         let keep_open = self.open_guests.contains_key(&cell_id);
         if !keep_open {
-            match self.ensure_open_on_cell(idx)? {
+            match self.ensure_open_on_cell(idx, true)? {
                 Ok(()) => {}
                 Err(Some(_)) => return Ok(Outcome::Failed { at_commit: false, errno: 0 }),
                 Err(None) => return Ok(Outcome::GaveUp),
@@ -1383,15 +1522,19 @@ impl VmExecutor {
         });
         let alloc_resp = match self.call_host(owner, &alloc_req) {
             Ok(v) => v,
-            Err(_) => return Ok(Outcome::GaveUp),
+            Err(_) => {
+                self.close_temp_handle(owner, tenant, cell_id);
+                return Ok(Outcome::GaveUp);
+            }
         };
         if alloc_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            self.close_temp_handle(owner, tenant, cell_id);
             return Ok(Outcome::Failed { at_commit: false, errno: 0 });
         }
-        let base_seq = alloc_resp
-            .get("next_seq")
-            .and_then(Value::as_u64)
-            .context("ModelAllocSeq missing next_seq")?;
+        let Some(base_seq) = alloc_resp.get("next_seq").and_then(Value::as_u64) else {
+            self.close_temp_handle(owner, tenant, cell_id);
+            bail!("ModelAllocSeq missing next_seq");
+        };
 
         let count = match size {
             WriteSize::LargeExtent => 1,
@@ -1443,9 +1586,13 @@ impl VmExecutor {
                 self.model.cells[idx].maybe_written(all_asked);
                 self.open_guests.remove(&cell_id);
                 self.model.cells[idx].guest_open = false;
+                self.close_temp_handle(owner, tenant, cell_id);
                 return Ok(Outcome::GaveUp);
             }
         };
+        if !keep_open {
+            self.close_temp_handle(owner, tenant, cell_id);
+        }
 
         let mut told_entries = Vec::new();
         if let Some(arr) = resp.get("told").and_then(Value::as_array) {
@@ -1524,8 +1671,9 @@ impl VmExecutor {
         let Some(ext) = victim else { return Ok(Outcome::Skipped) };
         let keep_open = self.open_guests.contains_key(&cell_id);
         let is_wal = self.model.cells[idx].is_wal();
+        let tenant = self.model.cells[idx].tenant;
         if !keep_open {
-            match self.ensure_open_on_cell(idx)? {
+            match self.ensure_open_on_cell(idx, true)? {
                 Ok(()) => {}
                 Err(Some(_)) => return Ok(Outcome::Failed { at_commit: false, errno: 0 }),
                 Err(None) => return Ok(Outcome::GaveUp),
@@ -1535,7 +1683,7 @@ impl VmExecutor {
 
         let req = json!({
             "op": "ModelFreeCommit",
-            "tenant": self.model.cells[idx].tenant,
+            "tenant": tenant,
             "cell": cell_id,
             "ext_cell": ext.cell,
             "ext_seq": ext.sequence,
@@ -1548,9 +1696,13 @@ impl VmExecutor {
                 self.model.cells[idx].free_interrupted(ext);
                 self.open_guests.remove(&cell_id);
                 self.model.cells[idx].guest_open = false;
+                self.close_temp_handle(owner, tenant, cell_id);
                 return Ok(Outcome::GaveUp);
             }
         };
+        if !keep_open {
+            self.close_temp_handle(owner, tenant, cell_id);
+        }
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             let c = &mut self.model.cells[idx];
             c.free_acknowledged(ext, commit);
@@ -1580,29 +1732,13 @@ impl VmExecutor {
         let cell_id = self.model.cells[idx].cell;
         let tenant = self.model.cells[idx].tenant;
         let fault_free = self.fault_free(owner);
-        let expected = self.model.cells[idx].must_read_extents(true);
-        let freed = self.model.cells[idx].must_be_freed(true);
-        let unsure = self.model.cells[idx].unsure.clone();
-
-        let mut query = Vec::new();
-        for (&ext, spec) in &expected {
-            query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": spec.len }));
-        }
-        for &ext in &freed {
-            query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": 4096 }));
-        }
-        for (&ext, spec) in &unsure {
-            if !expected.contains_key(&ext) && !freed.contains(&ext) {
-                query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": spec.len }));
-            }
-        }
-        if query.is_empty() {
-            return Ok(Outcome::Done);
-        }
-
         let keep_open = self.open_guests.contains_key(&cell_id);
+
+        // Open the cell BEFORE inspecting expectations or returning on an empty extent set, so
+        // empty cells are verified openable and stale-copy recovery (`on_left_copy` -> `make_again`)
+        // updates the model before we derive `must_read_extents` / `must_be_freed` / `unsure`.
         if !keep_open {
-            match self.ensure_open_on_cell(idx)? {
+            match self.ensure_open_on_cell(idx, true)? {
                 Ok(()) => {}
                 Err(Some(resp)) => {
                     let err = resp.get("error").and_then(Value::as_str).unwrap_or("unknown");
@@ -1623,6 +1759,30 @@ impl VmExecutor {
                 Err(None) => return Ok(Outcome::GaveUp),
             }
         }
+
+        let expected = self.model.cells[idx].must_read_extents(true);
+        let freed = self.model.cells[idx].must_be_freed(true);
+        let unsure = self.model.cells[idx].unsure.clone();
+
+        let mut query = Vec::new();
+        for (&ext, spec) in &expected {
+            query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": spec.len }));
+        }
+        for &ext in &freed {
+            query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": 4096 }));
+        }
+        for (&ext, spec) in &unsure {
+            if !expected.contains_key(&ext) && !freed.contains(&ext) {
+                query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": spec.len }));
+            }
+        }
+        if query.is_empty() {
+            if !keep_open {
+                self.close_temp_handle(owner, tenant, cell_id);
+            }
+            return Ok(Outcome::Done);
+        }
+
         let req = json!({
             "op": "ModelReadExtents",
             "tenant": tenant,
@@ -1636,9 +1796,13 @@ impl VmExecutor {
             Err(_) => {
                 self.open_guests.remove(&cell_id);
                 self.model.cells[idx].guest_open = false;
+                self.close_temp_handle(owner, tenant, cell_id);
                 return Ok(Outcome::GaveUp);
             }
         };
+        if !keep_open {
+            self.close_temp_handle(owner, tenant, cell_id);
+        }
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             if fault_free {
                 let err = resp.get("error").and_then(Value::as_str).unwrap_or("unknown");
@@ -1665,9 +1829,14 @@ impl VmExecutor {
             }
         }
 
+        let designated_wal_follows =
+            self.wal_follows_witness.as_ref().and_then(|w| w.designated_extents.as_ref());
+
         for (&ext, spec) in &expected {
             let item = by_ext.get(&ext).copied().context("missing expected extent result")?;
             let status = item.get("status").and_then(Value::as_str).unwrap_or("err");
+            let is_wal_follows_target =
+                designated_wal_follows.is_some_and(|set| set.contains(&ext));
             match status {
                 "ok" => {
                     let hex = item.get("data_hex").and_then(Value::as_str).unwrap_or("");
@@ -1682,10 +1851,21 @@ impl VmExecutor {
                         want.len()
                     );
                     ensure!(matches, "CORRUPT extent bytes on cell {cell_id} extent {ext:?}");
-                    sdk::always!(true, "lost-durable-extent");
+                    if is_wal_follows_target {
+                        sdk::always!(true, "wal-follows-lost-durable-extent");
+                    } else {
+                        sdk::always!(true, "lost-durable-extent");
+                    }
                 }
                 "enoent" => {
                     if fault_free {
+                        if is_wal_follows_target {
+                            let msg = format!(
+                                "WAL_FOLLOWS WITNESS LOST DURABLE EXTENT on cell {cell_id} extent {ext:?}: Errno(ENOENT)"
+                            );
+                            sdk::always!(false, "wal-follows-lost-durable-extent", "{msg}");
+                            bail!("{msg}");
+                        }
                         let msg = format!(
                             "LOST DURABLE EXTENT on cell {cell_id} extent {ext:?}: Errno(ENOENT)"
                         );
@@ -1711,10 +1891,28 @@ impl VmExecutor {
         for &ext in &freed {
             let item = by_ext.get(&ext).copied().context("missing freed extent result")?;
             let status = item.get("status").and_then(Value::as_str).unwrap_or("err");
-            if status == "ok" && fault_free {
-                let msg = format!("FREED EXTENT RESURRECTED on cell {cell_id} extent {ext:?}");
-                sdk::always!(false, "freed-extent-resurrected", "{msg}");
-                bail!("{msg}");
+            match status {
+                "enoent" => {}
+                "ok" => {
+                    if fault_free {
+                        let msg =
+                            format!("FREED EXTENT RESURRECTED on cell {cell_id} extent {ext:?}");
+                        sdk::always!(false, "freed-extent-resurrected", "{msg}");
+                        bail!("{msg}");
+                    }
+                    return Ok(Outcome::GaveUp);
+                }
+                _ => {
+                    let errno = item.get("errno").and_then(Value::as_str).unwrap_or("UNKNOWN");
+                    if fault_free {
+                        let msg = format!(
+                            "unexpected read error checking freed extent on fault-free cell {cell_id} extent {ext:?}: {errno}"
+                        );
+                        sdk::always!(false, "unexpected-read-error", "{msg}");
+                        bail!("{msg}");
+                    }
+                    return Ok(Outcome::GaveUp);
+                }
             }
         }
 
@@ -1724,9 +1922,7 @@ impl VmExecutor {
             if expected.contains_key(&ext) || freed.contains(&ext) {
                 continue;
             }
-            let Some(item) = by_ext.get(&ext).copied() else {
-                continue;
-            };
+            let item = by_ext.get(&ext).copied().context("missing unsure extent result")?;
             match item.get("status").and_then(Value::as_str).unwrap_or("err") {
                 "ok" => {
                     let hex = item.get("data_hex").and_then(Value::as_str).unwrap_or("");
@@ -1742,7 +1938,17 @@ impl VmExecutor {
                     settled_present.push((ext, *spec));
                 }
                 "enoent" => settled_absent.push(ext),
-                _ => {}
+                _ => {
+                    let errno = item.get("errno").and_then(Value::as_str).unwrap_or("UNKNOWN");
+                    if fault_free {
+                        let msg = format!(
+                            "unexpected read error checking unsure extent on fault-free cell {cell_id} extent {ext:?}: {errno}"
+                        );
+                        sdk::always!(false, "unexpected-read-error", "{msg}");
+                        bail!("{msg}");
+                    }
+                    return Ok(Outcome::GaveUp);
+                }
             }
         }
 
@@ -1884,12 +2090,12 @@ impl VmExecutor {
                         .collect();
                     self.model.cells[idx].maybe_written(asked);
                 }
-                if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                if is_fenced_reply(resp) {
                     write_fenced = true;
                 }
             }
             Err(_) => {
-                write_fenced = true;
+                // Transport error / timeout is inconclusive, NOT proof of protocol fencing.
                 let all: Vec<_> =
                     specs.iter().map(|&(seq, spec)| (ExtentId::new(cell_id, seq), spec)).collect();
                 self.model.cells[idx].maybe_written(all);
@@ -1898,37 +2104,50 @@ impl VmExecutor {
 
         match take_res {
             Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
-                // If owner's concurrent upload finished before rival's take, send one post-take
-                // uploaded commit on owner's still-open stale handle to prove fencing stops it.
-                if !write_fenced {
-                    let stale_seq = seq1 + 2;
-                    let stale_spec =
-                        BlockSpec { cell: cell_id, sequence: stale_seq, len: 4096, salt: 0xee };
-                    let stale_req = json!({
-                        "op": "ModelWriteCommit",
-                        "tenant": tenant,
-                        "cell": cell_id,
-                        "writes": [
-                            { "seq": stale_seq, "data_hex": encode_hex(&stale_spec.bytes()), "uploaded": true },
-                        ],
-                        "keep_open": false,
-                    });
-                    if let Ok(stale_resp) = agent_call(owner_ip, &stale_req, Duration::from_secs(4))
-                    {
-                        let stale_ok = stale_resp.get("ok").and_then(Value::as_bool) == Some(true);
-                        sdk::always!(
-                            !stale_ok,
-                            "stale-writer-fenced",
-                            "stale owner {owner} uploaded after rival {rival} took cell {cell_id} at token {new_token}"
-                        );
-                        ensure!(
-                            !stale_ok,
-                            "stale owner {owner} succeeded upload after rival {rival} took cell {cell_id}"
-                        );
-                        sdk::sometimes!(true, "rival-upload-fenced");
-                    }
-                } else {
+                // If owner's concurrent upload did not already observe a protocol fencing error,
+                // send a post-take uploaded commit on owner's still-open stale handle to prove
+                // protocol fencing rejects it (retrying once on transient non-fenced errors).
+                if write_fenced {
                     sdk::sometimes!(true, "rival-upload-fenced");
+                } else {
+                    for attempt in 0..2 {
+                        let stale_seq = seq1 + 2 + attempt;
+                        let stale_spec = BlockSpec {
+                            cell: cell_id,
+                            sequence: stale_seq,
+                            len: 4096,
+                            salt: 0xeeu8.wrapping_add(attempt as u8),
+                        };
+                        let stale_req = json!({
+                            "op": "ModelWriteCommit",
+                            "tenant": tenant,
+                            "cell": cell_id,
+                            "writes": [
+                                { "seq": stale_seq, "data_hex": encode_hex(&stale_spec.bytes()), "uploaded": true },
+                            ],
+                            "keep_open": attempt == 0,
+                        });
+                        match agent_call(owner_ip, &stale_req, Duration::from_secs(4)) {
+                            Ok(stale_resp) => {
+                                let stale_ok =
+                                    stale_resp.get("ok").and_then(Value::as_bool) == Some(true);
+                                sdk::always!(
+                                    !stale_ok,
+                                    "stale-writer-fenced",
+                                    "stale owner {owner} uploaded after rival {rival} took cell {cell_id} at token {new_token}"
+                                );
+                                ensure!(
+                                    !stale_ok,
+                                    "stale owner {owner} succeeded upload after rival {rival} took cell {cell_id}"
+                                );
+                                if is_fenced_reply(&stale_resp) {
+                                    sdk::sometimes!(true, "rival-upload-fenced");
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
                 self.close_open_guest_for_cell(cell_id);
                 // Ensure the old owner's agent releases any handle opened for the race.
@@ -1947,15 +2166,9 @@ impl VmExecutor {
                 Ok(Outcome::Done)
             }
             Ok(resp) => {
-                let _ = self.call_host(
-                    owner,
-                    &json!({
-                        "op": "CloseCell",
-                        "tenant": tenant,
-                        "cell": cell_id,
-                        "drop_local": false,
-                    }),
-                );
+                self.open_guests.remove(&cell_id);
+                self.model.cells[idx].guest_open = false;
+                self.close_temp_handle(owner, tenant, cell_id);
                 let msg = resp.get("error").and_then(Value::as_str).unwrap_or("");
                 let loss = is_loss_error(msg);
                 sdk::always!(!loss, "take-cell-loss-error", "RivalTake reported loss: {resp}");
@@ -1964,15 +2177,9 @@ impl VmExecutor {
                 Ok(Outcome::Refused(0))
             }
             Err(_) => {
-                let _ = self.call_host(
-                    owner,
-                    &json!({
-                        "op": "CloseCell",
-                        "tenant": tenant,
-                        "cell": cell_id,
-                        "drop_local": false,
-                    }),
-                );
+                self.open_guests.remove(&cell_id);
+                self.model.cells[idx].guest_open = false;
+                self.close_temp_handle(owner, tenant, cell_id);
                 self.model.cells[idx].contested = true;
                 self.model.cells[idx].demote_ordered_to_unsure();
                 Ok(Outcome::GaveUp)
@@ -2034,44 +2241,84 @@ impl VmExecutor {
                 let Ok(resp) = self.call_host(h, &create_req) else {
                     return Ok(Outcome::GaveUp);
                 };
-                let mut accepted = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                let durable_head = self.model.cells[idx].head_durable;
+                if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if durable_head {
+                        sdk::always!(
+                            false,
+                            "stale-token-accepted",
+                            "stale token {stale_tok} accepted on CreateCell over {}",
+                            self.model.cells[idx].token
+                        );
+                        bail!("stale token {stale_tok} accepted on cell {cell_id}");
+                    }
+                    return Ok(Outcome::Done);
+                }
+                if is_fenced_reply(&resp) {
+                    if durable_head {
+                        sdk::always!(true, "stale-token-accepted");
+                    }
+                    return Ok(Outcome::Done);
+                }
                 let exists = resp.get("code").and_then(Value::as_str) == Some("AlreadyExists")
                     || resp.get("errno").and_then(Value::as_str) == Some("EEXIST");
-                if !accepted && exists {
-                    // PlaceCell records the token locally without hitting the bucket; opening the
-                    // cell must check the bucket head and fence the stale token with ESTALE.
-                    if let Ok(place) = self.call_host(
-                        h,
-                        &json!({
-                            "op": "PlaceCell",
-                            "tenant": tenant,
-                            "cell": cell_id,
-                            "token": stale_tok,
-                        }),
-                    ) && place.get("ok").and_then(Value::as_bool) == Some(true)
-                        && let Ok(open) = self.call_host(
-                            h,
-                            &json!({
-                                "op": "OpenCell",
-                                "tenant": tenant,
-                                "cell": cell_id,
-                                "force_reopen": true,
-                            }),
-                        )
-                    {
-                        accepted = open.get("ok").and_then(Value::as_bool) == Some(true);
+                if !exists {
+                    return Ok(Outcome::Refused(0));
+                }
+                // PlaceCell records the token locally without hitting the bucket; opening the
+                // cell must check the bucket head and fence the stale token with ESTALE.
+                let Ok(place) = self.call_host(
+                    h,
+                    &json!({
+                        "op": "PlaceCell",
+                        "tenant": tenant,
+                        "cell": cell_id,
+                        "token": stale_tok,
+                    }),
+                ) else {
+                    return Ok(Outcome::GaveUp);
+                };
+                if place.get("ok").and_then(Value::as_bool) != Some(true) {
+                    if is_fenced_reply(&place) {
+                        if durable_head {
+                            sdk::always!(true, "stale-token-accepted");
+                        }
+                        return Ok(Outcome::Done);
                     }
+                    return Ok(Outcome::Refused(0));
                 }
-                if self.fault_free(h) {
-                    sdk::always!(
-                        !accepted,
-                        "stale-token-accepted",
-                        "stale token {stale_tok} accepted over {}",
-                        self.model.cells[idx].token
-                    );
-                    ensure!(!accepted, "stale token {stale_tok} accepted on cell {cell_id}");
+                let Ok(open) = self.call_host(
+                    h,
+                    &json!({
+                        "op": "OpenCell",
+                        "tenant": tenant,
+                        "cell": cell_id,
+                        "force_reopen": true,
+                        "keep_open": false,
+                    }),
+                ) else {
+                    return Ok(Outcome::GaveUp);
+                };
+                if open.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if durable_head {
+                        sdk::always!(
+                            false,
+                            "stale-token-accepted",
+                            "stale token {stale_tok} accepted on OpenCell over {}",
+                            self.model.cells[idx].token
+                        );
+                        bail!("stale token {stale_tok} accepted on cell {cell_id}");
+                    }
+                    return Ok(Outcome::Done);
                 }
-                Ok(Outcome::Done)
+                if is_fenced_reply(&open) {
+                    if durable_head {
+                        sdk::always!(true, "stale-token-accepted");
+                    }
+                    Ok(Outcome::Done)
+                } else {
+                    Ok(Outcome::Refused(0))
+                }
             }
             StaleAsk::Delete => Ok(Outcome::Skipped),
         }
@@ -2318,6 +2565,12 @@ impl VmExecutor {
                 if last_read == Outcome::Done {
                     break;
                 }
+                if self.nemesis && self.model.cells[idx].head_durable {
+                    // Under Falsim Nemesis, a host crash or disk replacement can happen outside
+                    // `Op::CrashHost`, leaving the local copy missing/stale without `needs_reopen`.
+                    // Re-take the cell on its owner from the bucket before retrying verification.
+                    let _ = self.op_take_cell(Some(idx), owner, false)?;
+                }
                 if attempt + 1 < 8 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -2354,7 +2607,7 @@ fn setup_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
 
 fn run_wal_follows_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, true);
+    let mut exec = VmExecutor::new(hosts, true, false);
 
     // Seed with the canonical WalFollows prefix from SeedProfile::WalFollows (seeds 1..=3).
     // Truncating each seed to the exact 16-op WalFollows protocol prefix keeps the JSON payload
@@ -2375,7 +2628,7 @@ fn run_wal_follows_workload() -> Result<()> {
 
 fn run_fencing_probe_ordering_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false);
+    let mut exec = VmExecutor::new(hosts, false, false);
 
     // Deterministic setup before the operation checkpoint: create one persistent cell on host-a
     // and upload two initial durable extents so both hosts can race head publish vs takeover.
@@ -2453,7 +2706,7 @@ fn run_fencing_probe_ordering_workload() -> Result<()> {
 
 fn run_corpus_ops_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false);
+    let mut exec = VmExecutor::new(hosts, false, true);
 
     // Seed from decoded `cladefs_model::corpus` tapes plus `SeedProfile::{Plain, Zombies}`.
     let mut seeds: Vec<Vec<Op>> = Vec::new();
