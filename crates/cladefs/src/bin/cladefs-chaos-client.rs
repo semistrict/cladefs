@@ -68,7 +68,7 @@ mod linux_main {
     const BLOCK_SIZE: usize = 4096;
     const EXTENT_MAGIC: &[u8; 8] = b"CLCHAO01";
     const FDISK_PAGE_MAGIC: u64 = 0x434C_4348_414F_5331; // "CLCHAOS1"
-    const MAX_JSON_LINE_BYTES: usize = 256 * 1024;
+    const MAX_JSON_LINE_BYTES: usize = 4 * 1024 * 1024;
     const DEFAULT_CELL_CAPACITY: u64 = 8 * 1024 * 1024;
     const DEFAULT_FDISK_CAPACITY: u64 = 256 * 1024;
     const MAX_FDISK_CAPACITY: u64 = 4 * 1024 * 1024;
@@ -1028,6 +1028,10 @@ mod linux_main {
             "MakeVersion" => op_make_version(state, req).await,
             "CommitExtents" => op_commit_extents(state, req).await,
             "VerifyExtents" => op_verify_extents(state, req).await,
+            "ModelAllocSeq" => op_model_alloc_seq(state, req).await,
+            "ModelWriteCommit" => op_model_write_commit(state, req).await,
+            "ModelFreeCommit" => op_model_free_commit(state, req).await,
+            "ModelReadExtents" => op_model_read_extents(state, req).await,
             "UploadCell" => op_upload_cell(state, req).await,
             "SyncCell" => op_sync_cell(state, req).await,
             "StatCell" => op_stat_cell(state, req).await,
@@ -1146,9 +1150,9 @@ mod linux_main {
             cell,
             kind: parse_cell_kind(kind_str),
             fsync,
-            upload_interval_ms: None,
+            upload_interval_ms: req_opt_u64(req, "upload_interval_ms"),
             ephemeral,
-            force_drop_wal: false,
+            force_drop_wal: req_bool(req, "force_drop_wal", false),
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.create_cell(grpc_req)).await {
             Ok(Ok(resp)) => {
@@ -1629,6 +1633,345 @@ mod linux_main {
             "used": info.used,
             "uploaded": uploaded,
         })
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn decode_hex(raw: &str) -> Result<Vec<u8>> {
+        ensure!(raw.len().is_multiple_of(2), "odd hex length {}", raw.len());
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let bytes = raw.as_bytes();
+        let nibble = |b: u8| -> Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => bail!("invalid hex byte {b}"),
+            }
+        };
+        for pair in bytes.chunks_exact(2) {
+            out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+        }
+        Ok(out)
+    }
+
+    async fn op_model_alloc_seq(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        if cell == 0 {
+            return transient_reply("ModelAllocSeq requires non-zero cell");
+        }
+        let keep_open = req_bool(req, "keep_open", true);
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+        let client = match state.get_or_open_cell(tenant, cell, keep_open).await {
+            Ok(c) => c,
+            Err(v) => return v,
+        };
+        let reply = match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.info_async()).await {
+            Ok(Ok(info)) => json!({
+                "ok": true,
+                "next_seq": info.next_sequence.max(info.sequence_floor),
+                "capacity": info.capacity,
+            }),
+            Ok(Err(errno)) => {
+                state.evict_if_lost(key, &client).await;
+                classify_errno("ModelAllocSeq.info", errno)
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.evict_if_lost(key, &client).await;
+                transient_reply("ModelAllocSeq.info timeout")
+            }
+        };
+        if !keep_open {
+            drop(client);
+        }
+        reply
+    }
+
+    async fn op_model_write_commit(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        if cell == 0 {
+            return transient_reply("ModelWriteCommit requires non-zero cell");
+        }
+        let keep_open = req_bool(req, "keep_open", true);
+        let Some(writes) = req.get("writes").and_then(Value::as_array) else {
+            return transient_reply("ModelWriteCommit requires writes array");
+        };
+        let mut decoded = Vec::with_capacity(writes.len());
+        for entry in writes {
+            let seq = req_u64(entry, "seq", 0);
+            let uploaded = req_bool(entry, "uploaded", false);
+            let Some(hex_str) = req_str(entry, "data_hex") else {
+                return transient_reply("ModelWriteCommit entry missing data_hex");
+            };
+            let data = match decode_hex(hex_str) {
+                Ok(d) => d,
+                Err(e) => return transient_reply(format!("ModelWriteCommit hex: {e:#}")),
+            };
+            decoded.push((seq, data, uploaded));
+        }
+
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+        let client = match state.get_or_open_cell(tenant, cell, keep_open).await {
+            Ok(c) => c,
+            Err(v) => return v,
+        };
+
+        let mut told = Vec::new();
+        let mut asked = Vec::new();
+        for (seq, payload, uploaded) in decoded {
+            asked.push(seq);
+            let write_res = tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                client.write_with_barriers_async(
+                    ExtentId { cell: client.cell(), sequence: seq },
+                    0,
+                    &[VolatileSlice::from(payload.as_slice())],
+                    WriteBarriers::default(),
+                ),
+            )
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(errno)) => {
+                    state.evict_if_lost(key, &client).await;
+                    let mut reply = classify_errno("ModelWriteCommit.write", errno);
+                    reply["told"] = json!(told);
+                    reply["asked"] = json!(asked);
+                    reply["at_commit"] = json!(false);
+                    reply["raw_errno"] = json!(errno.raw());
+                    return reply;
+                }
+                // Timed out: answered as a transient failure, preserving partial progress.
+                Err(_) => {
+                    state.evict_if_lost(key, &client).await;
+                    return json!({
+                        "ok": false,
+                        "fatal": false,
+                        "errno": "ETIMEDOUT",
+                        "raw_errno": Errno::ETIMEDOUT.raw(),
+                        "at_commit": false,
+                        "told": told,
+                        "asked": asked,
+                        "error": "ModelWriteCommit.write timeout",
+                    });
+                }
+            }
+            let commit_mode = if uploaded { Commit::Uploaded } else { Commit::Ordered };
+            let commit_res =
+                tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.commit_async(None, commit_mode))
+                    .await;
+            match commit_res {
+                Ok(Ok(())) => {
+                    asked.pop();
+                    told.push(json!({ "seq": seq, "uploaded": uploaded }));
+                }
+                Ok(Err(errno)) => {
+                    state.evict_if_lost(key, &client).await;
+                    let mut reply = classify_errno("ModelWriteCommit.commit", errno);
+                    reply["told"] = json!(told);
+                    reply["asked"] = json!(asked);
+                    reply["at_commit"] = json!(true);
+                    reply["raw_errno"] = json!(errno.raw());
+                    return reply;
+                }
+                // Timed out: commit outcome is ambiguous; return asked so model marks unsure.
+                Err(_) => {
+                    state.evict_if_lost(key, &client).await;
+                    return json!({
+                        "ok": false,
+                        "fatal": false,
+                        "errno": "ETIMEDOUT",
+                        "raw_errno": Errno::ETIMEDOUT.raw(),
+                        "at_commit": true,
+                        "told": told,
+                        "asked": asked,
+                        "error": "ModelWriteCommit.commit timeout",
+                    });
+                }
+            }
+        }
+        if !keep_open {
+            drop(client);
+        }
+        json!({ "ok": true, "told": told, "asked": asked })
+    }
+
+    async fn op_model_free_commit(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        let ext_cell = req_u64(req, "ext_cell", cell);
+        let ext_seq = req_u64(req, "ext_seq", 0);
+        let uploaded = req_bool(req, "uploaded", false);
+        let keep_open = req_bool(req, "keep_open", true);
+        if cell == 0 || ext_seq == 0 {
+            return transient_reply("ModelFreeCommit requires non-zero cell and ext_seq");
+        }
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+        let client = match state.get_or_open_cell(tenant, cell, keep_open).await {
+            Ok(c) => c,
+            Err(v) => return v,
+        };
+        let ext = ExtentId { cell: ext_cell, sequence: ext_seq };
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.free_async(ext)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(errno)) => {
+                state.evict_if_lost(key, &client).await;
+                let mut reply = classify_errno("ModelFreeCommit.free", errno);
+                reply["at_commit"] = json!(false);
+                reply["raw_errno"] = json!(errno.raw());
+                return reply;
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.evict_if_lost(key, &client).await;
+                return json!({
+                    "ok": false,
+                    "fatal": false,
+                    "errno": "ETIMEDOUT",
+                    "raw_errno": Errno::ETIMEDOUT.raw(),
+                    "at_commit": false,
+                    "error": "ModelFreeCommit.free timeout",
+                });
+            }
+        }
+        let commit_mode = if uploaded { Commit::Uploaded } else { Commit::Ordered };
+        let reply =
+            match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.commit_async(None, commit_mode))
+                .await
+            {
+                Ok(Ok(())) => json!({ "ok": true, "uploaded": uploaded }),
+                Ok(Err(errno)) => {
+                    state.evict_if_lost(key, &client).await;
+                    let mut reply = classify_errno("ModelFreeCommit.commit", errno);
+                    reply["at_commit"] = json!(true);
+                    reply["raw_errno"] = json!(errno.raw());
+                    reply
+                }
+                // Timed out: commit outcome is ambiguous; driver marks extent unsure.
+                Err(_) => {
+                    state.evict_if_lost(key, &client).await;
+                    json!({
+                        "ok": false,
+                        "fatal": false,
+                        "errno": "ETIMEDOUT",
+                        "raw_errno": Errno::ETIMEDOUT.raw(),
+                        "at_commit": true,
+                        "error": "ModelFreeCommit.commit timeout",
+                    })
+                }
+            };
+        if !keep_open {
+            drop(client);
+        }
+        reply
+    }
+
+    async fn op_model_read_extents(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        if cell == 0 {
+            return transient_reply("ModelReadExtents requires non-zero cell");
+        }
+        let keep_open = req_bool(req, "keep_open", true);
+        let force_reopen = req_bool(req, "force_reopen", false);
+        let Some(extents) = req.get("extents").and_then(Value::as_array) else {
+            return transient_reply("ModelReadExtents requires extents array");
+        };
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+        let client = if force_reopen {
+            match reopen_cell_fresh(state, key, None, keep_open, "ModelReadExtents").await {
+                Ok(c) => c,
+                Err(v) => return v,
+            }
+        } else {
+            match state.get_or_open_cell(tenant, cell, keep_open).await {
+                Ok(c) => c,
+                Err(v) => return v,
+            }
+        };
+
+        let mut results = Vec::with_capacity(extents.len());
+        for entry in extents {
+            let ext_cell = req_u64(entry, "cell", cell);
+            let ext_seq = req_u64(entry, "seq", 0);
+            let len = usize::try_from(req_u64(entry, "len", 4096)).unwrap_or(4096);
+            let mut buf = vec![0u8; len];
+            let read_res = {
+                let mut slices = [VolatileSliceMut::from(buf.as_mut_slice())];
+                tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    client.read_async(
+                        ExtentId { cell: ext_cell, sequence: ext_seq },
+                        0,
+                        &mut slices,
+                    ),
+                )
+                .await
+            };
+            match read_res {
+                Ok(Ok(())) => {
+                    results.push(json!({
+                        "cell": ext_cell,
+                        "seq": ext_seq,
+                        "status": "ok",
+                        "data_hex": encode_hex(&buf),
+                    }));
+                }
+                Ok(Err(Errno::ENOENT)) => {
+                    results.push(json!({
+                        "cell": ext_cell,
+                        "seq": ext_seq,
+                        "status": "enoent",
+                        "errno": "ENOENT",
+                        "raw_errno": Errno::ENOENT.raw(),
+                    }));
+                }
+                Ok(Err(errno)) => {
+                    state.evict_if_lost(key, &client).await;
+                    results.push(json!({
+                        "cell": ext_cell,
+                        "seq": ext_seq,
+                        "status": "err",
+                        "errno": errno.name().unwrap_or("UNKNOWN"),
+                        "raw_errno": errno.raw(),
+                    }));
+                }
+                // Timed out: report ETIMEDOUT to the independent driver oracle.
+                Err(_) => {
+                    state.evict_if_lost(key, &client).await;
+                    results.push(json!({
+                        "cell": ext_cell,
+                        "seq": ext_seq,
+                        "status": "err",
+                        "errno": "ETIMEDOUT",
+                        "raw_errno": Errno::ETIMEDOUT.raw(),
+                    }));
+                }
+            }
+        }
+        if !keep_open {
+            drop(client);
+        }
+        json!({ "ok": true, "results": results })
     }
 
     async fn read_info_and_manifest(

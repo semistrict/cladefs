@@ -653,11 +653,16 @@ mod falsim_cov_impl {
     const STATE_SLOTS: usize = super::state_slot::STATE_SLOTS;
     const STATE_ACTIVE_OFFSET: usize = 128;
     const STATE_SLOTS_OFFSET: usize = 160;
+    const MAX_POINT_PROBES: usize = 16;
+    const POINT_PROBES_COUNT: usize = 416;
+    const POINT_PROBES_OFFSET: usize = 424;
     const MODULES_OFFSET: usize = 0x800;
 
     const _: () = assert!(STATE_ACTIVE_OFFSET + STATE_SLOTS <= STATE_SLOTS_OFFSET);
     const _: () = assert!(STATE_SLOTS_OFFSET.is_multiple_of(8));
-    const _: () = assert!(STATE_SLOTS_OFFSET + STATE_SLOTS * 8 <= MODULES_OFFSET);
+    const _: () = assert!(STATE_SLOTS_OFFSET + STATE_SLOTS * 8 <= POINT_PROBES_COUNT);
+    const _: () = assert!(POINT_PROBES_OFFSET.is_multiple_of(8));
+    const _: () = assert!(POINT_PROBES_OFFSET + MAX_POINT_PROBES * 8 <= MODULES_OFFSET);
     const MODULE_SIZE: usize = 32;
     const MODULES: usize = 64;
     const MOD_OFFSET: usize = 8;
@@ -911,11 +916,38 @@ mod falsim_cov_impl {
         r.u8(STATE_ACTIVE_OFFSET + slot).store(0, Ordering::Release);
     }
 
+    fn sdk_device() -> Option<&'static File> {
+        // One process-wide `/dev/falsim` handle per guest OS process (built only under falsim_cov).
+        static DEVICE: OnceLock<Option<File>> = OnceLock::new();
+        DEVICE.get_or_init(|| open_first(OpenOptions::new().append(true), SDK_DEVICES)).as_ref()
+    }
+
+    fn point() {
+        if let Some(mut f) = sdk_device() {
+            // Best-effort zero-byte synchronous schedule-point exit when running inside Falsim.
+            let _ = f.write(&[]);
+        }
+    }
+
+    fn maybe_probe_point(r: Region, hash: u64) {
+        let count = r.u32(POINT_PROBES_COUNT).load(Ordering::Relaxed) as usize;
+        if count == 0 {
+            return;
+        }
+        for i in 0..count.min(MAX_POINT_PROBES) {
+            if r.u64(POINT_PROBES_OFFSET + i * 8).load(Ordering::Relaxed) == hash {
+                point();
+                return;
+            }
+        }
+    }
+
     pub fn probe(name: &str) {
         let Some(r) = region() else {
             return;
         };
         let hash = hash_bytes(name.as_bytes());
+        maybe_probe_point(r, hash);
         let Some(e) = find(r, hash, name, KIND_PROBE) else {
             return;
         };

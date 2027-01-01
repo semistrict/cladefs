@@ -327,6 +327,8 @@ pub async fn count_by(
     if !rules().head_swap {
         return Ok(());
     }
+    #[cfg(feature = "full")]
+    crate::buggify::probe("bucket_head_count_check");
     let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
         return Err(Error::Fenced);
     };
