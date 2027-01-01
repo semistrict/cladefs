@@ -1269,6 +1269,9 @@ struct Open<F> {
     /// attempted to write a framing tail past the extent's end, to be zeroed before any sparse
     /// extension reads through it (board 15015, review 250).
     dirty_tail: Option<(u64, u64)>,
+    /// Whether an in-place seal of its raw file was aborted, as `dirty_tail` says, and zeroed since
+    /// or not: it is never framed in place again ([`Uncommitted::framed_in_place`]).
+    framed_in_place: bool,
     /// Disjoint, coalesced `[start..end)` ranges in a `Packing::Own` raw file guaranteed to hold
     /// valid encrypted ciphertext on disk (board 15198).
     initialized: BTreeMap<u64, u64>,
@@ -1412,6 +1415,7 @@ impl<F> Uncommitted<F> {
                 opening,
                 overwritten: 0,
                 dirty_tail: None,
+                framed_in_place: false,
                 initialized: BTreeMap::new(),
                 written: BTreeMap::new(),
                 in_flight: Vec::new(),
@@ -1427,6 +1431,7 @@ impl<F> Uncommitted<F> {
     /// in `extent`'s raw file (board 15015, review 250).
     pub fn mark_tail_dirty(&mut self, extent: ExtentId, offset: u64, len: u64) {
         if let Some(open) = self.open.get_mut(&extent) {
+            open.framed_in_place = true;
             open.dirty_tail = Some(match open.dirty_tail {
                 Some((start, prev_len)) => {
                     let new_start = start.min(offset);
@@ -1656,6 +1661,14 @@ impl<F> Uncommitted<F> {
     /// Returns any dirty tail range `(offset, len)` recorded on `extent`'s open raw file.
     pub fn dirty_tail(&self, extent: ExtentId) -> Option<(u64, u64)> {
         self.open.get(&extent).and_then(|open| open.dirty_tail)
+    }
+
+    /// Whether an in-place seal of `extent`'s raw file was aborted. Framed in place again, its
+    /// guest having written past the first framing's end, it would be the same file under the same
+    /// name: a power loss that keeps none of what was written since in a Peer WAL cell leaves it
+    /// whole, as the first framed it, under the record of the second.
+    pub fn framed_in_place(&self, extent: ExtentId) -> bool {
+        self.open.get(&extent).is_some_and(|open| open.framed_in_place)
     }
 
     /// Clears `extent`'s dirty tail marker once zeroed.

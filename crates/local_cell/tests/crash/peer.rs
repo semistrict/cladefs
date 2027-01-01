@@ -10,9 +10,9 @@
 
 use super::rounds::{BLOCK, CELL, Kept, Model, OPTIONS, contents, random_blocks};
 use extent_device::ExtentId;
-use local_cell::{Dir as _, LocalCell, MemDir};
-use rand::SeedableRng as _;
+use local_cell::{Dir as _, File as _, LocalCell, MemDir};
 use rand::rngs::StdRng;
+use rand::{RngExt as _, SeedableRng as _};
 
 /// The bytes of an extent stored on its own, and of the most one stored in a segment takes.
 const OWN: usize = OPTIONS.large_extent as usize;
@@ -164,6 +164,20 @@ pub async fn an_opening_cut_short_leaves_a_prefix(kept: Kept, refused: Refused) 
     }
 }
 
+/// `cell` in `dir`, with two extents it writes, each stored on its own, `data` what they hold, whose
+/// commit a disk full of the first's file refuses; and the first, the second freed.
+async fn refused(cell: &LocalCell<MemDir>, dir: &MemDir, data: [&[u8]; 2]) -> ExtentId {
+    let extents: Vec<_> = next_extents(cell).take(2).collect();
+    for (&extent, data) in extents.iter().zip(data) {
+        cell.write(extent, 0, data).await.unwrap();
+    }
+    dir.disk().take_at_most(Some(BLOCK as u64));
+    cell.commit(None).await.unwrap_err();
+    dir.disk().take_at_most(None);
+    cell.free(extents[1]).unwrap();
+    extents[0]
+}
+
 /// A full disk refuses a commit the file of the second of two extents stored on their own, the
 /// first's made; then, the second freed and a block of the first written, `at` bytes into it, the
 /// commit is made again, the file's name the same, and the host loses power. A power loss keeps both
@@ -173,20 +187,44 @@ pub async fn a_commit_made_again_leaves_a_prefix(kept: Kept, at: usize) {
     let dir = MemDir::serial();
     let cell = kept.made(dir.clone());
     let mut held = vec![contents(&cell)];
-    let extents: Vec<_> = next_extents(&cell).take(2).collect();
-    for &extent in &extents {
-        cell.write(extent, 0, &[0x51; OWN]).await.unwrap();
-    }
-    dir.disk().take_at_most(Some(BLOCK as u64));
-    cell.commit(None).await.unwrap_err();
-    dir.disk().take_at_most(None);
-    cell.free(extents[1]).unwrap();
-    cell.write(extents[0], at as u64, &[0x52; BLOCK]).await.unwrap();
+    let extent = refused(&cell, &dir, [&[0x51; OWN]; 2]).await;
+    cell.write(extent, at as u64, &[0x52; BLOCK]).await.unwrap();
     cell.commit(None).await.unwrap();
     held.push(contents(&cell));
     let least = if kept == Kept::PeerWal { 0 } else { 1 };
     for loss in 0..1024 {
         let at = format!("{kept:?}, written at {at}, loss {loss}");
         drop(reopened(kept, dir.crash(loss), &held, least, &at));
+    }
+}
+
+/// As [`a_commit_made_again_leaves_a_prefix`] says, of extents that don't compress, whose files are
+/// their raw files, framed in place: the first's, framed, is written to past its end, then made
+/// again. The disk has written back all but that by the time the host loses power: the raw file as
+/// the first commit framed it, and the second's record.
+pub async fn a_longer_commit_made_again_leaves_a_prefix(kept: Kept) {
+    let dir = MemDir::serial();
+    let cell = kept.made(dir.clone());
+    let mut held = vec![contents(&cell)];
+    let mut rng = StdRng::seed_from_u64(1);
+    let mut random = |len| (0..len).map(|_| rng.random()).collect::<Vec<u8>>();
+    let extent = refused(&cell, &dir, [&random(OWN), &random(OWN)]).await;
+    written_back(&dir, |path| path.starts_with("open-extents/"));
+    cell.write(extent, OWN as u64, &random(BLOCK)).await.unwrap();
+    cell.commit(None).await.unwrap();
+    held.push(contents(&cell));
+    written_back(&dir, |path| !path.contains("extents/"));
+    let least = if kept == Kept::PeerWal { 0 } else { 1 };
+    drop(reopened(kept, dir.synced(), &held, least, &format!("{kept:?}, longer")));
+}
+
+/// The disk `dir` is on writes back its files at the paths `which` says, and every directory's
+/// entries.
+fn written_back(dir: &MemDir, which: impl Fn(&str) -> bool) {
+    for (path, _) in dir.files() {
+        if which(&path) {
+            dir.open(&path, false).unwrap().sync().unwrap();
+        }
+        dir.sync_dir(path.rsplit_once('/').map_or("", |(parent, _)| parent)).unwrap();
     }
 }

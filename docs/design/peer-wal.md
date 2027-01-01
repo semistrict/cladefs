@@ -151,6 +151,7 @@ An opening takes nothing it finds for durable because something written after it
 - An extent of a commit that was lost leaves its number to another.
   An opening makes the old file's removal durable before it gives the number out, or a power loss could bring the old file back for the new commit's record (`Segments::open`).
   So does a commit that follows a failed one, whose extents' files its failure removed (`LocalCell::make_own`).
+  It frames no raw file in place that the failed one did, or the file would be the old one still (`Uncommitted::framed_in_place`).
 
 **A host whose own log is whole needs no `B1`** (`skip_peer_only_if_whole`).
 A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.

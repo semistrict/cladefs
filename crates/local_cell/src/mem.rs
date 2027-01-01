@@ -31,6 +31,7 @@ use crate::dir::{Dir, DirFile, File};
 use crate::pages::{Options, PageCache};
 use crate::sync::{Mutex, thread};
 use bucket_cell::host_disk::{self, HostDisk, Sample};
+use host_fs::mem::Fs;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,7 @@ pub struct MemDiskFile {
 #[derive(Clone, Default)]
 struct State {
     /// Its files and directories, and what a crash would leave of them.
-    fs: host_fs::mem::Fs,
+    fs: Fs,
     /// cladefs: the bytes written to each file since the last write-back of any of its range, or
     /// sync, by its inode.
     unwritten: HashMap<u64, u64>,
@@ -307,8 +308,18 @@ impl MemDisk {
     }
 
     fn crash_with(&self, seed: u64, corrupting: bool) -> MemDisk {
+        self.left(|fs| fs.crashed(seed, corrupting))
+    }
+
+    /// The directory as a crash would leave it that kept nothing but what was durable.
+    pub fn synced(&self) -> MemDisk {
+        self.left(Fs::synced)
+    }
+
+    /// The directory as a crash would leave it, `crash` its file system's.
+    fn left(&self, crash: impl FnOnce(&Fs) -> Fs) -> MemDisk {
         let state = self.state.lock().unwrap();
-        let fs = state.fs.crashed(seed, corrupting);
+        let fs = crash(&state.fs);
         MemDisk::over(State { fs, capacity: state.capacity, ..State::default() }, self.serial)
     }
 }
@@ -420,6 +431,12 @@ impl MemDir {
     /// dirty lost, as a process's memory is; its footprint counted anew, as listed.
     pub fn crash(&self, seed: u64) -> MemDir {
         Self::on(self.disk().crash(seed), page_cache())
+    }
+
+    /// The directory as a crash would leave it that kept nothing but what was durable
+    /// ([`MemDisk::synced`]).
+    pub fn synced(&self) -> MemDir {
+        Self::on(self.disk().synced(), page_cache())
     }
 
     /// cladefs: the directory as a crash would leave it, as [`MemDir::crash`] says, what it kept

@@ -27,8 +27,8 @@ use kept::{
 };
 use local_cell::MemDir;
 use peer::{
-    Refused, a_commit_made_again_leaves_a_prefix, a_power_loss_leaves_a_prefix,
-    an_opening_cut_short_leaves_a_prefix,
+    Refused, a_commit_made_again_leaves_a_prefix, a_longer_commit_made_again_leaves_a_prefix,
+    a_power_loss_leaves_a_prefix, an_opening_cut_short_leaves_a_prefix,
 };
 use rounds::{
     FAILING, First, Kept, OPTIONS, ROUNDS, recovering, recovering_after, same, twice, versioning,
@@ -117,6 +117,9 @@ async fn a_commit_made_again_on_a_full_disk_leaves_a_prefix() {
     let end = OPTIONS.large_extent as usize;
     for (kept, at) in [(Kept::PeerWal, 0), (Kept::PeerWal, end), (Kept::Persistent, 0)] {
         a_commit_made_again_leaves_a_prefix(kept, at).await;
+    }
+    for kept in [Kept::PeerWal, Kept::Persistent] {
+        a_longer_commit_made_again_leaves_a_prefix(kept).await;
     }
 }
 

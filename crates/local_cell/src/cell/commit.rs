@@ -958,7 +958,9 @@ impl<D: Dir> LocalCell<D> {
                     write_encrypted_zeros(&raw, gap_start, gap_end)?;
                     state.uncommitted.mark_own_initialized(extent, gap_start, gap_end);
                 }
-                let (copied, item) = self.seal_own(extent, opening, raw, entry.len)?;
+                let may_frame_in_place = !state.uncommitted.framed_in_place(extent);
+                let (copied, item) =
+                    self.seal_own((extent, opening), raw, entry.len, may_frame_in_place)?;
                 staged.own.push(item);
                 return Ok(copied);
             }
@@ -1045,20 +1047,21 @@ impl<D: Dir> LocalCell<D> {
     /// and hard-link deferred until phase 2 of `seal_open` so an aborted batch never leaves a
     /// framing tail inside a writable extent (review 250 #1337/#1338); or else in a file of its
     /// own, as [`LocalCell::write_own_framed`] frames one, the parts before the first that
-    /// compresses copied there. A large extent's data was written twice, in its raw file, which
-    /// the host's disk wrote back as its guest wrote it, and in the framed file: as much again as
-    /// its guest wrote, its framings and the disk's other writers waiting behind it (TASK-310). In
-    /// place, its bytes don't change, which a read of the raw file in progress reads. Returns the
-    /// bytes it copied (none in place) and the staged seal. cladefs: an encrypted cell's in place
-    /// too, its raw file's XTS sectors the object's parts, each tagged as it is read, stored, then
-    /// decrypted to be packed (TASK-411.23); its parts before the first that compresses are not
-    /// its copy's, encrypted with AES-GCM: framed anew, whole, in a copy then.
+    /// compresses copied there; never in place unless it `may_frame_in_place`. A large extent's
+    /// data was written twice, in its raw file, which the host's disk wrote back as its guest wrote
+    /// it, and in the framed file: as much again as its guest wrote, its framings and the disk's
+    /// other writers waiting behind it (TASK-310). In place, its bytes don't change, which a read
+    /// of the raw file in progress reads. Returns the bytes it copied (none in place) and the
+    /// staged seal. cladefs: an encrypted cell's in place too, its raw file's XTS sectors the
+    /// object's parts, each tagged as it is read, stored, then decrypted to be packed
+    /// (TASK-411.23); its parts before the first that compresses are not its copy's, encrypted with
+    /// AES-GCM: framed anew, whole, in a copy then.
     fn seal_own(
         &self,
-        extent: ExtentId,
-        opening: u64,
+        (extent, opening): (ExtentId, u64),
         raw: Arc<RawFile<D::File>>,
         len: u64,
+        may_frame_in_place: bool,
     ) -> Result<(u64, StagedOwn<D::File>), Error> {
         let (raw_path, path) = (open_extent_path(extent, opening), extent_path(extent));
         let (dek, key) = self.keys.try_encrypting()?;
@@ -1068,7 +1071,8 @@ impl<D: Dir> LocalCell<D> {
         // Require the raw file to have no bytes past `len` (e.g. from an aborted in-place seal
         // trailer or a dropped extending write); otherwise seal by copy so the framed trailer sits
         // at exact EOF (review 255 #1385).
-        let in_place = len.is_multiple_of(SECTOR) && raw.file().size()? <= len;
+        let in_place =
+            may_frame_in_place && len.is_multiple_of(SECTOR) && raw.file().size()? <= len;
         let mut raw_parts = Vec::new();
         let mut data = Aligned::new(len.min(OWN_CHUNK) as usize);
         // The framed file, once a part compresses.

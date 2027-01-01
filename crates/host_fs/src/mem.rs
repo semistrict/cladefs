@@ -665,7 +665,18 @@ impl Fs {
     /// The file system as a crash leaves it, as `seed` draws it (the module's docs): what was
     /// written since its file's last sync also garbage, or torn, if `corrupting`.
     pub fn crashed(&self, seed: u64, corrupting: bool) -> Fs {
-        let mut rng = Rng(seed);
+        self.left(Some((Rng(seed), corrupting)))
+    }
+
+    /// The file system as a crash leaves it that kept nothing of what changed since its file's or
+    /// its directory's last sync: one of those [`Fs::crashed`] draws, which few seeds do.
+    pub fn synced(&self) -> Fs {
+        self.left(None)
+    }
+
+    /// The file system as a crash leaves it: what was synced, and of what changed since what
+    /// `drawn` draws, a generator, garbage or torn too if it says so; or nothing, if `None`.
+    fn left(&self, mut drawn: Option<(Rng, bool)>) -> Fs {
         let mut inodes = BTreeMap::new();
         // Each directory's entries as a crash leaves them, then what they reach from the root.
         let mut entries: BTreeMap<u64, BTreeMap<OsString, u64>> = BTreeMap::new();
@@ -673,7 +684,9 @@ impl Fs {
             if let Inode::Dir(dir) = inode {
                 let mut kept = dir.durable.clone();
                 for change in &dir.changes {
-                    if rng.flip() {
+                    if let Some((rng, _)) = &mut drawn
+                        && rng.flip()
+                    {
                         change.apply(&mut kept);
                     }
                 }
@@ -703,6 +716,7 @@ impl Fs {
                 Some(Inode::File(file)) => {
                     let mut data = file.durable.clone();
                     for change in &file.changes {
+                        let Some((rng, corrupting)) = &mut drawn else { break };
                         match change {
                             FileChange::SetLen(len) => {
                                 if rng.flip() {
@@ -711,7 +725,7 @@ impl Fs {
                             }
                             FileChange::Write(at, bytes) => {
                                 let draw = &mut |n| rng.below(n);
-                                crate::crash::write(&mut data, *at, bytes, corrupting, draw);
+                                crate::crash::write(&mut data, *at, bytes, *corrupting, draw);
                             }
                         }
                     }
