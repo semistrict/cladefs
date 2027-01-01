@@ -341,6 +341,7 @@ impl Cluster {
             if let Some(express_bucket) = self.s3_express_bucket {
                 vars.push(format!("CHAOS_AUDIT_BUCKET={express_bucket}"));
             }
+            vars.push(format!("EXPLORE_IO_ERROR_PPM={}", setting("EXPLORE_IO_ERROR_PPM", 0)?));
             vars.extend(
                 [
                     "CHAOS_WORKERS=4",

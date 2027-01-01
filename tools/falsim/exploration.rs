@@ -16,11 +16,11 @@ use fixture::{Cluster, check};
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::FileTypeExt;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MASTER_KEY: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
@@ -1056,15 +1056,47 @@ const WAL_RESTARTED: &str = "which restarted with a new incarnation";
 /// is what makes [`WAL_RESTARTED`]: the one trace of it where a cell already here is opened.
 const PEER_RESTARTED: &str = "failed: backup peer incarnation mismatch (peer restarted)";
 
-/// Shell that leaves a mark of its own, printed as `WRITER mark=N`, for the daemon about to
-/// acknowledge commits, so that [`PeerWalCell::writer_is_gone`] can tell it from a later one. Not
-/// its PID, which each boot gives its daemon again; `/tmp` goes with the boot.
-fn mark_writer() -> String {
+/// A mark of its own, and the shell that leaves it for the daemon about to take commits, so that
+/// [`PeerWalCell::acker_is_gone`] can tell it from a later one. Not its PID, which each boot gives
+/// its daemon again; `/tmp` goes with the boot. `LINES` is then how long the daemon's log was.
+fn mark_daemon() -> (u64, String) {
     static MARKS: AtomicU64 = AtomicU64::new(1);
     let mark = MARKS.fetch_add(1, Ordering::Relaxed);
-    format!(
-        r#"PID=$(cat /run/cladefsd/cladefsd.pid) && [ -n "$PID" ] && kill -0 "$PID" && echo "$PID" > /tmp/peer-wal-writer.{mark} && echo "WRITER mark={mark}" || exit 3; "#
-    )
+    let shell = format!(
+        r#"PID=$(cat /run/cladefsd/cladefsd.pid) && [ -n "$PID" ] && kill -0 "$PID" && echo "$PID" > /tmp/peer-wal-daemon.{mark} && LINES=$(wc -l < /tmp/logs/cladefsd.log) && echo DAEMON_UP || exit 3; "#
+    );
+    (mark, shell)
+}
+
+/// Where guests tell the driver of each commit as it is acknowledged ([`Acks`]).
+const ACKS_ADDR: &str = "10.0.0.10:9300";
+
+/// The commits acknowledged to the guests, each with its attempt's mark, as they came: a host that
+/// crashes takes with it what the agent would have answered.
+#[derive(Clone, Default)]
+struct Acks(Arc<Mutex<Vec<(u64, u64)>>>);
+
+impl Acks {
+    fn listen() -> Result<Self> {
+        let listener = TcpListener::bind(("0.0.0.0", 9300))?;
+        let acks = Self::default();
+        let heard = acks.clone();
+        std::thread::spawn(move || {
+            for guest in listener.incoming().flatten() {
+                let heard = heard.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(guest).lines().map_while(std::io::Result::ok) {
+                        if let Some((mark, commits)) = line.split_once(' ')
+                            && let (Ok(mark), Ok(commits)) = (mark.parse(), commits.parse())
+                        {
+                            heard.0.lock().expect("no holder panics").push((mark, commits));
+                        }
+                    }
+                });
+            }
+        });
+        Ok(acks)
+    }
 }
 
 /// A cell of [`peer_wal_reachability`]'s, and what its guest was told is durable.
@@ -1072,10 +1104,14 @@ struct PeerWalCell {
     id: String,
     /// The commits acknowledged, which every readback must find.
     committed: u64,
+    acks: Acks,
+    /// The mark and the host of each attempt to write, in order.
+    attempts: Vec<(u64, Ipv4Addr)>,
     /// Those of them acknowledged from the bucket, which outlive both the writer and its peer.
     uploaded: u64,
-    /// The host of the daemon that acknowledged the last of them, and that daemon's mark.
-    writer: (Ipv4Addr, u64),
+    /// The mark and the host of the daemon that acknowledged the last of them: not of one that only
+    /// took the cell since, which may be the backup peer too.
+    acker: (u64, Ipv4Addr),
     next_token: u64,
 }
 
@@ -1090,7 +1126,7 @@ enum Readback {
 
 impl PeerWalCell {
     /// A new `Fsync::Wal` cell on `host` with one commit in the bucket.
-    fn create(hosts: &[Ipv4Addr], host: Ipv4Addr, deadline: Instant) -> Result<Self> {
+    fn create(hosts: &[Ipv4Addr], host: Ipv4Addr, acks: &Acks, deadline: Instant) -> Result<Self> {
         // The bursts of a branch whose hosts keep failing have to fit.
         const CAPACITY: u64 = 256 << 20;
         let mut last = String::new();
@@ -1110,14 +1146,16 @@ impl PeerWalCell {
                 let mut cell = Self {
                     id: id.to_owned(),
                     committed: 0,
+                    acks: acks.clone(),
+                    attempts: Vec::new(),
                     uploaded: 0,
-                    writer: (host, 0),
+                    acker: (0, host),
                     next_token: 2,
                 };
                 // A replaced host has lost the cell before its first commit: make another then.
                 for _ in 0..4 {
                     let flags = "--count 1 --blocks 1 --mode uploaded --seed 11 --tag init";
-                    last = exec_text(&cell.write(host, 8_000, "", flags, "")).to_owned();
+                    last = exec_text(&cell.write(host, 8_000, "", flags, "")?).to_owned();
                     if cell.committed > 0 {
                         cell.uploaded = cell.committed;
                         return Ok(cell);
@@ -1142,36 +1180,60 @@ impl PeerWalCell {
         before: &str,
         flags: &str,
         after: &str,
-    ) -> ExecReply {
-        let (id, mark) = (&self.id, mark_writer());
+    ) -> Result<ExecReply> {
+        let (id, (mark, marked)) = (&self.id, mark_daemon());
         let reply = agent_exec(
             host,
             timeout_ms,
             &format!(
-                "{mark}{before}CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
-                 /run/cladefsd/vms.sock {id} {flags} || exit 4; {after}"
+                "{marked}{before}CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
+                 /run/cladefsd/vms.sock {id} {flags} --ack-to {ACKS_ADDR} --ack-as {mark} || \
+                 {{ tail -n +$((LINES + 1)) /tmp/logs/cladefsd.log | grep -F {id} | tail -n 4; \
+                 exit 4; }}; {after}"
             ),
         );
-        let body = exec_text(&reply);
-        let acked = body
-            .lines()
-            .filter(|line| line.starts_with("COMMIT_ACK "))
-            .filter_map(|line| parse_kv_u64(line, "commits"))
-            .max();
-        if let Some(acked) = acked {
-            self.committed = self.committed.max(acked);
-            if let Some(mark) = writer_mark(body) {
-                self.writer = (host, mark);
+        self.attempts.push((mark, host));
+        let said = exec_text(&reply).lines().filter(|line| line.starts_with("COMMIT_ACK "));
+        let said = said.filter_map(|line| parse_kv_u64(line, "commits")).map(|acked| (mark, acked));
+        self.acks.0.lock().expect("no holder panics").extend(said);
+        self.hear()?;
+        Ok(reply)
+    }
+
+    /// Counts what was acknowledged so far. An attempt goes on from what it reads of the cell, so
+    /// its first commit comes after every one acknowledged before: one that doesn't took the number
+    /// of a commit that was lost, which a count alone would hide.
+    fn hear(&mut self) -> Result<()> {
+        let acks = self.acks.0.lock().expect("no holder panics").clone();
+        for &(mark, host) in &self.attempts {
+            let of = || acks.iter().filter(move |ack| ack.0 == mark).map(|ack| ack.1);
+            let (Some(first), Some(last)) = (of().min(), of().max()) else { continue };
+            let before = self
+                .attempts
+                .iter()
+                .take_while(|attempt| attempt.0 != mark)
+                .flat_map(|attempt| acks.iter().filter(move |ack| ack.0 == attempt.0))
+                .map(|ack| ack.1)
+                .max()
+                .unwrap_or(0);
+            if first <= before {
+                let msg = format!("cell={} commit {first} again after {before} on {host}", self.id);
+                report_fail("peer_wal_acked_commit_replaced", "DRIVER_FAIL", &msg);
+                bail!("peer_wal_acked_commit_replaced {msg}");
+            }
+            if last > self.committed {
+                self.committed = last;
+                self.acker = (mark, host);
             }
         }
-        reply
+        Ok(())
     }
 
     /// Whether the daemon that acknowledged the last commits has ended; none if its host can't say.
-    fn writer_is_gone(&self) -> Option<bool> {
-        let (host, mark) = self.writer;
+    fn acker_is_gone(&self) -> Option<bool> {
+        let (mark, host) = self.acker;
         let same = format!(
-            r#"if PID=$(cat /tmp/peer-wal-writer.{mark} 2>/dev/null) && [ "$(cat /run/cladefsd/cladefsd.pid 2>/dev/null)" = "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo SAME; else echo GONE; fi"#
+            r#"if PID=$(cat /tmp/peer-wal-daemon.{mark} 2>/dev/null) && [ "$(cat /run/cladefsd/cladefsd.pid 2>/dev/null)" = "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo SAME; else echo GONE; fi"#
         );
         match agent_exec(host, 2_000, &same) {
             ExecReply::Ok(0, body) if body.contains("GONE") => Some(true),
@@ -1190,9 +1252,10 @@ impl PeerWalCell {
     /// fails the branch: it is one that never opens again. Only a proven [`Readback::DoubleLoss`]
     /// excuses it.
     ///
-    /// Half the branches read with no faults from the start. A takeover that is broken fails until
-    /// the nemesis ends the peer too, and then looks like a double loss: only where the peer stays
-    /// up does it have no excuse.
+    /// A takeover that is broken fails until the nemesis ends the peer too, and then looks like a
+    /// double loss: only where the peer stays up does it have no excuse. So the faults stop as soon
+    /// as a daemon refuses the cell for any other reason, and in half the branches before the first
+    /// read.
     fn read_back(
         &mut self,
         hosts: &[Ipv4Addr],
@@ -1210,12 +1273,16 @@ impl PeerWalCell {
             true => Instant::now() + calm_limit,
             false => faults.until.min(Instant::now() + Duration::from_secs(12)),
         };
+        let mut stops = 0;
         loop {
             check_panics(hosts)?;
+            self.hear()?;
             if Instant::now() >= deadline {
-                if faults.calm {
+                // A branch forked off meanwhile has its faults on again, and is owed the time.
+                if stops == 4 || faults.are_over()? {
                     break;
                 }
+                stops += 1;
                 faults.stop(hosts)?;
                 deadline = Instant::now() + calm_limit;
             }
@@ -1245,39 +1312,43 @@ impl PeerWalCell {
             // Refused if the host has the cell's directory, whose log a take must not pass over.
             // `sync` then opens the cell, and answers an errno alone: why is in the daemon's log,
             // which its own attempts to upload the cell write to.
-            let (token, mark) = (self.next_token, mark_writer());
+            let (token, (_, marked)) = (self.next_token, mark_daemon());
             self.next_token += 1;
             let taken = agent_exec(
                 host,
                 18_000,
                 &format!(
-                    "{mark}cladefsctl --socket /run/cladefsd/control.sock --timeout 8 \
+                    "{marked}cladefsctl --socket /run/cladefsd/control.sock --timeout 8 \
                      take --fsync wal {} {id} {token} 2>&1 && echo TAKEN || \
                      {{ cladefsctl --socket /run/cladefsd/control.sock --timeout 8 sync {id} 2>&1; \
-                     grep -F {id} /tmp/logs/cladefsd.log | tail -n 1; }}",
+                     tail -n +$((LINES + 1)) /tmp/logs/cladefsd.log | grep -F {id} | tail -n 4; }}",
                     256u64 << 20
                 ),
             );
             let took = exec_text(&taken);
-            if took.contains("TAKEN")
-                && let Some(mark) = writer_mark(took)
-            {
-                self.writer = (host, mark);
-            } else if (took.contains(WAL_RESTARTED) || took.contains(PEER_RESTARTED))
-                && self.writer_is_gone() == Some(true)
-            {
+            let peer_restarted = took.contains(WAL_RESTARTED) || took.contains(PEER_RESTARTED);
+            if peer_restarted && self.acker_is_gone() == Some(true) {
                 eprintln!("peer_wal_reachability: cell {id} lost its writer and its peer: {took}");
                 falsim_device::probe("peer_wal_double_loss");
                 self.committed = self.uploaded;
+                self.attempts.clear();
                 return Ok(Readback::DoubleLoss);
+            }
+            let refused = matches!(taken, ExecReply::Ok(..))
+                && took.contains("DAEMON_UP")
+                && !took.contains("TAKEN");
+            if refused && !peer_restarted && stops < 4 && !faults.are_over()? {
+                stops += 1;
+                faults.stop(hosts)?;
+                deadline = Instant::now() + calm_limit;
             }
             last = format!("verify: {} take: {took}", exec_text(&verified));
             std::thread::sleep(Duration::from_millis(200));
         }
         let msg = format!(
-            "cell={id} host={host} writer={:?} gone={:?} committed={} {last}{}",
-            self.writer,
-            self.writer_is_gone(),
+            "cell={id} host={host} acker={:?} gone={:?} committed={} {last}{}",
+            self.acker,
+            self.acker_is_gone(),
             self.committed,
             self.logged(hosts)
         );
@@ -1304,7 +1375,7 @@ impl PeerWalCell {
             "id": self.id,
             "kind": "disk",
             "expected_min_commits": self.committed,
-            "owner_host": self.writer.0.to_string(),
+            "owner_host": self.acker.1.to_string(),
         })
     }
 }
@@ -1313,34 +1384,70 @@ impl PeerWalCell {
 struct Faults {
     /// When they stop for good, so that the branch ends within its own limit.
     until: Instant,
+    /// Whether this asked for them to stop. A branch that the explorer forks off has them on again,
+    /// which its memory doesn't say: [`Faults::are_over`] does.
     calm: bool,
+    /// How often each host had booted once they had stopped.
+    boots: Vec<u64>,
 }
 
 impl Faults {
-    /// Stops the nemesis and BUGGIFY, undoes what they did, and waits for every host to serve.
+    /// Each host's state, in the order of `hosts`: whether it is paused, and down, and its boots.
+    fn hosts(status: &Value) -> Result<Vec<(String, bool, bool, u64)>> {
+        let nodes = status["nodes"].as_array().context("the simulation names no nodes")?;
+        let host = |node: &Value| {
+            let name = node["name"].as_str()?.to_owned();
+            let (paused, down) = (node["paused"].as_bool()?, node["crashed"].as_bool()?);
+            Some((name, paused, down, node["boot_count"].as_u64()?))
+        };
+        let mut hosts = nodes
+            .iter()
+            .map(|node| host(node).with_context(|| format!("a node's status: {node}")))
+            .collect::<Result<Vec<_>>>()?;
+        hosts.retain(|host| host.0.starts_with("host-"));
+        hosts.sort();
+        Ok(hosts)
+    }
+
+    /// Stops the nemesis, BUGGIFY and the disks' random errors, undoes what they did, and waits for
+    /// every host to serve.
     fn stop(&mut self, hosts: &[Ipv4Addr]) -> Result<()> {
         sim::call("set-nemesis", json!({ "enabled": false }))?;
         sim::call("set-buggify", json!({ "enabled": false }))?;
         sim::call("heal", json!({}))?;
         self.calm = true;
-        for (&host, name) in hosts.iter().zip(["host-a", "host-b", "host-c"]) {
-            if let Err(err) = sim::call("resume", json!({ "node": name })) {
-                // One that is down has nothing to resume.
-                eprintln!("peer_wal_reachability: resuming {name}: {err}");
+        let status = sim::call("status", json!({}))?;
+        for (name, paused, down, _) in Self::hosts(&status)? {
+            if env_parse("EXPLORE_IO_ERROR_PPM", 0u32)? != 0 {
+                // For good: nothing here knows the rest of the configuration to put it back.
+                sim::call("set-disk-faults", json!({ "node": name, "faults": {} }))?;
             }
-            // Its agent answers from boot on, whatever its daemon does. Restarting a host that is
-            // up would crash it: only one that stays silent is down.
-            let silent_from = Instant::now();
-            while agent_health(host).is_err() {
-                if silent_from.elapsed() >= Duration::from_secs(3) {
-                    sim::call("restart", json!({ "node": name }))?;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            // Only one that is down: restarting another would crash it, and lose what a backup peer
+            // alone holds.
+            if down {
+                sim::call("restart", json!({ "node": name }))?;
+            } else if paused {
+                sim::call("resume", json!({ "node": name }))?;
             }
+        }
+        for &host in hosts {
             wait_host_ready(host, 200)?;
         }
+        let status = sim::call("status", json!({}))?;
+        self.boots = Self::hosts(&status)?.into_iter().map(|host| host.3).collect();
         Ok(())
+    }
+
+    /// Whether they have been off ever since [`Faults::stop`]: nothing injects any, and no host
+    /// booted again.
+    fn are_over(&self) -> Result<bool> {
+        let status = sim::call("status", json!({}))?;
+        let on = |what: &str| status[what].as_bool().with_context(|| format!("no {what}"));
+        let boots = Self::hosts(&status)?.into_iter().map(|host| host.3);
+        Ok(self.calm
+            && !on("nemesis_enabled")?
+            && !on("buggify_enabled")?
+            && boots.eq(self.boots.iter().copied()))
     }
 
     /// Lets faults on again for the next phase, if it is not too late.
@@ -1364,12 +1471,6 @@ fn exec_text(reply: &ExecReply) -> &str {
     }
 }
 
-fn writer_mark(body: &str) -> Option<u64> {
-    body.lines()
-        .find(|line| line.starts_with("WRITER "))
-        .and_then(|line| parse_kv_u64(line, "mark"))
-}
-
 /// Requires the two Peer WAL goals that no other suite's workload reaches:
 /// 1. `peer_wal.recovery_with_own_extents`: a 4 MiB own extent is acknowledged by the backup peer,
 ///    the writer is killed and its disk wiped, and the peer's host takes the cell over.
@@ -1377,7 +1478,8 @@ fn writer_mark(body: &str) -> Option<u64> {
 ///    daemon built for Falsim alone can be given, while earlier segments upload, so that one waits
 ///    for room and then goes to the peer.
 ///
-/// Every acknowledged commit is read back after each. The faults stop early enough for that and the
+/// Every acknowledged commit is read back after each, also one that only the guest was told of before
+/// its host crashed. The faults stop early enough for that and the
 /// audit to end within the branch's own limit, which would pass a cell that never opens for a slow
 /// branch.
 #[falsim_test::test(
@@ -1406,10 +1508,12 @@ fn peer_wal_reachability() -> Result<()> {
     let &[host_a, host_b, ..] = hosts.as_slice() else { bail!("two hosts are needed") };
     let start = Instant::now();
     let deadline = start + Duration::from_secs(110);
-    let mut faults = Faults { until: start + Duration::from_secs(60), calm: false };
+    let mut faults =
+        Faults { until: start + Duration::from_secs(60), calm: false, boots: Vec::new() };
+    let acks = Acks::listen()?;
 
     // Phase 1. Killed as soon as the commit is acknowledged, before the 1 s upload interval.
-    let mut own = PeerWalCell::create(&hosts, host_a, deadline)?;
+    let mut own = PeerWalCell::create(&hosts, host_a, &acks, deadline)?;
     // The supervisor wipes the disk only of the daemon named, killed by this signal, and leaves a
     // receipt that it did.
     let crash = r#"echo "$PID" > /tmp/pod-wipe-on-crash; kill -9 "$PID" || { rm -f /tmp/pod-wipe-on-crash; exit 5; }; i=0; while [ ! -e "/tmp/cladefsd-exit.$PID" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done; read -r RC WIPED < "/tmp/cladefsd-exit.$PID" || exit 6; echo "CRASHED rc=$RC wiped=$WIPED""#;
@@ -1423,7 +1527,7 @@ fn peer_wal_reachability() -> Result<()> {
             "",
             "--count 1 --blocks 1024 --mode ordered --seed 42 --tag own_ext",
             crash,
-        );
+        )?;
         match &reply {
             ExecReply::Ok(0, body) => {
                 ensure!(body.contains("CRASHED rc=137 wiped=1"), "the writer wasn't wiped: {body}");
@@ -1443,18 +1547,25 @@ fn peer_wal_reachability() -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     let tag = (own.committed > own.uploaded).then_some("own_ext");
-    if own.read_back(&hosts, host_b, tag, &mut faults)? == Readback::Verified && crashed {
+    // The writer is gone: an extent that the bucket lacks now can only come from the peer.
+    let bucket_lacks_it = cluster_audit::cell_keys(
+        cluster_audit::DEFAULT_S3_URL,
+        cluster_audit::DEFAULT_BUCKET,
+        &own.id,
+    )?
+    .iter()
+    .all(|key| !key.contains("/ext/"));
+    let read = own.read_back(&hosts, host_b, tag, &mut faults)?;
+    if read == Readback::Verified && crashed && tag.is_some() && bucket_lacks_it {
         falsim_device::probe("peer_wal_own_extent_verified");
     }
-
-    faults.resume()?;
 
     // Phase 2, with the replacement pod on `host_a` for a backup peer.
     while let Err(err) = wait_host_ready(host_a, 20) {
         check_panics(&hosts)?;
         ensure!(Instant::now() < deadline, "host-a never came back: {err}");
     }
-    let mut room = PeerWalCell::create(&hosts, host_b, deadline)?;
+    let mut room = PeerWalCell::create(&hosts, host_b, &acks, deadline)?;
     let id = room.id.clone();
     // Closes segments under the burst, so that their uploads make room on the peer. They may fail
     // as any upload may: the coverage check is what requires that room was made.
@@ -1462,44 +1573,41 @@ fn peer_wal_reachability() -> Result<()> {
         "(for _ in 1 2; do sleep 0.1; cladefsctl --socket /run/cladefsd/control.sock --timeout 10 \
          sync {id}; done) >/dev/null 2>&1 & "
     );
-    let (mut bursts, mut attempt) = (0, 0u64);
+    let (mut bursts, mut attempt, mut stopped) = (0, 0u64, None);
     while bursts < 2 {
+        faults.resume()?;
         attempt += 1;
         let flags = format!(
             "--count 8 --blocks 384 --mode ordered --seed {} --tag room{attempt} --delay-ms 15",
             100 + attempt
         );
-        let reply = room.write(host_b, 15_000, &syncs, &flags, "");
-        let complete =
-            matches!(&reply, ExecReply::Ok(0, body) if body.contains("EXTENT_WRITE_OK"));
+        let reply = room.write(host_b, 15_000, &syncs, &flags, "")?;
+        let said = exec_text(&reply);
+        let complete = matches!(reply, ExecReply::Ok(0, _)) && said.contains("EXTENT_WRITE_OK");
         // A crash, a pause or an injected I/O error may end a burst, but not every one.
-        let refused = exec_text(&reply).contains("WRITE_ERR");
-        if refused && faults.calm {
-            let msg = format!("{}{}", exec_text(&reply), room.logged(&hosts));
+        let refused = said.contains("WRITE_ERR");
+        if refused && faults.are_over()? {
+            let msg = format!("{said}{}", room.logged(&hosts));
             report_fail("peer_wal_commit_refused_without_faults", "DRIVER_FAIL", &msg);
             bail!("peer_wal_commit_refused_without_faults {msg}");
         }
-        // The next to use the cell opens it again, which mends one that an error stopped for good:
-        // say so, as nothing else would show it. A failpoint's error is meant to stop it.
-        let stopped = (refused && room.writer_is_gone() == Some(false))
-            .then(|| room.logged(&hosts))
-            .filter(|log| log.contains(&id) && !log.contains("buggify failpoint"));
+        if complete && let Some(said) = stopped.take() {
+            // Opening a cell again mends one that an error stopped for good: say so, as nothing
+            // else would show it.
+            falsim_device::probe("peer_wal_commits_resumed_after_reopening");
+            eprintln!("peer_wal_reachability: {id} took commits again once reopened: {said}");
+        }
+        // A failpoint's error is meant to stop it, and says so in what the cell's daemon logged.
+        if refused && !said.contains("buggify failpoint") && room.acker_is_gone() == Some(false) {
+            stopped = Some(said.to_owned());
+        }
         if room.read_back(&hosts, host_b, None, &mut faults)? == Readback::DoubleLoss {
             break;
         }
-        if let Some(log) = stopped {
-            falsim_device::probe("peer_wal_cell_mended_by_reopening");
-            let said = exec_text(&reply);
-            eprintln!("peer_wal_reachability: {id} took commits only once reopened: {said}{log}");
-        }
-        faults.resume()?;
-        if complete {
-            bursts += 1;
-        }
+        bursts += u32::from(complete);
         ensure!(
             bursts == 2 || Instant::now() < deadline,
-            "{bursts} of 2 bursts were acknowledged whole in {attempt} attempts: {}",
-            exec_text(&reply)
+            "{bursts} of 2 bursts were acknowledged whole in {attempt} attempts: {said}"
         );
     }
     if bursts == 2 {

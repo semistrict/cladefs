@@ -73,7 +73,7 @@ mod linux_main {
     fn usage() -> &'static str {
         "usage:\n  \
          cladefs-falsim-driver s3-init HOST:PORT BUCKET ACCESS_KEY SECRET_KEY [REGION]\n  \
-         cladefs-falsim-driver extent-write SOCK CELL --count N --blocks B --mode uploaded|ordered|mixed --seed S --tag T [--delay-ms M]\n  \
+         cladefs-falsim-driver extent-write SOCK CELL --count N --blocks B --mode uploaded|ordered|mixed --seed S --tag T [--delay-ms M] [--ack-to HOST:PORT --ack-as NAME]\n  \
          cladefs-falsim-driver extent-verify SOCK CELL [--min-commits N] [--max-commits N] [--expect-tag T] [--forbid-tag T]\n  \
          cladefs-falsim-driver extent-pressure SOCK CELL --target-commits N --blocks B --free-window W --seed S --tag T [--upload-every U] [--max-enospc R] [--retry-sleep-ms M]\n  \
          cladefs-falsim-driver extent-session SOCK CELL FIFO_PATH\n  \
@@ -344,6 +344,20 @@ mod linux_main {
         let tag = req_flag(flags, "--tag")?;
         let delay_ms: u64 = flag_val(flags, "--delay-ms")?.unwrap_or("0").parse()?;
         let upload_every: u64 = flag_val(flags, "--upload-every")?.unwrap_or("4").parse()?;
+        // The agent that runs this answers only once it ends, and a host that crashes takes what it
+        // printed with it: who must know of each commit acknowledged hears of it here at once.
+        let mut acks = match flag_val(flags, "--ack-to")? {
+            Some(addr) => {
+                let acks = std::net::TcpStream::connect_timeout(
+                    &addr.parse().with_context(|| format!("--ack-to {addr:?}"))?,
+                    Duration::from_secs(3),
+                )
+                .with_context(|| format!("connecting to {addr} to tell of commits"))?;
+                acks.set_nodelay(true)?;
+                Some((acks, req_flag(flags, "--ack-as")?))
+            }
+            None => None,
+        };
 
         let cell = CellClient::connect_cell(&sock, cell_id)
             .with_context(|| format!("connecting to cell {cell_id} on {}", sock.display()))?;
@@ -399,6 +413,9 @@ mod linux_main {
                 bail!("commit ({commit_level}) failed at seq {seq}: {err:?}");
             }
             manifest = next_manifest;
+            if let Some((acks, name)) = &mut acks {
+                writeln!(acks, "{name} {}", manifest.commits).context("telling of a commit")?;
+            }
             writeln!(
                 stdout,
                 "COMMIT_ACK commits={} seq={seq} mode={commit_level} tag={tag}",
