@@ -849,37 +849,36 @@ struct PrefixDropState {
 }
 
 /// How often each replica `(cell, writer_epoch, backup_inc)` was opened and removed. Two requests
-/// may name one replica, and only the first finds it.
+/// may name one replica, and only the first finds it. Counts need no order between hosts, so
+/// requests are not counted: a taker's may arrive before the event that opened the replica.
 #[derive(Clone, Default)]
-struct ReplicaCounts(HashMap<((u64, u64), u64, RawWalId), (usize, usize)>);
+struct ReplicaCounts {
+    cells: HashSet<(u64, u64)>,
+    replicas: HashMap<((u64, u64), u64, RawWalId), (usize, usize)>,
+}
 
 impl ReplicaCounts {
-    /// Counts need no order between hosts: a writer's own events come in order, which tells a
-    /// stream it gave up before any event named it from one it opened.
     fn note(&mut self, event: &RawPeerWalEvent) {
         let Some(cell) = event.cell else { return };
+        self.cells.insert(cell);
         match &event.kind {
             RawPeerWalEventKind::StartAttach { writer_epoch, target: peer, .. }
             | RawPeerWalEventKind::StartHandoff { writer_epoch, new_peer: peer, .. } => {
-                self.0.entry((cell, *writer_epoch, peer.incarnation)).or_default().0 += 1;
-            }
-            RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, .. } => {
-                let opened = &mut self.0.entry((cell, *writer_epoch, *backup_inc)).or_default().0;
-                *opened = (*opened).max(1);
+                self.replicas.entry((cell, *writer_epoch, peer.incarnation)).or_default().0 += 1;
             }
             RawPeerWalEventKind::DropReplica { backup_inc, writer_epoch, .. } => {
-                self.0.entry((cell, *writer_epoch, *backup_inc)).or_default().1 += 1;
+                self.replicas.entry((cell, *writer_epoch, *backup_inc)).or_default().1 += 1;
             }
             _ => {}
         }
     }
 
-    /// The model sees no cell whose history a snapshot splits, so this checks those of `prefix`.
+    /// The model sees no cell whose history a snapshot splits, so this checks those with any event
+    /// in `prefix`. A stream given up before any event names it still opened a replica.
     fn check_split_cells(&self, prefix: &Self) -> Result<()> {
-        let cells: HashSet<(u64, u64)> = prefix.0.keys().map(|(cell, ..)| *cell).collect();
-        for (replica, &(opened, removed)) in &self.0 {
+        for (replica, &(opened, removed)) in &self.replicas {
             ensure!(
-                !cells.contains(&replica.0) || removed <= opened.max(1),
+                !prefix.cells.contains(&replica.0) || removed <= opened.max(1),
                 "Peer WAL trace removes replica {replica:?} {removed} times, opened {opened} times"
             );
         }
@@ -2247,7 +2246,40 @@ mod tests {
             )
         };
         for first in [Some(701), None] {
-            let history = [send(1, 701), send(2, 702), removal(1, first), removal(2, Some(702))];
+            // A taker's request may arrive before the event that opened the replica.
+            let history = [
+                env(
+                    WRITER_PROC,
+                    1000,
+                    1,
+                    1,
+                    Some(CELL),
+                    1,
+                    RawPeerWalEventKind::Take {
+                        head_epoch: 1,
+                        head_peer: None,
+                        as_orphan_drain: false,
+                        forced_lost: false,
+                    },
+                ),
+                RawEnvelope { proc_id: 303, ..send(1, 701) },
+                env(
+                    WRITER_PROC,
+                    1000,
+                    2,
+                    2,
+                    Some(CELL),
+                    1,
+                    RawPeerWalEventKind::StartAttach {
+                        writer_epoch: 1,
+                        target: snap(1, BACKUP_INC, "10.0.0.2:7000"),
+                        base_commit: 0,
+                    },
+                ),
+                send(3, 702),
+                removal(1, first),
+                removal(2, Some(702)),
+            ];
             for split in 1..=history.len() {
                 let (before, after) = history.split_at(split);
                 let prefix = PrefixDropState::scan(before).unwrap();
