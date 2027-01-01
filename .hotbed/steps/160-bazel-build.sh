@@ -4,7 +4,7 @@
 # hotbed: every-pull
 set -euo pipefail
 if [ ! -f MODULE.bazel ]; then exit 0; fi
-git submodule update --init vendor/firecracker vendor/sashiko vendor/falsim
+git submodule update --init vendor/firecracker vendor/sashiko
 source .hotbed/build-resources.sh
 bazel_resources
 export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
