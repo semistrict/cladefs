@@ -1933,15 +1933,68 @@ pub(crate) mod tests {
     #[cfg(not(madsim))]
     #[test]
     fn aws_timeout_option_bounds_stalled_s3_request_below_default_stall() {
-        use std::net::TcpListener;
-        // Bind a local listener that accepts connections and never sends any HTTP response.
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+
+        // Bind a local listener that reads each incoming HTTP request, signals receipt to the
+        // test, stalls the first PUT and first GET without responding, and answers the retrying
+        // second GET on a fresh TCP connection.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let _accept = std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
             let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept() {
-                held.push(stream);
+            let mut gets_seen = 0u32;
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_server.load(Ordering::Acquire) {
+                    break;
+                }
+                // Bounded read so a wakeup or half-open socket never hangs server teardown.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let first_line = head.lines().next().unwrap_or_default().to_owned();
+                if first_line.starts_with("PUT ") {
+                    if req_tx.send(first_line).is_err() {
+                        break;
+                    }
+                    // Hold socket open without replying so `AWS_TIMEOUT` must abort the request.
+                    held.push(stream);
+                } else if first_line.starts_with("GET ") {
+                    gets_seen += 1;
+                    if req_tx.send(format!("GET#{gets_seen} {first_line}")).is_err() {
+                        break;
+                    }
+                    if gets_seen == 1 {
+                        // Stall the first GET so `AWS_TIMEOUT` aborts it and `object_store` opens
+                        // a fresh connection to retry.
+                        held.push(stream);
+                    } else {
+                        let resp = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Length: 9\r\n",
+                            "ETag: \"ok\"\r\n",
+                            "Connection: close\r\n",
+                            "\r\n",
+                            "recovered",
+                        );
+                        // Best-effort write in test server; client assertion checks receipt.
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
             }
+            drop(held);
         });
 
         assert!(
@@ -1964,24 +2017,61 @@ pub(crate) mod tests {
         ];
         let reached = reach("s3://cladefs/prefix", opts, &Client::DEFAULT).unwrap();
         let bucket = ObjectBucket::reached(reached);
+        let rt = runtime();
 
-        // Conditional PUT is non-idempotent so `object_store` returns on the first timeout
-        // rather than retrying 10 times; it must time out well below `Client::DEFAULT.stall` (30 s).
+        // Part 1: stalled conditional PUT reaches the server, waits for `AWS_TIMEOUT` (~250ms),
+        // and fails with transient `Error::Unavailable` well below `Client::DEFAULT.stall` (30 s).
         let began = std::time::Instant::now();
-        let res = runtime().block_on(async {
+        let res = rt.block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 bucket.put("probe", bytes::Bytes::from_static(b"hi"), PutMode::Create),
             )
             .await
         });
+        let elapsed = began.elapsed();
+        let put_req = req_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stalled server must actually receive the PUT request");
+        assert!(put_req.starts_with("PUT "), "expected PUT request, got {put_req:?}");
         let err = res
             .expect("AWS_TIMEOUT did not bound stalled S3 request within 3 s")
             .expect_err("stalled server must fail PUT");
+        assert_eq!(err, Error::Unavailable, "stalled S3 PUT must surface as Error::Unavailable");
         assert!(
-            began.elapsed() < std::time::Duration::from_secs(2),
-            "expected AWS_TIMEOUT (~250ms) to abort stalled request quickly, got {:?} ({err})",
-            began.elapsed()
+            elapsed >= std::time::Duration::from_millis(200)
+                && elapsed < std::time::Duration::from_secs(2),
+            "expected AWS_TIMEOUT (~250ms) to bound stalled PUT, got {elapsed:?}"
         );
+
+        // Part 2: stalled idempotent GET aborts after `AWS_TIMEOUT` and recovers on a fresh TCP
+        // connection via `object_store`'s retry loop.
+        let began = std::time::Instant::now();
+        let got = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), bucket.get("probe")).await
+            })
+            .expect("retrying GET did not recover within 3 s")
+            .expect("retrying GET must succeed on fresh connection after first stalled attempt");
+        let elapsed = began.elapsed();
+        assert_eq!(got.bytes.as_slice(), b"recovered");
+        let get1 = req_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("server must receive stalled first GET");
+        let get2 = req_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("server must receive retried second GET on fresh connection");
+        assert!(get1.starts_with("GET#1 "), "expected first GET, got {get1:?}");
+        assert!(get2.starts_with("GET#2 "), "expected second GET, got {get2:?}");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200)
+                && elapsed < std::time::Duration::from_secs(2),
+            "expected stalled-then-retried GET to take ~250ms + backoff, got {elapsed:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        // Wake the blocking `listener.accept()` call so the test server exits cleanly.
+        let _ = TcpStream::connect(addr);
+        server.join().unwrap();
     }
 }

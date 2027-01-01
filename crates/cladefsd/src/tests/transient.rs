@@ -1073,6 +1073,40 @@ impl Bucket {
             .filter(|key| key.contains(bucket_cell::layout::SEGMENTS))
             .collect()
     }
+
+    /// Recovers `cell` directly from the S3 server using `daemon`'s KMS and reads up to `len`
+    /// bytes of `extent`.
+    fn read_extent(
+        &self,
+        daemon: &crate::Daemon,
+        cell: cladefs_core::CellId,
+        extent: ExtentId,
+        len: u64,
+    ) -> Option<Vec<u8>> {
+        let bucket = self.server.bucket("cells");
+        let kms = cladefs_core::bucket::kms_on(&daemon.host).unwrap();
+        self._runtime.block_on(async move {
+            let head = bucket_cell::head::get(&*bucket, cell).await.unwrap()?;
+            let cell_keys = bucket_cell::keys::CellKeys::of(cell, &head, kms);
+            let ring =
+                bucket_cell::keys::ring(&*bucket, &cell_keys, cell, &head, false).await.unwrap();
+            let state = bucket_cell::recovery::recover_under(&*bucket, cell, None, &ring)
+                .await
+                .unwrap()
+                .state;
+            let location = state.extents.get(&extent)?;
+            let budget = bucket_cell::fetch::Budget::new(bucket_cell::fetch::Limits::UNBOUNDED);
+            let memory = bucket_cell::fetch::Memory::new();
+            let _hold = memory.keys().hold(ring);
+            let fetcher = bucket_cell::fetch::Fetcher::new(bucket, budget, memory, None);
+            Some(
+                fetcher
+                    .read(extent, location, 0, len, bucket_cell::fetch::Priority::Demand)
+                    .await
+                    .unwrap(),
+            )
+        })
+    }
 }
 
 /// How long a commit waits for its upload once the bucket is reached again: a connect's timeout
@@ -2004,15 +2038,49 @@ fn make_version_keep_last_tracks_cleanup_and_aborts_before_commit_on_cancel() {
     });
 }
 
+/// Copies `src` recursively to `dst` for test staging of a handover target copy directory.
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// Installs a failpoint callback that notifies `entered` and blocks until `release` is sent or
+/// dropped.
+fn pause_failpoint(name: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    fail::cfg_callback(name, move || {
+        if entered_tx.send(()).is_err() {
+            return;
+        }
+        if let Ok(rx) = release_rx.lock() {
+            // Wait until the test releases or drops the sender on teardown.
+            let _ = rx.recv();
+        }
+    })
+    .unwrap();
+    (entered_rx, release_tx)
+}
+
 /// Regression test for `k8s_rolling_churn` nightly #48 `drain_wedge`:
 /// when a draining host still holds a `CopyState::Offered` copy whose `<C>head` still names it at
 /// the offer's `swaps` (an abandoned or interrupted handover) with unuploaded local commits,
-/// `drain_daemon` must withdraw the standing offer on `<C>head`, upload its commits to the bucket,
-/// and exit cleanly instead of spinning forever in `unattended::finish`.
+/// `drain_daemon` must withdraw the standing offer on `<C>head` before clearing `OFFERED`, upload
+/// its commits to the bucket, and exit cleanly instead of spinning forever in `unattended::finish`.
 #[test]
 fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
     use crate::control::proto::{CellKind, CreateCellRequest};
     use crate::disks::CopyState;
+    use bucket_cell::head::handover::{Offer, Target, move_cell};
     use cladefs_core::cell_dir::{HandOver, OFFERED};
 
     let bucket = Bucket::host();
@@ -2038,20 +2106,24 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
     let listener = UnixListener::bind(&vm_sock).unwrap();
     std::thread::spawn(move || crate::server::serve(listener));
     let guest = Arc::new(CellClient::connect_cell(&vm_sock, cell).unwrap());
-    let extent = ExtentId { cell: guest.cell(), sequence: 1 };
-    write(&guest, extent, 0, &pattern(7, BLOCK)).unwrap();
+    let ext1 = ExtentId { cell: guest.cell(), sequence: 1 };
+    let ext2 = ExtentId { cell: guest.cell(), sequence: 2 };
+    write(&guest, ext1, 0, &pattern(7, BLOCK)).unwrap();
     guest.commit(None).unwrap();
-    let segments_before = bucket.segments();
 
     fail::cfg("upload::gather", "return").unwrap();
-    write(&guest, ExtentId { cell: guest.cell(), sequence: 2 }, 0, &pattern(8, BLOCK)).unwrap();
+    let expected = pattern(8, BLOCK);
+    write(&guest, ext2, 0, &expected).unwrap();
     guest.commit_ordered(None).unwrap();
     drop(guest);
-    eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.connections_work.count() == 0);
+    assert!(
+        eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.connections_work.count() == 0),
+        "guest connection did not close before drain"
+    );
     fail::remove("upload::gather");
     assert_eq!(
-        bucket.segments().len(),
-        segments_before.len(),
+        bucket.read_extent(daemon, cell, ext2, BLOCK as u64),
+        None,
         "commit 2 must still be local-only before drain"
     );
 
@@ -2059,6 +2131,7 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
         let b = crate::storage::daemon_bucket_on(daemon).unwrap();
         bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
     });
+    let old_offer = Offer::of(&head_before).expect("live offer");
     let said = HandOver {
         plan: [0x11; 32],
         swaps: Some(head_before.swaps),
@@ -2070,16 +2143,43 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
     said.write_on(daemon.host.local(), &path, OFFERED).unwrap();
     daemon.host.local().count_handing_over(&path, cell);
 
-    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(3)));
+    // Pause `handover::withdraw` so we prove drain actually withdraws `<C>head` before removing
+    // the local `OFFERED` marker.
+    let (withdraw_entered, release_withdraw) = pause_failpoint("handover::withdraw");
+    let drain = daemon.spawn(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
+    withdraw_entered
+        .recv_timeout(HEALED_WITHIN)
+        .expect("drain must invoke handover::withdraw for a standing OFFERED copy");
+    assert!(
+        path.join(OFFERED).exists(),
+        "OFFERED marker must remain on disk until handover::withdraw succeeds"
+    );
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
+
+    drop(release_withdraw);
+    fail::remove("handover::withdraw");
+    let drained = daemon.block_on(drain).unwrap();
     assert_eq!(
         drained,
         Ok(()),
         "drain must withdraw a standing Offered copy instead of spinning in unattended::finish"
     );
 
-    let head_after = daemon.block_on(async {
+    let (head_after, stale_move) = runtime.block_on(async {
         let b = crate::storage::daemon_bucket_on(daemon).unwrap();
-        bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
+        let head = bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head");
+        let moved = move_cell(
+            &*b,
+            cell,
+            &old_offer,
+            Target {
+                holder: head_before.holder,
+                token: head_before.token,
+                copy: head_before.copy.unwrap_or(1).wrapping_add(100).max(1),
+            },
+        )
+        .await;
+        (head, moved)
     });
     assert!(
         head_after.swaps > head_before.swaps,
@@ -2087,21 +2187,28 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
         head_before.swaps,
         head_after.swaps
     );
-    assert!(!path.join(OFFERED).exists(), "OFFERED marker must be removed after drain withdrawal");
     assert!(
-        bucket.segments().len() > segments_before.len(),
-        "local-only commits in the Offered copy must be uploaded to the bucket during drain"
+        matches!(stale_move, Err(bucket_cell::Error::Stale)),
+        "competing move_cell with withdrawn offer must be fenced as Stale, got {stale_move:?}"
+    );
+    assert!(!path.join(OFFERED).exists(), "OFFERED marker must be removed after drain withdrawal");
+    assert_eq!(
+        bucket.read_extent(daemon, cell, ext2, BLOCK as u64),
+        Some(expected),
+        "local-only commit 2 payload in the Offered copy must be uploaded to the bucket during drain"
     );
 }
 
-/// Regression test for `k8s_rolling_churn` nightly #48 `drain_wedge`:
-/// when a draining host holds an unlanded `CopyState::Staged` copy (`head.copy != copy` and
-/// `head.swaps <= staged.swaps`, i.e. `copies::Fate::Wait`), `drain_daemon` must remove the
-/// unlanded staged copy during final drain instead of spinning forever in `unattended::finish`.
+/// Regression test for `k8s_rolling_churn` nightly #48 `drain_wedge` + review `rev_rbwE6rrpJb4G0rDz`
+/// finding #1 (Side A: fence wins):
+/// when a draining host holds an unlanded `CopyState::Staged` copy (`Fate::Wait`), `drain_daemon`
+/// must fence `<C>head` before removing the staged directory so a delayed conditional `move_cell`
+/// fails with `Error::Stale` instead of landing `<C>head` onto a deleted directory.
 #[test]
 fn drain_removes_unlanded_staged_copy_in_fate_wait() {
     use crate::control::proto::{CellKind, CreateCellRequest};
     use crate::disks::CopyState;
+    use bucket_cell::head::handover::{Offer, Target, move_cell};
     use cladefs_core::cell_dir::{HandOver, STAGED};
 
     let _bucket = Bucket::host();
@@ -2118,34 +2225,227 @@ fn drain_removes_unlanded_staged_copy_in_fate_wait() {
         .unwrap()
         .into_inner();
     let cell = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
-    let head = daemon.block_on(async {
+    let head_before = daemon.block_on(async {
         let b = crate::storage::daemon_bucket_on(daemon).unwrap();
         bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
     });
+    let old_offer = Offer::of(&head_before).expect("live offer");
 
     // Stage an unlanded sibling copy directory on disk with `STAGED` matching `head.swaps` and a
     // distinct copy ID so `copies::fate` returns `Fate::Wait`.
     let pool = daemon.disk_pool().expect("disk pool");
     let disk = pool.disks().first().expect("managed disk");
-    let staged_copy = head.copy.unwrap_or(1).wrapping_add(1).max(1);
+    let staged_copy = head_before.copy.unwrap_or(1).wrapping_add(1).max(1);
     let staged_path = cladefs_core::copies::path(&disk.cells_dir, cell, staged_copy);
     std::fs::create_dir_all(&staged_path).unwrap();
     std::fs::write(staged_path.join(local_cell::DESCRIPTION), b"staged").unwrap();
-    let said =
-        HandOver { plan: [0x33; 32], swaps: Some(head.swaps), target: 0, digest: [0x44; 32] };
+    let said = HandOver {
+        plan: [0x33; 32],
+        swaps: Some(head_before.swaps),
+        target: 0,
+        digest: [0x44; 32],
+    };
     said.write_on(daemon.host.local(), &staged_path, STAGED).unwrap();
     pool.set(cell, &staged_path, CopyState::Staged);
     daemon.host.local().count_handing_over(&staged_path, cell);
 
-    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(3)));
+    // Hold a delayed conditional `move_cell` targeting `staged_copy` right before its PUT so it
+    // tries to land after `drain_daemon` fences and deletes `staged_path`.
+    let (move_entered, release_move) = pause_failpoint("handover::move");
+    let bucket_for_move = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let delayed_move = runtime.spawn(async move {
+        move_cell(
+            &*bucket_for_move,
+            cell,
+            &old_offer,
+            Target { holder: head_before.holder, token: head_before.token, copy: staged_copy },
+        )
+        .await
+    });
+    move_entered
+        .recv_timeout(HEALED_WITHIN)
+        .expect("delayed move_cell did not reach handover::move");
+
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
     assert_eq!(
         drained,
         Ok(()),
-        "drain must remove an unlanded Staged copy in Fate::Wait instead of spinning forever"
+        "drain must fence and remove an unlanded Staged copy in Fate::Wait instead of spinning"
     );
     assert!(
         !staged_path.exists(),
-        "unlanded staged directory {} must be removed on drain",
+        "unlanded staged directory {} must be removed on drain after fencing",
         staged_path.display()
     );
+
+    // Release the delayed `move_cell` and prove the drain fence rejected it with `Error::Stale`
+    // and left `<C>head` pointing to the original source copy.
+    drop(release_move);
+    fail::remove("handover::move");
+    let move_res = runtime.block_on(delayed_move).unwrap();
+    assert!(
+        matches!(move_res, Err(bucket_cell::Error::Stale)),
+        "delayed move_cell targeting removed staged copy must fail as Stale, got {move_res:?}"
+    );
+    let head_after = runtime.block_on(async {
+        let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+        bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
+    });
+    assert!(head_after.swaps > head_before.swaps, "drain fence must bump head.swaps");
+    assert_eq!(
+        head_after.copy, head_before.copy,
+        "head must still name the source copy, never the deleted staged copy"
+    );
+}
+
+/// Regression test for review `rev_rbwE6rrpJb4G0rDz` finding #1 (Side B: late move wins):
+/// if a delayed `move_cell` targeting a `Fate::Wait` staged copy lands on `<C>head` before the
+/// drain fence writes, `drain_daemon` must keep the staged directory, unmark `STAGED`, upload its
+/// local-only commits to the bucket, and exit cleanly.
+#[test]
+fn drain_uploads_staged_copy_when_late_move_wins_before_fence() {
+    use crate::control::proto::{CellKind, CreateCellRequest};
+    use crate::disks::CopyState;
+    use bucket_cell::head::handover::{Offer, Target, move_cell};
+    use cladefs_core::cell_dir::{HandOver, STAGED};
+
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+    crate::unattended::start(daemon).unwrap();
+    daemon.default_upload_interval.set(Duration::from_secs(3600)).unwrap();
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    let cell = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    let source_path = daemon.cell_path(cell).expect("created cell must be in the disk pool");
+
+    // Write commit 1 (uploaded) and commit 2 (local-only while `upload::gather` is paused).
+    let vm_sock = dir.path().join("vms.sock");
+    let listener = UnixListener::bind(&vm_sock).unwrap();
+    std::thread::spawn(move || crate::server::serve(listener));
+    let guest = Arc::new(CellClient::connect_cell(&vm_sock, cell).unwrap());
+    let ext1 = ExtentId { cell: guest.cell(), sequence: 1 };
+    let ext2 = ExtentId { cell: guest.cell(), sequence: 2 };
+    write(&guest, ext1, 0, &pattern(7, BLOCK)).unwrap();
+    guest.commit(None).unwrap();
+
+    fail::cfg("upload::gather", "return").unwrap();
+    let expected = pattern(9, BLOCK);
+    write(&guest, ext2, 0, &expected).unwrap();
+    guest.commit_ordered(None).unwrap();
+    drop(guest);
+    assert!(
+        eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.connections_work.count() == 0),
+        "guest connection did not close"
+    );
+    daemon.block_on(crate::cells::close_all_kept(daemon));
+
+    let head_before = runtime.block_on(async {
+        let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+        bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
+    });
+    let old_offer = Offer::of(&head_before).expect("live offer");
+
+    // Copy the closed cell directory into a staged target copy and remove the local source copy
+    // without touching `<C>head`, reproducing a target host holding only the staged directory.
+    let pool = daemon.disk_pool().expect("disk pool");
+    let disk = pool.disks().first().expect("managed disk");
+    let staged_copy = head_before.copy.unwrap_or(1).wrapping_add(1).max(1);
+    let staged_path = cladefs_core::copies::path(&disk.cells_dir, cell, staged_copy);
+    copy_dir_recursive(&source_path, &staged_path);
+    daemon.block_on(crate::copies::remove(daemon, pool, cell, &source_path)).unwrap();
+    let said = HandOver {
+        plan: [0x55; 32],
+        swaps: Some(head_before.swaps),
+        target: 0,
+        digest: [0x66; 32],
+    };
+    said.write_on(daemon.host.local(), &staged_path, STAGED).unwrap();
+    pool.set(cell, &staged_path, CopyState::Staged);
+    daemon.host.local().count_handing_over(&staged_path, cell);
+    fail::remove("upload::gather");
+    assert_eq!(
+        bucket.read_extent(daemon, cell, ext2, BLOCK as u64),
+        None,
+        "commit 2 must be local-only in staged_path before drain"
+    );
+
+    // Pause drain's fence inside `handover::withdraw`, land `move_cell` onto `staged_copy`, then
+    // release the fence so drain observes the head moved, keeps `staged_path`, unmarks `STAGED`,
+    // and uploads commit 2.
+    let (withdraw_entered, release_withdraw) = pause_failpoint("handover::withdraw");
+    let drain = daemon.spawn(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
+    withdraw_entered
+        .recv_timeout(HEALED_WITHIN)
+        .expect("drain must attempt handover::withdraw fence before deleting staged copy");
+
+    runtime.block_on(async {
+        let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+        move_cell(
+            &*b,
+            cell,
+            &old_offer,
+            Target { holder: head_before.holder, token: head_before.token, copy: staged_copy },
+        )
+        .await
+        .expect("delayed move_cell must land while fence is paused");
+    });
+
+    drop(release_withdraw);
+    fail::remove("handover::withdraw");
+    let drained = daemon.block_on(drain).unwrap();
+    assert_eq!(
+        drained,
+        Ok(()),
+        "drain must keep, unmark, and upload staged copy when a late move wins before the fence"
+    );
+    assert!(staged_path.exists(), "staged copy that won ownership must not be deleted");
+    assert!(!staged_path.join(STAGED).exists(), "STAGED marker must be removed once owned");
+    assert_eq!(
+        bucket.read_extent(daemon, cell, ext2, BLOCK as u64),
+        Some(expected),
+        "local-only commit 2 payload in the promoted staged copy must be uploaded during drain"
+    );
+}
+
+/// Regression test for review `rev_rbwE6rrpJb4G0rDz` finding #4:
+/// a corrupt `OFFERED` marker missing `swaps` must fail closed with `Errno::EIO` and leave
+/// `OFFERED` intact rather than clearing it without fencing `<C>head`.
+#[test]
+fn sweep_rejects_offered_marker_without_swaps() {
+    use crate::control::proto::{CellKind, CreateCellRequest};
+    use crate::disks::CopyState;
+    use cladefs_core::cell_dir::{HandOver, OFFERED};
+
+    let _bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    let cell = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    let path = daemon.cell_path(cell).expect("created cell must be in the disk pool");
+
+    let corrupt = HandOver { plan: [0x77; 32], swaps: None, target: 0, digest: [0x88; 32] };
+    let pool = daemon.disk_pool().expect("disk pool");
+    pool.set(cell, &path, CopyState::Offered);
+    corrupt.write_on(daemon.host.local(), &path, OFFERED).unwrap();
+
+    let res = daemon.block_on(crate::copies::sweep(daemon, cell));
+    assert_eq!(res, Err(Errno::EIO), "corrupt OFFERED marker missing swaps must fail with EIO");
+    assert!(path.join(OFFERED).exists(), "corrupt OFFERED marker must not be removed unfenced");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
 }
