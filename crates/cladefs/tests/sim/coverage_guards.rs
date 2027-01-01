@@ -209,6 +209,7 @@ pub fn audit_daemon_config_fields(
         tls_dir: _,
         insecure_disable_mtls: _,
         migration_idle_secs: _,
+        wal_recovery_limit: _,
     } = peers;
 }
 

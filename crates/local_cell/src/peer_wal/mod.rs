@@ -718,6 +718,8 @@ pub enum RecoveryLimit {
     /// What every host that may take a cell of a bucket reads, at the storage version this says it
     /// is at: more, with no restart, once the bucket is ratcheted to [`STREAMED_TAKES`].
     Of(Arc<formats::Ratchet>),
+    /// The same, or `cap` if less: what the operator set as `[peers].wal_recovery_limit`.
+    Capped { ratchet: Arc<formats::Ratchet>, cap: u64 },
     /// As a test or a benchmark says.
     Fixed(u64),
 }
@@ -725,9 +727,16 @@ pub enum RecoveryLimit {
 impl RecoveryLimit {
     /// The limit now. It only rises.
     pub fn bytes(&self) -> u64 {
+        let read_at = |ratchet: &formats::Ratchet| {
+            if ratchet.storage() >= STREAMED_TAKES {
+                MAX_RECOVERY_BYTES
+            } else {
+                MAX_RECOVERY_BYTES_AT_ONCE
+            }
+        };
         match self {
-            Self::Of(ratchet) if ratchet.storage() >= STREAMED_TAKES => MAX_RECOVERY_BYTES,
-            Self::Of(_) => MAX_RECOVERY_BYTES_AT_ONCE,
+            Self::Of(ratchet) => read_at(ratchet),
+            Self::Capped { ratchet, cap } => read_at(ratchet).min(*cap),
             Self::Fixed(bytes) => *bytes,
         }
     }
@@ -1663,6 +1672,14 @@ mod tests {
         let at = |storage| RecoveryLimit::Of(Arc::new(formats::Ratchet::at(storage))).bytes();
         assert_eq!([12, 13].map(at), [256 << 20; 2]);
         assert_eq!([14, 15, u32::MAX].map(at), [MAX_RECOVERY_BYTES; 3]);
+
+        let capped = |storage, cap| {
+            RecoveryLimit::Capped { ratchet: Arc::new(formats::Ratchet::at(storage)), cap }.bytes()
+        };
+        assert_eq!(capped(13, 6 << 20), 6 << 20);
+        assert_eq!(capped(13, MAX_RECOVERY_BYTES), MAX_RECOVERY_BYTES_AT_ONCE);
+        assert_eq!(capped(14, 6 << 20), 6 << 20);
+        assert_eq!(capped(14, 2 * MAX_RECOVERY_BYTES), MAX_RECOVERY_BYTES);
     }
 
     #[test]

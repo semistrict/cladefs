@@ -184,6 +184,10 @@ pub(super) async fn boot_embedded_with_vars(
     let _ = daemon.migration_idle.set(
         config.peers.migration_idle_secs.map(Duration::from_secs).unwrap_or(crate::migration::IDLE),
     );
+    if let Some(limit) = config.peers.wal_recovery_limit {
+        // Once initialized, keep the first registration.
+        let _ = daemon.wal_recovery_limit.set(limit.bytes());
+    }
 
     let socket = config.daemon.vm_socket.clone();
     cladefs_core::bucket::Host::from_host(&daemon.host).map_err(anyhow::Error::msg)?;

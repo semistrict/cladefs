@@ -693,6 +693,9 @@ Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and mov
   Direct TCP peering is strictly intra-site; hosts in different sites sharing a bucket exchange data through the bucket alone.
   Update peer lists dynamically with `SetScopedPeers`, which names each peer's `site` and keeps those of the daemon's own, or with `cladefsctl set-peers`, whose addresses are all of the site of the daemon it asks.
 - **`[peers].migration_idle_secs`:** seconds before an idle incoming live copy is timed out and cleaned up (default 300).
+- **`[peers].wal_recovery_limit`:** optional per-cell byte ceiling on un-uploaded Peer WAL backlog held by a backup peer, capped by the bucket storage version's recovery limit (256 MiB before storage 14, 1 GiB from storage 14 on).
+  A lower limit takes less of a peer's disk and leaves less for a takeover to read, but an `Fsync::Wal` commit past it waits for object storage.
+  Set it alike on every host sharing a bucket: a peer with a lower limit than its writer's refuses records the writer still sends it.
 
 ---
 

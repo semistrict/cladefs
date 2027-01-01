@@ -195,6 +195,11 @@ TOML
 zone = "${CLADEFSD_ZONE}"
 TOML
     fi
+    if [ -n "${CLADEFSD_WAL_RECOVERY_LIMIT:-}" ]; then
+        cat >> /tmp/cladefsd.toml <<TOML
+wal_recovery_limit = "${CLADEFSD_WAL_RECOVERY_LIMIT}"
+TOML
+    fi
     export CLADEFS_CONFIG="/tmp/cladefsd.toml"
     if [ -n "${CLADEFSD_NOFILE:-}" ]; then
         (ulimit -n "$CLADEFSD_NOFILE" && exec cladefsd --config /tmp/cladefsd.toml) >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &
@@ -225,6 +230,12 @@ TOML
     WIPED=0
     if [ -f /tmp/intentional-kill ]; then
         rm -f /tmp/intentional-kill
+        if [ -f /tmp/pod-wipe-on-crash ]; then
+            rm -f /tmp/pod-wipe-on-crash
+            rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+            mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+            WIPED=1
+        fi
         printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
         mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
         sleep 0.05

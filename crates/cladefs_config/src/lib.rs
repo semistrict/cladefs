@@ -453,6 +453,11 @@ pub struct PeersConfig {
     /// Seconds an idle incoming migration is kept before timing out.
     #[serde(default)]
     pub migration_idle_secs: Option<u64>,
+    /// Optional per-cell ceiling in bytes on un-uploaded Peer WAL backlog held by a backup peer
+    /// (capped by the bucket storage version's recovery limit: 256 MiB before storage 14, 1 GiB
+    /// from storage 14 on). Must be set consistently across hosts sharing a bucket when lowered.
+    #[serde(default)]
+    pub wal_recovery_limit: Option<ByteSize>,
 }
 
 /// Maximum byte length of a peer site label (`[peers].site` and `PeerEndpoint.site`).
@@ -1069,6 +1074,11 @@ impl Config {
         if let Some(0) = self.peers.migration_idle_secs {
             return Err("peers.migration_idle_secs must be positive".to_owned());
         }
+        if let Some(limit) = self.peers.wal_recovery_limit
+            && limit.bytes() == 0
+        {
+            return Err("peers.wal_recovery_limit must be positive".to_owned());
+        }
         if let Some(fmt) = &self.telemetry.log_format
             && !matches!(fmt.as_str(), "text" | "json")
         {
@@ -1218,5 +1228,14 @@ mod tests {
             Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\ninline_cleanup = true\n")
                 .unwrap();
         assert!(enabled.bucket.inline_cleanup);
+    }
+
+    #[test]
+    fn peer_wal_recovery_limit_validates_positive_size() {
+        let ok = Config::from_toml_str("[peers]\nwal_recovery_limit = \"6MiB\"\n").unwrap();
+        assert_eq!(ok.peers.wal_recovery_limit, Some(ByteSize(6 << 20)));
+
+        let zero = Config::from_toml_str("[peers]\nwal_recovery_limit = \"0\"\n").unwrap_err();
+        assert!(zero.contains("wal_recovery_limit"), "{zero}");
     }
 }
