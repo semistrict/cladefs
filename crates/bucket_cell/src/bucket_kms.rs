@@ -948,9 +948,7 @@ impl HostKmses {
                 else {
                     return Ok(reloaded);
                 };
-                for &tenant in staged.renamed() {
-                    self.cell_less(tenant).await?;
-                }
+                self.cell_less(staged.renamed()).await?;
                 reloaded.renamed = staged.renamed().to_vec();
                 kms::Staged::apply_all([staged]).expect("reloads are one at a time");
                 reloaded.renamed.sort_unstable();
@@ -1045,37 +1043,48 @@ impl HostKmses {
         }
     }
 
-    /// Refuses renaming `tenant`'s KEK if the tenant has cells in the host's bucket, but for those
+    /// Refuses renaming the KEKs of `tenants` if one has cells in the host's bucket, but for those
     /// whose heads say that nothing is wrapped under its name ([`keyless`]).
-    async fn cell_less(&self, tenant: u64) -> Result<(), Unreloaded> {
-        /// Listings at most: each but the last found a cell made since the one before.
-        const LISTINGS: usize = 16;
-        // Listed again until nothing is new, so that a cell made while the heads were read, which
-        // takes far longer than a listing, is found.
+    async fn cell_less(&self, tenants: &[u64]) -> Result<(), Unreloaded> {
+        /// Passes at most: each but the last found a cell made since the one before.
+        const PASSES: usize = 16;
+        // All of them again until nothing is new, so that a cell made while the heads were read,
+        // another tenant's among them, which takes far longer than the listings, is found.
         let mut seen = HashSet::new();
-        for _ in 0..LISTINGS {
+        for _ in 0..PASSES {
             let before = seen.len();
-            self.look_over(tenant, &mut seen).await?;
-            fail::fail_point!("bucket_kms::heads_read");
+            for &tenant in tenants {
+                self.look_over(tenant, &mut seen).await?;
+            }
             if seen.len() == before {
                 return Ok(());
             }
         }
         Err(Unreloaded::Unreached(format!(
-            "the host's bucket: cells of tenant {tenant} are made as fast as they are listed"
+            "the host's bucket: cells of tenants {tenants:?} are made as fast as they are listed"
         )))
     }
 
     /// Reads the heads of `tenant`'s cells in the host's bucket that aren't in `seen`, and adds them
     /// to it: refused at the first that isn't [`keyless`].
     async fn look_over(&self, tenant: u64, seen: &mut HashSet<CellId>) -> Result<(), Unreloaded> {
+        /// The most cells `seen` holds: about 9 MiB.
+        const SEEN: usize = 1 << 18;
         /// Heads read at once: a caller that kept asking for a cell left one each time, for good.
         const AT_ONCE: usize = 16;
         let bucket_name = "the host's bucket".to_owned();
         let unreached = |why: String| Unreloaded::Unreached(format!("{bucket_name}: {why}"));
+        let before = seen.len();
         let read = |cell: Result<CellId, bucket::Refused>| {
+            if seen.len() >= SEEN {
+                let why = format!(
+                    "more than {SEEN} deleted cells to look past: a restart reads the overrides \
+                     without this check, which is safe only if the tenants renamed have no others"
+                );
+                return futures::future::Either::Left(std::future::ready(Err(why)));
+            }
             let new = cell.as_ref().is_ok_and(|cell| seen.insert(*cell));
-            async move {
+            futures::future::Either::Right(async move {
                 let cell = cell.map_err(|refused| refused.to_string())?;
                 if !new {
                     return Ok((cell, true));
@@ -1083,10 +1092,10 @@ impl HostKmses {
                 let head = head::get_record(&*self.home, cell).await;
                 let head = head.map_err(|err| format!("the head of cell {cell}: {err}"))?;
                 Ok((cell, head.is_some_and(|head| keyless(&head))))
-            }
+            })
         };
         let cells = crate::cell::of_tenant(&*self.home, tenant);
-        let mut cells = std::pin::pin!(cells.map(read).buffered(AT_ONCE));
+        let mut cells = Box::pin(cells.map(read).buffered(AT_ONCE));
         // Each answer within the limit, not all: however many there are, a reload gets to the end.
         while let Some(read) = within(bucket_name.clone(), cells.next()).await? {
             let (cell, passed) = read.map_err(unreached)?;
@@ -1098,6 +1107,10 @@ impl HostKmses {
                     self.own_key
                 )));
             }
+        }
+        drop(cells);
+        if seen.len() > before {
+            fail::fail_point!("bucket_kms::heads_read");
         }
         Ok(())
     }
@@ -1280,8 +1293,27 @@ mod tests {
     /// The tenant whose KEK the tests below rename.
     const TENANT: u64 = 7;
 
+    /// Another, which the overrides name the same KEK for.
+    const OTHER: u64 = 8;
+
     fn cell(id: u64) -> CellId {
         CellId { tenant: TENANT, id }
+    }
+
+    /// Makes `made` once the reload reads the heads of cells new to it for the `nth` time.
+    fn make_at(bucket: &Arc<ObjectBucket>, made: CellId, nth: usize) {
+        let (bucket, left) = (bucket.clone(), Mutex::new(nth));
+        fail::cfg_callback("bucket_kms::heads_read", move || {
+            let mut left = left.lock().unwrap();
+            let now = *left == 1;
+            *left = left.saturating_sub(1);
+            if now {
+                // Memory's bucket never waits.
+                let made = crate::lifecycle::create(&*bucket, made, 5);
+                assert!(futures::executor::block_on(made).unwrap());
+            }
+        })
+        .unwrap();
     }
 
     /// A host's bucket in a store, and its KMS with an overrides file naming [`TENANT`]'s KEK.
@@ -1304,7 +1336,11 @@ mod tests {
             let kept = dir.clone();
             let name = Box::new(move |key: &str| {
                 let keys = kept.path().join("keys");
-                std::fs::write(keys, format!("{} {key}\n", base32_id::Short(TENANT))).unwrap();
+                std::fs::write(
+                    keys,
+                    [TENANT, OTHER].map(|of| format!("{} {key}\n", base32_id::Short(of))).concat(),
+                )
+                .unwrap();
             });
             name("first");
             let vars = Arc::new(Vars::new([(TOKEN_ENV.to_owned(), "token".to_owned())]));
@@ -1336,7 +1372,7 @@ mod tests {
             failed_making(&home, cell(id)).await;
         }
         name("second");
-        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT]);
+        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT, OTHER]);
 
         name("third");
         let refused = async |why: &str| {
@@ -1360,22 +1396,24 @@ mod tests {
     }
 
     /// A cell made while the heads of failed makings are read, after the listing that names them,
-    /// keeps its tenant's key as one made before does.
+    /// keeps its tenant's key as one made before does: whether its own tenant's heads are read or
+    /// those of another renamed by the same reload, after its own.
     #[tokio::test]
     async fn a_cell_made_as_heads_are_read_keeps_its_tenants_key() {
-        let Renaming { home, kmses, name, .. } = Renaming::new(Arc::new(InMemory::new()));
-        failed_making(&home, cell(1)).await;
-        name("second");
-        let making = home.clone();
-        fail::cfg_callback("bucket_kms::heads_read", move || {
-            // Memory's bucket never waits.
-            let made = crate::lifecycle::create(&*making, cell(2), 5);
-            futures::executor::block_on(made).unwrap();
-        })
-        .unwrap();
-        let refused = kmses.reload().await.unwrap_err();
-        fail::remove("bucket_kms::heads_read");
-        assert!(matches!(&refused, Unreloaded::InUse(_)), "{refused:?}");
+        for nth in [1, 2] {
+            let Renaming { home, kmses, name, .. } = Renaming::new(Arc::new(InMemory::new()));
+            failed_making(&home, cell(1)).await;
+            failed_making(&home, CellId { tenant: OTHER, id: 1 }).await;
+            name("second");
+            make_at(&home, cell(2), nth);
+            let refused = kmses.reload().await.unwrap_err();
+            fail::remove("bucket_kms::heads_read");
+            let named = format!("{} among them", cell(2));
+            assert!(
+                matches!(&refused, Unreloaded::InUse(said) if said.contains(&named)),
+                "made at {nth}: {refused:?}"
+            );
+        }
     }
 
     /// Failed makings that take longer to read than a reload waits for an answer, each answered in
@@ -1394,7 +1432,7 @@ mod tests {
             Renaming::new(Arc::new(ThrottledStore::new(store, slow)));
         name("second");
         let began = tokio::time::Instant::now();
-        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT]);
+        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT, OTHER]);
         assert!(began.elapsed() > RELOAD_WITHIN, "{:?}: no wait to outlast", began.elapsed());
     }
 }
