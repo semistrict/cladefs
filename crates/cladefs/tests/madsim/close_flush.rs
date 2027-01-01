@@ -1206,28 +1206,132 @@ async fn what_waits_for_a_segment_unreadable_for_long_is_told() {
     scene.goes_on_uploading(vm, open, "a segment unreadable for long").await;
 }
 
-/// A cell whose segment can't be read closes all the same, in the time its uploads get, and keeps what
-/// it was answered for on its disk, for the next that opens it.
-#[madsim::test]
-async fn a_cell_closes_with_a_segment_unreadable_for_good() {
+/// A cell closes all the same while a segment of its can't be read, repacked for its upload if it is
+/// `overwritten`, for `errno`, in the time its uploads get: and keeps what it was answered for on its
+/// disk, for the next that opens it. Its uploader is gone before the disk works again.
+async fn a_cell_closes_unread(overwritten: bool, errno: i32) {
+    const LEN: usize = 128 << 10;
     let scene = Scene::kept_in_the_bucket().await;
     let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
     madsim::time::sleep(SETTLED).await;
-    let next = NextUpload::of(&scene, Some(libc::EIO));
-    vm.write().await;
+    let next = NextUpload::of(&scene, Some(errno));
+    let first = vm.try_write(LEN, Commit::Ordered).await.unwrap();
+    if overwritten {
+        vm.guest.free(ExtentId { cell: vm.cell, sequence: first }).await.unwrap();
+        vm.memory.0.remove(&first);
+    }
+    vm.try_write(LEN, Commit::Ordered).await.unwrap();
     next.met().await;
     madsim::time::sleep(Duration::from_secs(90)).await;
-    let closing = Arc::downgrade(&open);
     drop(open);
     let memory = vm.goes();
-    let began = madsim::time::Instant::now();
-    while closing.strong_count() > 0 {
-        assert!(began.elapsed() < Duration::from_secs(120), "the cell never closes");
-        madsim::time::sleep(Duration::from_millis(100)).await;
-    }
+    let gone = async {
+        let daemon = current_daemon().unwrap();
+        let mut uploaders = cladefs_core::bucket::uploaders_on(daemon.host());
+        uploaders.wait_for(|running| *running == 0).await.map(drop).unwrap();
+    };
+    let gone = scene.nodes[0].spawn(madsim::time::timeout(Duration::from_secs(120), gone));
+    gone.await.unwrap().expect("the cell never closes");
     for files in NextUpload::FILES {
         scene.disk_recovers_at(files);
     }
-    madsim::time::sleep(SETTLED).await;
     assert_eq!(scene.vm(1).await.missing(&memory).await, [0; 0]);
+}
+
+#[madsim::test]
+async fn a_cell_closes_with_a_segment_unreadable_for_good() {
+    a_cell_closes_unread(false, libc::EIO).await;
+}
+
+#[madsim::test]
+async fn a_cell_closes_with_a_segment_it_repacks_unreadable_for_good() {
+    a_cell_closes_unread(true, libc::EIO).await;
+}
+
+#[madsim::test]
+async fn a_cell_closes_with_its_host_short_of_memory_for_good() {
+    a_cell_closes_unread(true, libc::ENOMEM).await;
+}
+
+/// A segment that can't be read fails the waits for what it holds up alone: an earlier one's commit,
+/// which the bucket is slow to take, is waited for on.
+#[madsim::test]
+async fn an_earlier_commit_waits_on_past_an_unreadable_segment() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    madsim::time::sleep(SETTLED).await;
+    // The first is read, and its `PUT` tried until the bucket is back.
+    scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    vm.write().await;
+    let first = open.committed().unwrap();
+    assert!(scene.closes_a_segment(&open).await.unwrap());
+    madsim::time::sleep(SETTLED).await;
+    let next = NextUpload::of(&scene, Some(libc::EIO));
+    vm.write().await;
+    let second = open.committed().unwrap();
+    next.met().await;
+    let earlier = madsim::time::timeout(Duration::from_secs(150), open.uploaded(first));
+    let later = madsim::time::timeout(Duration::from_secs(150), open.uploaded(second));
+    let (earlier, later) = futures::future::join(earlier, later).await;
+    assert_eq!(later.expect("never told"), Err(Errno::EIO));
+    assert!(earlier.is_err(), "told of another's segment: {earlier:?}");
+    scene.bucket.set(Odds::NONE);
+    let earlier = madsim::time::timeout(UPLOADED_WITHIN, open.uploaded(first)).await;
+    assert_eq!(earlier.expect("held up by a later one"), Ok(()));
+    for files in NextUpload::FILES {
+        scene.disk_recovers_at(files);
+    }
+    scene.goes_on_uploading(vm, open, "an unreadable segment after one in flight").await;
+}
+
+/// A `Wal` cell's commit while its disk can't read what it is to upload, its backup peer gone unless
+/// `has_peer`.
+async fn a_wal_commit_with_a_segment_unreadable(has_peer: bool) -> Result<(), Errno> {
+    let mut scene = Scene::without_a_cell().await;
+    let level = cladefs::cladefsd::control::proto::FsyncLevel::Wal;
+    let kind = cladefs::cladefsd::control::proto::CellKind::Disk;
+    scene.child = super::post_copy::made_cell(&scene.manager, kind, level).await;
+    scene.directory = scene.directories(1).await.remove(0);
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    vm.try_write(4096, Commit::Ordered).await.unwrap();
+    if !has_peer {
+        kill_down(scene.nodes[1].id()).await;
+        // By the bucket alone from here on.
+        let without = madsim::time::timeout(UPLOADED_WITHIN, vm.try_write(4096, Commit::Ordered));
+        without.await.expect("a commit waits for a peer that is gone").unwrap();
+    }
+    madsim::time::sleep(SETTLED).await;
+    assert!(open.waits_for_wal());
+    let next = NextUpload::of(&scene, Some(libc::EIO));
+    // Something to upload, whether or not the next commit asks for it.
+    let first = vm.try_write(4096, Commit::Ordered);
+    let first = madsim::time::timeout(Duration::from_secs(150), first).await.expect("never told");
+    let committed = match first {
+        Ok(_) => {
+            assert!(scene.closes_a_segment(&open).await.unwrap());
+            next.met().await;
+            madsim::time::sleep(Duration::from_secs(90)).await;
+            let again = vm.try_write(4096, Commit::Ordered);
+            madsim::time::timeout(Duration::from_secs(150), again).await.expect("never told")
+        }
+        refused => refused,
+    };
+    next.met().await;
+    for files in NextUpload::FILES {
+        scene.disk_recovers_at(files);
+    }
+    scene.goes_on_uploading(vm, open, "a Wal cell's segment unreadable for long").await;
+    committed.map(drop)
+}
+
+/// With no backup peer it waits for the bucket, and is told.
+#[madsim::test]
+async fn a_wal_commit_with_no_peer_is_told_of_an_unreadable_segment() {
+    assert_eq!(a_wal_commit_with_a_segment_unreadable(false).await, Err(Errno::EIO));
+}
+
+/// Its control: a backup peer has it, whatever the disk reads.
+#[madsim::test]
+async fn a_wal_commit_with_a_peer_needs_no_segment_read() {
+    assert_eq!(a_wal_commit_with_a_segment_unreadable(true).await, Ok(()));
 }

@@ -690,7 +690,10 @@ pub(crate) async fn make_version(
             })?;
             let cell = open_cell.cell();
             let res = open_cell.uploaded_detailed(epoch).await;
-            d.versions.invalidate_cell_block_readers(cell);
+            match &res {
+                Ok(()) => d.versions.settled(cell),
+                Err(_) => d.versions.unsettled(cell),
+            }
             res.map_err(|err| {
                 error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
             })?;

@@ -2594,6 +2594,9 @@ fn segment_sizes(bucket: &Bucket) -> BTreeMap<String, u64> {
 fn a_read_for_an_upload_fails_once(overwrites: bool, errno: Option<i32>) -> u64 {
     const LEN: usize = 128 << 10;
     let bucket = Bucket::host();
+    // Both commits in one segment, however long apart: what waits for the second closes it.
+    let interval = &crate::Daemon::process().default_upload_interval;
+    interval.set(Duration::from_secs(3600)).expect("set before any cell is made");
     let rule = failing_reads(errno.unwrap_or(libc::EIO));
     let injector = Injector::install([&rule], fault_injection::seed());
     injector.exempt();

@@ -20,7 +20,7 @@ use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::reader_pin::{PinKeeper, PinLease, ReaderPin};
 use cladefs_core::read_only::VersionReader;
 use cladefs_core::{CellId, Errno};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -82,6 +82,9 @@ struct BlockReaderCache {
     reaper_running: bool,
     idle_ttl: Duration,
     reverify_ttl: Duration,
+    /// The cells whose head may drop versions yet, and say nothing here as it does: each read of one
+    /// of theirs asks the head first ([`Versions::unsettled`]).
+    unsettled: BTreeSet<CellId>,
 }
 
 impl Default for BlockReaderCache {
@@ -94,6 +97,7 @@ impl Default for BlockReaderCache {
             reaper_running: false,
             idle_ttl: BLOCK_READER_IDLE_TTL,
             reverify_ttl: BLOCK_READER_REVERIFY_TTL,
+            unsettled: BTreeSet::new(),
         }
     }
 }
@@ -230,6 +234,20 @@ impl Versions {
         }
     }
 
+    /// A version of `cell` that drops older ones (`MakeVersion(keep_last)`) is made, and may be
+    /// uploaded long after its call failed, which drops them then: until one is known to be, no
+    /// cached reader of the cell's is taken for good unasked.
+    pub(super) fn unsettled(&self, cell: CellId) {
+        self.block_readers.lock().unwrap().unsettled.insert(cell);
+        self.invalidate_cell_block_readers(cell);
+    }
+
+    /// A version of `cell` that drops older ones is uploaded, all made before it with it.
+    pub(super) fn settled(&self, cell: CellId) {
+        self.block_readers.lock().unwrap().unsettled.remove(&cell);
+        self.invalidate_cell_block_readers(cell);
+    }
+
     /// Evicts all cached `ReadVersion` block readers belonging to `tenant` and fences in-flight
     /// opens.
     pub(super) fn invalidate_tenant_block_readers(&self, tenant: u64) {
@@ -319,6 +337,7 @@ impl Versions {
         // expiry are caught in memory via `reader.is_halted()` / `reader.info()`; remote version
         // or cell removals are observed immediately on `len == 0` probes (`reverify == true`) and
         // within `reverify_ttl` even under continuous warm reads.
+        let reverify = reverify || self.block_readers.lock().unwrap().unsettled.contains(&key.0);
         if !reverify {
             let now = tokio::time::Instant::now();
             let cached = {
