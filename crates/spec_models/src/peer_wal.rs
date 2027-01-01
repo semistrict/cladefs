@@ -329,6 +329,9 @@ pub struct PeerWalModel {
     pub allow_double_loss: bool,
     /// Cells close with commits S3 lacks, their logs left on their hosts, and move between hosts.
     pub allow_moves: bool,
+    /// A writer may give up attaching a peer, and drop it. Only traces need it: the peer acknowledged
+    /// nothing, so exhaustive checks would only grow.
+    pub allow_attach_abort: bool,
     /// Hand-overs are asked for again once their moves landed, their target's daemon restarted.
     pub asks_again: bool,
     pub track_witnesses: bool,
@@ -349,6 +352,7 @@ impl PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
+        allow_attach_abort: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -367,6 +371,7 @@ impl PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
+        allow_attach_abort: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -385,6 +390,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        allow_attach_abort: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -403,6 +409,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        allow_attach_abort: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -420,6 +427,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        allow_attach_abort: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -443,6 +451,7 @@ impl PeerWalModel {
         max_epochs: 3,
         allow_failover: false,
         allow_moves: true,
+        allow_attach_abort: false,
         ..Self::CORE
     };
     /// [`Self::MOVES`], and a target that crashes once its writer took the cell.
@@ -627,6 +636,8 @@ pub enum Action {
     IssueAttachCas { h: u8 },
     /// In-flight attach CAS of `h` lands in `<C>head`.
     LandAttachCas { h: u8 },
+    /// Serving host `h` gives up attaching its target and drops it.
+    AbortAttach { h: u8 },
 
     /// Serving host `h` creates the next local commit (`committed + 1`), either opening a new
     /// segment (`mid_segment == false`) or continuing the prior segment without a 4 KiB header
@@ -1180,6 +1191,9 @@ impl Model for PeerWalModel {
                             } else {
                                 actions.push(Action::LandAttachCas { h });
                             }
+                            if self.allow_attach_abort {
+                                actions.push(Action::AbortAttach { h });
+                            }
                             // Allow appending to `target` while attaching; if `cas_before_ack` is
                             // mutated off, also allow ACKing before CAS lands!
                             if !send_blocked {
@@ -1699,6 +1713,20 @@ impl Model for PeerWalModel {
                     masks,
                 });
             }
+            Action::AbortAttach { h } => {
+                let Some(WriterPhase::Serving { epoch, ctrl, .. }) = &mut s.writer[idx(h)] else {
+                    return None;
+                };
+                let PeerCtrl::Attaching { target, .. } = *ctrl else {
+                    return None;
+                };
+                *ctrl = PeerCtrl::Detached;
+                if last.inc[idx(target.host)] == target.inc
+                    && last.replica[idx(target.host)].is_some_and(|r| r.writer_epoch == *epoch)
+                {
+                    s.replica[idx(target.host)] = None;
+                }
+            }
             Action::LocalCommit { h, mid_segment } => {
                 let Some(WriterPhase::Serving { committed, ctrl, masks, .. }) =
                     &mut s.writer[idx(h)]
@@ -2166,6 +2194,7 @@ pub fn run_all(threads: usize) {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
+        allow_attach_abort: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,

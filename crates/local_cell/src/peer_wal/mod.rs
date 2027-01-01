@@ -1502,7 +1502,7 @@ impl PeerWalStream for InProcessStream {
 
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
         let (store, session) = (Arc::clone(&self.store), self.session.clone());
-        let peer = self.peer.clone();
+        let (backup_inc, writer_epoch) = (self.peer.incarnation, self.peer.epoch);
         Box::pin(async move {
             if drop_replica {
                 let drop_id = bucket_cell::spec_trace::next_drop_id();
@@ -1510,8 +1510,8 @@ impl PeerWalStream for InProcessStream {
                     bucket_cell::trace_peer_wal!(
                         Some(session.cell),
                         bucket_cell::spec_trace::PeerWalEventKind::SendDropReplica {
-                            backup_inc: peer.incarnation,
-                            writer_epoch: peer.epoch,
+                            backup_inc,
+                            writer_epoch,
                             drop_id,
                         }
                     );

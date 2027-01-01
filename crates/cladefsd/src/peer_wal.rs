@@ -542,7 +542,7 @@ impl PeerWalStream for GrpcPeerWalStream {
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
         let tx = self.tx.clone();
         let cell = self.cell;
-        let peer = self.peer.clone();
+        let (backup_inc, writer_epoch) = (self.peer.incarnation, self.peer.epoch);
         Box::pin(async move {
             if drop_replica {
                 let drop_id = bucket_cell::spec_trace::next_drop_id();
@@ -550,8 +550,8 @@ impl PeerWalStream for GrpcPeerWalStream {
                     bucket_cell::trace_peer_wal!(
                         Some(cell),
                         bucket_cell::spec_trace::PeerWalEventKind::SendDropReplica {
-                            backup_inc: peer.incarnation,
-                            writer_epoch: peer.epoch,
+                            backup_inc,
+                            writer_epoch,
                             drop_id,
                         }
                     );

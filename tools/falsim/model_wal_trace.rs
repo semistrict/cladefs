@@ -649,32 +649,13 @@ impl PeerWalTraceCollector {
                 self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let split = start_idx.min(guard.len());
             let mut prefix_max: HashMap<u64, u64> = HashMap::new();
-            let mut prefix_drops = PrefixDropState::default();
             for env in guard.get(..split).unwrap_or(&[]) {
                 if env.proc_id > 0 {
                     let entry = prefix_max.entry(env.proc_id).or_insert(0);
                     *entry = (*entry).max(env.seq);
                 }
-                match &env.event.kind {
-                    RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, drop_id }
-                        if *drop_id != 0 =>
-                    {
-                        if let Some(c) = env.event.cell {
-                            prefix_drops
-                                .send_drops
-                                .insert(*drop_id, (c, *writer_epoch, *backup_inc));
-                        }
-                    }
-                    RawPeerWalEventKind::DropReplica {
-                        is_sweep: false,
-                        drop_id: Some(did),
-                        ..
-                    } if *did != 0 => {
-                        prefix_drops.matched_drops.insert(*did);
-                    }
-                    _ => {}
-                }
             }
+            let prefix_drops = PrefixDropState::scan(guard.get(..split).unwrap_or(&[]))?;
             (prefix_max, prefix_drops, guard.get(split..).unwrap_or(&[]).to_vec())
         };
         check_envelope_completeness(&slice, &prefix_max_by_proc)?;
@@ -864,6 +845,38 @@ fn check_envelope_completeness(
 struct PrefixDropState {
     send_drops: HashMap<u64, ((u64, u64), u64, RawWalId)>,
     matched_drops: HashSet<u64>,
+}
+
+impl PrefixDropState {
+    fn scan(prefix: &[RawEnvelope]) -> Result<Self> {
+        let mut state = Self::default();
+        for env in prefix {
+            match &env.event.kind {
+                RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, drop_id } => {
+                    let cell = env.event.cell.with_context(|| {
+                        format!("Peer WAL trace SendDropReplica drop_id={drop_id} missing cell")
+                    })?;
+                    ensure!(
+                        state
+                            .send_drops
+                            .insert(*drop_id, (cell, *writer_epoch, *backup_inc))
+                            .is_none(),
+                        "Peer WAL trace duplicate SendDropReplica drop_id={drop_id}"
+                    );
+                }
+                RawPeerWalEventKind::DropReplica {
+                    is_sweep: false, drop_id: Some(did), ..
+                } => {
+                    ensure!(
+                        state.matched_drops.insert(*did),
+                        "Peer WAL trace duplicate DropReplica for drop_id={did}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(state)
+    }
 }
 
 /// Orders envelopes collected from independent guest VMs by per-process FIFO sequence (`proc_id`)
@@ -2116,6 +2129,7 @@ mod tests {
                 },
             ),
         ];
+        assert!(PrefixDropState::scan(&dup_send).is_err(), "nor before a snapshot");
         assert!(causal_sort_envelopes(dup_send, &PrefixDropState::default()).is_err());
 
         // 5. SweepReplica carrying a drop_id
