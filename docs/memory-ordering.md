@@ -87,3 +87,4 @@ They stay as they are: weakening them would trade a model-free argument for noth
 | `cladefs_core::dax::uffd::rules::Busy::{doing, since}` | a watchdog's diagnostic. The two loads may disagree with each other. |
 | `bucket_cell::object_bucket::stats::Failing::on` | a hint in front of the `run` lock |
 | `virtio_extent::kvm::KvmPrefault::failed` | a log-once flag (swap) |
+| `local_cell::cell::LocalCell::own_unmade` | written and read by seals alone, under the state's lock |

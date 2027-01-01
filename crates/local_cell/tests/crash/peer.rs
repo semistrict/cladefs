@@ -4,8 +4,9 @@
 
 //! Crashes of a cell whose commits a backup peer answers for (`docs/design/peer-wal.md`), behind on
 //! framing several segments, which its flushes synced nothing of, then of an opening after one,
-//! every write of it the last in turn. The rounds (`rounds`) come on few such states, each at
-//! random. A cell whose own disk answers for its commits goes through the same.
+//! every write of it the last in turn; and of a commit made again after one a full disk refused.
+//! The rounds (`rounds`) come on few such states, each at random. A cell whose own disk answers for
+//! its commits goes through the same.
 
 use super::rounds::{BLOCK, CELL, Kept, Model, OPTIONS, contents, random_blocks};
 use extent_device::ExtentId;
@@ -21,15 +22,19 @@ const MOST: usize = OWN - BLOCK;
 /// (`Refused::Raw`), two more, of which a power loss may keep the later's alone.
 const CLOSED: usize = 3;
 
+/// The numbers of the next extents `cell` takes, in order.
+fn next_extents(cell: &LocalCell<MemDir>) -> impl Iterator<Item = ExtentId> + use<> {
+    (cell.info().unwrap().next_sequence..).map(|sequence| ExtentId::new(CELL.id, sequence))
+}
+
 /// Commits extents of `lens` bytes, which `seed` draws, and adds what `cell` holds then to `held`,
 /// what it held at each commit. Some don't compress: a segment of those alone that do is framed in
 /// a sector with its footer, which a power loss keeps whole or not at all, and never torn.
 async fn commit(cell: &LocalCell<MemDir>, held: &mut Vec<Model>, seed: u64, lens: &[usize]) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let next = cell.info().unwrap().next_sequence;
-    for (sequence, &len) in (next..).zip(lens) {
+    for (extent, &len) in next_extents(cell).zip(lens) {
         let data = random_blocks(&mut rng, len / BLOCK);
-        cell.write(ExtentId::new(CELL.id, sequence), 0, &data).await.unwrap();
+        cell.write(extent, 0, &data).await.unwrap();
     }
     cell.commit(None).await.unwrap();
     held.push(contents(cell));
@@ -156,5 +161,32 @@ pub async fn an_opening_cut_short_leaves_a_prefix(kept: Kept, refused: Refused) 
             assert!(writes > 0, "{at}: the opening wrote nothing");
             break;
         }
+    }
+}
+
+/// A full disk refuses a commit the file of the second of two extents stored on their own, the
+/// first's made; then, the second freed and a block of the first written, `at` bytes into it, the
+/// commit is made again, the file's name the same, and the host loses power. A power loss keeps both
+/// the old file and the new commit's record often enough only as they are few sectors: what the
+/// extents hold compresses, and a block alone, which the open segment holds too, is written again.
+pub async fn a_commit_made_again_leaves_a_prefix(kept: Kept, at: usize) {
+    let dir = MemDir::serial();
+    let cell = kept.made(dir.clone());
+    let mut held = vec![contents(&cell)];
+    let extents: Vec<_> = next_extents(&cell).take(2).collect();
+    for &extent in &extents {
+        cell.write(extent, 0, &[0x51; OWN]).await.unwrap();
+    }
+    dir.disk().take_at_most(Some(BLOCK as u64));
+    cell.commit(None).await.unwrap_err();
+    dir.disk().take_at_most(None);
+    cell.free(extents[1]).unwrap();
+    cell.write(extents[0], at as u64, &[0x52; BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    held.push(contents(&cell));
+    let least = if kept == Kept::PeerWal { 0 } else { 1 };
+    for loss in 0..1024 {
+        let at = format!("{kept:?}, written at {at}, loss {loss}");
+        drop(reopened(kept, dir.crash(loss), &held, least, &at));
     }
 }

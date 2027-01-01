@@ -26,8 +26,13 @@ use kept::{
     stale_acknowledged_framed_segment_does_not_shadow_newer_log,
 };
 use local_cell::MemDir;
-use peer::{Refused, a_power_loss_leaves_a_prefix, an_opening_cut_short_leaves_a_prefix};
-use rounds::{FAILING, First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning};
+use peer::{
+    Refused, a_commit_made_again_leaves_a_prefix, a_power_loss_leaves_a_prefix,
+    an_opening_cut_short_leaves_a_prefix,
+};
+use rounds::{
+    FAILING, First, Kept, OPTIONS, ROUNDS, recovering, recovering_after, same, twice, versioning,
+};
 
 /// cladefs: each round runs twice, at once, and its two runs' crashes leave the same directories,
 /// and they end with the same: a round is a function of its seed alone, so that a round that failed
@@ -102,6 +107,17 @@ async fn an_opening_cut_short_behind_on_framing_leaves_a_prefix() {
         an_opening_cut_short_leaves_a_prefix(Kept::PeerWal, refused).await;
     }
     an_opening_cut_short_leaves_a_prefix(Kept::Persistent, Refused::Framed).await;
+}
+
+/// And so does a cell whose commit a full disk refused, made again: the files of extents stored on
+/// their own that the first made, gone since, aren't taken for the second's, of the same numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_made_again_on_a_full_disk_leaves_a_prefix() {
+    // Over its start, and past its end, as long as it was and longer.
+    let end = OPTIONS.large_extent as usize;
+    for (kept, at) in [(Kept::PeerWal, 0), (Kept::PeerWal, end), (Kept::Persistent, 0)] {
+        a_commit_made_again_leaves_a_prefix(kept, at).await;
+    }
 }
 
 /// cladefs: an ephemeral cell, which no bucket has a copy of, recovers as a persistent one does,

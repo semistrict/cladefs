@@ -4,6 +4,8 @@
 
 //! Commits, relocation, sealing and closing segments.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 
 /// How much writes refused may waste of a cell's room before it is taken back
@@ -735,7 +737,7 @@ impl<D: Dir> LocalCell<D> {
             else {
                 continue;
             };
-            let result = match self.link_fresh_own(raw_path, path) {
+            let result = match self.make_own(path, || self.dir.link(raw_path, path)) {
                 Ok(()) => {
                     linked_in_place.push(path.clone());
                     let file = raw.file().clone();
@@ -783,8 +785,8 @@ impl<D: Dir> LocalCell<D> {
                         state.uncommitted.mark_tail_dirty(ext, offset, len);
                     }
                     for path in linked_in_place {
-                        // Best-effort cleanup; create/link helpers handle leftovers on retry.
-                        let _ = self.dir.remove(&path);
+                        // Best-effort cleanup; `make_own` handles leftovers on retry.
+                        let _ = self.unmake_own(&path);
                     }
                     self.abort_staged_seal(staged);
                     return Err(err);
@@ -857,8 +859,8 @@ impl<D: Dir> LocalCell<D> {
     fn abort_staged_seal(&self, staged: StagedSeal<D::File>) {
         for item in staged.own {
             if let Some(path) = item.created_path() {
-                // Best-effort cleanup; `create_fresh_own` / `link_fresh_own` handle leftovers.
-                let _ = self.dir.remove(path);
+                // Best-effort cleanup; `make_own` handles leftovers.
+                let _ = self.unmake_own(path);
             }
         }
     }
@@ -1113,14 +1115,15 @@ impl<D: Dir> LocalCell<D> {
                     ));
                 }
                 None => {
-                    let file =
-                        self.create_fresh_own(&path).with_context(|| format!("creating {path}"))?;
+                    let file = self
+                        .make_own(&path, || self.dir.create(&path, true))
+                        .with_context(|| format!("creating {path}"))?;
                     framed.insert(file)
                 }
             };
             if let Err(err) = file.write_at(&packed, end) {
-                // Best-effort cleanup of partial file; `create_fresh_own` handles leftovers.
-                let _ = self.dir.remove(&path);
+                // Best-effort cleanup of partial file; `make_own` handles leftovers.
+                let _ = self.unmake_own(&path);
                 return Err(err.into());
             }
             written::wrote(written::Kind::Own, packed.len());
@@ -1133,8 +1136,8 @@ impl<D: Dir> LocalCell<D> {
                 let size = end + tail.len() as u64;
                 if let Err(err) = file.write_at(&tail, end).and_then(|()| file.write_back(0, size))
                 {
-                    // Best-effort cleanup of partial file; `create_fresh_own` handles leftovers.
-                    let _ = self.dir.remove(&path);
+                    // Best-effort cleanup of partial file; `make_own` handles leftovers.
+                    let _ = self.unmake_own(&path);
                     return Err(err.into());
                 }
                 written::wrote(written::Kind::Own, tail.len());
@@ -1154,30 +1157,37 @@ impl<D: Dir> LocalCell<D> {
         }
     }
 
-    /// Creates an own-extent framed file at `path`, removing any partial leftover from an earlier
-    /// transient failure so retries never fail with `EEXIST` (board 15015).
-    fn create_fresh_own(&self, path: &str) -> io::Result<D::File> {
-        match self.dir.create(path, true) {
-            Ok(file) => Ok(file),
+    /// Makes the file at `path`, of an extent stored on its own, as `make` does, which fails if one
+    /// is there: one that a failed seal left, which goes first (board 15015). None that a failed seal
+    /// made comes back after a power loss in this one's stead: a Peer WAL cell's record may be on its
+    /// disk without the files it names, and its opening would take the old for the new.
+    fn make_own<T>(&self, path: &str, make: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        self.sync_unmade_own()?;
+        match make() {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                self.dir.remove(path)?;
-                self.dir.create(path, true)
+                self.unmake_own(path)?;
+                self.sync_unmade_own()?;
+                make()
             }
-            Err(err) => Err(err),
+            made => made,
         }
     }
 
-    /// Hard-links `raw_path` to own-extent framed `path`, removing any stale leftover at `path`
-    /// on `AlreadyExists` (board 15015, review 245).
-    fn link_fresh_own(&self, raw_path: &str, path: &str) -> io::Result<()> {
-        match self.dir.link(raw_path, path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                self.dir.remove(path)?;
-                self.dir.link(raw_path, path)
-            }
-            Err(err) => Err(err),
+    /// Removes the file at `path`, which a failed seal made of an extent stored on its own.
+    fn unmake_own(&self, path: &str) -> io::Result<()> {
+        // First: a removal that fails may have been made.
+        self.own_unmade.store(true, Ordering::Relaxed);
+        self.dir.remove(path)
+    }
+
+    /// Makes durable the removals of [`LocalCell::unmake_own`], if any were made since it last did.
+    fn sync_unmade_own(&self) -> io::Result<()> {
+        if self.own_unmade.load(Ordering::Relaxed) {
+            self.dir.sync_dir(&cell_dir(EXTENTS, self.cell.id))?;
+            self.dir.barrier()?;
+            self.own_unmade.store(false, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// Writes `extent`'s own file, framed, of its `len` bytes, which `read` reads, by ranges, into
@@ -1191,7 +1201,9 @@ impl<D: Dir> LocalCell<D> {
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         let path = extent_path(extent);
-        let file = self.create_fresh_own(&path).with_context(|| format!("creating {path}"))?;
+        let file = self
+            .make_own(&path, || self.dir.create(&path, true))
+            .with_context(|| format!("creating {path}"))?;
         let written = (|| -> Result<u64, Error> {
             let (dek, key) = self.keys.try_encrypting()?;
             let mut packer = extent_frame::Packer::new((&dek, key));
@@ -1221,7 +1233,7 @@ impl<D: Dir> LocalCell<D> {
             Ok(size) => Ok(size),
             Err(err) => {
                 // Remove partial own-extent file so retry starts cleanly (board 15015).
-                let _ = self.dir.remove(&path);
+                let _ = self.unmake_own(&path);
                 Err(err)
             }
         }

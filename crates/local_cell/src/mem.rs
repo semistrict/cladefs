@@ -191,6 +191,14 @@ impl MemDisk {
         Self::over(State { capacity: Some(capacity), ..State::default() }, false)
     }
 
+    /// Makes its disk take `more` bytes past what it holds, counted, then refuse what would pass
+    /// them with `ENOSPC`, as one of a capacity does ([`MemDisk::with_capacity`]), until it is next
+    /// told; or takes any, if `None`.
+    pub fn take_at_most(&self, more: Option<u64>) {
+        let mut state = self.state.lock().unwrap();
+        state.capacity = more.map(|more| state.used() + more);
+    }
+
     /// The directory holding `state`, on a disk of its own that says what it holds.
     fn over(state: State, serial: bool) -> Self {
         let state = Arc::new(Mutex::new(state));

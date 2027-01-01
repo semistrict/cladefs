@@ -348,6 +348,10 @@ pub struct LocalCell<D: Dir> {
     /// Pending [`crate::peer_wal::ReplicaRecord`]s captured during `flush` and awaiting shipment
     /// to the active backup peer (pruned as S3 acknowledges commits).
     peer_wal_outbox: std::sync::Mutex<crate::peer_wal::Outbox>,
+    /// A failed seal removed the file it had made of an extent stored on its own, since
+    /// `extents/` was last synced for it: a power loss may bring the file back, which the next seal
+    /// makes one of the same name of ([`LocalCell::make_own`]). Under the state's lock.
+    own_unmade: std::sync::atomic::AtomicBool,
     /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
     /// flusher of an idle cell sleeps on, with no timer (board 16889).
     ordered: event_listener::Event,
@@ -1104,6 +1108,7 @@ impl<D: Dir> LocalCell<D> {
             incarnation: node_local::Incarnation::now(),
             peer_wal_capture: std::sync::atomic::AtomicBool::new(false),
             peer_wal_outbox: std::sync::Mutex::default(),
+            own_unmade: std::sync::atomic::AtomicBool::new(false),
             ordered: event_listener::Event::new(),
         }
     }
