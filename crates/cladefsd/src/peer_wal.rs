@@ -119,6 +119,7 @@ fn peer_wal_err_to_status(err: PeerWalError) -> Status {
         PeerWalError::NotOpen { cell, writer_epoch } => Status::failed_precondition(format!(
             "peer_wal: not_open cell={cell} epoch={writer_epoch}"
         )),
+        PeerWalError::NoReplica => Status::failed_precondition("peer_wal: no_replica"),
         PeerWalError::ResourceExhausted => Status::resource_exhausted("peer_wal: disk full"),
         PeerWalError::BacklogFull { .. } => Status::resource_exhausted(format!("peer_wal: {err}")),
         PeerWalError::Invalid(msg) => Status::invalid_argument(msg),
@@ -139,6 +140,7 @@ fn status_to_peer_wal_err(status: Status) -> PeerWalError {
         Code::FailedPrecondition if msg.contains("wrong_incarnation") => {
             PeerWalError::WrongIncarnation
         }
+        Code::FailedPrecondition if msg.contains("no_replica") => PeerWalError::NoReplica,
         Code::FailedPrecondition if msg.contains("fenced") => {
             let parse_u64 = |key: &str| {
                 // Diagnostic-only epoch numbers in gRPC status text; fall back to 0 if an older
@@ -1132,5 +1134,7 @@ mod tests {
             matches!(fenced, PeerWalError::Fenced { writer_epoch: 7, promised_epoch: 11 }),
             "{fenced:?}"
         );
+        let gone = status_to_peer_wal_err(peer_wal_err_to_status(PeerWalError::NoReplica));
+        assert_eq!(gone, PeerWalError::NoReplica);
     }
 }

@@ -148,6 +148,7 @@ A target that restarted hears of it again when the hand-over is asked for again,
 A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
 
 A take whose `B1` restarted with a fresh incarnation is refused with `WalRestarted`, as waiting for `B1` to come back can never recover the wiped NVMe replica.
+So is one whose `B1` has run on and has no replica of the cell, with `WalGone` (`named_replica_is_there`): the head names `B1` from before the first commit `B1` acknowledges until S3 has them all, so a replica that is missing went by a fault, and may have held commits S3 lacks.
 Any other refusal from `B1` (such as a local disk read error) is reported as `WalUnreadable`, and unattended drain keeps retrying transient errors.
 
 ### 6. Orphan Self-Drain on `B1`

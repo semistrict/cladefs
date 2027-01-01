@@ -226,6 +226,10 @@ pub enum PeerWalError {
     EpochConflict { existing_epoch: u64 },
     #[error("no active replica session for {cell} epoch {writer_epoch}")]
     NotOpen { cell: CellId, writer_epoch: u64 },
+    /// The peer, up since it was attached, has no replica of a cell whose head names one of its: a
+    /// fault whatever made it go, as a head that names a peer no more comes before its `Drop`.
+    #[error("backup peer no longer has the cell's replica, which the cell's head names")]
+    NoReplica,
     #[error("backup peer out of disk capacity")]
     ResourceExhausted,
     /// The peer holds as much of the cell as it may, less than `needed` bytes: the record
@@ -253,6 +257,8 @@ impl PeerWalError {
             // The peer restarted with a new incarnation (wiping its process-scoped NVMe WAL):
             // waiting can never recover this replica.
             Self::WrongIncarnation => bucket_cell::Error::WalRestarted { cell, wal },
+            // Nor if the peer let go of it: it never comes back.
+            Self::NoReplica => bucket_cell::Error::WalGone { cell, wal },
             // Any other refusal (including transient peer disk `Io`): report why it failed while
             // letting unattended drain keep retrying transient errors.
             Self::Fenced { .. }
@@ -1046,7 +1052,9 @@ impl PeerWalStore {
     }
 
     /// Atomically fences `cell` at `new_epoch` (`fence_before_read`), and gives every stored
-    /// [`ReplicaRecord`] in segment/append order, read as it is asked for.
+    /// [`ReplicaRecord`] in segment/append order, read as it is asked for: refused, if it has no
+    /// replica of the cell, as one that holds nothing reads no different from one that is gone with
+    /// commits answered for (board 20613).
     ///
     /// Acquires the per-cell `io_lock` before raising `promised_epoch` and snapshotting segment
     /// offsets so no concurrent `append` can straddle the fence (review #1540 #6485).
@@ -1082,8 +1090,8 @@ impl PeerWalStore {
                 replica_end,
             }
         );
-        let segments = entry.active.iter().flat_map(|active| active.segments.values());
-        let files: VecDeque<Reading> = segments
+        let Some(active) = &entry.active else { return Err(PeerWalError::NoReplica) };
+        let files: VecDeque<Reading> = (active.segments.values())
             .map(|segment| Reading { file: Arc::clone(&segment.file), at: 0, len: segment.offset })
             .collect();
         let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit());

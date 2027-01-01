@@ -7,8 +7,8 @@
 //! reads (`abort_only_before_cas`, docs/design/peer-wal.md).
 
 use super::{
-    ATTACH_WITHIN, WalLatencyGuard, create_wal_disk, host_index_for_addr, open_cell_retrying,
-    take_wal_cell, wait_for_attached_peer, wal_block,
+    ATTACH_WITHIN, WalLatencyGuard, create_wal_disk, host_index_for_addr, lose_writer_with_a_tail,
+    open_cell_retrying, take_wal_cell, wait_for_attached_peer, wal_block,
 };
 use crate::{Bound, Kept, connect, daemon_on, guest, hosts_keeping, manager};
 use bucket_cell::faults::{Odds, Seeded, SeededBackend};
@@ -380,6 +380,47 @@ async fn a_handoff_whose_answer_is_lost_keeps_the_peer_a_taker_failed_to_read() 
 #[madsim::test]
 async fn a_handoff_whose_answer_is_lost_until_the_cell_is_taken_loses_nothing() {
     a_handoffs_answer_is_lost(Mended::OnceTakenWhole).await;
+}
+
+/// The head names a backup peer that runs on without the cell's replica, the only copy of what the
+/// guest was answered (board 20613): the cell's next host is refused it, and told that waiting is no
+/// use, rather than have it without those commits and hear of nothing. Told to drop them, it has it.
+#[madsim::test]
+async fn a_cell_whose_named_replica_is_gone_is_refused() {
+    const HOSTS: u8 = 3;
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = crate::world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::peer_wal(HOSTS));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    all_serve(&mgr, HOSTS).await;
+    let cell = create_wal_disk(&mgr).await;
+    let (_, attached) = lose_writer_with_a_tail(&nodes, &bucket, &faults, cell).await;
+    let peer = host_index_for_addr(&attached.addr, HOSTS);
+    let taker = (2..=HOSTS).find(|host| *host != peer).unwrap();
+
+    // No code lets go of it while the head names it: this stands for a fault that does.
+    let node = nodes[usize::from(peer) - 1].clone();
+    let store = daemon_on(node.id()).unwrap().peer_wal_store().unwrap().clone();
+    let id = CellId { tenant: 0, id: cell };
+    let gone = async move { store.drop_replica(id, attached.incarnation, attached.epoch).await };
+    node.spawn(gone).await.unwrap().unwrap();
+
+    let take =
+        |token, force| mgr.spawn(async move { take_wal_cell(taker, cell, token, force).await });
+    // Until it is told: a taker that doesn't reach the peer is told to wait (`peer_wal.fence_lost`).
+    let bound = Bound::new(Duration::from_secs(120));
+    loop {
+        let refused = take(20, false).await.unwrap();
+        let refused = refused.expect_err("the cell opens without its commits");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+        if refused.message().contains("no longer has them") {
+            break;
+        }
+        assert!(!bound.passed(), "the taker is never told that they are gone, {bound}: {refused}");
+    }
+    take(21, true).await.unwrap().expect("the cell is taken, its commits dropped");
 }
 
 /// As [`a_handoffs_answer_is_lost`], of the write that names a cell's first peer: no commit is

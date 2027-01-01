@@ -609,7 +609,7 @@ A writer whose peer has no more room than that waits for object storage instead,
 
 #### Permanent double-node loss (`declare-wal-lost`)
 
-If **both** the writer and its backup peer are permanently lost simultaneously before the tail reached object storage, takeover safely refuses with `FAILED_PRECONDITION` (`WalHeld` when the peer is unreachable, or `WalRestarted` when it restarted with a fresh incarnation) naming the lost backup peer's incarnation UUID.
+If **both** the writer and its backup peer are permanently lost simultaneously before the tail reached object storage, takeover safely refuses with `FAILED_PRECONDITION` (`WalHeld` when the peer is unreachable, `WalRestarted` when it restarted with a fresh incarnation, or `WalGone` when it runs on without the cell's replica, which only a fault explains) naming the lost backup peer's incarnation UUID.
 
 **Irreversible across all tenants.**
 Confirm that both the writer and the named backup incarnation are permanently dead and fenced before declaring loss.

@@ -89,18 +89,18 @@ impl Error {
         })
     }
 
-    /// Whether the failure is a permanent Peer WAL backup restart
-    /// (`bucket_cell::Error::WalRestarted`, i.e. the backup peer restarted with a new incarnation
-    /// and wiped its process-scoped NVMe WAL) that waiting/retrying cannot resolve.
-    pub fn is_wal_restarted(&self) -> bool {
+    /// Whether what a Peer WAL backup held of the cell is gone for good, so that waiting or asking
+    /// again can't recover it: the peer restarted, and wiped its process-scoped NVMe WAL
+    /// (`bucket_cell::Error::WalRestarted`), or has no replica of the cell any more
+    /// (`bucket_cell::Error::WalGone`).
+    pub fn is_wal_lost(&self) -> bool {
+        use bucket_cell::Error::{WalGone, WalRestarted};
         self.0.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<bucket_cell::Error>(),
-                Some(bucket_cell::Error::WalRestarted { .. })
-            ) || matches!(
-                cause.downcast_ref::<local_cell::upload::Failure>(),
-                Some(local_cell::upload::Failure::Bucket(bucket_cell::Error::WalRestarted { .. }))
-            )
+            let bucket = match cause.downcast_ref::<local_cell::upload::Failure>() {
+                Some(local_cell::upload::Failure::Bucket(error)) => Some(error),
+                _ => cause.downcast_ref::<bucket_cell::Error>(),
+            };
+            matches!(bucket, Some(WalRestarted { .. } | WalGone { .. }))
         })
     }
 
