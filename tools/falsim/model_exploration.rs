@@ -506,15 +506,22 @@ impl std::fmt::Display for NotSent {
 impl std::error::Error for NotSent {}
 
 fn agent_call(ip: Ipv4Addr, req: &Value, timeout: Duration) -> Result<Value> {
-    let mut stream =
-        TcpStream::connect_timeout(&(ip, AGENT_PORT).into(), timeout).map_err(|err| {
-            anyhow::Error::new(NotSent).context(format!("connecting to {ip}:{AGENT_PORT}: {err}"))
-        })?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
     let mut line = serde_json::to_vec(req)?;
     line.push(b'\n');
-    stream.write_all(&line)?;
+    let not_sent = |err: std::io::Error| {
+        anyhow::Error::new(NotSent).context(format!("reaching {ip}:{AGENT_PORT}: {err}"))
+    };
+    let mut stream =
+        TcpStream::connect_timeout(&(ip, AGENT_PORT).into(), timeout).map_err(not_sent)?;
+    stream.set_read_timeout(Some(timeout)).map_err(not_sent)?;
+    stream.set_write_timeout(Some(timeout)).map_err(not_sent)?;
+    // Failed at its first write, none of it went. Later, some may have, and the agent has it.
+    let sent = match stream.write(&line) {
+        Ok(0) => return Err(not_sent(std::io::ErrorKind::WriteZero.into())),
+        Ok(sent) => sent,
+        Err(err) => return Err(not_sent(err)),
+    };
+    stream.write_all(line.get(sent..).unwrap_or_default())?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
@@ -672,6 +679,12 @@ fn driver_run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Resul
         text.push_str(&String::from_utf8_lossy(&output.stderr));
     }
     Ok((output.status.code().unwrap_or(128), text))
+}
+
+fn fetch_incarnation(ip: Ipv4Addr) -> Option<u64> {
+    // Unanswered as the host starts: its caller says whether to ask again.
+    let resp = agent_call(ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2)).ok()?;
+    resp.get("incarnation").and_then(Value::as_u64).filter(|&incarnation| incarnation != 0)
 }
 
 fn fetch_host_boot_id(ip: Ipv4Addr) -> Option<u64> {
@@ -1167,6 +1180,24 @@ impl VmExecutor {
     }
 
     fn refresh_host_identities(&mut self, host: u8) -> Result<()> {
+        // Before its new boot and incarnation are learned: what is lost is the last ones.
+        if self.nemesis {
+            // Marked before, and kept by what it is known to have gone through since.
+            if self.marked.contains(&host) {
+                let mut kept = None;
+                for _ in 0..HEAL_ATTEMPTS {
+                    kept = self.disk_kept(host);
+                    if kept.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
+                }
+                if !kept.with_context(|| format!("host {host}'s disk can't be read"))? {
+                    record_falsim_hit("model_unseen_crash.DiskLost");
+                    self.note_unseen_crash(host, Crash::DiskLost);
+                }
+            }
+        }
         let (_, ip) = self.host_info(host);
         let mut boot = fetch_host_boot_id(ip);
         if self.nemesis {
@@ -1191,28 +1222,22 @@ impl VmExecutor {
                 }
             }
         }
-        if let Ok(resp) = agent_call(ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2))
-            && let Some(inc) = resp.get("incarnation").and_then(Value::as_u64)
-            && inc != 0
-        {
-            self.host_incarnations.insert(host, inc);
+        let mut incarnation = fetch_incarnation(ip);
+        if self.nemesis {
+            // As its boot: an ephemeral cell made by one that is not known could not be given up.
+            for _ in 0..HEAL_ATTEMPTS {
+                if incarnation.is_some() {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+                incarnation = fetch_incarnation(ip);
+            }
+            ensure!(incarnation.is_some(), "host {host} does not tell its incarnation");
+        }
+        if let Some(incarnation) = incarnation {
+            self.host_incarnations.insert(host, incarnation);
         }
         if self.nemesis {
-            // Marked before, and kept by what it is known to have gone through since.
-            if self.marked.contains(&host) {
-                let mut kept = None;
-                for _ in 0..HEAL_ATTEMPTS {
-                    kept = self.disk_kept(host);
-                    if kept.is_some() {
-                        break;
-                    }
-                    std::thread::sleep(HEAL_AGAIN_AFTER);
-                }
-                if !kept.with_context(|| format!("host {host}'s disk can't be read"))? {
-                    record_falsim_hit("model_unseen_crash.DiskLost");
-                    self.note_unseen_crash(host, Crash::DiskLost);
-                }
-            }
             self.mark_disk(host)?;
             self.marked.insert(host);
         }
@@ -8040,6 +8065,10 @@ fn run_stat_after_restart_workload() -> Result<()> {
     for op in explore_ops(&[tape::decode_schedule(&first).ops])? {
         exec.execute_op(op)?;
     }
+    // Or it passed without asking: its one schedule restarts a daemon and has to get that far.
+    let asked = exec.report.milestones.contains("reopened_after_restart");
+    sdk::always!(asked, "stat-after-restart-not-asked", "no StatCell was asked after a restart");
+    ensure!(asked, "no StatCell was asked after a restart");
     exec.heal_and_verify_all()
 }
 
