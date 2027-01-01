@@ -6,7 +6,7 @@
 # Race UFFD and commit-vq against reclaim and a clean drain.
 set -eu
 
-export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
+export PATH="/app/bin:/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 
 # A failure is told to Falsim through the device /dev/falsim, and coverage through the file its init
 # mounts at /dev/falsim-cov. Writes to either go unnoticed when it isn't there (report_fail,
@@ -78,7 +78,7 @@ run_uffd_commit_vq() {
     MEM_CELL=""
     _attempt=0
     while [ "$_attempt" -lt 5 ] && [ -z "$MEM_CELL" ]; do
-        _create_out=$(agent_exec 10.0.0.2 5000 "/app/bin/cladefs-memory-driver create-ephemeral-memory /run/cladefsd/control.sock 1048576")
+        _create_out=$(agent_exec 10.0.0.2 5000 "cladefs-memory-driver create-ephemeral-memory /run/cladefsd/control.sock 1048576")
         _hdr=$(printf '%s\n' "$_create_out" | head -n 1)
         case "$_hdr" in
             "RC 0 "*)
@@ -96,8 +96,8 @@ run_uffd_commit_vq() {
 
     # Concurrently hit host-a/host-b with cladefs-chaos-client (also emits /tmp/chaos-model.json for audit).
     ORCH_PID=""
-    if [ -x /app/bin/cladefs-chaos-client ]; then
-        /app/bin/cladefs-chaos-client orchestrate \
+    if command -v cladefs-chaos-client >/dev/null 2>&1; then
+        cladefs-chaos-client orchestrate \
             10.0.0.2:9101 \
             10.0.0.3:9101 \
             --suite concurrent_control \
@@ -112,7 +112,7 @@ run_uffd_commit_vq() {
     # concurrently with faults & commits, avoiding shell/nc process-spawn churn.
     _vq_rounds="${CHAOS_VQ_ROUNDS}"
     [ "$_vq_rounds" -lt 10 ] && _vq_rounds=10
-    _stress_out=$(agent_exec 10.0.0.2 6000 "/app/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS} --reclaim-nodes 4")
+    _stress_out=$(agent_exec 10.0.0.2 6000 "cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS} --reclaim-nodes 4")
     _stress_hdr=$(printf '%s\n' "$_stress_out" | head -n 1)
     printf '%s\n' "$_stress_out"
 
@@ -136,7 +136,7 @@ run_uffd_commit_vq() {
     # Foreground Phase 2: SIGTERM clean drain while UFFD + F_COMMIT_VQ is actively running on host-a.
     rm -f /tmp/vq-drain.out
     (
-        agent_exec 10.0.0.2 4000 "/app/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds 6 --threads ${CHAOS_VQ_THREADS} --seed 99" > /tmp/vq-drain.out 2>&1 || true
+        agent_exec 10.0.0.2 4000 "cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds 6 --threads ${CHAOS_VQ_THREADS} --seed 99" > /tmp/vq-drain.out 2>&1 || true
     ) &
     VQ_DRAIN_PID=$!
     sleep 0.15
@@ -162,7 +162,7 @@ run_uffd_commit_vq() {
     }
 
     # Best-effort cleanup of the ephemeral memory cell.
-    agent_exec 10.0.0.2 2000 "/app/bin/cladefsctl --timeout 2 delete ${MEM_CELL}" > /dev/null 2>&1 || true
+    agent_exec 10.0.0.2 2000 "cladefsctl --timeout 2 delete ${MEM_CELL}" > /dev/null 2>&1 || true
 
     ORCH_RC=0
     if [ -n "$ORCH_PID" ]; then

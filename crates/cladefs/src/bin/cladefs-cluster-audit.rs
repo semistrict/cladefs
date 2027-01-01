@@ -1181,7 +1181,7 @@ mod imp {
 
         // 2. Per-host audits via `chaos-agent` TCP EXEC protocol.
         let host_cmd = format!(
-            "/bin/cladefs-cluster-audit host --data-root {} --pid-file {} --max-fds {} \
+            "cladefs-cluster-audit host --data-root {} --pid-file {} --max-fds {} \
              --check-drain-ms {} --s3 {}",
             shell_quote(&cfg.data_root),
             shell_quote(&cfg.pid_file),

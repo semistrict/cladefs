@@ -1573,7 +1573,7 @@ mod imp {
         let mut final_disk_size = disk_size;
         if do_resize && !discard_crash_check && disk_size < window_bytes {
             let new_size = window_bytes;
-            let status = std::process::Command::new("/bin/cladefsctl")
+            let status = std::process::Command::new("cladefsctl")
                 .args(["--timeout", "2", "resize", &disk_cell.to_string(), &new_size.to_string()])
                 .status()
                 .context("spawning cladefsctl resize")?;

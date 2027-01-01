@@ -67,7 +67,7 @@ fn workload(case: &str, fast: bool) -> Result<()> {
     sim::checkpoint()?;
 
     if !fast {
-        return run(Command::new("/app/bin/cladefs-falsim-driver")
+        return run(Command::new("cladefs-falsim-driver")
             .arg("chaos-oracle")
             .args(hosts.iter().map(|h| format!("{h}:9100")))
             .args(["--ops", "36", "--suite", case, "--budget-ms", "3000"]));
@@ -81,7 +81,7 @@ fn workload(case: &str, fast: bool) -> Result<()> {
             std::fs::write(MODEL, br#"{"cells":{}}"#)?;
         }
     } else {
-        let mut client = Command::new("/app/bin/cladefs-chaos-client");
+        let mut client = Command::new("cladefs-chaos-client");
         client.arg("orchestrate").args(hosts.iter().map(|h| format!("{h}:9101")));
         if case == "k8s_rolling_churn" {
             client.args(["--zones", "zone-a,zone-b,zone-c"]);
@@ -98,7 +98,7 @@ fn workload(case: &str, fast: bool) -> Result<()> {
         ]))?;
     }
     let agents = hosts.iter().map(|h| format!("{h}:9100")).collect::<Vec<_>>().join(",");
-    run(Command::new("/app/bin/cladefs-cluster-audit").args([
+    run(Command::new("cladefs-cluster-audit").args([
         "cluster",
         "--s3",
         "http://10.0.0.1:9000",

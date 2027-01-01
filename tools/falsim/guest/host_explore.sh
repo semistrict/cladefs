@@ -10,10 +10,7 @@
 # cladefsd panic or BUGGIFY VIOLATION straight to `/dev/falsim`.
 set -eu
 
-# The chaos agent and Firecracker launcher use absolute /bin paths.
-ln -sf /app/bin/* /bin/
-
-export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
+export PATH="/app/bin:/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 NODE_NAME="${NODE_NAME:-host}"
 DAEMON_MEM_BYTES="${DAEMON_MEM_BYTES:-67108864}"
 # What the daemon's memory governor leaves free of the guest's 256 MiB: by default half, which would
@@ -53,12 +50,12 @@ mkdir -p /run/cladefsd /data/cells /data/ephemeral /tmp/logs
 # Start chaos-agent immediately so driver can probe HEALTH and panic watchdog runs from t=0.
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
 # `/dev/falsim-cov` probes active on harness helpers (`CLADEFS_FALSIM_NO_SANCOV=1`).
-CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-falsim-driver chaos-agent 0.0.0.0:9100 > /tmp/logs/chaos-agent.log 2>&1 < /dev/null &
+CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver chaos-agent 0.0.0.0:9100 > /tmp/logs/chaos-agent.log 2>&1 < /dev/null &
 AGENT_PID=$!
 
 # Start fast in-process chaos-client agent alongside chaos-agent when installed (board 15730).
-if [ -x /bin/cladefs-chaos-client ]; then
-    CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-chaos-client agent \
+if command -v cladefs-chaos-client >/dev/null 2>&1; then
+    CLADEFS_FALSIM_NO_SANCOV=1 cladefs-chaos-client agent \
         --listen 0.0.0.0:9101 \
         --control /run/cladefsd/control.sock \
         --vms /run/cladefsd/vms.sock \
@@ -69,11 +66,11 @@ fi
 # Optional concurrent live GC sweeps racing against writers, forks, and crashes.
 # Run cladefs-gc as a single persistent --every loop so it registers one SanCov module per host
 # instead of re-execing and registering 100+ transient modules per branch.
-if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && [ -x /bin/cladefs-gc ]; then
+if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && command -v cladefs-gc >/dev/null 2>&1; then
     (
         sleep 0.6
         while true; do
-            /bin/cladefs-gc "$CLADEFSD_BUCKET" --every 0.4 --lease 2 >> /tmp/logs/cladefs-gc.log 2>&1 || true
+            cladefs-gc "$CLADEFSD_BUCKET" --every 0.4 --lease 2 >> /tmp/logs/cladefs-gc.log 2>&1 || true
             if grep -qE "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log 2>/dev/null; then
                 LINE=$(grep -m1 -E "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log || true)
                 printf 'falsim-sdk 1 always fail cladefs_gc_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/falsim 2>/dev/null || true
@@ -92,7 +89,7 @@ while true; do
     rm -f /run/cladefsd/vms.sock /run/cladefsd/control.sock
     INIT_EP="${CLADEFSD_INIT_ENDPOINT:-10.0.0.1:9000}"
     INIT_BK="${CLADEFSD_INIT_BUCKET:-cladefs}"
-    CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-falsim-driver s3-init \
+    CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver s3-init \
         "$INIT_EP" \
         "$INIT_BK" \
         "$AWS_ACCESS_KEY_ID" \
@@ -185,9 +182,9 @@ TOML
     fi
     export CLADEFS_CONFIG="/tmp/cladefsd.toml"
     if [ -n "${CLADEFSD_NOFILE:-}" ]; then
-        (ulimit -n "$CLADEFSD_NOFILE" && exec /bin/cladefsd --config /tmp/cladefsd.toml) >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &
+        (ulimit -n "$CLADEFSD_NOFILE" && exec cladefsd --config /tmp/cladefsd.toml) >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &
     else
-        /bin/cladefsd --config /tmp/cladefsd.toml >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &
+        cladefsd --config /tmp/cladefsd.toml >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &
     fi
     CLADEFSD_PID=$!
     echo "$CLADEFSD_PID" > /run/cladefsd/cladefsd.pid

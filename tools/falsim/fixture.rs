@@ -23,6 +23,8 @@ fn setting<T: std::str::FromStr>(key: &str, default: T) -> Result<T> {
     }
 }
 
+const GUEST_PATH: &str = "PATH=/app/bin:/bin:/falsim/tools:/falsim/tools/bin";
+
 fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
     let vm = case.starts_with("vm_");
     let handover = case == "vm_handover";
@@ -36,7 +38,7 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
             "sched_fuzz_ppm": 100000, "nodes": [{
                 "name": "vm-host", "root": root, "ip": "10.0.0.2", "nested_kvm": true,
                 "disk_mib": 512, "disk_mount": "/data",
-                "env": ["VM_ROUNDS=3", "VM_STEPS=24", "VM_VCPUS=2"]
+                "env": [GUEST_PATH, "VM_ROUNDS=3", "VM_STEPS=24", "VM_VCPUS=2"]
             }]
         }))?);
     }
@@ -54,7 +56,7 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
             "mem_mib": 128, "disk_mib": 192, "disk_mount": "/data",
         })
     };
-    let mut vars = vec!["S3_FAULTS=1", "S3_NO_SYNC=1"];
+    let mut vars = vec![GUEST_PATH, "S3_FAULTS=1", "S3_NO_SYNC=1"];
     if two {
         protected.push("bucket-b");
         let mut secondary = vars.clone();
@@ -77,6 +79,7 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
     for &(name, ip, zone) in &hosts {
         let peers = if churn { "" } else { "10.0.0.2:7000,10.0.0.3:7000" };
         let mut vars = vec![
+            GUEST_PATH.into(),
             format!("NODE_NAME={name}"),
             "CLADEFSD_TOKEN=1".into(),
             format!("CLADEFSD_PEER_ADDRESS={ip}:7000"),
@@ -145,10 +148,14 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
     }
     let ips = hosts.iter().map(|h| h.1).collect::<Vec<_>>().join(" ");
     let driver = if handover {
-        vec!["VM_ROUNDS=2".into(), "VM_STEPS=12".into(), "VM_VCPUS=2".into()]
+        vec![GUEST_PATH.into(), "VM_ROUNDS=2".into(), "VM_STEPS=12".into(), "VM_VCPUS=2".into()]
     } else {
         let budget = if sweep || churn { 5000 } else { 1500 };
-        let mut vars = vec![format!("CHAOS_HOST_IPS={ips}"), format!("CHAOS_BUDGET_MS={budget}")];
+        let mut vars = vec![
+            GUEST_PATH.into(),
+            format!("CHAOS_HOST_IPS={ips}"),
+            format!("CHAOS_BUDGET_MS={budget}"),
+        ];
         vars.extend([
             "CHAOS_WORKERS=4", "CLADEFS_FALSIM_NO_SANCOV=1",
             "AWS_ACCESS_KEY_ID=cladefstest", "AWS_SECRET_ACCESS_KEY=cladefstestsecret",
