@@ -493,9 +493,23 @@ fn decode_hex(raw: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A request that failed before any of it was sent: the daemon never heard of it.
+#[derive(Debug)]
+struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("never sent")
+    }
+}
+
+impl std::error::Error for NotSent {}
+
 fn agent_call(ip: Ipv4Addr, req: &Value, timeout: Duration) -> Result<Value> {
-    let mut stream = TcpStream::connect_timeout(&(ip, AGENT_PORT).into(), timeout)
-        .with_context(|| format!("connecting to {ip}:{AGENT_PORT}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&(ip, AGENT_PORT).into(), timeout).map_err(|err| {
+            anyhow::Error::new(NotSent).context(format!("connecting to {ip}:{AGENT_PORT}: {err}"))
+        })?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let mut line = serde_json::to_vec(req)?;
@@ -939,6 +953,12 @@ struct VmExecutor {
     last_refusal: Option<Value>,
     /// The last take got as far as a `CreateCell` that may have reached the bucket.
     take_begun: bool,
+    /// The first `StatCell` once a daemon restarted must answer.
+    stat_at_once: bool,
+    /// Cells told deleted from under a hand-over: none may have a live head.
+    told_deleted: BTreeSet<u64>,
+    /// Hosts whose disks have [`DISK_MARK`], for all the executor knows.
+    marked: BTreeSet<u8>,
     /// Final verification has begun: what it does itself says nothing of what the steps reach.
     healed: bool,
     plan_seq: u64,
@@ -1003,6 +1023,9 @@ impl VmExecutor {
             host_crashes: BTreeMap::new(),
             last_refusal: None,
             take_begun: false,
+            stat_at_once: false,
+            told_deleted: BTreeSet::new(),
+            marked: BTreeSet::new(),
             healed: false,
             plan_seq: 1,
             wal_follows_witness: track_wal_follows.then(WalFollowsWitness::default),
@@ -1072,43 +1095,92 @@ impl VmExecutor {
         bail!("host {host}'s disk can't be marked");
     }
 
-    fn mark_disks(&self) -> Result<()> {
-        (1..=self.host_count()).try_for_each(|host| self.mark_disk(host))
+    /// Learns each host's boot and marks its disk, before the first operation.
+    fn mark_disks(&mut self) -> Result<()> {
+        (1..=self.host_count()).try_for_each(|host| self.refresh_host_identities(host))
     }
 
-    /// Tells the model of a crash of `host` that nemesis made, if one did: its disk is another, or
-    /// its daemon's boot is.
-    fn note_unseen_crash(&mut self, host: u8) -> Result<()> {
+    /// Whether `host`'s disk is the one that was marked; `None` if it does not say.
+    fn disk_kept(&self, host: u8) -> Option<bool> {
         let (_, ip) = self.host_info(host);
         let look = format!("if [ -e {DISK_MARK} ]; then echo kept; else echo lost; fi");
-        let mut kept = None;
-        for _ in 0..HEAL_ATTEMPTS {
-            if let Ok((Some(0), said)) = chaos_agent_exec(ip, 4000, &look) {
-                kept = Some(said.contains("kept"));
-                break;
-            }
-            std::thread::sleep(HEAL_AGAIN_AFTER);
+        match chaos_agent_exec(ip, 2000, &look) {
+            Ok((Some(0), said)) if said.trim() == "kept" => Some(true),
+            Ok((Some(0), said)) if said.trim() == "lost" => Some(false),
+            // Cut off or restarting under nemesis: no evidence of either.
+            Ok(_) | Err(_) => None,
         }
-        let kept = kept.with_context(|| format!("host {host}'s disk can't be read, healed"))?;
+    }
+
+    /// Tells the model of a crash of `host` that nemesis made, if its disk or its daemon's boot says
+    /// so. Whether both said: a host that can't be asked is taken for neither crashed nor up.
+    fn reconcile_host(&mut self, host: u8) -> Result<bool> {
+        let (_, ip) = self.host_info(host);
         let known = self.host_boots.get(&host).copied();
-        let crash = match (kept, known.is_some() && fetch_host_boot_id(ip) == known) {
+        let known = known.with_context(|| format!("host {host}'s boot was never told"))?;
+        let (Some(boot), Some(kept)) = (fetch_host_boot_id(ip), self.disk_kept(host)) else {
+            return Ok(false);
+        };
+        let crash = match (kept, boot == known) {
             (false, _) => Crash::DiskLost,
             (true, false) => Crash::PowerLost,
-            (true, true) => return Ok(()),
+            (true, true) => return Ok(true),
         };
         record_falsim_hit(&format!("model_unseen_crash.{crash:?}"));
+        self.note_unseen_crash(host, crash);
+        self.refresh_host_identities(host)?;
+        Ok(true)
+    }
+
+    fn note_unseen_crash(&mut self, host: u8, crash: Crash) {
         let incarnation = self.host_incarnations.get(&host).copied().unwrap_or(0);
         if incarnation != 0 {
             self.lost_incarnations.insert(incarnation);
         }
+        self.open_guests.retain(|_, owner| *owner != host);
+        self.live_readers.retain(|reader| reader.meta.host != host);
         self.note_host_crash(host, crash, incarnation);
         self.model.on_host_restart(host);
-        Ok(())
+    }
+
+    /// Before an operation: what nemesis crashed since the last one, so that what this one is
+    /// answered counts for the boots and disks that answer. False if a host that should be up can't
+    /// be asked, and so the operation not either.
+    fn reconcile_hosts(&mut self) -> Result<bool> {
+        for host in 1..=self.host_count() {
+            if self.is_host_down(host) {
+                continue;
+            }
+            let mut told = false;
+            for _ in 0..10 {
+                told = self.reconcile_host(host)?;
+                if told {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+            }
+            if !told {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn refresh_host_identities(&mut self, host: u8) -> Result<()> {
         let (_, ip) = self.host_info(host);
-        if let Some(boot_id) = fetch_host_boot_id(ip) {
+        let mut boot = fetch_host_boot_id(ip);
+        if self.nemesis {
+            // Known for sure, or the next look would take this boot for a crash since.
+            for _ in 0..HEAL_ATTEMPTS {
+                if boot.is_some() {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+                boot = fetch_host_boot_id(ip);
+            }
+            ensure!(boot.is_some(), "host {host} does not tell its boot");
+        }
+        if let Some(boot_id) = boot {
             let prev = self.host_boots.insert(host, boot_id);
             if prev != Some(boot_id) {
                 if let Some(old_boot) = prev {
@@ -1126,7 +1198,23 @@ impl VmExecutor {
             self.host_incarnations.insert(host, inc);
         }
         if self.nemesis {
+            // Marked before, and kept by what it is known to have gone through since.
+            if self.marked.contains(&host) {
+                let mut kept = None;
+                for _ in 0..HEAL_ATTEMPTS {
+                    kept = self.disk_kept(host);
+                    if kept.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
+                }
+                if !kept.with_context(|| format!("host {host}'s disk can't be read"))? {
+                    record_falsim_hit("model_unseen_crash.DiskLost");
+                    self.note_unseen_crash(host, Crash::DiskLost);
+                }
+            }
             self.mark_disk(host)?;
+            self.marked.insert(host);
         }
         self.send_zones(host)
     }
@@ -1359,7 +1447,14 @@ impl VmExecutor {
     fn call_host(&self, host: u8, req: &Value) -> Result<Value> {
         let (_, ip) = self.host_info(host);
         let resp = agent_call(ip, req, Duration::from_secs(4))?;
-        ensure!(!is_unanswered(&resp), "host {host} gave no answer: {resp}");
+        if is_unanswered(&resp) {
+            // The agent's own words for a daemon that it could not connect to.
+            let said = resp.get("error").and_then(Value::as_str).unwrap_or("");
+            if said.starts_with("connecting to ") || said.starts_with("timeout connecting to ") {
+                return Err(anyhow::Error::new(NotSent).context(format!("host {host}: {said}")));
+            }
+            bail!("host {host} gave no answer: {resp}");
+        }
         Ok(resp)
     }
 
@@ -1368,6 +1463,9 @@ impl VmExecutor {
     }
 
     fn note_host_crash(&mut self, host: u8, crash: Crash, ephemeral_incarnation: u64) {
+        if crash == Crash::DiskLost {
+            self.marked.remove(&host);
+        }
         let crashes = self.host_crashes.entry(host).or_default();
         crashes.boots += 1;
         crashes.disk_losses += u32::from(crash == Crash::DiskLost);
@@ -1469,7 +1567,10 @@ impl VmExecutor {
         self.take_begun = true;
         let create_resp = match self.call_host(host, &create_req) {
             Ok(v) => v,
-            Err(_) => return Err(None),
+            Err(err) => {
+                self.take_begun = err.downcast_ref::<NotSent>().is_none();
+                return Err(None);
+            }
         };
         if create_resp.get("ok").and_then(Value::as_bool) == Some(true) {
             let c = &mut self.model.cells[idx];
@@ -1545,7 +1646,10 @@ impl VmExecutor {
         self.take_begun = true;
         let retry_resp = match self.call_host(host, &create_req) {
             Ok(v) => v,
-            Err(_) => return Err(None),
+            Err(err) => {
+                self.take_begun = err.downcast_ref::<NotSent>().is_none();
+                return Err(None);
+            }
         };
         if retry_resp.get("ok").and_then(Value::as_bool) == Some(true) {
             self.model.cells[idx].on_left_copy = false;
@@ -1683,6 +1787,18 @@ impl VmExecutor {
     }
 
     fn execute_op(&mut self, op: Op) -> Result<Outcome> {
+        // These ask nothing of a host, and may be what brings one back.
+        let no_host = matches!(
+            op,
+            Op::BucketFault { .. }
+                | Op::NetworkFault { .. }
+                | Op::DiskFault { .. }
+                | Op::AdvanceTime { .. }
+        );
+        if self.nemesis && !no_host && !self.reconcile_hosts()? {
+            record_falsim_hit("model_step.host_unreached");
+            return Ok(Outcome::Skipped);
+        }
         let target_cell = match op {
             Op::TakeCell { cell_idx, .. }
             | Op::PlaceCell { cell_idx }
@@ -4876,6 +4992,7 @@ impl VmExecutor {
                 ) {
                     Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                         self.model.cells[idx].deletion_unsure();
+                        self.told_deleted.insert(plan.cell_id);
                         self.report.milestone("deleted_while_handed_over");
                         Ok(true)
                     }
@@ -4968,10 +5085,13 @@ impl VmExecutor {
                 // The move under way may land yet. One asked for from now on never does.
                 if let Ok(ab) = self.call_host(plan.src, &plan.base_req("abort"))
                     && is_ok(&ab)
-                    && ab.get("moved").and_then(Value::as_bool) == Some(false)
                 {
-                    plan.said_stayed = true;
-                    self.offer_to_decommissioned(plan)?;
+                    if ab.get("moved").and_then(Value::as_bool) == Some(true) {
+                        plan.said_moved = true;
+                    } else {
+                        plan.said_stayed = true;
+                        self.offer_to_decommissioned(plan)?;
+                    }
                 }
                 self.op_crash_host(plan.dst, true, true)?;
                 Ok(true)
@@ -5625,11 +5745,24 @@ impl VmExecutor {
         }
     }
 
-    /// What `host` says of cell `idx`, once it is asked for long enough. A daemon that never does is
-    /// described as it is then.
+    /// What `host` says of cell `idx`, just placed there by a daemon that just started. Asked again
+    /// when it gives no answer, or `ESTALE`: its first `StatCell` waits for a take that its own hold
+    /// keeps from ending, for 6.4 s (`wsi_PW4RiUM-er1HHoKP`), which `stat_after_restart_needs_fix`
+    /// shows. A daemon that never answers is described as it is then.
     fn stat_reopened(&self, host: u8, idx: usize) -> Result<Value> {
         let cell = &self.model.cells[idx];
         let req = json!({ "op": "StatCell", "tenant": cell.tenant, "cell": cell.cell });
+        if self.stat_at_once {
+            let said = self.call_host(host, &req);
+            let answered = matches!(&said, Ok(resp) if is_ok(resp));
+            sdk::always!(
+                answered,
+                "stat-waits-for-its-own-hold",
+                "host {host}'s first StatCell of cell {} once reopened: {said:?}",
+                cell.cell
+            );
+            return said;
+        }
         let asked = Instant::now();
         let mut last = String::new();
         while asked.elapsed() < Duration::from_secs(20) {
@@ -6079,8 +6212,16 @@ impl VmExecutor {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
             }
-            if self.nemesis && !was_down {
-                self.note_unseen_crash(h)?;
+            if self.nemesis && !was_down && !self.marked.is_empty() {
+                let mut told = false;
+                for _ in 0..HEAL_ATTEMPTS {
+                    told = self.reconcile_host(h)?;
+                    if told {
+                        break;
+                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
+                }
+                ensure!(told, "host {h} tells neither its boot nor its disk, healed");
             }
             self.refresh_host_identities(h)?;
         }
@@ -6635,7 +6776,7 @@ impl VmExecutor {
                 continue;
             }
             let lives = live.contains(&cell_b32(cell.tenant, cell.cell));
-            if cell.deleted {
+            if cell.deleted || self.told_deleted.contains(&cell.cell) {
                 sdk::always!(
                     !lives,
                     "deleted-cell-lives",
@@ -6643,6 +6784,7 @@ impl VmExecutor {
                     cell.cell
                 );
                 ensure!(!lives, "cell {} was told deleted, and its head lives", cell.cell);
+                cell.deleted = true;
             } else if cell.maybe_deleted && lives {
                 cell.maybe_deleted = false;
                 // Its host may have closed it before it refused.
@@ -6955,7 +7097,21 @@ impl VmExecutor {
                 self.sync_healed(*idx)?;
             }
         }
-        // Sweep until two in a row find nothing to take: what each says it deleted and retired.
+        // No writer is left as it sweeps, but on a host with an ephemeral cell, which has nothing
+        // but there. Each comes back without its disk, so that what is read after comes from the
+        // bucket and from no cache.
+        let mut stopped = Vec::new();
+        for host in 1..=self.host_count() {
+            let keeps = |c: &CellModel<u64>| !c.deleted && c.is_ephemeral() && c.owner == host;
+            if self.model.cells.iter().any(keeps) {
+                continue;
+            }
+            let drained = self.op_drain_host(host, false, true)?;
+            ensure!(drained == Outcome::Done, "host {host} drains not, healed: {drained:?}");
+            stopped.push(host);
+        }
+        // Until two sweeps in a row read every cell and find nothing to take: one that left a cell
+        // aside, held by another pass or changed meanwhile, says nothing of it.
         let mut quiet = 0;
         let mut said = String::new();
         for _ in 0..HEAL_ATTEMPTS {
@@ -6968,22 +7124,27 @@ impl VmExecutor {
                 .find(|line| line.contains(" held by other passes"))
                 .with_context(|| format!("a collector sweep without its totals: {out}"))?;
             let idle = total.contains("deleted 0 (") && total.contains("retired 0 references");
-            quiet = if idle { quiet + 1 } else { 0 };
+            let whole = [
+                " 0 held by other passes",
+                " 0 swept by them since",
+                " 0 changing as read",
+                " 0 of formats",
+                " 0 failed",
+            ];
+            let whole = whole.iter().all(|none| total.contains(none));
+            quiet = if idle && whole { quiet + 1 } else { 0 };
             said = out;
             if quiet == 2 {
                 break;
             }
+            if !whole {
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+            }
         }
         ensure!(quiet == 2, "the collector never finds the bucket clean: {said}");
-        // Every host starts anew, without its disk, so that what is read comes from the bucket and
-        // from no cache. One with an ephemeral cell, which has nothing there, stays.
-        for host in 1..=self.host_count() {
-            let keeps = |c: &CellModel<u64>| !c.deleted && c.is_ephemeral() && c.owner == host;
-            if self.model.cells.iter().any(keeps) {
-                continue;
-            }
-            let drained = self.op_drain_host(host, true, true)?;
-            ensure!(drained == Outcome::Done, "host {host} drains not, healed: {drained:?}");
+        for host in stopped {
+            let started = self.op_restart_host(host)?;
+            ensure!(started == Outcome::Done, "host {host} starts not, healed: {started:?}");
         }
         for idx in live {
             let c = &self.model.cells[idx];
@@ -7870,6 +8031,18 @@ fn run_core_and_config_workload() -> Result<()> {
     exec.heal_and_verify_all()
 }
 
+/// The schedule that `wsi_PW4RiUM-er1HHoKP` was found by.
+fn run_stat_after_restart_workload() -> Result<()> {
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false);
+    exec.stat_at_once = true;
+    let first = corpus::core_and_config_seeds().into_iter().next().context("no such schedule")?;
+    for op in explore_ops(&[tape::decode_schedule(&first).ops])? {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()
+}
+
 /// Peer WALs whose writer, backup or both are lost.
 fn run_peer_wal_corpus_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
@@ -8274,4 +8447,19 @@ fn model_handover_corpus_first() -> Result<()> {
 )]
 fn model_handover_corpus_second() -> Result<()> {
     reported(run_handover_corpus_workload(1))
+}
+
+#[falsim_test::test(
+    ModelCluster::new("stat_after_restart_needs_fix")
+        .hosts(3)
+        .jbod()
+        .storage_14()
+        .no_buggify()
+        .default_branches(1)
+        .virtual_ms(120_000)
+        .suite()
+)]
+#[ignore = "expected to fail until wsi_PW4RiUM-er1HHoKP is fixed: StatCell waits for its own hold"]
+fn stat_after_restart_needs_fix() -> Result<()> {
+    run_stat_after_restart_workload()
 }
