@@ -11,7 +11,7 @@ use super::{
     open_cell_retrying, take_wal_cell, take_wal_request, wait_for_attached_peer,
     wait_head_wal_peer_cleared, wal_block,
 };
-use crate::{Bound, Cuts, Kept, connect, daemon_on, guest, hosts_keeping, manager};
+use crate::{Bound, Kept, connect, daemon_on, guest, hosts_keeping, manager};
 use bucket_cell::faults::{Odds, Seeded, SeededBackend};
 use bucket_cell::layout::{CellId, Record, WalPeer};
 use bucket_cell::object_bucket::ObjectBucket;
@@ -580,9 +580,9 @@ async fn a_writer_whose_named_replica_is_gone_is_not_fenced() {
     assert!(lost.is_empty(), "{lost:?}");
 }
 
-/// A taker takes the cell, and can't reach the backup its head names until another took it, had the
-/// bucket take all that backup held, and let go of it: nothing is lost, and the first isn't told
-/// that it is.
+/// A taker takes the cell, and asks the backup its head names for its replica only once another took
+/// it, had the bucket take all that the backup held, and the replica is dropped: nothing is lost, and
+/// the first isn't told that it is.
 #[madsim::test]
 async fn a_taker_taken_from_is_not_told_of_a_loss() {
     const HOSTS: u8 = 4;
@@ -601,16 +601,15 @@ async fn a_taker_taken_from_is_not_told_of_a_loss() {
     let mut takers = (2..=HOSTS).filter(|host| *host != peer);
     let (late, second) = (takers.next().unwrap(), takers.next().unwrap());
 
-    let (late_node, peer_node) = (node(late).id(), node(peer).id());
-    let cut = Arc::new(Mutex::new(None));
-    let cutting = Arc::clone(&cut);
+    // The late one's host stops as its head lands, its next step to read the peer.
+    let late_node = node(late).id();
     let (took_tx, took_rx) = futures::channel::oneshot::channel();
     let mut took_tx = Some(took_tx);
     reach.on_head(id, move |by, _, _| {
         if by == late_node
             && let Some(took) = took_tx.take()
         {
-            *cutting.lock().unwrap() = Some(Cuts::default().both_ways(late_node, peer_node));
+            madsim::runtime::Handle::current().pause(late_node);
             took.send(()).unwrap();
         }
     });
@@ -620,8 +619,14 @@ async fn a_taker_taken_from_is_not_told_of_a_loss() {
     took_rx.await.unwrap();
     mgr.spawn(async move { take_wal_cell(second, cell, 21, false).await }).await.unwrap().unwrap();
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(30)).await.unwrap();
-    madsim::time::sleep(Duration::from_secs(1)).await;
-    drop(cut.lock().unwrap().take());
+    // Its `Drop` may be lost: the peer then sweeps the replica itself.
+    let daemon = daemon_on(node(peer).id()).unwrap();
+    let bound = Bound::new(Duration::from_secs(120));
+    while daemon.peer_wal_store().unwrap().active_count() > 0 {
+        assert!(!bound.passed(), "SETUP: the peer keeps its replica, {bound}");
+        madsim::time::sleep(Duration::from_millis(50)).await;
+    }
+    madsim::runtime::Handle::current().resume(late_node);
 
     let refused = taking.await.unwrap().expect_err("a taker taken from has the cell");
     eprintln!("OUTCOME late taker: {}", refused.message());

@@ -501,15 +501,22 @@ impl PeerWalReplicator {
         stream.close(!maybe_named).await;
     }
 
-    /// Lets go of the stream to a peer failed over from, its replica left to it: this writer can't
-    /// take it off the head any more, and the peer, hearing nothing of that, would take the writer
-    /// for one that will, and never end its own drain.
-    fn leave_failed_over(&self) {
-        let left = match &mut self.lock_state().ctrl {
-            Ctrl::Failover { old_stream, .. } => old_stream.take(),
-            _ => None,
+    /// Lets go of the streams of a hand-off or a failover that this writer can't end any more, each
+    /// peer's replica left to it: a peer that hears nothing of that takes the writer for one that
+    /// will, and never ends its own drain. Commits wait for S3 from then on, and fail as it does.
+    fn leave_unfinished(&self) {
+        let left = {
+            let ctrl = &mut self.lock_state().ctrl;
+            match ctrl {
+                Ctrl::Failover { old_stream, .. } => old_stream.take().into_iter().collect(),
+                Ctrl::Handoff { .. } => match std::mem::replace(ctrl, Ctrl::Detached) {
+                    Ctrl::Handoff { old, new_stream, .. } => vec![old, new_stream],
+                    _ => Vec::new(),
+                },
+                Ctrl::Attached { .. } | Ctrl::Detached => Vec::new(),
+            }
         };
-        // Its end is what the peer hears.
+        // Their end is what the peers hear.
         drop(left);
     }
 
@@ -656,7 +663,7 @@ impl PeerWalReplicator {
     /// never mutate `<C>head` after close.
     pub fn uploads_ended(&self, why: Failure) {
         self.stop_background();
-        self.leave_failed_over();
+        self.leave_unfinished();
         self.cold.end(why);
     }
 
@@ -1375,7 +1382,7 @@ impl PeerWalReplicator {
                 }
                 old.close(true).await;
             } else if !self.is_closing() {
-                self.leave_failed_over();
+                self.leave_unfinished();
             }
             return;
         };
@@ -1631,7 +1638,7 @@ impl PeerWalReplicator {
         else {
             // Closing, its close clears the head, or the uploader that ended lets go of it.
             if !self.is_closing() {
-                self.leave_failed_over();
+                self.leave_unfinished();
             }
             return;
         };
