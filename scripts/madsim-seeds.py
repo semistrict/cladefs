@@ -40,6 +40,7 @@ import sys
 import threading
 
 from pylib.repo import ROOT
+from pylib.sim_inventory import require_mutations
 
 REGRESSIONS = ROOT / "crates" / "cladefs" / "tests" / "madsim-seeds"
 KNOWN = ROOT / "crates" / "cladefs" / "tests" / "madsim-known"
@@ -527,8 +528,11 @@ def parity():
     from pylib.sim_inventory import checklist
 
     fuzz = "cladefs::madsim_fuzz"
-    binaries = build_binaries(default_bazel_config(),
-                              (*TARGETS, (fuzz, "//crates/cladefs:madsim_fuzz_test")))
+    targets = (*TARGETS, (fuzz, "//crates/cladefs:madsim_fuzz_test"),
+               ("corpus", "//crates/cladefs_model:corpus_inventory"))
+    binaries = build_binaries(default_bazel_config(), targets)
+    _, exporter = binaries.pop()
+    corpus = json.loads(subprocess.check_output([exporter], cwd=ROOT))
     discovered = list_tests(binaries)
     ignored = set(list_tests(binaries, ignored_only=True))
     phases = {}
@@ -537,7 +541,7 @@ def parity():
             binary, _, test = item
             phase = "fuzz" if binary == fuzz else selection
             phases[binary, test] = "ignored" if item in ignored else phase
-    print(json.dumps(checklist(regression_cases(REGRESSIONS.read_text()), phases), indent=2))
+    print(json.dumps(checklist(regression_cases(REGRESSIONS.read_text()), phases, corpus), indent=2))
     return 0
 
 
@@ -627,6 +631,12 @@ def main(argv):
         return 0
     binaries = prebuilt(from_dir) if from_dir else build_binaries(config)
     discovered = list_tests(binaries)
+    # Check both standing mutations before sharding, even on PRs that skip searches.
+    ignored = set(list_tests([item for item in binaries if item[0] == BINARY], ignored_only=True))
+    try:
+        require_mutations({item[2] for item in discovered if item[0] == BINARY and item not in ignored})
+    except ValueError as error:
+        sys.exit(f"madsim: {error}")
     by_selection = {
         SIMULATED: select_tests(discovered, SIMULATED),
         ONCE: select_tests(discovered, ONCE),

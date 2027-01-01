@@ -38,7 +38,7 @@ pub use cluster::{
 };
 pub use config::{BucketFaultLevel, ClusterConfig};
 pub use coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
-pub use executor::{run_schedule, run_schedule_with_rules, run_tape};
+pub use executor::{run_schedule, run_tape};
 pub use observer::{CoverageReport, WalPhase};
 pub use ops::{Op, Schedule};
 pub use seed_gen::SeedProfile;
@@ -66,10 +66,6 @@ pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) 
     cfg
 }
 
-/// The most seeds that [`replay_corpus_and_report`] tries a [`corpus::Sought`] schedule with. One in
-/// a hundred reaches what the rarest is for, a run of which takes some 30 ms.
-const SOUGHT_AMONG: u64 = 2000;
-
 /// What replaying the seed corpus came to.
 pub struct Replayed {
     pub report: CoverageReport,
@@ -81,6 +77,8 @@ pub struct Replayed {
 /// Replays the entire programmatic seed corpus through the unified simulator, measuring live LLVM
 /// SanCov edge coverage, and merges what its schedules report.
 pub fn replay_corpus_and_report() -> Replayed {
+    use corpus::SOUGHT_AMONG;
+
     let mut cov = fuzz_engine::CoverageMap::new();
     let mut merged = CoverageReport::default();
     let mut astray = Vec::new();

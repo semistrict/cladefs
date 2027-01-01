@@ -31,23 +31,32 @@ class SimExhaustiveness(unittest.TestCase):
             ("second", "test"): "once",
             ("third", "test"): "ignored",
         }
-        result = checklist(cases, phases)
+        joint = ["wal_dropped_by_a_refused_take", "settled_by_a_sync"]
+        corpus = {
+            "aimed": [{"reaches": ["left_log_went_on"]}],
+            "sought": [{"reaches": joint}, {"reaches": [joint[0]]}],
+            "sought_among": 2000,
+        }
+        result = checklist(cases, phases, corpus)
+        self.assertEqual(result["guards"]["corpus"], corpus)
+        with self.assertRaisesRegex(ValueError, "invalid sought milestones"):
+            checklist(cases, phases, dict(corpus, sought=[{"reaches": ["missing"]}]))
         self.assertEqual([r["target"] for r in result["regressions"]],
                          ["first::test", "second::test"])
         # Board 17463 has two distinct bugs, each followed by shorthand entries.
         repeated = [(124, ("test",), "board 1: a drainer timed out"),
                     (125, ("test",), "board 1: the same"),
                     (126, ("test",), "board 1: the same, after a crash")]
-        rows = checklist(cases + repeated, phases)["regressions"]
+        rows = checklist(cases + repeated, phases, corpus)["regressions"]
         self.assertEqual(rows[-1]["reach"],
                          "Like seed 124 (a drainer timed out): the same, after a crash")
         with self.assertRaisesRegex(ValueError, "no earlier description"):
-            checklist(repeated[1:], phases)
+            checklist(repeated[1:], phases, corpus)
         with self.assertRaisesRegex(ValueError, "unresolved regression"):
-            checklist([(123, ("missing",), "a lost write")], phases)
+            checklist([(123, ("missing",), "a lost write")], phases, corpus)
         phases["cladefs::madsim", "logs_need_to_follow_needs_wal_follows"] = "ignored"
         with self.assertRaisesRegex(ValueError, "missing active negative test"):
-            checklist(cases, phases)
+            checklist(cases, phases, corpus)
 
     def test_op_variant_count_matches_enum(self):
         variants, declared_count = extract_op_variants()

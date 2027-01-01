@@ -112,14 +112,15 @@ pub fn run_tape(input: &[u8], trace: &mut StateTrace) -> CoverageReport {
 
 /// Runs a [`Schedule`] under a fresh deterministic MadSim runtime with `bucket_cell::Rules::ALL`.
 pub fn run_schedule(schedule: &Schedule, trace: &mut StateTrace) -> CoverageReport {
-    run_schedule_with_rules(schedule, bucket_cell::Rules::ALL, trace)
+    run_schedule_with_rules(schedule, bucket_cell::Rules::ALL, trace, None)
 }
 
 /// Runs a [`Schedule`] with explicit `bucket_cell::Rules` (used by negative rule searches).
-pub fn run_schedule_with_rules(
+pub(super) fn run_schedule_with_rules(
     schedule: &Schedule,
     rules: bucket_cell::Rules,
     trace: &mut StateTrace,
+    witness: Option<super::rules::WalFollows>,
 ) -> CoverageReport {
     let _cleanup = ThreadStateCleanup;
     bucket_cell::set_rules(rules);
@@ -136,7 +137,8 @@ pub fn run_schedule_with_rules(
     let rt = madsim::runtime::Runtime::with_seed_and_config(schedule.madsim_seed, cfg);
     let owned_schedule = schedule.clone();
     let owned_trace = std::mem::take(trace);
-    let (mut report, returned_trace) = rt.block_on(execute_schedule(owned_schedule, owned_trace));
+    let (mut report, returned_trace) =
+        rt.block_on(execute_schedule(owned_schedule, owned_trace, witness));
     *trace = returned_trace;
     drop(rt);
     report.record_buggify_sites(bucket_cell::buggify::site_counts());
@@ -659,7 +661,7 @@ impl ExecCtx {
         }
     }
 
-    async fn step(&mut self, op: Op) {
+    pub(super) async fn step(&mut self, op: Op) -> Outcome {
         let faults = self.active_faults();
         let target_cell = match op {
             Op::TakeCell { cell_idx, .. }
@@ -701,7 +703,7 @@ impl ExecCtx {
             && self.is_moving(idx)
             && !(self.settle(idx, false).await && !self.model.cells[idx].deleted)
         {
-            return;
+            return Outcome::Skipped;
         }
         let before = target_cell.map(|i| self.model.cells[i].abstract_state());
 
@@ -771,6 +773,7 @@ impl ExecCtx {
                 self.observer_trace.observe_sometimes("sim.free_under_blackhole", true);
             }
         }
+        outcome
     }
 
     /// Dispatches one simulation operation into a boxed per-op future so unoptimized
@@ -3403,6 +3406,7 @@ pub(super) fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> Crea
 async fn execute_schedule(
     schedule: Schedule,
     mut trace: StateTrace,
+    mut witness: Option<super::rules::WalFollows>,
 ) -> (CoverageReport, StateTrace) {
     if steps_told() {
         eprintln!("schedule of seed {}: {:?}", schedule.madsim_seed, schedule.config);
@@ -3456,7 +3460,11 @@ async fn execute_schedule(
 
             for (step_idx, op) in ops.into_iter().enumerate() {
                 ctx.observer_trace.set_step(step_idx);
-                ctx.step(op).await;
+                if let Some(proof) = &mut witness {
+                    proof.step(&mut ctx, op).await;
+                } else {
+                    ctx.step(op).await;
+                }
             }
             ctx.observer_trace.set_step(ctx.schedule.ops.len());
 

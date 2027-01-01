@@ -739,6 +739,9 @@ pub fn aimed_seeds() -> Vec<Aimed> {
     out
 }
 
+/// Maximum seeds per search. About one in a hundred reaches the rarest condition.
+pub const SOUGHT_AMONG: u64 = 2000;
+
 /// A schedule for one thing that only some seeds reach, a crash or a wait having to fall just so.
 /// Which do, any change of the code changes: MadSim's `replay_corpus_and_report` looks for one.
 pub struct Sought {

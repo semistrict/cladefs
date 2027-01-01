@@ -3,6 +3,7 @@
 MadSim still runs every gate.
 Use `scripts/madsim-seeds.py parity > target/madsim-parity.json` after creating `target/` to inventory the current checkout.
 It builds the five seed-runner targets and the separate fuzz target with Bazel, lists their libtest cases including ignored cases, resolves historical selectors across binaries and reads the guards used in CI.
+The [Rust exporter](../crates/cladefs_model/examples/corpus_inventory.rs) generates `guards.corpus` from the same schedules MadSim replays.
 A successful inventory says nothing about whether an execution reached a bug.
 
 At `0a77494a5` there were 112 distinct regression seeds and 121 pairs of seed and target.
@@ -56,6 +57,7 @@ The [ordinary Rust test](../crates/cladefs_model/tests/replay.rs) exercises seri
 The `tests` inventory gives exact names and phases.
 `simulated` runs per seed, `once` covers cold bases and corpus checks, and `searches` is the runner's name-based selection of every `_needs_` test.
 Only the cases in `mutations` deliberately break a production protocol rule.
+The seed runner checks that both tests are present and active even on shards that skip the searches.
 The ignored named search supports investigation of other rules.
 Preserve targeted regression replay, full-suite sweeps, fresh deterministic reruns, known-failure matching and per-test isolation.
 
@@ -81,9 +83,14 @@ Preserve targeted regression replay, full-suite sweeps, fresh deterministic reru
   Require every active mode, kind, backend and completed operation except the already excluded tenant socket, every required milestone and live SanCov coverage above 2,000 edges when active.
   Each schedule that asks to create a cell must succeed at least once.
   Each `Aimed` input must meet its own aims and each `Sought` family must meet all its aims in one of 2,000 attempts.
+  Each of the 15 `aimed` records contains the exact decoded input.
+  Each of the 12 `sought` records gives the family index in `corpus::sought()` at that revision and its first input.
+  Use the generator with seeds 1 through `sought_among` to find a witness for the whole `reaches` list in a single run.
+  Keep separate records when the same goal applies to different bucket backends.
   Report skipped, refused and failed operations separately.
 - Retain the 40-seed reachability floors for each ephemeral profile, five staged-copy witnesses within 400 seeds and at least 18 observed Peer WAL core actions.
   Compare protocol transitions and BUGGIFY sites asked and fired as well as edges and comparison feedback.
+  Keep the workload decoder and oracle outside SanCov so their branches cannot admit a fuzz input or satisfy the edge floor.
   Raw edge IDs change between builds.
   Neither a count of operations requested nor pooled milestones can replace these checks.
 
@@ -104,7 +111,9 @@ After the bucket healed, B took the cell, verified its contents and uploaded its
 A restarted, took the cell back and uploaded again.
 With [the rebase rule](../crates/bucket_cell/src/wal.rs) disabled, the next read reported `LOST DURABLE EXTENT` with `Errno(ENOENT)`.
 The identical schedule passed with all rules enabled.
-The [search](../crates/cladefs/tests/sim/rules.rs) now propagates unrelated panics in this case.
+The [search](../crates/cladefs/tests/sim/rules.rs) tracks the locally freed extent and requires the failure on A's first read after taking the cell back.
+The intact replay must verify that same extent without faults at that step.
+An unrelated panic or a later recovery read cannot satisfy the check.
 The complementary control in the shared model keeps the old log possible after a sync that uploaded no change (board 20040).
 
 The VM equivalent still needs a driver that performs this exact local free and commit during a bucket blackout and reports each outcome, including the fault-free read of the original extent.

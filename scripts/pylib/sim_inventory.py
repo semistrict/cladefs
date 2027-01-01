@@ -132,7 +132,7 @@ MUTATIONS = {
     "wal_follows": {
         "test": "logs_need_to_follow_needs_wal_follows",
         "reach": "Keep A's local free through a crash, upload on B, return to A with the old log",
-        "oracle": "An uploaded change on B fences A's log. Check the acknowledged bytes after heal",
+        "oracle": "An uploaded change on B fences A's log. Check A's first read after retaking the cell",
         "gap": "Need a guest free under bucket blackout, retained disk and paired rule builds",
     },
     "wal_preserve_on_take": {
@@ -144,19 +144,33 @@ MUTATIONS = {
 }
 
 
-def checklist(cases, phases):
+def require_mutations(active):
+    """A libtest filter for an ignored or missing test can exit successfully with zero runs."""
+    for rule, mutation in MUTATIONS.items():
+        if mutation["test"] not in active:
+            raise ValueError(f"missing active negative test for {rule}")
+
+
+def checklist(cases, phases, corpus):
     """Resolve historical selectors against real libtest binaries, including cross-crate matches."""
     inventory = guards()
+    for kind in ("aimed", "sought"):
+        if not corpus[kind]:
+            raise ValueError(f"empty {kind} corpus")
+        for case in corpus[kind]:
+            if not case["reaches"] or set(case["reaches"]).difference(inventory["milestones"]):
+                raise ValueError(f"invalid {kind} milestones: {case['reaches']}")
+    inventory["corpus"] = corpus
     names = {}
     tests = {}
     for (binary, name), phase in sorted(phases.items()):
         tests.setdefault(binary, {})[name] = phase
         if phase in ("simulated", "once"):
             names.setdefault(name, []).append(f"{binary}::{name}")
-    for rule, mutation in MUTATIONS.items():
-        phase = phases.get(("cladefs::madsim", mutation["test"]))
-        if rule not in inventory["rules"] or phase in (None, "ignored"):
-            raise ValueError(f"missing active negative test for {rule}")
+    require_mutations({name for name, phase in tests["cladefs::madsim"].items()
+                       if phase != "ignored"})
+    if missing := MUTATIONS.keys() - set(inventory["rules"]):
+        raise ValueError(f"missing rule switches: {sorted(missing)}")
     profiles = {name: (profile, bool(nvme)) for name, nvme, profile in _matches(
         r"fn (\w+)\(\) \{\s*run_seed_profile(_nvme)?\(sim::SeedProfile::(\w+)\);",
         (RPC_INVENTORY.parent.parent / "madsim.rs").read_text())}
