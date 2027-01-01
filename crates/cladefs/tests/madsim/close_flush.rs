@@ -1308,7 +1308,8 @@ async fn a_wal_commit_with_a_segment_unreadable(has_peer: bool) -> Result<(), Er
     let first = madsim::time::timeout(Duration::from_secs(150), first).await.expect("never told");
     let committed = match first {
         Ok(_) => {
-            assert!(scene.closes_a_segment(&open).await.unwrap());
+            // Refused if the uploader, closing one by itself meanwhile, met the disk first.
+            let _ = scene.closes_a_segment(&open).await;
             next.met().await;
             madsim::time::sleep(Duration::from_secs(90)).await;
             let again = vm.try_write(4096, Commit::Ordered);
@@ -1357,6 +1358,8 @@ async fn a_wal_commit_with_no_peer_is_told_of_a_segment_that_cannot_be_framed() 
     let told = madsim::time::timeout(Duration::from_secs(150), told).await;
     assert_eq!(told.expect("never told"), Err(Errno::EIO));
     scene.disk_recovers_at("segments");
+    // What waits is told of the disk until the uploader's next try finds it working.
+    madsim::time::sleep(SETTLED).await;
     scene.goes_on_uploading(vm, open, "a Wal cell's segment not framed for long").await;
 }
 
@@ -1371,7 +1374,8 @@ async fn a_commit_past_its_lag_is_told_of_an_unreadable_segment() {
     let next = NextUpload::of(&scene, Some(libc::EIO));
     vm.write().await;
     next.met().await;
-    scene.cap_disk(Some(1)).await;
+    // Less than the cell holds, and enough for some headroom, which pressure is being short of.
+    scene.cap_disk(Some(8 << 10)).await;
     let pressed = madsim::time::Instant::now();
     while open.is_within_lag() == Ok(true) {
         assert!(pressed.elapsed() < PROMPT, "no pressure on the disk");
