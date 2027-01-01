@@ -1615,21 +1615,10 @@ impl PeerWalReplicator {
         committed: u64,
         clear_open_host: bool,
     ) -> Result<(), Failure> {
-        let (target, was_attached) = {
+        let target = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.closing = true;
-            let was_attached = matches!(g.ctrl, Ctrl::Attached { .. });
-            if was_attached {
-                bucket_cell::trace_peer_wal!(
-                    Some(self.cell),
-                    bucket_cell::spec_trace::PeerWalEventKind::StartDetach {
-                        writer_epoch: self.writer_epoch,
-                        committed: committed.max(g.last_submitted),
-                        max_peer_acked: g.max_peer_acked,
-                    }
-                );
-            }
-            (committed.max(g.max_peer_acked), was_attached)
+            committed.max(g.max_peer_acked)
         };
         self.state_changed.notify_waiters();
         // Wait for any in-flight failover/handoff `<C>head` CAS to finish cleanly under
@@ -1646,8 +1635,20 @@ impl PeerWalReplicator {
             (self.urge_upload)(target);
             self.cold.wait_for(target).await?;
         }
+        // Traced from what is held now, not as the close began: a hand-off or failover may have
+        // ended since.
         let (streams, failover_old) = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(g.ctrl, Ctrl::Attached { .. } | Ctrl::Handoff { .. }) {
+                bucket_cell::trace_peer_wal!(
+                    Some(self.cell),
+                    bucket_cell::spec_trace::PeerWalEventKind::StartDetach {
+                        writer_epoch: self.writer_epoch,
+                        committed: committed.max(g.last_submitted),
+                        max_peer_acked: g.max_peer_acked,
+                    }
+                );
+            }
             match std::mem::replace(&mut g.ctrl, Ctrl::Detached) {
                 Ctrl::Attached { stream } => (vec![stream], None),
                 Ctrl::Handoff { old, new_stream, .. } => (vec![old, new_stream], None),
@@ -1671,7 +1672,7 @@ impl PeerWalReplicator {
             .expect("allow_when_closing is true");
         if let Ok(swapped) = res {
             if swapped {
-                if was_attached {
+                if failover_old.is_none() && !streams.is_empty() {
                     bucket_cell::trace_peer_wal!(
                         Some(self.cell),
                         bucket_cell::spec_trace::PeerWalEventKind::FinishDetach {
@@ -1782,6 +1783,8 @@ mod tests {
         peer: Mutex<Option<WalPeer>>,
         swaps: Mutex<Vec<Option<WalPeer>>>,
         fail_next_swap: AtomicBool,
+        /// The next swap lands at once, and is answered only once this is sent.
+        hold_next_swap: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     impl WalPeerHead for MockHead {
@@ -1812,7 +1815,13 @@ mod tests {
             }
             *p = next.clone();
             self.swaps.lock().unwrap().push(next);
-            Box::pin(async { Ok(true) })
+            let held = self.hold_next_swap.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(held) = held {
+                    held.await.unwrap();
+                }
+                Ok(true)
+            })
         }
     }
 
@@ -2126,6 +2135,85 @@ mod tests {
                 .collect();
             assert_eq!(commits.len(), 1, "split commit must emit LocalCommit exactly once");
         });
+    }
+
+    /// Closes as a hand-off's swap is in flight (`swap_in_flight`), or as it still waits for S3.
+    /// Either way the trace must show the detach that lets the writer drop its peers.
+    fn closing_in_a_handoff_traces_its_detach(swap_in_flight: bool) {
+        use bucket_cell::spec_trace::PeerWalEventKind as Kind;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let recorder = bucket_cell::spec_trace::PeerWalRecorder::start();
+            let cell = CellId { tenant: 1, id: 70 + u64::from(swap_in_flight) };
+            let head = Arc::new(MockHead::default());
+            let client = Arc::new(MockClient {
+                peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+                streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+            });
+            let rep =
+                PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+            rep.replicate(rec(1)).await.unwrap();
+            let (answer, held) = tokio::sync::oneshot::channel();
+            *head.hold_next_swap.lock().unwrap() = Some(held);
+            let s1 = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
+            let settle = || async {
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            settle().await;
+            if swap_in_flight {
+                rep.note_cold_ack(1, Some(0));
+                settle().await;
+                assert_eq!(head.current_wal_peer().unwrap().addr, "peer2:9100");
+            } else {
+                head.hold_next_swap.lock().unwrap().take();
+            }
+
+            let closing = tokio::spawn({
+                let rep = Arc::clone(&rep);
+                async move { rep.detach_and_close(1).await }
+            });
+            settle().await;
+            if swap_in_flight {
+                answer.send(()).unwrap();
+            } else {
+                rep.note_cold_ack(1, Some(0));
+            }
+            closing.await.unwrap().unwrap();
+
+            assert!(head.current_wal_peer().is_none());
+            let detach: Vec<_> = recorder
+                .snapshot()
+                .into_iter()
+                .filter(|ev| ev.cell == Some(cell))
+                .filter_map(|ev| match ev.kind {
+                    Kind::StartHandoff { .. } => Some("StartHandoff"),
+                    Kind::LandHandoffCas { .. } => Some("LandHandoffCas"),
+                    Kind::StartDetach { .. } => Some("StartDetach"),
+                    Kind::FinishDetach { .. } => Some("FinishDetach"),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[_] = if swap_in_flight {
+                &["StartHandoff", "LandHandoffCas", "StartDetach", "FinishDetach"]
+            } else {
+                &["StartHandoff", "StartDetach", "FinishDetach"]
+            };
+            assert_eq!(detach, expected);
+        });
+    }
+
+    #[test]
+    fn closing_as_a_handoff_lands_traces_its_detach() {
+        closing_in_a_handoff_traces_its_detach(true);
+    }
+
+    #[test]
+    fn closing_as_a_handoff_waits_for_s3_traces_its_detach() {
+        closing_in_a_handoff_traces_its_detach(false);
     }
 
     #[test]

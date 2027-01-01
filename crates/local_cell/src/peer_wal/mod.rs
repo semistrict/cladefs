@@ -1104,24 +1104,54 @@ impl PeerWalStore {
         expected_inc: WalId,
         writer_epoch: u64,
     ) -> Result<(), PeerWalError> {
+        self.drop_replica_with_id(cell, expected_inc, writer_epoch, 0).await
+    }
+
+    /// Drops the replica for `(cell, writer_epoch)`, recording optional non-zero trace correlation
+    /// `drop_id` on the emitted `DropReplica` event.
+    pub async fn drop_replica_with_id(
+        &self,
+        cell: CellId,
+        expected_inc: WalId,
+        writer_epoch: u64,
+        drop_id: u64,
+    ) -> Result<(), PeerWalError> {
         if expected_inc != self.incarnation() {
             return Err(PeerWalError::WrongIncarnation);
         }
-        self.drop_if(cell, false, |active| active.writer_epoch == writer_epoch).await;
+        self.drop_if(cell, false, (drop_id != 0).then_some(drop_id), |active| {
+            active.writer_epoch == writer_epoch
+        })
+        .await;
         Ok(())
     }
 
     /// Drops the replica of `session` ([`Self::drop_replica`]), unless it is dropped or another's.
     pub async fn drop_session(&self, session: &ReplicaSession) {
-        self.drop_if(session.cell, false, |active| active.session == session.id).await;
+        self.drop_session_with_id(session, 0).await;
+    }
+
+    /// Drops the replica of `session`, recording optional non-zero trace correlation `drop_id` on
+    /// the emitted `DropReplica` event.
+    pub async fn drop_session_with_id(&self, session: &ReplicaSession, drop_id: u64) {
+        self.drop_if(session.cell, false, (drop_id != 0).then_some(drop_id), |active| {
+            active.session == session.id
+        })
+        .await;
     }
 
     /// Drops an orphaned replica of `session` during background sweep.
     pub async fn sweep_session(&self, session: &ReplicaSession) {
-        self.drop_if(session.cell, true, |active| active.session == session.id).await;
+        self.drop_if(session.cell, true, None, |active| active.session == session.id).await;
     }
 
-    async fn drop_if(&self, cell: CellId, is_sweep: bool, which: impl Fn(&ActiveReplica) -> bool) {
+    async fn drop_if(
+        &self,
+        cell: CellId,
+        is_sweep: bool,
+        drop_id: Option<u64>,
+        which: impl Fn(&ActiveReplica) -> bool,
+    ) {
         let Some(io_lock) = self.lock_cells().get(&cell).map(|entry| Arc::clone(&entry.io_lock))
         else {
             return;
@@ -1142,6 +1172,7 @@ impl PeerWalStore {
                     backup_inc,
                     writer_epoch,
                     is_sweep,
+                    drop_id,
                 }
             );
             host_fs::blocking_async(move || {
@@ -1471,9 +1502,21 @@ impl PeerWalStream for InProcessStream {
 
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
         let (store, session) = (Arc::clone(&self.store), self.session.clone());
+        let (backup_inc, writer_epoch) = (self.peer.incarnation, self.peer.epoch);
         Box::pin(async move {
             if drop_replica {
-                store.drop_session(&session).await;
+                let drop_id = bucket_cell::spec_trace::next_drop_id();
+                if drop_id != 0 {
+                    bucket_cell::trace_peer_wal!(
+                        Some(session.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::SendDropReplica {
+                            backup_inc,
+                            writer_epoch,
+                            drop_id,
+                        }
+                    );
+                }
+                store.drop_session_with_id(&session, drop_id).await;
             } else {
                 store.mark_stream_disconnected(&session);
             }
@@ -1536,7 +1579,20 @@ impl PeerWalClient for InProcessPeerWalClient {
         let store = Arc::clone(&self.store);
         let inc = peer.incarnation;
         let epoch = peer.epoch;
-        Box::pin(async move { store.drop_replica(cell, inc, epoch).await })
+        Box::pin(async move {
+            let drop_id = bucket_cell::spec_trace::next_drop_id();
+            if drop_id != 0 {
+                bucket_cell::trace_peer_wal!(
+                    Some(cell),
+                    bucket_cell::spec_trace::PeerWalEventKind::SendDropReplica {
+                        backup_inc: inc,
+                        writer_epoch: epoch,
+                        drop_id,
+                    }
+                );
+            }
+            store.drop_replica_with_id(cell, inc, epoch, drop_id).await
+        })
     }
 }
 

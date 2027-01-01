@@ -204,7 +204,11 @@ message PeerWalTrim {
   uint64 through_segment = 1;
 }
 
-message PeerWalStreamDrop {}
+message PeerWalStreamDrop {
+  // Optional non-zero trace correlation ID linking the writer's `SendDropReplica` event to the
+  // backup's `DropReplica` event in test/Falsim builds; 0 in production.
+  uint64 drop_id = 1;
+}
 
 // Server-to-client message on a bidirectional `PeerWalStream`.
 message PeerWalServerMsg {
@@ -277,6 +281,9 @@ message PeerWalDropRequest {
   uint64 writer_epoch = 7;
   bytes expected_incarnation = 8;
   uint64 expected_boot_id = 9;
+  // Optional non-zero trace correlation ID linking the writer's `SendDropReplica` event to the
+  // backup's `DropReplica` event in test/Falsim builds; 0 in production.
+  uint64 drop_id = 10;
 }
 
 message PeerWalDropResponse {}
