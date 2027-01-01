@@ -2938,10 +2938,11 @@ fn f_disk_versions_are_unshared_and_dropped_with_a_flush_held() {
             let given_up = tokio::time::timeout(ANSWERED_WITHIN, call).await;
             let given_up = given_up.expect("waits on, its caller gone").unwrap();
             assert_eq!(given_up.unwrap_err().errno, Errno::ECONNABORTED);
+            // What the call left to a task of its own, `keep_last` given, ends after it.
+            let left = tokio::time::timeout(ANSWERED_WITHIN, daemon.cleanup_work.done()).await;
+            left.expect("work of a call given up is left");
             assert_eq!(daemon.memory_backends.flush_waiters(), 0, "left behind");
         }
-        let left = tokio::time::timeout(ANSWERED_WITHIN, daemon.cleanup_work.done()).await;
-        left.expect("work of a call given up is left");
         let asked = async {
             crate::cells::share_version(daemon, path.clone(), version, false).await.unwrap();
             crate::cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();

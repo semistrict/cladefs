@@ -420,8 +420,9 @@ pub(super) struct Connection {
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
     /// Whether its VM process or its guest freed extents of its own since it last asked for a commit:
     /// they are its to commit, never its image's with what that freed ([`CellWriter::bring_to_rest`]),
-    /// whose root may name them. Set before it frees and cleared before it commits, so that one
-    /// racing the other leaves it set.
+    /// whose root may name them. Best effort, for a client that asks for one thing at a time: it is
+    /// clear beside a free uncommitted if a commit came between its being set and the free, or
+    /// failed. Such a client can commit the free itself, to the same end.
     ///
     /// [`CellWriter::bring_to_rest`]: cells::CellWriter::bring_to_rest
     client_frees: AtomicBool,
