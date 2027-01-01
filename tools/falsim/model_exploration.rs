@@ -132,6 +132,9 @@ struct ModelCluster {
     peer_wal_trace: bool,
     jbod: bool,
     storage_14: bool,
+    /// Host 3 in host 1's zone, as the corpus's Peer WAL schedules have it: host 2 alone can keep
+    /// the Peer WAL of either.
+    alternating_zones: bool,
     host_env: Vec<&'static str>,
     trigger_probes: Vec<&'static str>,
     coverage_check: fn(&Coverage) -> Result<()>,
@@ -151,6 +154,7 @@ impl ModelCluster {
             peer_wal_trace: false,
             jbod: false,
             storage_14: false,
+            alternating_zones: false,
             host_env: Vec::new(),
             trigger_probes: FENCING_TRIGGER_PROBES.to_vec(),
             coverage_check: |cov| check_daemon_probes(cov, &[]),
@@ -174,6 +178,11 @@ impl ModelCluster {
 
     fn jbod(mut self) -> Self {
         self.jbod = true;
+        self
+    }
+
+    fn alternating_zones(mut self) -> Self {
+        self.alternating_zones = true;
         self
     }
 
@@ -231,7 +240,7 @@ impl ModelCluster {
         let all_hosts = [
             ("host-a", "10.0.0.2", "az-a", 1usize),
             ("host-b", "10.0.0.3", "az-b", 2usize),
-            ("host-c", "10.0.0.4", "az-c", 3usize),
+            ("host-c", "10.0.0.4", if self.alternating_zones { "az-a" } else { "az-c" }, 3usize),
         ];
         let hosts = &all_hosts[..self.host_count];
         let peers_csv =
@@ -301,6 +310,9 @@ impl ModelCluster {
         }
         if self.jbod {
             driver_env.push("MODEL_JBOD=1".to_owned());
+        }
+        if self.alternating_zones {
+            driver_env.push("MODEL_ALTERNATING_ZONES=1".to_owned());
         }
         nodes.push(json!({
             "name": "driver",
@@ -893,6 +905,7 @@ struct VmExecutor {
     disk_faults: bool,
     nvme_latency: bool,
     jbod: bool,
+    alternating_zones: bool,
     verify_gc_quiet: bool,
     evacuate_on_heal: bool,
     governor_dirty_hosts: BTreeSet<u8>,
@@ -930,6 +943,7 @@ impl VmExecutor {
         let host_count = u8::try_from(hosts.len()).expect("host count fits u8");
         let buggify = env::var("MODEL_BUGGIFY").ok().as_deref() != Some("0");
         let jbod = env::var("MODEL_JBOD").ok().as_deref() == Some("1");
+        let alternating_zones = env::var("MODEL_ALTERNATING_ZONES").ok().as_deref() == Some("1");
         let mut host_boots = BTreeMap::new();
         let mut host_incarnations = BTreeMap::new();
         for (i, (_, ip)) in hosts.iter().enumerate() {
@@ -955,6 +969,7 @@ impl VmExecutor {
             disk_faults: false,
             nvme_latency: false,
             jbod,
+            alternating_zones,
             verify_gc_quiet: false,
             evacuate_on_heal: false,
             governor_dirty_hosts: BTreeSet::new(),
@@ -1023,7 +1038,7 @@ impl VmExecutor {
         self
     }
 
-    fn refresh_host_identities(&mut self, host: u8) {
+    fn refresh_host_identities(&mut self, host: u8) -> Result<()> {
         let (_, ip) = self.host_info(host);
         if let Some(boot_id) = fetch_host_boot_id(ip) {
             let prev = self.host_boots.insert(host, boot_id);
@@ -1042,6 +1057,7 @@ impl VmExecutor {
         {
             self.host_incarnations.insert(host, inc);
         }
+        self.send_zones(host)
     }
 
     fn seed_boots_snapshot(&self) -> Vec<(u8, u64)> {
@@ -4135,7 +4151,7 @@ impl VmExecutor {
         }
         self.note_host_crash(host, Crash::Stopped, eph_inc);
         self.model.on_host_restart(host);
-        self.refresh_host_identities(host);
+        self.refresh_host_identities(host)?;
         if told {
             self.report.milestone("daemon_stopped");
         }
@@ -4918,6 +4934,14 @@ impl VmExecutor {
                         self.crashed_since(pending.dst, pending.dst_mark) == Some(Crash::DiskLost);
                     self.model.cells[idx].moving = None;
                     self.model.cells[idx].settle_crash();
+                    if pending.is_eph
+                        && self.crashed_since(pending.src, pending.src_mark).is_some()
+                        && !self.model.cells[idx].deleted
+                    {
+                        // It is bound to the boot that ended, its disk kept or not.
+                        self.model.cells[idx].lost_with_its_disk();
+                        self.report.milestone("ephemeral_lost_with_its_disk");
+                    }
                     if pending.is_eph && dst_lost && !self.model.cells[idx].deleted {
                         self.report.milestone("ephemeral_kept_from_a_replaced_host");
                     }
@@ -4999,7 +5023,7 @@ impl VmExecutor {
                     self.lost_wal_incarnations.insert(RawWalId::Boot(b));
                     self.note_host_crash(h, Crash::PowerLost, eph_inc);
                     self.model.on_host_restart(h);
-                    self.refresh_host_identities(h);
+                    self.refresh_host_identities(h)?;
                 } else if wait_host_healthy(&name, ip, 30).is_ok() {
                     let post_boot = fetch_host_boot_id(ip);
                     if let (Some(old_b), Some(new_b)) = (old_boot, post_boot)
@@ -5008,7 +5032,7 @@ impl VmExecutor {
                         self.lost_wal_incarnations.insert(RawWalId::Boot(old_b));
                         self.note_host_crash(h, Crash::PowerLost, eph_inc);
                         self.model.on_host_restart(h);
-                        self.refresh_host_identities(h);
+                        self.refresh_host_identities(h)?;
                     }
                 }
                 return Ok(Outcome::GaveUp);
@@ -5037,7 +5061,7 @@ impl VmExecutor {
             if restart_after {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
-                self.refresh_host_identities(h);
+                self.refresh_host_identities(h)?;
             } else {
                 // Wipe (if requested) already completed before `/tmp/cladefsd-exit.{pid}` was
                 // published; now stop the VM until `RestartHost` or final heal.
@@ -5056,7 +5080,7 @@ impl VmExecutor {
                 if restart_after {
                     let _ = wait_host_healthy(&name, ip, 120);
                     self.model.on_host_restart(h);
-                    self.refresh_host_identities(h);
+                    self.refresh_host_identities(h)?;
                 } else {
                     sim::call("crash", json!({ "node": name }))?;
                     self.down_hosts.insert(h);
@@ -5111,26 +5135,49 @@ impl VmExecutor {
         }
     }
 
-    fn op_set_peers(&mut self, host: u8, peer_mask: u8) -> Result<Outcome> {
-        let h = self.pick_host(host);
-        if self.is_host_down(h) {
-            return Ok(Outcome::Skipped);
-        }
-        let n = self.host_count();
+    /// Tells `host` of the hosts in `peer_mask`, and itself, each with its zone.
+    fn send_peers(&self, host: u8, peer_mask: u8) -> Result<Value> {
         let mut peers = Vec::new();
-        for other in 1..=n {
-            if (peer_mask & (1 << (other - 1))) != 0 || other == h {
+        for other in 1..=self.host_count() {
+            if (peer_mask & (1 << (other - 1))) != 0 || other == host {
                 let (_, ip) = self.host_info(other);
                 let zone = match other {
                     1 => "az-a",
                     2 => "az-b",
+                    _ if self.alternating_zones => "az-a",
                     _ => "az-c",
                 };
                 peers.push(json!({ "address": format!("{ip}:7000"), "zone": zone }));
             }
         }
-        match self.call_host(h, &json!({ "op": "SetScopedPeers", "peers": peers })) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Outcome::Done),
+        self.call_host(host, &json!({ "op": "SetScopedPeers", "peers": peers }))
+    }
+
+    /// Sends a daemon that just started the peers, as its control plane must
+    /// (`docs/operating.md`): those in its configuration have no zones to choose a backup by.
+    fn send_zones(&self, host: u8) -> Result<()> {
+        if !self.alternating_zones {
+            return Ok(());
+        }
+        let mut last = String::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            match self.send_peers(host, u8::MAX) {
+                Ok(resp) if is_ok(&resp) => return Ok(()),
+                Ok(resp) => last = resp.to_string(),
+                Err(err) => last = err.to_string(),
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("host {host} takes no peers: {last}");
+    }
+
+    fn op_set_peers(&mut self, host: u8, peer_mask: u8) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        match self.send_peers(h, peer_mask) {
+            Ok(resp) if is_ok(&resp) => Ok(Outcome::Done),
             Ok(_) => Ok(Outcome::Refused(0)),
             Err(_) => Ok(Outcome::GaveUp),
         }
@@ -5461,6 +5508,28 @@ impl VmExecutor {
         }
     }
 
+    /// What `host` says of cell `idx`, once it is asked for long enough. A daemon that never does is
+    /// described as it is then.
+    fn stat_reopened(&self, host: u8, idx: usize) -> Result<Value> {
+        let cell = &self.model.cells[idx];
+        let req = json!({ "op": "StatCell", "tenant": cell.tenant, "cell": cell.cell });
+        let asked = Instant::now();
+        let mut last = String::new();
+        while asked.elapsed() < Duration::from_secs(20) {
+            match self.call_host(host, &req) {
+                Ok(resp) if is_ok(&resp) => return Ok(resp),
+                Ok(resp) => last = resp.to_string(),
+                Err(err) => last = err.to_string(),
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        let (_, ip) = self.host_info(host);
+        let describe = "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl cells --json; \
+                        tail -n 12 /tmp/logs/cladefsd.log";
+        let state = chaos_agent_exec(ip, 4000, describe);
+        bail!("host {host} says nothing of cell {} once reopened: {last}; {state:?}", cell.cell);
+    }
+
     /// Real-VM reopen equivalence check for persistent `at_rest` cells on `host`:
     /// snapshots `StatCell` + every readable extent, stops & restarts `cladefsd` cleanly on the
     /// same ext4 disk (`Crash::Stopped` via `StopDaemon`), and verifies the freshly reopened daemon
@@ -5535,14 +5604,7 @@ impl VmExecutor {
                 "reopen equivalence: TakeCell failed on host {h} for cell {}",
                 self.model.cells[idx].cell
             );
-            let stat = self.call_host(
-                h,
-                &json!({
-                    "op": "StatCell",
-                    "tenant": self.model.cells[idx].tenant,
-                    "cell": self.model.cells[idx].cell,
-                }),
-            )?;
+            let stat = self.stat_reopened(h, idx)?;
             let post_cap = stat
                 .get("capacity")
                 .and_then(Value::as_u64)
@@ -5621,15 +5683,32 @@ impl VmExecutor {
         }
     }
 
+    /// Waits for `host`, started again, to serve. One without a disk has to read the bucket to boot:
+    /// while that is out of reach it stays down for the steps to come, and final healing starts it.
+    fn await_restarted(&mut self, host: u8) -> Result<bool> {
+        let (name, ip) = {
+            let (n, ip) = self.host_info(host);
+            (n.to_owned(), ip)
+        };
+        if self.bucket_fault == BucketFaultLevel::BlackHole {
+            if wait_host_healthy(&name, ip, 20).is_err() {
+                self.down_hosts.insert(host);
+                return Ok(false);
+            }
+        } else {
+            wait_host_healthy(&name, ip, 120)?;
+        }
+        self.model.on_host_restart(host);
+        self.refresh_host_identities(host)?;
+        Ok(true)
+    }
+
     fn op_crash_host(&mut self, host: u8, lose_disk: bool, restart_now: bool) -> Result<Outcome> {
         let h = self.pick_host(host);
         if self.is_host_down(h) {
             return Ok(Outcome::Skipped);
         }
-        let (name, ip) = {
-            let (n, ip) = self.host_info(h);
-            (n.to_owned(), ip)
-        };
+        let name = self.host_info(h).0.to_owned();
         if let Some(&inc) = self.host_incarnations.get(&h)
             && inc != 0
         {
@@ -5664,9 +5743,7 @@ impl VmExecutor {
             sim::call("replace", json!({ "node": name }))?;
             self.note_host_crash(h, Crash::DiskLost, eph_inc);
             if restart_now {
-                wait_host_healthy(&name, ip, 120)?;
-                self.model.on_host_restart(h);
-                self.refresh_host_identities(h);
+                self.await_restarted(h)?;
             } else {
                 sim::call("crash", json!({ "node": name }))?;
                 self.down_hosts.insert(h);
@@ -5676,9 +5753,7 @@ impl VmExecutor {
             self.note_host_crash(h, Crash::PowerLost, eph_inc);
             if restart_now {
                 sim::call("restart", json!({ "node": name }))?;
-                wait_host_healthy(&name, ip, 120)?;
-                self.model.on_host_restart(h);
-                self.refresh_host_identities(h);
+                self.await_restarted(h)?;
             } else {
                 self.down_hosts.insert(h);
             }
@@ -5691,16 +5766,10 @@ impl VmExecutor {
         if !self.is_host_down(h) {
             return Ok(Outcome::Skipped);
         }
-        let (name, ip) = {
-            let (n, ip) = self.host_info(h);
-            (n.to_owned(), ip)
-        };
+        let name = self.host_info(h).0.to_owned();
         sim::call("restart", json!({ "node": name }))?;
-        wait_host_healthy(&name, ip, 120)?;
         self.down_hosts.remove(&h);
-        self.model.on_host_restart(h);
-        self.refresh_host_identities(h);
-        Ok(Outcome::Done)
+        Ok(if self.await_restarted(h)? { Outcome::Done } else { Outcome::GaveUp })
     }
 
     fn op_pause_host(&mut self, host: u8, millis: u16) -> Result<Outcome> {
@@ -5891,7 +5960,7 @@ impl VmExecutor {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
             }
-            self.refresh_host_identities(h);
+            self.refresh_host_identities(h)?;
         }
 
         self.healed = true;
@@ -6007,7 +6076,13 @@ impl VmExecutor {
                     .cells
                     .iter()
                     .any(|c| !c.deleted && !c.is_ephemeral() && c.owner == h);
-                if !has_ephemeral && has_persistent {
+                // Its copy of a public base is to be checked as one, which goes with its disk.
+                let has_public = self
+                    .model
+                    .cells
+                    .iter()
+                    .any(|c| !c.deleted && c.owner == h && c.public() != Publicness::No);
+                if !has_ephemeral && !has_public && has_persistent {
                     if self.op_drain_host(h, true, true)? == Outcome::Done {
                         self.report.milestone("final_host_evacuated");
                     }
@@ -6433,14 +6508,14 @@ impl VmExecutor {
     }
 
     /// Whether cell `idx`, taken for lost with its host, moved after all. Its host decommissioned,
-    /// the collector ends its head unless it moved before.
+    /// the collector ends its head unless it moved before. The bucket says which: a host that kept
+    /// its disk may have the copy of a boot that ended, and refuses it.
     fn moved_after_all(&mut self, idx: usize) -> Result<bool> {
         let (tenant, cell) = (self.model.cells[idx].tenant, self.model.cells[idx].cell);
         let open = json!({ "op": "OpenCell", "tenant": tenant, "cell": cell, "keep_open": false });
+        let id = cell_b32(tenant, cell);
         let mut said = Vec::new();
         for _ in 0..HEAL_ATTEMPTS {
-            let (rc, out) =
-                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--lease", "2"], &[])?;
             said.clear();
             for host in 1..=self.host_count() {
                 match self.call_host(host, &open) {
@@ -6451,21 +6526,23 @@ impl VmExecutor {
                         self.report.milestone("final_moved_from_a_lost_disk");
                         return Ok(true);
                     }
-                    Ok(resp) => said.push(resp),
+                    Ok(resp) => said.push(resp.to_string()),
                     // Asked again with the others.
-                    Err(err) => said.push(json!({ "error": err.to_string() })),
+                    Err(err) => said.push(err.to_string()),
                 }
             }
-            if rc == 0 && said.iter().all(is_not_found) {
+            let (swept, out) =
+                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--lease", "2"], &[])?;
+            let (listed, live) =
+                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--cells"], &[])?;
+            if swept == 0 && listed == 0 && !live.contains(&id) {
                 self.report.milestone("final_ephemeral_lost");
                 return Ok(false);
             }
-            if rc != 0 {
-                said.push(json!({ "collector": out }));
-            }
+            said.push(format!("collector rc={swept}: {out}; live cells rc={listed}: {live}"));
             std::thread::sleep(HEAL_AGAIN_AFTER);
         }
-        bail!("ephemeral cell {cell}, its host decommissioned, is not gone: {said:?}");
+        bail!("ephemeral cell {id}, its host decommissioned, has a head still: {said:?}");
     }
 
     /// Opens and reads an ephemeral cell whole, which must succeed.
@@ -6754,6 +6831,10 @@ fn setup_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
     let hosts = parse_hosts()?;
     for (name, ip) in &hosts {
         wait_host_healthy(name, *ip, 120)?;
+    }
+    let exec = VmExecutor::new(hosts.clone(), false, false);
+    for host in 1..=exec.host_count() {
+        exec.send_zones(host)?;
     }
     Ok(hosts)
 }
@@ -7510,7 +7591,7 @@ fn reported(run: Result<()>) -> Result<()> {
     run
 }
 
-/// Phase 3 suite exercising all 15 `corpus::aimed_seeds()` (14 left-log witnesses + 1 Peer WAL
+/// Runs all 15 `corpus::aimed_seeds()` (14 left-log witnesses + 1 Peer WAL
 /// declared-lost witness) on real VMs and recording exact per-record aim satisfaction.
 fn run_aimed_corpus_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
@@ -7545,135 +7626,171 @@ fn run_aimed_corpus_workload() -> Result<()> {
     Ok(())
 }
 
-/// Phase 3 suite exercising versions, pinned `VersionReader`s, `ReadOnlyOpenVerify`,
-/// `ReadVersion` (`CLADEBLK`), forks, `MakePublic`, `ShredCell`, `ForgetTenantKeys`,
-/// `TenantControl`, `InspectHost`, `SetPeers`, 2-disk JBOD `DiskGovernance`, `GovernorPressure`,
-/// `CollectPass` (full, one-cell, kill-midway), live storage-14 -> 15 `RatchetBucket`,
-/// `CheckReopenEquivalence`, `DiskFault`, `NetworkFault`, `PauseHost`, `RivalTake`,
-/// `StaleManagerAsk`, unanswered endings, public-base copy drop, evacuation, and `gc_quiet_verified`.
+/// Versions, readers pinned on them, forks, public bases, shredding and the collector, which at the
+/// end must come to find nothing more to take.
 fn run_versions_readers_gc_workload() -> Result<()> {
     let hosts = setup_hosts()?;
     let mut exec =
         VmExecutor::new(hosts, false, false).with_verify_gc_quiet(true).with_evacuate_on_heal(true);
+    let mut seeds: Vec<Vec<Op>> = corpus::gc_forks_and_cleanup_seeds()
+        .iter()
+        .map(|raw| tape::decode_schedule(raw).ops)
+        .collect();
+    let positions = push_sought(&mut seeds, &[8]);
+    let ops = explore_ops(&seeds)?;
+    let sought = positions.iter().find(|(pos, _)| seeds[*pos] == ops).map(|&(_, si)| si);
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()?;
+    witness_sought(&exec, sought);
+    Ok(())
+}
 
-    let mut seeds: Vec<Vec<Op>> = Vec::new();
-    // 1. GC + forks + SQLite + pinned VersionReader + ReadOnlyOpenVerify + ReadVersion (CLADEBLK)
-    // 2. Memory + LargeExtent + MakePublic + Resize + Place + Stat + Collect(kill_midway) + Shred + ForgetKeys
-    // 3. Left public copy (final_public_copy_dropped) + ending_unanswered (delete/shred under BlackHole)
-    for raw in corpus::gc_forks_and_cleanup_seeds() {
-        let ops = tape::decode_schedule(&raw).ops;
-        if !ops.is_empty() {
-            seeds.push(ops);
-        }
-    }
-    // 4. Core & config seeds: SetPeers, DiskGovernance (ListOnly/SetDrain/SetReadWrite),
-    //    GovernorPressure (TightMemory/ShrinkMemory/WeightsAndInFlight/LiftAll),
-    //    CheckReopenEquivalence, PauseHost, RivalTake, StaleManagerAsk, TenantControl, InspectHost,
-    //    DiskFault, NetworkFault::Lossy.
-    for raw in corpus::core_and_config_seeds() {
-        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(28).collect();
-        if !ops.is_empty() {
-            seeds.push(ops);
-        }
-    }
-    // 5. Live storage-14 -> 15 bucket ratchet + CapAndClear + TightDisk + StaleAsk::Delete +
-    //    StaleAsk::Sync + MakeVersion keep_last + late_version sought witness.
+/// What operators and managers do to hosts: peers, disks, limits, pauses, rivals, stale managers and
+/// faults, and a bucket ratcheted under a cell in use.
+fn run_core_and_config_workload() -> Result<()> {
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false);
+    let mut seeds: Vec<Vec<Op>> =
+        corpus::core_and_config_seeds().iter().map(|raw| tape::decode_schedule(raw).ops).collect();
     seeds.push(vec![
-        Op::CreateCell {
-            host: 1,
-            tenant: 0,
-            kind: SimCellKind::Disk,
-            fsync: SimFsync::Ordered,
-            ephemeral: false,
-            large_cap: false,
-            short_upload_interval: false,
-        },
-        Op::GuestWriteCommit {
-            cell_idx: 0,
-            commit: SimCommit::Uploaded,
-            size: WriteSize::Block4K,
-            burst_len: 2,
-            salt: 41,
-        },
+        create_disk(SimFsync::Ordered, false),
+        write_4k(0, SimCommit::Uploaded, 2, 41),
         Op::RatchetBucket,
+        write_4k(0, SimCommit::Uploaded, 1, 44),
         Op::DiskGovernance { host: 1, action: DiskGovAction::CapAndClear },
         Op::GovernorPressure { host: 1, action: PressureAction::TightDisk { mib: 40 } },
         Op::GovernorPressure { host: 1, action: PressureAction::LiftAll },
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },
+        Op::StaleManagerAsk { cell_idx: 0, host: 1, ask: StaleAsk::TakeBackOldToken, pause: false },
         Op::StaleManagerAsk { cell_idx: 0, host: 1, ask: StaleAsk::Sync, pause: true },
         Op::StaleManagerAsk { cell_idx: 0, host: 1, ask: StaleAsk::Delete, pause: false },
         Op::GuestReadVerify { cell_idx: 0 },
     ]);
-    // 6. Sought[8]: `late_version` (`told_version_dropped_late`).
-    let sought_list = corpus::sought();
-    if let Some(late_ver) = sought_list.get(8) {
-        seeds.push(tape::decode_schedule(&(late_ver.schedule)(1)).ops);
-    }
-
-    let ops = explore_ops(&seeds)?;
-    for op in ops {
+    for op in explore_ops(&seeds)? {
         exec.execute_op(op)?;
     }
     exec.heal_and_verify_all()
 }
 
-/// Phase 3 suite exercising all Handover actions, `with_others` (`cells_moved_together`),
-/// `beside` disturbances (`During::*`), late `finish`/`abort` replays, ephemeral survival & loss,
-/// Peer WAL lifecycle + double-loss `WalHeld` + `DeclareWalLost`, and real-VM `corpus::sought()`
-/// families (`handed_over_from_a_lost_disk`, `busy_owner_of_dead_backup`, `late_version`).
+/// Peer WALs whose writer, backup or both are lost.
+fn run_peer_wal_corpus_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    // A search runs its schedules in order, one a branch: those for what none else reaches first.
+    let mut seeds: Vec<Vec<Op>> = Vec::new();
+    // As `peer_wal_gone_seeds` has it, but for the bucket, back only once both hosts are lost: a
+    // real uploader empties the Peer WAL in the time that a crash takes here.
+    let lose = |host| Op::CrashHost { host, lose_disk: true, restart_now: false };
+    let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
+    seeds.push(vec![
+        create_disk(SimFsync::Wal, false),
+        Op::GuestOpen { cell_idx: 0 },
+        write_4k(0, SimCommit::Uploaded, 1, 0x41),
+        write_4k(0, SimCommit::Ordered, 1, 0x42),
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        write_4k(0, SimCommit::Ordered, 1, 0x43),
+        lose(1),
+        lose(2),
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        take(3),
+        Op::DeclareWalLost { cell_idx: 0 },
+        Op::RestartHost { host: 1 },
+        take(3),
+        Op::GuestReadVerify { cell_idx: 0 },
+        Op::SyncCell { cell_idx: 0 },
+    ]);
+    let positions = push_sought(&mut seeds, &[7]);
+    seeds.extend(corpus::peer_wal_seeds().iter().map(|raw| tape::decode_schedule(raw).ops));
+    let ops = explore_ops(&seeds)?;
+    let sought = positions.iter().find(|(pos, _)| seeds[*pos] == ops).map(|&(_, si)| si);
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()?;
+    witness_sought(&exec, sought);
+    Ok(())
+}
+
+fn create_disk(fsync: SimFsync, ephemeral: bool) -> Op {
+    Op::CreateCell {
+        host: 1,
+        tenant: 0,
+        kind: SimCellKind::Disk,
+        fsync,
+        ephemeral,
+        large_cap: false,
+        short_upload_interval: false,
+    }
+}
+
+fn write_4k(cell_idx: u8, commit: SimCommit, burst_len: u8, salt: u8) -> Op {
+    Op::GuestWriteCommit { cell_idx, commit, size: WriteSize::Block4K, burst_len, salt }
+}
+
+/// Adds the first schedule of each of these `corpus::sought()` families: where each is.
+fn push_sought(seeds: &mut Vec<Vec<Op>>, families: &[usize]) -> Vec<(usize, usize)> {
+    let sought = corpus::sought();
+    families
+        .iter()
+        .map(|&family| {
+            seeds.push(tape::decode_schedule(&(sought[family].schedule)(1)).ops);
+            (seeds.len() - 1, family)
+        })
+        .collect()
+}
+
+/// Notes whether a run of the unchanged first schedule of `family` reached all that it is for.
+fn witness_sought(exec: &VmExecutor, family: Option<usize>) {
+    let Some(family) = family else { return };
+    let reaches = corpus::sought()[family].reaches;
+    let met = reaches.iter().all(|m| exec.report.milestones.contains(m));
+    if met {
+        record_falsim_hit(&format!("sought_witness.{family}"));
+    }
+    eprintln!("sim-parity[sought-{family}]: met={met} required={reaches:?}");
+    sdk::sometimes!(met, "sought-corpus-witness");
+}
+
+/// The corpus's schedules of ephemeral cells and hand-overs. Apart from
+/// [`run_handover_and_sought_workload`]'s and in two halves, as one search takes no more than 64 KiB
+/// of schedules.
+fn run_handover_corpus_workload(half: usize) -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    let corpus = corpus::ephemeral_and_handover_seeds();
+    let seeds: Vec<Vec<Op>> = corpus
+        .chunks(corpus.len().div_ceil(2))
+        .nth(half)
+        .context("the corpus has two halves")?
+        .iter()
+        .map(|raw| tape::decode_schedule(raw).ops)
+        .collect();
+    for op in explore_ops(&seeds)? {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()
+}
+
+/// Hand-overs: each action, several cells at once, and all that a VM can have happen beside one.
 fn run_handover_and_sought_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
     let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
 
     let mut seeds: Vec<Vec<Op>> = Vec::new();
-    // Peer WAL core seeds: multi-part 96K + backup drain, writer crash remote recovery,
-    // double loss WalHeld + DeclareWalLost, backup crash failover.
-    for raw in corpus::peer_wal_seeds().into_iter().take(4) {
-        seeds.push(tape::decode_schedule(&raw).ops);
-    }
-    // Ephemeral & persistent handover seeds: PreCopyAndLeave, PreCopyAndCommit, PreCopyAndCancel,
-    // StartAndAbort, DecommissionHost, persistent handover + DrainHost(lose_disk), CutPeers.
-    let eph_seeds = corpus::ephemeral_and_handover_seeds();
-    for raw in eph_seeds.iter().take(2) {
-        seeds.push(tape::decode_schedule(raw).ops);
-    }
     // Targeted disturbed-handover schedules covering every real-VM `During::*` variant +
     // `with_others: true` (`cells_moved_together`).
     let make_disturbed = |during: During, ephemeral: bool, with_others: bool| -> Vec<Op> {
+        let commit = if ephemeral { SimCommit::Ordered } else { SimCommit::Uploaded };
         vec![
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Ordered,
-                ephemeral,
-                large_cap: false,
-                short_upload_interval: false,
-            },
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Ordered,
-                ephemeral,
-                large_cap: false,
-                short_upload_interval: false,
-            },
-            Op::GuestWriteCommit {
-                cell_idx: 0,
-                commit: if ephemeral { SimCommit::Ordered } else { SimCommit::Uploaded },
-                size: WriteSize::Block4K,
-                burst_len: 1,
-                salt: 90,
-            },
-            Op::GuestWriteCommit {
-                cell_idx: 1,
-                commit: if ephemeral { SimCommit::Ordered } else { SimCommit::Uploaded },
-                size: WriteSize::Block4K,
-                burst_len: 1,
-                salt: 91,
-            },
+            create_disk(SimFsync::Ordered, ephemeral),
+            create_disk(SimFsync::Ordered, ephemeral),
+            write_4k(0, commit, 1, 90),
+            write_4k(1, commit, 1, 91),
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 2,
@@ -7685,15 +7802,25 @@ fn run_handover_and_sought_workload() -> Result<()> {
             Op::GuestReadVerify { cell_idx: 0 },
         ]
     };
-    seeds.push(make_disturbed(During::Nothing, true, true));
-    seeds.push(make_disturbed(During::StopTarget, false, false));
-    seeds.push(make_disturbed(During::LoseTarget, true, false));
-    seeds.push(make_disturbed(During::OpenOnTarget, false, false));
-    seeds.push(make_disturbed(During::DeleteOnSource, true, false));
-    seeds.push(make_disturbed(During::TakeOnTarget, false, false));
-    seeds.push(make_disturbed(During::DecommissionTarget, true, false));
-    seeds.push(make_disturbed(During::Abort, false, false));
-    seeds.push(make_disturbed(During::CutPeers, false, false));
+    for (during, ephemeral, with_others) in [
+        (During::Nothing, true, true),
+        (During::CrashSource, false, true),
+        (During::CrashTarget, false, false),
+        (During::LoseSource, false, false),
+        (During::LoseTarget, true, false),
+        (During::StopSource, false, false),
+        (During::StopTarget, false, false),
+        (During::CutPeers, false, false),
+        (During::Abort, false, false),
+        (During::Again, false, false),
+        (During::OpenOnSource, false, false),
+        (During::OpenOnTarget, false, false),
+        (During::DeleteOnSource, true, false),
+        (During::TakeOnTarget, false, false),
+        (During::DecommissionTarget, true, false),
+    ] {
+        seeds.push(make_disturbed(during, ephemeral, with_others));
+    }
 
     // Persistent handover (PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy)
     // plus unopened cell host drain (`unopened_cell_host_drained`, `host_drained_disk_lost`).
@@ -7741,38 +7868,14 @@ fn run_handover_and_sought_workload() -> Result<()> {
         Op::GuestReadVerify { cell_idx: 0 },
     ]);
 
-    // Real-VM Sought families:
-    // - Sought[6]: `handed_over_from_a_lost_disk` (`handover_committed`, `synced_beside_a_left_log`)
-    // - Sought[7]: `busy_owner_of_dead_backup` (`final_take_refused_beside_dead_backup`)
-    // - Sought[8]: `late_version` (`told_version_dropped_late`)
-    let sought_list = corpus::sought();
-    let sought_indices = [6usize, 7, 8];
-    let mut sought_seed_positions: Vec<(usize, usize)> = Vec::new();
-    for si in sought_indices {
-        if let Some(s) = sought_list.get(si) {
-            let ops = tape::decode_schedule(&(s.schedule)(1)).ops;
-            sought_seed_positions.push((seeds.len(), si));
-            seeds.push(ops);
-        }
-    }
-
+    let positions = push_sought(&mut seeds, &[6]);
     let ops = explore_ops(&seeds)?;
-    let matched_sought =
-        sought_seed_positions.iter().find_map(|&(pos, si)| (seeds[pos] == ops).then_some(si));
+    let sought = positions.iter().find(|(pos, _)| seeds[*pos] == ops).map(|&(_, si)| si);
     for op in ops {
         exec.execute_op(op)?;
     }
     exec.heal_and_verify_all()?;
-
-    if let Some(si) = matched_sought {
-        let s = &sought_list[si];
-        let met = s.reaches.iter().all(|m| exec.report.milestones.contains(m));
-        if met {
-            record_falsim_hit(&format!("sought_witness.{si}"));
-        }
-        eprintln!("sim-parity[sought-{si}]: met={met} required={:?}", s.reaches);
-        sdk::sometimes!(met, "sought-corpus-witness");
-    }
+    witness_sought(&exec, sought);
     Ok(())
 }
 
@@ -7886,6 +7989,7 @@ fn model_profiles_and_corpus() -> Result<()> {
         .hosts(3)
         .peer_wal_trace()
         .no_buggify()
+        .alternating_zones()
         .default_branches(16)
         .virtual_ms(120_000)
         .suite()
@@ -7897,10 +8001,8 @@ fn model_aimed_corpus() -> Result<()> {
 #[falsim_test::test(
     ModelCluster::new("model_versions_readers_gc")
         .hosts(3)
-        .jbod()
-        .storage_14()
         .no_buggify()
-        .default_branches(16)
+        .default_branches(20)
         .virtual_ms(120_000)
         .suite()
 )]
@@ -7909,14 +8011,71 @@ fn model_versions_readers_gc() -> Result<()> {
 }
 
 #[falsim_test::test(
+    ModelCluster::new("model_core_and_config")
+        .hosts(3)
+        .jbod()
+        .storage_14()
+        .no_buggify()
+        .default_branches(16)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_core_and_config() -> Result<()> {
+    reported(run_core_and_config_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_peer_wal_corpus")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .alternating_zones()
+        .default_branches(48)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_peer_wal_corpus() -> Result<()> {
+    reported(run_peer_wal_corpus_workload())
+}
+
+#[falsim_test::test(
     ModelCluster::new("model_handover_and_sought")
         .hosts(3)
         .peer_wal_trace()
         .no_buggify()
-        .default_branches(20)
+        .alternating_zones()
+        .default_branches(32)
         .virtual_ms(120_000)
         .suite()
 )]
 fn model_handover_and_sought() -> Result<()> {
     reported(run_handover_and_sought_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_handover_corpus_first")
+        .hosts(3)
+        .peer_wal_trace()
+        .alternating_zones()
+        .no_buggify()
+        .default_branches(29)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_handover_corpus_first() -> Result<()> {
+    reported(run_handover_corpus_workload(0))
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_handover_corpus_second")
+        .hosts(3)
+        .peer_wal_trace()
+        .alternating_zones()
+        .no_buggify()
+        .default_branches(29)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_handover_corpus_second() -> Result<()> {
+    reported(run_handover_corpus_workload(1))
 }
