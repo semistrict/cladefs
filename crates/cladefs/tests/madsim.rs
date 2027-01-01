@@ -977,76 +977,13 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         .collect();
     assert!(never_done.is_empty(), "ops the unified corpus never got done, by tag: {never_done:?}");
 
-    let required = [
-        "wal_cell_created",
-        "wal_attached_cross_zone",
-        "wal_multipart_commit",
-        "wal_waited_for_room",
-        "wal_backup_draining",
-        "wal_remote_recovered",
-        "wal_held_refused_naming_incarnation",
-        "wal_declared_lost",
-        "final_take_refused_beside_dead_backup",
-        "bucket_ratcheted",
-        "ephemeral_created",
-        "final_leftover_swept_without_peers",
-        "ephemeral_handed_over",
-        "hand_over_disturbed",
-        "handover_precopy_left",
-        "written_while_precopied",
-        "handover_written_since_precopy",
-        "handover_moved_unanswered",
-        "handover_taken_back",
-        "cells_moved_together",
-        "deleted_while_handed_over",
-        "taken_beside_its_hand_over",
-        "move_of_a_taken_cell_refused",
-        "ephemeral_kept_from_a_replaced_host",
-        "plan_aborted_late",
-        "plan_finished_late",
-        "handover_finished_too_soon",
-        "ephemeral_source_copy_removed",
-        "persistent_source_copy_removed",
-        "disk_taken_out",
-        "closed_with_its_disk_out",
-        "daemon_stopped",
-        "moved_cell_opened_on_target",
-        "move_to_decommissioned_refused",
-        "final_ephemeral_cell_verified",
-        "final_ephemeral_lost",
-        "final_public_base",
-        "handover_committed",
-        "version_made",
-        "fork_created",
-        "version_reader_pinned",
-        "version_reader_verified",
-        "version_block_read",
-        "version_block_warm_probe",
-        "version_block_dropped_enoent",
-        "versions_listed",
-        "tenant_cell_committed",
-        "stale_token_fenced",
-        "collector_pass",
-        "cell_shredded",
-        "collector_cell_pass",
-        "gc_quiet_verified",
-        "disk_call_failed",
-        "disk_crash_cut",
-        "host_drained_disk_lost",
-        "unopened_cell_host_drained",
-        "final_host_evacuated",
-        "network_lossy",
-        "reopen_equivalence_checked",
-        "final_cell_verified",
-        "final_public_copy_dropped",
-        "final_ending_landed",
-        "final_ending_over",
-        "final_shredding_settled",
-        "final_version_verified",
-    ];
+    let required = sim::observer::REQUIRED_MILESTONES;
     // All at once: one that goes missing hides no other.
-    let missed: Vec<_> =
-        required.into_iter().filter(|milestone| !report.milestones.contains(milestone)).collect();
+    let missed: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|milestone| !report.milestones.contains(milestone))
+        .collect();
     assert!(
         missed.is_empty() && astray.is_empty(),
         "unified corpus missed required milestones {missed:?}, and its schedules what they are \

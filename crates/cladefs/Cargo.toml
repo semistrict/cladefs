@@ -52,6 +52,7 @@ bucket_cell = { workspace = true, features = ["testing"] }
 cladefs = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 cladefs_core = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 cladefs_fs = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
+cladefs_model.workspace = true
 cladefs_wire = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 extent_keys = { workspace = true, features = ["testing"] }
 fault_injection.workspace = true

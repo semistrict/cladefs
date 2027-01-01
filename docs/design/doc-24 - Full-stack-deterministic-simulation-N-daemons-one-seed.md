@@ -176,7 +176,7 @@ A schedule that makes cells and gets none fails too, whatever the others reached
 
 ## The oracles
 
-The model ([model.rs](../../crates/cladefs/tests/sim/model.rs)) holds, for each block, what its guest was told, by durability level.
+The model ([model.rs](../../crates/cladefs_model/src/model.rs)) holds, for each block, what its guest was told, by durability level.
 A fault lowers what may be expected by exactly what the level promises:
 
 - told `Uploaded`: reads back exactly, whatever was lost;

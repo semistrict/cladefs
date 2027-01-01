@@ -15,7 +15,7 @@ use super::ops::{
     Beside, DiskGovAction, During, HandoverAction, NetFaultKind, Op, PressureAction, Schedule,
     StaleAsk, WriteSize,
 };
-use cladefs_core::config::RatchetPolicy;
+use cladefs_config::RatchetPolicy;
 
 /// Minimal deterministic SplitMix64 PRNG so schedule generation is 100% reproducible across
 /// platforms and toolchains.
@@ -108,7 +108,7 @@ fn a_move_then_its_targets_end(rng: &mut Rng) -> [Op; 4] {
     ]
 }
 
-/// Feature profile controlling what [`generate_schedule`] mixes into a seeded run.
+/// Feature profile controlling what [`SeedProfile::generate`] mixes into a seeded run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedProfile {
     /// Full swarm: draws across ALL active modes, daemon configs, Peer WAL, ephemeral, handover,

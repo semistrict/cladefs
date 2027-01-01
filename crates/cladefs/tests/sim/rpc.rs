@@ -8,7 +8,7 @@
 //! `..Default::default()`), so adding a new proto field immediately forces a compile-time
 //! decision here rather than silently defaulting to `Ordered` / `Disk` / `false`.
 
-use super::coverage_guards::{SimCellKind, SimFsync};
+use super::coverage_guards::{SimCellKind, SimFsync, proto_fsync, proto_kind};
 use cladefs::cladefsd::control::proto::{
     CreateCellRequest, DiskPlacementMode, ForkCellRequest, PeerEndpoint, SetDiskGovernanceRequest,
     SetScopedPeersRequest,
@@ -58,11 +58,11 @@ pub fn create_cell_req(spec: CreateSpec) -> CreateCellRequest {
         token: if spec.ephemeral { None } else { spec.token },
         tenant: spec.tenant,
         cell: 0,
-        kind: spec.kind.to_proto().into(),
+        kind: proto_kind(spec.kind).into(),
         fsync: if spec.ephemeral {
-            SimFsync::Ordered.to_proto().into()
+            proto_fsync(SimFsync::Ordered).into()
         } else {
-            spec.fsync.to_proto().into()
+            proto_fsync(spec.fsync).into()
         },
         upload_interval_ms: if spec.ephemeral { None } else { spec.upload_interval_ms },
         ephemeral: spec.ephemeral,
@@ -76,8 +76,8 @@ pub fn take_cell_req(spec: TakeSpec) -> CreateCellRequest {
         token: Some(spec.token),
         tenant: spec.tenant,
         cell: spec.cell,
-        kind: spec.kind.to_proto().into(),
-        fsync: spec.fsync.to_proto().into(),
+        kind: proto_kind(spec.kind).into(),
+        fsync: proto_fsync(spec.fsync).into(),
         upload_interval_ms: None,
         ephemeral: false,
         force_drop_wal: spec.force_drop_wal,
@@ -95,9 +95,9 @@ pub fn fork_cell_req(spec: ForkSpec) -> ForkCellRequest {
         token: if spec.persistent { spec.token } else { None },
         capacity: if spec.persistent { spec.capacity } else { None },
         fsync: if spec.persistent {
-            spec.fsync.to_proto().into()
+            proto_fsync(spec.fsync).into()
         } else {
-            SimFsync::Ordered.to_proto().into()
+            proto_fsync(SimFsync::Ordered).into()
         },
     }
 }

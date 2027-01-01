@@ -19,7 +19,7 @@ use super::ops::{
     StaleAsk, WriteSize,
 };
 use super::tape;
-use cladefs_core::config::RatchetPolicy;
+use cladefs_config::RatchetPolicy;
 
 /// An ephemeral cell handed over twice, asked for on its target each time before it has it.
 pub fn asked_for_on_its_target(seed: u64) -> Schedule {
@@ -110,7 +110,7 @@ pub fn all_seeds() -> Vec<Vec<u8>> {
 
 /// Schedules that reach, a few of them each, what only a `buggify!` site has happen, on in about a
 /// seed in five and then firing in one try in five, or two disk calls failing one after the other.
-/// [`super::replay_corpus_and_report`] runs them, enough that no change of the code leaves none;
+/// MadSim's `replay_corpus_and_report` runs them, enough that no change of the code leaves none;
 /// the fuzzers, whom so many alike would only slow, start from [`all_seeds`].
 pub fn rare_seeds() -> Vec<Vec<u8>> {
     const TRIES: u64 = 40;
@@ -732,15 +732,18 @@ pub struct Aimed {
     pub reaches: &'static [&'static str],
 }
 
-/// The schedules that [`super::replay_corpus_and_report`] holds to what they are for.
+/// The schedules that MadSim's `replay_corpus_and_report` holds to what they are for.
 pub fn aimed_seeds() -> Vec<Aimed> {
     let mut out = left_log_seeds();
     out.extend(peer_wal_gone_seeds());
     out
 }
 
+/// Maximum seeds per search. About one in a hundred reaches the rarest condition.
+pub const SOUGHT_AMONG: u64 = 2000;
+
 /// A schedule for one thing that only some seeds reach, a crash or a wait having to fall just so.
-/// Which do, any change of the code changes: [`super::replay_corpus_and_report`] looks for one.
+/// Which do, any change of the code changes: MadSim's `replay_corpus_and_report` looks for one.
 pub struct Sought {
     pub schedule: fn(u64) -> Vec<u8>,
     /// The milestones that one seed must reach, all of them.

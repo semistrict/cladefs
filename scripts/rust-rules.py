@@ -1028,7 +1028,7 @@ def sim_no_default_request(path, text):
     request field explicitly (no `..Default::default()` or `..*Request::default()`), so newly added
     proto fields force a compile-time decision in the simulator instead of silently defaulting."""
     posix = path.as_posix()
-    if "crates/cladefs/tests/sim/" not in posix:
+    if "crates/cladefs/tests/sim/" not in posix and "crates/cladefs_model/src/" not in posix:
         return
     for number, line in enumerate(text.splitlines(), 1):
         code = line.split("//", 1)[0]

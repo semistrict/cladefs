@@ -6,72 +6,58 @@
 
 Every `rpc` declared in `cladefsd.proto` and `peer.proto` must be explicitly classified in
 `crates/cladefs/tests/sim/rpc_inventory.rs` as either `Simulated { op }` (pointing to a real
-variant of `Op` in `crates/cladefs/tests/sim/ops.rs`) or `OutOfScope { reason }` (with a non-empty
+variant of `Op` in `crates/cladefs_model/src/ops.rs`) or `OutOfScope { reason }` (with a non-empty
 justification). Adding a new RPC without wiring it into the unified simulator fails CI here.
 """
 
-import re
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-CLADEFSD_PROTO = ROOT / "crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto"
-PEER_PROTO = ROOT / "crates/cladefs_proto/proto/cladefs/peer/v1/peer.proto"
-RPC_INVENTORY = ROOT / "crates/cladefs/tests/sim/rpc_inventory.rs"
-OPS_RS = ROOT / "crates/cladefs/tests/sim/ops.rs"
-
-RPC_DEF_RE = re.compile(r"^\s*rpc\s+([A-Za-z0-9_]+)\s*\(", re.MULTILINE)
-INVENTORY_ENTRY_RE = re.compile(
-    r'\(\s*"([A-Za-z0-9_]+)"\s*,\s*RpcCoverage::(Simulated|OutOfScope)\s*\{([^}]*)\}\s*,?\s*\)'
+import script  # Put scripts/ on sys.path for standalone unittest discovery.
+from pylib.sim_inventory import (
+    CLADEFSD_PROTO, OPS_RS, PEER_PROTO, RPC_INVENTORY,
+    checklist, extract_inventory_table, extract_op_variants, extract_proto_rpcs,
 )
-OP_FIELD_RE = re.compile(r'op\s*:\s*"([A-Za-z0-9_]+)"')
-REASON_FIELD_RE = re.compile(r'reason\s*:\s*"([^"]+)"')
-OP_ENUM_BLOCK_RE = re.compile(r"pub enum Op\s*\{(.*?)^\}", re.MULTILINE | re.DOTALL)
-OP_VARIANT_RE = re.compile(r"^\s{4}([A-Z][A-Za-z0-9_]*)\s*(?:\{|,)", re.MULTILINE)
-VARIANT_COUNT_RE = re.compile(r"pub const VARIANT_COUNT:\s*usize\s*=\s*(\d+);")
-
-
-def extract_proto_rpcs(path: Path) -> list[str]:
-    return RPC_DEF_RE.findall(path.read_text())
-
-
-def extract_inventory_table(text: str, table_name: str) -> list[tuple[str, str, str]]:
-    m = re.search(
-        rf"pub const {table_name}\b.*?=\s*&\[(.*?)\];",
-        text,
-        re.DOTALL,
-    )
-    if not m:
-        raise AssertionError(f"missing `{table_name}` table in {RPC_INVENTORY}")
-    body = m.group(1)
-    entries = []
-    for rpc_name, status, fields in INVENTORY_ENTRY_RE.findall(body):
-        if status == "Simulated":
-            op_m = OP_FIELD_RE.search(fields)
-            if not op_m:
-                raise AssertionError(f"{table_name}: `{rpc_name}` Simulated entry missing `op`")
-            entries.append((rpc_name, status, op_m.group(1)))
-        else:
-            r_m = REASON_FIELD_RE.search(fields)
-            if not r_m or not r_m.group(1).strip():
-                raise AssertionError(f"{table_name}: `{rpc_name}` OutOfScope missing `reason`")
-            entries.append((rpc_name, status, r_m.group(1).strip()))
-    return entries
-
-
-def extract_op_variants() -> tuple[list[str], int]:
-    text = OPS_RS.read_text()
-    block = OP_ENUM_BLOCK_RE.search(text)
-    if not block:
-        raise AssertionError(f"could not locate `pub enum Op` in {OPS_RS}")
-    variants = OP_VARIANT_RE.findall(block.group(1))
-    count_m = VARIANT_COUNT_RE.search(text)
-    if not count_m:
-        raise AssertionError(f"could not locate `Op::VARIANT_COUNT` in {OPS_RS}")
-    return variants, int(count_m.group(1))
 
 
 class SimExhaustiveness(unittest.TestCase):
+    def test_parity_resolves_every_matching_binary_but_never_an_ignored_case(self):
+        cases = [(123, ("test",), "board 1: an old log returned")]
+        phases = {
+            ("cladefs::madsim", "logs_need_to_follow_needs_wal_follows"): "searches",
+            ("cladefs::madsim", "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take"):
+                "simulated",
+            ("first", "test"): "simulated",
+            ("second", "test"): "once",
+            ("third", "test"): "ignored",
+        }
+        joint = ["wal_dropped_by_a_refused_take", "settled_by_a_sync"]
+        corpus = {
+            "aimed": [{"reaches": ["left_log_went_on"]}],
+            "sought": [{"reaches": joint}, {"reaches": [joint[0]]}],
+            "sought_among": 2000,
+        }
+        result = checklist(cases, phases, corpus)
+        self.assertEqual(result["guards"]["corpus"], corpus)
+        with self.assertRaisesRegex(ValueError, "invalid sought milestones"):
+            checklist(cases, phases, dict(corpus, sought=[{"reaches": ["missing"]}]))
+        self.assertEqual([r["target"] for r in result["regressions"]],
+                         ["first::test", "second::test"])
+        # Board 17463 has two distinct bugs, each followed by shorthand entries.
+        repeated = [(124, ("test",), "board 1: a drainer timed out"),
+                    (125, ("test",), "board 1: the same"),
+                    (126, ("test",), "board 1: the same, after a crash")]
+        rows = checklist(cases + repeated, phases, corpus)["regressions"]
+        self.assertEqual(rows[-1]["reach"],
+                         "Like seed 124 (a drainer timed out): the same, after a crash")
+        with self.assertRaisesRegex(ValueError, "no earlier description"):
+            checklist(repeated[1:], phases, corpus)
+        with self.assertRaisesRegex(ValueError, "unresolved regression"):
+            checklist([(123, ("missing",), "a lost write")], phases, corpus)
+        phases["cladefs::madsim", "logs_need_to_follow_needs_wal_follows"] = "ignored"
+        with self.assertRaisesRegex(ValueError, "missing active negative test"):
+            checklist(cases, phases, corpus)
+
     def test_op_variant_count_matches_enum(self):
         variants, declared_count = extract_op_variants()
         self.assertEqual(
