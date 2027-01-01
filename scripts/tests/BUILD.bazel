@@ -162,7 +162,7 @@ _TEST_CI_DATA = [
                 "//crates/cladefsd:crate_files",
                 "//crates/local_cell:crate_files",
             ],
-            "test_workflows.py": ["//:ci_files"],
+            "test_workflows.py": ["//:ci_files", "//tools/falsim:all_files"],
             "test_rust_rules.py": [":madsim_libraries"],
             "test_sim_exhaustiveness.py": [
                 "//crates/spec_models:crate_files",
@@ -175,10 +175,6 @@ _TEST_CI_DATA = [
             "test_falsim_hotbed.py": [
                 "//tools/falsim:all_files",
                 "//crates/cladefs:crate_files",
-            ],
-            "test_falsim_prebuilt.py": [
-                "//:ci_files",
-                "//tools/falsim:all_files",
             ],
         }.get(f, []),
         imports = ["."],

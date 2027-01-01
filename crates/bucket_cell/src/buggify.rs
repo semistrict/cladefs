@@ -221,6 +221,9 @@ pub mod state_slot {
     pub const SWEEP_GC: usize = 4;
     /// F_DISK commit / discard / reclaim / UFFD phase.
     pub const FDISK_UFFD: usize = 5;
+    // Slots 16..19 are reserved for guest kernel eBPF detectors
+    // (`tools/falsim/ebpf.rs`: 16=EBPF_IO, 17=EBPF_EXT4,
+    // 18=EBPF_KVM_MMU, 19=EBPF_UFFD).
 }
 
 /// Tags semantic state `slot` (`0..32`) with `value` in `/dev/falsim-cov` (zero VM exits);

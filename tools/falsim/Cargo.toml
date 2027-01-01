@@ -9,7 +9,7 @@ publish = false
 [dev-dependencies]
 anyhow = "1"
 bucket_cell = { path = "../../crates/bucket_cell" }
-falsim-test = "0.10.0"
+falsim-test = "0.11.2"
 falsim_harness = { path = "../../crates/falsim_harness" }
 serde_json = "1"
 

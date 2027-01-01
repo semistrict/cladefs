@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 //! Host discovery and guest execution use the same libtest cases.
+mod ebpf;
 mod fixture;
 
 use anyhow::{Context, Result, bail, ensure};

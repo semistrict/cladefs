@@ -82,16 +82,70 @@ class NativeTest(unittest.TestCase):
                 if case == "vm_crash":
                     self.assertTrue(driver["nested_kvm"])
                     self.assertEqual(len(nodes), 1)
+                    ebpf = driver.get("ebpf", [])
+                    self.assertEqual(len(ebpf), 1)
+                    self.assertEqual(ebpf[0]["kind"], "rust_source")
+                    self.assertEqual(ebpf[0]["name"], "cladefs_kernel_detectors")
+                    self.assertEqual(ebpf[0]["track_procs"], ["cladefsd"])
+                    self.assertIn("ext4_buffered_write_iter", ebpf[0]["source"])
                 else:
                     self.assertEqual(nodes["host-b"]["root"], other)
                     self.assertEqual(nodes["host-a"]["root"], root)
                     self.assertEqual(nodes["host-a"]["mem_mib"], 768 if case == "vm_handover" else 384)
                     self.assertEqual("bucket-b" in nodes, case == "two_bucket_outage")
                     self.assertEqual("host-c" in nodes, case == "k8s_rolling_churn")
+                    for ebpf_trigger in (
+                        "ebpf_ext4_punch_hole",
+                        "ebpf_kvm_tdp_map_during_mmu_inval",
+                        "ebpf_uffd_during_kvm_pf",
+                        "ebpf_uffd_wp_during_kvm_pf",
+                        "ebpf_madv_dontneed_vs_uffd",
+                    ):
+                        self.assertIn(ebpf_trigger, opts["trigger_probes"])
+                    for name, node in nodes.items():
+                        if name.startswith("host-"):
+                            host_ebpf = node.get("ebpf", [])
+                            self.assertEqual(len(host_ebpf), 2, name)
+                            self.assertEqual(
+                                [e["kind"] for e in host_ebpf],
+                                ["rust_source", "rust_source"],
+                                name,
+                            )
+                            self.assertEqual(
+                                [e["name"] for e in host_ebpf],
+                                ["cladefs_kernel_detectors", "cladefs_direct_io_guard"],
+                                name,
+                            )
+                            for entry in host_ebpf:
+                                self.assertEqual(entry["track_procs"], ["cladefsd"], name)
+                            self.assertIn(
+                                "ebpf_cladefsd_ext4_buffered_write",
+                                host_ebpf[1]["source"],
+                                name,
+                            )
+                            self.assertIn(
+                                "ebpf_cladefsd_ext4_buffered_read",
+                                host_ebpf[1]["source"],
+                                name,
+                            )
+                        else:
+                            self.assertFalse(node.get("ebpf"), name)
                 attempt, = (Path(tmp) / case).iterdir()
                 self.assertEqual(json.loads((attempt / "repro.json").read_text()), {"seed": 1})
                 self.assertEqual((attempt / "report.html").read_bytes(), b"html")
             self.assertEqual(len(bridge.explore_calls), len(cases))
+            report["outcomes"] = [{"max_probes": {
+                "__falsim_test/falsim-test/exploration::mixed/completed": 1}}]
+            no_ebpf = subprocess.run(
+                [BINARY, "--exact", "--nocapture", "mixed"],
+                env=dict(env, EXPLORE_EBPF="0"),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(no_ebpf.returncode, 0, no_ebpf.stderr)
+            for node in bridge.explore_calls[-1]["spec"]["nodes"]:
+                self.assertFalse(node.get("ebpf"))
             tool.write_bytes(b"two")
             for case, missing in [("uffd_commit_vq", "uffd_vq_commits"),
                                   ("vm_handover", "vm_handover_verified"),

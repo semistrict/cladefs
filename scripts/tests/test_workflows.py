@@ -13,6 +13,7 @@ TASK-274).
 And a job of ci.yml depends on its run's commit or event only where it must, as hotbed reuses a pass
 on the same tree of any job but those."""
 
+import os
 import re
 import subprocess
 import unittest
@@ -104,6 +105,41 @@ class Workflows(unittest.TestCase):
              SCRIPTS / "lib" / "linux-host-setup.sh"],
             check=True, capture_output=True, text=True).stdout.strip()
         self.assertEqual(hosts, channel("rust-toolchain.toml"))
+
+    def test_falsim_smoke_uses_builtin_autofetch_cache(self):
+        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        marker = "\n  falsim-smoke:\n"
+        self.assertIn(marker, ci_text)
+        job = ci_text.split(marker, 1)[1].split("\n  musl-release:\n", 1)[0]
+        self.assertNotIn("nix-bin", job.split("packages:", 1)[1].splitlines()[0])
+        cache_key = next(line for line in job.splitlines() if "key: falsim-v5-" in line)
+        self.assertIn("tools/falsim/Cargo.toml", cache_key)
+        self.assertIn("tools/falsim/run_kvm_explore.sh", cache_key)
+        proc = subprocess.run(
+            ["bash", "-n", str(ROOT / "tools" / "falsim" / "run_kvm_explore.sh")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # On Linux x86_64, retired FALSIM_REV / FALSIM_GIT_URL pins must fail loudly instead of
+        # silently running a different engine version (even when HOTBED_PROJECT is set).
+        if os.uname().sysname == "Linux" and os.uname().machine == "x86_64":
+            for var, value in (
+                ("FALSIM_REV", "v0.10.0"),
+                ("FALSIM_GIT_URL", "https://example.invalid/falsim.git"),
+            ):
+                env = dict(os.environ, HOTBED_PROJECT="cladefs", **{var: value})
+                res = subprocess.run(
+                    ["bash", str(ROOT / "tools" / "falsim" / "run_kvm_explore.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("FALSIM_REV and FALSIM_GIT_URL are retired", res.stderr)
+                self.assertIn("FALSIM_OVERRIDE_FALSIM", res.stderr)
 
 
 if __name__ == "__main__":

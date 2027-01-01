@@ -38,6 +38,11 @@ const TRIGGER_PROBES: &[&str] = &[
     "s3_express_put",
     "s3_express_directory_list",
     "s3_express_directory_put",
+    "ebpf_ext4_punch_hole",
+    "ebpf_kvm_tdp_map_during_mmu_inval",
+    "ebpf_uffd_during_kvm_pf",
+    "ebpf_uffd_wp_during_kvm_pf",
+    "ebpf_madv_dontneed_vs_uffd",
 ];
 
 fn optional(key: &str) -> Result<Option<String>> {
@@ -447,7 +452,16 @@ impl Cluster {
             search = search.corpus(dir.join(format!("{}.json", self.name)));
         }
         let artifacts = setting("FALSIM_ARTIFACTS", String::from("target/falsim-artifacts"))?;
-        let suite = Suite::new(spec)
+        let ebpf_nodes: Vec<String> = if setting("EXPLORE_EBPF", 1)? == 1 {
+            spec.nodes
+                .iter()
+                .filter(|n| n.name.starts_with("host-") || n.name == "vm-host")
+                .map(|n| n.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut suite = Suite::new(spec)
             .runtime_dir(
                 env::var("FALSIM_RUNTIME_DIR")
                     .context("set FALSIM_RUNTIME_DIR to the built application tree")?,
@@ -460,6 +474,14 @@ impl Cluster {
                     .checked_mul(1000)
                     .context("timeout overflow")?,
             );
+        if !ebpf_nodes.is_empty() {
+            let detectors = crate::ebpf::host_detectors(!single_vm);
+            for node in ebpf_nodes {
+                for spec in &detectors {
+                    suite = suite.node_ebpf(node.clone(), spec.clone());
+                }
+            }
+        }
         Ok(suite.explore(search.artifacts(PathBuf::from(artifacts).join(self.name))))
     }
 }
