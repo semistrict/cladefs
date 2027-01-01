@@ -690,9 +690,10 @@ pub(crate) async fn make_version(
             })?;
             let cell = open_cell.cell();
             let res = open_cell.uploaded_detailed(epoch).await;
-            match &res {
-                Ok(()) => d.versions.settled(cell),
-                Err(_) => d.versions.unsettled(cell),
+            if res.is_ok() {
+                d.versions.settled(cell);
+            } else {
+                d.versions.unsettled(cell);
             }
             res.map_err(|err| {
                 error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
