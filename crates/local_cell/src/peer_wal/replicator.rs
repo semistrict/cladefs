@@ -271,10 +271,10 @@ struct Shared {
     /// Highest commit number submitted to `replicate`.
     last_submitted: u64,
     /// Highest commit number already emitted as `LocalCommit` to the test trace recorder.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "testing", all(falsim_cov, target_os = "linux")))]
     last_traced_commit: u64,
     /// `(commit_seq, mid_segment)` captured from the first fragment of a split commit.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "testing", all(falsim_cov, target_os = "linux")))]
     pending_commit_mid_segment: Option<(u64, bool)>,
     /// The last segment that the bucket has all of, and all before it: what a peer has of them, one
     /// attached from now on too, which may hold what an earlier stream of this writer's left on it.
@@ -387,9 +387,9 @@ impl PeerWalReplicator {
                 ctrl: Ctrl::Detached,
                 max_peer_acked: initial_cold,
                 last_submitted: initial_cold,
-                #[cfg(any(test, feature = "testing"))]
+                #[cfg(any(test, feature = "testing", all(falsim_cov, target_os = "linux")))]
                 last_traced_commit: initial_cold,
-                #[cfg(any(test, feature = "testing"))]
+                #[cfg(any(test, feature = "testing", all(falsim_cov, target_os = "linux")))]
                 pending_commit_mid_segment: None,
                 segments_in_bucket: None,
                 closing: false,
@@ -537,15 +537,15 @@ impl PeerWalReplicator {
             // A record may wait for the room.
             self.state_changed.notify_waiters();
         }
-        self.cold.advance(cold_commit);
-        self.note_durable(cold_commit);
         bucket_cell::trace_peer_wal!(
             Some(self.cell),
             bucket_cell::spec_trace::PeerWalEventKind::UploadToS3 {
                 writer_epoch: self.writer_epoch,
-                cold: self.cold.current(),
+                cold: self.cold.current().max(cold_commit),
             }
         );
+        self.note_durable(cold_commit);
+        self.cold.advance(cold_commit);
     }
 
     /// The cell's uploader stopped, for `why`: the bucket gets no more of its commits, what
@@ -578,7 +578,7 @@ impl PeerWalReplicator {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.max_peer_acked = g.max_peer_acked.max(recovered_commit);
             g.last_submitted = g.last_submitted.max(recovered_commit);
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(any(test, feature = "testing", all(falsim_cov, target_os = "linux")))]
             {
                 g.last_traced_commit = g.last_traced_commit.max(recovered_commit);
             }
@@ -698,6 +698,13 @@ impl PeerWalReplicator {
                 } else {
                     stream.trim(g.segments_in_bucket);
                     g.ctrl = Ctrl::Attached { stream: Arc::clone(&stream) };
+                    bucket_cell::trace_peer_wal!(
+                        Some(self.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::LandAttachCas {
+                            writer_epoch: self.writer_epoch,
+                            peer: stream.peer().into(),
+                        }
+                    );
                     false
                 }
             };
@@ -710,13 +717,6 @@ impl PeerWalReplicator {
                 stream.close(false).await;
                 return Ok(false);
             }
-            bucket_cell::trace_peer_wal!(
-                Some(self.cell),
-                bucket_cell::spec_trace::PeerWalEventKind::LandAttachCas {
-                    writer_epoch: self.writer_epoch,
-                    peer: stream.peer().into(),
-                }
-            );
             self.state_changed.notify_waiters();
             self.spawn_drain_watcher(&stream);
             return Ok(true);
@@ -754,7 +754,7 @@ impl PeerWalReplicator {
         let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = record.record.commit_seq;
         g.last_submitted = g.last_submitted.max(seq);
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(any(test, feature = "testing", all(falsim_cov, target_os = "linux")))]
         if seq > g.last_traced_commit {
             let mid_segment = match g.pending_commit_mid_segment {
                 Some((pending_seq, first_mid)) if pending_seq == seq => first_mid,
@@ -927,11 +927,12 @@ impl PeerWalReplicator {
                     res = peer_fut => match res {
                         Ok(()) => {
                             stream.note_appended(&record);
-                            let max_peer_acked = {
-                                let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                g.max_peer_acked = g.max_peer_acked.max(seq);
-                                g.max_peer_acked
-                            };
+                            let mut g = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.max_peer_acked = g.max_peer_acked.max(seq);
+                            let max_peer_acked = g.max_peer_acked;
                             if completes_commit {
                                 self.note_durable(seq);
                                 bucket_cell::trace_peer_wal!(
@@ -944,6 +945,7 @@ impl PeerWalReplicator {
                                     }
                                 );
                             }
+                            drop(g);
                             Ok(())
                         }
                         Err(PeerWalError::Fenced { .. }) => Err(bucket_cell::Error::Fenced.into()),
@@ -1000,11 +1002,12 @@ impl PeerWalReplicator {
                         (Ok(()), Ok(())) => {
                             old.note_appended(&record);
                             new_stream.note_appended(&record);
-                            let max_peer_acked = {
-                                let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                g.max_peer_acked = g.max_peer_acked.max(seq);
-                                g.max_peer_acked
-                            };
+                            let mut g = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.max_peer_acked = g.max_peer_acked.max(seq);
+                            let max_peer_acked = g.max_peer_acked;
                             if completes_commit {
                                 self.note_durable(seq);
                                 bucket_cell::trace_peer_wal!(
@@ -1017,6 +1020,7 @@ impl PeerWalReplicator {
                                     }
                                 );
                             }
+                            drop(g);
                             Ok(())
                         }
                         (Err(PeerWalError::Fenced { .. }), _)
@@ -1098,11 +1102,12 @@ impl PeerWalReplicator {
                     res = peer_fut => match res {
                         Ok(()) => {
                             old.note_appended(&record);
-                            let max_peer_acked = {
-                                let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                g.max_peer_acked = g.max_peer_acked.max(seq);
-                                g.max_peer_acked
-                            };
+                            let mut g = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.max_peer_acked = g.max_peer_acked.max(seq);
+                            let max_peer_acked = g.max_peer_acked;
                             if completes_commit {
                                 self.note_durable(seq);
                                 bucket_cell::trace_peer_wal!(
@@ -1115,6 +1120,7 @@ impl PeerWalReplicator {
                                     }
                                 );
                             }
+                            drop(g);
                             Ok(())
                         }
                         Err(PeerWalError::Fenced { .. }) => Err(bucket_cell::Error::Fenced.into()),
@@ -1288,23 +1294,23 @@ impl PeerWalReplicator {
                     need_cold,
                     cas_issued: false,
                 };
+                bucket_cell::trace_peer_wal!(
+                    Some(self.cell),
+                    bucket_cell::spec_trace::PeerWalEventKind::StartHandoff {
+                        writer_epoch: self.writer_epoch,
+                        old_peer: (&draining_peer).into(),
+                        new_peer: (&new_peer).into(),
+                        watermark,
+                        need_cold,
+                    }
+                );
                 Some((watermark, need_cold))
             }
         };
-        let Some((watermark, need_cold)) = entered else {
+        let Some((_watermark, _need_cold)) = entered else {
             new_stream.close(true).await;
             return;
         };
-        bucket_cell::trace_peer_wal!(
-            Some(self.cell),
-            bucket_cell::spec_trace::PeerWalEventKind::StartHandoff {
-                writer_epoch: self.writer_epoch,
-                old_peer: (&draining_peer).into(),
-                new_peer: (&new_peer).into(),
-                watermark,
-                need_cold,
-            }
-        );
 
         // Rule `handoff_waits_cold_watermark`: urge background S3 upload of `<= need_cold` while
         // commits keep flying at peer-RTT speed! Loop because mid-segment continuations routed to
@@ -1390,15 +1396,15 @@ impl PeerWalReplicator {
                     let mut g =
                         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     g.ctrl = Ctrl::Attached { stream: Arc::clone(&new_stream) };
+                    bucket_cell::trace_peer_wal!(
+                        Some(self.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::LandHandoffCas {
+                            writer_epoch: self.writer_epoch,
+                            old_peer: (&draining_peer).into(),
+                            new_peer: new_stream.peer().into(),
+                        }
+                    );
                 }
-                bucket_cell::trace_peer_wal!(
-                    Some(self.cell),
-                    bucket_cell::spec_trace::PeerWalEventKind::LandHandoffCas {
-                        writer_epoch: self.writer_epoch,
-                        old_peer: (&draining_peer).into(),
-                        new_peer: new_stream.peer().into(),
-                    }
-                );
                 self.state_changed.notify_waiters();
                 if bucket_cell::buggify!(0.25) {
                     bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
@@ -1464,12 +1470,21 @@ impl PeerWalReplicator {
             match &g.ctrl {
                 Ctrl::Attached { stream } if Arc::ptr_eq(stream, failed) => {
                     let old_stream = Some(Arc::clone(stream));
+                    let max_peer_acked = g.max_peer_acked;
                     g.ctrl = Ctrl::Failover {
                         old: failed_peer.clone(),
                         old_stream,
                         recovery_orphan_drain: None,
                     };
-                    Some(g.max_peer_acked)
+                    bucket_cell::trace_peer_wal!(
+                        Some(self.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::DetectBackupFailed {
+                            writer_epoch: self.writer_epoch,
+                            old_peer: (&failed_peer).into(),
+                            max_peer_acked,
+                        }
+                    );
+                    Some(max_peer_acked)
                 }
                 _ => None,
             }
@@ -1477,15 +1492,7 @@ impl PeerWalReplicator {
         if urge_seq != 0 {
             (self.urge_upload)(urge_seq);
         }
-        if let Some(max_peer_acked) = entered_max {
-            bucket_cell::trace_peer_wal!(
-                Some(self.cell),
-                bucket_cell::spec_trace::PeerWalEventKind::DetectBackupFailed {
-                    writer_epoch: self.writer_epoch,
-                    old_peer: (&failed_peer).into(),
-                    max_peer_acked,
-                }
-            );
+        if entered_max.is_some() {
             // A record may wait for room on it.
             self.state_changed.notify_waiters();
             let this = Arc::clone(self);
@@ -1533,39 +1540,40 @@ impl PeerWalReplicator {
         };
         let old_stream = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut g.ctrl {
+            let s = match &mut g.ctrl {
                 Ctrl::Failover { old_stream, .. } => {
                     let s = old_stream.take();
                     g.ctrl = Ctrl::Detached;
                     s
                 }
                 _ => None,
+            };
+            if swapped {
+                if exclude_peer {
+                    bucket_cell::trace_peer_wal!(
+                        Some(self.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::FinishFailover {
+                            writer_epoch: self.writer_epoch,
+                            old_peer: (&failed_peer).into(),
+                            cold: self.cold.current(),
+                            head_peer: self.head.current_wal_peer().as_ref().map(Into::into),
+                        }
+                    );
+                } else {
+                    bucket_cell::trace_peer_wal!(
+                        Some(self.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::FinishRecovery {
+                            writer_epoch: self.writer_epoch,
+                            old_peer: (&failed_peer).into(),
+                            orphan_drain,
+                            cold: self.cold.current(),
+                            head_peer: self.head.current_wal_peer().as_ref().map(Into::into),
+                        }
+                    );
+                }
             }
+            s
         };
-        if swapped {
-            if exclude_peer {
-                bucket_cell::trace_peer_wal!(
-                    Some(self.cell),
-                    bucket_cell::spec_trace::PeerWalEventKind::FinishFailover {
-                        writer_epoch: self.writer_epoch,
-                        old_peer: (&failed_peer).into(),
-                        cold: self.cold.current(),
-                        head_peer: self.head.current_wal_peer().as_ref().map(Into::into),
-                    }
-                );
-            } else {
-                bucket_cell::trace_peer_wal!(
-                    Some(self.cell),
-                    bucket_cell::spec_trace::PeerWalEventKind::FinishRecovery {
-                        writer_epoch: self.writer_epoch,
-                        old_peer: (&failed_peer).into(),
-                        orphan_drain,
-                        cold: self.cold.current(),
-                        head_peer: self.head.current_wal_peer().as_ref().map(Into::into),
-                    }
-                );
-            }
-        }
         // Drop on `failed_peer` AFTER CAS clears it (`drop_after_cas`): on the stream, if this
         // writer has one, and never by its epoch, as that drop may come late, once another stream
         // of the epoch is open and has answered commits. A peer the stream can't tell drops the
@@ -1603,26 +1611,22 @@ impl PeerWalReplicator {
         committed: u64,
         clear_open_host: bool,
     ) -> Result<(), Failure> {
-        let (target, was_attached, traced_committed, max_peer_acked) = {
+        let (target, was_attached) = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.closing = true;
-            (
-                committed.max(g.max_peer_acked),
-                matches!(g.ctrl, Ctrl::Attached { .. }),
-                committed.max(g.last_submitted),
-                g.max_peer_acked,
-            )
+            let was_attached = matches!(g.ctrl, Ctrl::Attached { .. });
+            if was_attached {
+                bucket_cell::trace_peer_wal!(
+                    Some(self.cell),
+                    bucket_cell::spec_trace::PeerWalEventKind::StartDetach {
+                        writer_epoch: self.writer_epoch,
+                        committed: committed.max(g.last_submitted),
+                        max_peer_acked: g.max_peer_acked,
+                    }
+                );
+            }
+            (committed.max(g.max_peer_acked), was_attached)
         };
-        if was_attached {
-            bucket_cell::trace_peer_wal!(
-                Some(self.cell),
-                bucket_cell::spec_trace::PeerWalEventKind::StartDetach {
-                    writer_epoch: self.writer_epoch,
-                    committed: traced_committed,
-                    max_peer_acked,
-                }
-            );
-        }
         self.state_changed.notify_waiters();
         // Wait for any in-flight failover/handoff `<C>head` CAS to finish cleanly under
         // `transition_lock` before aborting remaining idle watchers (review #2118 #8483).

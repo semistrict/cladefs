@@ -138,6 +138,11 @@ cache_cap = "${CLADEFSD_PART_CACHE_BYTES}"
 ephemeral_journal = "/data/ephemeral"
 part_cache = true
 TOML
+    if [ -n "${CLADEFSD_DISK_HEADROOM:-}" ]; then
+        cat >> /tmp/cladefsd.toml <<TOML
+headroom = "${CLADEFSD_DISK_HEADROOM}"
+TOML
+    fi
     if [ "${CLADEFSD_USE_TOML:-0}" = "1" ]; then
         JBOD_CAP="${CLADEFSD_JBOD_CAP_MIB:-48}MiB"
         cat >> /tmp/cladefsd.toml <<TOML
@@ -213,18 +218,28 @@ TOML
         echo "CLADEFSD_CONFIG node=${NODE_NAME} line=${LINE}"
         exit 1
     fi
+    WIPED=0
     if [ -f /tmp/intentional-kill ]; then
         rm -f /tmp/intentional-kill
+        printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+        mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
         sleep 0.05
         continue
     fi
     if [ -f /tmp/pod-wipe-on-restart ]; then
         rm -f /tmp/pod-wipe-on-restart
-        rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
-        mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+        if [ "$RC" -eq 0 ]; then
+            rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+            mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+            WIPED=1
+        fi
+        printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+        mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
         sleep 0.05
         continue
     fi
+    printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+    mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
     if [ "$RC" -ge 128 ]; then
         # Who sent it: the kernel's own word (an OOM kill names its victim and the memory it held).
         KERN=$(busybox dmesg 2>/dev/null | grep -iE "oom|killed process|out of memory" | tail -n 3 | tr '\n' ' ')

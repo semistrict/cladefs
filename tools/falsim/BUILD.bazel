@@ -41,6 +41,7 @@ cladefs_rust_test(
     name = "model_exploration",
     srcs = [
         "model_exploration.rs",
+        "model_wal_trace.rs",
     ],
     aliases = {
         "@crates//:serde_json": "model_serde_json",
@@ -52,8 +53,10 @@ cladefs_rust_test(
     ],
     target_compatible_with = _LINUX_X86_64,
     deps = [
+        "//crates/base32_id",
         "//crates/cladefs_model",
         "//crates/extent_device",
+        "//crates/spec_models",
         "@crates//:serde_json",
         "@falsim_crates//:anyhow",
         "@falsim_crates//:falsim-test",

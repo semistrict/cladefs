@@ -13,6 +13,7 @@
 //! zero runtime cost.
 
 use crate::layout::{CellId, WalId, WalPeer};
+use serde::{Deserialize, Serialize};
 
 /// Emits a [`PeerWalEvent`] when a [`PeerWalRecorder`] is active in a `testing` build;
 /// `emit_peer_wal` is an `#[inline(always)]` no-op in production builds.
@@ -35,7 +36,7 @@ macro_rules! trace_peer_wal {
 }
 
 /// Snapshot of a `WalPeer` captured from real implementation state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerSnap {
     pub epoch: u64,
     pub incarnation: WalId,
@@ -48,19 +49,31 @@ impl From<&WalPeer> for PeerSnap {
     }
 }
 
+/// Wire envelope sent by Linux `--config=falsim*` daemons when `CLADEFS_PEER_WAL_TRACE_ADDR` is
+/// configured so the driver VM can order and validate real multi-host Peer WAL traces.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PeerWalTraceEnvelope {
+    pub proc_id: u64,
+    pub ts_ns: u64,
+    pub seq: u64,
+    pub dropped: u64,
+    pub event: PeerWalEvent,
+}
+
 /// One recorded Peer WAL implementation event with real post-state fields.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerWalEvent {
     /// Cell this event pertains to (`None` for host-wide events like drain, crash, or loss
     /// declaration).
     pub cell: Option<CellId>,
-    /// Numeric host identity (under `madsim`, `node_local::current_node_id()`).
+    /// Numeric host identity (under `madsim`, `node_local::current_node_id()`; under Falsim,
+    /// `CLADEFS_FALSIM_HOST_ID`).
     pub host: u64,
     pub kind: PeerWalEventKind,
 }
 
 /// Real Peer WAL protocol transitions captured directly from production code paths.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PeerWalEventKind {
     /// A `PeerWalStore` booted on `host` with process-scoped `incarnation`.
     RegisterHost { incarnation: WalId },
@@ -145,7 +158,19 @@ pub enum PeerWalEventKind {
 /// Returns the numeric host identity for the current execution context.
 #[inline(always)]
 pub fn current_host_id() -> u64 {
-    #[cfg(feature = "full")]
+    #[cfg(all(
+        feature = "full",
+        falsim_cov,
+        target_os = "linux",
+        not(any(test, feature = "testing"))
+    ))]
+    {
+        falsim::host_id()
+    }
+    #[cfg(all(
+        feature = "full",
+        not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))
+    ))]
     {
         node_local::current_node_id()
     }
@@ -156,9 +181,190 @@ pub fn current_host_id() -> u64 {
 }
 
 /// No-op in production and `keyless-gc` builds so LLVM eliminates event closures completely.
-#[cfg(not(all(feature = "full", any(test, feature = "testing"))))]
+#[cfg(not(any(
+    all(feature = "full", any(test, feature = "testing")),
+    all(feature = "full", falsim_cov, target_os = "linux")
+)))]
 #[inline(always)]
 pub fn emit_peer_wal(_make: impl FnOnce() -> PeerWalEvent) {}
+
+/// Linux `--config=falsim*` Peer WAL trace streaming sink.
+///
+/// Inactive (zero allocations/syscalls) unless `CLADEFS_PEER_WAL_TRACE_ADDR` is explicitly set in
+/// the guest daemon environment. Never compiled into production builds.
+#[cfg(all(feature = "full", falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+mod falsim {
+    use super::{PeerWalEvent, PeerWalTraceEnvelope};
+    use std::collections::VecDeque;
+    use std::io::Write as _;
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const MAX_PENDING_LINES: usize = 16_384;
+
+    // Per-process Falsim host ID configured by the cluster spec (`1`, `2`, `3`, ...; 0 for CLI).
+    static HOST_ID: LazyLock<u64> = LazyLock::new(|| {
+        std::env::var("CLADEFS_FALSIM_HOST_ID")
+            .ok() // Absent when trace streaming is unused; default to 0.
+            .and_then(|raw| raw.trim().parse::<u64>().ok()) // Non-numeric defaults to 0.
+            .unwrap_or(0)
+    });
+
+    // Per-process Falsim driver trace collector address (`None` when tracing is disabled).
+    static TRACE_ADDR: LazyLock<Option<SocketAddr>> = LazyLock::new(|| {
+        std::env::var("CLADEFS_PEER_WAL_TRACE_ADDR")
+            .ok() // Absent in all non-trace Falsim runs.
+            .and_then(|raw| raw.trim().parse::<SocketAddr>().ok()) // Invalid address disables tracing.
+    });
+
+    // Per-process unique identifier (survives TCP reconnects; distinct across daemon restarts).
+    static PROC_ID: LazyLock<u64> = LazyLock::new(|| {
+        // Falsim guest virtual clock combined with PID to disambiguate processes across restarts.
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        let id = ns ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (*HOST_ID).rotate_left(17);
+        id.max(1)
+    });
+
+    struct TraceQueue {
+        next_seq: u64,
+        dropped: u64,
+        pending: VecDeque<Vec<u8>>,
+    }
+
+    // Per-process non-blocking queue drained by a dedicated background writer thread so daemon
+    // callers holding WAL locks never perform synchronous TCP I/O.
+    static WORKER: LazyLock<Arc<(Mutex<TraceQueue>, Condvar)>> = LazyLock::new(|| {
+        let shared = Arc::new((
+            Mutex::new(TraceQueue { next_seq: 1, dropped: 0, pending: VecDeque::new() }),
+            Condvar::new(),
+        ));
+        if let Some(addr) = *TRACE_ADDR
+            && *HOST_ID != 0
+        {
+            let bg = Arc::clone(&shared);
+            // Process-lifetime Falsim trace flusher thread; spawn failure degrades to queue only.
+            let _ = std::thread::Builder::new()
+                .name("peer-wal-trace".to_owned())
+                .spawn(move || worker_loop(addr, bg));
+        }
+        shared
+    });
+
+    pub fn host_id() -> u64 {
+        *HOST_ID
+    }
+
+    fn connect_stream(addr: SocketAddr) -> Option<TcpStream> {
+        let timeout = Duration::from_millis(100);
+        let stream = TcpStream::connect_timeout(&addr, timeout).ok()?; // Collector may still be starting.
+        // Best-effort low-latency TCP options on trace socket.
+        let _ = stream.set_nodelay(true);
+        // Best-effort bounded write timeout so trace flusher retries cleanly on broken pipes.
+        let _ = stream.set_write_timeout(Some(timeout));
+        Some(stream)
+    }
+
+    fn worker_loop(addr: SocketAddr, shared: Arc<(Mutex<TraceQueue>, Condvar)>) {
+        let (lock, cvar) = &*shared;
+        let mut stream: Option<TcpStream> = None;
+        // Worker owns one popped in-flight line across retries so a full producer queue can never
+        // evict the line currently being written or cause the worker to drop a different line.
+        let mut in_flight: Option<Vec<u8>> = None;
+        loop {
+            if in_flight.is_none() {
+                let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                while q.pending.is_empty() {
+                    q = cvar.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                in_flight = q.pending.pop_front();
+            }
+            let Some(bytes) = in_flight.as_ref() else {
+                continue;
+            };
+            if stream.is_none() {
+                stream = connect_stream(addr);
+                if stream.is_none() {
+                    // Brief backoff before retrying collector connection during early boot.
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+            if let Some(s) = stream.as_mut() {
+                if s.write_all(bytes).is_ok() {
+                    in_flight = None;
+                } else {
+                    stream = None;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    pub fn emit_peer_wal(make: impl FnOnce() -> PeerWalEvent) {
+        let Some(addr) = *TRACE_ADDR else {
+            return;
+        };
+        let (lock, cvar) = &**WORKER;
+        let cli_bytes = {
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *HOST_ID != 0 && q.pending.len() >= MAX_PENDING_LINES {
+                // Charge overflow before encoding so the newly enqueued envelope carries the
+                // updated `dropped` count and the collector always observes the loss.
+                let evicted = q.pending.pop_front();
+                if evicted.is_some() {
+                    q.dropped = q.dropped.saturating_add(1);
+                }
+            }
+            // Falsim guest virtual clock captured under the queue lock in exact `seq` order.
+            let ts_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let seq = q.next_seq;
+            q.next_seq = q.next_seq.saturating_add(1);
+            let envelope = PeerWalTraceEnvelope {
+                proc_id: *PROC_ID,
+                ts_ns,
+                seq,
+                dropped: q.dropped,
+                event: make(),
+            };
+            let Ok(mut line) = serde_json::to_vec(&envelope) else {
+                q.dropped = q.dropped.saturating_add(1);
+                return;
+            };
+            line.push(b'\n');
+            if *HOST_ID == 0 {
+                // Short-lived CLI processes (e.g. `cladefsctl declare-wal-lost`) hold no WAL locks
+                // and exit immediately after emitting; flush synchronously so the event is never lost.
+                Some(line)
+            } else {
+                q.pending.push_back(line);
+                cvar.notify_one();
+                None
+            }
+        };
+        if let Some(bytes) = cli_bytes
+            && let Some(mut stream) = connect_stream(addr)
+        {
+            // Best-effort flush before CLI exit; collector detects any gap or missing event.
+            let _ = stream.write_all(&bytes);
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "full",
+    falsim_cov,
+    target_os = "linux",
+    not(any(test, feature = "testing"))
+))]
+pub use falsim::emit_peer_wal;
 
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 mod active {
