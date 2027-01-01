@@ -460,6 +460,11 @@ The disk governor samples each filesystem every 100 ms (`fstatvfs`) and immediat
 - **Per-disk dirty budget:** `[[disks]].dirty_budget` (or `[disk].dirty_budget`) caps dirty `PageCache` pages on that disk's dedicated flusher thread.
 - **Placement modes and health:** `placement` is `read_write` (new cells + writes + part-cache fills), `drain` (no new cells; existing cells and fills continue), or `read_only` (writes and fills refused with `ENOSPC`; reads continue).
   Runtime health (`online` / `suspect` / `offline` / `returning`) tracks consecutive I/O failures and automatically isolates failing drives without stalling healthy ones.
+- **A disk that fails at boot:** of several `[[disks]]`, one that fails with `EIO`, or that is read-only as ext4 leaves a disk whose journal it aborted, doesn't keep `cladefsd` from starting: the others serve.
+  It is `offline` in `cladefsctl disks`, counted by the metric `cladefsd_disks_offline_at_boot`, and named with its error in the log.
+  No new cell or backup is placed on it, and opening a cell that no other disk has fails with `EIO`, as it may be there.
+  A drain exits `1`, as that disk may hold commits that the bucket lacks.
+  Repair or remount it, then restart `cladefsd`.
 - **Runtime control:** inspect with `cladefsctl disks` (`ListDisks`) and adjust caps, headroom, dirty budget, or placement live with `cladefsctl set-disk ID ...` (`SetDiskGovernance`).
 - **Ephemeral journal:** `[disk].ephemeral_journal` names a small metadata journal directory (tens of KiB) required when ephemeral cells are used on the host.
 

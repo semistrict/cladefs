@@ -18,8 +18,9 @@ use bucket_cell::faults::{Gate, Odds};
 use bucket_cell::head;
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
-    AbortCellHandoverRequest, CellHandover, CellKind, DeleteCellRequest, FsyncLevel, HandoverCell,
-    PlaceCellRequest, ReceiveCellHandoverRequest, StatCellResponse,
+    AbortCellHandoverRequest, CellHandover, CellKind, DeleteCellRequest, DiskHealthMode,
+    DiskPlacementMode, FsyncLevel, HandoverCell, ListDisksRequest, PlaceCellRequest,
+    ReceiveCellHandoverRequest, SetDiskGovernanceRequest, StatCellResponse,
 };
 use cladefs::cladefsd::migration::TargetFault;
 use cladefs::cladefsd::{drain::Left, guest::Guest};
@@ -843,6 +844,96 @@ async fn a_drain_vouches_for_no_disk_it_never_saw() {
     scene.serves(SOURCE).await;
     scene.retired(SOURCE).await;
     scene.found_by(3, &cell).await;
+}
+
+/// A disk read-only as its daemon boots, as ext4 leaves one it found an error on, keeps none of what
+/// is on the other from being served: it is offline, nothing new goes there, and a cell there is
+/// neither served nor taken for gone. Repaired, and the daemon started again, it has all it had.
+#[madsim::test]
+async fn a_read_only_disk_keeps_no_other_from_serving() {
+    let kept = Kept { extra_rw_disks: 1, ..Kept::peer_wal(3) };
+    let scene = Scene::of(3, kept, world()).await;
+    let broken = madsim::rand::random::<usize>() % 2;
+    // Two cells on each disk, the other taking no new ones meanwhile: last those on the one that
+    // breaks, which alone has their last commits.
+    let (mut cells, mut guests) = (Vec::new(), Vec::new());
+    for disk in [1 - broken, broken] {
+        scene.gate.set(Odds::NONE);
+        let placed = async move {
+            use DiskPlacementMode::{DiskPlacementDrain, DiskPlacementReadWrite};
+            let mut client = connect(SOURCE).await;
+            for (at, placement) in [(disk, DiskPlacementReadWrite), (1 - disk, DiskPlacementDrain)]
+            {
+                let governed = SetDiskGovernanceRequest {
+                    id: format!("disk-{at}"),
+                    placement: Some(placement as i32),
+                    ..SetDiskGovernanceRequest::default()
+                };
+                client.set_disk_governance(governed).await.unwrap();
+            }
+        };
+        scene.manager.spawn(placed).await.unwrap();
+        let (on_it, its): (Vec<_>, Vec<_>) =
+            scene.writing(FsyncLevel::Ordered, 2).await.into_iter().unzip();
+        cells.push(on_it);
+        guests.push(its);
+    }
+    let there = cells.pop().unwrap();
+    let elsewhere = cells.pop().unwrap();
+    // Past the flush of the last commits, which a loss of power takes else.
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    let disk = scene.roots[0].join(format!("disk{broken}"));
+    let on_it = |id: CellId| {
+        let (node, disk) = (scene.node(SOURCE), disk.clone());
+        async move {
+            let at = async move {
+                let daemon = serving().await;
+                host_fs::may_block(|| daemon.cell_path(id)).is_some_and(|at| at.starts_with(disk))
+            };
+            node.spawn(at).await.unwrap()
+        }
+    };
+    for (cells, there) in [(&there, true), (&elsewhere, false)] {
+        for cell in cells {
+            assert_eq!(on_it(cell.id()).await, there, "where a cell was made");
+        }
+    }
+    let node = scene.node(SOURCE).id();
+    kill_down(node).await;
+    drop(guests);
+    scene.gate.set(Odds::NONE);
+    host_fs::faults::make_read_only(node, &disk);
+    node_local::start(node);
+    scene.serves(SOURCE).await;
+
+    let listing = async move { connect(SOURCE).await.list_disks(ListDisksRequest {}).await };
+    let disks = scene.manager.spawn(listing).await.unwrap().unwrap().into_inner().disks;
+    let offline: Vec<_> = (disks.iter())
+        .filter(|disk| disk.state == DiskHealthMode::DiskHealthOffline as i32)
+        .collect();
+    assert!(offline.len() == 1 && disks.len() == 2, "{disks:?}");
+    for cell in &elsewhere {
+        scene.has(SOURCE, cell).await;
+    }
+    for cell in &there {
+        let id = cell.id();
+        let opening = async move { guest().await.open_cell(id).await.map(drop) };
+        let refused = scene.node(SOURCE).spawn(opening).await.unwrap();
+        assert_eq!(refused, Err(cladefs::Errno::EIO), "{id}");
+    }
+    for _ in 0..6 {
+        let made = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
+        assert!(!on_it(CellId { tenant: 0, id: made }).await, "a new cell on the disk offline");
+    }
+    let left = scene.drained(SOURCE, Duration::from_secs(60)).await.unwrap_err();
+    assert_eq!(left.disks, 1, "{left}");
+
+    host_fs::faults::revive_disk(node, &disk);
+    restart_host(node).await;
+    scene.serves(SOURCE).await;
+    for cell in there.iter().chain(&elsewhere) {
+        scene.has(SOURCE, cell).await;
+    }
 }
 
 /// A cell moved as soon as it was made: its source took it and never wrote to it, so that its head

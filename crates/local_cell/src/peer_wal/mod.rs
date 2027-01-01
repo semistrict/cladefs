@@ -437,6 +437,17 @@ pub struct PeerWalDisk {
     pub host_disk: Arc<HostDisk>,
 }
 
+/// Makes the replicas' directory of the disk at `root` anew, empty: those a process before this one
+/// kept are nobody's. It writes to the disk whatever is there, so that one that takes no writes, a
+/// file system its kernel made read-only, fails it, whatever its mount's options say.
+pub async fn wipe(root: &Path) -> io::Result<()> {
+    let dir = root.join(PEER_WAL_SUBDIR);
+    if host_fs::aio::exists(&dir).await? {
+        host_fs::aio::remove_dir_all(&dir).await?;
+    }
+    host_fs::aio::create_dir_all(&dir).await
+}
+
 /// Bytes of a disk counted as replicas' ([`HostDisk::wal`]), until dropped.
 struct Charge {
     disk: Arc<HostDisk>,
@@ -774,18 +785,9 @@ impl PeerWalStore {
         ensure!(boot_id != 0, "PeerWalStore requires a non-zero boot_id");
         ensure!(!disks.is_empty(), "PeerWalStore requires at least one managed disk");
         for disk in &disks {
-            let dir = disk.root.join(PEER_WAL_SUBDIR);
-            if host_fs::aio::exists(&dir)
+            wipe(&disk.root)
                 .await
-                .with_context(|| format!("checking stale peer-wal dir {}", dir.display()))?
-            {
-                host_fs::aio::remove_dir_all(&dir)
-                    .await
-                    .with_context(|| format!("wiping stale peer-wal dir {}", dir.display()))?;
-            }
-            host_fs::aio::create_dir_all(&dir)
-                .await
-                .with_context(|| format!("creating peer-wal dir {}", dir.display()))?;
+                .with_context(|| format!("wiping the peer-wal dir of {}", disk.root.display()))?;
         }
         let incarnation = WalId::Boot(boot_id);
         bucket_cell::trace_peer_wal!(

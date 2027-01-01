@@ -209,11 +209,15 @@ async fn own(root: &std::path::Path) -> Result<host_fs::aio::Flock, String> {
     })
 }
 
-/// A configured multi-disk JBOD entry whose root returned `EIO` at boot, retained offline for the
-/// lifetime of this daemon process (board 15027, review 424 #2633, review 427 #2663-#2666):
+/// A configured multi-disk JBOD entry that failed at boot with `EIO`, or takes no writes (`EROFS`,
+/// as ext4 leaves a disk whose journal it aborted), retained offline for the lifetime of this daemon
+/// process, the others serving (board 15027, review 424 #2633, review 427 #2663-#2666):
 /// - [`DiskPool::find`] returns `EIO` on any miss across healthy disks so a cell living on the offline
 ///   disk is never mistaken for absent (`ENOENT`) and no duplicate cell ID can be created.
-/// - `ListDisks` reports it as `DiskHealthOffline` so operators see the degraded disk.
+/// - `ListDisks` reports it as `DiskHealthOffline`, and `cladefsd_disks_offline_at_boot` counts it,
+///   so operators see the degraded disk.
+/// - Nothing is placed on it, a new cell or a backup of another host's: it is none of
+///   [`DiskPool::disks`]. A drain counts it among the disks that may have commits it can't vouch for.
 /// - We intentionally never attempt lazy in-place recovery via `create_dir_all` on an unmounted
 ///   mountpoint; bringing a failed cell disk back online requires repairing/remounting the disk
 ///   and restarting the daemon.
@@ -228,7 +232,7 @@ pub(crate) struct DiskPool {
     /// brought by a hand-over, among them from when it is the cell ([`DiskPool::set`]).
     host: Arc<local_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
-    /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
+    /// Configured disks that failed to open at boot and remain offline for this run.
     degraded: Vec<DegradedDisk>,
     /// Ordered `<disk>/part-cache` directories for every configured disk, including disks that
     /// failed to open with `EIO` during degraded multi-disk boot so the part cache keeps their
@@ -260,6 +264,10 @@ impl DiskPool {
         }
         let multi = entries.len() > 1;
         let is_eio = |err: &std::io::Error| err.raw_os_error() == Some(libc::EIO);
+        // Of what is written below an entry's directory, which is there: one that isn't, on a
+        // read-only file system, is a path configured wrong.
+        let is_disks =
+            |err: &std::io::Error| is_eio(err) || err.raw_os_error() == Some(libc::EROFS);
         let mut dev_counts: HashMap<u64, usize> = HashMap::new();
         let mut roots: HashMap<PathBuf, String> = HashMap::new();
         let mut raw_disks = Vec::with_capacity(entries.len());
@@ -314,11 +322,15 @@ impl DiskPool {
                     }
                 }
                 host_fs::aio::create_dir_all(&cells_dir).await.map_err(|err| {
-                    (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                    (is_disks(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                })?;
+                local_cell::peer_wal::wipe(&root).await.map_err(|err| {
+                    let why = format!("disk {id} ({}): wiping its peer-wal: {err}", root.display());
+                    (is_disks(&err), why)
                 })?;
                 if enable_part_cache {
                     host_fs::aio::create_dir_all(&part_cache_dir).await.map_err(|err| {
-                        (is_eio(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
+                        (is_disks(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
                     })?;
                 }
                 let host_disk =
@@ -345,8 +357,9 @@ impl DiskPool {
                     raw_disks.push((id, cells_dir, host_disk, policy, owned));
                 }
                 Err((true, msg)) if multi => {
-                    log::warn!(
-                        "cladefsd: retaining failed disk offline at boot (degraded JBOD): {msg}"
+                    log::error!(
+                        "cladefsd: {msg}: serving without this disk, offline until it is repaired \
+                         and the daemon restarted"
                     );
                     part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
                     degraded.push(DegradedDisk { id, policy });
@@ -524,8 +537,8 @@ impl DiskPool {
         &self.disks
     }
 
-    /// Configured disks that booted offline due to `EIO` (reported by `ListDisks` as
-    /// `DiskHealthOffline`; review 427 #2664).
+    /// Configured disks that booted offline (reported by `ListDisks` as `DiskHealthOffline`; review
+    /// 427 #2664).
     pub(crate) fn degraded(&self) -> &[DegradedDisk] {
         &self.degraded
     }
