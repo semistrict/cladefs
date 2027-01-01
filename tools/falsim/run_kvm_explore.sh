@@ -23,7 +23,6 @@ if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
 fi
 
 # Capture explicit user overrides before applying defaults.
-USER_FALSIM_REV="${FALSIM_REV:-}"
 FALSIM_BACKEND="${FALSIM_BACKEND:-auto}"
 EXPLORE_SHARDS="${EXPLORE_SHARDS:-1}"
 EXPLORE_NODE="${EXPLORE_NODE:-}"
@@ -32,8 +31,7 @@ FALSIM_OVERRIDE_KERNEL="${FALSIM_OVERRIDE_KERNEL:-}"
 FALSIM_OVERRIDE_INITRD="${FALSIM_OVERRIDE_INITRD:-}"
 
 if [ "$FALSIM_BACKEND" = "auto" ]; then
-    if { [ -n "${HOTBED_FALSIM_URL:-}" ] || [ -n "${HOTBED_PROJECT:-}" ]; } \
-        && { [ -z "$USER_FALSIM_REV" ] || [ -n "$FALSIM_OVERRIDE_FALSIM" ] || [ -n "$FALSIM_OVERRIDE_KERNEL" ] || [ -n "$FALSIM_OVERRIDE_INITRD" ]; }; then
+    if [ -n "${HOTBED_FALSIM_URL:-}" ] || [ -n "${HOTBED_PROJECT:-}" ]; then
         FALSIM_BACKEND=hotbed
     else
         FALSIM_BACKEND=local
@@ -57,7 +55,7 @@ case "$FALSIM_BACKEND" in
 esac
 
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-$HOME/.cache/falsim}"
-FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
+export FALSIM_CACHE_DIR
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-1}"
 EXPLORE_MINIMIZE="${EXPLORE_MINIMIZE:-1}"
@@ -129,27 +127,7 @@ for suite in "${SUITES[@]}"; do
     fi
 done
 
-if [[ "$FALSIM_BACKEND" == local ]]; then
-    if [[ -z "${FALSIM_BIN:-}" ]]; then
-        fetch=(python3 tools/falsim/prebuilt.py --rev "${FALSIM_REV:-v0.10.0}"
-            --cache-dir "$FALSIM_CACHE_DIR" --git-url "$FALSIM_GIT_URL")
-        if [[ -n "${FALSIM_RELEASE_BASE_URL:-}" ]]; then
-            fetch+=(--release-base-url "$FALSIM_RELEASE_BASE_URL")
-        fi
-        paths="$("${fetch[@]}")"
-        mapfile -t runtime <<< "$paths"
-        FALSIM_BIN="${runtime[0]}"
-        FALSIM_KERNEL="${FALSIM_KERNEL:-${runtime[1]}}"
-        FALSIM_INITRD="${FALSIM_INITRD:-${runtime[2]}}"
-    fi
-    [[ -x "$FALSIM_BIN" && -f "${FALSIM_KERNEL:-}" && -f "${FALSIM_INITRD:-}" ]] || {
-        echo "missing Falsim binary, kernel or initrd" >&2
-        exit 1
-    }
-    export FALSIM_BIN FALSIM_KERNEL FALSIM_INITRD
-else
-    FALSIM_INITRD="${FALSIM_INITRD:-}"
-fi
+FALSIM_INITRD="${FALSIM_INITRD:-}"
 ROOTFS_TARGET=erofs
 suffix=erofs
 if [[ "$FALSIM_BACKEND" == hotbed ]]; then

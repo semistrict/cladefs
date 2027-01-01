@@ -105,6 +105,23 @@ class Workflows(unittest.TestCase):
             check=True, capture_output=True, text=True).stdout.strip()
         self.assertEqual(hosts, channel("rust-toolchain.toml"))
 
+    def test_falsim_smoke_uses_builtin_autofetch_cache(self):
+        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        marker = "\n  falsim-smoke:\n"
+        self.assertIn(marker, ci_text)
+        job = ci_text.split(marker, 1)[1].split("\n  musl-release:\n", 1)[0]
+        self.assertNotIn("nix-bin", job.split("packages:", 1)[1].splitlines()[0])
+        cache_key = next(line for line in job.splitlines() if "key: falsim-v5-" in line)
+        self.assertIn("tools/falsim/Cargo.toml", cache_key)
+        self.assertIn("tools/falsim/run_kvm_explore.sh", cache_key)
+        proc = subprocess.run(
+            ["bash", "-n", str(ROOT / "tools" / "falsim" / "run_kvm_explore.sh")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
