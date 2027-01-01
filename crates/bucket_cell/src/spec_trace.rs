@@ -147,8 +147,22 @@ pub enum PeerWalEventKind {
     StartDetach { writer_epoch: u64, committed: u64, max_peer_acked: u64 },
     /// Clean writer shutdown cleared `<C>head.wal_peer = None`.
     FinishDetach { writer_epoch: u64, cold: u64, head_peer: Option<PeerSnap> },
+    /// Writer (or recovery taker) issued a drop request to a backup peer, carrying `drop_id`
+    /// across the drop RPC (`PeerWalStreamDrop` or `PeerWalDropRequest`) so the remote backup's
+    /// `DropReplica` event can be causally correlated across VMs without relying on wall clocks.
+    SendDropReplica { backup_inc: WalId, writer_epoch: u64, drop_id: u64 },
     /// Backup host dropped its replica for `(cell, writer_epoch)`.
-    DropReplica { backup_host: u64, backup_inc: WalId, writer_epoch: u64, is_sweep: bool },
+    ///
+    /// Explicit writer-requested drops (`is_sweep == false`) carry the non-zero correlation
+    /// `drop_id` from the matching [`Self::SendDropReplica`]; orphan sweeps (`is_sweep == true`)
+    /// set `drop_id: None`.
+    DropReplica {
+        backup_host: u64,
+        backup_inc: WalId,
+        writer_epoch: u64,
+        is_sweep: bool,
+        drop_id: Option<u64>,
+    },
     /// Simulated host crashed and lost process-scoped NVMe state.
     CrashHost { crashed_host: u64 },
     /// Operator declared `backup_inc` permanently lost (`lost-wal-volumes/<id>`).
@@ -187,6 +201,18 @@ pub fn current_host_id() -> u64 {
 )))]
 #[inline(always)]
 pub fn emit_peer_wal(_make: impl FnOnce() -> PeerWalEvent) {}
+
+/// Mints a non-zero correlation ID for a writer-issued drop request when Peer WAL tracing is
+/// active (`testing` or Linux `--config=falsim*` with `CLADEFS_PEER_WAL_TRACE_ADDR`), or returns
+/// `0` in production builds so release binaries incur zero overhead and send `0` on the wire.
+#[cfg(not(any(
+    all(feature = "full", any(test, feature = "testing")),
+    all(feature = "full", falsim_cov, target_os = "linux")
+)))]
+#[inline(always)]
+pub fn next_drop_id() -> u64 {
+    0
+}
 
 /// Linux `--config=falsim*` Peer WAL trace streaming sink.
 ///
@@ -255,8 +281,29 @@ mod falsim {
         shared
     });
 
+    // Per-process monotonic counter for Peer WAL drop correlation IDs when tracing is active.
+    static NEXT_DROP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     pub fn host_id() -> u64 {
         *HOST_ID
+    }
+
+    pub fn next_drop_id() -> u64 {
+        if TRACE_ADDR.is_none() {
+            return 0;
+        }
+        // Encode host ID in top 8 bits (1..=127 for daemons, 128 for CLI) + low 32 bits of
+        // per-process `PROC_ID` + 24-bit monotonic per-process sequence so IDs are always non-zero
+        // and never collide across VMs or daemon restarts.
+        let seq = NEXT_DROP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let host_tag = if *HOST_ID == 0 {
+            0x80u64
+        } else {
+            ((*HOST_ID).saturating_sub(1) % 0x7f).saturating_add(1)
+        };
+        let proc_tag = *PROC_ID & 0xffff_ffff;
+        let low = (seq & 0x00ff_ffff).max(1);
+        (host_tag << 56) | (proc_tag << 24) | low
     }
 
     fn connect_stream(addr: SocketAddr) -> Option<TcpStream> {
@@ -364,7 +411,7 @@ mod falsim {
     target_os = "linux",
     not(any(test, feature = "testing"))
 ))]
-pub use falsim::emit_peer_wal;
+pub use falsim::{emit_peer_wal, next_drop_id};
 
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 mod active {
@@ -383,6 +430,18 @@ mod active {
     /// scope (e.g. concurrent non-madsim tests) keep independent buffers and never erase one
     /// another on start or drop.
     static NEXT_RECORDER_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// Process-wide test-only monotonic drop correlation ID so MadSim traces assign unique
+    /// non-zero IDs across all simulated hosts.
+    static NEXT_DROP_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// Mints a non-zero correlation ID when at least one [`PeerWalRecorder`] is active.
+    pub fn next_drop_id() -> u64 {
+        if ACTIVE_RECORDERS.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        NEXT_DROP_ID.fetch_add(1, Ordering::Relaxed).max(1)
+    }
 
     /// Process-wide test-only trace map keyed per madsim runtime ID (`None` outside madsim) so
     /// parallel simulated tests never mix traces and each guard removes only its own subscription.
@@ -506,4 +565,4 @@ mod active {
 }
 
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
-pub use active::{PeerWalRecorder, emit_peer_wal};
+pub use active::{PeerWalRecorder, emit_peer_wal, next_drop_id};

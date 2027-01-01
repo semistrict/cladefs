@@ -15,13 +15,15 @@ mod model_wal_trace;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cladefs_model::config::BucketFaultLevel;
 use cladefs_model::coverage_guards::{SimCellKind, SimCommit, SimFsync};
-use cladefs_model::model::{BlockSpec, Crash, Publicness, is_loss_error};
+use cladefs_model::model::{
+    BlockSpec, Crash, Ending, PinnedReader, Publicness, VersionSnapshot, is_loss_error,
+};
 use cladefs_model::observer::{
     ActiveFaults, CoverageReport, Outcome, REQUIRED_MILESTONES, StepObservation, WalPhase,
 };
 use cladefs_model::ops::{
-    Beside, DiskGovAction, HandoverAction, NetFaultKind, PEERS_BY_NAME, PressureAction, StaleAsk,
-    WriteSize,
+    Beside, DiskGovAction, During, HandoverAction, NetFaultKind, PEERS_BY_NAME, PressureAction,
+    StaleAsk, WriteSize,
 };
 use cladefs_model::{CellModel, ClusterModel, Op, Schedule, SeedProfile, corpus, tape};
 use extent_device::ExtentId;
@@ -47,6 +49,11 @@ const AGENT_PORT: u16 = 9101;
 const DEFAULT_CELL_CAPACITY: u64 = 8 * 1024 * 1024;
 const LARGE_CELL_CAPACITY: u64 = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 6;
+const MAX_READERS: usize = 8;
+const DISK_MARK: &str = "/data/.model-disk";
+/// How often, and how far apart, anything is tried once every fault is healed.
+const HEAL_ATTEMPTS: usize = 150;
+const HEAL_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
 const FENCING_TRIGGER_PROBES: &[&str] = &[
     "bucket_head_take_cas",
@@ -124,6 +131,11 @@ struct ModelCluster {
     allow_virtual_timeouts: bool,
     s3_faults: bool,
     peer_wal_trace: bool,
+    jbod: bool,
+    storage_14: bool,
+    /// Host 3 in host 1's zone, as the corpus's Peer WAL schedules have it: host 2 alone can keep
+    /// the Peer WAL of either.
+    alternating_zones: bool,
     host_env: Vec<&'static str>,
     trigger_probes: Vec<&'static str>,
     coverage_check: fn(&Coverage) -> Result<()>,
@@ -141,6 +153,9 @@ impl ModelCluster {
             allow_virtual_timeouts: false,
             s3_faults: false,
             peer_wal_trace: false,
+            jbod: false,
+            storage_14: false,
+            alternating_zones: false,
             host_env: Vec::new(),
             trigger_probes: FENCING_TRIGGER_PROBES.to_vec(),
             coverage_check: |cov| check_daemon_probes(cov, &[]),
@@ -159,6 +174,21 @@ impl ModelCluster {
 
     fn peer_wal_trace(mut self) -> Self {
         self.peer_wal_trace = true;
+        self
+    }
+
+    fn jbod(mut self) -> Self {
+        self.jbod = true;
+        self
+    }
+
+    fn alternating_zones(mut self) -> Self {
+        self.alternating_zones = true;
+        self
+    }
+
+    fn storage_14(mut self) -> Self {
+        self.storage_14 = true;
         self
     }
 
@@ -191,13 +221,18 @@ impl ModelCluster {
 
     fn build_spec(&self, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
         let s3_faults = if self.s3_faults { "S3_FAULTS=1" } else { "S3_FAULTS=0" };
+        let mut bucket_env =
+            vec![GUEST_PATH.to_owned(), s3_faults.to_owned(), "S3_NO_SYNC=1".to_owned()];
+        if self.storage_14 {
+            bucket_env.push("BUCKET_STORAGE=14".to_owned());
+        }
         let bucket = json!({
             "name": "bucket",
             "ip": "10.0.0.1",
             "role": "service",
             "root": root,
             "command": ["/bin/sh", "/app/guest/bucket.sh"],
-            "env": [GUEST_PATH, s3_faults, "S3_NO_SYNC=1"],
+            "env": bucket_env,
             "mem_mib": 128,
             "disk_mib": 192,
             "disk_mount": "/data",
@@ -206,7 +241,7 @@ impl ModelCluster {
         let all_hosts = [
             ("host-a", "10.0.0.2", "az-a", 1usize),
             ("host-b", "10.0.0.3", "az-b", 2usize),
-            ("host-c", "10.0.0.4", "az-c", 3usize),
+            ("host-c", "10.0.0.4", if self.alternating_zones { "az-a" } else { "az-c" }, 3usize),
         ];
         let hosts = &all_hosts[..self.host_count];
         let peers_csv =
@@ -232,6 +267,10 @@ impl ModelCluster {
             ];
             if self.peer_wal_trace {
                 vars.push(format!("CLADEFS_PEER_WAL_TRACE_ADDR={TRACE_COLLECTOR_ADDR}"));
+            }
+            if self.jbod {
+                vars.push("CLADEFSD_USE_TOML=1".to_owned());
+                vars.push("CLADEFSD_JBOD_CAP_MIB=48".to_owned());
             }
             vars.extend(self.host_env.iter().copied().map(String::from));
             let mut node = json!({
@@ -269,6 +308,12 @@ impl ModelCluster {
         ];
         if self.peer_wal_trace {
             driver_env.push(format!("CLADEFS_PEER_WAL_TRACE_ADDR={TRACE_COLLECTOR_ADDR}"));
+        }
+        if self.jbod {
+            driver_env.push("MODEL_JBOD=1".to_owned());
+        }
+        if self.alternating_zones {
+            driver_env.push("MODEL_ALTERNATING_ZONES=1".to_owned());
         }
         nodes.push(json!({
             "name": "driver",
@@ -448,14 +493,35 @@ fn decode_hex(raw: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A request that failed before any of it was sent: the daemon never heard of it.
+#[derive(Debug)]
+struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("never sent")
+    }
+}
+
+impl std::error::Error for NotSent {}
+
 fn agent_call(ip: Ipv4Addr, req: &Value, timeout: Duration) -> Result<Value> {
-    let mut stream = TcpStream::connect_timeout(&(ip, AGENT_PORT).into(), timeout)
-        .with_context(|| format!("connecting to {ip}:{AGENT_PORT}"))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
     let mut line = serde_json::to_vec(req)?;
     line.push(b'\n');
-    stream.write_all(&line)?;
+    let not_sent = |err: std::io::Error| {
+        anyhow::Error::new(NotSent).context(format!("reaching {ip}:{AGENT_PORT}: {err}"))
+    };
+    let mut stream =
+        TcpStream::connect_timeout(&(ip, AGENT_PORT).into(), timeout).map_err(not_sent)?;
+    stream.set_read_timeout(Some(timeout)).map_err(not_sent)?;
+    stream.set_write_timeout(Some(timeout)).map_err(not_sent)?;
+    // Failed at its first write, none of it went. Later, some may have, and the agent has it.
+    let sent = match stream.write(&line) {
+        Ok(0) => return Err(not_sent(std::io::ErrorKind::WriteZero.into())),
+        Ok(sent) => sent,
+        Err(err) => return Err(not_sent(err)),
+    };
+    stream.write_all(line.get(sent..).unwrap_or_default())?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
@@ -615,6 +681,12 @@ fn driver_run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Resul
     Ok((output.status.code().unwrap_or(128), text))
 }
 
+fn fetch_incarnation(ip: Ipv4Addr) -> Option<u64> {
+    // Unanswered as the host starts: its caller says whether to ask again.
+    let resp = agent_call(ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2)).ok()?;
+    resp.get("incarnation").and_then(Value::as_u64).filter(|&incarnation| incarnation != 0)
+}
+
 fn fetch_host_boot_id(ip: Ipv4Addr) -> Option<u64> {
     let (Some(0), out) = chaos_agent_exec(
         ip,
@@ -669,6 +741,40 @@ struct WalFollowsWitness {
     designated_extents: Option<BTreeSet<ExtentId>>,
     verified_on_a: bool,
     finished: bool,
+}
+
+fn is_ok(resp: &Value) -> bool {
+    resp.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
+fn errno_of(resp: &Value) -> &str {
+    resp.get("errno").and_then(Value::as_str).unwrap_or("")
+}
+
+fn code_of(resp: &Value) -> &str {
+    resp.get("code").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Whether the agent answered but the daemon did not: its RPC timed out, or its transport broke.
+/// The call may have landed, or may yet, so the model must not take it for a refusal.
+fn is_unanswered(resp: &Value) -> bool {
+    // A reply that lists what each item came to says for itself what is unsure.
+    if is_ok(resp) || ["told", "asked", "results"].iter().any(|key| resp.get(*key).is_some()) {
+        return false;
+    }
+    match code_of(resp) {
+        "" => matches!(errno_of(resp), "" | "ETIMEDOUT"),
+        code => matches!(code, "DeadlineExceeded" | "Unavailable" | "Cancelled" | "Unknown"),
+    }
+}
+
+/// No host has the cell, by the daemon's own word.
+fn is_not_found(resp: &Value) -> bool {
+    !is_ok(resp) && (code_of(resp) == "NotFound" || errno_of(resp) == "ENOENT")
+}
+
+fn is_eperm(resp: &Value) -> bool {
+    !is_ok(resp) && (code_of(resp) == "PermissionDenied" || errno_of(resp) == "EPERM")
 }
 
 /// Checks whether a host reply represents protocol-level fencing:
@@ -727,15 +833,106 @@ struct WalTakeoverExpectation {
 }
 
 #[derive(Clone, Debug)]
+struct LiveVersionReader {
+    reader_id: u64,
+    meta: PinnedReader,
+}
+
+#[derive(Clone, Debug)]
 struct PendingHandover {
     cell_id: u64,
     tenant: u64,
     src: u8,
     dst: u8,
-    mv_hex: String,
+    peer: String,
+    secret_hex: String,
+    source_token: u64,
     target_token: u64,
+    source_inc: u64,
     target_inc: u64,
+    committed: u64,
+    writer_epoch: u64,
+    digests_hex: Vec<String>,
+    offers: Vec<Value>,
     is_eph: bool,
+    /// How often each host had crashed when its part of the plan began.
+    src_mark: HostCrashes,
+    dst_mark: HostCrashes,
+    taken: TakenBeside,
+    /// An abort said that the cell stays on its source: no `receive` may land after that.
+    said_stayed: bool,
+    /// An answer said that the cell moved.
+    said_moved: bool,
+    /// The cell opened on `dst`, which only a landed move allows.
+    opened_on_target: bool,
+}
+
+/// Fails unless what `plan`'s callers were told of its cell agrees.
+fn ensure_told(agreed: bool, plan: &PendingHandover, what: &str) -> Result<()> {
+    sdk::always!(
+        agreed,
+        "hand-over-answers-disagree",
+        "cell {} from host {} to {} is {what}: {plan:?}",
+        plan.cell_id,
+        plan.src,
+        plan.dst
+    );
+    ensure!(agreed, "cell {} from host {} to {} is {what}", plan.cell_id, plan.src, plan.dst);
+    Ok(())
+}
+
+/// Crashes of one host that the executor knows of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostCrashes {
+    disk_losses: u32,
+    boots: u32,
+}
+
+/// What came of a take on the target beside its hand-over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenBeside {
+    No,
+    /// Unanswered: it may have landed.
+    Unsure,
+    Landed,
+}
+
+impl PendingHandover {
+    /// Keeps what `start` answered, for the target to check the copy against.
+    fn note_offer(&mut self, started: &Value) -> Result<()> {
+        self.digests_hex = started
+            .get("digests_hex")
+            .and_then(Value::as_array)
+            .context("ModelHandover(start) missing digests_hex")?
+            .iter()
+            .map(|d| d.as_str().map(str::to_owned).context("digest is no string"))
+            .collect::<Result<_>>()?;
+        self.offers = started
+            .get("offers")
+            .and_then(Value::as_array)
+            .cloned()
+            .context("ModelHandover(start) missing offers")?;
+        Ok(())
+    }
+
+    fn base_req(&self, phase: &str) -> Value {
+        json!({
+            "op": "ModelHandover",
+            "phase": phase,
+            "secret_hex": self.secret_hex,
+            "tenant": self.tenant,
+            "cell": self.cell_id,
+            "peer": self.peer,
+            "source_token": self.source_token,
+            "target_token": self.target_token,
+            "committed": self.committed,
+            "writer_epoch": self.writer_epoch,
+            "source_incarnation": self.source_inc,
+            "target_incarnation": self.target_inc,
+            "digests_hex": self.digests_hex,
+            "offers": self.offers,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -750,11 +947,34 @@ struct VmExecutor {
     nemesis: bool,
     buggify: bool,
     disk_faults: bool,
+    nvme_latency: bool,
+    jbod: bool,
+    alternating_zones: bool,
+    verify_gc_quiet: bool,
+    evacuate_on_heal: bool,
     governor_dirty_hosts: BTreeSet<u8>,
+    disk_gov_dirty_hosts: BTreeSet<u8>,
     model: ClusterModel<u64>,
     report: CoverageReport,
     open_guests: BTreeMap<u64, u8>,
+    live_readers: Vec<LiveVersionReader>,
     pending_handovers: BTreeMap<u64, PendingHandover>,
+    last_plan: Option<PendingHandover>,
+    late_plan_flip: bool,
+    host_crashes: BTreeMap<u8, HostCrashes>,
+    /// The daemon's last refusal to take or open a cell, for checks that turn on its reason.
+    last_refusal: Option<Value>,
+    /// The last take got as far as a `CreateCell` that may have reached the bucket.
+    take_begun: bool,
+    /// The first `StatCell` once a daemon restarted must answer.
+    stat_at_once: bool,
+    /// Cells told deleted from under a hand-over: none may have a live head.
+    told_deleted: BTreeSet<u64>,
+    /// Hosts whose disks have [`DISK_MARK`], for all the executor knows.
+    marked: BTreeSet<u8>,
+    /// Final verification has begun: what it does itself says nothing of what the steps reach.
+    healed: bool,
+    plan_seq: u64,
     wal_follows_witness: Option<WalFollowsWitness>,
     trace_collector: Option<PeerWalTraceCollector>,
     trace_start_idx: usize,
@@ -762,6 +982,7 @@ struct VmExecutor {
     host_boots: BTreeMap<u8, u64>,
     host_incarnations: BTreeMap<u8, u64>,
     lost_incarnations: BTreeSet<u64>,
+    decommissioned_incarnations: BTreeSet<u64>,
     lost_wal_incarnations: BTreeSet<RawWalId>,
     wal_takeover_expectations: BTreeMap<u64, WalTakeoverExpectation>,
     check_preserve_on_take: bool,
@@ -773,10 +994,21 @@ impl VmExecutor {
     fn new(hosts: Vec<(String, Ipv4Addr)>, track_wal_follows: bool, nemesis: bool) -> Self {
         let host_count = u8::try_from(hosts.len()).expect("host count fits u8");
         let buggify = env::var("MODEL_BUGGIFY").ok().as_deref() != Some("0");
+        let jbod = env::var("MODEL_JBOD").ok().as_deref() == Some("1");
+        let alternating_zones = env::var("MODEL_ALTERNATING_ZONES").ok().as_deref() == Some("1");
         let mut host_boots = BTreeMap::new();
+        let mut host_incarnations = BTreeMap::new();
         for (i, (_, ip)) in hosts.iter().enumerate() {
+            let h = (i + 1) as u8;
             if let Some(boot_id) = fetch_host_boot_id(*ip) {
-                host_boots.insert((i + 1) as u8, boot_id);
+                host_boots.insert(h, boot_id);
+            }
+            if let Ok(resp) =
+                agent_call(*ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2))
+                && let Some(inc) = resp.get("incarnation").and_then(Value::as_u64)
+                && inc != 0
+            {
+                host_incarnations.insert(h, inc);
             }
         }
         Self {
@@ -787,24 +1019,52 @@ impl VmExecutor {
             nemesis,
             buggify,
             disk_faults: false,
+            nvme_latency: false,
+            jbod,
+            alternating_zones,
+            verify_gc_quiet: false,
+            evacuate_on_heal: false,
             governor_dirty_hosts: BTreeSet::new(),
+            disk_gov_dirty_hosts: BTreeSet::new(),
             model: ClusterModel::new(host_count),
             report: CoverageReport::default(),
             open_guests: BTreeMap::new(),
+            live_readers: Vec::new(),
             pending_handovers: BTreeMap::new(),
+            last_plan: None,
+            late_plan_flip: false,
+            host_crashes: BTreeMap::new(),
+            last_refusal: None,
+            take_begun: false,
+            stat_at_once: false,
+            told_deleted: BTreeSet::new(),
+            marked: BTreeSet::new(),
+            healed: false,
+            plan_seq: 1,
             wal_follows_witness: track_wal_follows.then(WalFollowsWitness::default),
             trace_collector: None,
             trace_start_idx: 0,
             initial_boots: Vec::new(),
             host_boots,
-            host_incarnations: BTreeMap::new(),
+            host_incarnations,
             lost_incarnations: BTreeSet::new(),
+            decommissioned_incarnations: BTreeSet::new(),
             lost_wal_incarnations: BTreeSet::new(),
             wal_takeover_expectations: BTreeMap::new(),
             check_preserve_on_take: false,
             trace_coverage: TraceCoverage::default(),
             wal_attach_cells: BTreeMap::new(),
         }
+    }
+
+    fn with_verify_gc_quiet(mut self, enabled: bool) -> Self {
+        self.verify_gc_quiet = enabled;
+        self
+    }
+
+    fn with_evacuate_on_heal(mut self, enabled: bool) -> Self {
+        self.evacuate_on_heal = enabled;
+        self
     }
 
     fn with_trace_collector(
@@ -834,9 +1094,130 @@ impl VmExecutor {
         self
     }
 
-    fn refresh_host_identities(&mut self, host: u8) {
+    /// Leaves a file on `host`'s disk, which is there for as long as that disk is.
+    fn mark_disk(&self, host: u8) -> Result<()> {
         let (_, ip) = self.host_info(host);
-        if let Some(boot_id) = fetch_host_boot_id(ip) {
+        let mark = format!("touch {DISK_MARK} && sync {DISK_MARK} /data");
+        for _ in 0..HEAL_ATTEMPTS {
+            // Cut off or restarting under nemesis: asked again.
+            if matches!(chaos_agent_exec(ip, 4000, &mark), Ok((Some(0), _))) {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("host {host}'s disk can't be marked");
+    }
+
+    /// Learns each host's boot and marks its disk, before the first operation.
+    fn mark_disks(&mut self) -> Result<()> {
+        (1..=self.host_count()).try_for_each(|host| self.refresh_host_identities(host))
+    }
+
+    /// Whether `host`'s disk is the one that was marked; `None` if it does not say.
+    fn disk_kept(&self, host: u8) -> Option<bool> {
+        let (_, ip) = self.host_info(host);
+        let look = format!("if [ -e {DISK_MARK} ]; then echo kept; else echo lost; fi");
+        match chaos_agent_exec(ip, 2000, &look) {
+            Ok((Some(0), said)) if said.trim() == "kept" => Some(true),
+            Ok((Some(0), said)) if said.trim() == "lost" => Some(false),
+            // Cut off or restarting under nemesis: no evidence of either.
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// Tells the model of a crash of `host` that nemesis made, if its disk or its daemon's boot says
+    /// so. Whether both said: a host that can't be asked is taken for neither crashed nor up.
+    fn reconcile_host(&mut self, host: u8) -> Result<bool> {
+        let (_, ip) = self.host_info(host);
+        let known = self.host_boots.get(&host).copied();
+        let known = known.with_context(|| format!("host {host}'s boot was never told"))?;
+        let (Some(boot), Some(kept)) = (fetch_host_boot_id(ip), self.disk_kept(host)) else {
+            return Ok(false);
+        };
+        let crash = match (kept, boot == known) {
+            (false, _) => Crash::DiskLost,
+            (true, false) => Crash::PowerLost,
+            (true, true) => return Ok(true),
+        };
+        record_falsim_hit(&format!("model_unseen_crash.{crash:?}"));
+        self.note_unseen_crash(host, crash);
+        self.refresh_host_identities(host)?;
+        Ok(true)
+    }
+
+    fn note_unseen_crash(&mut self, host: u8, crash: Crash) {
+        let incarnation = self.host_incarnations.get(&host).copied().unwrap_or(0);
+        if incarnation != 0 {
+            self.lost_incarnations.insert(incarnation);
+        }
+        self.open_guests.retain(|_, owner| *owner != host);
+        self.live_readers.retain(|reader| reader.meta.host != host);
+        self.note_host_crash(host, crash, incarnation);
+        self.model.on_host_restart(host);
+    }
+
+    /// Before an operation: what nemesis crashed since the last one, so that what this one is
+    /// answered counts for the boots and disks that answer. False if a host that should be up can't
+    /// be asked, and so the operation not either.
+    fn reconcile_hosts(&mut self) -> Result<bool> {
+        for host in 1..=self.host_count() {
+            if self.is_host_down(host) {
+                continue;
+            }
+            let mut told = false;
+            for _ in 0..10 {
+                told = self.reconcile_host(host)?;
+                if told {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+            }
+            if !told {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn refresh_host_identities(&mut self, host: u8) -> Result<()> {
+        // Before its new boot and incarnation are learned: what is lost is the last ones.
+        if self.nemesis {
+            // Marked before, and kept by what it is known to have gone through since.
+            if self.marked.contains(&host) {
+                let mut kept = None;
+                for _ in 0..HEAL_ATTEMPTS {
+                    kept = self.disk_kept(host);
+                    if kept.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
+                }
+                if !kept.with_context(|| format!("host {host}'s disk can't be read"))? {
+                    record_falsim_hit("model_unseen_crash.DiskLost");
+                    self.note_unseen_crash(host, Crash::DiskLost);
+                }
+            }
+        }
+        let (_, ip) = self.host_info(host);
+        let mut boot = fetch_host_boot_id(ip);
+        let mut incarnation = fetch_incarnation(ip);
+        if self.nemesis {
+            // Both for sure, and of one boot: the same one before its incarnation was told as after.
+            // Without the one, the next look would take this boot for a crash since. Without the
+            // other, or with the next boot's, the wrong one would be given up.
+            let mut told = false;
+            for _ in 0..HEAL_ATTEMPTS {
+                told = boot.is_some() && incarnation.is_some() && fetch_host_boot_id(ip) == boot;
+                if told {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+                boot = fetch_host_boot_id(ip);
+                incarnation = fetch_incarnation(ip);
+            }
+            ensure!(told, "host {host} does not tell its boot and that boot's incarnation");
+        }
+        if let Some(boot_id) = boot {
             let prev = self.host_boots.insert(host, boot_id);
             if prev != Some(boot_id) {
                 if let Some(old_boot) = prev {
@@ -847,12 +1228,14 @@ impl VmExecutor {
                 }
             }
         }
-        if let Ok(resp) = agent_call(ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2))
-            && let Some(inc) = resp.get("incarnation").and_then(Value::as_u64)
-            && inc != 0
-        {
-            self.host_incarnations.insert(host, inc);
+        if let Some(incarnation) = incarnation {
+            self.host_incarnations.insert(host, incarnation);
         }
+        if self.nemesis {
+            self.mark_disk(host)?;
+            self.marked.insert(host);
+        }
+        self.send_zones(host)
     }
 
     fn seed_boots_snapshot(&self) -> Vec<(u8, u64)> {
@@ -905,6 +1288,8 @@ impl VmExecutor {
             }
         }
         self.wal_attach_cells.clear();
+        let zones: Vec<&str> = (1..=self.host_count()).map(|host| self.zone_of(host)).collect();
+        let zone = |host: u8| zones.get(usize::from(host.saturating_sub(1)));
         for c in &mut self.model.cells {
             if c.deleted || !c.is_wal() {
                 continue;
@@ -917,7 +1302,7 @@ impl VmExecutor {
                         RawWalId::Boot(b) => Some(b),
                         RawWalId::LegacyUuid(_) => None,
                     };
-                    let cross_zone = backup_host != c.owner;
+                    let cross_zone = zone(backup_host) != zone(c.owner);
                     c.wal.phase = WalPhase::Attached { cross_zone };
                     if cross_zone {
                         self.report.milestone("wal_attached_cross_zone");
@@ -1063,7 +1448,7 @@ impl VmExecutor {
             bucket: self.bucket_fault,
             net_partitioned: self.net_partitioned,
             disk_faults: self.disk_faults,
-            nvme_latency: false,
+            nvme_latency: self.nvme_latency,
             buggify: self.buggify,
             down_hosts: self.down_hosts.len() as u8,
         }
@@ -1077,9 +1462,68 @@ impl VmExecutor {
         Some(live[usize::from(selector) % live.len()])
     }
 
+    /// Asks the agent on `host`, failing if the daemon behind it gave no answer.
     fn call_host(&self, host: u8, req: &Value) -> Result<Value> {
         let (_, ip) = self.host_info(host);
-        agent_call(ip, req, Duration::from_secs(4))
+        let resp = agent_call(ip, req, Duration::from_secs(4))?;
+        if is_unanswered(&resp) {
+            // The agent's own words for a daemon that it could not connect to.
+            let said = resp.get("error").and_then(Value::as_str).unwrap_or("");
+            if said.starts_with("connecting to ") || said.starts_with("timeout connecting to ") {
+                return Err(anyhow::Error::new(NotSent).context(format!("host {host}: {said}")));
+            }
+            bail!("host {host} gave no answer: {resp}");
+        }
+        Ok(resp)
+    }
+
+    fn crashes_of(&self, host: u8) -> HostCrashes {
+        self.host_crashes.get(&host).copied().unwrap_or_default()
+    }
+
+    fn note_host_crash(&mut self, host: u8, crash: Crash, ephemeral_incarnation: u64) {
+        if crash == Crash::DiskLost {
+            self.marked.remove(&host);
+        }
+        let crashes = self.host_crashes.entry(host).or_default();
+        crashes.boots += 1;
+        crashes.disk_losses += u32::from(crash == Crash::DiskLost);
+        self.model.on_host_crash(host, crash, ephemeral_incarnation);
+    }
+
+    /// The worst crash of `host` since `mark`.
+    fn crashed_since(&self, host: u8, mark: HostCrashes) -> Option<Crash> {
+        let now = self.crashes_of(host);
+        if now.disk_losses != mark.disk_losses {
+            Some(Crash::DiskLost)
+        } else {
+            (now.boots != mark.boots).then_some(Crash::PowerLost)
+        }
+    }
+
+    /// Drops the copy of cell `idx` on `host`, which a manager does only where the cell is not.
+    fn drop_copy(&mut self, idx: usize, host: u8) -> std::result::Result<(), Option<Value>> {
+        let cell = &mut self.model.cells[idx];
+        cell.copy_in_doubt(host);
+        let req = json!({
+            "op": "DeleteCell",
+            "tenant": cell.tenant,
+            "cell": cell.cell,
+            "close_first": true,
+            "drop_only": true,
+        });
+        match self.call_host(host, &req) {
+            Ok(resp) if is_ok(&resp) => {
+                self.model.cells[idx].copy_gone(host);
+                Ok(())
+            }
+            Ok(resp) => Err(Some(resp)),
+            // Unanswered: it may still land on a copy that comes later.
+            Err(_) => {
+                self.model.cells[idx].drop_unanswered(host);
+                Err(None)
+            }
+        }
     }
 
     fn close_open_guest_for_cell(&mut self, cell_id: u64) {
@@ -1139,9 +1583,13 @@ impl VmExecutor {
             "force_drop_wal": force_drop_wal,
         });
 
+        self.take_begun = true;
         let create_resp = match self.call_host(host, &create_req) {
             Ok(v) => v,
-            Err(_) => return Err(None),
+            Err(err) => {
+                self.take_begun = err.downcast_ref::<NotSent>().is_none();
+                return Err(None);
+            }
         };
         if create_resp.get("ok").and_then(Value::as_bool) == Some(true) {
             let c = &mut self.model.cells[idx];
@@ -1160,6 +1608,8 @@ impl VmExecutor {
         if !already_exists {
             return Err(Some(create_resp));
         }
+        // Refused for the copy there, before it asked the bucket anything.
+        self.take_begun = false;
         if host == owner && force_drop_wal {
             return Err(Some(create_resp));
         }
@@ -1212,9 +1662,13 @@ impl VmExecutor {
                 return Err(Some(drop_resp));
             }
         }
+        self.take_begun = true;
         let retry_resp = match self.call_host(host, &create_req) {
             Ok(v) => v,
-            Err(_) => return Err(None),
+            Err(err) => {
+                self.take_begun = err.downcast_ref::<NotSent>().is_none();
+                return Err(None);
+            }
         };
         if retry_resp.get("ok").and_then(Value::as_bool) == Some(true) {
             self.model.cells[idx].on_left_copy = false;
@@ -1327,6 +1781,7 @@ impl VmExecutor {
             if made {
                 cell.taken(owner, token, false);
                 cell.head_durable = true;
+                self.report.milestone("stale_copy_dropped");
                 resp = match self.call_host(owner, &open_req) {
                     Ok(v) => v,
                     Err(_) => return Ok(Err(None)),
@@ -1342,13 +1797,27 @@ impl VmExecutor {
             cell.on_left_copy = false;
             cell.closing_refused = false;
             cell.uncommitted = false;
+            self.last_refusal = None;
             Ok(Ok(()))
         } else {
+            self.last_refusal = Some(resp.clone());
             Ok(Err(Some(resp)))
         }
     }
 
     fn execute_op(&mut self, op: Op) -> Result<Outcome> {
+        // These ask nothing of a host, and may be what brings one back.
+        let no_host = matches!(
+            op,
+            Op::BucketFault { .. }
+                | Op::NetworkFault { .. }
+                | Op::DiskFault { .. }
+                | Op::AdvanceTime { .. }
+        );
+        if self.nemesis && !no_host && !self.reconcile_hosts()? {
+            record_falsim_hit("model_step.host_unreached");
+            return Ok(Outcome::Skipped);
+        }
         let target_cell = match op {
             Op::TakeCell { cell_idx, .. }
             | Op::PlaceCell { cell_idx }
@@ -1363,7 +1832,10 @@ impl VmExecutor {
             | Op::DropVersion { cell_idx, .. }
             | Op::ShareVersion { cell_idx, .. }
             | Op::WarmVersion { cell_idx, .. }
+            | Op::ReadVersion { cell_idx, .. }
             | Op::ForkCell { cell_idx, .. }
+            | Op::OpenVersionReader { cell_idx, .. }
+            | Op::ReadOnlyOpenVerify { cell_idx, .. }
             | Op::HandoverCell { cell_idx, .. }
             | Op::DeclareWalLost { cell_idx }
             | Op::ShredCell { cell_idx }
@@ -1374,7 +1846,8 @@ impl VmExecutor {
             | Op::GuestFreeCommit { cell_idx, .. }
             | Op::GuestReadVerify { cell_idx }
             | Op::RivalTake { cell_idx, .. }
-            | Op::StaleManagerAsk { cell_idx, .. } => self.pick_live_cell(cell_idx),
+            | Op::StaleManagerAsk { cell_idx, .. }
+            | Op::TakeDiskOut { cell_idx } => self.pick_live_cell(cell_idx),
             _ => None,
         };
         let before = target_cell.map(|i| self.model.cells[i].abstract_state());
@@ -1413,6 +1886,9 @@ impl VmExecutor {
             }
             Outcome::Skipped => record_falsim_hit("model_step.skipped"),
             Outcome::GaveUp | Outcome::Failed { .. } => record_falsim_hit("model_step.failed"),
+        }
+        if !matches!(op, Op::HandoverCell { .. }) {
+            self.maybe_end_late_plan()?;
         }
         Ok(outcome)
     }
@@ -1604,12 +2080,24 @@ impl VmExecutor {
             Op::WarmVersion { ver_idx, on_host, .. } => {
                 self.op_warm_version(target_cell, ver_idx, on_host)
             }
+            Op::ReadVersion { ver_idx, on_host, .. } => {
+                self.op_read_version(target_cell, ver_idx, on_host)
+            }
             Op::ForkCell {
                 ver_idx, target_host, target_tenant, persistent, fsync, warm, ..
             } => self.op_fork_cell(
                 target_cell,
                 ForkArgs { ver_idx, target_host, target_tenant, persistent, fsync, warm },
             ),
+            Op::OpenVersionReader { ver_idx, on_host, .. } => {
+                self.op_open_version_reader(target_cell, ver_idx, on_host)
+            }
+            Op::VerifyCloseVersionReader { reader_idx } => {
+                self.op_verify_close_version_reader(reader_idx)
+            }
+            Op::ReadOnlyOpenVerify { on_host, .. } => {
+                self.op_read_only_open_verify(target_cell, on_host)
+            }
             Op::GuestOpen { .. } => self.op_guest_open(target_cell),
             Op::GuestClose { .. } => self.op_guest_close(target_cell),
             Op::GuestWriteCommit { commit, size, burst_len, salt, .. } => {
@@ -1619,11 +2107,7 @@ impl VmExecutor {
             Op::GuestReadVerify { .. } => self.op_guest_read_verify(target_cell),
             Op::DecommissionHost { inc_idx } => self.op_decommission_host(inc_idx),
             Op::HandoverCell { target_host, action, with_others, beside, .. } => {
-                if with_others || beside != Beside::WAIT {
-                    Ok(Outcome::Skipped)
-                } else {
-                    self.op_handover_cell(target_cell, target_host, action)
-                }
+                self.op_handover_cell(target_cell, target_host, action, with_others, beside)
             }
             Op::DrainHost { host, restart_after, lose_disk } => {
                 self.op_drain_host(host, restart_after, lose_disk)
@@ -1645,13 +2129,9 @@ impl VmExecutor {
             Op::ShredCell { .. } => self.op_shred_cell(target_cell),
             Op::ForgetTenantKeys { host, tenant } => self.op_forget_tenant_keys(host, tenant),
             Op::CollectPass { one_cell, kill_midway, .. } => {
-                if kill_midway {
-                    Ok(Outcome::Skipped)
-                } else {
-                    self.op_collect_pass(target_cell, one_cell)
-                }
+                self.op_collect_pass(target_cell, one_cell, kill_midway)
             }
-            Op::CheckReopenEquivalence { .. } => Ok(Outcome::Skipped),
+            Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::RivalTake { rival_host, .. } => self.op_rival_take(target_cell, rival_host),
             Op::StaleManagerAsk { host, ask, pause, .. } => {
                 self.op_stale_manager_ask(target_cell, host, ask, pause)
@@ -1663,17 +2143,19 @@ impl VmExecutor {
             Op::PauseHost { host, millis } => self.op_pause_host(host, millis),
             Op::BucketFault { level } => self.op_bucket_fault(level),
             Op::NetworkFault { kind } => self.op_network_fault(kind),
-            Op::DiskFault { .. } => Ok(Outcome::Skipped),
+            Op::DiskFault { io_faults, nvme_latency, crash_cut } => {
+                self.op_disk_fault(io_faults, nvme_latency, crash_cut)
+            }
             Op::AdvanceTime { millis } => {
-                std::thread::sleep(Duration::from_millis(u64::from(millis.min(2000))));
+                // As long as MadSim waits, but under nemesis, whose branches have less time in all.
+                let most = if self.nemesis { 2000 } else { 4000 };
+                std::thread::sleep(Duration::from_millis(u64::from(millis.min(most))));
                 Ok(Outcome::Done)
             }
             Op::RatchetBucket => self.op_ratchet_bucket(),
-            Op::OpenVersionReader { .. }
-            | Op::VerifyCloseVersionReader { .. }
-            | Op::ReadOnlyOpenVerify { .. }
-            | Op::TakeDiskOut { .. }
-            | Op::ReadVersion { .. } => Ok(Outcome::Skipped),
+            // `host_fs::faults::kill_disk` per-directory EIO while keeping rootfs/daemon live is
+            // an in-process simulator contract (documented in `docs/madsim-parity.md`).
+            Op::TakeDiskOut { .. } => Ok(Outcome::Skipped),
         }
     }
 
@@ -1768,9 +2250,17 @@ impl VmExecutor {
         }
         let take_mark = self.trace_collector.as_ref().map(|c| c.mark()).unwrap_or(0);
         let new_token = self.model.alloc_token();
-        match self.take_or_place(idx, dst, new_token, force_drop_wal) {
+        let took = self.take_or_place(idx, dst, new_token, force_drop_wal);
+        self.last_refusal = took.as_ref().err().cloned().flatten();
+        if took.is_err() && self.take_begun && force_drop_wal && was_wal {
+            // It may have dropped the Peer WAL before it failed, which only the head says.
+            self.model.cells[idx].forced_take_unsure();
+        }
+        match took {
             Ok(()) => {
                 let c = &mut self.model.cells[idx];
+                let recovered =
+                    !force_drop_wal && was_wal && c.wal.phase == WalPhase::WriterLostLocal;
                 c.taken(dst, new_token, force_drop_wal);
                 c.head_durable = true;
                 if force_drop_wal && was_wal {
@@ -1788,6 +2278,9 @@ impl VmExecutor {
                 }
                 if self.check_preserve_on_take && was_wal && !force_drop_wal && old_owner != dst {
                     self.verify_preserve_on_take_for_cell(tenant, cell_id)?;
+                } else if recovered && self.op_guest_read_verify(Some(idx))? == Outcome::Done {
+                    // Recovered once all that its lost writer was told reads back.
+                    self.report.milestone("wal_remote_recovered");
                 }
                 Ok(Outcome::Done)
             }
@@ -1914,7 +2407,7 @@ impl VmExecutor {
         let resp = match self.call_host(owner, &req) {
             Ok(v) => v,
             Err(_) => {
-                self.model.cells[idx].maybe_deleted = true;
+                self.model.cells[idx].ending_unanswered(Ending::Delete);
                 return Ok(Outcome::GaveUp);
             }
         };
@@ -2068,6 +2561,16 @@ impl VmExecutor {
                 }
                 c.head_durable = true;
                 self.report.milestone("version_made");
+                // No guest writes to a block image: each version is of what it was made with.
+                let image = self
+                    .model
+                    .block_versions
+                    .range((cell_id, 0)..=(cell_id, u64::MAX))
+                    .next()
+                    .map(|(_, image)| image.clone());
+                if let Some(image) = image {
+                    self.model.block_versions.insert((cell_id, ver_id), image);
+                }
             }
             Ok(Outcome::Done)
         } else {
@@ -2303,6 +2806,567 @@ impl VmExecutor {
         self.model.cells.push(child);
         self.report.milestone("fork_created");
         Ok(Outcome::Forked { cross_host, ephemeral: !persistent, cross_tenant })
+    }
+
+    fn op_read_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if self.model.cells[idx].kind != SimCellKind::Disk || self.model.cells[idx].is_ephemeral() {
+            return Ok(Outcome::Skipped);
+        }
+        let cell_id = self.model.cells[idx].cell;
+        let tenant = self.model.cells[idx].tenant;
+
+        let mut blk_vers: Vec<u64> = self.model.cells[idx]
+            .versions
+            .iter()
+            .filter(|v| !v.dropped && self.model.block_versions.contains_key(&(cell_id, v.id)))
+            .map(|v| v.id)
+            .collect();
+
+        if blk_vers.is_empty() {
+            let pristine = {
+                let c = &self.model.cells[idx];
+                !c.guest_open
+                    && !c.block_image
+                    && c.durable.is_empty()
+                    && c.unsure.is_empty()
+                    && c.versions.is_empty()
+                    && !c.needs_reopen
+                    && !self.is_host_down(c.owner)
+            };
+            if pristine {
+                let owner = self.model.cells[idx].owner;
+                let cap: u64 = 64 << 10;
+                let expected: Vec<u8> = (0..4096usize)
+                    .map(|i| ((i.wrapping_mul(31) ^ (cell_id as usize)) & 0xff) as u8)
+                    .collect();
+                let init_resp = match self.call_host(
+                    owner,
+                    &json!({
+                        "op": "ModelInitBlockImage",
+                        "tenant": tenant,
+                        "cell": cell_id,
+                        "capacity": cap,
+                        "data_hex": encode_hex(&expected),
+                        "uploaded": true,
+                    }),
+                ) {
+                    Ok(v) if is_ok(&v) => v,
+                    _ => return Ok(Outcome::GaveUp),
+                };
+                ensure!(
+                    init_resp.get("capacity").and_then(Value::as_u64) == Some(cap),
+                    "block image of cell {cell_id} made with another capacity: {init_resp}"
+                );
+                self.model.cells[idx].block_image = true;
+                self.model.cells[idx].head_durable = true;
+
+                let mut made_ver = None;
+                for _ in 0..8 {
+                    match self.call_host(
+                        owner,
+                        &json!({
+                            "op": "MakeVersion",
+                            "tenant": tenant,
+                            "cell": cell_id,
+                            "keep_last": 0,
+                        }),
+                    ) {
+                        Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                            made_ver = resp.get("version").and_then(Value::as_u64);
+                            break;
+                        }
+                        Ok(resp)
+                            if resp.get("code").and_then(Value::as_str)
+                                == Some("FailedPrecondition") =>
+                        {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                        _ => break,
+                    }
+                }
+                let Some(ver_id) = made_ver else {
+                    return Ok(Outcome::GaveUp);
+                };
+                self.model.cells[idx].version_made(ver_id, 0);
+                self.model.block_versions.insert((cell_id, ver_id), (cap, expected));
+                blk_vers.push(ver_id);
+            }
+        }
+
+        let h = self.pick_host(on_host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let fault_free = self.fault_free(h);
+
+        if !blk_vers.is_empty() {
+            let ver_id = blk_vers[usize::from(ver_idx) % blk_vers.len()];
+            let (expected_cap, expected_bytes) =
+                self.model.block_versions[&(cell_id, ver_id)].clone();
+            let resp = match self.call_host(
+                h,
+                &json!({
+                    "op": "ReadVersion",
+                    "tenant": tenant,
+                    "cell": cell_id,
+                    "version": ver_id,
+                    "offset": 0,
+                    "len": expected_bytes.len(),
+                }),
+            ) {
+                Ok(v) => v,
+                Err(_) => return Ok(Outcome::GaveUp),
+            };
+            if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                let got_cap = resp.get("capacity").and_then(Value::as_u64).unwrap_or(0);
+                let got_bytes =
+                    decode_hex(resp.get("data_hex").and_then(Value::as_str).unwrap_or(""))?;
+                sdk::always!(
+                    got_cap == expected_cap && got_bytes == expected_bytes,
+                    "read-version-data-mismatch",
+                    "ReadVersion mismatch cell={cell_id} ver={ver_id} cap={got_cap}/{expected_cap}"
+                );
+                ensure!(
+                    got_cap == expected_cap && got_bytes == expected_bytes,
+                    "ReadVersion mismatch cell={cell_id} ver={ver_id}"
+                );
+                // Warm cached reader capacity probe (`len == 0`).
+                if let Ok(probe) = self.call_host(
+                    h,
+                    &json!({
+                        "op": "ReadVersion",
+                        "tenant": tenant,
+                        "cell": cell_id,
+                        "version": ver_id,
+                        "offset": 0,
+                        "len": 0,
+                    }),
+                ) {
+                    if probe.get("ok").and_then(Value::as_bool) == Some(true) {
+                        let probe_cap = probe.get("capacity").and_then(Value::as_u64).unwrap_or(0);
+                        let probe_hex = probe.get("data_hex").and_then(Value::as_str).unwrap_or("");
+                        ensure!(
+                            probe_cap == expected_cap && probe_hex.is_empty(),
+                            "warm ReadVersion probe mismatch cell={cell_id} ver={ver_id}"
+                        );
+                        self.report.milestone("version_block_warm_probe");
+                    } else if fault_free {
+                        bail!("warm ReadVersion probe failed on healthy host {h}: {probe}");
+                    }
+                }
+                self.report.milestone("version_block_read");
+                return Ok(Outcome::Done);
+            }
+            return Ok(Outcome::Refused(0));
+        }
+
+        let dropped_blk: Vec<u64> = self.model.cells[idx]
+            .versions
+            .iter()
+            .filter(|v| v.dropped && self.model.block_versions.contains_key(&(cell_id, v.id)))
+            .map(|v| v.id)
+            .collect();
+        if !dropped_blk.is_empty() {
+            let ver_id = dropped_blk[usize::from(ver_idx) % dropped_blk.len()];
+            let probe = match self.call_host(
+                h,
+                &json!({
+                    "op": "ReadVersion",
+                    "tenant": tenant,
+                    "cell": cell_id,
+                    "version": ver_id,
+                    "offset": 0,
+                    "len": 0,
+                }),
+            ) {
+                Ok(v) => v,
+                Err(_) => return Ok(Outcome::GaveUp),
+            };
+            if probe.get("ok").and_then(Value::as_bool) == Some(true) {
+                sdk::always!(
+                    false,
+                    "dropped-read-version-succeeded",
+                    "ReadVersion probe succeeded on dropped block version cell={cell_id} ver={ver_id}"
+                );
+                bail!(
+                    "ReadVersion probe succeeded on dropped block version cell={cell_id} ver={ver_id}"
+                );
+            }
+            let resp = match self.call_host(
+                h,
+                &json!({
+                    "op": "ReadVersion",
+                    "tenant": tenant,
+                    "cell": cell_id,
+                    "version": ver_id,
+                    "offset": 0,
+                    "len": 64,
+                }),
+            ) {
+                Ok(v) => v,
+                Err(_) => return Ok(Outcome::GaveUp),
+            };
+            if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                sdk::always!(
+                    false,
+                    "dropped-read-version-succeeded",
+                    "ReadVersion succeeded on dropped block version cell={cell_id} ver={ver_id}"
+                );
+                bail!("ReadVersion succeeded on dropped block version cell={cell_id} ver={ver_id}");
+            }
+            if fault_free && !self.nemesis {
+                for refused in [&probe, &resp] {
+                    ensure!(
+                        matches!(code_of(refused), "NotFound" | "PermissionDenied"),
+                        "dropped ReadVersion on healthy host {h} refused for another reason: {refused}"
+                    );
+                }
+            }
+            if fault_free && code_of(&resp) == "NotFound" {
+                self.report.milestone("version_block_dropped_enoent");
+            }
+            return Ok(Outcome::Refused(0));
+        }
+
+        // Non-CLADEBLK Disk cell: probe a live version and assert it never succeeds.
+        let live_vers: Vec<usize> = self.model.cells[idx]
+            .versions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!v.dropped).then_some(i))
+            .collect();
+        if live_vers.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+        let ver_id = self.model.cells[idx].versions[vi].id;
+        let resp = match self.call_host(
+            h,
+            &json!({
+                "op": "ReadVersion",
+                "tenant": tenant,
+                "cell": cell_id,
+                "version": ver_id,
+                "offset": 0,
+                "len": 4096,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(_) => return Ok(Outcome::GaveUp),
+        };
+        if resp.get("ok").and_then(Value::as_bool) == Some(true)
+            && !self.model.cells[idx].block_image
+        {
+            sdk::always!(
+                false,
+                "non-block-read-version-succeeded",
+                "ReadVersion succeeded on non-CLADEBLK cell={cell_id} ver={ver_id}"
+            );
+            bail!("ReadVersion succeeded on non-CLADEBLK cell={cell_id} ver={ver_id}");
+        }
+        Ok(Outcome::Refused(0))
+    }
+
+    fn open_version_reader_on(
+        &self,
+        host: u8,
+        idx: usize,
+        ver: &VersionSnapshot,
+    ) -> Result<std::result::Result<LiveVersionReader, Option<Value>>> {
+        let cell = &self.model.cells[idx];
+        let kind_str = match cell.kind {
+            SimCellKind::Sqlite => "sqlite",
+            SimCellKind::Disk | SimCellKind::Memory => "disk",
+        };
+        let resp = match self.call_host(
+            host,
+            &json!({
+                "op": "ModelOpenVersionReader",
+                "tenant": cell.tenant,
+                "cell": cell.cell,
+                "version": ver.id,
+                "kind": kind_str,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(_) => return Ok(Err(None)),
+        };
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Ok(Err(Some(resp)));
+        }
+        let reader_id = resp
+            .get("reader_id")
+            .and_then(Value::as_u64)
+            .context("ModelOpenVersionReader missing reader_id")?;
+        Ok(Ok(LiveVersionReader {
+            reader_id,
+            meta: PinnedReader {
+                tenant: cell.tenant,
+                cell_id: cell.cell,
+                version_id: ver.id,
+                host,
+                expected_durable: ver.durable.clone(),
+                expected_unsure: ver.unsure.clone(),
+            },
+        }))
+    }
+
+    fn verify_and_close_version_reader(
+        &self,
+        reader: LiveVersionReader,
+        fault_free: bool,
+    ) -> Result<bool> {
+        let host = reader.meta.host;
+        let close_reader = || {
+            if !self.is_host_down(host) {
+                // Best-effort close of temporary/pinned reader handle on the agent.
+                let _ = self.call_host(
+                    host,
+                    &json!({ "op": "ModelCloseVersionReader", "reader_id": reader.reader_id }),
+                );
+            }
+        };
+        let mut query = Vec::new();
+        for (&ext, spec) in &reader.meta.expected_durable {
+            query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": spec.len }));
+        }
+        for (&ext, spec) in &reader.meta.expected_unsure {
+            if !reader.meta.expected_durable.contains_key(&ext) {
+                query.push(json!({ "cell": ext.cell, "seq": ext.sequence, "len": spec.len }));
+            }
+        }
+        if query.is_empty() {
+            close_reader();
+            return Ok(true);
+        }
+        let resp = match self.call_host(
+            host,
+            &json!({
+                "op": "ModelReadVersionExtents",
+                "reader_id": reader.reader_id,
+                "extents": query,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                close_reader();
+                return Ok(false);
+            }
+        };
+        close_reader();
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            if fault_free {
+                bail!(
+                    "fault-free version reader failed on cell {} ver {}: {resp}",
+                    reader.meta.cell_id,
+                    reader.meta.version_id
+                );
+            }
+            return Ok(false);
+        }
+        let results = resp
+            .get("results")
+            .and_then(Value::as_array)
+            .context("ModelReadVersionExtents missing results")?;
+        let mut by_ext: BTreeMap<ExtentId, &Value> = BTreeMap::new();
+        for item in results {
+            if let (Some(ec), Some(es)) =
+                (item.get("cell").and_then(Value::as_u64), item.get("seq").and_then(Value::as_u64))
+            {
+                by_ext.insert(ExtentId::new(ec, es), item);
+            }
+        }
+        for (&ext, spec) in &reader.meta.expected_durable {
+            let item =
+                by_ext.get(&ext).copied().context("missing version reader durable extent")?;
+            match item.get("status").and_then(Value::as_str).unwrap_or("err") {
+                "ok" => {
+                    let actual =
+                        decode_hex(item.get("data_hex").and_then(Value::as_str).unwrap_or(""))?;
+                    let want = spec.bytes();
+                    let matches = actual == want;
+                    sdk::always!(
+                        matches,
+                        "version-reader-byte-mismatch",
+                        "CORRUPT version reader extent cell={} ver={} ext={ext:?}",
+                        reader.meta.cell_id,
+                        reader.meta.version_id
+                    );
+                    ensure!(matches, "CORRUPT version reader extent {ext:?}");
+                }
+                "enoent" => {
+                    if fault_free {
+                        let msg = format!(
+                            "LOST PINNED VERSION EXTENT cell={} ver={} ext={ext:?}",
+                            reader.meta.cell_id, reader.meta.version_id
+                        );
+                        sdk::always!(false, "version-reader-lost-extent", "{msg}");
+                        bail!("{msg}");
+                    }
+                    return Ok(false);
+                }
+                _ => {
+                    if fault_free {
+                        bail!("unexpected version reader error on healthy host {host}: {item}");
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        for (&ext, spec) in &reader.meta.expected_unsure {
+            if reader.meta.expected_durable.contains_key(&ext) {
+                continue;
+            }
+            let item = by_ext.get(&ext).copied().context("missing version reader unsure extent")?;
+            match item.get("status").and_then(Value::as_str) {
+                // Never written, or read whole.
+                Some("enoent") => {}
+                Some("ok") => {
+                    let actual =
+                        decode_hex(item.get("data_hex").and_then(Value::as_str).unwrap_or(""))?;
+                    let matches = actual == spec.bytes();
+                    sdk::always!(
+                        matches,
+                        "version-reader-byte-mismatch",
+                        "CORRUPT unsure version reader extent cell={} ver={} ext={ext:?}",
+                        reader.meta.cell_id,
+                        reader.meta.version_id
+                    );
+                    ensure!(matches, "CORRUPT unsure version reader extent {ext:?}");
+                }
+                _ => {
+                    ensure!(!fault_free, "version reader error on healthy host {host}: {item}");
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn op_open_version_reader(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> Result<Outcome> {
+        if self.live_readers.len() >= MAX_READERS {
+            return Ok(Outcome::Skipped);
+        }
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if self.model.cells[idx].kind == SimCellKind::Memory || self.model.cells[idx].is_ephemeral()
+        {
+            return Ok(Outcome::Skipped);
+        }
+        let live_vers: Vec<usize> = self.model.cells[idx]
+            .versions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!v.dropped).then_some(i))
+            .collect();
+        if live_vers.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+        let ver = self.model.cells[idx].versions[vi].clone();
+        let h = self.pick_host(on_host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        match self.open_version_reader_on(h, idx, &ver)? {
+            Ok(reader) => {
+                self.model.readers.push(reader.meta.clone());
+                self.live_readers.push(reader);
+                self.report.milestone("version_reader_pinned");
+                Ok(Outcome::Done)
+            }
+            Err(Some(_)) => Ok(Outcome::Failed { at_commit: false, errno: 0 }),
+            Err(None) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_verify_close_version_reader(&mut self, reader_idx: u8) -> Result<Outcome> {
+        if self.live_readers.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let ri = usize::from(reader_idx) % self.live_readers.len();
+        let reader = self.live_readers.remove(ri);
+        self.model.readers.retain(|r| {
+            !(r.cell_id == reader.meta.cell_id
+                && r.version_id == reader.meta.version_id
+                && r.host == reader.meta.host)
+        });
+        if self.is_host_down(reader.meta.host) {
+            return Ok(Outcome::Skipped);
+        }
+        let fault_free = self.fault_free(reader.meta.host);
+        if !self.verify_and_close_version_reader(reader, fault_free)? {
+            return Ok(Outcome::GaveUp);
+        }
+        self.report.milestone("version_reader_verified");
+        Ok(Outcome::Done)
+    }
+
+    fn op_read_only_open_verify(
+        &mut self,
+        target_cell: Option<usize>,
+        on_host: u8,
+    ) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if self.model.cells[idx].kind == SimCellKind::Memory || self.model.cells[idx].is_ephemeral()
+        {
+            return Ok(Outcome::Skipped);
+        }
+        let Some(ver) = self.model.cells[idx].versions.iter().rev().find(|v| !v.dropped).cloned()
+        else {
+            return Ok(Outcome::Skipped);
+        };
+        let h = self.pick_host(on_host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let reader = match self.open_version_reader_on(h, idx, &ver)? {
+            Ok(r) => r,
+            Err(Some(_)) => return Ok(Outcome::Failed { at_commit: false, errno: 0 }),
+            Err(None) => return Ok(Outcome::GaveUp),
+        };
+        let fault_free = self.fault_free(h);
+        if self.verify_and_close_version_reader(reader, fault_free)? {
+            Ok(Outcome::Done)
+        } else {
+            Ok(Outcome::GaveUp)
+        }
+    }
+
+    fn forget_shredded_readers(&mut self, cell_id: u64) {
+        let mut kept = Vec::with_capacity(self.live_readers.len());
+        for lr in std::mem::take(&mut self.live_readers) {
+            let affected = lr.meta.cell_id == cell_id
+                || lr.meta.expected_durable.keys().any(|e| e.cell == cell_id)
+                || lr.meta.expected_unsure.keys().any(|e| e.cell == cell_id);
+            if affected {
+                if !self.is_host_down(lr.meta.host) {
+                    // Best-effort close of invalidated pinned reader after cell shred.
+                    let _ = self.call_host(
+                        lr.meta.host,
+                        &json!({ "op": "ModelCloseVersionReader", "reader_id": lr.reader_id }),
+                    );
+                }
+            } else {
+                kept.push(lr);
+            }
+        }
+        self.live_readers = kept;
+        self.model.readers.retain(|r| {
+            r.cell_id != cell_id
+                && !r.expected_durable.keys().any(|e| e.cell == cell_id)
+                && !r.expected_unsure.keys().any(|e| e.cell == cell_id)
+        });
     }
 
     fn op_guest_open(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
@@ -2828,7 +3892,9 @@ impl VmExecutor {
         }
 
         if fault_free && self.model.cells[idx].head_durable {
-            self.model.cells[idx].settle(settled_present, settled_absent);
+            if self.model.cells[idx].settle(settled_present, settled_absent) {
+                self.report.milestone("left_log_went_on");
+            }
         }
         Ok(Outcome::Done)
     }
@@ -3067,7 +4133,7 @@ impl VmExecutor {
         target_cell: Option<usize>,
         host: u8,
         ask: StaleAsk,
-        _pause: bool,
+        pause: bool,
     ) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].is_moving() {
@@ -3076,6 +4142,12 @@ impl VmExecutor {
         let h = self.pick_host(host);
         if h == self.model.cells[idx].owner || self.is_host_down(h) {
             return Ok(Outcome::Skipped);
+        }
+        if pause {
+            let name = self.host_info(h).0.to_owned();
+            sim::call("pause", json!({ "node": name }))?;
+            std::thread::sleep(Duration::from_millis(40));
+            sim::call("resume", json!({ "node": name }))?;
         }
         let tenant = self.model.cells[idx].tenant;
         let cell_id = self.model.cells[idx].cell;
@@ -3198,7 +4270,11 @@ impl VmExecutor {
                     Ok(Outcome::Refused(0))
                 }
             }
-            StaleAsk::Delete => Ok(Outcome::Skipped),
+            StaleAsk::Delete => match self.drop_copy(idx, h) {
+                Ok(()) => Ok(Outcome::Done),
+                Err(Some(_)) => Ok(Outcome::Refused(0)),
+                Err(None) => Ok(Outcome::GaveUp),
+            },
         }
     }
 
@@ -3231,10 +4307,355 @@ impl VmExecutor {
             };
         }
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            self.decommissioned_incarnations.insert(inc);
             self.report.milestone("host_decommissioned");
             Ok(Outcome::Done)
         } else {
             Ok(Outcome::Refused(0))
+        }
+    }
+
+    fn next_handover_secret_hex(&mut self) -> String {
+        let salt = self.plan_seq;
+        self.plan_seq = self.plan_seq.wrapping_add(1);
+        let bytes: Vec<u8> = (0u8..32)
+            .map(|i| (salt as u8).wrapping_add(i).wrapping_mul(37).wrapping_add((salt >> 8) as u8))
+            .collect();
+        encode_hex(&bytes)
+    }
+
+    /// Kills only the `cladefsd` process on `host` (kernel and `/data` disk preserved) via
+    /// `StopDaemon` (`/tmp/intentional-kill`), waits for `host_explore.sh` to restart a fresh
+    /// `cladefsd`, and updates the model (`Crash::Stopped` -> `daemon_stopped`).
+    fn stop_process(&mut self, host: u8) -> Result<bool> {
+        if self.is_host_down(host) {
+            return Ok(false);
+        }
+        let (name, ip) = {
+            let (n, ip) = self.host_info(host);
+            (n.to_owned(), ip)
+        };
+        let old_boot = self.host_boots.get(&host).copied().filter(|&b| b != 0);
+        let eph_inc = self.host_incarnations.get(&host).copied().unwrap_or(0);
+        let to_remove: Vec<u64> = self
+            .open_guests
+            .iter()
+            .filter_map(|(&cid, &owner)| (owner == host).then_some(cid))
+            .collect();
+        for cid in to_remove {
+            self.open_guests.remove(&cid);
+        }
+        self.live_readers.retain(|r| r.meta.host != host);
+        for c in &mut self.model.cells {
+            if c.owner == host {
+                c.guest_open = false;
+            }
+        }
+        let stopped = agent_call(
+            ip,
+            &json!({ "op": "StopDaemon", "timeout_ms": 4000 }),
+            Duration::from_secs(6),
+        );
+        let told = matches!(&stopped, Ok(resp) if is_ok(resp));
+        if let Ok(resp) = &stopped
+            && let Some(pid) = resp.get("pid").and_then(Value::as_u64)
+        {
+            // Without its record the health check below says when the next daemon serves.
+            let _ = wait_drain_exit_record(ip, pid, Duration::from_secs(3));
+        }
+        wait_host_healthy(&name, ip, 120)?;
+        // Unanswered, it may have been killed all the same: its boot ID says.
+        if !told && old_boot.is_some() && fetch_host_boot_id(ip) == old_boot {
+            return Ok(false);
+        }
+        if eph_inc != 0 {
+            self.lost_incarnations.insert(eph_inc);
+        }
+        if let Some(b) = old_boot {
+            self.lost_wal_incarnations.insert(RawWalId::Boot(b));
+        }
+        self.note_host_crash(host, Crash::Stopped, eph_inc);
+        self.model.on_host_restart(host);
+        self.refresh_host_identities(host)?;
+        if told {
+            self.report.milestone("daemon_stopped");
+        }
+        Ok(told)
+    }
+
+    fn build_handover_plan(
+        &mut self,
+        idx: usize,
+        src: u8,
+        dst: u8,
+    ) -> Result<Option<PendingHandover>> {
+        let tenant = self.model.cells[idx].tenant;
+        let cell_id = self.model.cells[idx].cell;
+        let is_eph = self.model.cells[idx].is_ephemeral();
+        let (_, src_ip) = self.host_info(src);
+        let (_, dst_ip) = self.host_info(dst);
+        let peer = format!("{src_ip}:7000");
+
+        let (source_token, target_token, source_inc, target_inc) = if is_eph {
+            let src_inc = match agent_call(
+                src_ip,
+                &json!({ "op": "GetIncarnation" }),
+                Duration::from_secs(3),
+            ) {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    v.get("incarnation").and_then(Value::as_u64).unwrap_or(0)
+                }
+                _ => return Ok(None),
+            };
+            let dst_inc = match agent_call(
+                dst_ip,
+                &json!({ "op": "GetIncarnation" }),
+                Duration::from_secs(3),
+            ) {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    v.get("incarnation").and_then(Value::as_u64).unwrap_or(0)
+                }
+                _ => return Ok(None),
+            };
+            if src_inc == 0 || dst_inc == 0 {
+                return Ok(None);
+            }
+            if self.model.cells[idx]
+                .ephemeral
+                .as_ref()
+                .is_some_and(|e| e.owner_incarnation != 0 && e.owner_incarnation != src_inc)
+            {
+                return Ok(None);
+            }
+            (0, 0, src_inc, dst_inc)
+        } else {
+            let src_tok = self.model.cells[idx].token;
+            let dst_tok = self.model.alloc_token();
+            self.model.cells[idx].takes_asked.insert(dst_tok);
+            (src_tok, dst_tok, 0, 0)
+        };
+        let secret_hex = self.next_handover_secret_hex();
+        Ok(Some(PendingHandover {
+            cell_id,
+            tenant,
+            src,
+            dst,
+            peer,
+            secret_hex,
+            source_token,
+            target_token,
+            source_inc,
+            target_inc,
+            committed: 0,
+            writer_epoch: 0,
+            digests_hex: Vec::new(),
+            offers: Vec::new(),
+            is_eph,
+            src_mark: self.crashes_of(src),
+            dst_mark: self.crashes_of(dst),
+            taken: TakenBeside::No,
+            said_stayed: false,
+            said_moved: false,
+            opened_on_target: false,
+        }))
+    }
+
+    /// Whether the cell of `plan` left its source, if the model can tell.
+    fn left_by(&self, plan: &PendingHandover) -> Option<bool> {
+        let c = self.model.cells.iter().find(|c| c.cell == plan.cell_id)?;
+        if c.deleted || c.maybe_deleted || c.needs_reopen || !c.surely_its_owners() {
+            return None;
+        }
+        match &c.ephemeral {
+            Some(ephemeral) => Some(ephemeral.owner_incarnation != plan.source_inc),
+            None if c.token == plan.source_token => Some(false),
+            None if c.token == plan.target_token => Some(true),
+            // Taken at another token since.
+            None => None,
+        }
+    }
+
+    /// Asks a host of the last plan settled to finish or abort it once more, as a manager that lost
+    /// its answer would: what it says must be as true of the cell as before.
+    fn maybe_end_late_plan(&mut self) -> Result<()> {
+        let Some(plan) = self.last_plan.take() else { return Ok(()) };
+        let host = if self.late_plan_flip { plan.dst } else { plan.src };
+        let do_finish = !self.late_plan_flip;
+        self.late_plan_flip = !self.late_plan_flip;
+        if self.is_host_down(host) || !self.fault_free(host) {
+            return Ok(());
+        }
+        let left = self.left_by(&plan);
+        let phase = if do_finish { "finish" } else { "abort" };
+        // Unanswered or refused, it says nothing of the cell.
+        let Ok(resp) = self.call_host(host, &plan.base_req(phase)) else { return Ok(()) };
+        if !is_ok(&resp) {
+            return Ok(());
+        }
+        let said = do_finish || resp.get("moved").and_then(Value::as_bool) == Some(true);
+        let agreed = left.is_none_or(|left| left == said);
+        sdk::always!(
+            agreed,
+            "late-plan-disagrees",
+            "host {host}, asked late to {phase}, says cell {} left: {said}; it did: {left:?}",
+            plan.cell_id
+        );
+        ensure!(agreed, "late {phase} on host {host} disagrees on cell {}: {resp}", plan.cell_id);
+        self.report.milestone(if do_finish { "plan_finished_late" } else { "plan_aborted_late" });
+        Ok(())
+    }
+
+    /// Whether the directory that `plan` offered is on its source's disks; `None` if they can't be
+    /// read.
+    fn offered_copy_left(&self, plan: &PendingHandover) -> Option<bool> {
+        let copy = plan.offers.first()?.get("copy")?.as_u64()?;
+        let (_, ip) = self.host_info(plan.src);
+        let find = format!(
+            "find /data -type d -path '*/cells/{}/{}.{}'",
+            base32_id::Padded(plan.tenant),
+            base32_id::Padded(plan.cell_id),
+            base32_id::Padded(copy)
+        );
+        match chaos_agent_exec(ip, 4000, &find) {
+            Ok((Some(0), found)) => Some(!found.trim().is_empty()),
+            // The host may be down by now.
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// Has the source of `plan`, whose cell moved, remove the copy that it left.
+    fn finish_handover_source(&mut self, plan: &PendingHandover) -> Result<()> {
+        if self.is_host_down(plan.src) {
+            return Ok(());
+        }
+        // Unanswered or failed, the copy is in nobody's way.
+        let Ok(resp) = self.call_host(plan.src, &plan.base_req("finish")) else { return Ok(()) };
+        if is_ok(&resp) {
+            // Unread, its disk says nothing either way.
+            if let Some(left) = self.offered_copy_left(plan) {
+                sdk::always!(
+                    !left,
+                    "finished-copy-left",
+                    "host {} says that the copy cell {} left is gone, and has it",
+                    plan.src,
+                    plan.cell_id
+                );
+                ensure!(!left, "host {} kept the copy cell {} left", plan.src, plan.cell_id);
+                self.report.milestone(if plan.is_eph {
+                    "ephemeral_source_copy_removed"
+                } else {
+                    "persistent_source_copy_removed"
+                });
+            }
+        } else if errno_of(&resp) == "EBUSY" {
+            sdk::always!(
+                false,
+                "moved-cell-busy-on-source",
+                "cell {} moved from host {}, which says: {resp}",
+                plan.cell_id,
+                plan.src
+            );
+            bail!("cell {} moved from host {}, which says: {resp}", plan.cell_id, plan.src);
+        }
+        Ok(())
+    }
+
+    /// The cell is its target's, by an answer: what that host lost since, the cell lost too.
+    fn note_handed_over(&mut self, idx: usize, plan: PendingHandover) -> Result<()> {
+        let since = self.crashed_since(plan.dst, plan.dst_mark);
+        ensure_told(
+            !plan.said_stayed && plan.taken != TakenBeside::Landed,
+            &plan,
+            "told moved, after it was told otherwise",
+        )?;
+        self.finish_handover_source(&plan)?;
+        let cell = &mut self.model.cells[idx];
+        if plan.is_eph {
+            cell.ephemeral_handed_over(plan.dst, plan.target_inc);
+            if since.is_some() {
+                // It was bound to the boot that ended.
+                cell.lost_with_its_disk();
+                self.report.milestone("ephemeral_lost_with_its_disk");
+            } else {
+                self.report.milestone(if self.healed {
+                    "healed_cell_moved"
+                } else {
+                    "ephemeral_handed_over"
+                });
+            }
+        } else {
+            cell.handed_over(plan.dst, plan.target_token, since);
+            cell.head_durable = true;
+            self.report.milestone("handover_committed");
+        }
+        self.last_plan = Some(plan);
+        Ok(())
+    }
+
+    /// Closes the cell on its source and has it offered to the target. Refused, its source may have
+    /// closed it all the same, so the plan is ended before this fails.
+    fn start_handover(
+        &mut self,
+        idx: usize,
+        mut plan: PendingHandover,
+    ) -> Result<std::result::Result<PendingHandover, Outcome>> {
+        if self.open_guests.contains_key(&plan.cell_id) {
+            // Failed, the plan names no commit, as MadSim's does.
+            if !plan.is_eph
+                && let Ok(q) = self.call_host(plan.src, &plan.base_req("quiesce"))
+                && is_ok(&q)
+            {
+                plan.committed = q.get("committed").and_then(Value::as_u64).unwrap_or(0);
+                plan.writer_epoch = q.get("writer_epoch").and_then(Value::as_u64).unwrap_or(0);
+            }
+            self.close_open_guest_for_cell(plan.cell_id);
+        }
+        self.model.cells[idx].begins_to_move();
+        match self.call_host(plan.src, &plan.base_req("start")) {
+            Ok(resp) if is_ok(&resp) => {
+                plan.note_offer(&resp)?;
+                Ok(Ok(plan))
+            }
+            Ok(_) => Ok(Err(self.settle_failed_handover(idx, plan, true)?)),
+            Err(_) => Ok(Err(self.settle_failed_handover(idx, plan, false)?)),
+        }
+    }
+
+    /// Learns where the cell is from what its target answered, or else from an abort.
+    fn settle_received(
+        &mut self,
+        idx: usize,
+        plan: PendingHandover,
+        received: Result<Value>,
+    ) -> Result<Outcome> {
+        let answered = match received {
+            Ok(resp) if is_ok(&resp) => {
+                self.note_handed_over(idx, plan)?;
+                return Ok(Outcome::Done);
+            }
+            Ok(resp) => !is_unanswered(&resp),
+            Err(_) => false,
+        };
+        match plan.taken {
+            TakenBeside::No => self.settle_failed_handover(idx, plan, answered),
+            TakenBeside::Landed => {
+                ensure_told(!plan.said_moved, &plan, "told moved, and was taken instead")?;
+                let since = self.crashed_since(plan.dst, plan.dst_mark);
+                let cell = &mut self.model.cells[idx];
+                cell.taken_beside(plan.dst, plan.target_token, since);
+                cell.head_durable = true;
+                self.last_plan = Some(plan);
+                Ok(Outcome::Done)
+            }
+            TakenBeside::Unsure => {
+                // Either host may have it: a later take says.
+                let cell = &mut self.model.cells[idx];
+                cell.moving = None;
+                cell.settle_crash();
+                cell.demote_ordered_to_unsure();
+                cell.contested = true;
+                Ok(Outcome::GaveUp)
+            }
         }
     }
 
@@ -3243,77 +4664,120 @@ impl VmExecutor {
         target_cell: Option<usize>,
         target_host: u8,
         action: HandoverAction,
+        with_others: bool,
+        beside: Beside,
     ) -> Result<Outcome> {
         let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
         let src = self.model.cells[idx].owner;
         let dst = self.pick_other_host(src, target_host);
         if self.is_host_down(src)
             || self.is_host_down(dst)
-            || self.model.cells[idx].needs_reopen
+            || (self.model.cells[idx].needs_reopen && !self.model.cells[idx].is_ephemeral())
             || self.model.cells[idx].is_moving()
         {
             return Ok(Outcome::Skipped);
         }
-        let tenant = self.model.cells[idx].tenant;
-        let cell_id = self.model.cells[idx].cell;
-        let is_eph = self.model.cells[idx].is_ephemeral();
-        let (_, src_ip) = self.host_info(src);
-        let (_, dst_ip) = self.host_info(dst);
-        let src_peer = format!("{src_ip}:7000");
 
-        let (plan_req, target_token, target_inc) = if is_eph {
-            let inc_resp = match agent_call(
-                dst_ip,
-                &json!({ "op": "MigrateCell", "phase": "incarnation", "tenant": tenant, "cell": cell_id }),
-                Duration::from_secs(4),
-            ) {
-                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
-                Ok(_) => return Ok(Outcome::Refused(0)),
-                Err(_) => return Ok(Outcome::GaveUp),
-            };
-            let inc = inc_resp.get("incarnation").and_then(Value::as_u64).unwrap_or(0);
-            if inc == 0 {
-                return Ok(Outcome::Skipped);
+        // When `with_others` is set, move up to 3 other eligible cells of the same tenant from
+        // `src` to `dst` concurrently alongside the primary cell (`cells_moved_together`).
+        if with_others {
+            let tenant = self.model.cells[idx].tenant;
+            let mut others = Vec::new();
+            for (i, c) in self.model.cells.iter().enumerate() {
+                if i != idx
+                    && !c.deleted
+                    && c.owner == src
+                    && c.tenant == tenant
+                    && !c.needs_reopen
+                    && c.surely_its_owners()
+                    && c.crash.is_none()
+                    && others.len() < 3
+                {
+                    others.push(i);
+                }
             }
-            (
-                json!({
-                    "op": "MigrateCell",
-                    "phase": "plan",
-                    "tenant": tenant,
-                    "cell": cell_id,
-                    "peer": src_peer,
-                    "incarnation": inc,
-                }),
-                0u64,
-                inc,
-            )
-        } else {
-            let src_tok = self.model.cells[idx].token;
-            let dst_tok = self.model.alloc_token();
-            self.model.cells[idx].takes_asked.insert(dst_tok);
-            (
-                json!({
-                    "op": "MigrateCell",
-                    "phase": "plan",
-                    "tenant": tenant,
-                    "cell": cell_id,
-                    "peer": src_peer,
-                    "source_token": src_tok,
-                    "target_token": dst_tok,
-                }),
-                dst_tok,
-                0u64,
-            )
-        };
+            if !others.is_empty() {
+                return self.hand_over_beside_others(idx, &others, src, dst, action, beside);
+            }
+        }
 
-        let plan_resp = match self.call_host(src, &plan_req) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
-            Ok(_) => return Ok(Outcome::Refused(0)),
-            Err(_) => return Ok(Outcome::GaveUp),
+        self.handover_one_cell(idx, src, dst, action, beside)
+    }
+
+    /// Hands `others` over by plans of their own, under way while cell `idx`'s hand-over, and what
+    /// happens `beside` it, goes on.
+    fn hand_over_beside_others(
+        &mut self,
+        idx: usize,
+        others: &[usize],
+        src: u8,
+        dst: u8,
+        action: HandoverAction,
+        beside: Beside,
+    ) -> Result<Outcome> {
+        let mut under_way: Vec<(usize, PendingHandover)> = Vec::new();
+        for &i in others {
+            let Some(plan) = self.plan_handover(i, src, dst)? else { continue };
+            if let Ok(plan) = self.start_handover(i, plan)? {
+                under_way.push((i, plan));
+            }
+        }
+        let (_, dst_ip) = self.host_info(dst);
+        let (outcome, answers) = std::thread::scope(|scope| {
+            let receiving: Vec<_> = under_way
+                .iter()
+                .map(|(_, plan)| {
+                    let req = plan.base_req("receive");
+                    scope.spawn(move || agent_call(dst_ip, &req, Duration::from_secs(6)))
+                })
+                .collect();
+            let outcome = self.handover_one_cell(idx, src, dst, action, beside);
+            let answers: Vec<Result<Value>> = receiving
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("receive thread panicked"))))
+                .collect();
+            (outcome, answers)
+        });
+        let outcome = outcome?;
+        for ((i, plan), received) in under_way.into_iter().zip(answers) {
+            self.settle_received(i, plan, received)?;
+        }
+        let moved = |i: &usize| {
+            let c = &self.model.cells[*i];
+            !c.deleted && !c.is_moving() && c.owner == dst
         };
-        let Some(mut mv_hex) = plan_resp.get("move").and_then(Value::as_str).map(str::to_owned)
-        else {
-            return Ok(Outcome::Refused(0));
+        if std::iter::once(&idx).chain(others).filter(|i| moved(i)).count() >= 2 {
+            self.report.milestone("cells_moved_together");
+        }
+        Ok(outcome)
+    }
+
+    /// Plans a hand-over, once any copy that `dst` has of the cell from before is out of its way.
+    /// `None` if it can't be asked for.
+    fn plan_handover(&mut self, idx: usize, src: u8, dst: u8) -> Result<Option<PendingHandover>> {
+        if !self.model.cells[idx].is_ephemeral() && !self.model.cells[idx].contested {
+            match self.drop_copy(idx, dst) {
+                Ok(()) => self.report.milestone("stale_copy_dropped"),
+                // None there.
+                Err(Some(_)) => {}
+                // A `DropCell` unanswered must not be raced with a hand-over onto the same host.
+                Err(None) => return Ok(None),
+            }
+        }
+        self.build_handover_plan(idx, src, dst)
+    }
+
+    fn handover_one_cell(
+        &mut self,
+        idx: usize,
+        src: u8,
+        dst: u8,
+        action: HandoverAction,
+        beside: Beside,
+    ) -> Result<Outcome> {
+        let cell_id = self.model.cells[idx].cell;
+        let Some(mut plan) = self.plan_handover(idx, src, dst)? else {
+            return Ok(Outcome::GaveUp);
         };
 
         let do_precopy = matches!(
@@ -3323,126 +4787,365 @@ impl VmExecutor {
                 | HandoverAction::PreCopyAndLeave
         );
         if do_precopy {
-            let resp = match self.call_host(
-                dst,
-                &json!({ "op": "MigrateCell", "phase": "pre-copy", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-            ) {
-                Ok(v) => v,
-                Err(_) => return Ok(Outcome::GaveUp),
-            };
-            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            // Unanswered, it may be allowed all the same: the pre-copy says.
+            if let Ok(refused) = self.call_host(src, &plan.base_req("allow"))
+                && !is_ok(&refused)
+            {
                 return Ok(Outcome::Refused(0));
             }
-        }
 
-        match action {
-            HandoverAction::PreCopyAndLeave => {
-                self.report.milestone("handover_precopy_left");
+            let (_, dst_ip) = self.host_info(dst);
+            let pre_req = plan.base_req("pre-copy");
+            // Run pre-copy on `dst` concurrently with a live guest write on `src` when possible
+            // (`written_while_precopied`).
+            let can_write_during = !self.model.cells[idx].block_image
+                && !self.model.cells[idx].needs_reopen
+                && self.model.cells[idx].public() == Publicness::No;
+            let (pre_res, wrote_during) = if can_write_during {
+                let (pre, wrote) = std::thread::scope(|scope| {
+                    let h =
+                        scope.spawn(move || agent_call(dst_ip, &pre_req, Duration::from_secs(6)));
+                    let wrote = self.op_guest_write_commit(
+                        Some(idx),
+                        SimCommit::Ordered,
+                        WriteSize::Block4K,
+                        1,
+                        (self.plan_seq & 0xff) as u8,
+                    );
+                    let pre = h.join().unwrap_or_else(|_| Err(anyhow!("pre-copy thread panicked")));
+                    (pre, wrote)
+                });
+                (pre, matches!(wrote?, Outcome::Committed { .. }))
+            } else {
+                (agent_call(dst_ip, &pre_req, Duration::from_secs(6)), false)
+            };
+            let copied =
+                matches!(&pre_res, Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true));
+            if copied {
+                if wrote_during {
+                    self.report.milestone("written_while_precopied");
+                }
+                self.report.milestone("handover_precopied");
+            }
+            if action == HandoverAction::PreCopyAndLeave {
+                if copied {
+                    self.report.milestone("handover_precopy_left");
+                }
                 return Ok(Outcome::Done);
             }
-            HandoverAction::PreCopyAndCancel => {
-                let abort_resp = match self.call_host(
-                    src,
-                    &json!({ "op": "MigrateCell", "phase": "abort", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-                ) {
+            if action == HandoverAction::PreCopyAndCancel {
+                let cancel_resp = match self.call_host(src, &plan.base_req("cancel")) {
                     Ok(v) => v,
                     Err(_) => return Ok(Outcome::GaveUp),
                 };
-                if abort_resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                if cancel_resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.report.milestone("handover_precopy_cancelled");
                     return Ok(Outcome::Done);
                 }
                 return Ok(Outcome::Refused(0));
             }
-            HandoverAction::StartAndAbort => {
-                self.close_open_guest_for_cell(cell_id);
-                let start_resp = match self.call_host(
-                    src,
-                    &json!({ "op": "MigrateCell", "phase": "start", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-                ) {
-                    Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
-                    Ok(_) => return Ok(Outcome::Refused(0)),
-                    Err(_) => return Ok(Outcome::GaveUp),
-                };
-                if let Some(m) = start_resp.get("move").and_then(Value::as_str) {
-                    mv_hex = m.to_owned();
-                }
-                let abort_resp = match self.call_host(
-                    src,
-                    &json!({ "op": "MigrateCell", "phase": "abort", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        self.model.cells[idx].contested = true;
-                        return Ok(Outcome::GaveUp);
-                    }
-                };
-                if abort_resp.get("ok").and_then(Value::as_bool) == Some(true) {
-                    return Ok(Outcome::Done);
-                }
-                self.model.cells[idx].contested = true;
-                return Ok(Outcome::Refused(0));
+            // Written once it is copied, which the closed cell's copy is to have. Not copied ahead,
+            // the hand-over copies it all.
+            if can_write_during
+                && matches!(
+                    self.op_guest_write_commit(
+                        Some(idx),
+                        SimCommit::Ordered,
+                        WriteSize::Block4K,
+                        1,
+                        (self.plan_seq.wrapping_add(7) & 0xff) as u8,
+                    )?,
+                    Outcome::Committed { .. }
+                )
+                && copied
+            {
+                self.report.milestone("handover_written_since_precopy");
             }
-            HandoverAction::PreCopyAndCommit | HandoverAction::CommitWithoutPreCopy => {}
         }
 
-        if !is_eph {
-            let quiesce_resp = match self.call_host(
-                src,
-                &json!({ "op": "MigrateCell", "phase": "quiesce", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-            ) {
-                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
-                Ok(_) => return Ok(Outcome::Refused(0)),
-                Err(_) => return Ok(Outcome::GaveUp),
-            };
-            if let Some(m) = quiesce_resp.get("move").and_then(Value::as_str) {
-                mv_hex = m.to_owned();
+        plan = match self.start_handover(idx, plan)? {
+            Ok(plan) => plan,
+            Err(ended) => return Ok(ended),
+        };
+
+        if action == HandoverAction::StartAndAbort {
+            // Finished before its target has it, the source would lose the one copy of the cell.
+            if let Ok(fin) = self.call_host(src, &plan.base_req("finish")) {
+                let unsure = self.model.cells[idx].contested || self.model.cells[idx].maybe_deleted;
+                sdk::always!(
+                    !is_ok(&fin) || unsure,
+                    "finished-never-received",
+                    "host {src} finished cell {cell_id}'s hand-over, which no host received"
+                );
+                ensure!(
+                    !is_ok(&fin) || unsure,
+                    "host {src} finished cell {cell_id}'s hand-over, which no host received"
+                );
+                if errno_of(&fin) == "EBUSY" {
+                    self.report.milestone("handover_finished_too_soon");
+                }
+            }
+            self.settle_failed_handover(idx, plan, true)?;
+            if self.model.cells[idx].is_moving() {
+                return Ok(Outcome::GaveUp);
+            }
+            self.report.milestone("handover_aborted");
+            return Ok(Outcome::Done);
+        }
+
+        // `receive` runs on `dst` while what `beside` says happens.
+        let (_, dst_ip) = self.host_info(dst);
+        let recv_req = plan.base_req("receive");
+        let (disturbed, received) = std::thread::scope(|scope| {
+            let receiving =
+                scope.spawn(move || agent_call(dst_ip, &recv_req, Duration::from_secs(6)));
+            if beside.after != 0 {
+                std::thread::sleep(Duration::from_micros(250 << (beside.after % 12)));
+            }
+            let disturbed = self.apply_handover_disturbance(idx, &mut plan, beside.during);
+            let received =
+                receiving.join().unwrap_or_else(|_| Err(anyhow!("receive thread panicked")));
+            (disturbed, received)
+        });
+        if disturbed? {
+            self.report.milestone("hand_over_disturbed");
+        }
+        self.settle_received(idx, plan, received)
+    }
+
+    fn apply_handover_disturbance(
+        &mut self,
+        idx: usize,
+        plan: &mut PendingHandover,
+        during: During,
+    ) -> Result<bool> {
+        match during {
+            During::Nothing | During::SourceDiskOut | During::TargetDiskOut => Ok(false),
+            During::CrashSource => Ok(self.op_crash_host(plan.src, false, true)? == Outcome::Done),
+            During::CrashTarget => Ok(self.op_crash_host(plan.dst, false, true)? == Outcome::Done),
+            During::LoseSource => {
+                // Keep the lost source's disk wiped and offline until resolved on destination
+                // (`falsim-lost-source-handover-witness`: production pods never come back).
+                Ok(self.op_crash_host(plan.src, true, false)? == Outcome::Done)
+            }
+            During::LoseTarget => Ok(self.op_crash_host(plan.dst, true, true)? == Outcome::Done),
+            During::StopSource => self.stop_process(plan.src),
+            During::StopTarget => self.stop_process(plan.dst),
+            During::CutPeers => Ok(self
+                .op_network_fault(NetFaultKind::Shifting { host_a: plan.src, host_b: plan.dst })?
+                == Outcome::Done),
+            During::Abort => {
+                if let Ok(v) = self.call_host(plan.src, &plan.base_req("abort"))
+                    && v.get("ok").and_then(Value::as_bool) == Some(true)
+                {
+                    if v.get("moved").and_then(Value::as_bool) == Some(true) {
+                        plan.said_moved = true;
+                        self.report.milestone("handover_moved_unanswered");
+                    } else {
+                        plan.said_stayed = true;
+                        self.report.milestone("handover_taken_back");
+                    }
+                    self.report.milestone("hand_over_settled_by_abort");
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            During::Again => {
+                if let Ok(sr) = self.call_host(plan.src, &plan.base_req("start"))
+                    && sr.get("ok").and_then(Value::as_bool) == Some(true)
+                {
+                    // Refused once the cell has moved: the first call says.
+                    let again = self.call_host(plan.dst, &plan.base_req("receive"));
+                    plan.said_moved |= matches!(&again, Ok(resp) if is_ok(resp));
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            During::OpenOnSource => {
+                // It gets the cell or an error, never a stale copy: read while its guest has it.
+                if self.op_guest_read_verify(Some(idx))? == Outcome::Done {
+                    self.report.milestone("offered_cell_opened_on_source");
+                    return Ok(true);
+                }
+                Ok(!self.is_host_down(plan.src))
+            }
+            During::OpenOnTarget => {
+                let open = json!({
+                    "op": "OpenCell",
+                    "tenant": plan.tenant,
+                    "cell": plan.cell_id,
+                    "keep_open": false,
+                });
+                // Held up perhaps, with a whole copy that is no cell's: its daemon stops then, and
+                // the next one finds it.
+                for stop_first in [false, true] {
+                    if stop_first && !self.stop_process(plan.dst)? {
+                        break;
+                    }
+                    for _ in 0..8 {
+                        if let Ok(resp) = self.call_host(plan.dst, &open)
+                            && is_ok(&resp)
+                        {
+                            plan.opened_on_target = true;
+                            self.report.milestone("moved_cell_opened_on_target");
+                            return Ok(true);
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                Ok(!self.is_host_down(plan.dst))
+            }
+            During::DeleteOnSource => {
+                if self.model.live_cell_indices().len() <= 1 {
+                    return Ok(false);
+                }
+                match self.call_host(
+                    plan.src,
+                    &json!({
+                        "op": "DeleteCell",
+                        "tenant": plan.tenant,
+                        "cell": plan.cell_id,
+                        "close_first": true,
+                        "drop_only": false,
+                    }),
+                ) {
+                    Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        self.model.cells[idx].deletion_unsure();
+                        self.told_deleted.insert(plan.cell_id);
+                        self.report.milestone("deleted_while_handed_over");
+                        Ok(true)
+                    }
+                    Ok(v) if v.get("errno").and_then(Value::as_str) == Some("EBUSY") => Ok(true),
+                    Ok(_) => {
+                        self.model.cells[idx].deletion_unsure();
+                        Ok(true)
+                    }
+                    Err(_) => {
+                        self.model.cells[idx].ending_unanswered(Ending::Delete);
+                        Ok(false)
+                    }
+                }
+            }
+            During::TakeOnTarget => {
+                if plan.is_eph {
+                    return Ok(false);
+                }
+                let kind_str = match self.model.cells[idx].kind {
+                    SimCellKind::Disk => "disk",
+                    SimCellKind::Sqlite => "sqlite",
+                    SimCellKind::Memory => "disk",
+                };
+                let fsync_str = match self.model.cells[idx].fsync {
+                    SimFsync::Ordered => "ordered",
+                    SimFsync::Wal => "wal",
+                };
+                let take_req = json!({
+                    "op": "CreateCell",
+                    "tenant": plan.tenant,
+                    "cell": plan.cell_id,
+                    "capacity": self.model.cells[idx].capacity,
+                    "token": plan.target_token,
+                    "kind": kind_str,
+                    "fsync": fsync_str,
+                    "ephemeral": false,
+                    "force_drop_wal": false,
+                });
+                let take = |exec: &Self| match exec.call_host(plan.dst, &take_req) {
+                    Ok(resp) if is_ok(&resp) => TakenBeside::Landed,
+                    // In the midst of its move, or there by it. A hold of its Peer WAL is `EBUSY`
+                    // too, but only after the take claimed its token in the bucket.
+                    Ok(resp)
+                        if errno_of(&resp) == "EEXIST"
+                            || code_of(&resp) == "AlreadyExists"
+                            || (errno_of(&resp) == "EBUSY"
+                                && !resp
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|e| e.contains("backup peer"))) =>
+                    {
+                        TakenBeside::No
+                    }
+                    Ok(_) | Err(_) => TakenBeside::Unsure,
+                };
+                let mut taken = take(self);
+                if taken == TakenBeside::No && self.stop_process(plan.dst)? {
+                    taken = take(self);
+                }
+                plan.taken = taken;
+                if taken != TakenBeside::Landed {
+                    return Ok(false);
+                }
+                // Its files are there from now on, for a crash to take.
+                plan.dst_mark = self.crashes_of(plan.dst);
+                self.report.milestone("taken_beside_its_hand_over");
+                let late = self.call_host(plan.dst, &plan.base_req("receive"));
+                plan.said_moved |= matches!(&late, Ok(resp) if is_ok(resp));
+                if matches!(&late, Ok(resp) if errno_of(resp) == "ESTALE") {
+                    self.report.milestone("move_of_a_taken_cell_refused");
+                }
+                Ok(true)
+            }
+            During::DecommissionTarget => {
+                if !plan.is_eph || plan.target_inc == 0 {
+                    return Ok(false);
+                }
+                let decom = self.call_host(
+                    plan.src,
+                    &json!({
+                        "op": "DecommissionHost",
+                        "incarnation": plan.target_inc,
+                        "none_ok": true,
+                    }),
+                );
+                if !matches!(decom, Ok(v) if is_ok(&v)) {
+                    return Ok(false);
+                }
+                self.decommissioned_incarnations.insert(plan.target_inc);
+                // The move under way may land yet. One asked for from now on never does.
+                if let Ok(ab) = self.call_host(plan.src, &plan.base_req("abort"))
+                    && is_ok(&ab)
+                {
+                    if ab.get("moved").and_then(Value::as_bool) == Some(true) {
+                        plan.said_moved = true;
+                    } else {
+                        plan.said_stayed = true;
+                        self.offer_to_decommissioned(plan)?;
+                    }
+                }
+                self.op_crash_host(plan.dst, true, true)?;
+                Ok(true)
             }
         }
-        self.close_open_guest_for_cell(cell_id);
-        let start_resp = match self.call_host(
-            src,
-            &json!({ "op": "MigrateCell", "phase": "start", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-        ) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
-            Ok(_) => return Ok(Outcome::Refused(0)),
-            Err(_) => return Ok(Outcome::GaveUp),
-        };
-        if let Some(m) = start_resp.get("move").and_then(Value::as_str) {
-            mv_hex = m.to_owned();
+    }
+
+    /// Offers the cell of `settled` to its target again, decommissioned since, which must refuse it
+    /// and leave it on its source.
+    fn offer_to_decommissioned(&mut self, settled: &PendingHandover) -> Result<()> {
+        let mut plan = settled.clone();
+        plan.secret_hex = self.next_handover_secret_hex();
+        // Not offered, nothing is asked of the target.
+        let Ok(started) = self.call_host(plan.src, &plan.base_req("start")) else { return Ok(()) };
+        if !is_ok(&started) {
+            return Ok(());
         }
-        self.model.cells[idx].begins_to_move();
-        let pending = PendingHandover {
-            cell_id,
-            tenant,
-            src,
-            dst,
-            mv_hex: mv_hex.clone(),
-            target_token,
-            target_inc,
-            is_eph,
-        };
-        let recv_resp = match self.call_host(
-            dst,
-            &json!({ "op": "MigrateCell", "phase": "receive", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
-        ) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
-            Ok(_) => return self.settle_failed_handover(idx, pending, true),
-            Err(_) => return self.settle_failed_handover(idx, pending, false),
-        };
-        let _ = recv_resp;
-        let _ = self.call_host(
-            src,
-            &json!({ "op": "MigrateCell", "phase": "finish", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+        plan.note_offer(&started)?;
+        let received = self.call_host(plan.dst, &plan.base_req("receive"));
+        let landed = matches!(&received, Ok(r) if is_ok(r));
+        sdk::always!(
+            !landed,
+            "moved-to-decommissioned",
+            "cell {} moved to host {}, decommissioned",
+            plan.cell_id,
+            plan.dst
         );
-        if is_eph {
-            self.model.cells[idx].ephemeral_handed_over(dst, target_inc);
-            self.report.milestone("ephemeral_handed_over");
-        } else {
-            self.model.cells[idx].handed_over(dst, target_token, None);
-            self.model.cells[idx].head_durable = true;
+        ensure!(!landed, "cell {} moved to host {}, decommissioned", plan.cell_id, plan.dst);
+        let aborted = self.call_host(plan.src, &plan.base_req("abort"));
+        let stayed = matches!(&aborted, Ok(r)
+            if is_ok(r) && r.get("moved").and_then(Value::as_bool) == Some(false));
+        if received.is_ok() && stayed {
+            self.report.milestone("move_to_decommissioned_refused");
         }
-        self.report.milestone("handover_committed");
-        Ok(Outcome::Done)
+        Ok(())
     }
 
     fn settle_failed_handover(
@@ -3451,34 +5154,60 @@ impl VmExecutor {
         pending: PendingHandover,
         was_refused: bool,
     ) -> Result<Outcome> {
-        let abort_resp = self.call_host(
-            pending.src,
-            &json!({
-                "op": "MigrateCell",
-                "phase": "abort",
-                "tenant": pending.tenant,
-                "cell": pending.cell_id,
-                "move": pending.mv_hex,
-            }),
-        );
+        // When the source pod was permanently lost (or is currently down), resolve on `dst`
+        // (`docs/operating.md` "A move cut short") rather than depending on `src` returning.
+        let src_lost = self.crashes_of(pending.src).disk_losses != pending.src_mark.disk_losses;
+        let abort_host =
+            if src_lost || self.is_host_down(pending.src) { pending.dst } else { pending.src };
+        let abort_resp = self.call_host(abort_host, &pending.base_req("abort"));
         match abort_resp {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                 if v.get("moved").and_then(Value::as_bool) == Some(true) {
-                    if pending.is_eph {
-                        self.model.cells[idx]
-                            .ephemeral_handed_over(pending.dst, pending.target_inc);
-                        self.report.milestone("ephemeral_handed_over");
-                    } else {
-                        self.model.cells[idx].handed_over(pending.dst, pending.target_token, None);
-                        self.model.cells[idx].head_durable = true;
-                    }
-                    self.report.milestone("handover_committed");
+                    self.report.milestone("handover_moved_unanswered");
+                    self.note_handed_over(idx, pending)?;
                     Ok(Outcome::Done)
                 } else {
+                    self.report.milestone("handover_taken_back");
+                    ensure_told(!pending.said_moved, &pending, "told to stay, after it moved")?;
+                    sdk::always!(
+                        !pending.opened_on_target,
+                        "opened-where-it-is-not",
+                        "cell {} opened on host {}, which it was not moved to",
+                        pending.cell_id,
+                        pending.dst
+                    );
+                    ensure!(
+                        !pending.opened_on_target,
+                        "cell {} opened on host {}, which it was not moved to",
+                        pending.cell_id,
+                        pending.dst
+                    );
+                    let dst_lost =
+                        self.crashed_since(pending.dst, pending.dst_mark) == Some(Crash::DiskLost);
                     self.model.cells[idx].moving = None;
                     self.model.cells[idx].settle_crash();
+                    if pending.is_eph
+                        && self.crashed_since(pending.src, pending.src_mark).is_some()
+                        && !self.model.cells[idx].deleted
+                    {
+                        // It is bound to the boot that ended, its disk kept or not.
+                        self.model.cells[idx].lost_with_its_disk();
+                        self.report.milestone("ephemeral_lost_with_its_disk");
+                    }
+                    if pending.is_eph && dst_lost && !self.model.cells[idx].deleted {
+                        self.report.milestone("ephemeral_kept_from_a_replaced_host");
+                    }
+                    self.last_plan = Some(pending);
                     Ok(if was_refused { Outcome::Refused(0) } else { Outcome::GaveUp })
                 }
+            }
+            Ok(v)
+                if v.get("code").and_then(Value::as_str) == Some("NotFound")
+                    && self.model.cells[idx].maybe_deleted =>
+            {
+                self.model.cells[idx].moving = None;
+                self.model.cells[idx].deleted = true;
+                Ok(Outcome::Done)
             }
             Ok(_) | Err(_) => {
                 // Keep `moving` live and settle via `abort` on `src` once healed.
@@ -3519,6 +5248,7 @@ impl VmExecutor {
         for cid in to_remove {
             self.open_guests.remove(&cid);
         }
+        self.live_readers.retain(|r| r.meta.host != h);
         for c in &mut self.model.cells {
             if c.owner == h {
                 c.guest_open = false;
@@ -3543,18 +5273,18 @@ impl VmExecutor {
                     && cur_boot != old_boot
                 {
                     self.lost_wal_incarnations.insert(RawWalId::Boot(b));
-                    self.model.on_host_crash(h, Crash::PowerLost, eph_inc);
+                    self.note_host_crash(h, Crash::PowerLost, eph_inc);
                     self.model.on_host_restart(h);
-                    self.refresh_host_identities(h);
+                    self.refresh_host_identities(h)?;
                 } else if wait_host_healthy(&name, ip, 30).is_ok() {
                     let post_boot = fetch_host_boot_id(ip);
                     if let (Some(old_b), Some(new_b)) = (old_boot, post_boot)
                         && new_b != old_b
                     {
                         self.lost_wal_incarnations.insert(RawWalId::Boot(old_b));
-                        self.model.on_host_crash(h, Crash::PowerLost, eph_inc);
+                        self.note_host_crash(h, Crash::PowerLost, eph_inc);
                         self.model.on_host_restart(h);
-                        self.refresh_host_identities(h);
+                        self.refresh_host_identities(h)?;
                     }
                 }
                 return Ok(Outcome::GaveUp);
@@ -3579,11 +5309,11 @@ impl VmExecutor {
             if crash == Crash::DiskLost {
                 self.report.milestone("host_drained_disk_lost");
             }
-            self.model.on_host_crash(h, crash, eph_inc);
+            self.note_host_crash(h, crash, eph_inc);
             if restart_after {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
-                self.refresh_host_identities(h);
+                self.refresh_host_identities(h)?;
             } else {
                 // Wipe (if requested) already completed before `/tmp/cladefsd-exit.{pid}` was
                 // published; now stop the VM until `RestartHost` or final heal.
@@ -3598,11 +5328,11 @@ impl VmExecutor {
                 if let Some(b) = old_boot {
                     self.lost_wal_incarnations.insert(RawWalId::Boot(b));
                 }
-                self.model.on_host_crash(h, Crash::PowerLost, eph_inc);
+                self.note_host_crash(h, Crash::PowerLost, eph_inc);
                 if restart_after {
                     let _ = wait_host_healthy(&name, ip, 120);
                     self.model.on_host_restart(h);
-                    self.refresh_host_identities(h);
+                    self.refresh_host_identities(h)?;
                 } else {
                     sim::call("crash", json!({ "node": name }))?;
                     self.down_hosts.insert(h);
@@ -3657,26 +5387,53 @@ impl VmExecutor {
         }
     }
 
+    fn zone_of(&self, host: u8) -> &'static str {
+        match host {
+            1 => "az-a",
+            2 => "az-b",
+            _ if self.alternating_zones => "az-a",
+            _ => "az-c",
+        }
+    }
+
+    /// Tells `host` of the hosts in `peer_mask`, and itself, each with its zone.
+    fn send_peers(&self, host: u8, peer_mask: u8) -> Result<Value> {
+        let mut peers = Vec::new();
+        for other in 1..=self.host_count() {
+            if (peer_mask & (1 << (other - 1))) != 0 || other == host {
+                let (_, ip) = self.host_info(other);
+                let zone = self.zone_of(other);
+                peers.push(json!({ "address": format!("{ip}:7000"), "zone": zone }));
+            }
+        }
+        self.call_host(host, &json!({ "op": "SetScopedPeers", "peers": peers }))
+    }
+
+    /// Sends a daemon that just started the peers, as its control plane must
+    /// (`docs/operating.md`): those in its configuration have no zones to choose a backup by.
+    fn send_zones(&self, host: u8) -> Result<()> {
+        if !self.alternating_zones {
+            return Ok(());
+        }
+        let mut last = String::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            match self.send_peers(host, u8::MAX) {
+                Ok(resp) if is_ok(&resp) => return Ok(()),
+                Ok(resp) => last = resp.to_string(),
+                Err(err) => last = err.to_string(),
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("host {host} takes no peers: {last}");
+    }
+
     fn op_set_peers(&mut self, host: u8, peer_mask: u8) -> Result<Outcome> {
         let h = self.pick_host(host);
         if self.is_host_down(h) {
             return Ok(Outcome::Skipped);
         }
-        let n = self.host_count();
-        let mut peers = Vec::new();
-        for other in 1..=n {
-            if (peer_mask & (1 << (other - 1))) != 0 || other == h {
-                let (_, ip) = self.host_info(other);
-                let zone = match other {
-                    1 => "az-a",
-                    2 => "az-b",
-                    _ => "az-c",
-                };
-                peers.push(json!({ "address": format!("{ip}:7000"), "zone": zone }));
-            }
-        }
-        match self.call_host(h, &json!({ "op": "SetScopedPeers", "peers": peers })) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Outcome::Done),
+        match self.send_peers(h, peer_mask) {
+            Ok(resp) if is_ok(&resp) => Ok(Outcome::Done),
             Ok(_) => Ok(Outcome::Refused(0)),
             Err(_) => Ok(Outcome::GaveUp),
         }
@@ -3699,19 +5456,35 @@ impl VmExecutor {
                 Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
             };
         }
+        let target_disk = if self.jbod { "disk-1" } else { "disk-0" };
         let req = match action {
             DiskGovAction::CapAndClear => json!({
                 "op": "SetDiskGovernance",
                 "disk_id": "disk-0",
                 "clear_cap": true,
             }),
-            DiskGovAction::SetDrain | DiskGovAction::SetReadWrite | DiskGovAction::ListOnly => {
-                // Single-disk Falsim topology and chaos-agent lack placement toggles; skip cleanly.
-                return Ok(Outcome::Skipped);
+            DiskGovAction::SetDrain => {
+                self.disk_gov_dirty_hosts.insert(h);
+                json!({
+                    "op": "SetDiskGovernance",
+                    "disk_id": target_disk,
+                    "placement": "drain",
+                })
             }
+            DiskGovAction::SetReadWrite => json!({
+                "op": "SetDiskGovernance",
+                "disk_id": target_disk,
+                "placement": "read_write",
+            }),
+            DiskGovAction::ListOnly => unreachable!("handled above"),
         };
         match self.call_host(h, &req) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Outcome::Done),
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                if action == DiskGovAction::SetReadWrite {
+                    self.disk_gov_dirty_hosts.remove(&h);
+                }
+                Ok(Outcome::Done)
+            }
             Ok(_) => Ok(Outcome::Refused(0)),
             Err(_) => Ok(Outcome::GaveUp),
         }
@@ -3842,6 +5615,7 @@ impl VmExecutor {
                 for other in &mut self.model.cells {
                     other.forget_extents_of(cell_id);
                 }
+                self.forget_shredded_readers(cell_id);
                 self.report.milestone("cell_shredded");
                 Ok(Outcome::Done)
             }
@@ -3860,6 +5634,7 @@ impl VmExecutor {
                     for other in &mut self.model.cells {
                         other.forget_extents_of(cell_id);
                     }
+                    self.forget_shredded_readers(cell_id);
                 }
                 Ok(Outcome::Refused(0))
             }
@@ -3869,10 +5644,11 @@ impl VmExecutor {
             }
             ExecResult::Completed(None, _) | ExecResult::Ambiguous(_) => {
                 self.model.cells[idx].shred_unsure = true;
-                self.model.cells[idx].deletion_unsure();
+                self.model.cells[idx].ending_unanswered(Ending::Shred);
                 for other in &mut self.model.cells {
                     other.forget_extents_of(cell_id);
                 }
+                self.forget_shredded_readers(cell_id);
                 Ok(Outcome::GaveUp)
             }
         }
@@ -3901,6 +5677,20 @@ impl VmExecutor {
                 for cid in to_close {
                     self.close_open_guest_for_cell(cid);
                 }
+                let mut kept = Vec::with_capacity(self.live_readers.len());
+                for lr in std::mem::take(&mut self.live_readers) {
+                    if lr.meta.host == h && lr.meta.tenant == tid {
+                        // Best-effort close of invalidated pinned reader after key eviction.
+                        let _ = self.call_host(
+                            h,
+                            &json!({ "op": "ModelCloseVersionReader", "reader_id": lr.reader_id }),
+                        );
+                    } else {
+                        kept.push(lr);
+                    }
+                }
+                self.live_readers = kept;
+                self.model.readers.retain(|r| !(r.host == h && r.tenant == tid));
                 Ok(Outcome::Done)
             }
             Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
@@ -3908,7 +5698,12 @@ impl VmExecutor {
         }
     }
 
-    fn op_collect_pass(&mut self, target_cell: Option<usize>, one_cell: bool) -> Result<Outcome> {
+    fn op_collect_pass(
+        &mut self,
+        target_cell: Option<usize>,
+        one_cell: bool,
+        kill_midway: bool,
+    ) -> Result<Outcome> {
         let cell_arg = match (one_cell, target_cell) {
             (false, _) => None,
             (true, None) => return Ok(Outcome::Skipped),
@@ -3925,6 +5720,41 @@ impl VmExecutor {
             args.push("--cell");
             args.push(cid.as_str());
         }
+        if kill_midway {
+            let mut cmd = Command::new("/app/bin/cladefs-gc");
+            cmd.args(&args)
+                .env("CLADEFS_FALSIM_NO_SANCOV", "1")
+                .env("AWS_ACCESS_KEY_ID", "cladefstest")
+                .env("AWS_SECRET_ACCESS_KEY", "cladefstestsecret")
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_DEFAULT_REGION", "us-east-1")
+                .env("AWS_ENDPOINT", "http://10.0.0.1:9000")
+                .env("AWS_ALLOW_HTTP", "true")
+                .env("SSL_CERT_FILE", "/app/peer-tls/ca.crt")
+                .env(
+                    "CLADEFS_MASTER_KEY",
+                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                );
+            let mut child = cmd.spawn().context("spawning cladefs-gc for kill_midway")?;
+            std::thread::sleep(Duration::from_millis(40));
+            if child.try_wait()?.is_none() {
+                // Intentionally terminate the collector mid-pass; ignore AlreadyExited races.
+                let _ = child.kill();
+                let _ = child.wait();
+                self.report.milestone("collector_killed_midway");
+                return Ok(Outcome::Done);
+            }
+            let status = child.wait()?;
+            if status.success() {
+                self.report.milestone(if one_cell {
+                    "collector_cell_pass"
+                } else {
+                    "collector_pass"
+                });
+                return Ok(Outcome::Done);
+            }
+            return Ok(Outcome::GaveUp);
+        }
         let (rc, _out) = driver_run_bin("/app/bin/cladefs-gc", &args, &[])?;
         if rc == 0 {
             self.report.milestone(if one_cell { "collector_cell_pass" } else { "collector_pass" });
@@ -3932,6 +5762,186 @@ impl VmExecutor {
         } else {
             Ok(Outcome::GaveUp)
         }
+    }
+
+    /// What `host` says of cell `idx`, just placed there by a daemon that just started. Asked again
+    /// when it gives no answer, or `ESTALE`: its first `StatCell` waits for a take that its own hold
+    /// keeps from ending, for 6.4 s (`wsi_PW4RiUM-er1HHoKP`), which `stat_after_restart_needs_fix`
+    /// shows. A daemon that never answers is described as it is then.
+    fn stat_reopened(&self, host: u8, idx: usize) -> Result<Value> {
+        let cell = &self.model.cells[idx];
+        let req = json!({ "op": "StatCell", "tenant": cell.tenant, "cell": cell.cell });
+        if self.stat_at_once {
+            let said = self.call_host(host, &req);
+            let answered = matches!(&said, Ok(resp) if is_ok(resp));
+            sdk::always!(
+                answered,
+                "stat-waits-for-its-own-hold",
+                "host {host}'s first StatCell of cell {} once reopened: {said:?}",
+                cell.cell
+            );
+            return said;
+        }
+        let asked = Instant::now();
+        let mut last = String::new();
+        while asked.elapsed() < Duration::from_secs(20) {
+            match self.call_host(host, &req) {
+                Ok(resp) if is_ok(&resp) => return Ok(resp),
+                Ok(resp) => last = resp.to_string(),
+                Err(err) => last = err.to_string(),
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        let (_, ip) = self.host_info(host);
+        let describe = "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl cells --json; \
+                        tail -n 12 /tmp/logs/cladefsd.log";
+        let state = chaos_agent_exec(ip, 4000, describe);
+        bail!("host {host} says nothing of cell {} once reopened: {last}; {state:?}", cell.cell);
+    }
+
+    /// Real-VM reopen equivalence check for persistent `at_rest` cells on `host`:
+    /// snapshots `StatCell` + every readable extent, stops & restarts `cladefsd` cleanly on the
+    /// same ext4 disk (`Crash::Stopped` via `StopDaemon`), and verifies the freshly reopened daemon
+    /// reports identical capacities and bit-for-bit extents.
+    fn op_check_reopen_equivalence(&mut self, host: u8) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) || !self.fault_free(h) {
+            return Ok(Outcome::Skipped);
+        }
+        // Stopping `cladefsd` ends its ephemeral boot ID; skip if `h` owns any live ephemeral or
+        // moving cell.
+        let has_unsafe = self.model.cells.iter().any(|c| {
+            !c.deleted && c.owner == h && (c.is_ephemeral() || c.is_moving() || c.contested)
+        });
+        if has_unsafe {
+            return Ok(Outcome::Skipped);
+        }
+        let targets: Vec<usize> = self
+            .model
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                (!c.deleted
+                    && !c.maybe_deleted
+                    && !c.needs_reopen
+                    && !c.block_image
+                    && c.owner == h
+                    && c.at_rest
+                    && c.public() == Publicness::No
+                    && !c.durable.is_empty())
+                .then_some(i)
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+
+        // Snapshot live state (capacity + extents) before restarting `cladefsd`.
+        let mut pre_stats: BTreeMap<usize, u64> = BTreeMap::new();
+        for &idx in &targets {
+            let resp = match self.call_host(
+                h,
+                &json!({
+                    "op": "StatCell",
+                    "tenant": self.model.cells[idx].tenant,
+                    "cell": self.model.cells[idx].cell,
+                }),
+            ) {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
+                _ => return Ok(Outcome::GaveUp),
+            };
+            let cap = resp
+                .get("capacity")
+                .and_then(Value::as_u64)
+                .context("StatCell missing capacity before reopening")?;
+            pre_stats.insert(idx, cap);
+            if self.op_guest_read_verify(Some(idx))? != Outcome::Done {
+                return Ok(Outcome::GaveUp);
+            }
+        }
+
+        if !self.stop_process(h)? {
+            return Ok(Outcome::GaveUp);
+        }
+
+        // Re-take & verify every `at_rest` cell on the freshly booted daemon against pre-restart
+        // snapshot and the independent model.
+        for &idx in &targets {
+            ensure!(
+                self.op_take_cell(Some(idx), h, false)? == Outcome::Done,
+                "reopen equivalence: TakeCell failed on host {h} for cell {}",
+                self.model.cells[idx].cell
+            );
+            let stat = self.stat_reopened(h, idx)?;
+            let post_cap = stat
+                .get("capacity")
+                .and_then(Value::as_u64)
+                .with_context(|| format!("StatCell missing capacity once reopened: {stat}"))?;
+            let want_cap = pre_stats[&idx];
+            sdk::always!(
+                post_cap == want_cap,
+                "reopen-equivalence-capacity",
+                "reopen capacity mismatch on cell {}: pre={want_cap} post={post_cap}",
+                self.model.cells[idx].cell
+            );
+            ensure!(
+                post_cap == want_cap,
+                "reopen capacity mismatch on cell {}: pre={want_cap} post={post_cap}",
+                self.model.cells[idx].cell
+            );
+            ensure!(
+                self.op_guest_read_verify(Some(idx))? == Outcome::Done,
+                "reopen equivalence: read verify failed on host {h} for cell {}",
+                self.model.cells[idx].cell
+            );
+        }
+        // Not MadSim's `reopen_equivalence_checked`, which compares a second daemon, on a copy of
+        // the same disk and bucket, with the one that has the cells open.
+        self.report.milestone("reopened_after_restart");
+        Ok(Outcome::Done)
+    }
+
+    fn op_disk_fault(
+        &mut self,
+        io_faults: bool,
+        nvme_latency: bool,
+        crash_cut: bool,
+    ) -> Result<Outcome> {
+        let host_names: Vec<String> = self.hosts.iter().map(|(n, _)| n.clone()).collect();
+        let (read_us, write_us, flush_us, jitter_us) =
+            if nvme_latency { (150u64, 300u64, 800u64, 100u64) } else { (20, 50, 200, 50) };
+        let crash_ppm: u32 = if crash_cut || self.nemesis { 500_000 } else { 0 };
+        for name in &host_names {
+            // Keep `io_error_ppm = 0` so raw block-device write EIO never corrupts ext4's journal
+            // across reboots; inject safe transient VirtIO-blk stalls when `io_faults` is armed.
+            sim::call(
+                "set_disk_faults",
+                json!({
+                    "node": name,
+                    "faults": {
+                        "read_latency_us": read_us,
+                        "write_latency_us": write_us,
+                        "flush_latency_us": flush_us,
+                        "jitter_us": jitter_us,
+                        "partial_flush_on_crash_ppm": crash_ppm,
+                        "torn_write_on_crash_ppm": crash_ppm,
+                        "io_error_ppm": 0,
+                        "arm_after_mount": true,
+                    }
+                }),
+            )?;
+            if io_faults {
+                // A stall, which ends by itself, puts the guest kernel's block layer under load.
+                sim::call("stall_disk", json!({ "node": name, "duration_ms": 100 }))?;
+            }
+        }
+        self.disk_faults = io_faults;
+        self.nvme_latency = nvme_latency;
+        if crash_cut {
+            self.report.milestone("disk_crash_cuts_armed");
+        }
+        Ok(Outcome::Done)
     }
 
     fn op_ratchet_bucket(&mut self) -> Result<Outcome> {
@@ -3944,15 +5954,32 @@ impl VmExecutor {
         }
     }
 
+    /// Waits for `host`, started again, to serve. One without a disk has to read the bucket to boot:
+    /// while that is out of reach it stays down for the steps to come, and final healing starts it.
+    fn await_restarted(&mut self, host: u8) -> Result<bool> {
+        let (name, ip) = {
+            let (n, ip) = self.host_info(host);
+            (n.to_owned(), ip)
+        };
+        if self.bucket_fault == BucketFaultLevel::BlackHole {
+            if wait_host_healthy(&name, ip, 20).is_err() {
+                self.down_hosts.insert(host);
+                return Ok(false);
+            }
+        } else {
+            wait_host_healthy(&name, ip, 120)?;
+        }
+        self.model.on_host_restart(host);
+        self.refresh_host_identities(host)?;
+        Ok(true)
+    }
+
     fn op_crash_host(&mut self, host: u8, lose_disk: bool, restart_now: bool) -> Result<Outcome> {
         let h = self.pick_host(host);
         if self.is_host_down(h) {
             return Ok(Outcome::Skipped);
         }
-        let (name, ip) = {
-            let (n, ip) = self.host_info(h);
-            (n.to_owned(), ip)
-        };
+        let name = self.host_info(h).0.to_owned();
         if let Some(&inc) = self.host_incarnations.get(&h)
             && inc != 0
         {
@@ -3972,6 +5999,7 @@ impl VmExecutor {
         for cid in to_remove {
             self.open_guests.remove(&cid);
         }
+        self.live_readers.retain(|r| r.meta.host != h);
         for c in &mut self.model.cells {
             if c.owner == h {
                 c.guest_open = false;
@@ -3984,23 +6012,19 @@ impl VmExecutor {
 
         if lose_disk {
             sim::call("replace", json!({ "node": name }))?;
-            self.model.on_host_crash(h, Crash::DiskLost, eph_inc);
+            self.note_host_crash(h, Crash::DiskLost, eph_inc);
             if restart_now {
-                wait_host_healthy(&name, ip, 120)?;
-                self.model.on_host_restart(h);
-                self.refresh_host_identities(h);
+                self.await_restarted(h)?;
             } else {
                 sim::call("crash", json!({ "node": name }))?;
                 self.down_hosts.insert(h);
             }
         } else {
             sim::call("crash", json!({ "node": name }))?;
-            self.model.on_host_crash(h, Crash::PowerLost, eph_inc);
+            self.note_host_crash(h, Crash::PowerLost, eph_inc);
             if restart_now {
                 sim::call("restart", json!({ "node": name }))?;
-                wait_host_healthy(&name, ip, 120)?;
-                self.model.on_host_restart(h);
-                self.refresh_host_identities(h);
+                self.await_restarted(h)?;
             } else {
                 self.down_hosts.insert(h);
             }
@@ -4013,16 +6037,10 @@ impl VmExecutor {
         if !self.is_host_down(h) {
             return Ok(Outcome::Skipped);
         }
-        let (name, ip) = {
-            let (n, ip) = self.host_info(h);
-            (n.to_owned(), ip)
-        };
+        let name = self.host_info(h).0.to_owned();
         sim::call("restart", json!({ "node": name }))?;
-        wait_host_healthy(&name, ip, 120)?;
         self.down_hosts.remove(&h);
-        self.model.on_host_restart(h);
-        self.refresh_host_identities(h);
-        Ok(Outcome::Done)
+        Ok(if self.await_restarted(h)? { Outcome::Done } else { Outcome::GaveUp })
     }
 
     fn op_pause_host(&mut self, host: u8, millis: u16) -> Result<Outcome> {
@@ -4188,6 +6206,9 @@ impl VmExecutor {
         sim::call("heal", json!({}))?;
         self.net_partitioned = false;
         self.op_bucket_fault(BucketFaultLevel::Healthy)?;
+        if self.disk_faults || self.nvme_latency {
+            let _ = self.op_disk_fault(false, false, false)?;
+        }
 
         // Resume and restart any host left paused or crashed (explicitly or by nemesis).
         for idx in 0..self.hosts.len() {
@@ -4196,6 +6217,7 @@ impl VmExecutor {
                 let (n, ip) = self.host_info(h);
                 (n.to_owned(), ip)
             };
+            // Best-effort resume in case the node was paused by an op or nemesis.
             let _ = sim::call("resume", json!({ "node": name }));
             let was_down = self.down_hosts.remove(&h);
             let quick_ok = !was_down
@@ -4204,12 +6226,37 @@ impl VmExecutor {
                     .and_then(|v| v.get("ok").and_then(Value::as_bool))
                     == Some(true);
             if !quick_ok {
+                // Best-effort restart if node was stopped/crashed.
                 let _ = sim::call("restart", json!({ "node": name }));
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
             }
-            self.refresh_host_identities(h);
+            if self.nemesis && !was_down && !self.marked.is_empty() {
+                let mut told = false;
+                for _ in 0..HEAL_ATTEMPTS {
+                    told = self.reconcile_host(h)?;
+                    if told {
+                        break;
+                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
+                }
+                ensure!(told, "host {h} tells neither its boot nor its disk, healed");
+            }
+            self.refresh_host_identities(h)?;
         }
+
+        self.healed = true;
+        // What a pinned reader was opened on must read back still. Nemesis may have restarted its
+        // host unseen, which ends the reader.
+        for lr in std::mem::take(&mut self.live_readers) {
+            let (host, cell) = (lr.meta.host, lr.meta.cell_id);
+            let served = self.verify_and_close_version_reader(lr, !self.nemesis)?;
+            ensure!(
+                served || self.nemesis,
+                "healed host {host} no longer serves a pinned reader of cell {cell}"
+            );
+        }
+        self.model.readers.clear();
 
         // Unconditionally drop all cached guest handles before final verification so even
         // zero-extent cells under nemesis must contact the live daemon via `OpenCell`.
@@ -4218,7 +6265,7 @@ impl VmExecutor {
             c.guest_open = false;
         }
 
-        // Verify all hosts are reachable and lift any governor pressure on every dirty host.
+        // Verify all hosts are reachable and lift any governor or disk placement limits.
         for (i, (name, ip)) in self.hosts.iter().enumerate() {
             let h = (i + 1) as u8;
             wait_host_healthy(name, *ip, 60)?;
@@ -4234,8 +6281,27 @@ impl VmExecutor {
                     "lifting governor limits on {name} failed (rc={rc:?}): {out}"
                 );
             }
+            if self.disk_gov_dirty_hosts.contains(&h) {
+                let target_disk = if self.jbod { "disk-1" } else { "disk-0" };
+                let resp = self.call_host(
+                    h,
+                    &json!({
+                        "op": "SetDiskGovernance",
+                        "disk_id": target_disk,
+                        "placement": "read_write",
+                    }),
+                )?;
+                ensure!(
+                    resp.get("ok").and_then(Value::as_bool) == Some(true),
+                    "lifting disk placement on {name} failed: {resp}"
+                );
+            }
         }
         self.governor_dirty_hosts.clear();
+        self.disk_gov_dirty_hosts.clear();
+
+        // Replay any remaining last handover plan late once healed if not yet replayed.
+        self.maybe_end_late_plan()?;
 
         // Settle any handovers whose `receive` / `abort` replies were lost under faults.
         // Require a definitive `abort` answer (`ok == true`) once healed so no unresolved move can
@@ -4266,6 +6332,82 @@ impl VmExecutor {
                 pending.cell_id,
                 pending.src
             );
+        }
+
+        // Settle any unanswered DeleteCell / ShredCell endings (`heal.rs::settle_ending`).
+        for idx in 0..self.model.cells.len() {
+            self.settle_ending_healed(idx)?;
+        }
+
+        // Decommission any lost host incarnations so lost ephemeral heads can be collected.
+        let pending_decom: Vec<u64> =
+            self.lost_incarnations.difference(&self.decommissioned_incarnations).copied().collect();
+        for inc in pending_decom {
+            self.decommission_healed(inc)?;
+        }
+
+        // Optional clean host evacuation (mirrors `heal.rs::evacuate` -> `final_host_evacuated`).
+        if self.evacuate_on_heal
+            && !self.model.cells.iter().any(|c| !c.deleted && (c.contested || c.is_moving()))
+        {
+            for h in 1..=self.host_count() {
+                let has_ephemeral =
+                    self.model.cells.iter().any(|c| !c.deleted && c.is_ephemeral() && c.owner == h);
+                let has_persistent = self
+                    .model
+                    .cells
+                    .iter()
+                    .any(|c| !c.deleted && !c.is_ephemeral() && c.owner == h);
+                // Its copy of a public base is to be checked as one, which goes with its disk.
+                let has_public = self
+                    .model
+                    .cells
+                    .iter()
+                    .any(|c| !c.deleted && c.owner == h && c.public() != Publicness::No);
+                if !has_ephemeral && !has_public && has_persistent {
+                    if self.op_drain_host(h, true, true)? == Outcome::Done {
+                        self.report.milestone("final_host_evacuated");
+                    }
+                    break;
+                }
+            }
+        }
+
+        self.settle_deletions_healed()?;
+
+        // Ephemeral cells: each lost with its host is gone for good, and each other is whole, and
+        // is whole once it moved again.
+        for idx in 0..self.model.cells.len() {
+            if !self.model.cells[idx].is_ephemeral() {
+                continue;
+            }
+            if self.model.cells[idx].lost && !self.moved_after_all(idx)? {
+                continue;
+            }
+            if self.model.cells[idx].deleted || self.model.cells[idx].maybe_deleted {
+                continue;
+            }
+            self.read_ephemeral_healed(idx)?;
+            if self.host_count() >= 2 {
+                let src = self.model.cells[idx].owner;
+                let mut last = Outcome::GaveUp;
+                for _ in 0..HEAL_ATTEMPTS {
+                    let dst = self.pick_other_host(src, src);
+                    let action = HandoverAction::CommitWithoutPreCopy;
+                    last = self.op_handover_cell(Some(idx), dst, action, false, Beside::WAIT)?;
+                    if last == Outcome::Done {
+                        break;
+                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
+                }
+                ensure!(
+                    last == Outcome::Done,
+                    "healed ephemeral cell {} can't leave host {src}: {last:?}",
+                    self.model.cells[idx].cell
+                );
+                self.read_ephemeral_healed(idx)?;
+            }
+            self.report.milestone("final_ephemeral_cell_verified");
         }
 
         let live = self.model.live_cell_indices();
@@ -4358,20 +6500,31 @@ impl VmExecutor {
                     );
                     sdk::always!(true, "public-base-writer-refused");
                     // Sync the public base copy before moving so ordered writes reach cold storage.
-                    let synced = self.op_sync_cell(Some(idx))?;
-                    ensure!(
-                        synced == Outcome::Done,
-                        "syncing public base cell {cid} on host {owner} before remote verification failed: {synced:?}"
-                    );
+                    self.sync_healed(idx)?;
                 }
                 let verify_host = self.pick_other_host(owner, owner);
                 let mut verified = false;
                 for attempt in 0..8 {
-                    if self.op_take_cell(Some(idx), verify_host, false)? == Outcome::Done
-                        && self.op_guest_read_verify(Some(idx))? == Outcome::Done
-                    {
-                        verified = true;
-                        break;
+                    if self.op_take_cell(Some(idx), verify_host, false)? == Outcome::Done {
+                        let read_out = self.op_guest_read_verify(Some(idx))?;
+                        if read_out == Outcome::Done {
+                            verified = true;
+                            break;
+                        }
+                        // Placed on a copy that is a public base, which no writer opens: its
+                        // manager drops that copy and has the cell made there again.
+                        let tok = self.model.alloc_token();
+                        if self.last_refusal.as_ref().is_some_and(is_eperm)
+                            && self.make_again(idx, verify_host, tok)?
+                        {
+                            self.model.cells[idx].taken(verify_host, tok, false);
+                            self.model.cells[idx].head_durable = true;
+                            self.report.milestone("final_public_copy_dropped");
+                            if self.op_guest_read_verify(Some(idx))? == Outcome::Done {
+                                verified = true;
+                                break;
+                            }
+                        }
                     }
                     if attempt + 1 < 8 {
                         std::thread::sleep(Duration::from_millis(50));
@@ -4387,18 +6540,35 @@ impl VmExecutor {
                 }
                 self.report.milestone("final_public_base");
                 self.report.milestone("final_cell_verified");
+                self.verify_versions_healed(idx)?;
                 continue;
             }
             if self.model.cells[idx].needs_reopen || self.model.cells[idx].contested {
                 let mut last = Outcome::GaveUp;
-                for attempt in 0..8 {
+                for _ in 0..HEAL_ATTEMPTS {
                     last = self.op_take_cell(Some(idx), owner, false)?;
-                    if last == Outcome::Done {
-                        break;
+                    match last {
+                        Outcome::Done => break,
+                        Outcome::WalHeldRefused => {
+                            if self.op_declare_wal_lost(Some(idx))? == Outcome::Done {
+                                self.report.milestone("final_wal_declared_lost");
+                                continue;
+                            }
+                        }
+                        // Refused for what passes, not for the hold of the dead backup that its head
+                        // names.
+                        Outcome::Refused(_)
+                            if self
+                                .last_refusal
+                                .as_ref()
+                                .is_some_and(|r| code_of(r) == "FailedPrecondition")
+                                && self.backup_is_dead(idx)? =>
+                        {
+                            self.report.milestone("final_take_refused_beside_dead_backup");
+                        }
+                        _ => {}
                     }
-                    if attempt + 1 < 8 {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    std::thread::sleep(HEAL_AGAIN_AFTER);
                 }
                 if last != Outcome::Done {
                     let cid = self.model.cells[idx].cell;
@@ -4410,11 +6580,29 @@ impl VmExecutor {
                     bail!("final recovery take failed for cell {cid}: {last:?}");
                 }
             }
+            if self.model.cells[idx].block_image {
+                // It has blocks for extents: it must open, and its versions hold its bytes.
+                self.open_block_image_healed(idx)?;
+                self.report.milestone("final_cell_verified");
+                self.verify_versions_healed(idx)?;
+                continue;
+            }
             let mut last_read = Outcome::GaveUp;
             for attempt in 0..8 {
                 last_read = self.op_guest_read_verify(Some(idx))?;
                 if last_read == Outcome::Done {
                     break;
+                }
+                if self.model.cells[idx].public() != Publicness::No
+                    && self.last_refusal.as_ref().is_some_and(is_eperm)
+                {
+                    let tok = self.model.alloc_token();
+                    if self.make_again(idx, owner, tok)? {
+                        self.model.cells[idx].taken(owner, tok, false);
+                        self.model.cells[idx].head_durable = true;
+                        self.report.milestone("final_public_copy_dropped");
+                        continue;
+                    }
                 }
                 if self.nemesis && self.model.cells[idx].head_durable {
                     // Under Falsim Nemesis, a host crash or disk replacement can happen outside
@@ -4436,6 +6624,7 @@ impl VmExecutor {
                 bail!("final recovery read failed for cell {cid}: {last_read:?}");
             }
             self.report.milestone("final_cell_verified");
+            self.verify_versions_healed(idx)?;
         }
 
         // Also validate any Peer WAL traces collected during this branch.
@@ -4452,9 +6641,19 @@ impl VmExecutor {
             }
         }
 
+        // Optional GC-quiet verification (`verify_gc_quiet` -> `gc_quiet_verified`).
+        if self.verify_gc_quiet {
+            self.verify_gc_quiet_healed()?;
+        }
+
         let (wal_covered, wal_total, _) = summarize_trace_coverage(&self.trace_coverage);
-        for op_name in &self.report.ops_done {
-            record_falsim_hit(&format!("model_op.{op_name}"));
+        for &tag in &self.report.ops_done {
+            record_falsim_hit(&format!("model_op.{tag}"));
+        }
+        for (name, &(eff, _)) in &self.report.op_stats {
+            if eff > 0 {
+                record_falsim_hit(&format!("model_op_eff.{name}"));
+            }
         }
         for ms in &self.report.milestones {
             record_falsim_hit(&format!("model_ms.{ms}"));
@@ -4487,6 +6686,513 @@ impl VmExecutor {
         );
         Ok(())
     }
+
+    fn settle_ending_healed(&mut self, idx: usize) -> Result<()> {
+        let Some(ending) = self.model.cells[idx].ending.take() else {
+            return Ok(());
+        };
+        if self.model.cells[idx].deleted {
+            if ending == Ending::Shred {
+                self.forget_shredded_readers(self.model.cells[idx].cell);
+            }
+            if !self.model.cells[idx].lost {
+                self.report.milestone("final_ending_landed");
+            }
+            return Ok(());
+        }
+        let cell_id = self.model.cells[idx].cell;
+        let tenant = self.model.cells[idx].tenant;
+        let owner = self.model.cells[idx].owner;
+        self.close_open_guest_for_cell(cell_id);
+        let (_, ip) = self.host_info(owner);
+        let id_str = cell_b32(tenant, cell_id);
+        for _ in 0..HEAL_ATTEMPTS {
+            match ending {
+                Ending::Delete => {
+                    let Ok(resp) = self.call_host(
+                        owner,
+                        &json!({
+                            "op": "DeleteCell",
+                            "tenant": tenant,
+                            "cell": cell_id,
+                            "close_first": true,
+                            "drop_only": false,
+                        }),
+                    ) else {
+                        // Unanswered again: asked anew.
+                        std::thread::sleep(HEAL_AGAIN_AFTER);
+                        continue;
+                    };
+                    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                        self.model.cells[idx].deleted = true;
+                        self.report.milestone("final_deletion_settled");
+                        return Ok(());
+                    }
+                    if is_not_found(&resp) {
+                        self.report.milestone("final_ending_over");
+                        return Ok(());
+                    }
+                    if self.model.cells[idx].contested && is_fenced_reply(&resp) {
+                        self.report.milestone("final_ending_fenced");
+                        return Ok(());
+                    }
+                }
+                Ending::Shred => {
+                    let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl shred-cell {id_str}");
+                    match chaos_agent_exec(ip, 5000, &cmd)? {
+                        (Some(0), _) => {
+                            let c = &mut self.model.cells[idx];
+                            c.deleted = true;
+                            c.shredded = true;
+                            c.shredded_by = Some(owner);
+                            for other in &mut self.model.cells {
+                                other.forget_extents_of(cell_id);
+                            }
+                            self.forget_shredded_readers(cell_id);
+                            self.report.milestone("final_shredding_settled");
+                            return Ok(());
+                        }
+                        (Some(_), out)
+                            if out.to_ascii_lowercase().contains("not found")
+                                || out.to_ascii_lowercase().contains("no such") =>
+                        {
+                            self.model.cells[idx].shred_unsure = true;
+                            self.report.milestone("final_ending_over");
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("{ending:?} of cell {cell_id} answers not, healed");
+    }
+
+    /// The cells, as TENANT/CELL, that the bucket has a live head of.
+    fn live_heads(&self) -> Result<BTreeSet<String>> {
+        let mut last = String::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            let (rc, out) =
+                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--cells"], &[])?;
+            if rc == 0 {
+                let first = |line: &str| line.split_whitespace().next().map(str::to_owned);
+                return Ok(out.lines().filter_map(first).collect());
+            }
+            last = out;
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("the live cells of a healed bucket can't be listed: {last}");
+    }
+
+    /// Learns from the bucket what became of each cell whose deletion gave no sure answer, so that
+    /// one that survived is read as any other. One told deleted must be gone.
+    fn settle_deletions_healed(&mut self) -> Result<()> {
+        let live = self.live_heads()?;
+        for cell in &mut self.model.cells {
+            // What a shredding leaves of a cell reads no more, its head there or not.
+            if cell.shredded || cell.shred_unsure || cell.lost {
+                continue;
+            }
+            let lives = live.contains(&cell_b32(cell.tenant, cell.cell));
+            if cell.deleted || self.told_deleted.contains(&cell.cell) {
+                sdk::always!(
+                    !lives,
+                    "deleted-cell-lives",
+                    "cell {} was told deleted, and its head lives",
+                    cell.cell
+                );
+                ensure!(!lives, "cell {} was told deleted, and its head lives", cell.cell);
+                cell.deleted = true;
+            } else if cell.maybe_deleted && lives {
+                cell.maybe_deleted = false;
+                // Its host may have closed it before it refused.
+                cell.contested |= !cell.is_ephemeral();
+                self.report.milestone("final_cell_outlived_its_deletion");
+            } else if cell.maybe_deleted {
+                cell.deleted = true;
+                self.report.milestone("final_cell_maybe_deleted");
+            }
+        }
+        Ok(())
+    }
+
+    /// Decommissions a host lost for good, which a healed bucket must allow.
+    fn decommission_healed(&mut self, incarnation: u64) -> Result<()> {
+        let req = json!({ "op": "DecommissionHost", "incarnation": incarnation, "none_ok": true });
+        let mut last = None;
+        for _ in 0..HEAL_ATTEMPTS {
+            match self.call_host(1, &req) {
+                Ok(resp) if is_ok(&resp) => {
+                    self.decommissioned_incarnations.insert(incarnation);
+                    return Ok(());
+                }
+                Ok(resp) => last = Some(resp.to_string()),
+                Err(err) => last = Some(err.to_string()),
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("incarnation {incarnation:x} is decommissioned not, healed: {last:?}");
+    }
+
+    /// Whether cell `idx`, taken for lost with its host, moved after all. Its host decommissioned,
+    /// the collector ends its head unless it moved before. The bucket says which: a host that kept
+    /// its disk may have the copy of a boot that ended, and refuses it.
+    fn moved_after_all(&mut self, idx: usize) -> Result<bool> {
+        let (tenant, cell) = (self.model.cells[idx].tenant, self.model.cells[idx].cell);
+        let open = json!({ "op": "OpenCell", "tenant": tenant, "cell": cell, "keep_open": false });
+        let id = cell_b32(tenant, cell);
+        let mut said = Vec::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            said.clear();
+            for host in 1..=self.host_count() {
+                match self.call_host(host, &open) {
+                    Ok(resp) if is_ok(&resp) => {
+                        let incarnation = self.host_incarnations.get(&host).copied().unwrap_or(0);
+                        self.model.cells[idx].moved_from_a_lost_disk();
+                        self.model.cells[idx].ephemeral_handed_over(host, incarnation);
+                        self.report.milestone("final_moved_from_a_lost_disk");
+                        return Ok(true);
+                    }
+                    Ok(resp) => said.push(resp.to_string()),
+                    // Asked again with the others.
+                    Err(err) => said.push(err.to_string()),
+                }
+            }
+            let (swept, out) =
+                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--lease", "2"], &[])?;
+            let live = self.live_heads()?;
+            if swept == 0 && !live.contains(&id) {
+                self.report.milestone("final_ephemeral_lost");
+                return Ok(false);
+            }
+            said.push(format!("collector rc={swept}: {out}; live cells: {live:?}"));
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("ephemeral cell {id}, its host decommissioned, has a head still: {said:?}");
+    }
+
+    /// Opens and reads an ephemeral cell whole, which must succeed.
+    fn read_ephemeral_healed(&mut self, idx: usize) -> Result<()> {
+        for _ in 0..HEAL_ATTEMPTS {
+            if self.op_guest_read_verify(Some(idx))? == Outcome::Done {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!(
+            "ephemeral cell {} opens not, healed: {:?}",
+            self.model.cells[idx].cell,
+            self.last_refusal
+        );
+    }
+
+    /// Whether the Peer WAL that cell `idx`'s head names is one that no running host keeps.
+    fn backup_is_dead(&mut self, idx: usize) -> Result<bool> {
+        if !self.model.cells[idx].is_wal() {
+            return Ok(false);
+        }
+        self.refresh_all_peer_wal_attachments()?;
+        let attached = self.wal_attach_cells.get(&self.model.cells[idx].cell);
+        Ok(attached.is_some_and(|(_, inc)| self.lost_wal_incarnations.contains(inc)))
+    }
+
+    /// The uploaded versions of cell `idx` that its owner lists, which what became of the cell must
+    /// explain.
+    fn versions_named_healed(&mut self, idx: usize) -> Result<Vec<u64>> {
+        let cell = self.model.cells[idx].clone();
+        let (_, ip) = self.host_info(cell.owner);
+        let id_str = cell_b32(cell.tenant, cell.cell);
+        let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl versions {id_str}");
+        let mut last = String::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            match chaos_agent_exec(ip, 4000, &cmd) {
+                Ok((Some(0), out)) => {
+                    let mut named = Vec::new();
+                    for line in out.lines() {
+                        let mut parts = line.split_whitespace();
+                        if let (Some(id), Some("uploaded")) = (parts.next(), parts.next()) {
+                            named.push(
+                                u64::from_str_radix(id, 16)
+                                    .with_context(|| format!("version ID in {line:?}"))?,
+                            );
+                        }
+                    }
+                    if let Some(why) = cell.versions_unexplained(&named) {
+                        sdk::always!(
+                            false,
+                            "final-versions-unexplained",
+                            "cell {:x}, healed: {why} (named={named:?})",
+                            cell.cell
+                        );
+                        bail!("cell {:x}, healed: {why} (named={named:?})", cell.cell);
+                    }
+                    return Ok(named);
+                }
+                Ok((rc, out)) => last = format!("rc={rc:?}: {out}"),
+                Err(err) => last = err.to_string(),
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("versions of cell {:x} can't be listed, healed: {last}", cell.cell);
+    }
+
+    /// Reads every version of cell `idx` that its manager was told of and its head names, on every
+    /// host.
+    fn verify_versions_healed(&mut self, idx: usize) -> Result<()> {
+        let cell = self.model.cells[idx].clone();
+        if cell.deleted
+            || cell.maybe_deleted
+            || cell.kind == SimCellKind::Memory
+            || cell.is_ephemeral()
+            || cell.versions.is_empty()
+        {
+            return Ok(());
+        }
+        let named = self.versions_named_healed(idx)?;
+        let told = |id: &u64| cell.versions.iter().any(|v| v.id == *id);
+        let pruned = |v: &VersionSnapshot| {
+            v.maybe_pruned.is_some() && !v.maybe_dropped && !named.contains(&v.id)
+        };
+        if cell.late_keeps.contains_key(&cell.owner)
+            && cell.versions.iter().any(pruned)
+            && !named.iter().all(told)
+        {
+            self.report.milestone("told_version_dropped_late");
+        }
+        if cell.block_image {
+            for ver in cell.versions.iter().filter(|v| named.contains(&v.id)) {
+                for host in 1..=self.host_count() {
+                    self.verify_block_version_healed(idx, ver.id, host)?;
+                }
+            }
+            return Ok(());
+        }
+        for ver in cell.versions.iter().filter(|v| named.contains(&v.id)) {
+            for host in 1..=self.host_count() {
+                self.verify_version_healed(idx, ver, host)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Has all that cell `idx` holds uploaded, trying a while, as a healed host must.
+    fn sync_healed(&mut self, idx: usize) -> Result<()> {
+        let mut last = Outcome::GaveUp;
+        for _ in 0..HEAL_ATTEMPTS {
+            last = self.op_sync_cell(Some(idx))?;
+            // Skipped: its host has nothing of it to upload.
+            if matches!(last, Outcome::Done | Outcome::Skipped) {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("cell {} syncs not, healed: {last:?}", self.model.cells[idx].cell);
+    }
+
+    fn open_block_image_healed(&mut self, idx: usize) -> Result<()> {
+        for _ in 0..HEAL_ATTEMPTS {
+            if self.ensure_open_on_cell(idx, false)?.is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!(
+            "block image cell {} opens not, healed: {:?}",
+            self.model.cells[idx].cell,
+            self.last_refusal
+        );
+    }
+
+    /// Reads the block image that version `ver` is of on `host`, by `ReadVersion`.
+    fn verify_block_version_healed(&mut self, idx: usize, ver: u64, host: u8) -> Result<()> {
+        let (tenant, cell) = (self.model.cells[idx].tenant, self.model.cells[idx].cell);
+        let (capacity, bytes) = self
+            .model
+            .block_versions
+            .get(&(cell, ver))
+            .cloned()
+            .with_context(|| format!("version {ver:x} of cell {cell} is of no known image"))?;
+        let req = json!({
+            "op": "ReadVersion",
+            "tenant": tenant,
+            "cell": cell,
+            "version": ver,
+            "offset": 0,
+            "len": bytes.len(),
+        });
+        let mut last = None;
+        for _ in 0..HEAL_ATTEMPTS {
+            match self.call_host(host, &req) {
+                Ok(resp) if is_ok(&resp) => {
+                    let got =
+                        decode_hex(resp.get("data_hex").and_then(Value::as_str).unwrap_or(""))?;
+                    let same = got == bytes
+                        && resp.get("capacity").and_then(Value::as_u64) == Some(capacity);
+                    sdk::always!(
+                        same,
+                        "read-version-data-mismatch",
+                        "version {ver:x} of cell {cell} reads back otherwise on host {host}, healed"
+                    );
+                    ensure!(same, "version {ver:x} of cell {cell} differs on host {host}, healed");
+                    self.report.milestone("final_version_verified");
+                    return Ok(());
+                }
+                Ok(resp) => last = Some(resp.to_string()),
+                Err(err) => last = Some(err.to_string()),
+            }
+            if !self.versions_named_healed(idx)?.contains(&ver) {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("version {ver:x} of cell {cell} reads not on host {host}, healed: {last:?}");
+    }
+
+    fn verify_version_healed(&mut self, idx: usize, ver: &VersionSnapshot, host: u8) -> Result<()> {
+        let mut last = None;
+        for _ in 0..HEAL_ATTEMPTS {
+            match self.open_version_reader_on(host, idx, ver)? {
+                Ok(reader) => {
+                    if self.verify_and_close_version_reader(reader, true)? {
+                        self.report.milestone("final_version_verified");
+                        return Ok(());
+                    }
+                }
+                Err(refused) => last = refused,
+            }
+            // A drop that gave no answer may land only now.
+            if !self.versions_named_healed(idx)?.contains(&ver.id) {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!(
+            "version {:x} of cell {} opens not on host {host}, healed: {last:?}",
+            ver.id,
+            self.model.cells[idx].cell
+        );
+    }
+
+    fn verify_gc_quiet_healed(&mut self) -> Result<()> {
+        // Drop left copies on non-owning hosts for all persistent cells.
+        for idx in 0..self.model.cells.len() {
+            if self.model.cells[idx].is_ephemeral() {
+                continue;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let owner = self.model.cells[idx].owner;
+            let deleted = self.model.cells[idx].deleted;
+            for h in 1..=self.host_count() {
+                if !deleted && h == owner {
+                    continue;
+                }
+                let mut last = None;
+                for _ in 0..HEAL_ATTEMPTS {
+                    last = self.drop_copy(idx, h).err();
+                    match &last {
+                        None => {
+                            self.report.milestone("final_left_copy_dropped");
+                            break;
+                        }
+                        Some(Some(refused)) if is_not_found(refused) => {
+                            last = None;
+                            break;
+                        }
+                        Some(_) => std::thread::sleep(HEAL_AGAIN_AFTER),
+                    }
+                }
+                ensure!(
+                    last.is_none(),
+                    "host {h} drops not the copy of cell {cell_id} left there, healed: {last:?}"
+                );
+            }
+        }
+        // Sync all surviving persistent cells before running quiet GC passes.
+        let live = self.model.live_cell_indices();
+        for idx in &live {
+            let c = &self.model.cells[*idx];
+            if !c.deleted && !c.shredded && !c.maybe_deleted && !c.is_ephemeral() {
+                self.sync_healed(*idx)?;
+            }
+        }
+        // No writer is left as it sweeps, but on a host with an ephemeral cell, which has nothing
+        // but there. Each comes back without its disk, so that what is read after comes from the
+        // bucket and from no cache.
+        let mut stopped = Vec::new();
+        for host in 1..=self.host_count() {
+            let keeps = |c: &CellModel<u64>| !c.deleted && c.is_ephemeral() && c.owner == host;
+            if self.model.cells.iter().any(keeps) {
+                continue;
+            }
+            let drained = self.op_drain_host(host, false, true)?;
+            ensure!(drained == Outcome::Done, "host {host} drains not, healed: {drained:?}");
+            stopped.push(host);
+        }
+        // Until two sweeps in a row read every cell and find nothing to take: one that left a cell
+        // aside, held by another pass or changed meanwhile, says nothing of it.
+        let mut quiet = 0;
+        let mut said = String::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            let (rc, out) =
+                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--lease", "2"], &[])?;
+            ensure!(rc == 0, "a healed collector sweep failed (rc={rc}): {out}");
+            // Its line for all cells, not one cell's.
+            let total = out
+                .lines()
+                .find(|line| line.contains(" held by other passes"))
+                .with_context(|| format!("a collector sweep without its totals: {out}"))?;
+            let idle = total.contains("deleted 0 (") && total.contains("retired 0 references");
+            let whole = [
+                " 0 held by other passes",
+                " 0 swept by them since",
+                " 0 changing as read",
+                " 0 of formats",
+                " 0 failed",
+            ];
+            let whole = whole.iter().all(|none| total.contains(none));
+            quiet = if idle && whole { quiet + 1 } else { 0 };
+            said = out;
+            if quiet == 2 {
+                break;
+            }
+            if !whole {
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+            }
+        }
+        ensure!(quiet == 2, "the collector never finds the bucket clean: {said}");
+        for host in stopped {
+            let started = self.op_restart_host(host)?;
+            ensure!(started == Outcome::Done, "host {host} starts not, healed: {started:?}");
+        }
+        for idx in live {
+            let c = &self.model.cells[idx];
+            if c.deleted || c.shredded || c.maybe_deleted || c.is_ephemeral() {
+                continue;
+            }
+            let (owner, retake) = (c.owner, c.needs_reopen || c.contested);
+            let read = !c.block_image && c.public() == Publicness::No;
+            let mut done = false;
+            for _ in 0..HEAL_ATTEMPTS {
+                done = !(retake && self.model.cells[idx].needs_reopen)
+                    || self.op_take_cell(Some(idx), owner, false)? == Outcome::Done;
+                done = done && (!read || self.op_guest_read_verify(Some(idx))? == Outcome::Done);
+                if done {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+            }
+            ensure!(
+                done,
+                "cell {} reads not once the collector is done: {:?}",
+                self.model.cells[idx].cell,
+                self.last_refusal
+            );
+            self.verify_versions_healed(idx)?;
+        }
+        self.report.milestone("gc_quiet_verified");
+        Ok(())
+    }
 }
 
 fn setup_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
@@ -4499,6 +7205,10 @@ fn setup_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
     let hosts = parse_hosts()?;
     for (name, ip) in &hosts {
         wait_host_healthy(name, *ip, 120)?;
+    }
+    let exec = VmExecutor::new(hosts.clone(), false, false);
+    for host in 1..=exec.host_count() {
+        exec.send_zones(host)?;
     }
     Ok(hosts)
 }
@@ -4624,6 +7334,7 @@ fn run_corpus_ops_workload() -> Result<()> {
     }
 
     let ops = explore_ops(&seeds)?;
+    exec.mark_disks()?;
     for op in ops {
         exec.execute_op(op)?;
     }
@@ -5190,53 +7901,374 @@ fn run_profiles_and_corpus_workload() -> Result<()> {
     let hosts = setup_hosts()?;
     let mut exec = VmExecutor::new(hosts, false, true).with_trace_collector(collector, false);
 
-    // Build structured seed pool spanning:
-    // - SeedProfile::{PeerWal, Bases, Ephemeral, Swarm}
-    // - decoded corpus::all_seeds()
-    // - decoded corpus::rare_seeds()
-    // - decoded corpus::aimed_seeds()
-    // - decoded corpus::sought()
+    // Build structured seed pool spanning all seeded profiles plus every corpus family.
     let mut seeds: Vec<Vec<Op>> = Vec::new();
     for profile in
         [SeedProfile::PeerWal, SeedProfile::Bases, SeedProfile::Ephemeral, SeedProfile::Swarm]
     {
         let sched = profile.generate(1);
-        let ops: Vec<Op> = sched.ops.into_iter().take(20).collect();
+        let ops: Vec<Op> = sched.ops.into_iter().take(28).collect();
         if !ops.is_empty() {
             seeds.push(ops);
         }
     }
-    for raw in corpus::all_seeds().into_iter().take(4) {
-        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(20).collect();
+    for raw in corpus::peer_wal_seeds().into_iter().take(4) {
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(28).collect();
         if !ops.is_empty() {
             seeds.push(ops);
         }
     }
-    for raw in corpus::rare_seeds().into_iter().take(2) {
-        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(20).collect();
+    for raw in corpus::ephemeral_and_handover_seeds().into_iter().take(4) {
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(28).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+    for raw in corpus::gc_forks_and_cleanup_seeds().into_iter().take(3) {
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(28).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+    for raw in corpus::core_and_config_seeds().into_iter().take(3) {
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(28).collect();
         if !ops.is_empty() {
             seeds.push(ops);
         }
     }
     for aimed in corpus::aimed_seeds().into_iter().take(2) {
-        let ops: Vec<Op> = tape::decode_schedule(&aimed.tape).ops.into_iter().take(20).collect();
+        let ops: Vec<Op> = tape::decode_schedule(&aimed.tape).ops.into_iter().take(28).collect();
         if !ops.is_empty() {
             seeds.push(ops);
         }
     }
     for sought in corpus::sought().into_iter().take(2) {
         let raw = (sought.schedule)(1);
-        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(20).collect();
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(28).collect();
         if !ops.is_empty() {
             seeds.push(ops);
         }
     }
 
     let ops = explore_ops(&seeds)?;
+    exec.mark_disks()?;
     for op in ops {
         exec.execute_op(op)?;
     }
     exec.heal_and_verify_all()
+}
+
+/// Says why a workload failed in the run's report, which has only the exit code of one that returns
+/// an error.
+fn reported(run: Result<()>) -> Result<()> {
+    if let Err(err) = &run {
+        sdk::always!(false, "model-workload-failed", "{err:#}");
+    }
+    run
+}
+
+/// Runs all 15 `corpus::aimed_seeds()` (14 left-log witnesses + 1 Peer WAL
+/// declared-lost witness) on real VMs and recording exact per-record aim satisfaction.
+fn run_aimed_corpus_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+
+    let aimed_list = corpus::aimed_seeds();
+    let seeds: Vec<Vec<Op>> =
+        aimed_list.iter().map(|a| tape::decode_schedule(&a.tape).ops).collect();
+
+    let ops = explore_ops(&seeds)?;
+    let matched_idx = seeds.iter().position(|s| s == &ops);
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()?;
+
+    if let Some(i) = matched_idx {
+        let aimed = &aimed_list[i];
+        let met = aimed.reaches.iter().all(|m| exec.report.milestones.contains(m));
+        let missing: Vec<&str> =
+            aimed.reaches.iter().copied().filter(|m| !exec.report.milestones.contains(m)).collect();
+        if met {
+            record_falsim_hit(&format!("aimed_witness.{i}"));
+        }
+        eprintln!(
+            "sim-parity[aimed-{i}]: met={met} required={:?} missing={missing:?}",
+            aimed.reaches
+        );
+        sdk::sometimes!(met, "aimed-corpus-witness");
+    }
+    Ok(())
+}
+
+/// Versions, readers pinned on them, forks, public bases, shredding and the collector, which at the
+/// end must come to find nothing more to take.
+fn run_versions_readers_gc_workload() -> Result<()> {
+    let hosts = setup_hosts()?;
+    let mut exec =
+        VmExecutor::new(hosts, false, false).with_verify_gc_quiet(true).with_evacuate_on_heal(true);
+    let mut seeds: Vec<Vec<Op>> = corpus::gc_forks_and_cleanup_seeds()
+        .iter()
+        .map(|raw| tape::decode_schedule(raw).ops)
+        .collect();
+    let positions = push_sought(&mut seeds, &[8]);
+    let ops = explore_ops(&seeds)?;
+    let sought = positions.iter().find(|(pos, _)| seeds[*pos] == ops).map(|&(_, si)| si);
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()?;
+    witness_sought(&exec, sought);
+    Ok(())
+}
+
+/// What operators and managers do to hosts: peers, disks, limits, pauses, rivals, stale managers and
+/// faults, and a bucket ratcheted under a cell in use.
+fn run_core_and_config_workload() -> Result<()> {
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false);
+    let mut seeds: Vec<Vec<Op>> =
+        corpus::core_and_config_seeds().iter().map(|raw| tape::decode_schedule(raw).ops).collect();
+    seeds.push(vec![
+        create_disk(SimFsync::Ordered, false),
+        write_4k(0, SimCommit::Uploaded, 2, 41),
+        Op::RatchetBucket,
+        write_4k(0, SimCommit::Uploaded, 1, 44),
+        Op::DiskGovernance { host: 1, action: DiskGovAction::CapAndClear },
+        Op::GovernorPressure { host: 1, action: PressureAction::TightDisk { mib: 40 } },
+        Op::GovernorPressure { host: 1, action: PressureAction::LiftAll },
+        Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },
+        Op::StaleManagerAsk { cell_idx: 0, host: 1, ask: StaleAsk::TakeBackOldToken, pause: false },
+        Op::StaleManagerAsk { cell_idx: 0, host: 1, ask: StaleAsk::Sync, pause: true },
+        Op::StaleManagerAsk { cell_idx: 0, host: 1, ask: StaleAsk::Delete, pause: false },
+        Op::GuestReadVerify { cell_idx: 0 },
+    ]);
+    for op in explore_ops(&seeds)? {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()
+}
+
+/// The schedule that `wsi_PW4RiUM-er1HHoKP` was found by.
+fn run_stat_after_restart_workload() -> Result<()> {
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false);
+    exec.stat_at_once = true;
+    let first = corpus::core_and_config_seeds().into_iter().next().context("no such schedule")?;
+    for op in explore_ops(&[tape::decode_schedule(&first).ops])? {
+        exec.execute_op(op)?;
+    }
+    // Or it passed without asking: its one schedule restarts a daemon and has to get that far.
+    let asked = exec.report.milestones.contains("reopened_after_restart");
+    sdk::always!(asked, "stat-after-restart-not-asked", "no StatCell was asked after a restart");
+    ensure!(asked, "no StatCell was asked after a restart");
+    exec.heal_and_verify_all()
+}
+
+/// Peer WALs whose writer, backup or both are lost.
+fn run_peer_wal_corpus_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    // A search runs its schedules in order, one a branch: those for what none else reaches first.
+    let mut seeds: Vec<Vec<Op>> = Vec::new();
+    // As `peer_wal_gone_seeds` has it, but with the bucket back only once both hosts are lost, so
+    // that the last commits are surely nowhere but in the Peer WAL.
+    let lose = |host| Op::CrashHost { host, lose_disk: true, restart_now: false };
+    let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
+    seeds.push(vec![
+        create_disk(SimFsync::Wal, false),
+        Op::GuestOpen { cell_idx: 0 },
+        write_4k(0, SimCommit::Uploaded, 1, 0x41),
+        write_4k(0, SimCommit::Ordered, 1, 0x42),
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        write_4k(0, SimCommit::Ordered, 1, 0x43),
+        lose(1),
+        lose(2),
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        take(3),
+        Op::DeclareWalLost { cell_idx: 0 },
+        Op::RestartHost { host: 1 },
+        take(3),
+        Op::GuestReadVerify { cell_idx: 0 },
+        Op::SyncCell { cell_idx: 0 },
+    ]);
+    let positions = push_sought(&mut seeds, &[7]);
+    seeds.extend(corpus::peer_wal_seeds().iter().map(|raw| tape::decode_schedule(raw).ops));
+    let ops = explore_ops(&seeds)?;
+    let sought = positions.iter().find(|(pos, _)| seeds[*pos] == ops).map(|&(_, si)| si);
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()?;
+    witness_sought(&exec, sought);
+    Ok(())
+}
+
+fn create_disk(fsync: SimFsync, ephemeral: bool) -> Op {
+    Op::CreateCell {
+        host: 1,
+        tenant: 0,
+        kind: SimCellKind::Disk,
+        fsync,
+        ephemeral,
+        large_cap: false,
+        short_upload_interval: false,
+    }
+}
+
+fn write_4k(cell_idx: u8, commit: SimCommit, burst_len: u8, salt: u8) -> Op {
+    Op::GuestWriteCommit { cell_idx, commit, size: WriteSize::Block4K, burst_len, salt }
+}
+
+/// Adds the first schedule of each of these `corpus::sought()` families: where each is.
+fn push_sought(seeds: &mut Vec<Vec<Op>>, families: &[usize]) -> Vec<(usize, usize)> {
+    let sought = corpus::sought();
+    families
+        .iter()
+        .map(|&family| {
+            seeds.push(tape::decode_schedule(&(sought[family].schedule)(1)).ops);
+            (seeds.len() - 1, family)
+        })
+        .collect()
+}
+
+/// Notes whether a run of the unchanged first schedule of `family` reached all that it is for.
+fn witness_sought(exec: &VmExecutor, family: Option<usize>) {
+    let Some(family) = family else { return };
+    let reaches = corpus::sought()[family].reaches;
+    let met = reaches.iter().all(|m| exec.report.milestones.contains(m));
+    if met {
+        record_falsim_hit(&format!("sought_witness.{family}"));
+    }
+    eprintln!("sim-parity[sought-{family}]: met={met} required={reaches:?}");
+    sdk::sometimes!(met, "sought-corpus-witness");
+}
+
+/// The corpus's schedules of ephemeral cells and hand-overs. Apart from
+/// [`run_handover_and_sought_workload`]'s and in two halves, as one search takes no more than 64 KiB
+/// of schedules.
+fn run_handover_corpus_workload(half: usize) -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    let corpus = corpus::ephemeral_and_handover_seeds();
+    let seeds: Vec<Vec<Op>> = corpus
+        .chunks(corpus.len().div_ceil(2))
+        .nth(half)
+        .context("the corpus has two halves")?
+        .iter()
+        .map(|raw| tape::decode_schedule(raw).ops)
+        .collect();
+    for op in explore_ops(&seeds)? {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()
+}
+
+/// Hand-overs: each action, several cells at once, and all that a VM can have happen beside one.
+fn run_handover_and_sought_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+
+    let mut seeds: Vec<Vec<Op>> = Vec::new();
+    // Targeted disturbed-handover schedules covering every real-VM `During::*` variant +
+    // `with_others: true` (`cells_moved_together`).
+    let make_disturbed = |during: During, ephemeral: bool, with_others: bool| -> Vec<Op> {
+        let commit = if ephemeral { SimCommit::Ordered } else { SimCommit::Uploaded };
+        vec![
+            create_disk(SimFsync::Ordered, ephemeral),
+            create_disk(SimFsync::Ordered, ephemeral),
+            write_4k(0, commit, 1, 90),
+            write_4k(1, commit, 1, 91),
+            Op::HandoverCell {
+                cell_idx: 0,
+                target_host: 2,
+                action: HandoverAction::CommitWithoutPreCopy,
+                with_others,
+                beside: Beside { after: 1, during },
+            },
+            Op::NetworkFault { kind: NetFaultKind::Heal },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ]
+    };
+    for (during, ephemeral, with_others) in [
+        (During::Nothing, true, true),
+        (During::CrashSource, false, true),
+        (During::CrashTarget, false, false),
+        (During::LoseSource, false, false),
+        (During::LoseTarget, true, false),
+        (During::StopSource, false, false),
+        (During::StopTarget, false, false),
+        (During::CutPeers, false, false),
+        (During::Abort, false, false),
+        (During::Again, false, false),
+        (During::OpenOnSource, false, false),
+        (During::OpenOnTarget, false, false),
+        (During::DeleteOnSource, true, false),
+        (During::TakeOnTarget, false, false),
+        (During::DecommissionTarget, true, false),
+    ] {
+        seeds.push(make_disturbed(during, ephemeral, with_others));
+    }
+
+    // Persistent handover (PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy)
+    // plus unopened cell host drain (`unopened_cell_host_drained`, `host_drained_disk_lost`).
+    seeds.push(vec![
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestOpen { cell_idx: 0 },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Ordered,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 71,
+        },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 2,
+            action: HandoverAction::PreCopyAndCancel,
+            with_others: false,
+            beside: Beside::WAIT,
+        },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 2,
+            action: HandoverAction::StartAndAbort,
+            with_others: false,
+            beside: Beside::WAIT,
+        },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 2,
+            action: HandoverAction::PreCopyAndCommit,
+            with_others: false,
+            beside: Beside::WAIT,
+        },
+        Op::DrainHost { host: 2, restart_after: true, lose_disk: true },
+        Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
+        Op::GuestReadVerify { cell_idx: 0 },
+    ]);
+
+    let positions = push_sought(&mut seeds, &[6]);
+    let ops = explore_ops(&seeds)?;
+    let sought = positions.iter().find(|(pos, _)| seeds[*pos] == ops).map(|&(_, si)| si);
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()?;
+    witness_sought(&exec, sought);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5328,7 +8360,7 @@ fn fencing_probe_ordering() -> Result<()> {
         .suite()
 )]
 fn model_corpus_ops() -> Result<()> {
-    run_corpus_ops_workload()
+    reported(run_corpus_ops_workload())
 }
 
 #[falsim_test::test(
@@ -5341,5 +8373,116 @@ fn model_corpus_ops() -> Result<()> {
         .suite()
 )]
 fn model_profiles_and_corpus() -> Result<()> {
-    run_profiles_and_corpus_workload()
+    reported(run_profiles_and_corpus_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_aimed_corpus")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .alternating_zones()
+        .default_branches(16)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_aimed_corpus() -> Result<()> {
+    reported(run_aimed_corpus_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_versions_readers_gc")
+        .hosts(3)
+        .no_buggify()
+        .default_branches(20)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_versions_readers_gc() -> Result<()> {
+    reported(run_versions_readers_gc_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_core_and_config")
+        .hosts(3)
+        .jbod()
+        .storage_14()
+        .no_buggify()
+        .default_branches(16)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_core_and_config() -> Result<()> {
+    reported(run_core_and_config_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_peer_wal_corpus")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .alternating_zones()
+        .default_branches(48)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_peer_wal_corpus() -> Result<()> {
+    reported(run_peer_wal_corpus_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_handover_and_sought")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .alternating_zones()
+        .default_branches(32)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_handover_and_sought() -> Result<()> {
+    reported(run_handover_and_sought_workload())
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_handover_corpus_first")
+        .hosts(3)
+        .peer_wal_trace()
+        .alternating_zones()
+        .no_buggify()
+        .default_branches(29)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_handover_corpus_first() -> Result<()> {
+    reported(run_handover_corpus_workload(0))
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_handover_corpus_second")
+        .hosts(3)
+        .peer_wal_trace()
+        .alternating_zones()
+        .no_buggify()
+        .default_branches(29)
+        .virtual_ms(120_000)
+        .suite()
+)]
+fn model_handover_corpus_second() -> Result<()> {
+    reported(run_handover_corpus_workload(1))
+}
+
+#[falsim_test::test(
+    ModelCluster::new("stat_after_restart_needs_fix")
+        .hosts(3)
+        .jbod()
+        .storage_14()
+        .no_buggify()
+        .default_branches(1)
+        .virtual_ms(120_000)
+        .suite()
+)]
+#[ignore = "expected to fail until wsi_PW4RiUM-er1HHoKP is fixed: StatCell waits for its own hold"]
+fn stat_after_restart_needs_fix() -> Result<()> {
+    run_stat_after_restart_workload()
 }

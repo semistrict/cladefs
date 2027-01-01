@@ -114,6 +114,26 @@ impl SimBucket {
         self.inner.lock().unwrap().queue.len()
     }
 
+    /// Puts an object at once, past the requests that wait.
+    #[cfg(test)]
+    pub(crate) fn put_now(
+        &self,
+        key: &str,
+        bytes: bytes::Bytes,
+        mode: PutMode,
+    ) -> Result<Version, Error> {
+        match self.inner.lock().unwrap().apply(Op::Put(key.to_owned(), bytes.into(), mode))? {
+            Reply::Version(version) => Ok(version),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Deletes an object at once, past the requests that wait.
+    #[cfg(test)]
+    pub(crate) fn delete_now(&self, key: &str) -> Result<(), Error> {
+        self.inner.lock().unwrap().apply(Op::Delete(key.to_owned())).map(drop)
+    }
+
     /// Holds the creates of segments of `cell` by its writers of epoch `epoch` and before, those
     /// waiting and those to come, each until a delete of an object at its key takes effect,
     /// when it waits again: a writer taken over, whose creates are in flight while the next one's

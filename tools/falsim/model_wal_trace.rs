@@ -19,7 +19,7 @@ use spec_models::peer_wal_trace::{
 };
 use spec_models::trace::{AttemptFailure, TraceCoverage, TraceMismatch, TraceReport};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -195,11 +195,17 @@ pub enum RawPeerWalEventKind {
         cold: u64,
         head_peer: Option<RawPeerSnap>,
     },
+    SendDropReplica {
+        backup_inc: RawWalId,
+        writer_epoch: u64,
+        drop_id: u64,
+    },
     DropReplica {
         backup_host: u64,
         backup_inc: RawWalId,
         writer_epoch: u64,
         is_sweep: bool,
+        drop_id: Option<u64>,
     },
     CrashHost {
         crashed_host: u64,
@@ -402,6 +408,13 @@ fn parse_event_kind(v: &Value) -> Result<RawPeerWalEventKind> {
             cold: req_u64(body, "cold")?,
             head_peer: parse_opt_peer_snap(body, "head_peer")?,
         },
+        "SendDropReplica" => RawPeerWalEventKind::SendDropReplica {
+            backup_inc: parse_wal_id(
+                body.get("backup_inc").context("SendDropReplica missing backup_inc")?,
+            )?,
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            drop_id: req_u64(body, "drop_id")?,
+        },
         "DropReplica" => RawPeerWalEventKind::DropReplica {
             backup_host: req_u64(body, "backup_host")?,
             backup_inc: parse_wal_id(
@@ -409,6 +422,12 @@ fn parse_event_kind(v: &Value) -> Result<RawPeerWalEventKind> {
             )?,
             writer_epoch: req_u64(body, "writer_epoch")?,
             is_sweep: req_bool(body, "is_sweep")?,
+            drop_id: match body.get("drop_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    Some(v.as_u64().with_context(|| format!("DropReplica drop_id not u64: {v}"))?)
+                }
+            },
         },
         "CrashHost" => {
             RawPeerWalEventKind::CrashHost { crashed_host: req_u64(body, "crashed_host")? }
@@ -621,7 +640,11 @@ impl PeerWalTraceCollector {
             !self.shared.overflowed.load(Ordering::Acquire),
             "Peer WAL trace collector overflowed (event or connection limit exceeded)"
         );
-        let (prefix_max_by_proc, slice): (HashMap<u64, u64>, Vec<RawEnvelope>) = {
+        let (prefix_max_by_proc, prefix_drops, slice): (
+            HashMap<u64, u64>,
+            PrefixDropState,
+            Vec<RawEnvelope>,
+        ) = {
             let guard =
                 self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let split = start_idx.min(guard.len());
@@ -632,10 +655,11 @@ impl PeerWalTraceCollector {
                     *entry = (*entry).max(env.seq);
                 }
             }
-            (prefix_max, guard.get(split..).unwrap_or(&[]).to_vec())
+            let prefix_drops = PrefixDropState::scan(guard.get(..split).unwrap_or(&[]))?;
+            (prefix_max, prefix_drops, guard.get(split..).unwrap_or(&[]).to_vec())
         };
         check_envelope_completeness(&slice, &prefix_max_by_proc)?;
-        let ordered = causal_sort_envelopes(slice)?;
+        let ordered = causal_sort_envelopes(slice, &prefix_drops)?;
         let mut out = Vec::with_capacity(seed_boots.len() + ordered.len());
         for &(host, boot_id) in seed_boots {
             if boot_id != 0 {
@@ -814,14 +838,101 @@ fn check_envelope_completeness(
     Ok(())
 }
 
+/// Drop correlation state accumulated before `start_idx` so a trailing remote `DropReplica`
+/// from an already-finished prior cell can still be correlated without relaxing validation for
+/// cells active in the current snapshot.
+#[derive(Default)]
+struct PrefixDropState {
+    send_drops: HashMap<u64, ((u64, u64), u64, RawWalId)>,
+    matched_drops: HashSet<u64>,
+    replicas: ReplicaCounts,
+}
+
+/// How often each replica `(cell, writer_epoch, backup_inc)` was opened and removed. Two requests
+/// may name one replica, and only the first finds it. Counts need no order between hosts, so
+/// requests are not counted: a taker's may arrive before the event that opened the replica.
+#[derive(Clone, Default)]
+struct ReplicaCounts {
+    cells: HashSet<(u64, u64)>,
+    replicas: HashMap<((u64, u64), u64, RawWalId), (usize, usize)>,
+}
+
+impl ReplicaCounts {
+    fn note(&mut self, event: &RawPeerWalEvent) {
+        let Some(cell) = event.cell else { return };
+        self.cells.insert(cell);
+        match &event.kind {
+            RawPeerWalEventKind::StartAttach { writer_epoch, target: peer, .. }
+            | RawPeerWalEventKind::StartHandoff { writer_epoch, new_peer: peer, .. } => {
+                self.replicas.entry((cell, *writer_epoch, peer.incarnation)).or_default().0 += 1;
+            }
+            RawPeerWalEventKind::DropReplica { backup_inc, writer_epoch, .. } => {
+                self.replicas.entry((cell, *writer_epoch, *backup_inc)).or_default().1 += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// The model sees no cell whose history a snapshot splits, so this checks those with any event
+    /// in `prefix`. A stream given up before any event names it still opened a replica.
+    fn check_split_cells(&self, prefix: &Self) -> Result<()> {
+        for (replica, &(opened, removed)) in &self.replicas {
+            ensure!(
+                !prefix.cells.contains(&replica.0) || removed <= opened.max(1),
+                "Peer WAL trace removes replica {replica:?} {removed} times, opened {opened} times"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl PrefixDropState {
+    fn scan(prefix: &[RawEnvelope]) -> Result<Self> {
+        let mut state = Self::default();
+        for env in prefix {
+            state.replicas.note(&env.event);
+            match &env.event.kind {
+                RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, drop_id } => {
+                    let cell = env.event.cell.with_context(|| {
+                        format!("Peer WAL trace SendDropReplica drop_id={drop_id} missing cell")
+                    })?;
+                    ensure!(
+                        state
+                            .send_drops
+                            .insert(*drop_id, (cell, *writer_epoch, *backup_inc))
+                            .is_none(),
+                        "Peer WAL trace duplicate SendDropReplica drop_id={drop_id}"
+                    );
+                }
+                RawPeerWalEventKind::DropReplica { drop_id: Some(did), .. } => {
+                    ensure!(
+                        state.matched_drops.insert(*did),
+                        "Peer WAL trace duplicate DropReplica for drop_id={did}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(state)
+    }
+}
+
 /// Orders envelopes collected from independent guest VMs by per-process FIFO sequence (`proc_id`)
-/// plus indexed physical cross-VM send->receive causality, breaking concurrent ties by
-/// `(ts_ns, arrival, seq)`. Never reorders protocol safety checks (`PeerAppend` vs `AckViaPeer`,
-/// `FenceAndRead` vs `FinishRecovery`, `DeclarePeerLoss` vs `Take`, or `DropReplica`), bounds
-/// graph size, and fails hard on any cycle.
-fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
+/// plus indexed physical cross-VM send->receive causality (including exact `drop_id` correlation
+/// from writer `SendDropReplica` to remote backup `DropReplica`), breaking concurrent ties by
+/// `(ts_ns, arrival)` without comparing unrelated per-VM sequence numbers. Never reorders protocol
+/// safety checks (`PeerAppend` vs `AckViaPeer`, `FenceAndRead` vs `FinishRecovery`,
+/// `DeclarePeerLoss` vs `Take`, or `SweepReplica`), rejects uncorrelated or ambiguous non-sweep
+/// `DropReplica` events, bounds graph size, and fails hard on any cycle.
+fn causal_sort_envelopes(
+    slice: Vec<RawEnvelope>,
+    prefix_drops: &PrefixDropState,
+) -> Result<Vec<RawEnvelope>> {
+    let mut replicas = prefix_drops.replicas.clone();
+    slice.iter().for_each(|env| replicas.note(&env.event));
+    replicas.check_split_cells(&prefix_drops.replicas)?;
     let n = slice.len();
-    if n <= 1 {
+    if n == 0 {
         return Ok(slice);
     }
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -884,12 +995,15 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
 
     // 3. Indexed physical cross-VM RPC happens-before edges (never ordering protocol safety
     //    properties such as PeerAppend -> AckViaPeer, FenceAndRead -> FinishRecovery, or
-    //    DropReplica).
+    //    SweepReplica; explicit DropReplica is ordered strictly from its correlated
+    //    SendDropReplica RPC).
     let mut local_commits: HashMap<((u64, u64), u64, u64), Vec<usize>> = HashMap::new();
     let mut start_attaches: HashMap<((u64, u64), u64, RawWalId), Vec<usize>> = HashMap::new();
     let mut start_handoffs: HashMap<((u64, u64), u64, RawWalId), Vec<usize>> = HashMap::new();
     let mut start_drains: HashMap<RawWalId, Vec<usize>> = HashMap::new();
     let mut takes_by_epoch: HashMap<((u64, u64), u64), Vec<usize>> = HashMap::new();
+    let mut send_drops: HashMap<u64, (usize, (u64, u64), u64, RawWalId)> = HashMap::new();
+    let mut active_cas_cells: HashSet<(u64, u64)> = HashSet::new();
 
     for (u, eu) in slice.iter().enumerate() {
         let cell = eu.event.cell;
@@ -921,12 +1035,44 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
             RawPeerWalEventKind::Take { head_epoch, .. } => {
                 if let Some(c) = cell {
                     takes_by_epoch.entry((c, *head_epoch)).or_default().push(u);
+                    active_cas_cells.insert(c);
+                }
+            }
+            RawPeerWalEventKind::FinishDetach { .. }
+            | RawPeerWalEventKind::LandHandoffCas { .. }
+            | RawPeerWalEventKind::FinishRecovery { .. }
+            | RawPeerWalEventKind::FinishFailover { .. } => {
+                if let Some(c) = cell {
+                    active_cas_cells.insert(c);
+                }
+            }
+            RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, drop_id } => {
+                ensure!(
+                    *drop_id != 0,
+                    "Peer WAL trace SendDropReplica has zero drop_id at proc_id={} seq={}",
+                    eu.proc_id,
+                    eu.seq
+                );
+                let Some(c) = cell else {
+                    bail!(
+                        "Peer WAL trace SendDropReplica drop_id={drop_id} missing cell at proc_id={} seq={}",
+                        eu.proc_id,
+                        eu.seq
+                    );
+                };
+                ensure!(
+                    !prefix_drops.send_drops.contains_key(drop_id),
+                    "Peer WAL trace duplicate SendDropReplica drop_id={drop_id} across snapshot boundary"
+                );
+                if send_drops.insert(*drop_id, (u, c, *writer_epoch, *backup_inc)).is_some() {
+                    bail!("Peer WAL trace duplicate SendDropReplica drop_id={drop_id}");
                 }
             }
             _ => {}
         }
     }
 
+    let mut matched_drop_ids: HashSet<u64> = HashSet::new();
     for (v, ev) in slice.iter().enumerate() {
         let cell = ev.event.cell;
         match &ev.event.kind {
@@ -965,15 +1111,66 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
                     }
                 }
             }
+            RawPeerWalEventKind::DropReplica {
+                backup_host,
+                backup_inc,
+                writer_epoch,
+                is_sweep,
+                drop_id,
+            } => {
+                if *is_sweep {
+                    ensure!(
+                        drop_id.is_none(),
+                        "Peer WAL trace SweepReplica (backup_host={backup_host}, writer_epoch={writer_epoch}) must not carry drop_id={drop_id:?}"
+                    );
+                } else {
+                    let Some(did) = *drop_id else {
+                        bail!(
+                            "Peer WAL trace uncorrelated non-sweep DropReplica (cell={cell:?}, backup_host={backup_host}, writer_epoch={writer_epoch}) missing drop_id"
+                        );
+                    };
+                    ensure!(
+                        did != 0,
+                        "Peer WAL trace non-sweep DropReplica (cell={cell:?}, backup_host={backup_host}, writer_epoch={writer_epoch}) has zero drop_id"
+                    );
+                    let Some(c) = cell else {
+                        bail!("Peer WAL trace non-sweep DropReplica drop_id={did} missing cell");
+                    };
+                    ensure!(
+                        !prefix_drops.matched_drops.contains(&did) && matched_drop_ids.insert(did),
+                        "Peer WAL trace duplicate DropReplica for drop_id={did}"
+                    );
+                    if let Some(&(u, sc, s_epoch, s_inc)) = send_drops.get(&did) {
+                        ensure!(
+                            (sc, s_epoch, s_inc) == (c, *writer_epoch, *backup_inc),
+                            "Peer WAL trace DropReplica drop_id={did} mismatch: send=({sc:?}, epoch={s_epoch}, inc={s_inc:?}) vs drop=({c:?}, epoch={writer_epoch}, inc={backup_inc:?})"
+                        );
+                        add_edge(u, v)?;
+                    } else if let Some(&(sc, s_epoch, s_inc)) = prefix_drops.send_drops.get(&did) {
+                        ensure!(
+                            (sc, s_epoch, s_inc) == (c, *writer_epoch, *backup_inc),
+                            "Peer WAL trace DropReplica drop_id={did} mismatch against prefix SendDropReplica: send=({sc:?}, epoch={s_epoch}, inc={s_inc:?}) vs drop=({c:?}, epoch={writer_epoch}, inc={backup_inc:?})"
+                        );
+                        ensure!(
+                            !active_cas_cells.contains(&c),
+                            "Peer WAL trace ambiguous cross-snapshot DropReplica drop_id={did} for active cell {c:?}: SendDropReplica occurred before snapshot boundary"
+                        );
+                    } else {
+                        bail!(
+                            "Peer WAL trace uncorrelated non-sweep DropReplica drop_id={did} (cell={c:?}, backup_host={backup_host}, writer_epoch={writer_epoch}): no matching SendDropReplica"
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    let mut heap: BinaryHeap<Reverse<((u64, u64, u64), usize)>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<((u64, u64), usize)>> = BinaryHeap::new();
     for (i, &deg) in indeg.iter().enumerate() {
         if deg == 0 {
             let e = &slice[i];
-            heap.push(Reverse(((e.ts_ns, e.arrival, e.seq), i)));
+            heap.push(Reverse(((e.ts_ns, e.arrival), i)));
         }
     }
     let mut order = Vec::with_capacity(n);
@@ -985,7 +1182,7 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
             indeg[v] -= 1;
             if indeg[v] == 0 {
                 let e = &slice[v];
-                heap.push(Reverse(((e.ts_ns, e.arrival, e.seq), v)));
+                heap.push(Reverse(((e.ts_ns, e.arrival), v)));
             }
         }
     }
@@ -1052,6 +1249,7 @@ pub fn normalize_cell_trace(
             | RawPeerWalEventKind::AckViaPeer { writer_epoch, .. }
             | RawPeerWalEventKind::AckViaS3 { writer_epoch, .. }
             | RawPeerWalEventKind::StartDetach { writer_epoch, .. }
+            | RawPeerWalEventKind::SendDropReplica { writer_epoch, .. }
             | RawPeerWalEventKind::DropReplica { writer_epoch, .. } => {
                 record_epoch(*writer_epoch);
             }
@@ -1444,11 +1642,24 @@ pub fn normalize_cell_trace(
                         head_peer,
                     });
                 }
+                RawPeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, .. } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let &(backup_host, b_inc) = inc_map.get(backup_inc).ok_or_else(|| {
+                        anyhow!("SendDropReplica unknown backup incarnation {backup_inc:?}")
+                    })?;
+                    out.push(PeerWalTraceEvent::SendDropReplica {
+                        host,
+                        backup_host,
+                        backup_inc: b_inc,
+                        writer_epoch: map_epoch(*writer_epoch),
+                    });
+                }
                 RawPeerWalEventKind::DropReplica {
                     backup_host,
                     backup_inc,
                     writer_epoch,
                     is_sweep,
+                    ..
                 } => {
                     let Some(b) = valid_host(*backup_host) else { continue };
                     let b_inc = match inc_map.get(backup_inc) {
@@ -1562,4 +1773,594 @@ pub fn record_trace_coverage(cov: &mut TraceCoverage, report: &TraceReport<State
 
 pub fn summarize_trace_coverage(cov: &TraceCoverage) -> (usize, usize, Vec<&'static str>) {
     cov.against(PEER_WAL_CORE_ACTIONS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CELL: (u64, u64) = (0, 77);
+    const WRITER_PROC: u64 = 101;
+    const BACKUP_PROC: u64 = 202;
+    const WRITER_INC: RawWalId = RawWalId::Boot(11);
+    const BACKUP_INC: RawWalId = RawWalId::Boot(23);
+
+    fn snap(epoch: u64, inc: RawWalId, addr: &str) -> RawPeerSnap {
+        RawPeerSnap { epoch, incarnation: inc, addr: addr.to_owned() }
+    }
+
+    fn env(
+        proc_id: u64,
+        ts_ns: u64,
+        seq: u64,
+        arrival: u64,
+        cell: Option<(u64, u64)>,
+        host: u64,
+        kind: RawPeerWalEventKind,
+    ) -> RawEnvelope {
+        RawEnvelope {
+            proc_id,
+            ts_ns,
+            seq,
+            dropped: 0,
+            arrival,
+            event: RawPeerWalEvent { cell, host, kind },
+        }
+    }
+
+    /// Common attach + StartDetach prefix up to writer seq 7.
+    fn detach_prefix_envelopes() -> Vec<RawEnvelope> {
+        let peer = snap(1, BACKUP_INC, "10.0.0.2:7000");
+        vec![
+            env(
+                WRITER_PROC,
+                100,
+                1,
+                1,
+                None,
+                1,
+                RawPeerWalEventKind::RegisterHost { incarnation: WRITER_INC },
+            ),
+            env(
+                BACKUP_PROC,
+                100,
+                1,
+                2,
+                None,
+                2,
+                RawPeerWalEventKind::RegisterHost { incarnation: BACKUP_INC },
+            ),
+            env(
+                WRITER_PROC,
+                200,
+                2,
+                3,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::Take {
+                    head_epoch: 1,
+                    head_peer: None,
+                    as_orphan_drain: false,
+                    forced_lost: false,
+                },
+            ),
+            env(
+                WRITER_PROC,
+                300,
+                3,
+                4,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::StartAttach {
+                    writer_epoch: 1,
+                    target: peer.clone(),
+                    base_commit: 0,
+                },
+            ),
+            env(
+                WRITER_PROC,
+                400,
+                4,
+                5,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::IssueAttachCas { writer_epoch: 1, target: peer.clone() },
+            ),
+            env(
+                WRITER_PROC,
+                500,
+                5,
+                6,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::LandAttachCas { writer_epoch: 1, peer },
+            ),
+            env(
+                WRITER_PROC,
+                600,
+                6,
+                7,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::StartDetach {
+                    writer_epoch: 1,
+                    committed: 0,
+                    max_peer_acked: 0,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn f13_same_tick_premature_drop_with_opposing_seqs_fails_validation() {
+        // Exact F13 failure scenario (part A): writer issues SendDropReplica BEFORE FinishDetach
+        // on the same clock tick (`ts_ns = 1000`), with writer seq 8/9 and backup seq 12 (and
+        // arrival order putting FinishDetach before DropReplica). Validation MUST reject the
+        // premature drop rather than masking `drop_after_cas`.
+        let mut envs = detach_prefix_envelopes();
+        envs.push(env(
+            WRITER_PROC,
+            1000,
+            7,
+            8,
+            Some(CELL),
+            1,
+            RawPeerWalEventKind::SendDropReplica {
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                drop_id: 9001,
+            },
+        ));
+        envs.push(env(
+            WRITER_PROC,
+            1000,
+            8,
+            9,
+            Some(CELL),
+            1,
+            RawPeerWalEventKind::FinishDetach { writer_epoch: 1, cold: 0, head_peer: None },
+        ));
+        envs.push(env(
+            BACKUP_PROC,
+            1000,
+            12,
+            10,
+            Some(CELL),
+            2,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: false,
+                drop_id: Some(9001),
+            },
+        ));
+
+        let ordered = causal_sort_envelopes(envs, &PrefixDropState::default())
+            .expect("correlated envelopes form a valid DAG");
+        let raw: Vec<RawPeerWalEvent> = ordered.into_iter().map(|e| e.event).collect();
+        let trace = normalize_cell_trace(&raw, CELL).expect("normalize_cell_trace");
+        let err = validate_intact_trace(&trace)
+            .expect_err("premature SendDropReplica before FinishDetach must fail validation");
+        assert!(
+            err.event_debug.contains("SendDropReplica"),
+            "expected failure at premature SendDropReplica, got: {err}"
+        );
+    }
+
+    #[test]
+    fn f13_uncorrelated_same_tick_drop_replica_rejected() {
+        // Exact F13 failure scenario (part B): a rogue/uncorrelated non-sweep DropReplica on the
+        // same clock tick (`ts_ns = 1000`) with writer seq 8 and backup seq 12 (no matching
+        // SendDropReplica) must be rejected outright by `causal_sort_envelopes` instead of letting
+        // a timestamp/seq tie emit FinishDetach first.
+        let mut envs = detach_prefix_envelopes();
+        envs.push(env(
+            WRITER_PROC,
+            1000,
+            8,
+            8,
+            Some(CELL),
+            1,
+            RawPeerWalEventKind::FinishDetach { writer_epoch: 1, cold: 0, head_peer: None },
+        ));
+        envs.push(env(
+            BACKUP_PROC,
+            1000,
+            12,
+            9,
+            Some(CELL),
+            2,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: false,
+                drop_id: None,
+            },
+        ));
+        let err = causal_sort_envelopes(envs, &PrefixDropState::default())
+            .expect_err("uncorrelated non-sweep DropReplica must be rejected");
+        assert!(
+            err.to_string().contains("uncorrelated non-sweep DropReplica"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn f13_post_cas_correlated_drop_passes_despite_adverse_clock_skew_and_seq_order() {
+        // Reversed tie / severe clock skew: backup clock is far behind writer (`ts_ns = 50` vs
+        // `1000`), backup arrival is earlier (`1` vs `9`), and backup seq is smaller (`2` vs `8`),
+        // yet the causal chain `FinishDetach -> SendDropReplica(9002) -> DropReplica(9002)` MUST
+        // order FinishDetach first and pass intact validation.
+        let mut envs = detach_prefix_envelopes();
+        envs.push(env(
+            WRITER_PROC,
+            1000,
+            7,
+            8,
+            Some(CELL),
+            1,
+            RawPeerWalEventKind::FinishDetach { writer_epoch: 1, cold: 0, head_peer: None },
+        ));
+        envs.push(env(
+            WRITER_PROC,
+            1000,
+            8,
+            9,
+            Some(CELL),
+            1,
+            RawPeerWalEventKind::SendDropReplica {
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                drop_id: 9002,
+            },
+        ));
+        envs.push(env(
+            BACKUP_PROC,
+            50,
+            2,
+            1,
+            Some(CELL),
+            2,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: false,
+                drop_id: Some(9002),
+            },
+        ));
+
+        let ordered = causal_sort_envelopes(envs, &PrefixDropState::default())
+            .expect("correlated post-CAS drop must sort cleanly");
+        let raw: Vec<RawPeerWalEvent> = ordered.into_iter().map(|e| e.event).collect();
+        let trace = normalize_cell_trace(&raw, CELL).expect("normalize_cell_trace");
+        validate_intact_trace(&trace)
+            .expect("causally post-CAS correlated drop must pass regardless of clock skew");
+    }
+
+    #[test]
+    fn rejects_ambiguous_mismatched_and_duplicate_drop_correlations() {
+        // 1. Unknown drop_id
+        let unknown = vec![env(
+            BACKUP_PROC,
+            1000,
+            2,
+            1,
+            Some(CELL),
+            2,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: false,
+                drop_id: Some(404),
+            },
+        )];
+        assert!(causal_sort_envelopes(unknown, &PrefixDropState::default()).is_err());
+
+        // 2. Metadata mismatch (wrong writer_epoch)
+        let mismatch = vec![
+            env(
+                WRITER_PROC,
+                1000,
+                1,
+                1,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::SendDropReplica {
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    drop_id: 500,
+                },
+            ),
+            env(
+                BACKUP_PROC,
+                1000,
+                1,
+                2,
+                Some(CELL),
+                2,
+                RawPeerWalEventKind::DropReplica {
+                    backup_host: 2,
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 2,
+                    is_sweep: false,
+                    drop_id: Some(500),
+                },
+            ),
+        ];
+        assert!(causal_sort_envelopes(mismatch, &PrefixDropState::default()).is_err());
+
+        // 3. Duplicate DropReplica for the same drop_id
+        let dup_drop = vec![
+            env(
+                WRITER_PROC,
+                1000,
+                1,
+                1,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::SendDropReplica {
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    drop_id: 501,
+                },
+            ),
+            env(
+                BACKUP_PROC,
+                1000,
+                1,
+                2,
+                Some(CELL),
+                2,
+                RawPeerWalEventKind::DropReplica {
+                    backup_host: 2,
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    is_sweep: false,
+                    drop_id: Some(501),
+                },
+            ),
+            env(
+                BACKUP_PROC,
+                1001,
+                2,
+                3,
+                Some(CELL),
+                2,
+                RawPeerWalEventKind::DropReplica {
+                    backup_host: 2,
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    is_sweep: false,
+                    drop_id: Some(501),
+                },
+            ),
+        ];
+        assert!(causal_sort_envelopes(dup_drop, &PrefixDropState::default()).is_err());
+
+        // 4. Duplicate SendDropReplica with the same drop_id
+        let dup_send = vec![
+            env(
+                WRITER_PROC,
+                1000,
+                1,
+                1,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::SendDropReplica {
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    drop_id: 502,
+                },
+            ),
+            env(
+                WRITER_PROC,
+                1001,
+                2,
+                2,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::SendDropReplica {
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    drop_id: 502,
+                },
+            ),
+        ];
+        assert!(PrefixDropState::scan(&dup_send).is_err(), "nor before a snapshot");
+        assert!(causal_sort_envelopes(dup_send, &PrefixDropState::default()).is_err());
+
+        // 5. SweepReplica carrying a drop_id
+        let bad_sweep = vec![env(
+            BACKUP_PROC,
+            1000,
+            1,
+            1,
+            Some(CELL),
+            2,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: true,
+                drop_id: Some(503),
+            },
+        )];
+        assert!(causal_sort_envelopes(bad_sweep, &PrefixDropState::default()).is_err());
+
+        // 6. Cross-snapshot trailing DropReplica for an already-finished prior cell succeeds,
+        //    whereas a cross-snapshot DropReplica for a cell with active CAS in this slice fails.
+        let mut prefix = PrefixDropState::default();
+        prefix.send_drops.insert(600, ((0, 999), 1, BACKUP_INC));
+        let trailing_prior_cell = vec![env(
+            BACKUP_PROC,
+            1000,
+            1,
+            1,
+            Some((0, 999)),
+            2,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: false,
+                drop_id: Some(600),
+            },
+        )];
+        assert!(causal_sort_envelopes(trailing_prior_cell, &prefix).is_ok());
+
+        // 7. Two requests for one replica remove it once, wherever the snapshot falls.
+        let send = |seq, drop_id| {
+            env(
+                WRITER_PROC,
+                1000,
+                seq,
+                seq,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::SendDropReplica {
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    drop_id,
+                },
+            )
+        };
+        let removal = |seq, drop_id: Option<u64>| {
+            env(
+                BACKUP_PROC,
+                1000,
+                seq,
+                seq + 2,
+                Some(CELL),
+                2,
+                RawPeerWalEventKind::DropReplica {
+                    backup_host: 2,
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    is_sweep: drop_id.is_none(),
+                    drop_id,
+                },
+            )
+        };
+        for first in [Some(701), None] {
+            // A taker's request may arrive before the event that opened the replica.
+            let history = [
+                env(
+                    WRITER_PROC,
+                    1000,
+                    1,
+                    1,
+                    Some(CELL),
+                    1,
+                    RawPeerWalEventKind::Take {
+                        head_epoch: 1,
+                        head_peer: None,
+                        as_orphan_drain: false,
+                        forced_lost: false,
+                    },
+                ),
+                RawEnvelope { proc_id: 303, ..send(1, 701) },
+                env(
+                    WRITER_PROC,
+                    1000,
+                    2,
+                    2,
+                    Some(CELL),
+                    1,
+                    RawPeerWalEventKind::StartAttach {
+                        writer_epoch: 1,
+                        target: snap(1, BACKUP_INC, "10.0.0.2:7000"),
+                        base_commit: 0,
+                    },
+                ),
+                send(3, 702),
+                removal(1, first),
+                removal(2, Some(702)),
+            ];
+            for split in 1..=history.len() {
+                let (before, after) = history.split_at(split);
+                let prefix = PrefixDropState::scan(before).unwrap();
+                let err = causal_sort_envelopes(after.to_vec(), &prefix)
+                    .expect_err("one replica must not be removed twice");
+                assert!(err.to_string().contains("removes replica"), "split {split}: {err}");
+                // Without the second removal, it is legal wherever the snapshot falls.
+                if let Some((_, legal)) = after.split_last() {
+                    causal_sort_envelopes(legal.to_vec(), &prefix).unwrap();
+                }
+            }
+        }
+
+        let mut active_prefix = PrefixDropState::default();
+        active_prefix.send_drops.insert(601, (CELL, 1, BACKUP_INC));
+        let cross_boundary_active = vec![
+            env(
+                WRITER_PROC,
+                1000,
+                8,
+                1,
+                Some(CELL),
+                1,
+                RawPeerWalEventKind::FinishDetach { writer_epoch: 1, cold: 0, head_peer: None },
+            ),
+            env(
+                BACKUP_PROC,
+                1000,
+                12,
+                2,
+                Some(CELL),
+                2,
+                RawPeerWalEventKind::DropReplica {
+                    backup_host: 2,
+                    backup_inc: BACKUP_INC,
+                    writer_epoch: 1,
+                    is_sweep: false,
+                    drop_id: Some(601),
+                },
+            ),
+        ];
+        assert!(causal_sort_envelopes(cross_boundary_active, &active_prefix).is_err());
+    }
+
+    #[test]
+    fn parses_send_drop_and_drop_replica_json_envelopes() {
+        let send_json = r#"{"proc_id":101,"ts_ns":1000,"seq":8,"dropped":0,"event":{"cell":{"tenant":0,"id":77},"host":1,"kind":{"SendDropReplica":{"backup_inc":{"Boot":23},"writer_epoch":1,"drop_id":777}}}}"#;
+        let send_env = parse_envelope(send_json, 1).expect("parse SendDropReplica");
+        assert_eq!(
+            send_env.event.kind,
+            RawPeerWalEventKind::SendDropReplica {
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                drop_id: 777,
+            }
+        );
+
+        let drop_json = r#"{"proc_id":202,"ts_ns":1000,"seq":12,"dropped":0,"event":{"cell":{"tenant":0,"id":77},"host":2,"kind":{"DropReplica":{"backup_host":2,"backup_inc":{"Boot":23},"writer_epoch":1,"is_sweep":false,"drop_id":777}}}}"#;
+        let drop_env = parse_envelope(drop_json, 2).expect("parse DropReplica with drop_id");
+        assert_eq!(
+            drop_env.event.kind,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: false,
+                drop_id: Some(777),
+            }
+        );
+
+        let sweep_json = r#"{"proc_id":202,"ts_ns":1000,"seq":13,"dropped":0,"event":{"cell":{"tenant":0,"id":77},"host":2,"kind":{"DropReplica":{"backup_host":2,"backup_inc":{"Boot":23},"writer_epoch":1,"is_sweep":true,"drop_id":null}}}}"#;
+        let sweep_env = parse_envelope(sweep_json, 3).expect("parse SweepReplica");
+        assert_eq!(
+            sweep_env.event.kind,
+            RawPeerWalEventKind::DropReplica {
+                backup_host: 2,
+                backup_inc: BACKUP_INC,
+                writer_epoch: 1,
+                is_sweep: true,
+                drop_id: None,
+            }
+        );
+    }
 }

@@ -488,6 +488,8 @@ A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends noth
 - **Making a version** of a cell with a commit half made on such a disk fails with `EBUSY` until that commit is made.
 - **Uploads** go on once the disk does.
   A disk failing with `EIO` for more than about a second has what waits for an upload (`SyncCell`, a drain, a commit past its lag) fail with `EIO`; ask again once it works.
+  One that refuses only the reads of what is to be uploaded has them fail after about a minute, and `cladefsd` logs `local EIO reading upload body` with the object's key.
+  It goes on trying for as long as the cell is open, and nothing committed after what can't be read is uploaded meanwhile; closing the cell gives up on it after about a minute at most, and its commits stay on the disk.
   On a full disk they wait, as uploads are what makes room.
   A disk that refuses the record of an upload alone holds nothing up at first; past 1024 segments uploaded and not recorded so, uploads wait for it.
 
@@ -1662,11 +1664,19 @@ Persistent cells record the opening extent daemon's boot ID in `Record::open_hos
 
    For each cell whose `<C>head` has `open_host` set, the sweeper sends one challenge to `hosts/<id>/ping` and waits up to `--lease-wait` seconds (default 45, minimum 15) for `hosts/<id>/pong`.
    To protect live pre-ratchet daemons that have not yet observed storage 15 and stamped `open_host`, the sweeper also skips layout-46 heads with `open_host = None` until `metadata.json` is older than `--ratchet-settle` seconds (default 60; set `--ratchet-settle 0` only after confirming every daemon has observed storage 15 or restarted).
-   Browser/Worker `cladefs_wasm` clients do not run a background lease poller, so a `cladefs_wasm` writer holding a legacy layout-46 cell during a sweep will be cleanly fenced on its next commit and must reopen at layout 47 (in-flight `cladefs_wasm` opens are skipped).
+   Browser/Worker `cladefs_wasm` clients do not run a background lease poller, so a `cladefs_wasm` writer holding a cell with a layout-46 head or a layout-46 active checkpoint during a sweep will be cleanly fenced, at the end of its open or on its next commit, and must reopen (a `cladefs_wasm` open that has not written its first state yet is skipped).
    Cells confirmed open by a live daemon (including cells with un-uploaded local commits), together with all of their fork ancestors (and cells with active `ReaderPin`s, `wal_peer`, `ephemeral_owner`, or an in-flight take/handover), are skipped without fencing any live writer.
    Cells whose host timed out (crashed) are reclaimed by bumping their epoch, freezing the crashed epoch (preserving `copy` so a restarted daemon in the same pod can still upload local commits), and clearing `open_host`.
    Closed layout-46 cells and cells with active layout-46 checkpoints convert under a conditional CAS on their snapshotted head ETag (fencing delayed pre-ratchet writes and migrating active checkpoints to new immutable keys).
    While any cell is skipped, blocked, or failed, `sweep-storage` leaves `storage_versions` unchanged (`[14, 15]`) and exits non-zero; once all cells close and zero layout-46 objects remain, it shrinks `storage_versions` to `[15]` and exits `0`.
+   **A sweep that is killed or fails midway** may leave a cell with its take unfinished: until that take is over, forks of the cell fail and `cladefs-gc` leaves it alone.
+   Run the sweep again: the cell's `open_host` names the sweep that stopped, which answers no challenge, so the new run waits `--lease-wait` once and finishes the cell.
+   Run one sweep at a time.
+   Two at once lose no data: one may take a cell over from the other, which then reports it skipped.
+   But if one is killed midway just as the other finishes the bucket, later sweeps exit `0` at once and never see the cell it left: open that cell for writing once and close it.
+   A cell reported as `mid-take, and its head does not say by whom` is never finished by a sweep, because a live browser client's take or a hand-over in progress looks the same.
+   Builds before 2027-01 left such a cell when their sweep was killed.
+   If a cell stays so, open it for writing once, close it, and sweep again.
    `cladefs-gc` skips hosts still named in any cell's `open_host` and reaps unmodified `hosts/<id>/{ping,pong}` objects older than 24 hours once every lease object for that host is stale.
 
 ### Running two builds side by side

@@ -577,7 +577,9 @@ pub struct Record {
     /// Per-process lease ID of the extent daemon currently holding this persistent cell open
     /// (storage 15, bucket layout 47). Set on take, cleared to `None` on clean close after all
     /// durable commits are uploaded, and checked via `hosts/<id>/{ping,pong}` if left behind by a
-    /// crash. Mutually exclusive with `ephemeral_owner`, `promoting`, deleted, shredded, and
+    /// crash. Or the ID, which nobody answers for, of the `cladefsctl sweep-storage` whose take of
+    /// the cell is not over ([`crate::upgrade`]): left behind by one that died, it reads as a
+    /// crashed host's. Mutually exclusive with `ephemeral_owner`, `promoting`, deleted, shredded, and
     /// unclaimed (`epoch == 0`) records.
     pub open_host: Option<u64>,
 }

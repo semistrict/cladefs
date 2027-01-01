@@ -865,3 +865,369 @@ impl Drop for PanicsAt {
         fail::remove(self.0);
     }
 }
+
+// A disk error that passes doesn't end a cell's uploads, as its framed segments are read for them,
+// repacked (the uploader's `gather`) or as they are (board 19948).
+
+/// How long the first try of a read lasts, and not the second, 50 ms after it (the bucket's
+/// backoff).
+const ONE_TRY: Duration = Duration::from_millis(20);
+
+/// How long an upload may take once the disk works: the longest pause between two tries is 5 s.
+const UPLOADED_WITHIN: Duration = Duration::from_secs(60);
+
+/// The next segment that the first host uploads is read from its disk, its pages in memory evicted;
+/// and, given an `errno`, each call on the cell's segments fails with it from then on, until
+/// [`NextUpload::read_at_last`]. Both as the bucket's writer is about to read it, once the uploader
+/// gathered what it is made of.
+struct NextUpload {
+    /// The bytes of pages its host had left in memory, once it came.
+    met: Arc<std::sync::Mutex<Option<u64>>>,
+    errno: Option<i32>,
+    /// One test at a time has the failpoint, which is the process's.
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+impl NextUpload {
+    const AT: &'static str = "writer::upload";
+    /// Where the files of its closed segments were when opened, by which a simulated disk fails them:
+    /// a segment framed in place is still the file it was while open.
+    const FILES: [&'static str; 2] = ["segments", "open-segments"];
+
+    fn of(scene: &Scene, errno: Option<i32>) -> Self {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (simulation, host) = (std::thread::current().id(), scene.nodes[0].id());
+        let files = Self::FILES.map(|files| scene.directory.join(files));
+        let met = Arc::new(std::sync::Mutex::new(None));
+        let meets = Arc::clone(&met);
+        fail::cfg_callback(Self::AT, move || {
+            if std::thread::current().id() != simulation || madsim::plugin::node() != host {
+                return;
+            }
+            let mut met = meets.lock().unwrap();
+            if met.is_some() {
+                return;
+            }
+            let daemon = current_daemon().unwrap();
+            let pages = daemon.host().local().pages();
+            host_fs::may_block(|| pages.write_back_all()).unwrap();
+            *met = Some(pages.evict_to(0));
+            for files in errno.iter().flat_map(|_| &files) {
+                host_fs::faults::fail_disk(host, files, errno.unwrap());
+            }
+        })
+        .unwrap();
+        Self { met, errno, _alone: alone }
+    }
+
+    /// Returns once it came.
+    async fn met(&self) {
+        let waiting = madsim::time::Instant::now();
+        while self.met.lock().unwrap().is_none() {
+            assert!(waiting.elapsed() < UPLOADED_WITHIN, "no segment is uploaded");
+            madsim::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(*self.met.lock().unwrap(), Some(0), "pages left in memory");
+    }
+
+    /// Has the disk work again `lasts` after the upload came. Until then the bucket, which had
+    /// `before` segments, got none if the reads failed, and did if not: so they did fail.
+    async fn read_at_last(
+        &self,
+        scene: &Scene,
+        open: &Arc<cladefs::OpenCell>,
+        (lasts, before): (Duration, usize),
+    ) {
+        self.met().await;
+        madsim::time::sleep(lasts).await;
+        let got = scene.uploaded_segments(open).await.len() - before;
+        for files in Self::FILES {
+            scene.disk_recovers_at(files);
+        }
+        assert_eq!(got, usize::from(self.errno.is_none()), "{:?}: segments uploaded", self.errno);
+    }
+}
+
+impl Drop for NextUpload {
+    fn drop(&mut self) {
+        fail::remove(Self::AT);
+    }
+}
+
+impl Vm {
+    /// Writes an extent of `len` bytes and commits it: its sequence, or why not.
+    async fn try_write(&mut self, len: usize, commit: Commit) -> Result<u64, Errno> {
+        let sequence = self.guest.next_sequence().await?;
+        let data = cladefs_core::test_data::noise(sequence, len);
+        self.guest.write(ExtentId { cell: self.cell, sequence }, 0, &data).await?;
+        self.guest.commit(commit).await?;
+        self.memory.0.insert(sequence, data[..4096].to_vec());
+        Ok(sequence)
+    }
+}
+
+impl Scene {
+    /// A cell kept in the bucket with `closed` closed segments that the bucket, out of reach, has
+    /// none of, whose host crashed and started again: what its VM's memory held.
+    async fn with_a_backlog(closed: usize) -> (Self, Memory) {
+        let mut scene = Self::kept_in_the_bucket().await;
+        let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+        scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
+        for _ in 0..closed {
+            vm.write().await;
+            assert!(scene.closes_a_segment(&open).await.unwrap());
+        }
+        while open.flush_pending() {
+            madsim::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(open);
+        let host = scene.nodes[0].id();
+        restart_host(host).await;
+        scene.nodes[0] = madsim::runtime::Handle::current().get_node(host).unwrap();
+        scene.bucket.set(Odds::NONE);
+        (scene, vm.memory)
+    }
+
+    async fn closes_a_segment(&self, open: &Arc<cladefs::OpenCell>) -> Result<bool, String> {
+        let open = Arc::clone(open);
+        let closing = async move { open.local().close_now().await };
+        self.nodes[0].spawn(closing).await.unwrap().map_err(|err| format!("{err:#}"))
+    }
+
+    /// The sizes of the segments that the bucket has: the cell's, the only one kept in it.
+    async fn uploaded_segments(&self, open: &Arc<cladefs::OpenCell>) -> Vec<u64> {
+        let bucket = Arc::clone(open.bucket());
+        let listing = async move { bucket_cell::bucket::list(&*bucket, "").await.unwrap() };
+        let listed = self.nodes[0].spawn(listing).await.unwrap();
+        let segments =
+            listed.into_iter().filter(|meta| meta.key.contains(bucket_cell::layout::SEGMENTS));
+        segments.map(|meta| meta.size).collect()
+    }
+
+    /// Once its disk works, the cell's opening `open`, `vm`'s since before the disk failed, uploads
+    /// what the VM was answered for, and its next commit.
+    async fn goes_on_uploading(&self, mut vm: Vm, open: Arc<cladefs::OpenCell>, met: &str) {
+        let last = open.committed().unwrap();
+        let waiting = madsim::time::timeout(UPLOADED_WITHIN, open.uploaded(last));
+        let uploaded = waiting.await.map_err(|_| "no answer");
+        let committing = vm.try_write(4096, Commit::Uploaded);
+        let committed = madsim::time::timeout(UPLOADED_WITHIN, committing).await;
+        let committed = committed.map_err(|_| "no answer");
+        let went_on = uploaded == Ok(Ok(())) && matches!(committed, Ok(Ok(_)));
+        if !went_on {
+            let again = self.lacks_opened_again(vm, open).await;
+            panic!(
+                "{met}: the disk works again, but the open cell's uploads ended for good: what it \
+                 had: {uploaded:?}; its next commit: {committed:?}; opened again, it lacks {again:?}"
+            );
+        }
+        assert!(Arc::ptr_eq(&open, &self.opening().await), "{met}: the cell was opened again");
+        assert_eq!(vm.missing(&vm.memory).await, [0; 0], "{met}");
+    }
+
+    /// What the cell lacks of what `vm` was answered for, once it and its opening go and another VM
+    /// opens the cell.
+    async fn lacks_opened_again(&self, vm: Vm, open: Arc<cladefs::OpenCell>) -> Vec<u64> {
+        drop(open);
+        let memory = vm.goes();
+        madsim::time::sleep(SETTLED).await;
+        self.vm(1).await.missing(&memory).await
+    }
+
+    /// The cell with a backlog of `closed` segments is opened again, and the first read for its
+    /// upload fails with `errno`, if given, once. Returns how many objects the backlog went in.
+    async fn backlog_read(closed: usize, errno: Option<i32>) -> usize {
+        let (scene, memory) = Self::with_a_backlog(closed).await;
+        let next = NextUpload::of(&scene, errno);
+        let mut vm = scene.vm(1).await;
+        vm.memory = memory;
+        let open = scene.opening().await;
+        next.read_at_last(&scene, &open, (ONE_TRY, 0)).await;
+        let last = open.committed().unwrap();
+        let met = format!("{closed} closed segments, a read failing once with {errno:?}");
+        // Counted before the next commit, which goes in an object of its own.
+        let counted = match madsim::time::timeout(UPLOADED_WITHIN, open.uploaded(last)).await {
+            Ok(Ok(())) => scene.uploaded_segments(&open).await.len(),
+            _ => 0,
+        };
+        scene.goes_on_uploading(vm, open, &met).await;
+        counted
+    }
+
+    /// Two commits of 128 KiB in one segment, the second freeing what the first wrote if
+    /// `overwrites`, as a disk's guest writing a block again does; the first read for its upload
+    /// fails with `errno`, if given, once. Returns the size of the object it went in.
+    async fn overwritten_read(overwrites: bool, errno: Option<i32>) -> u64 {
+        const LEN: usize = 128 << 10;
+        let scene = Self::kept_in_the_bucket().await;
+        let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+        madsim::time::sleep(SETTLED).await;
+        let before = scene.uploaded_segments(&open).await.len();
+        let next = NextUpload::of(&scene, errno);
+        let first = vm.try_write(LEN, Commit::Ordered).await.unwrap();
+        if overwrites {
+            vm.guest.free(ExtentId { cell: vm.cell, sequence: first }).await.unwrap();
+            vm.memory.0.remove(&first);
+        }
+        vm.try_write(LEN, Commit::Ordered).await.unwrap();
+        next.read_at_last(&scene, &open, (ONE_TRY, before)).await;
+        let last = open.committed().unwrap();
+        let met = format!("overwritten: {overwrites}, a read failing once with {errno:?}");
+        let size = match madsim::time::timeout(UPLOADED_WITHIN, open.uploaded(last)).await {
+            Ok(Ok(())) => {
+                let sizes = scene.uploaded_segments(&open).await;
+                assert_eq!(sizes.len(), before + 1, "{met}: {sizes:?}");
+                *sizes.last().unwrap()
+            }
+            _ => 0,
+        };
+        scene.goes_on_uploading(vm, open, &met).await;
+        size
+    }
+
+    /// A segment's first read for its upload, and each after it, fails with `EIO` for `lasts`.
+    async fn unreadable_for(lasts: Duration) {
+        let scene = Self::kept_in_the_bucket().await;
+        let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+        madsim::time::sleep(SETTLED).await;
+        let before = scene.uploaded_segments(&open).await.len();
+        let next = NextUpload::of(&scene, Some(libc::EIO));
+        vm.write().await;
+        next.read_at_last(&scene, &open, (lasts, before)).await;
+        let met = format!("a segment unreadable for {lasts:?}");
+        scene.goes_on_uploading(vm, open, &met).await;
+    }
+}
+
+/// A host down with three closed segments to upload puts them in one object once it is up again,
+/// repacked. One read of them that fails as it does is tried again, as any other is.
+#[madsim::test]
+async fn a_backlogs_repacking_outlasts_a_read_that_fails_once() {
+    assert_eq!(Scene::backlog_read(3, Some(libc::EIO)).await, 1);
+}
+
+/// Its controls: no read fails, and the three go in one object; or the one that fails is of a
+/// segment alone, which goes as it is.
+#[madsim::test]
+async fn a_backlog_is_repacked_from_the_disk() {
+    assert_eq!(Scene::backlog_read(3, None).await, 1);
+}
+
+#[madsim::test]
+async fn a_backlog_of_one_outlasts_a_read_that_fails_once() {
+    assert_eq!(Scene::backlog_read(1, Some(libc::EIO)).await, 1);
+}
+
+/// A segment that holds mostly what its guest wrote over since is repacked too, on a host that
+/// nothing else is wrong with.
+#[madsim::test]
+async fn an_overwritten_segments_repacking_outlasts_a_read_that_fails_once() {
+    Scene::overwritten_read(true, Some(libc::EIO)).await;
+}
+
+#[madsim::test]
+async fn an_overwritten_segments_repacking_outlasts_a_read_short_of_memory() {
+    Scene::overwritten_read(true, Some(libc::ENOMEM)).await;
+}
+
+#[madsim::test]
+async fn an_overwritten_segments_repacking_outlasts_a_read_short_of_descriptors() {
+    Scene::overwritten_read(true, Some(libc::EMFILE)).await;
+}
+
+/// Its controls: no read fails, and what was written over is not in the object; or nothing was
+/// written over, and the segment goes as it is.
+#[madsim::test]
+async fn an_overwritten_segment_is_repacked_from_the_disk() {
+    let size = Scene::overwritten_read(true, None).await;
+    assert!((128 << 10..192 << 10).contains(&size), "{size}");
+}
+
+#[madsim::test]
+async fn a_whole_segment_is_uploaded_as_it_is() {
+    assert!(Scene::overwritten_read(false, None).await >= 256 << 10);
+}
+
+#[madsim::test]
+async fn a_whole_segment_outlasts_a_read_that_fails_once() {
+    assert!(Scene::overwritten_read(false, Some(libc::EIO)).await >= 256 << 10);
+}
+
+#[madsim::test]
+async fn a_whole_segment_outlasts_a_read_short_of_memory() {
+    assert!(Scene::overwritten_read(false, Some(libc::ENOMEM)).await >= 256 << 10);
+}
+
+#[madsim::test]
+async fn a_whole_segment_outlasts_a_read_short_of_descriptors() {
+    assert!(Scene::overwritten_read(false, Some(libc::EMFILE)).await >= 256 << 10);
+}
+
+/// Board 19948: a segment can't be read for longer than the bucket's writer tries a read that fails
+/// with `EIO`: 20 times more, the last 71.35 s after the first.
+#[madsim::test]
+async fn an_uploader_outlasts_a_segment_unreadable_for_long() {
+    Scene::unreadable_for(Duration::from_secs(75)).await;
+}
+
+/// Its controls: for less long, the last with its last try the one that reads it.
+#[madsim::test]
+async fn an_uploader_outlasts_a_segment_unreadable_for_less_long() {
+    Scene::unreadable_for(Duration::from_secs(30)).await;
+}
+
+#[madsim::test]
+async fn an_uploader_outlasts_a_segment_unreadable_until_its_last_try() {
+    Scene::unreadable_for(Duration::from_secs(70)).await;
+}
+
+/// A segment that can't be read has what waits for its upload told, once the disk has had its time and
+/// not before, and each that asks then; the first once it can be read isn't told of the tries before.
+#[madsim::test]
+async fn what_waits_for_a_segment_unreadable_for_long_is_told() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    madsim::time::sleep(SETTLED).await;
+    let next = NextUpload::of(&scene, Some(libc::EIO));
+    vm.write().await;
+    next.met().await;
+    let last = open.committed().unwrap();
+    let began = madsim::time::Instant::now();
+    let told = madsim::time::timeout(Duration::from_secs(120), open.uploaded(last)).await;
+    assert_eq!(told.expect("never told"), Err(Errno::EIO));
+    assert!(began.elapsed() > Duration::from_secs(60), "told after {:?}", began.elapsed());
+    // The longest pause between two tries is 5 s.
+    let again = madsim::time::timeout(Duration::from_secs(10), open.uploaded(last)).await;
+    assert_eq!(again.expect("not told again"), Err(Errno::EIO));
+    for files in NextUpload::FILES {
+        scene.disk_recovers_at(files);
+    }
+    scene.goes_on_uploading(vm, open, "a segment unreadable for long").await;
+}
+
+/// A cell whose segment can't be read closes all the same, in the time its uploads get, and keeps what
+/// it was answered for on its disk, for the next that opens it.
+#[madsim::test]
+async fn a_cell_closes_with_a_segment_unreadable_for_good() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    madsim::time::sleep(SETTLED).await;
+    let next = NextUpload::of(&scene, Some(libc::EIO));
+    vm.write().await;
+    next.met().await;
+    madsim::time::sleep(Duration::from_secs(90)).await;
+    let closing = Arc::downgrade(&open);
+    drop(open);
+    let memory = vm.goes();
+    let began = madsim::time::Instant::now();
+    while closing.strong_count() > 0 {
+        assert!(began.elapsed() < Duration::from_secs(120), "the cell never closes");
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    }
+    for files in NextUpload::FILES {
+        scene.disk_recovers_at(files);
+    }
+    madsim::time::sleep(SETTLED).await;
+    assert_eq!(scene.vm(1).await.missing(&memory).await, [0; 0]);
+}

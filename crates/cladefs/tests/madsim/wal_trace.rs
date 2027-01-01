@@ -23,7 +23,7 @@ use spec_models::peer_wal_trace::{
     PEER_WAL_CORE_ACTIONS, PeerWalTraceAdapter, PeerWalTraceEvent, validate_peer_wal_trace,
 };
 use spec_models::trace::{AttemptFailure, TraceCoverage, TraceReport};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,6 +76,7 @@ fn normalize_cell_trace(
             | PeerWalEventKind::AckViaPeer { writer_epoch, .. }
             | PeerWalEventKind::AckViaS3 { writer_epoch, .. }
             | PeerWalEventKind::StartDetach { writer_epoch, .. }
+            | PeerWalEventKind::SendDropReplica { writer_epoch, .. }
             | PeerWalEventKind::DropReplica { writer_epoch, .. } => {
                 record_epoch(*writer_epoch);
             }
@@ -148,6 +149,8 @@ fn normalize_cell_trace(
     // `StartBackupDrain`, never for deriving post-state fields).
     let mut host_inc = [1u8; 3];
     let mut inc_map: HashMap<bucket_cell::layout::WalId, (u8, u8)> = HashMap::new();
+    let mut send_drops: HashMap<u64, (u64, bucket_cell::layout::WalId)> = HashMap::new();
+    let mut matched_drops: HashSet<u64> = HashSet::new();
     let mut has_writer = [false; 3];
     let mut has_replica = [false; 3];
     let mut out = Vec::new();
@@ -448,11 +451,29 @@ fn normalize_cell_trace(
                         head_peer,
                     });
                 }
+                PeerWalEventKind::SendDropReplica { backup_inc, writer_epoch, drop_id } => {
+                    let Some(&host) = node_to_host.get(&ev.host) else { continue };
+                    assert!(*drop_id != 0, "SendDropReplica must carry non-zero drop_id");
+                    assert!(
+                        send_drops.insert(*drop_id, (*writer_epoch, *backup_inc)).is_none(),
+                        "duplicate SendDropReplica drop_id={drop_id}"
+                    );
+                    let &(backup_host, b_inc) = inc_map.get(backup_inc).unwrap_or_else(|| {
+                        panic!("SendDropReplica unknown backup incarnation {backup_inc:?}")
+                    });
+                    out.push(PeerWalTraceEvent::SendDropReplica {
+                        host,
+                        backup_host,
+                        backup_inc: b_inc,
+                        writer_epoch: map_epoch(*writer_epoch),
+                    });
+                }
                 PeerWalEventKind::DropReplica {
                     backup_host,
                     backup_inc,
                     writer_epoch,
                     is_sweep,
+                    drop_id,
                 } => {
                     let Some(&b) = node_to_host.get(backup_host) else { continue };
                     let b_inc = match inc_map.get(backup_inc) {
@@ -464,12 +485,31 @@ fn normalize_cell_trace(
                     };
                     let epoch = map_epoch(*writer_epoch);
                     if *is_sweep {
+                        assert!(
+                            drop_id.is_none(),
+                            "SweepReplica must not carry drop_id={drop_id:?}"
+                        );
                         out.push(PeerWalTraceEvent::SweepReplica {
                             backup_host: b,
                             backup_inc: b_inc,
                             writer_epoch: epoch,
                         });
                     } else {
+                        let did =
+                            drop_id.expect("explicit non-sweep DropReplica must carry a drop_id");
+                        assert!(did != 0, "non-sweep DropReplica drop_id must be non-zero");
+                        assert!(
+                            matched_drops.insert(did),
+                            "duplicate DropReplica for drop_id={did}"
+                        );
+                        let &(send_epoch, send_inc) = send_drops.get(&did).unwrap_or_else(|| {
+                            panic!("uncorrelated DropReplica drop_id={did} without SendDropReplica")
+                        });
+                        assert_eq!(
+                            (send_epoch, send_inc),
+                            (*writer_epoch, *backup_inc),
+                            "DropReplica drop_id={did} metadata mismatch"
+                        );
                         out.push(PeerWalTraceEvent::DropReplica {
                             backup_host: b,
                             backup_inc: b_inc,

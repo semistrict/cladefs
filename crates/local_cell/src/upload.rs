@@ -696,6 +696,9 @@ struct Progress {
     /// How the cell's disk refuses what the uploader does on it, by step ([`Shared::refused`]).
     gathering: Refusals,
     recording: Refusals,
+    /// How often the disk failed a read of a segment's for its upload, past what the bucket's writer
+    /// tries without asking, and how it last did ([`Shared::goes_on_reading`]).
+    unreadable: (u64, Option<Failure>),
     /// Whether uploads wait for the recording, as many as may be go unrecorded
     /// ([`MAX_UNRECORDED_SEGMENTS`]).
     uploads_wait_for_records: bool,
@@ -1633,6 +1636,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         true
     }
 
+    /// Whether the bucket's writer is to go on trying to read the object at `key` off the cell's disk,
+    /// which has failed to with `err` for about a minute (board 19948): until it does, or the uploader
+    /// stops. Nothing after it is acknowledged meanwhile, so what waits for an upload is told each time
+    /// ([`Shared::wait`]).
+    fn goes_on_reading(&self, key: &str, err: &std::io::Error) -> bool {
+        {
+            let mut progress = self.progress();
+            if progress.stop || progress.failed.is_some() {
+                return false;
+            }
+            let errno = std::io::Error::from_raw_os_error(err.raw_os_error().unwrap_or(libc::EIO));
+            let why = Failure::local(errno, format!("reading {key} for its upload"));
+            progress.unreadable = (progress.unreadable.0 + 1, Some(why));
+        }
+        self.changed.notify(usize::MAX);
+        true
+    }
+
     /// The cell's disk took `step`.
     fn accepted(&self, step: Step) {
         *self.progress().refusals(step) = Refusals::default();
@@ -1790,7 +1811,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// cladefs: returns once the progress has what `awaited` waits for, done or failed, holding no
     /// thread while it waits (TASK-685.3). Listener is registered before checking state so
-    /// lock-free fast-WAL / replicator durability updates can never lose a wakeup.
+    /// lock-free fast-WAL / replicator durability updates can never lose a wakeup. Fails if the cell's
+    /// disk fails a read for an upload meanwhile, as it has for long ([`Shared::goes_on_reading`]):
+    /// not for one before it waited, as the disk may work by now.
     async fn wait(&self, awaited: Awaited) -> Result<(), Failure> {
         struct LagWaitGuard<'a> {
             host: Option<&'a crate::Host>,
@@ -1807,12 +1830,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             host: self.host.as_deref(),
             started: std::time::Instant::now(),
         });
+        let unread = self.progress().unreadable.0;
         loop {
             let changed = self.changed.listen();
             {
                 let progress = self.progress();
                 if let Some(reached) = self.reached(&progress, awaited) {
                     return reached;
+                }
+                if let (times, Some(why)) = &progress.unreadable
+                    && *times > unread
+                {
+                    return Err(why.clone());
                 }
             }
             changed.await;
@@ -3085,7 +3114,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         (placement, whole): (u64, Option<WholeLog>),
     ) -> Result<Arc<Writer<B>>, Failure> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
-        let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
+        let shared = Arc::downgrade(self);
+        let writer =
+            writer.uploading_within(self.uploads.clone()).while_unreadable(move |key, err| {
+                shared.upgrade().is_some_and(|shared| shared.goes_on_reading(key, err))
+            });
+        let writer = Arc::new(writer);
         let keys = writer.keys().clone();
         // Propagate the target cell's owning bucket storage ratchet into `LocalCell` framing and
         // WAL recovery so routed member cells respect their member bucket's ratchet (board 15225)

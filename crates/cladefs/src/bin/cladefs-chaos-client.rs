@@ -750,6 +750,8 @@ mod linux_main {
         home_bucket: String,
         control_client: Mutex<Option<CladefsdClient<Channel>>>,
         open_cells: Mutex<HashMap<(u64, u64), Arc<CellClient>>>,
+        version_readers: Mutex<HashMap<u64, Arc<CellClient>>>,
+        next_reader_id: AtomicU64,
         cell_io_locks: Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>,
         seeded_eager_cells: Mutex<[Option<(u64, u64, u64)>; 2]>,
         panic_line: Mutex<Option<String>>,
@@ -765,6 +767,8 @@ mod linux_main {
                 home_bucket: detect_home_bucket(),
                 control_client: Mutex::new(None),
                 open_cells: Mutex::new(HashMap::new()),
+                version_readers: Mutex::new(HashMap::new()),
+                next_reader_id: AtomicU64::new(1),
                 cell_io_locks: Mutex::new(HashMap::new()),
                 seeded_eager_cells: Mutex::new([None, None]),
                 panic_line: Mutex::new(None),
@@ -876,6 +880,19 @@ mod linux_main {
             }
             count
         }
+
+        async fn close_all_version_readers(&self) -> usize {
+            let drained: Vec<Arc<CellClient>> = {
+                let mut open = self.version_readers.lock().await;
+                open.drain().map(|(_, c)| c).collect()
+            };
+            let count = drained.len();
+            if count > 0 {
+                // A panic in its drop was printed by the hook; closed either way.
+                let _ = tokio::task::spawn_blocking(move || drop(drained)).await;
+            }
+            count
+        }
     }
 
     fn run_agent(args: &[String]) -> Result<()> {
@@ -978,11 +995,18 @@ mod linux_main {
             "CloseCell" => op_close_cell(state, req).await,
             "CloseAllCells" => {
                 let closed = state.close_all_cells().await;
-                json!({ "ok": true, "closed": closed })
+                let closed_readers = state.close_all_version_readers().await;
+                json!({ "ok": true, "closed": closed, "closed_readers": closed_readers })
             }
             "DeleteCell" => op_delete_cell(state, req).await,
             "ForkCell" => op_fork_cell(state, req).await,
             "MakeVersion" => op_make_version(state, req).await,
+            "ReadVersion" => op_read_version(state, req).await,
+            "ModelInitBlockImage" => op_model_init_block_image(state, req).await,
+            "ModelOpenVersionReader" => op_model_open_version_reader(state, req).await,
+            "ModelReadVersionExtents" => op_model_read_version_extents(state, req).await,
+            "ModelCloseVersionReader" => op_model_close_version_reader(state, req).await,
+            "ModelHandover" => op_model_handover(state, req).await,
             "CommitExtents" => op_commit_extents(state, req).await,
             "VerifyExtents" => op_verify_extents(state, req).await,
             "ModelAllocSeq" => op_model_alloc_seq(state, req).await,
@@ -1006,6 +1030,7 @@ mod linux_main {
             "DecommissionHost" => op_decommission_host(state, req).await,
             "GetIncarnation" => op_get_incarnation(state).await,
             "DrainHost" => op_drain_host(state, req).await,
+            "StopDaemon" => op_stop_daemon(state, req).await,
             other => transient_reply(format!("unknown op {other:?}")),
         }
     }
@@ -5873,6 +5898,15 @@ mod linux_main {
         let headroom_percent =
             req.get("headroom_percent").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         let clear_headroom = req_bool(req, "clear_headroom", false);
+        let placement = match req_str(req, "placement") {
+            None => None,
+            Some("drain") => Some(proto::DiskPlacementMode::DiskPlacementDrain as i32),
+            Some("read_only") => Some(proto::DiskPlacementMode::DiskPlacementReadOnly as i32),
+            Some("read_write") => Some(proto::DiskPlacementMode::DiskPlacementReadWrite as i32),
+            Some(other) => {
+                return transient_reply(format!("SetDiskGovernance unknown placement {other:?}"));
+            }
+        };
 
         let mut client = match state.control_client().await {
             Ok(c) => c,
@@ -5889,7 +5923,7 @@ mod linux_main {
             clear_headroom,
             dirty_budget_bytes,
             clear_dirty_budget,
-            placement: None,
+            placement,
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.set_disk_governance(grpc_req)).await
         {
@@ -6232,6 +6266,7 @@ mod linux_main {
         // Close all agent-held CellClient connections before SIGTERM (simulating VMs already
         // migrated/stopped by sandbox-host).
         let closed = state.close_all_cells().await;
+        let _closed_readers = state.close_all_version_readers().await;
 
         let mut drained_incarnation = 0u64;
         if let Ok(mut client) = state.control_client().await
@@ -6313,6 +6348,522 @@ mod linux_main {
             "drained_incarnation": drained_incarnation,
             "wiped": wipe_disk,
         })
+    }
+
+    async fn op_stop_daemon(state: &AgentState, req: &Value) -> Value {
+        let timeout_ms = req_u64(req, "timeout_ms", 4000).clamp(500, 15_000);
+        let closed = state.close_all_cells().await;
+        let _closed_readers = state.close_all_version_readers().await;
+        let mut stopped_incarnation = 0u64;
+        if let Ok(mut client) = state.control_client().await
+            && let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                client.get_stats(proto::GetStatsRequest {
+                    wait_ms: 0,
+                    leave_out_histograms: true,
+                    leave_out_guests: true,
+                    leave_out_vms: true,
+                }),
+            )
+            .await
+        {
+            stopped_incarnation = resp.into_inner().incarnation;
+        }
+        state.invalidate_control().await;
+
+        let pid_path = Path::new("/run/cladefsd/cladefsd.pid");
+        let Ok(pid_str) = std::fs::read_to_string(pid_path) else {
+            return transient_reply("StopDaemon: cladefsd.pid absent");
+        };
+        let Ok(pid) = pid_str.trim().parse::<i32>() else {
+            return transient_reply(format!("StopDaemon: invalid pid {pid_str:?}"));
+        };
+        if pid <= 1 {
+            return transient_reply(format!("StopDaemon: refusing pid {pid}"));
+        }
+
+        let kill_marker = Path::new("/tmp/intentional-kill");
+        if let Err(e) = std::fs::write(kill_marker, b"1\n") {
+            return transient_reply(format!("StopDaemon: writing intentional-kill marker: {e}"));
+        }
+
+        // SAFETY: `pid` was parsed as a positive process ID (> 1) from `/run/cladefsd/cladefsd.pid`.
+        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        if rc != 0 {
+            // Marker cleanup on failed signal: best-effort, harmless if already absent.
+            let _ = std::fs::remove_file(kill_marker);
+            return transient_reply(format!(
+                "StopDaemon: kill({pid}, SIGKILL) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Some(panic_line) = state.check_panic().await {
+                return fatal_reply("cladefsd_panic", panic_line);
+            }
+            // SAFETY: signal 0 only checks process existence without delivering a signal.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !exited {
+            return transient_reply(format!(
+                "StopDaemon: pid {pid} still alive after {timeout_ms}ms"
+            ));
+        }
+        json!({
+            "ok": true,
+            "pid": pid,
+            "closed_cells": closed,
+            "stopped_incarnation": stopped_incarnation,
+        })
+    }
+
+    async fn op_read_version(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        let version = req_u64(req, "version", 0);
+        let offset = req_u64(req, "offset", 0);
+        let len = u32::try_from(req_u64(req, "len", 0)).unwrap_or(0);
+        if cell == 0 || version == 0 {
+            return transient_reply("ReadVersion requires non-zero cell and version");
+        }
+        let mut client = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+        let grpc_req = proto::ReadVersionRequest { tenant, cell, version, offset, len };
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.read_version(grpc_req)).await {
+            Ok(Ok(resp)) => {
+                let inner = resp.into_inner();
+                json!({
+                    "ok": true,
+                    "capacity": inner.capacity,
+                    "data_hex": encode_hex(&inner.data),
+                })
+            }
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                classify_tonic_status("ReadVersion", &status)
+            }
+            // Timed out: answered as a transient failure, naming the call.
+            Err(_) => {
+                state.invalidate_control().await;
+                transient_reply("ReadVersion timeout")
+            }
+        }
+    }
+
+    async fn op_model_init_block_image(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        let capacity = req_u64(req, "capacity", 64 * 1024);
+        let uploaded = req_bool(req, "uploaded", true);
+        if cell == 0 {
+            return transient_reply("ModelInitBlockImage requires non-zero cell");
+        }
+        let Some(hex_str) = req_str(req, "data_hex") else {
+            return transient_reply("ModelInitBlockImage requires data_hex");
+        };
+        let data = match decode_hex(hex_str) {
+            Ok(d) => d,
+            Err(e) => return transient_reply(format!("ModelInitBlockImage hex: {e:#}")),
+        };
+        let key = (tenant, cell);
+        let io_lock = state.cell_io_lock(key).await;
+        let _guard = io_lock.lock().await;
+        // Close any existing cached handle so block attach starts cleanly and leaves no open writer.
+        let _ = state.close_cell_now(key).await;
+
+        let vms_sock = state.vms_sock.clone();
+        let cid = CellId { tenant, id: cell };
+        let opened = tokio::task::spawn_blocking(move || {
+            DaemonConnection::connect(&vms_sock)?.open_cell(cid)
+        })
+        .await;
+        let client = match opened {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => return classify_cladefs_error("ModelInitBlockImage.open", &err),
+            Err(e) => return transient_reply(format!("ModelInitBlockImage.open join: {e}")),
+        };
+        let res = async {
+            tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.block_attach_async())
+                .await
+                .map_err(|_| Errno::ETIMEDOUT)??;
+            let runs = [cladefs_wire::codec::BlockRun { offset: 0, len: data.len() as u64 }];
+            let bufs = [VolatileSlice::from(data.as_slice())];
+            tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                client.block_commit_async(&runs, &bufs, Some(capacity), true, uploaded, false),
+            )
+            .await
+            .map_err(|_| Errno::ETIMEDOUT)??;
+            Ok::<_, Errno>(())
+        }
+        .await;
+        // Close the temporary block-image guest handle before returning so MakeVersion can proceed.
+        let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+        match res {
+            Ok(()) => json!({ "ok": true, "capacity": capacity }),
+            Err(errno) => classify_errno("ModelInitBlockImage", errno),
+        }
+    }
+
+    async fn op_model_open_version_reader(state: &AgentState, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        let version = req_u64(req, "version", 0);
+        let kind = req_str(req, "kind").unwrap_or("disk").to_owned();
+        if cell == 0 || version == 0 {
+            return transient_reply("ModelOpenVersionReader requires non-zero cell and version");
+        }
+        let vms_sock = state.vms_sock.clone();
+        let cid = CellId { tenant, id: cell };
+        let opened = tokio::task::spawn_blocking(move || {
+            let conn = DaemonConnection::connect(&vms_sock)?;
+            if kind == "sqlite" {
+                conn.open_sqlite_version(cid, version)
+            } else {
+                let target = cid.to_string();
+                conn.open_disk_version(Path::new(&target), version)
+            }
+        })
+        .await;
+        match opened {
+            Ok(Ok(client)) => {
+                let reader_id = state.next_reader_id.fetch_add(1, Ordering::Relaxed);
+                state.version_readers.lock().await.insert(reader_id, Arc::new(client));
+                json!({ "ok": true, "reader_id": reader_id })
+            }
+            Ok(Err(err)) => classify_cladefs_error("ModelOpenVersionReader", &err),
+            Err(e) => transient_reply(format!("ModelOpenVersionReader join: {e}")),
+        }
+    }
+
+    async fn op_model_read_version_extents(state: &AgentState, req: &Value) -> Value {
+        let reader_id = req_u64(req, "reader_id", 0);
+        let Some(extents) = req.get("extents").and_then(Value::as_array) else {
+            return transient_reply("ModelReadVersionExtents requires extents array");
+        };
+        let client = {
+            let guard = state.version_readers.lock().await;
+            guard.get(&reader_id).cloned()
+        };
+        let Some(client) = client else {
+            return transient_reply(format!(
+                "ModelReadVersionExtents unknown reader_id {reader_id}"
+            ));
+        };
+        let mut results = Vec::with_capacity(extents.len());
+        for entry in extents {
+            let ext_cell = req_u64(entry, "cell", client.cell());
+            let ext_seq = req_u64(entry, "seq", 0);
+            let len = usize::try_from(req_u64(entry, "len", 4096)).unwrap_or(4096);
+            let mut buf = vec![0u8; len];
+            let read_res = {
+                let mut slices = [VolatileSliceMut::from(buf.as_mut_slice())];
+                tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    client.read_async(
+                        ExtentId { cell: ext_cell, sequence: ext_seq },
+                        0,
+                        &mut slices,
+                    ),
+                )
+                .await
+            };
+            match read_res {
+                Ok(Ok(())) => results.push(json!({
+                    "cell": ext_cell,
+                    "seq": ext_seq,
+                    "status": "ok",
+                    "data_hex": encode_hex(&buf),
+                })),
+                Ok(Err(Errno::ENOENT)) => results.push(json!({
+                    "cell": ext_cell,
+                    "seq": ext_seq,
+                    "status": "enoent",
+                    "errno": "ENOENT",
+                    "raw_errno": Errno::ENOENT.raw(),
+                })),
+                Ok(Err(errno)) => {
+                    if is_fatal_errno(errno) {
+                        return classify_errno("ModelReadVersionExtents.read", errno);
+                    }
+                    results.push(json!({
+                        "cell": ext_cell,
+                        "seq": ext_seq,
+                        "status": "err",
+                        "errno": errno.name().unwrap_or("UNKNOWN"),
+                        "raw_errno": errno.raw(),
+                    }));
+                }
+                // Timed out: report ETIMEDOUT to the independent driver oracle.
+                Err(_) => results.push(json!({
+                    "cell": ext_cell,
+                    "seq": ext_seq,
+                    "status": "err",
+                    "errno": "ETIMEDOUT",
+                    "raw_errno": Errno::ETIMEDOUT.raw(),
+                })),
+            }
+        }
+        json!({ "ok": true, "results": results })
+    }
+
+    async fn op_model_close_version_reader(state: &AgentState, req: &Value) -> Value {
+        let reader_id = req_u64(req, "reader_id", 0);
+        let removed = state.version_readers.lock().await.remove(&reader_id);
+        let closed = removed.is_some();
+        if let Some(client) = removed {
+            // A panic in its drop was printed by the hook; closed either way.
+            let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+        }
+        json!({ "ok": true, "closed": closed })
+    }
+
+    fn parse_handover_plan(req: &Value) -> Result<proto::CellHandover, String> {
+        let secret_hex = req_str(req, "secret_hex")
+            .ok_or_else(|| "ModelHandover requires secret_hex".to_owned())?;
+        let secret =
+            decode_hex(secret_hex).map_err(|e| format!("ModelHandover secret_hex: {e:#}"))?;
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        if cell == 0 {
+            return Err("ModelHandover requires non-zero cell".to_owned());
+        }
+        let hc = proto::HandoverCell {
+            cell,
+            source_token: req_u64(req, "source_token", 0),
+            target_token: req_u64(req, "target_token", 0),
+            committed: req_u64(req, "committed", 0),
+            writer_epoch: req_u64(req, "writer_epoch", 0),
+            source_incarnation: req_u64(req, "source_incarnation", 0),
+            target_incarnation: req_u64(req, "target_incarnation", 0),
+        };
+        Ok(proto::CellHandover { secret, tenant, cells: vec![hc] })
+    }
+
+    async fn op_model_handover(state: &AgentState, req: &Value) -> Value {
+        let phase = req_str(req, "phase").unwrap_or("");
+        let plan = match parse_handover_plan(req) {
+            Ok(p) => p,
+            Err(e) => return transient_reply(e),
+        };
+        let tenant = plan.tenant;
+        let cell = plan.cells[0].cell;
+        let mut client = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+        let res: Result<Value, Status> = match phase {
+            "allow" => tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                client.allow_cell_pre_copy(proto::AllowCellPreCopyRequest { plan: Some(plan) }),
+            )
+            .await
+            .map_or_else(
+                |_| Ok(transient_reply("ModelHandover(allow) timeout")),
+                |r| r.map(|_| json!({ "ok": true, "phase": phase })),
+            ),
+            "cancel" => tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                client.cancel_cell_pre_copy(proto::CancelCellPreCopyRequest { plan: Some(plan) }),
+            )
+            .await
+            .map_or_else(
+                |_| Ok(transient_reply("ModelHandover(cancel) timeout")),
+                |r| r.map(|_| json!({ "ok": true, "phase": phase })),
+            ),
+            "pre-copy" => {
+                let peer = req_str(req, "peer").unwrap_or_default().to_owned();
+                let max_rounds = u32::try_from(req_u64(req, "max_rounds", 2)).unwrap_or(2);
+                let stop_below_bytes = req_u64(req, "stop_below_bytes", 0);
+                tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    client.pre_copy_cell_handover(proto::PreCopyCellHandoverRequest {
+                        plan: Some(plan),
+                        peer,
+                        max_rounds,
+                        stop_below_bytes,
+                    }),
+                )
+                .await
+                .map_or_else(
+                    |_| Ok(transient_reply("ModelHandover(pre-copy) timeout")),
+                    |r| {
+                        r.map(|resp| {
+                            let inner = resp.into_inner();
+                            json!({
+                                "ok": true,
+                                "phase": phase,
+                                "rounds": inner.rounds,
+                                "transferred_bytes": inner.transferred_bytes,
+                            })
+                        })
+                    },
+                )
+            }
+            "quiesce" => {
+                let source_token = plan.cells[0].source_token;
+                tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    client.quiesce_cell_handover(proto::QuiesceCellHandoverRequest {
+                        tenant,
+                        cell,
+                        source_token,
+                    }),
+                )
+                .await
+                .map_or_else(
+                    |_| Ok(transient_reply("ModelHandover(quiesce) timeout")),
+                    |r| match r {
+                        Ok(resp) => {
+                            let inner = resp.into_inner();
+                            Ok(json!({
+                                "ok": true,
+                                "phase": phase,
+                                "committed": inner.committed,
+                                "writer_epoch": inner.writer_epoch,
+                            }))
+                        }
+                        Err(status) if control::errno(&status) == Some(Errno::ENOENT) => {
+                            Ok(json!({
+                                "ok": true,
+                                "phase": phase,
+                                "committed": 0,
+                                "writer_epoch": 0,
+                            }))
+                        }
+                        Err(status) => Err(status),
+                    },
+                )
+            }
+            "start" => {
+                // Close any agent-held guest handle before StartCellHandover so start does not EBUSY.
+                let _ = state.close_cell_now((tenant, cell)).await;
+                tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    client
+                        .start_cell_handover(proto::StartCellHandoverRequest { plan: Some(plan) }),
+                )
+                .await
+                .map_or_else(
+                    |_| Ok(transient_reply("ModelHandover(start) timeout")),
+                    |r| {
+                        r.map(|resp| {
+                            let inner = resp.into_inner();
+                            let digests_hex: Vec<String> =
+                                inner.digests.iter().map(|d| encode_hex(d)).collect();
+                            let offers: Vec<Value> = inner
+                                .offers
+                                .iter()
+                                .map(|o| {
+                                    json!({
+                                        "copy": o.copy,
+                                        "swaps": o.swaps,
+                                        "whole_through": o.whole_through,
+                                        "epoch": o.epoch,
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "ok": true,
+                                "phase": phase,
+                                "digests_hex": digests_hex,
+                                "offers": offers,
+                            })
+                        })
+                    },
+                )
+            }
+            "receive" => {
+                let peer = req_str(req, "peer").unwrap_or_default().to_owned();
+                let mut digests = Vec::new();
+                if let Some(arr) = req.get("digests_hex").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(h) = item.as_str() else {
+                            return transient_reply("ModelHandover(receive) non-string digest");
+                        };
+                        match decode_hex(h) {
+                            Ok(bytes) => digests.push(bytes),
+                            Err(e) => {
+                                return transient_reply(format!(
+                                    "ModelHandover(receive) digest: {e:#}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut offers = Vec::new();
+                if let Some(arr) = req.get("offers").and_then(Value::as_array) {
+                    for item in arr {
+                        offers.push(proto::CellOffer {
+                            copy: req_u64(item, "copy", 0),
+                            swaps: req_u64(item, "swaps", 0),
+                            whole_through: req_opt_u64(item, "whole_through"),
+                            epoch: req_u64(item, "epoch", 0),
+                        });
+                    }
+                }
+                tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    client.receive_cell_handover(proto::ReceiveCellHandoverRequest {
+                        plan: Some(plan),
+                        peer,
+                        digests,
+                        offers,
+                    }),
+                )
+                .await
+                .map_or_else(
+                    |_| Ok(transient_reply("ModelHandover(receive) timeout")),
+                    |r| r.map(|_| json!({ "ok": true, "phase": phase })),
+                )
+            }
+            "finish" => tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                client.finish_cell_handover(proto::FinishCellHandoverRequest { plan: Some(plan) }),
+            )
+            .await
+            .map_or_else(
+                |_| Ok(transient_reply("ModelHandover(finish) timeout")),
+                |r| r.map(|_| json!({ "ok": true, "phase": phase })),
+            ),
+            "abort" => tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                client.abort_cell_handover(proto::AbortCellHandoverRequest { plan: Some(plan) }),
+            )
+            .await
+            .map_or_else(
+                |_| Ok(transient_reply("ModelHandover(abort) timeout")),
+                |r| match r {
+                    Ok(_) => Ok(json!({ "ok": true, "phase": phase, "moved": false })),
+                    Err(status) if control::errno(&status) == Some(Errno::EEXIST) => {
+                        Ok(json!({ "ok": true, "phase": phase, "moved": true }))
+                    }
+                    Err(status) => Err(status),
+                },
+            ),
+            other => Ok(transient_reply(format!("ModelHandover unknown phase {other:?}"))),
+        };
+        match res {
+            Ok(reply) => reply,
+            Err(status) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                classify_tonic_status(&format!("ModelHandover({phase})"), &status)
+            }
+        }
     }
 
     fn run_orchestrate(args: &[String]) -> Result<()> {
