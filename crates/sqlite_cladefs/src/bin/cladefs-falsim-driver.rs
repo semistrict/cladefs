@@ -3451,8 +3451,7 @@ mod linux_main {
 
         let make_eph = prefer_ephemeral || rng.chance(60);
         if make_eph && st.eph_cells.len() < 4 {
-            let cmd =
-                format!("cladefsctl --timeout 2 fork-version --ephemeral {cid} {}", ver_id.0);
+            let cmd = format!("cladefsctl --timeout 2 fork-version --ephemeral {cid} {}", ver_id.0);
             match agent_exec(&st.hosts[host], 1500, &cmd) {
                 AgentReply::Ok(0, out) => {
                     if let Some(eid) = extract_cell_id(&out) {
@@ -3766,8 +3765,7 @@ mod linux_main {
                 return;
             }
             // Chaos: evicted or not, the cell moves the same.
-            let _ =
-                agent_exec(&st.hosts[host], 1200, "cladefsctl --timeout 1 shrink-memory 0");
+            let _ = agent_exec(&st.hosts[host], 1200, "cladefsctl --timeout 1 shrink-memory 0");
             let ephemeral = st.mem_cells[idx].ephemeral;
             let moved = if ephemeral {
                 let mover = Mover::between(st, host, dst);
@@ -3878,11 +3876,7 @@ mod linux_main {
             }
             2 => {
                 // shrink-memory 0 + stat
-                let _ = agent_exec(
-                    &st.hosts[host],
-                    1200,
-                    "cladefsctl --timeout 1 shrink-memory 0",
-                );
+                let _ = agent_exec(&st.hosts[host], 1200, "cladefsctl --timeout 1 shrink-memory 0");
                 bucket_cell::buggify::probe("op_shrink_memory");
             }
             _ => {
@@ -3942,11 +3936,8 @@ mod linux_main {
                 if st.disk_cells[idx].stale_hosts.contains(&peer) {
                     // Chaos, best effort: a host down or a cell gone already is the state the
                     // oracle tracks.
-                    let _ = agent_exec(
-                        &peer_addr,
-                        800,
-                        &format!("cladefsctl --timeout 1 drop {cid}"),
-                    );
+                    let _ =
+                        agent_exec(&peer_addr, 800, &format!("cladefsctl --timeout 1 drop {cid}"));
                     st.disk_cells[idx].stale_hosts.retain(|&h| h != peer);
                 }
                 let seed = 8000 + st.op_seq;
@@ -4060,13 +4051,8 @@ mod linux_main {
         let cid = st.sqlite_cells[idx].id.clone();
         let new_token = st.sqlite_cells[idx].token + 1;
         // Chaos, best effort: a host down or a cell gone already is the state the oracle tracks.
-        let _ = agent_exec(
-            &st.hosts[new_host],
-            800,
-            &format!("cladefsctl --timeout 1 drop {cid}"),
-        );
-        let cmd =
-            format!("cladefsctl --timeout 2 take --kind sqlite 16777216 {cid} {new_token}");
+        let _ = agent_exec(&st.hosts[new_host], 800, &format!("cladefsctl --timeout 1 drop {cid}"));
+        let cmd = format!("cladefsctl --timeout 2 take --kind sqlite 16777216 {cid} {new_token}");
         match agent_exec(&st.hosts[new_host], 1500, &cmd) {
             AgentReply::Ok(0, _) => {
                 st.sqlite_cells[idx].owner = new_host;
@@ -4773,9 +4759,8 @@ mod linux_main {
                     return;
                 }
                 let new_sz = (1 + rng.range(48)) * 4096;
-                let cmd = format!(
-                    "cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} resize {new_sz}"
-                );
+                let cmd =
+                    format!("cladefs-falsim-driver block-op {VMS_SOCK_PATH} {cid} resize {new_sz}");
                 let next_states: Vec<Vec<u8>> = st.block_cells[idx]
                     .possible_states
                     .iter()
@@ -6248,9 +6233,7 @@ mod linux_main {
             let tenant = 750 + (seq % 12);
             let do_shred = rng.chance(40);
             let shred_part = if do_shred {
-                format!(
-                    "cladefsctl --timeout 1 shred-tenant {tenant} >/dev/null 2>&1 || true;"
-                )
+                format!("cladefsctl --timeout 1 shred-tenant {tenant} >/dev/null 2>&1 || true;")
             } else {
                 String::new()
             };
@@ -6340,9 +6323,7 @@ mod linux_main {
                     let _ = agent_exec(
                         &st.hosts[host],
                         1000,
-                        &format!(
-                            "cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true"
-                        ),
+                        &format!("cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true"),
                     );
                     return;
                 }
@@ -6476,9 +6457,7 @@ mod linux_main {
                 let _ = agent_exec(
                     &st.hosts[peer],
                     1000,
-                    &format!(
-                        "cladefsctl --timeout 1 delete {forked_id} >/dev/null 2>&1 || true"
-                    ),
+                    &format!("cladefsctl --timeout 1 delete {forked_id} >/dev/null 2>&1 || true"),
                 );
             }
             // Chaos, best effort: a host down or a cell gone already is the state the oracle
@@ -6882,11 +6861,8 @@ mod linux_main {
                 let tok = st.disk_cells[i].token + 10;
                 // Chaos, best effort: a host down or a cell gone already is the state the oracle
                 // tracks.
-                let _ = agent_exec(
-                    &st.hosts[dst],
-                    1000,
-                    &format!("cladefsctl --timeout 1 drop {cid}"),
-                );
+                let _ =
+                    agent_exec(&st.hosts[dst], 1000, &format!("cladefsctl --timeout 1 drop {cid}"));
                 if let AgentReply::Ok(0, _) = agent_exec(
                     &st.hosts[dst],
                     1400,
@@ -6908,11 +6884,8 @@ mod linux_main {
                 let tok = st.block_cells[i].token + 10;
                 // Chaos, best effort: a host down or a cell gone already is the state the oracle
                 // tracks.
-                let _ = agent_exec(
-                    &st.hosts[dst],
-                    1000,
-                    &format!("cladefsctl --timeout 1 drop {cid}"),
-                );
+                let _ =
+                    agent_exec(&st.hosts[dst], 1000, &format!("cladefsctl --timeout 1 drop {cid}"));
                 if let AgentReply::Ok(0, _) = agent_exec(
                     &st.hosts[dst],
                     1400,
