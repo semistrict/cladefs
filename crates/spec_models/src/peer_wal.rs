@@ -329,9 +329,9 @@ pub struct PeerWalModel {
     pub allow_double_loss: bool,
     /// Cells close with commits S3 lacks, their logs left on their hosts, and move between hosts.
     pub allow_moves: bool,
-    /// A writer may give up attaching a peer, and drop it. Only traces need it: the peer acknowledged
-    /// nothing, so exhaustive checks would only grow.
-    pub allow_attach_abort: bool,
+    /// A writer may give up attaching a peer, and the `Drop` of an abandoned attach or of either end
+    /// of a hand-off may be lost. Only traces need these steps, and exhaustive checks would grow.
+    pub traced_aborts: bool,
     /// Hand-overs are asked for again once their moves landed, their target's daemon restarted.
     pub asks_again: bool,
     pub track_witnesses: bool,
@@ -352,7 +352,7 @@ impl PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
-        allow_attach_abort: false,
+        traced_aborts: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -371,7 +371,7 @@ impl PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
-        allow_attach_abort: false,
+        traced_aborts: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -390,7 +390,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
-        allow_attach_abort: false,
+        traced_aborts: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -409,7 +409,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
-        allow_attach_abort: false,
+        traced_aborts: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -427,7 +427,7 @@ impl PeerWalModel {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
-        allow_attach_abort: false,
+        traced_aborts: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
@@ -451,7 +451,7 @@ impl PeerWalModel {
         max_epochs: 3,
         allow_failover: false,
         allow_moves: true,
-        allow_attach_abort: false,
+        traced_aborts: false,
         ..Self::CORE
     };
     /// [`Self::MOVES`], and a target that crashes once its writer took the cell.
@@ -636,9 +636,8 @@ pub enum Action {
     IssueAttachCas { h: u8 },
     /// In-flight attach CAS of `h` lands in `<C>head`.
     LandAttachCas { h: u8 },
-    /// Serving host `h` gives up attaching its target, whose replica stays until a `Drop` or a
-    /// sweep removes it.
-    AbortAttach { h: u8 },
+    /// Serving host `h` gives up attaching its target and drops it.
+    AbortAttach { h: u8, drop_lost: bool },
 
     /// Serving host `h` creates the next local commit (`committed + 1`), either opening a new
     /// segment (`mid_segment == false`) or continuing the prior segment without a 4 KiB header
@@ -670,9 +669,9 @@ pub enum Action {
     IssueHandoffCas { h: u8 },
     /// In-flight handoff CAS of `h` lands in `<C>head` (atomically before `h` learns it, then
     /// `LearnHandoffCas` notifies `h`, modeling in-flight CAS races!).
-    LandHandoffCas { h: u8 },
+    LandHandoffCas { h: u8, drop_lost: bool },
     /// Serving host `h` aborts handoff back to `old` (safe only if CAS was never issued!).
-    AbortHandoff { h: u8 },
+    AbortHandoff { h: u8, drop_lost: bool },
 
     /// Serving host `h` detects uncontrolled backup failure and enters `Failover`.
     DetectBackupFailed { h: u8 },
@@ -1192,8 +1191,9 @@ impl Model for PeerWalModel {
                             } else {
                                 actions.push(Action::LandAttachCas { h });
                             }
-                            if self.allow_attach_abort {
-                                actions.push(Action::AbortAttach { h });
+                            if self.traced_aborts {
+                                actions.push(Action::AbortAttach { h, drop_lost: false });
+                                actions.push(Action::AbortAttach { h, drop_lost: true });
                             }
                             // Allow appending to `target` while attaching; if `cas_before_ack` is
                             // mutated off, also allow ACKing before CAS lands!
@@ -1343,11 +1343,17 @@ impl Model for PeerWalModel {
                                 actions.push(Action::IssueHandoffCas { h });
                             }
                             if cas_sent {
-                                actions.push(Action::LandHandoffCas { h });
+                                actions.push(Action::LandHandoffCas { h, drop_lost: false });
+                                if self.traced_aborts {
+                                    actions.push(Action::LandHandoffCas { h, drop_lost: true });
+                                }
                             }
                             // Abort handoff (allowed only before CAS is sent!).
                             if !cas_sent || !self.rules.abort_only_before_cas {
-                                actions.push(Action::AbortHandoff { h });
+                                actions.push(Action::AbortHandoff { h, drop_lost: false });
+                                if self.traced_aborts {
+                                    actions.push(Action::AbortHandoff { h, drop_lost: true });
+                                }
                             }
                         }
                         PeerCtrl::Failover { .. } => {
@@ -1714,14 +1720,17 @@ impl Model for PeerWalModel {
                     masks,
                 });
             }
-            Action::AbortAttach { h } => {
+            Action::AbortAttach { h, drop_lost } => {
                 let Some(WriterPhase::Serving { ctrl, .. }) = &mut s.writer[idx(h)] else {
                     return None;
                 };
-                let PeerCtrl::Attaching { .. } = *ctrl else {
+                let PeerCtrl::Attaching { target, .. } = *ctrl else {
                     return None;
                 };
                 *ctrl = PeerCtrl::Detached;
+                if !drop_lost && last.inc[idx(target.host)] == target.inc {
+                    s.replica[idx(target.host)] = None;
+                }
             }
             Action::LocalCommit { h, mid_segment } => {
                 let Some(WriterPhase::Serving { committed, ctrl, masks, .. }) =
@@ -1953,7 +1962,7 @@ impl Model for PeerWalModel {
                     s.name_peer(new_peer);
                 }
             }
-            Action::LandHandoffCas { h } => {
+            Action::LandHandoffCas { h, drop_lost } => {
                 let Some(WriterPhase::Serving {
                     epoch,
                     committed,
@@ -1970,7 +1979,7 @@ impl Model for PeerWalModel {
                 }
                 s.name_peer(new_peer);
                 // Drop `old`'s replica now that CAS succeeded.
-                if last.inc[idx(old.host)] == old.inc {
+                if !drop_lost && last.inc[idx(old.host)] == old.inc {
                     s.replica[idx(old.host)] = None;
                 }
                 if self.track_witnesses && last.acked >= watermark {
@@ -1988,7 +1997,7 @@ impl Model for PeerWalModel {
                     masks,
                 });
             }
-            Action::AbortHandoff { h } => {
+            Action::AbortHandoff { h, drop_lost } => {
                 let Some(WriterPhase::Serving {
                     epoch,
                     committed,
@@ -1999,7 +2008,7 @@ impl Model for PeerWalModel {
                 else {
                     return None;
                 };
-                if last.inc[idx(new_peer.host)] == new_peer.inc {
+                if !drop_lost && last.inc[idx(new_peer.host)] == new_peer.inc {
                     s.replica[idx(new_peer.host)] = None;
                 }
                 masks.old_only = 0;
@@ -2190,7 +2199,7 @@ pub fn run_all(threads: usize) {
         allow_orphan_drain: false,
         allow_double_loss: false,
         allow_moves: false,
-        allow_attach_abort: false,
+        traced_aborts: false,
         asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,

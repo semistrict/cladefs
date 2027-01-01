@@ -218,7 +218,7 @@ pub fn trace_model(rules: Rules) -> PeerWalModel {
         allow_orphan_drain: true,
         allow_double_loss: true,
         allow_moves: false,
-        allow_attach_abort: true,
+        traced_aborts: true,
         asks_again: false,
         track_witnesses: true,
         rules,
@@ -237,46 +237,52 @@ pub fn validate_peer_wal_trace(
     Ok(report)
 }
 
-/// What one host's writer knows of its backups, from its own events alone.
-#[derive(Clone, Copy, Default)]
+/// What one host may ask of its backups, from its own events alone.
+#[derive(Clone, Default)]
 struct SenderPeers {
-    /// The peer the head names as far as this writer knows: it has not taken it off itself.
+    /// The epoch this host last took the cell at.
+    epoch: u8,
+    /// The peer the head names as far as this host knows: it has not taken it off itself.
     published: Option<PeerRef>,
-    /// The peer it is attaching or handing over to, and whether it asked that peer to drop.
-    attempt: Option<(PeerRef, bool)>,
+    /// Peers it took off the head, or opened and never published.
+    droppable: Vec<PeerRef>,
 }
 
 impl SenderPeers {
-    fn land(&mut self, peer: PeerRef) -> Result<(), String> {
-        if self.attempt == Some((peer, true)) {
-            return Err(format!("{peer:?} was asked to drop before the CAS that names it landed"));
-        }
-        *self = Self { published: Some(peer), attempt: None };
-        Ok(())
+    fn publish(&mut self, peer: PeerRef) {
+        self.droppable.retain(|&p| p != peer);
+        self.published = Some(peer);
+    }
+
+    fn release(&mut self) {
+        self.droppable.extend(self.published.take());
     }
 }
 
-/// Verifies that each drop was asked for by a writer that may: one whose own CAS took the peer off
-/// the head, or that gives up an attempt to name it, which then may not land. Another writer's CAS
-/// is no excuse, as nothing orders it before the request. Each `DropReplica` uses up a request and
-/// the replica it removes: a failover asks twice, and the second must not remove a later replica.
+/// Verifies that each drop was asked for by a host that may: one whose own CAS took the peer off
+/// the head, or that gives up a stream it opened (the model then keeps it from landing). Another
+/// host's CAS is no excuse, as nothing orders it before the request. Each `DropReplica` uses up a
+/// request and the replica it removes: a failover asks twice, and the second must not remove a
+/// later replica.
 fn verify_drop_requests(
     trace: &[PeerWalTraceEvent],
     report: &TraceReport<State, Action>,
 ) -> Result<(), TraceMismatch<State, Action>> {
-    let mut senders = [SenderPeers::default(); NUM_HOSTS];
+    let mut senders: [SenderPeers; NUM_HOSTS] = Default::default();
     let mut requested: Vec<PeerRef> = Vec::new();
     let mut opened: Vec<PeerRef> = Vec::new();
     let mut replicas: Vec<PeerRef> = Vec::new();
     for (ev_idx, event) in trace.iter().enumerate() {
         let checked = match *event {
-            PeerWalTraceEvent::Take { host, head_peer, .. } => {
-                senders[hidx(host)] = SenderPeers { published: head_peer, attempt: None };
+            PeerWalTraceEvent::Take { host, head_epoch, head_peer, .. } => {
+                let sender = &mut senders[hidx(host)];
+                sender.epoch = head_epoch;
+                sender.published = head_peer;
                 Ok(())
             }
             PeerWalTraceEvent::StartAttach { host, target, .. }
             | PeerWalTraceEvent::StartHandoff { host, new_peer: target, .. } => {
-                senders[hidx(host)].attempt = Some((target, false));
+                senders[hidx(host)].droppable.push(target);
                 opened.push(target);
                 // Opened again, it replaces the replica that was there.
                 if !replicas.contains(&target) {
@@ -284,36 +290,40 @@ fn verify_drop_requests(
                 }
                 Ok(())
             }
-            PeerWalTraceEvent::LandAttachCas { host, peer, .. }
-            | PeerWalTraceEvent::LandHandoffCas { host, new_peer: peer, .. } => {
-                senders[hidx(host)].land(peer)
+            PeerWalTraceEvent::LandAttachCas { host, peer, .. } => {
+                senders[hidx(host)].publish(peer);
+                Ok(())
+            }
+            PeerWalTraceEvent::LandHandoffCas { host, new_peer, .. } => {
+                let sender = &mut senders[hidx(host)];
+                sender.release();
+                sender.publish(new_peer);
+                Ok(())
             }
             PeerWalTraceEvent::FinishRecovery { host, .. }
             | PeerWalTraceEvent::FinishFailover { host, .. }
             | PeerWalTraceEvent::FinishDetach { host, .. } => {
-                senders[hidx(host)].published = None;
+                senders[hidx(host)].release();
                 Ok(())
             }
             PeerWalTraceEvent::SendDropReplica { host, backup_host, backup_inc, writer_epoch } => {
                 let target = PeerRef { epoch: writer_epoch, host: backup_host, inc: backup_inc };
-                let sender = &mut senders[hidx(host)];
-                if sender.published == Some(target) {
+                let sender = &senders[hidx(host)];
+                // A writer may open a stream and give it up before any event names it.
+                let unnamed = sender.epoch == writer_epoch && !opened.contains(&target);
+                if unnamed {
+                    opened.push(target);
+                    replicas.push(target);
+                }
+                if sender.published != Some(target)
+                    && (unnamed || sender.droppable.contains(&target))
+                {
+                    requested.push(target);
+                    Ok(())
+                } else {
                     Err(format!(
                         "host {host} asked {target:?} to drop without taking it off the head"
                     ))
-                } else {
-                    if let Some((peer, asked)) = &mut sender.attempt
-                        && *peer == target
-                    {
-                        *asked = true;
-                    }
-                    // A writer may open a stream and give it up before any event names it.
-                    if !opened.contains(&target) {
-                        opened.push(target);
-                        replicas.push(target);
-                    }
-                    requested.push(target);
-                    Ok(())
                 }
             }
             PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } => {
@@ -529,7 +539,8 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 candidates.push(Action::IssueHandoffCas { h: host });
             }
             PeerWalTraceEvent::LandHandoffCas { host, .. } => {
-                candidates.push(Action::LandHandoffCas { h: host });
+                candidates.push(Action::LandHandoffCas { h: host, drop_lost: false });
+                candidates.push(Action::LandHandoffCas { h: host, drop_lost: true });
             }
             PeerWalTraceEvent::DetectBackupFailed { host, .. } => {
                 candidates.push(Action::DetectBackupFailed { h: host });
@@ -587,17 +598,23 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     candidates.push(vec![Action::DropReplica { h: writer_h, b: backup_host }]);
                 } else {
                     // `verify_drop_requests` checks that this sender may ask.
-                    candidates.push(match state.writer[hidx(host)] {
+                    match state.writer[hidx(host)] {
                         Some(WriterPhase::Serving {
                             ctrl: PeerCtrl::Attaching { target: p, .. },
                             ..
-                        }) if p == target => vec![Action::AbortAttach { h: host }],
+                        }) if p == target => candidates.extend(
+                            [false, true]
+                                .map(|drop_lost| vec![Action::AbortAttach { h: host, drop_lost }]),
+                        ),
                         Some(WriterPhase::Serving {
                             ctrl: PeerCtrl::Handoff { new_peer, cas_sent: false, .. },
                             ..
-                        }) if new_peer == target => vec![Action::AbortHandoff { h: host }],
-                        _ => Vec::new(),
-                    });
+                        }) if new_peer == target => candidates
+                            .extend([false, true].map(|drop_lost| {
+                                vec![Action::AbortHandoff { h: host, drop_lost }]
+                            })),
+                        _ => candidates.push(Vec::new()),
+                    }
                 }
             }
             PeerWalTraceEvent::DropReplica { backup_host, backup_inc, writer_epoch } => {
@@ -634,8 +651,12 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                     })
                 ) =>
             {
-                candidates
-                    .push(vec![Action::AbortHandoff { h: host }, Action::StartDetach { h: host }]);
+                candidates.extend([false, true].map(|drop_lost| {
+                    vec![
+                        Action::AbortHandoff { h: host, drop_lost },
+                        Action::StartDetach { h: host },
+                    ]
+                }));
             }
             _ => {
                 let mut single = Vec::new();
@@ -1817,6 +1838,23 @@ mod tests {
             .expect_err("a fenced writer's drop must not borrow the taker's CAS");
         assert_eq!(err.failed_at, 7, "must fail at the fenced writer's request: {err}");
 
+        // Nor may a host that never had the peer.
+        let mut stranger = taken[..4].to_vec();
+        stranger.extend([
+            PeerWalTraceEvent::StartDetach {
+                host: 1,
+                writer_epoch: 1,
+                committed: 0,
+                max_peer_acked: 0,
+            },
+            PeerWalTraceEvent::FinishDetach { host: 1, writer_epoch: 1, cold: 0, head_peer: None },
+            send.clone(),
+            drop.clone(),
+        ]);
+        let err = validate_peer_wal_trace(Rules::ALL, &stranger)
+            .expect_err("a host that never had the peer must not drop it");
+        assert_eq!(err.failed_at, 6, "must fail at the stranger's request: {err}");
+
         // Before the taker clears the head, the same drop is premature.
         let mut premature = taken;
         premature.extend([send, finish, drop]);
@@ -1926,5 +1964,38 @@ mod tests {
             drop(p),
         ]);
         validate_peer_wal_trace(Rules::ALL, &closed).expect("closing in a hand-off may drop both");
+
+        // Either request may be lost, and the backup then sweeps its replica.
+        let sweep = |p: PeerRef| PeerWalTraceEvent::SweepReplica {
+            backup_host: p.host,
+            backup_inc: p.inc,
+            writer_epoch: p.epoch,
+        };
+        closed.truncate(closed.len() - 2);
+        closed.extend([sweep(p2), sweep(p)]);
+        validate_peer_wal_trace(Rules::ALL, &closed).expect("or leave both to be swept");
+
+        let start =
+            closed.iter().position(|ev| matches!(ev, PeerWalTraceEvent::StartDetach { .. }));
+        let mut handed = closed[..start.unwrap()].to_vec();
+        handed.extend([
+            PeerWalTraceEvent::IssueHandoffCas {
+                host: 1,
+                writer_epoch: 1,
+                old_peer: p,
+                new_peer: p2,
+                cold: 0,
+                need_cold: 0,
+            },
+            PeerWalTraceEvent::LandHandoffCas {
+                host: 1,
+                writer_epoch: 1,
+                old_peer: p,
+                new_peer: p2,
+            },
+            send(p),
+            sweep(p),
+        ]);
+        validate_peer_wal_trace(Rules::ALL, &handed).expect("a hand-off's old peer may be swept");
     }
 }
