@@ -133,6 +133,14 @@ e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   daemon.rs
 
+crate cladefs_model harness
+e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs structured_replay_keeps_the_complete_workload
+  config.rs corpus.rs lib.rs ops.rs seed_gen.rs tape.rs
+e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs an_old_log_can_return_until_a_later_owner_uploads_a_change
+  logs.rs model.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs sim_corpus_reaches_all_modes_and_buggify_sites
+  coverage_guards.rs observer.rs
+
 crate cladefs_nfs_guest production
 hostile //crates/cladefs_nfs_guest:cladefs_nfs_guest_test cladefs_nfs_guest/src/sunrpc.rs upcalls_reject_oversized_fields_and_partial_escapes
   knfsd.rs lib.rs sunrpc.rs
