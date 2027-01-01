@@ -140,12 +140,13 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
 A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.
 But a host that closed the cell with every commit local knows that its log and S3 hold all there is, and remembers it in memory (`local_cell`'s `WholeLogs`); a hand-over's offer carries it to the target with the log (`whole_through`, the log's last commit).
 Such a host takes the cell without steps 1, 3 and 4, uploads the tail from its own disk, and clears `wal_peer` as in step 6, whether `B1` is there, lost or restarted.
-That holds only while no other directory's writer took the cell since (`whole_only_while_named`): the head names that directory still, and its epoch is at most one past the one the log was whole at.
+That holds only while no other directory's writer took the cell since (`whole_only_while_named`): the head names that directory still, and either its epoch is at most one past the one the log was whole at or `head.wal_peer` still names the same writer epoch this closed log ended at (so repeated orphan self-drain retries by `B1` never disown `W`'s complete local log).
 A log short of the commit it was whole through is not whole either.
 A target that restarted hears of it again when the hand-over is asked for again, and takes the source's word as long as `<C>head` names no backup peer attached since the offer (`said_while_same_peer`): whoever took the cell since then, the target's own upload included, answered for nothing by a peer of its own.
 A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
 
-A take whose `B1` is there but can't give what it holds is refused with what `B1` answered (`WalUnreadable`), as waiting for `B1` to come back changes nothing.
+A take whose `B1` restarted with a fresh incarnation is refused with `WalRestarted`, as waiting for `B1` to come back can never recover the wiped NVMe replica.
+Any other refusal from `B1` (such as a local disk read error) is reported as `WalUnreadable`, and unattended drain keeps retrying transient errors.
 
 ### 6. Orphan Self-Drain on `B1`
 
@@ -156,10 +157,10 @@ So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough t
 It knows its own replica there by the epoch and the incarnation alone, never by the address: `W` dialled `B1` by the name its peer list gave, which needn't be the one `B1` is configured with.
 - If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files, unless `W` opened another stream to it meanwhile.
   It does so for a fenced replica too (`sweep_fenced`): the `T` that fenced it sends its `Drop` once, which is lost if `T` dies first or `B1` is out of reach.
-- If it does, but `head.epoch` is past `E` or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
+- If it does, but `head.epoch` is past `E` under a holder other than `B1`'s own stable self-drain holder, or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
   `B1` keeps the replica (`sweep_checks_head`), leaves the head alone, and looks again.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
-  Its take is conditional on the head still naming `(E, B1, I1)` at epoch `E`, so that it never fences a writer that took the cell since.
+  Its take is conditional on the head still naming `(E, B1, I1)` at the observed `head.epoch`, so that it never fences a live replacement writer, and failed attempts retry with bounded exponential backoff under `B1`'s stable per-replica self-drain holder.
   The head goes on naming `W`'s directory (`orphan_drain_keeps_home`): `B1` only uploads for the cell, and if it goes before it did, `W`'s host still has the cell and its log, to upload or to be told that `B1` is lost.
 
 ## Formal Verification

@@ -179,7 +179,8 @@ pub fn sometimes(_id: &'static str, _cond: bool) {}
 /// `sometimes miss` from shared daemon code populates `report["unmet_properties"]` on suites that
 /// never exercise unrelated paths (e.g. filling a 16 MiB Peer WAL backlog during `uffd_commit_vq`),
 /// which breaks `falsim-test 0.10.0`'s `.allow_virtual_timeouts()` check whenever a branch hits a
-/// nemesis virtual-time deadline. Per-suite required reachability is enforced explicitly via
+/// nemesis virtual-time deadline. Per-suite required reachability (e.g.
+/// `peer_wal.handoff_under_lag` and `peer_wal.failover_under_lag`) is enforced explicitly via
 /// `Explore::check_coverage` on the emitted `probe(id)`.
 #[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn sometimes(id: &'static str, cond: bool) {

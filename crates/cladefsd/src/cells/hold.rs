@@ -94,7 +94,7 @@ pub(crate) async fn check_whole(daemon: &Daemon, path: &Path) -> Result<(), Cell
         Some(lost) => Err(CellError {
             errno: Errno::EIO,
             reason: Some(lost.to_string()),
-            wal_unreadable: false,
+            wal_restarted: false,
         }),
     }
 }
@@ -210,7 +210,7 @@ impl Here {
             Err(CellError {
                 errno: Errno::EIO,
                 reason: Some(err.to_string()),
-                wal_unreadable: false,
+                wal_restarted: false,
             })
         });
         guard.task = None;

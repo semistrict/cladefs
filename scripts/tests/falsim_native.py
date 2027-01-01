@@ -46,6 +46,7 @@ class NativeTest(unittest.TestCase):
                       "uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims",
                       "uffd_vq_drain_restarted",
                       "peer_wal.peer_attached", "peer_wal.ack_via_peer",
+                      "peer_wal.handoff_under_lag", "peer_wal.failover_under_lag",
                       "s3_express_put", "s3_express_directory_list", "s3_express_directory_put"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,

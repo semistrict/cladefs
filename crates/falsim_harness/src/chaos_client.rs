@@ -517,6 +517,18 @@ struct TrackedCell {
     fdisk_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl TrackedCell {
+    /// Minimum commit count guaranteed durable across single-node loss: includes confirmed
+    /// Peer WAL acknowledgements on `fsync_wal` cells (in addition to cold S3 uploads).
+    fn min_durable_commits(&self) -> u64 {
+        if self.fsync_wal {
+            self.expected_min_commits.max(self.last_wal_commits)
+        } else {
+            self.expected_min_commits
+        }
+    }
+}
+
 #[derive(Clone)]
 struct EphemeralCell {
     tenant: u64,
@@ -637,7 +649,7 @@ impl SharedModel {
                     "kind": c.kind,
                     "deleted": c.deleted,
                     "expected_min_size": c.expected_min_size,
-                    "expected_min_commits": c.expected_min_commits,
+                    "expected_min_commits": c.min_durable_commits(),
                     "bucket": c.bucket,
                     "owner_host": self.hosts[c.owner_host_idx],
                 }))
@@ -1313,11 +1325,12 @@ async fn do_verify_extents(
     let Some((tenant, cell)) = slot.cladefs_id else {
         return;
     };
+    let min_durable = slot.min_durable_commits();
     let req = json!({
         "op": "VerifyExtents",
         "tenant": tenant,
         "cell": cell,
-        "expected_min_commits": slot.expected_min_commits,
+        "expected_min_commits": min_durable,
         "expected_min_size": slot.expected_min_size,
         "strict_min": strict_min,
         "max_extents": 16,
@@ -1332,18 +1345,19 @@ async fn do_verify_extents(
         let got_commits = req_u64(&resp, "commits", 0);
         let got_cap = req_u64(&resp, "capacity", 0);
         // Linearizable check: if the cell was not deleted or moved while verify ran, it MUST
-        // observe at least the uploaded commits and capacity that preceded verify!
+        // observe at least the durable (uploaded or Peer WAL-acked) commits and capacity that
+        // preceded verify!
         let m = ctx.model.lock().await;
         let cur = &m.cells[slot_idx];
         if cur.cladefs_id == Some((tenant, cell)) && !cur.deleted && cur.owner_gen == slot.owner_gen
         {
-            if got_commits < slot.expected_min_commits {
+            if got_commits < min_durable {
                 drop(m);
                 ctx.record_fatal(
                     "data_loss",
                     format!(
-                        "DATA_LOSS linearizable commit regression on {} ({tenant}/{cell}): got {got_commits} < expected_min {}",
-                        slot.logical_id, slot.expected_min_commits
+                        "DATA_LOSS linearizable commit regression on {} ({tenant}/{cell}): got {got_commits} < expected_min {min_durable}",
+                        slot.logical_id
                     ),
                 )
                 .await;
@@ -2554,8 +2568,13 @@ async fn do_pressure_reclaim_burst(
         bucket_cell::buggify::falsim_device::probe("pressure_reclaim_burst_ok");
         let mut m = ctx.model.lock().await;
         let c = &mut m.cells[slot_idx];
-        if c.cladefs_id == Some((tenant, cell)) && !c.deleted && did_upload {
-            c.expected_min_commits = c.expected_min_commits.max(commits);
+        if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+            if did_upload {
+                c.expected_min_commits = c.expected_min_commits.max(commits);
+            }
+            if c.fsync_wal && commits > 0 {
+                c.last_wal_commits = c.last_wal_commits.max(commits);
+            }
         }
     }
 
@@ -2581,7 +2600,7 @@ async fn do_pressure_reclaim_burst(
         "op": "VerifyExtents",
         "tenant": tenant,
         "cell": cell,
-        "expected_min_commits": cur.expected_min_commits,
+        "expected_min_commits": cur.min_durable_commits(),
         "expected_min_size": cur.expected_min_size,
         "strict_min": false,
         "max_extents": 32,
@@ -3680,7 +3699,7 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                     "op": "VerifyExtents",
                     "tenant": tenant,
                     "cell": cell,
-                    "expected_min_commits": slot.expected_min_commits,
+                    "expected_min_commits": slot.min_durable_commits(),
                     "expected_min_size": slot.expected_min_size,
                     "strict_min": true,
                     "max_extents": 32,
@@ -4145,7 +4164,7 @@ async fn migrate_persistent_cell_live(
             c.owner_gen += 1;
             c.token = target_token;
         }
-        c.expected_min_commits.max(c.last_wal_commits)
+        c.min_durable_commits()
     };
     ctx.probes.inc_migrations();
     bucket_cell::buggify::falsim_device::probe("k8s_cell_migrated");
@@ -4611,7 +4630,7 @@ async fn final_verification_pass(ctx: &OrchestrateCtx, clients: &mut AgentClient
                     "op": "VerifyExtents",
                     "tenant": tenant,
                     "cell": cell,
-                    "expected_min_commits": slot.expected_min_commits,
+                    "expected_min_commits": slot.min_durable_commits(),
                     "expected_min_size": slot.expected_min_size,
                     "strict_min": true,
                     "force_reopen": true,

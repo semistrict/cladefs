@@ -73,7 +73,7 @@ CORE_SUITES="k8s_rolling_churn online_sweep full_chaos s3_express multi_vm_densi
 EXTRA_SUITES="ordered_mode pressure_reclaim_gc mixed ephemeral memory fencing deep multibucket stream_block import_fuzz storage_chaos uffd_memory fdisk_window hostile_fuzz security_drain crash_emfile fdisk_race tamper_fuzz two_bucket_outage toml_jbod warm_hydrator kms_rotate lifecycle_acl"
 
 # Default nightly set: the core suites plus a day-of-week rotating slice (4 suites/night) of the
-# 22 extra suites so every suite in the test binary runs every week. Pass EXPLORE_SUITES=all or =extra
+# 23 extra suites so every suite in the test binary runs every week. Pass EXPLORE_SUITES=all or =extra
 # to run every suite in one invocation.
 if [ -z "${EXPLORE_SUITES:-}" ] || [ "${EXPLORE_SUITES:-}" = "nightly" ]; then
     read -r -a _EXTRA_ARR <<< "$EXTRA_SUITES"

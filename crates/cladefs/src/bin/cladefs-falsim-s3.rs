@@ -27,7 +27,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(not(madsim))]
 mod imp {
     use anyhow::{Context, Result, bail, ensure};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BinaryHeap};
     use std::fs::{self, File};
     use std::future::poll_fn;
     use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
@@ -47,6 +47,7 @@ mod imp {
     const MAX_HEADERS: usize = 128;
     const MAX_BODY_LEN: usize = 128 * 1024 * 1024;
     const MAX_APPEND_PARTS: u32 = 10_000;
+    const MAX_LIST_KEYS: usize = 1000;
 
     struct Config {
         listen: String,
@@ -1373,6 +1374,70 @@ mod imp {
         bucket.ends_with("--x-s3") || bucket.ends_with("--xa-s3")
     }
 
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn select_directory_page(
+        objects: &BTreeMap<String, ObjectMeta>,
+        prefix: &str,
+        delimiter: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: usize,
+    ) -> (Vec<(u64, String, Option<(SystemTime, String, u64)>)>, bool) {
+        if max_keys == 0 {
+            return (Vec::new(), false);
+        }
+        // S3 Express directory buckets return entries in non-lexicographical order; select the
+        // smallest `max_keys + 1` entries strictly after `continuation_token` in deterministic
+        // `(fnv1a64(entry), entry)` order using a bounded max-heap (`O(max_keys)` RAM).
+        let cap = max_keys.saturating_add(1);
+        let after_key = continuation_token.map(|tok| (fnv1a64(tok.as_bytes()), tok));
+        let mut heap: BinaryHeap<(u64, String, Option<(SystemTime, String, u64)>)> =
+            BinaryHeap::with_capacity(cap);
+        let mut prev_entry: Option<&str> = None;
+        for (key, meta) in objects.range(prefix.to_owned()..) {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let common = delimiter.and_then(|delim| {
+                let rest = key.get(prefix.len()..)?;
+                let pos = rest.find(delim)?;
+                let end = prefix.len().checked_add(pos)?.checked_add(delim.len())?;
+                key.get(..end)
+            });
+            let entry = common.unwrap_or(key.as_str());
+            if prev_entry == Some(entry) {
+                continue;
+            }
+            prev_entry = Some(entry);
+            let hash = fnv1a64(entry.as_bytes());
+            if let Some((ah, at)) = after_key
+                && (hash < ah || (hash == ah && entry <= at))
+            {
+                continue;
+            }
+            let obj = if common.is_some() {
+                None
+            } else {
+                Some((meta.mtime, meta.etag.clone(), meta.size))
+            };
+            if heap.len() < cap {
+                heap.push((hash, entry.to_owned(), obj));
+            } else if heap
+                .peek()
+                .is_some_and(|(ph, pe, _)| hash < *ph || (hash == *ph && entry < pe.as_str()))
+            {
+                heap.pop();
+                heap.push((hash, entry.to_owned(), obj));
+            }
+        }
+        let mut page = heap.into_sorted_vec();
+        let truncated = page.len() > max_keys;
+        if truncated {
+            page.truncate(max_keys);
+        }
+        (page, truncated)
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     async fn handle_list_objects(
         state: &Arc<ServerState>,
         bucket: &str,
@@ -1386,9 +1451,11 @@ mod imp {
         let delimiter = params.get("delimiter").map(String::as_str).filter(|d| !d.is_empty());
         let continuation_token =
             params.get("continuation-token").map(String::as_str).filter(|t| !t.is_empty());
+        let has_start_after = params.contains_key("start-after");
         let start_after = params.get("start-after").map(String::as_str).filter(|s| !s.is_empty());
         if directory_bucket {
-            // AWS S3 Express One Zone directory buckets reject non-`/` prefixes and `start-after`.
+            // AWS S3 Express One Zone directory buckets require trailing-`/` prefixes, only allow
+            // `/` as a delimiter, and reject `start-after` (even when empty) with 501 NotImplemented.
             if !prefix.is_empty() && !prefix.ends_with('/') {
                 return HttpResponse::xml_error(
                     400,
@@ -1397,9 +1464,17 @@ mod imp {
                     false,
                 );
             }
-            if start_after.is_some() {
+            if delimiter.is_some_and(|d| d != "/") {
                 return HttpResponse::xml_error(
                     400,
+                    "InvalidArgument",
+                    "directory bucket delimiter must be '/'",
+                    false,
+                );
+            }
+            if has_start_after {
+                return HttpResponse::xml_error(
+                    501,
                     "NotImplemented",
                     "start-after is not supported for directory buckets",
                     false,
@@ -1409,9 +1484,9 @@ mod imp {
         // In S3 ListObjectsV2, continuation-token supersedes start-after.
         let after = continuation_token.or(start_after);
         let max_keys: usize = match params.get("max-keys") {
-            None => 1000,
+            None => MAX_LIST_KEYS,
             Some(raw) => match raw.parse::<usize>() {
-                Ok(n) => n,
+                Ok(n) => n.min(MAX_LIST_KEYS),
                 // Not a number: refused (400).
                 Err(_) => {
                     return HttpResponse::xml_error(
@@ -1440,46 +1515,16 @@ mod imp {
         let mut listed = 0usize;
 
         if max_keys > 0 && directory_bucket {
-            // S3 Express directory buckets return entries in non-lexicographical order; sort by
-            // deterministic FNV-1a hash so continuation tokens paginate cleanly without sorted-key
-            // assumptions.
-            let mut entries: Vec<(u64, String, Option<(SystemTime, String, u64)>)> = Vec::new();
-            let mut prev_entry: Option<&str> = None;
-            for (key, meta) in bstate.objects.range(prefix.to_owned()..) {
-                if !key.starts_with(prefix) {
-                    break;
-                }
-                let common = delimiter.and_then(|delim| {
-                    key[prefix.len()..]
-                        .find(delim)
-                        .map(|pos| &key[..prefix.len() + pos + delim.len()])
-                });
-                let entry = common.unwrap_or(key.as_str());
-                if prev_entry == Some(entry) {
-                    continue;
-                }
-                prev_entry = Some(entry);
-                let hash = fnv1a64(entry.as_bytes());
-                let obj = if common.is_some() {
-                    None
-                } else {
-                    Some((meta.mtime, meta.etag.clone(), meta.size))
-                };
-                entries.push((hash, entry.to_owned(), obj));
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let after_key = continuation_token.map(|tok| (fnv1a64(tok.as_bytes()), tok));
-            for (hash, entry, obj) in entries {
-                if let Some((ah, at)) = after_key
-                    && (hash < ah || (hash == ah && entry.as_str() <= at))
-                {
-                    continue;
-                }
-                if listed == max_keys {
-                    truncated = true;
-                    break;
-                }
-                listed += 1;
+            let (page, is_truncated) = select_directory_page(
+                &bstate.objects,
+                prefix,
+                delimiter,
+                continuation_token,
+                max_keys,
+            );
+            truncated = is_truncated;
+            for (_, entry, obj) in page {
+                listed = listed.saturating_add(1);
                 if let Some((mtime, etag, size)) = obj {
                     let modified = bucket_cell::clock::rfc3339_millis(mtime);
                     contents.push_str(&format!(
@@ -1502,9 +1547,10 @@ mod imp {
                     break;
                 }
                 let common = delimiter.and_then(|delim| {
-                    key[prefix.len()..]
-                        .find(delim)
-                        .map(|pos| &key[..prefix.len() + pos + delim.len()])
+                    let rest = key.get(prefix.len()..)?;
+                    let pos = rest.find(delim)?;
+                    let end = prefix.len().checked_add(pos)?.checked_add(delim.len())?;
+                    key.get(..end)
                 });
                 let entry = common.unwrap_or(key.as_str());
                 if last.as_deref() == Some(entry) || after.is_some_and(|a| entry <= a) {
@@ -1514,7 +1560,7 @@ mod imp {
                     truncated = true;
                     break;
                 }
-                listed += 1;
+                listed = listed.saturating_add(1);
                 last = Some(entry.to_owned());
                 if let Some(cp) = common {
                     prefixes.push_str("<CommonPrefixes><Prefix>");
@@ -2081,6 +2127,122 @@ mod imp {
                 }
             }
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::BTreeSet;
+
+        fn make_test_state(bucket: &str, keys: &[&str]) -> (tempfile::TempDir, Arc<ServerState>) {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = Config {
+                listen: "127.0.0.1:0".to_owned(),
+                data_dir: tmp.path().to_path_buf(),
+                buckets: vec![bucket.to_owned()],
+                faults: false,
+                no_sync: true,
+            };
+            let state = Arc::new(ServerState::open(&cfg).unwrap());
+            {
+                let mut store = state.store.try_write().unwrap();
+                let bstate = store.buckets.get_mut(bucket).unwrap();
+                for (idx, &k) in keys.iter().enumerate() {
+                    bstate.objects.insert(
+                        k.to_owned(),
+                        ObjectMeta {
+                            version: 1,
+                            etag: format!("etag-{idx}"),
+                            size: 16,
+                            mtime: UNIX_EPOCH + Duration::from_secs(1_700_000_000 + idx as u64),
+                            appends: 1,
+                            file_path: PathBuf::from(format!("obj-{idx}.bin")),
+                            data_offset: OBJ_HEADER_LEN as u64,
+                        },
+                    );
+                }
+            }
+            (tmp, state)
+        }
+
+        fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let mut out = Vec::new();
+            let mut rest = xml;
+            while let Some(s) = rest.find(&open) {
+                rest = &rest[s + open.len()..];
+                let e = rest.find(&close).expect("closing xml tag");
+                out.push(rest[..e].to_owned());
+                rest = &rest[e + close.len()..];
+            }
+            out
+        }
+
+        #[tokio::test]
+        async fn directory_bucket_list_paginates_rolls_up_prefixes_and_rejects_invalid_params() {
+            let bucket = "cladefs--use1-az4--x-s3";
+            let keys = ["a/1", "a/2", "a/sub1/x", "a/sub1/y", "a/sub2/z", "b/only"];
+            let (_tmp, state) = make_test_state(bucket, &keys);
+
+            // Negative cases: non-`/` prefix, non-`/` delimiter, `start-after` non-empty and empty.
+            let resp = handle_list_objects(&state, bucket, "list-type=2&prefix=a").await;
+            assert_eq!(resp.status, 400);
+
+            let resp = handle_list_objects(&state, bucket, "list-type=2&delimiter=-").await;
+            assert_eq!(resp.status, 400);
+
+            let resp = handle_list_objects(&state, bucket, "list-type=2&start-after=a/1").await;
+            assert_eq!(resp.status, 501);
+            assert!(String::from_utf8_lossy(&resp.body).contains("<Code>NotImplemented</Code>"));
+
+            let resp = handle_list_objects(&state, bucket, "list-type=2&start-after=").await;
+            assert_eq!(resp.status, 501);
+
+            // Oversized max-keys is capped to S3's 1,000-entry limit.
+            let resp = handle_list_objects(&state, bucket, "list-type=2&max-keys=50000").await;
+            assert_eq!(resp.status, 200);
+            let body = String::from_utf8(resp.body).unwrap();
+            assert!(body.contains("<MaxKeys>1000</MaxKeys>"));
+
+            // Multi-page listing with `prefix=a/&delimiter=/&max-keys=2`: rolls up `a/sub1/` and
+            // `a/sub2/` into CommonPrefixes and paginates deterministically with no duplicates.
+            let mut seen_keys = Vec::new();
+            let mut seen_prefixes = Vec::new();
+            let mut token: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                let mut query = "list-type=2&prefix=a/&delimiter=/&max-keys=2".to_owned();
+                if let Some(ref tok) = token {
+                    query.push_str("&continuation-token=");
+                    query.push_str(&s3_url_encode(tok));
+                }
+                let resp = handle_list_objects(&state, bucket, &query).await;
+                assert_eq!(resp.status, 200);
+                let xml = String::from_utf8(resp.body).unwrap();
+                seen_keys.extend(extract_xml_tags(&xml, "Key"));
+                seen_prefixes.extend(extract_xml_tags(&xml, "Prefix").into_iter().skip(1));
+                let next = extract_xml_tags(&xml, "NextContinuationToken");
+                if xml.contains("<IsTruncated>true</IsTruncated>") {
+                    assert_eq!(next.len(), 1);
+                    token = next.into_iter().next();
+                } else {
+                    assert!(next.is_empty());
+                    break;
+                }
+                assert!(pages <= 10, "pagination did not terminate");
+            }
+            assert_eq!(pages, 2);
+            let expected_keys: BTreeSet<String> =
+                ["a/1", "a/2"].into_iter().map(String::from).collect();
+            let expected_prefixes: BTreeSet<String> =
+                ["a/sub1/", "a/sub2/"].into_iter().map(String::from).collect();
+            assert_eq!(seen_keys.len(), expected_keys.len());
+            assert_eq!(seen_keys.into_iter().collect::<BTreeSet<_>>(), expected_keys);
+            assert_eq!(seen_prefixes.len(), expected_prefixes.len());
+            assert_eq!(seen_prefixes.into_iter().collect::<BTreeSet<_>>(), expected_prefixes);
+        }
     }
 }
 

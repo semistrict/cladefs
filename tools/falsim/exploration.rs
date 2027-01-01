@@ -400,13 +400,14 @@ fn wait_and_checkpoint() -> Result<Vec<Ipv4Addr>> {
     Ok(hosts)
 }
 
-fn audit_cluster(hosts: &[Ipv4Addr], model: Option<&Value>) -> Result<()> {
+fn audit_cluster(hosts: &[Ipv4Addr], model: Option<&Value>, wal_drain: bool) -> Result<()> {
     // Multi-host Peer WAL clusters may hold orphaned backup replicas whose writers exited or were
-    // partitioned under nemesis; give SIGTERM drain enough budget for `DRAIN_ORPHAN_GRACE` (2 s),
-    // HTTP/2 peer keepalive detection (5 s + 1 s), and tail upload under S3 faults, while still
-    // failing far below `cladefsd`'s 60 s default drain bound on any real drain wedge.
+    // partitioned under nemesis; budget sequentially for HTTP/2 peer keepalive detection (5 s +
+    // 1 s), `DRAIN_ORPHAN_GRACE` (2 s), and tail upload (~2 s) = 10 s while keeping the tighter
+    // 3 s default for `ordered_mode` and single-host suites (still far below `cladefsd`'s 60 s
+    // default drain bound on any real drain wedge).
     let check_drain_ms =
-        if hosts.len() >= 2 { 6_000 } else { cluster_audit_lib::DEFAULT_CLUSTER_DRAIN_MS };
+        if wal_drain { 10_000 } else { cluster_audit_lib::DEFAULT_CLUSTER_DRAIN_MS };
     let opts = ClusterAuditOptions {
         bucket: env_or("CHAOS_AUDIT_BUCKET", cluster_audit_lib::DEFAULT_BUCKET),
         hosts: hosts.iter().map(|h| format!("{h}:9100")).collect(),
@@ -431,7 +432,8 @@ fn chaos_client(suite: &str, zones: &[&str]) -> Result<()> {
         budget_ms,
         stop: None,
     })?;
-    audit_cluster(&hosts, Some(&model))
+    let wal_drain = hosts.len() >= 2 && suite != "ordered_mode";
+    audit_cluster(&hosts, Some(&model), wal_drain)
 }
 
 /// Run the serial chaos oracle in-process, verifying each operation against its model.
@@ -633,6 +635,8 @@ fn drain_and_replace_pod(hosts: &[Ipv4Addr], depart: Ipv4Addr, survivor: Ipv4Add
                 "peer_set_peers",
                 "peer_wal.peer_attached",
                 "peer_wal.ack_via_peer",
+                "peer_wal.handoff_under_lag",
+                "peer_wal.failover_under_lag",
                 "k8s_host_added",
                 "k8s_cell_migrated",
                 "k8s_ephemeral_migrated",
@@ -659,6 +663,7 @@ fn k8s_rolling_churn() -> Result<()> {
             &[
                 "peer_wal.peer_attached",
                 "peer_wal.ack_via_peer",
+                "peer_wal.failover_under_lag",
                 "online_sweep_started_v14",
                 "online_sweep_ratcheted",
                 "online_sweep_pass_ok",
@@ -676,7 +681,14 @@ fn online_sweep() -> Result<()> {
 
 #[falsim_test::test(
     Cluster::standard("full_chaos")
-        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .check_coverage(|c| check(
+            c,
+            &[
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
+                "peer_wal.failover_under_lag",
+            ],
+        ))
         .suite()
 )]
 fn full_chaos() -> Result<()> {
@@ -705,6 +717,7 @@ fn ordered_mode() -> Result<()> {
                 "s3_express_directory_put",
                 "peer_wal.peer_attached",
                 "peer_wal.ack_via_peer",
+                "peer_wal.failover_under_lag",
             ],
         ))
         .suite()
@@ -715,7 +728,14 @@ fn s3_express() -> Result<()> {
 
 #[falsim_test::test(
     Cluster::standard("multi_vm_density")
-        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .check_coverage(|c| check(
+            c,
+            &[
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
+                "peer_wal.failover_under_lag",
+            ],
+        ))
         .suite()
 )]
 fn multi_vm_density() -> Result<()> {
@@ -724,7 +744,14 @@ fn multi_vm_density() -> Result<()> {
 
 #[falsim_test::test(
     Cluster::standard("concurrent_control")
-        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .check_coverage(|c| check(
+            c,
+            &[
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
+                "peer_wal.failover_under_lag",
+            ],
+        ))
         .suite()
 )]
 fn concurrent_control() -> Result<()> {
@@ -733,7 +760,14 @@ fn concurrent_control() -> Result<()> {
 
 #[falsim_test::test(
     Cluster::standard("same_path_crash")
-        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .check_coverage(|c| check(
+            c,
+            &[
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
+                "peer_wal.failover_under_lag",
+            ],
+        ))
         .suite()
 )]
 fn same_path_crash() -> Result<()> {
@@ -783,7 +817,7 @@ fn uffd_commit_vq() -> Result<()> {
         eprintln!("uffd_commit_vq: failed to create memory cell on host-a");
         check_panics(&hosts)?;
         let empty_model = json!({"cells": []});
-        return audit_cluster(&hosts, Some(&empty_model));
+        return audit_cluster(&hosts, Some(&empty_model), false);
     };
 
     // Concurrently hit host-a/host-b with the in-process chaos orchestrator.
@@ -925,7 +959,6 @@ fn uffd_commit_vq() -> Result<()> {
     let model = orch_handle
         .join()
         .map_err(|_| anyhow::anyhow!("concurrent orchestrator thread panicked"))??;
-
     // Verify host-a drained cleanly (exit status 0 recorded in `/tmp/cladefsd-exit.<old_pid>`)
     // without hanging or panicking and came back as a fresh incarnation when SIGTERM was
     // acknowledged. Confirm `CloseAllCells` on host-a's agent before attributing a stalled drain
@@ -979,7 +1012,7 @@ fn uffd_commit_vq() -> Result<()> {
     // Best-effort cleanup of the ephemeral memory cell before cluster audit; failure is non-fatal.
     let _ = uffd_agent_exec(host_a, 2_000, &format!("cladefsctl --timeout 2 delete {mem_cell}"));
 
-    audit_cluster(&hosts, Some(&model))
+    audit_cluster(&hosts, Some(&model), hosts.len() >= 2)
 }
 
 #[falsim_test::test(

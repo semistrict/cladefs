@@ -903,11 +903,13 @@ impl PeerWalClient for GrpcPeerWalClient {
 /// `<C>head` after `ORPHAN_GRACE` (`DRAIN_ORPHAN_GRACE` on `SIGTERM` controlled drain):
 /// - If `<C>head.wal_peer` no longer names this `(incarnation, writer_epoch)` (or the cell is
 ///   deleted), it drops the stale local replica immediately, fenced or not.
-/// - If it does, but another writer has the cell, it leaves both to that writer.
-/// - Otherwise, it takes the cell with `Still::Peer(self_peer)` as the head names this host (never
-///   fencing a live replacement writer, nor moving the cell out of the directory `<C>head` names),
-///   stages and uploads the recovered tail to object storage, clears `<C>head.wal_peer = None`, and
-///   drops the replica.
+/// - If it does, but another writer has the cell (i.e. `head.epoch > writer_epoch` and
+///   `head.holder` is not this replica's own self-drain holder), it leaves both to that writer.
+/// - Otherwise, it takes the cell with `Still::Peer { peer: self_peer, epoch: head.epoch }` using
+///   its stable per-replica self-drain holder (never fencing a live replacement writer, nor moving
+///   the cell out of the directory `<C>head` names), stages and uploads the recovered tail to
+///   object storage, clears `<C>head.wal_peer = None`, and drops the replica. Failed attempts
+///   retry with bounded exponential backoff.
 pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>) {
     let daemon_bg = Arc::clone(&daemon);
     drop(daemon.spawn(async move {
@@ -957,6 +959,7 @@ async fn drain_one_orphan(
         Ok(b) => b,
         Err(err) => {
             log::warn!("cladefsd: peer WAL orphan drainer resolving bucket for {cell}: {err}");
+            store.note_orphan_drain_failed(cell, writer_epoch);
             return;
         }
     };
@@ -964,6 +967,7 @@ async fn drain_one_orphan(
         Ok(read) => read,
         Err(err) => {
             log::warn!("cladefsd: peer WAL orphan drainer reading head for {cell}: {err}");
+            store.note_orphan_drain_failed(cell, writer_epoch);
             return;
         }
     };
@@ -976,6 +980,7 @@ async fn drain_one_orphan(
         }
         Err(err) => {
             log::warn!("cladefsd: peer WAL orphan drainer decoding head for {cell}: {err}");
+            store.note_orphan_drain_failed(cell, writer_epoch);
             return;
         }
     };
@@ -1026,8 +1031,11 @@ async fn drain_one_orphan(
     // Best-effort cleanup of any stale scratch dir from a prior orphan-drain attempt.
     let _ = host_fs::aio::remove_dir_all(&scratch).await;
     let kind = head.kind.unwrap_or(bucket_cell::cell::Kind::Disk);
-    let drain_holder = bucket_cell::Bucket::random_u64(&*bucket).max(1);
-    store.note_self_drain_holder(cell, writer_epoch, drain_holder);
+    let Some(drain_holder) = store.get_or_set_self_drain_holder(cell, writer_epoch, || {
+        bucket_cell::Bucket::random_u64(&*bucket).max(1)
+    }) else {
+        return;
+    };
     let open_res = crate::cells::open_orphan_peer_wal(
         daemon,
         &scratch,
@@ -1038,6 +1046,7 @@ async fn drain_one_orphan(
         drain_holder,
     )
     .await;
+    let mut succeeded = false;
     match open_res {
         Ok(open_cell) => {
             let uploaded = open_cell.wait_uploaded().await;
@@ -1045,6 +1054,8 @@ async fn drain_one_orphan(
                 log::warn!("cladefsd: peer WAL orphan drainer upload failed for {cell}: {err:?}");
             } else if let Err(err) = open_cell.detach_wal_if_caught_up().await {
                 log::warn!("cladefsd: peer WAL orphan drainer detach failed for {cell}: {err:?}");
+            } else {
+                succeeded = true;
             }
             // Logged by the close itself: what it held is the bucket's, or its peer's still.
             let _ = open_cell.close().await;
@@ -1053,8 +1064,9 @@ async fn drain_one_orphan(
             log::info!("cladefsd: peer WAL orphan drainer skipped {cell}: {err}");
         }
     }
-    // Best-effort cleanup of the temporary scratch cell dir after closing.
-    let _ = host_fs::aio::remove_dir_all(&scratch).await;
+    if !succeeded {
+        store.note_orphan_drain_failed(cell, writer_epoch);
+    }
     // Best-effort removal of ephemeral orphan-drain scratch dir; wiped again on next boot.
     let _ = host_fs::aio::remove_dir_all(&scratch).await;
     // What it had is the bucket's, or the replica's still, which a drain counts as such.

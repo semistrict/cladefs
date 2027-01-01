@@ -291,10 +291,18 @@ struct DiskCellModel {
     id: String,
     owner: usize,
     token: u64,
+    fsync_wal: bool,
     min_uploaded: u64,
+    min_wal_durable: u64,
     max_acked: u64,
     versions: Vec<(String, u64)>,
     stale_hosts: Vec<usize>,
+}
+
+impl DiskCellModel {
+    fn min_durable(&self) -> u64 {
+        if self.fsync_wal { self.min_uploaded.max(self.min_wal_durable) } else { self.min_uploaded }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -446,7 +454,9 @@ fn op_create_disk(st: &mut OracleState, host: usize) {
                     id: cid,
                     owner: host,
                     token: 1,
+                    fsync_wal: true,
                     min_uploaded: 0,
+                    min_wal_durable: 0,
                     max_acked: 0,
                     versions: Vec::new(),
                     stale_hosts: Vec::new(),
@@ -508,6 +518,9 @@ fn op_write_disk(st: &mut OracleState, rng: &mut ChaosRng) {
             let (any_c, up_c) = parse_commit_acks(&out);
             if let Some(c) = any_c {
                 st.disk_cells[idx].max_acked = st.disk_cells[idx].max_acked.max(c);
+                if st.disk_cells[idx].fsync_wal {
+                    st.disk_cells[idx].min_wal_durable = st.disk_cells[idx].min_wal_durable.max(c);
+                }
                 st.total_commits += 1;
             }
             if let Some(c) = up_c {
@@ -517,7 +530,8 @@ fn op_write_disk(st: &mut OracleState, rng: &mut ChaosRng) {
                 bucket_cell::buggify::falsim_device::probe("op_write_disk_ok");
                 st.note(format!(
                     "write_disk h{host} {cid} {mode} -> min={} max={}",
-                    st.disk_cells[idx].min_uploaded, st.disk_cells[idx].max_acked
+                    st.disk_cells[idx].min_durable(),
+                    st.disk_cells[idx].max_acked
                 ));
             } else {
                 if is_hard_corruption(&out) {
@@ -535,6 +549,9 @@ fn op_write_disk(st: &mut OracleState, rng: &mut ChaosRng) {
             }
             if let Some(c) = any_c {
                 st.disk_cells[idx].max_acked = st.disk_cells[idx].max_acked.max(c);
+                if st.disk_cells[idx].fsync_wal {
+                    st.disk_cells[idx].min_wal_durable = st.disk_cells[idx].min_wal_durable.max(c);
+                }
             }
             st.disk_cells[idx].max_acked += count;
             bucket_cell::buggify::falsim_device::probe("op_write_disk_timeout");
@@ -588,7 +605,7 @@ fn op_write_sqlite(st: &mut OracleState, rng: &mut ChaosRng) {
 fn op_verify_disk(st: &mut OracleState, idx: usize) {
     let host = st.disk_cells[idx].owner;
     let cid = st.disk_cells[idx].id.clone();
-    let min_c = st.disk_cells[idx].min_uploaded;
+    let min_c = st.disk_cells[idx].min_durable();
     let cmd =
         format!("cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits {min_c}");
     match agent_exec(&st.hosts[host], 1500, &cmd) {
@@ -779,7 +796,9 @@ fn op_version_and_fork(st: &mut OracleState, rng: &mut ChaosRng, prefer_ephemera
                         id: fid,
                         owner: host,
                         token: 1,
+                        fsync_wal: false,
                         min_uploaded: ver_id.1,
+                        min_wal_durable: 0,
                         max_acked: st.disk_cells[idx].max_acked,
                         versions: Vec::new(),
                         stale_hosts: Vec::new(),
@@ -2352,7 +2371,7 @@ fn op_storage_chaos_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]
              cladefsctl --timeout 1 disk-limit none && \
              cladefsctl --timeout 1 shrink-memory 0 && \
              cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits {}",
-            st.disk_cells[idx].min_uploaded
+            st.disk_cells[idx].min_durable()
         );
         match agent_exec(&st.hosts[owner], 1800, &cmd) {
             AgentReply::Ok(0, _) => {
