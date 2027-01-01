@@ -506,6 +506,7 @@ impl PeerWalReplicator {
         match &named {
             Ok(true) => {}
             Ok(false) => stream.close(true).await,
+            // Returned below.
             Err(_) => {
                 bucket_cell::buggify::probe("peer_wal.kept_as_maybe_named");
                 stream.close(false).await;
