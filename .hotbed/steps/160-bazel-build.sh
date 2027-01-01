@@ -4,7 +4,7 @@
 # hotbed: every-pull
 set -euo pipefail
 if [ ! -f MODULE.bazel ]; then exit 0; fi
-git submodule update --init vendor/firecracker vendor/sashiko
+git submodule update --init vendor/firecracker vendor/sashiko vendor/falsim
 source .hotbed/build-resources.sh
 bazel_resources
 export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
@@ -40,6 +40,7 @@ if [[ $OSTYPE == linux* ]]; then
     //vendor:firecracker \
     //guest/tests/guest-agent:guest-agent
   if [ "$(uname -m)" = x86_64 ]; then
+    "${bazel_cmd[@]}" build --jobs="$jobs" --config=musl-x86_64 //tools/falsim:exploration
     "${bazel_cmd[@]}" build --jobs="$jobs" --config=falsim-sancov-x86_64 //:falsim_bins
   fi
 fi

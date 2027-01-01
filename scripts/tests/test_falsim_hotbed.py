@@ -392,23 +392,22 @@ class HotbedRootfsTest(unittest.TestCase):
 
 
 class FalsimRunnerScriptsTest(unittest.TestCase):
-    def test_run_kvm_explore_uses_ts_sdk_not_python(self) -> None:
+    def test_run_kvm_explore_selects_native_tests(self) -> None:
         runner = (TOOLS_FALSIM / "run_kvm_explore.sh").read_text(encoding="utf-8")
-        self.assertIn("tools/falsim/explore.ts", runner)
-        self.assertIn("/sdk/ts/sdk/", runner)
-        self.assertIn("FALSIM_TS_SDK", runner)
+        self.assertIn("//tools/falsim:exploration", runner)
+        self.assertIn('"$FALSIM_TEST_BINARY" --exact --nocapture "$suite"', runner)
+        self.assertIn('"$FALSIM_TEST_BINARY" --list', runner)
+        self.assertNotIn("explore.ts", runner)
+        self.assertNotIn("FALSIM_TS_SDK", runner)
         self.assertNotIn("explore.py", runner)
-        self.assertNotIn("sdk/python", runner)
-        self.assertNotIn("uv run", runner)
-        self.assertFalse((TOOLS_FALSIM / "explore.py").exists())
-        self.assertTrue((TOOLS_FALSIM / "explore.ts").is_file())
+        self.assertTrue((TOOLS_FALSIM / "exploration.rs").is_file())
 
     def test_shell_scripts_have_valid_bash_syntax(self) -> None:
         for script in (
             "build_rootfs.sh",
             "run_kvm_explore.sh",
             "guest/host_explore.sh",
-            "guest/driver_explore.sh",
+            "guest/uffd_commit_vq.sh",
             "guest/vm_handover_driver.sh",
         ):
             shell = "sh" if script.startswith("guest/") else "bash"

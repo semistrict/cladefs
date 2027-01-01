@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Builds the rootfs Falsim exploration's guests boot (tools/falsim/explore.ts): what
+# Builds the rootfs Falsim exploration's guests boot (tools/falsim/exploration.rs): what
 # //:falsim_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
 # (--config=falsim-x86_64; --config=falsim-sancov-x86_64 with SANCOV=1), a static busybox, and
 # e2fsprogs with its shared libraries. With VM=1, also a second image, which adds
@@ -52,12 +52,7 @@ if [ "$ROOTFS_TARGET" = "auto" ]; then
     fi
 fi
 case "$ROOTFS_TARGET" in
-    hotbed)
-        if [ -z "${HOTBED_FALSIM_URL:-}" ]; then
-            echo "error: ROOTFS_TARGET=hotbed requires HOTBED_FALSIM_URL to be set" >&2
-            exit 1
-        fi
-        ;;
+    hotbed) export HOTBED_PROJECT="${HOTBED_PROJECT:-cladefs}" ;;
     erofs) ;;
     *)
         echo "error: invalid ROOTFS_TARGET=$ROOTFS_TARGET (expected auto, hotbed, or erofs)" >&2
@@ -263,11 +258,19 @@ for bin in "${BINS[@]}"; do
     base="$(basename "$bin")"
     stage_stripped "$bin" "$STAGE/bin/$base" "$base"
 done
+if [[ -n "${FALSIM_TEST_BINARY:-}" ]]; then
+    stage_stripped "$FALSIM_TEST_BINARY" "$STAGE/bin/cladefs-falsim-test" cladefs-falsim-test
+fi
 chmod 755 "$STAGE"/bin/*
 
 publish_stage() {
     local variant="$1" erofs_out="$2" snap_out="$3"
-    if [ "$ROOTFS_TARGET" = "hotbed" ]; then
+    if [[ "$ROOTFS_TARGET" == hotbed && -z "${HOTBED_FALSIM_URL:-}" ]]; then
+        hotbed falsim rootfs sync --name "cladefs-$variant" --arch amd64 --dir "$STAGE" \
+            --size-mib "$ROOTFS_SIZE_MIB" --jq '.rootRef' > "$snap_out.tmp"
+        grep -q '^cladefs-snap://fsnap-' "$snap_out.tmp"
+        mv "$snap_out.tmp" "$snap_out"
+    elif [ "$ROOTFS_TARGET" = "hotbed" ]; then
         python3 "$REPO_ROOT/tools/falsim/hotbed_rootfs.py" \
             --name "$variant" \
             --stage-dir "$STAGE" \

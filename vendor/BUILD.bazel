@@ -524,3 +524,15 @@ rust_test(
         "@sashiko_crates//:rcgen",
     ],
 )
+
+# Only the Falsim jobs populate this submodule.
+filegroup(
+    name = "falsim_test_srcs",
+    srcs = glob(["falsim/crates/falsim-test/src/*.rs"], allow_empty = True),
+)
+
+exports_files([
+    "falsim/clippy.toml",
+    "falsim/crates/falsim-test/src/lib.rs",
+    "falsim/crates/falsim-test/tests/guided.rs",
+])

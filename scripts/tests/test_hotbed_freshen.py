@@ -138,6 +138,7 @@ done
                             "//guest/tests/guest-agent:guest-agent",
                         ])
                         if os.uname().machine == "x86_64":
+                            expected.append(["build", "--config=musl-x86_64", "//tools/falsim:exploration"])
                             expected.append([
                                 "build", "--config=falsim-sancov-x86_64", "//:falsim_bins",
                             ])

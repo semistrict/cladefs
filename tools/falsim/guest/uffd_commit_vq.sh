@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Autonomous Falsim driver script for coverage-guided exploration of cladefs.
+# Race UFFD and commit-vq against reclaim and a clean drain.
 set -eu
 
 export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
@@ -14,30 +14,8 @@ export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 [ -c /dev/falsim ] || { echo "DRIVER_FATAL: this guest has no /dev/falsim" >&2; exit 1; }
 [ -s /dev/falsim-cov ] || { echo "DRIVER_FATAL: this guest has no /dev/falsim-cov" >&2; exit 1; }
 
-# Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
-# `/dev/falsim-cov` probes active on driver-side harness tools.
-export CLADEFS_FALSIM_NO_SANCOV=1
-export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-cladefstest}"
-export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-cladefstestsecret}"
-export AWS_REGION="${AWS_REGION:-us-east-1}"
-export AWS_DEFAULT_REGION="$AWS_REGION"
-export AWS_ENDPOINT="${AWS_ENDPOINT:-http://10.0.0.1:9000}"
-export AWS_ALLOW_HTTP="${AWS_ALLOW_HTTP:-true}"
-export CLADEFS_MASTER_KEY="${CLADEFS_MASTER_KEY:-0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20}"
-if [ -f /tmp/ca.pem ]; then
-    export SSL_CERT_FILE="/tmp/ca.pem"
-fi
-CHAOS_OPS="${CHAOS_OPS:-24}"
-CHAOS_SUITE="${CHAOS_SUITE:-mixed}"
-CHAOS_BUDGET_MS="${CHAOS_BUDGET_MS:-3000}"
-CHAOS_WORKERS="${CHAOS_WORKERS:-6}"
-FAST_DRIVER="${FAST_DRIVER:-0}"
-RUN_AUDIT="${RUN_AUDIT:-0}"
-CHAOS_AUDIT_DRAIN_MS="${CHAOS_AUDIT_DRAIN_MS:-3000}"
 CHAOS_VQ_ROUNDS="${CHAOS_VQ_ROUNDS:-2}"
 CHAOS_VQ_THREADS="${CHAOS_VQ_THREADS:-4}"
-CHAOS_HOST_IPS="${CHAOS_HOST_IPS:-10.0.0.2 10.0.0.3}"
-CHAOS_ZONES="${CHAOS_ZONES:-}"
 
 report_fail() {
     _id="$1"
@@ -92,17 +70,6 @@ check_panics() {
     done
     return 0
 }
-
-# Wait until all daemons are up and serving, then signal Falsim to fork its exploration branches
-# here instead of guessing a fixed warm_ms. Falsim disables nemesis and BUGGIFY until this signal.
-if [ "${SIGNAL_SETUP_COMPLETE:-1}" = "1" ]; then
-    for _h in $CHAOS_HOST_IPS; do
-        wait_host_ready "$_h" || { report_fail "setup_host_unready" "host $_h did not become healthy"; exit 1; }
-    done
-    printf '%s\n' '{"antithesis_setup":{"status":"complete"}}' >> /dev/falsim 2>/dev/null || true
-    # Falsim stops at the end of the 5 ms virtual-time window in which it saw the signal.
-    sleep 0.02
-fi
 
 run_uffd_commit_vq() {
     wait_host_ready 10.0.0.2 || return 1
@@ -208,76 +175,4 @@ run_uffd_commit_vq() {
     return "$ORCH_RC"
 }
 
-WORKLOAD_RC=0
-if [ "$FAST_DRIVER" = "1" ] || [ "$CHAOS_SUITE" = "multi_vm_density" ]; then
-    if [ "$CHAOS_SUITE" = "uffd_commit_vq" ]; then
-        set +e
-        run_uffd_commit_vq
-        WORKLOAD_RC=$?
-        set -e
-    else
-        set --
-        for _h in $CHAOS_HOST_IPS; do
-            set -- "$@" "${_h}:9101"
-        done
-        if [ -n "$CHAOS_ZONES" ]; then
-            set -- "$@" --zones "$CHAOS_ZONES"
-        fi
-        set +e
-        /bin/cladefs-chaos-client orchestrate \
-            "$@" \
-            --suite "$CHAOS_SUITE" \
-            --workers "$CHAOS_WORKERS" \
-            --budget-ms "$CHAOS_BUDGET_MS" \
-            --model-out /tmp/chaos-model.json
-        WORKLOAD_RC=$?
-        set -e
-        if [ "$WORKLOAD_RC" -ne 0 ]; then
-            check_panics || true
-        fi
-    fi
-else
-    if [ "$RUN_AUDIT" != "1" ]; then
-        exec /bin/cladefs-falsim-driver chaos-oracle \
-            10.0.0.2:9100 \
-            10.0.0.3:9100 \
-            --ops "$CHAOS_OPS" \
-            --suite "$CHAOS_SUITE" \
-            --budget-ms "$CHAOS_BUDGET_MS"
-    fi
-    set +e
-    /bin/cladefs-falsim-driver chaos-oracle \
-        10.0.0.2:9100 \
-        10.0.0.3:9100 \
-        --ops "$CHAOS_OPS" \
-        --suite "$CHAOS_SUITE" \
-        --budget-ms "$CHAOS_BUDGET_MS"
-    WORKLOAD_RC=$?
-    set -e
-fi
-
-if [ "$RUN_AUDIT" = "1" ] && [ "$WORKLOAD_RC" -eq 0 ]; then
-    if [ -x /bin/cladefs-cluster-audit ]; then
-        if [ ! -f /tmp/chaos-model.json ]; then
-            printf '{"cells":{}}\n' > /tmp/chaos-model.json
-        fi
-        AUDIT_HOSTS=""
-        for _h in $CHAOS_HOST_IPS; do
-            if [ -n "$AUDIT_HOSTS" ]; then
-                AUDIT_HOSTS="${AUDIT_HOSTS},${_h}:9100"
-            else
-                AUDIT_HOSTS="${_h}:9100"
-            fi
-        done
-        /bin/cladefs-cluster-audit cluster \
-            --s3 http://10.0.0.1:9000 \
-            --bucket cladefs \
-            --model /tmp/chaos-model.json \
-            --hosts "$AUDIT_HOSTS" \
-            --check-drain-ms "$CHAOS_AUDIT_DRAIN_MS"
-    else
-        echo "WARN: RUN_AUDIT=1 requested but /bin/cladefs-cluster-audit is not present" >&2
-    fi
-fi
-
-exit "$WORKLOAD_RC"
+run_uffd_commit_vq

@@ -397,14 +397,15 @@ class TestPrebuiltFalsim(unittest.TestCase):
                 self.assertTrue(res.initrd.is_file())
             self.assertEqual(list((cache / "prebuilt").glob(".stage-*")), [])
 
-    def test_ci_falsim_smoke_avoids_upfront_nix_and_uses_v2_cache(self) -> None:
+    def test_ci_falsim_smoke_avoids_upfront_nix_and_keys_cache_on_runtime(self) -> None:
         ci_text = CI_YML.read_text(encoding="utf-8")
         marker = "\n  falsim-smoke:\n"
         self.assertIn(marker, ci_text)
         job = ci_text.split(marker, 1)[1].split("\n  musl-release:\n", 1)[0]
         self.assertNotIn("nix-bin", job.split("packages:", 1)[1].splitlines()[0])
-        self.assertIn("falsim-v2-", job)
-        self.assertIn("tools/falsim/prebuilt.py", job)
+        cache_key = next(line for line in job.splitlines() if "key: falsim-v4-" in line)
+        self.assertIn("tools/falsim/prebuilt.py", cache_key)
+        self.assertIn("tools/falsim/run_kvm_explore.sh", cache_key)
 
         proc = subprocess.run(
             ["bash", "-n", str(TOOLS_FALSIM / "run_kvm_explore.sh")],
