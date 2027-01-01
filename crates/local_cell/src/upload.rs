@@ -764,6 +764,9 @@ struct Progress {
     /// How the cell's disk refuses what the uploader does on it, by step ([`Shared::refused`]).
     gathering: Refusals,
     recording: Refusals,
+    /// How often it refused one that no upload goes on without, each time once it was
+    /// [`Refusals::overdue`].
+    held_up: u64,
     /// The objects to upload that the disk has failed to read for about a minute, by their keys, until
     /// it reads them ([`ReadsSegment`]).
     unreadable: BTreeMap<String, Unreadable>,
@@ -1285,13 +1288,13 @@ impl<D: Dir> Uploader<D> {
     pub fn make_wal_durable(&self, through: u64) -> BoxFuture<'static, Result<(), Failure>> {
         let shared = self.shared.clone();
         async move {
-            let unread = shared.unread_twice(through);
-            futures::pin_mut!(unread);
+            let kept = shared.kept_from_upload(through);
+            futures::pin_mut!(kept);
             let durable = shared.make_wal_durable_inner(through);
             futures::pin_mut!(durable);
             // Dropped so, as with its caller, it leaves a commit that no backup peer may have: those
             // after it don't join what a peer has, and wait for the bucket.
-            match futures::future::select(durable, unread).await {
+            match futures::future::select(durable, kept).await {
                 futures::future::Either::Left((durable, _)) => durable,
                 futures::future::Either::Right((why, _)) => Err(why),
             }
@@ -1711,8 +1714,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let cell = self.cell().description().cell;
             log::warn!("cladefs: cell {cell}: {step:?}, for its upload: {err:#}: trying again");
         }
+        let is_overdue = refusals.overdue.is_some();
+        // As [`Shared::reached`] goes by it.
+        let holds_up = match step {
+            Step::Gathering => is_overdue,
+            Step::Recording => is_overdue && progress.uploads_wait_for_records,
+        };
+        progress.held_up += u64::from(holds_up);
         drop(progress);
-        if first_overdue {
+        if first_overdue || holds_up {
             self.changed.notify(usize::MAX);
         }
         true
@@ -1912,13 +1922,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
-    /// Returns how the cell's disk failed a read that the upload of the commits up to `through` waits
-    /// for, once it failed one object twice meanwhile, a pause of the bucket's writer apart, which is
-    /// seconds by then: longer than a backup peer that works takes to have them, which needs no upload.
-    async fn unread_twice(&self, through: u64) -> Failure {
-        let before: BTreeMap<String, u64> = (self.progress().unreadable.iter())
-            .map(|(key, unreadable)| (key.clone(), unreadable.times))
-            .collect();
+    /// Returns how the cell's disk keeps the commits up to `through` from being uploaded, once it did
+    /// for seconds meanwhile: it failed one object's read twice, a pause of the bucket's writer apart,
+    /// or refused a step of the uploader's [`HELD_UP`] times. Longer than a backup peer that works
+    /// takes to have a commit, as a rule, which needs no upload.
+    async fn kept_from_upload(&self, through: u64) -> Failure {
+        let (before, held_up) = {
+            let progress = self.progress();
+            let before: BTreeMap<String, u64> = (progress.unreadable.iter())
+                .map(|(key, unreadable)| (key.clone(), unreadable.times))
+                .collect();
+            (before, progress.held_up)
+        };
         loop {
             let changed = self.changed.listen();
             {
@@ -1929,6 +1944,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 });
                 if let Some((_, unreadable)) = twice {
                     return unreadable.why.clone();
+                }
+                // That it does still: what else holds them up is no error.
+                let refused = progress.gathering.overdue.as_ref();
+                let refused = refused.or(progress.recording.overdue.as_ref());
+                if let Some(why) = refused.filter(|_| progress.held_up >= held_up + HELD_UP) {
+                    return why.clone();
                 }
             }
             changed.await;
@@ -4014,6 +4035,11 @@ const LOCAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 /// How often the uploader tries again what the cell's disk refuses with `EIO` before what waits for it
 /// is told ([`Refusals::overdue`]).
 const MAX_LOCAL_EIO_RETRIES: u32 = 20;
+
+/// How often a step of the uploader's that a cell's disk refuses is tried while a commit waits for a
+/// backup peer or the bucket, [`LOCAL_RETRY_BACKOFF`] apart, before the commit is told
+/// ([`Shared::kept_from_upload`]): about 5 s.
+const HELD_UP: u64 = 100;
 
 /// Reads `cell`'s persisted bucket head durability level (`Head::level`), returning `Ok(None)` if
 /// the cell has no published head or uses the default `Ordered` level.

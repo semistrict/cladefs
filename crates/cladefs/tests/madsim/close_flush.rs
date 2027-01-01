@@ -1336,6 +1336,30 @@ async fn a_wal_commit_with_a_peer_needs_no_segment_read() {
     assert_eq!(a_wal_commit_with_a_segment_unreadable(true).await, Ok(()));
 }
 
+/// Nor does it wait without end for a segment that the disk fails to frame, which no upload is tried
+/// of.
+#[madsim::test]
+async fn a_wal_commit_with_no_peer_is_told_of_a_segment_that_cannot_be_framed() {
+    let mut scene = Scene::without_a_cell().await;
+    let level = cladefs::cladefsd::control::proto::FsyncLevel::Wal;
+    let kind = cladefs::cladefsd::control::proto::CellKind::Disk;
+    scene.child = super::post_copy::made_cell(&scene.manager, kind, level).await;
+    scene.directory = scene.directories(1).await.remove(0);
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    vm.try_write(4096, Commit::Ordered).await.unwrap();
+    kill_down(scene.nodes[1].id()).await;
+    // By the bucket alone from here on.
+    let without = madsim::time::timeout(UPLOADED_WITHIN, vm.try_write(4096, Commit::Ordered));
+    without.await.expect("a commit waits for a peer that is gone").unwrap();
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails_at("segments");
+    let told = vm.try_write(4096, Commit::Ordered);
+    let told = madsim::time::timeout(Duration::from_secs(150), told).await;
+    assert_eq!(told.expect("never told"), Err(Errno::EIO));
+    scene.disk_recovers_at("segments");
+    scene.goes_on_uploading(vm, open, "a Wal cell's segment not framed for long").await;
+}
+
 /// A commit past its lag, its disk under pressure, waits for uploads: told of a segment that can't be
 /// read for long both as it asks whether it is, as a guest's on the commit virtqueue does first, and
 /// as it waits.
