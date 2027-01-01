@@ -70,6 +70,8 @@ class ParseTest(unittest.TestCase):
             (71, None),
             (115, ("a_test", "b_test")),
         ])
+        self.assertEqual(seeds.regression_cases("60 @swarm PR #336: backoff"),
+                         [(60, ("swarm",), "PR #336: backoff")])
         with self.assertRaisesRegex(ValueError, r"madsim-seeds:1: empty @target selector"):
             seeds.regression_entries("3 @ empty\n")
 

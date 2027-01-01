@@ -1158,7 +1158,7 @@ impl ExecCtx {
             let req = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             let allowed = src_cli.allow_cell_pre_copy(req);
             if let Err(Some(st)) = self.ask(allowed).await {
-                return Outcome::refused(&st);
+                return super::observer::refusal(&st);
             }
             let req = PreCopyCellHandoverRequest {
                 plan: Some(plan.clone()),
@@ -1233,7 +1233,7 @@ impl ExecCtx {
                     "a plan like no other: {:?}",
                     asked.plan
                 );
-                Err(Outcome::refused(&st))
+                Err(super::observer::refusal(&st))
             }
             Err(None) => Err(Outcome::GaveUp),
         };

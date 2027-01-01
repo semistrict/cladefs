@@ -22,27 +22,37 @@ pub fn assert_rule_needed(
     first_seed: u64,
     max_seeds: u64,
 ) {
-    let passes = |schedule: &_, rules| {
+    let run = |schedule: &_, rules| {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut trace = StateTrace::default();
             let _ = run_schedule_with_rules(schedule, rules, &mut trace);
         }));
         // Always restore Rules::ALL even on unwind.
         bucket_cell::set_rules(bucket_cell::Rules::ALL);
-        outcome.is_ok()
+        outcome
     };
     for offset in 0..max_seeds {
         let seed = first_seed + offset;
         let schedule = profile.generate(seed);
-        if passes(&schedule, rules) {
+        let Err(failure) = run(&schedule, rules) else {
             continue;
+        };
+        // The standing wal_follows search has a specific witness. A setup or unrelated
+        // protocol panic must fail this test, even if the intact run would have passed.
+        if rule_name == "wal_follows" && profile == SeedProfile::WalFollows {
+            let lost = failure.downcast_ref::<String>().is_some_and(|message| {
+                message.starts_with("LOST DURABLE EXTENT on cell ")
+                    && message.ends_with("Errno(ENOENT)")
+            });
+            if !lost {
+                std::panic::resume_unwind(failure);
+            }
         }
-        // Any panic would do as a catch: only that the same schedule passes with every rule on
-        // shows that it was the rule's absence that was caught.
         assert!(
-            passes(&schedule, bucket_cell::Rules::ALL),
+            run(&schedule, bucket_cell::Rules::ALL).is_ok(),
             "seed {seed} of {profile:?} fails with every rule on: it says nothing of `{rule_name}`"
         );
+        eprintln!("caught {rule_name} disabled with {profile:?} seed {seed}, intact replay passed");
         return;
     }
     panic!(

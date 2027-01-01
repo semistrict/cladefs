@@ -17,23 +17,19 @@
 pub mod bound;
 pub mod cluster;
 pub mod config;
-pub mod corpus;
 pub mod coverage_guards;
 pub mod executor;
 pub mod heal;
-pub mod logs;
 pub mod model;
 mod moves;
 pub mod observer;
-pub mod ops;
 pub mod reopening;
 pub mod rpc;
 pub mod rpc_inventory;
 pub mod rules;
-pub mod seed_gen;
-pub mod tape;
 
 pub use bound::{Bound, within};
+pub use cladefs_model::{corpus, ops, seed_gen, tape};
 pub use cluster::{
     CONTROL, Cluster, Cut, Cuts, DISK_FAULTS, GCS_ADDRESS, HARNESS_IP, Home, Kept, ODDS, PEERS,
     ROOTS, SCHEDULED_EVERY, STARTED_WITHIN, Seat, boot, boot_at, connect, connect_with, control,

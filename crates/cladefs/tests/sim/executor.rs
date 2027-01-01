@@ -11,13 +11,14 @@
 
 use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, host_at, peer, peer_by_name};
 use super::config::BucketFaultLevel;
-use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
+use super::coverage_guards::{SimCellKind, SimCommit, SimFsync, to_commit};
 use super::model::{
     BlockSpec, CellModel, ClusterModel, Crash, Ending, PinnedReader, Publicness, VersionSnapshot,
     is_loss_error, says_wal_held,
 };
 use super::observer::{
-    ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
+    ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, refusal,
+    steps_told,
 };
 use super::ops::{
     DiskGovAction, NetFaultKind, Op, PEERS_BY_NAME, PressureAction, Schedule, StaleAsk,
@@ -736,7 +737,9 @@ impl ExecCtx {
             let large_wal = cell
                 .wal_durable
                 .values()
-                .filter(|s| s.len >= super::ops::WriteSize::LargeExtent.byte_len())
+                .filter(|s| {
+                    s.len >= usize::try_from(local_cell::Options::default().large_extent).unwrap()
+                })
                 .count() as u64;
             let local_dirty = cell.local_dirty() as u64;
             let unsure = cell.unsure.len() as u64;
@@ -947,7 +950,7 @@ impl ExecCtx {
                         !is_loss_error(st.message()),
                         "CreateCell reported data loss/corruption: {st}"
                     );
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => Outcome::GaveUp,
             }
@@ -1102,7 +1105,7 @@ impl ExecCtx {
                         self.observer().milestone("wal_held_refused_naming_incarnation");
                         return Outcome::WalHeldRefused;
                     }
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => {
                     // It may have landed before `dst` died of it, or, still in flight, may once
@@ -1199,7 +1202,7 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 // In use, before it did anything.
-                Err(Some(st)) if errno(&st) == Some(Errno::EBUSY) => Outcome::refused(&st),
+                Err(Some(st)) if errno(&st) == Some(Errno::EBUSY) => refusal(&st),
                 Err(refused) => {
                     let cell = &mut self.model.cells[idx];
                     match &refused {
@@ -1268,7 +1271,7 @@ impl ExecCtx {
                 }
                 Err(Some(st)) => {
                     assert!(!is_loss_error(st.message()), "StatCell loss error: {st}");
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => Outcome::GaveUp,
             }
@@ -1306,7 +1309,7 @@ impl ExecCtx {
                 }
                 Err(Some(st)) => {
                     assert!(!is_loss_error(st.message()), "SyncCell loss error: {st}");
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => Outcome::GaveUp,
             }
@@ -1375,7 +1378,7 @@ impl ExecCtx {
                 Err(Some(st)) => {
                     assert!(!is_loss_error(st.message()), "MakeVersion loss error: {st}");
                     self.model.cells[idx].version_maybe_made(keep_last % 4);
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 // The daemon asked died, and its successor, up already, was asked nothing.
                 Err(None) if self.hung_up && self.rebooted.contains(&h) => {
@@ -1754,7 +1757,7 @@ impl ExecCtx {
                                 self.observer().milestone("version_block_dropped_enoent");
                             }
                         }
-                        Outcome::refused(&st)
+                        refusal(&st)
                     }
                     Err(None) => {
                         assert!(
@@ -1798,7 +1801,7 @@ impl ExecCtx {
                             "ReadVersion on non-CLADEBLK cell {cell_id} ver {ver_id} gave unexpected status: {st}"
                         );
                     }
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => Outcome::GaveUp,
             }
@@ -1876,7 +1879,7 @@ impl ExecCtx {
                 }
                 Err(Some(st)) => {
                     assert!(!is_loss_error(st.message()), "ForkCell loss error: {st}");
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => Outcome::GaveUp,
             }
@@ -2091,7 +2094,7 @@ impl ExecCtx {
             if is_large {
                 self.large_extents_written = self.large_extents_written.saturating_add(1);
             }
-            let byte_len = size.byte_len();
+            let byte_len = size.byte_len(local_cell::Options::default().large_extent);
             self.model.cells[idx].at_rest = false;
             let node = Cluster::node_handle(self.cluster.host_node(owner));
             // Kept here, not on the host: what it told before it died, it told.
@@ -2126,7 +2129,7 @@ impl ExecCtx {
                         // Commit each burst item when burst > 1 so WAL/local pipeline queues multiple commits.
                         let is_last = i + 1 == count;
                         let commit = if is_last { commit } else { SimCommit::Ordered };
-                        let committing = g.commit(commit.to_commit());
+                        let committing = g.commit(to_commit(commit));
                         match madsim::time::timeout(STEP_RPC_TIMEOUT, committing).await {
                             Ok(Ok(())) => telling.lock().unwrap().told(commit),
                             Ok(Err(e)) => return (g, Err((true, e))),
@@ -2230,8 +2233,7 @@ impl ExecCtx {
                         Ok(Err(e)) => return (g, Err((false, e))),
                         Err(_) => return (g, Err((false, Errno::ETIMEDOUT))),
                     }
-                    match madsim::time::timeout(STEP_RPC_TIMEOUT, g.commit(commit.to_commit()))
-                        .await
+                    match madsim::time::timeout(STEP_RPC_TIMEOUT, g.commit(to_commit(commit))).await
                     {
                         Ok(Ok(())) => (g, Ok(())),
                         Ok(Err(e)) => (g, Err((true, e))),
@@ -2676,7 +2678,7 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 // In use, before it did anything.
-                Err(Some(st)) if errno(&st) == Some(Errno::EBUSY) => Outcome::refused(&st),
+                Err(Some(st)) if errno(&st) == Some(Errno::EBUSY) => refusal(&st),
                 Err(refused) => {
                     let cell = &mut self.model.cells[idx];
                     cell.shred_unsure = true;
@@ -3045,7 +3047,7 @@ impl ExecCtx {
                         match asked {
                             Ok(()) => false,
                             Err(Some(st)) if st.message().contains("ESTALE") => true,
-                            Err(Some(st)) => return Outcome::refused(&st),
+                            Err(Some(st)) => return refusal(&st),
                             Err(None) => return Outcome::GaveUp,
                         }
                     };
@@ -3089,7 +3091,7 @@ impl ExecCtx {
                 }
                 Err(Some(st)) => {
                     self.model.cells[idx].contested = true;
-                    Outcome::refused(&st)
+                    refusal(&st)
                 }
                 Err(None) => {
                     self.model.cells[idx].contested = true;
@@ -3158,7 +3160,7 @@ impl ExecCtx {
     fn op_bucket_fault(&mut self, level: BucketFaultLevel) -> OpFuture<'_> {
         Box::pin(async move {
             self.bucket_fault_level = level;
-            self.cluster.faults.set(level.odds());
+            self.cluster.faults.set(super::config::odds(level));
             if level == BucketFaultLevel::BlackHole {
                 self.observer().milestone("bucket_blackholed");
             }
@@ -3221,7 +3223,7 @@ impl ExecCtx {
             .manager_handle()
             .spawn(async move { bucket_cell::wal_loss::declare(&*b, inc, "sim-double-loss").await })
             .await;
-        self.cluster.faults.set(prev.odds());
+        self.cluster.faults.set(super::config::odds(prev));
         match res {
             Ok(Ok(())) => {
                 // `lost-wal-volumes/<inc>` is scoped to the backup host incarnation, so declaring
@@ -3382,7 +3384,7 @@ pub(super) async fn open_cell_of(
 
 /// The outcome of a step whose call was refused, or gave no answer ([`ExecCtx::ask`]).
 pub(super) fn not_done(refused: Option<tonic::Status>) -> Outcome {
-    refused.as_ref().map_or(Outcome::GaveUp, Outcome::refused)
+    refused.as_ref().map_or(Outcome::GaveUp, refusal)
 }
 
 /// The request that takes `cell` with `token`, wherever it is asked.

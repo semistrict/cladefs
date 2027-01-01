@@ -7,7 +7,7 @@
 //! Every production distributed enum, daemon config section, and protocol rule table is matched
 //! exhaustively here with `#[deny(clippy::wildcard_enum_match_arm)]` so adding a new `Fsync`,
 //! `CellKind`, `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`,
-//! `Decision`, `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into the unified
+//! `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into the unified
 //! simulator (or explicitly classified with a reason).
 
 #![deny(clippy::wildcard_enum_match_arm)]
@@ -19,35 +19,22 @@ use cladefs::Commit;
 use cladefs::cladefsd::control::proto::{CellKind, FsyncLevel};
 use cladefs_core::config::{
     BucketConfig, DaemonConfig, DiskDefaultsConfig, DiskEntryConfig, DiskPlacement, DrainMode,
-    MemoryConfig, PeersConfig, RatchetPolicy,
+    MemoryConfig, PeersConfig,
 };
 
-/// Active fsync durability modes exercised by the unified simulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SimFsync {
-    Ordered,
-    Wal,
+pub use cladefs_model::coverage_guards::*;
+
+pub const fn proto_fsync(value: SimFsync) -> FsyncLevel {
+    match value {
+        SimFsync::Ordered => FsyncLevel::Ordered,
+        SimFsync::Wal => FsyncLevel::Wal,
+    }
 }
 
-impl SimFsync {
-    pub const ALL: &'static [Self] = &[Self::Ordered, Self::Wal];
-
-    pub const fn from_index(idx: u8) -> Self {
-        Self::ALL[(idx as usize) % Self::ALL.len()]
-    }
-
-    pub const fn to_proto(self) -> FsyncLevel {
-        match self {
-            Self::Ordered => FsyncLevel::Ordered,
-            Self::Wal => FsyncLevel::Wal,
-        }
-    }
-
-    pub const fn to_storage(self) -> Fsync {
-        match self {
-            Self::Ordered => Fsync::Ordered,
-            Self::Wal => Fsync::Wal,
-        }
+pub const fn storage_fsync(value: SimFsync) -> Fsync {
+    match value {
+        SimFsync::Ordered => Fsync::Ordered,
+        SimFsync::Wal => Fsync::Wal,
     }
 }
 
@@ -67,35 +54,19 @@ pub const fn classify_proto_fsync(level: FsyncLevel) -> Option<SimFsync> {
     }
 }
 
-/// Active cell kinds exercised by the unified simulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SimCellKind {
-    Disk,
-    Memory,
-    Sqlite,
+pub const fn proto_kind(value: SimCellKind) -> CellKind {
+    match value {
+        SimCellKind::Disk => CellKind::Disk,
+        SimCellKind::Memory => CellKind::Memory,
+        SimCellKind::Sqlite => CellKind::Sqlite,
+    }
 }
 
-impl SimCellKind {
-    pub const ALL: &'static [Self] = &[Self::Disk, Self::Memory, Self::Sqlite];
-
-    pub const fn from_index(idx: u8) -> Self {
-        Self::ALL[(idx as usize) % Self::ALL.len()]
-    }
-
-    pub const fn to_proto(self) -> CellKind {
-        match self {
-            Self::Disk => CellKind::Disk,
-            Self::Memory => CellKind::Memory,
-            Self::Sqlite => CellKind::Sqlite,
-        }
-    }
-
-    pub const fn to_storage(self) -> StorageKind {
-        match self {
-            Self::Disk => StorageKind::Disk,
-            Self::Memory => StorageKind::Memory,
-            Self::Sqlite => StorageKind::Sqlite,
-        }
+pub const fn storage_kind(value: SimCellKind) -> StorageKind {
+    match value {
+        SimCellKind::Disk => StorageKind::Disk,
+        SimCellKind::Memory => StorageKind::Memory,
+        SimCellKind::Sqlite => StorageKind::Sqlite,
     }
 }
 
@@ -118,25 +89,10 @@ pub const fn classify_proto_kind(kind: CellKind) -> Option<SimCellKind> {
     }
 }
 
-/// Active guest commit barrier levels exercised by the unified simulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SimCommit {
-    Ordered,
-    Uploaded,
-}
-
-impl SimCommit {
-    pub const ALL: &'static [Self] = &[Self::Ordered, Self::Uploaded];
-
-    pub const fn from_index(idx: u8) -> Self {
-        Self::ALL[(idx as usize) % Self::ALL.len()]
-    }
-
-    pub const fn to_commit(self) -> Commit {
-        match self {
-            Self::Ordered => Commit::Ordered,
-            Self::Uploaded => Commit::Uploaded,
-        }
+pub const fn to_commit(value: SimCommit) -> Commit {
+    match value {
+        SimCommit::Ordered => Commit::Ordered,
+        SimCommit::Uploaded => Commit::Uploaded,
     }
 }
 
@@ -148,33 +104,11 @@ pub const fn classify_commit(commit: Commit) -> SimCommit {
     }
 }
 
-/// Object-storage bucket backend modes exercised by the unified simulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BucketBackend {
-    /// Fast in-memory seeded bucket with randomized request ordering and faults.
-    InMemory,
-    /// In-memory seeded bucket with GCS 1-second same-key rewrite spacing.
-    InMemorySpaced,
-    /// Simulated GCS gRPC server (regional bucket) over the simulated network.
-    GcsRegional,
-    /// Simulated GCS gRPC server (zonal appendable bucket) over the simulated network.
-    GcsZonal,
-}
-
-impl BucketBackend {
-    pub const ALL: &'static [Self] =
-        &[Self::InMemory, Self::InMemorySpaced, Self::GcsRegional, Self::GcsZonal];
-
-    pub const fn from_index(idx: u8) -> Self {
-        Self::ALL[(idx as usize) % Self::ALL.len()]
-    }
-
-    pub const fn gcs_layout(self) -> Option<GcsLayout> {
-        match self {
-            Self::InMemory | Self::InMemorySpaced => None,
-            Self::GcsRegional => Some(GcsLayout::Regional),
-            Self::GcsZonal => Some(GcsLayout::Zonal),
-        }
+pub const fn gcs_layout(value: BucketBackend) -> Option<GcsLayout> {
+    match value {
+        BucketBackend::InMemory | BucketBackend::InMemorySpaced => None,
+        BucketBackend::GcsRegional => Some(GcsLayout::Regional),
+        BucketBackend::GcsZonal => Some(GcsLayout::Zonal),
     }
 }
 
@@ -183,16 +117,6 @@ pub const fn classify_gcs_layout(layout: GcsLayout) -> BucketBackend {
     match layout {
         GcsLayout::Regional => BucketBackend::GcsRegional,
         GcsLayout::Zonal => BucketBackend::GcsZonal,
-    }
-}
-
-/// Compile-time exhaustive audit of `cladefs_core::config::RatchetPolicy`.
-pub const RATCHET_POLICIES: &[RatchetPolicy] = &[RatchetPolicy::Manual, RatchetPolicy::Latest];
-
-pub const fn classify_ratchet_policy(policy: RatchetPolicy) -> u8 {
-    match policy {
-        RatchetPolicy::Manual => 0,
-        RatchetPolicy::Latest => 1,
     }
 }
 
@@ -214,17 +138,6 @@ pub const fn classify_drain_mode(mode: DrainMode) -> u8 {
         DrainMode::Bucket => 0,
     }
 }
-
-/// The storage versions a simulated bucket starts at, beside a fresh one's
-/// (`ClusterConfig::initial_storage`): every one this build writes, as in a rolling upgrade. It
-/// ratchets none from before.
-pub const INITIAL_STORAGE_VERSIONS: [u32; 2] =
-    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE];
-
-const _: () = {
-    let versions = formats::gates::CURRENT_STORAGE - formats::gates::OLDEST_WRITABLE_STORAGE + 1;
-    assert!(versions as usize == INITIAL_STORAGE_VERSIONS.len());
-};
 
 /// Compile-time exhaustive audit of every field in `cladefs_core::config`'s daemon configuration
 /// sections. Adding any new daemon knob fails compilation here until it is wired into

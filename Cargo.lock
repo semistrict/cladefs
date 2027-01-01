@@ -1014,6 +1014,7 @@ dependencies = [
  "cladefs_config",
  "cladefs_core",
  "cladefs_fs",
+ "cladefs_model",
  "cladefs_wire",
  "cladefsd",
  "ext4_layout",
@@ -1240,6 +1241,18 @@ dependencies = [
  "guest_disk",
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "cladefs_model"
+version = "0.1.0"
+dependencies = [
+ "cladefs_config",
+ "extent_device",
+ "formats",
+ "fuzz_engine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

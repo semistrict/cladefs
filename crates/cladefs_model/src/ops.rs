@@ -7,9 +7,10 @@
 
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
+use serde::{Deserialize, Serialize};
 
 /// Payload size classes exercised by `Op::GuestWriteCommit`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WriteSize {
     /// Standard 4 KiB block.
     Block4K,
@@ -29,20 +30,18 @@ impl WriteSize {
         Self::ALL[(idx as usize) % Self::ALL.len()]
     }
 
-    pub fn byte_len(self) -> usize {
+    pub fn byte_len(self, large_extent: u64) -> usize {
         match self {
             Self::Block4K => 4096,
             Self::Medium16K => 16 * 1024,
             Self::MultiPart96K => 96 * 1024,
-            Self::LargeExtent => {
-                usize::try_from(local_cell::Options::default().large_extent).unwrap()
-            }
+            Self::LargeExtent => usize::try_from(large_extent).unwrap(),
         }
     }
 }
 
 /// Network fault actions exercised by `Op::NetworkFault`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NetFaultKind {
     Heal,
     CutHost { host: u8 },
@@ -54,7 +53,7 @@ pub enum NetFaultKind {
 }
 
 /// Stale VM manager requests sent to a host cut off from the real manager (`workloads::stale`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StaleAsk {
     Sync,
     Delete,
@@ -64,7 +63,7 @@ pub enum StaleAsk {
 /// Actions of a cell's handover, of either kind (`AllowCellPreCopy`, `PreCopyCellHandover`,
 /// `QuiesceCellHandover`, `StartCellHandover`, `ReceiveCellHandover`, `FinishCellHandover`,
 /// `AbortCellHandover`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandoverAction {
     PreCopyAndCommit,
     PreCopyAndCancel,
@@ -75,7 +74,7 @@ pub enum HandoverAction {
 }
 
 /// What happens to a hand-over while it is under way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum During {
     Nothing,
     /// The host loses power, its disk kept.
@@ -137,7 +136,7 @@ impl During {
 
 /// How a hand-over goes beside other steps: `during` comes a while `after` it was asked for, and
 /// it is left under way. [`Beside::WAIT`], and its answer is waited for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Beside {
     pub after: u8,
     pub during: During,
@@ -150,7 +149,7 @@ impl Beside {
 
 /// Governor pressure / limit actions (`SetMemoryLimit`, `SetMemoryWeight`, `SetTenantInFlight`,
 /// `ShrinkMemory`, `SetDiskLimit`, `SetDiskWeight`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PressureAction {
     TightMemory { mib: u8 },
     ShrinkMemory,
@@ -160,7 +159,7 @@ pub enum PressureAction {
 }
 
 /// Per-disk governance actions (`ListDisks` + `SetDiskGovernance`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiskGovAction {
     ListOnly,
     SetDrain,
@@ -176,9 +175,9 @@ pub const PEERS_BY_NAME: u8 = 1 << 7;
 ///
 /// Every variant name matches its entry in `rpc_inventory.rs` so `test_sim_exhaustiveness.py`
 /// statically verifies that every simulated RPC maps to a real `Op` variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
-    // --- Cell lifecycle & placement ---
+    // Cell lifecycle & placement
     CreateCell {
         host: u8,
         tenant: u8,
@@ -216,7 +215,7 @@ pub enum Op {
         cell_idx: u8,
     },
 
-    // --- Versions, forks, & read-only readers ---
+    // Versions, forks, & read-only readers
     MakeVersion {
         cell_idx: u8,
         keep_last: u8,
@@ -261,7 +260,7 @@ pub enum Op {
         on_host: u8,
     },
 
-    // --- Guest I/O & long-lived sessions ---
+    // Guest I/O & long-lived sessions
     GuestOpen {
         cell_idx: u8,
     },
@@ -283,12 +282,12 @@ pub enum Op {
         cell_idx: u8,
     },
 
-    // --- Host decommission ---
+    // Host decommission
     DecommissionHost {
         inc_idx: u8,
     },
 
-    // --- Handover of a cell of either kind (pre-copy / quiesce / receive / finish / abort) ---
+    // Handover of a cell of either kind (pre-copy / quiesce / receive / finish / abort)
     HandoverCell {
         cell_idx: u8,
         target_host: u8,
@@ -299,7 +298,7 @@ pub enum Op {
         beside: Beside,
     },
 
-    // --- Peer WAL & cluster control ---
+    // Peer WAL & cluster control
     DrainHost {
         host: u8,
         restart_after: bool,
@@ -346,7 +345,7 @@ pub enum Op {
         host: u8,
     },
 
-    // --- Faults, crashes, zombies, stale managers, & time ---
+    // Faults, crashes, zombies, stale managers, & time
     CrashHost {
         host: u8,
         lose_disk: bool,
@@ -512,7 +511,7 @@ impl Op {
 }
 
 /// Complete deterministic input to the unified simulation engine.
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
     pub madsim_seed: u64,
     pub buggify_salt: u16,
