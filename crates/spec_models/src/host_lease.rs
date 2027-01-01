@@ -17,8 +17,7 @@
 //!   unpartitioned host or lose committed data.
 //! - A sweeper's take of a cell, one request at a time: its claim of the head, which names the
 //!   sweeper in `open_host`; its read of the newest state and copy of the checkpoint; its epoch's
-//!   first state; the GET that counts it; the old checkpoint's deletion; and the clearing of
-//!   `open_host`. It may die between any two, and answers no ping, so that another may overtake it.
+//!   first state; the GET that counts it; and the clearing of `open_host`. It may die between any two, and answers no ping, so that another may overtake it.
 //! - Takers with no lease (a `cladefs_wasm` client, a hand-over's target): their take names no
 //!   `open_host`, so nothing tells whether they are gone, and no sweeper may take the cell.
 //!
@@ -115,8 +114,6 @@ pub struct Rules {
     /// A cell mid-take is skipped unless its `open_host` timed out: of one that names none, nobody
     /// can tell whether its taker is gone.
     pub skip_unfinished_take: bool,
-    /// The challenger deletes the checkpoint it copied only once its state counted.
-    pub count_before_delete: bool,
 }
 
 impl Rules {
@@ -133,7 +130,6 @@ impl Rules {
         clear_after_state: true,
         clear_cas_on_claim: true,
         skip_unfinished_take: true,
-        count_before_delete: true,
     };
 }
 
@@ -295,10 +291,9 @@ pub struct BucketCell {
     /// The epoch of the newest `EpochState`: those before it are frozen, and ignored by future
     /// readers. Below `epoch`, a take is mid-way ([`BucketCell::mid_take`]).
     pub frozen_epoch: u8,
-    /// The epoch of the checkpoint the newest `EpochState` names.
-    pub named_checkpoint: u8,
-    /// The checkpoints in the bucket, by their epochs (`epoch_bit`).
-    pub checkpoints: u8,
+    /// Whether the newest `EpochState` names a checkpoint of the old format: a sweep takes the cell
+    /// to copy it, whoever has it open without an `open_host`.
+    pub old_checkpoint: bool,
     /// The host whose clean close wrote the head last: it may open the cell again in the same epoch.
     pub closed_by: Option<u8>,
     /// Whether an `Old`-format segment exists in the active (unfrozen) range of this cell.
@@ -315,8 +310,7 @@ impl BucketCell {
         open_host: None,
         head_ver: 1,
         frozen_epoch: 1,
-        named_checkpoint: 1,
-        checkpoints: epoch_bit(1),
+        old_checkpoint: true,
         closed_by: None,
         active_old_seg: true,
         reclaimed: false,
@@ -327,13 +321,10 @@ impl BucketCell {
         self.frozen_epoch < self.epoch
     }
 
-    /// Writes the first state of `epoch`, naming the checkpoint of `checkpoint`. One of an epoch
-    /// before the newest state's is read by nobody.
-    fn write_state(&mut self, epoch: u8, checkpoint: u8) {
-        if epoch > self.frozen_epoch {
-            self.frozen_epoch = epoch;
-            self.named_checkpoint = checkpoint;
-        }
+    /// Writes the first state of `epoch`. One of an epoch before the newest state's is read by
+    /// nobody.
+    fn write_state(&mut self, epoch: u8) {
+        self.frozen_epoch = self.frozen_epoch.max(epoch);
     }
 }
 
@@ -511,6 +502,8 @@ pub enum ChallengerPc {
         epoch: u8,
         ver: u8,
         step: TakeStep,
+        /// Whether it took the cell over from a challenger that died.
+        recovers: bool,
     },
     Done,
 }
@@ -518,14 +511,13 @@ pub enum ChallengerPc {
 /// What a challenger's take does next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum TakeStep {
-    /// Read the newest state, and copy the checkpoint it names to one of its own epoch.
+    /// Read the newest state, and copy the checkpoint it names to one of its own epoch. The one
+    /// copied stays, for the collector to delete.
     Freeze,
-    /// Write its epoch's first state, which names that copy of the checkpoint of `old`.
-    State { old: u8 },
+    /// Write its epoch's first state, which names that copy.
+    State,
     /// Find by a GET of the head that the cell is its own still.
-    Count { old: u8 },
-    /// Delete the checkpoint of `old`.
-    Delete { old: u8 },
+    Count,
     /// Clear `open_host`.
     Clear,
 }
@@ -678,18 +670,19 @@ impl State {
         !self.counted_after_reclaim
     }
 
+    /// No sweep takes a cell from a taker with no lease before that taker's first state. After it, the
+    /// cell reads as closed, and one whose checkpoint is of the old format is taken: the taker is
+    /// fenced, and opens it again (docs/operating.md).
     pub fn no_fence_unleased(&self) -> bool {
         !self.fenced_unleased
     }
 
+    /// A challenger that would say the bucket is done leaves no other's take unfinished in it, as far as
+    /// this goes: its run ends with its last cell, where the real one writes `metadata.json` after,
+    /// and no host crashes beside two challengers here. One that does, in a cell already converted,
+    /// another sweep may take and die, just as the first writes that (docs/operating.md).
     pub fn no_done_beside_a_take(&self) -> bool {
         !self.done_beside_a_take
-    }
-
-    /// The checkpoint that a cell's newest state names is in the bucket.
-    pub fn named_checkpoint_exists(&self, num_cells: usize) -> bool {
-        (self.cells.iter().take(num_cells))
-            .all(|cell| cell.checkpoints & epoch_bit(cell.named_checkpoint) != 0)
     }
 
     /// Cell 0 as a dead challenger left it: nobody's take of it is under way, and it is mid-take, or
@@ -964,6 +957,7 @@ impl Model for HostLeaseModel {
                             s.cells[c].format == Format::Old
                                 || s.cells[c].active_old_seg
                                 || s.cells[c].open_host.is_some()
+                                || s.cells[c].old_checkpoint
                                 || s.cells[c].mid_take()
                         });
                         if any_work {
@@ -1122,8 +1116,7 @@ impl Model for HostLeaseModel {
                 };
                 if still_holds {
                     // Writing `EpochState(epoch, _)` freezes every earlier epoch `< epoch`.
-                    let checkpoint = s.cells[c].named_checkpoint;
-                    s.cells[c].write_state(epoch, checkpoint);
+                    s.cells[c].write_state(epoch);
                     if s.cells[c].reclaimed {
                         s.counted_after_reclaim = true;
                     }
@@ -1169,8 +1162,7 @@ impl Model for HostLeaseModel {
                     if s.cells[c].epoch == epoch && s.cells[c].open_host == Some(host) {
                         // Clean close ensures `EpochState(epoch, _)` stands (freezing `< epoch`)
                         // before clearing `open_host = None`.
-                        let checkpoint = s.cells[c].named_checkpoint;
-                        s.cells[c].write_state(epoch, checkpoint);
+                        s.cells[c].write_state(epoch);
                         s.cells[c].closed_by = Some(host);
                         s.cells[c].open_host = None;
                         s.cells[c].head_ver = s.cells[c].head_ver.saturating_add(1);
@@ -1370,6 +1362,7 @@ impl Model for HostLeaseModel {
                     | CellDisposition::TimedOut => {
                         s.challengers[ci].snap_format[c] == Format::Old
                             || disp != CellDisposition::Closed
+                            || s.cells[c].old_checkpoint
                             || s.cells[c].mid_take()
                     }
                     CellDisposition::SkipOpen
@@ -1397,8 +1390,7 @@ impl Model for HostLeaseModel {
                             }
                         }
                         if c == 0
-                            && let Unleased::Taking { epoch } | Unleased::Open { epoch } =
-                                s.unleased
+                            && let Unleased::Taking { epoch } = s.unleased
                             && epoch == s.cells[c].epoch
                         {
                             s.fenced_unleased = true;
@@ -1424,6 +1416,7 @@ impl Model for HostLeaseModel {
                         // place.
                         let needs_freeze = disp == CellDisposition::TimedOut
                             || s.challengers[ci].snap_format[c] == Format::Old
+                            || s.cells[c].old_checkpoint
                             || s.cells[c].mid_take();
                         let taken = needs_freeze && self.rules.freeze_epoch_on_timeout;
                         let signed_before = s.cells[c].open_host;
@@ -1445,18 +1438,19 @@ impl Model for HostLeaseModel {
                             if self.rules.sign_sweep_claim {
                                 s.cells[c].open_host = Some(sweep_id(ci));
                             }
-                            if signed_before.is_some_and(|by| by as usize >= MAX_HOSTS) {
-                                s.reached_sweep_take_finished |= s.sweep_crashes > 0;
-                            }
+                            let recovers = s.sweep_crashes > 0
+                                && signed_before.is_some_and(|by| by as usize >= MAX_HOSTS);
                             taking = Some(ChallengerPc::Taking {
                                 cell: next_cell,
                                 epoch,
                                 ver: s.cells[c].head_ver,
                                 step: TakeStep::Freeze,
+                                recovers,
                             });
                         } else {
                             s.cells[c].seg_format = Format::New;
                             s.cells[c].active_old_seg = false;
+                            s.cells[c].old_checkpoint = false;
                         }
 
                         if disp == CellDisposition::Closed
@@ -1488,36 +1482,31 @@ impl Model for HostLeaseModel {
 
             Action::ChallengerTakeStep { ch } => {
                 let ci = ch as usize;
-                let ChallengerPc::Taking { cell, epoch, ver, step } = s.challengers[ci].pc else {
+                let ChallengerPc::Taking { cell, epoch, ver, step, recovers } =
+                    s.challengers[ci].pc
+                else {
                     return None;
                 };
                 let c = cell as usize;
                 let next = match step {
                     TakeStep::Freeze => {
-                        let old = s.cells[c].named_checkpoint;
-                        s.cells[c].checkpoints |= epoch_bit(epoch);
-                        match self.rules.clear_after_state {
-                            true => Some(TakeStep::State { old }),
-                            false => {
-                                // Mutated: cleared before its state is written.
-                                self.clear(&mut s, ci, c, ver);
-                                Some(TakeStep::State { old })
-                            }
+                        if !self.rules.clear_after_state {
+                            // Mutated: cleared before its state is written.
+                            self.clear(&mut s, ci, c, ver);
                         }
+                        Some(TakeStep::State)
                     }
-                    TakeStep::State { old } => {
+                    TakeStep::State => {
                         if epoch > s.cells[c].frozen_epoch {
                             s.cells[c].seg_format = Format::New;
                             s.cells[c].active_old_seg = false;
+                            s.cells[c].old_checkpoint = false;
                         }
-                        s.cells[c].write_state(epoch, epoch);
-                        match self.rules.count_before_delete {
-                            true => Some(TakeStep::Count { old }),
-                            false => Some(TakeStep::Delete { old }),
-                        }
+                        s.cells[c].write_state(epoch);
+                        Some(TakeStep::Count)
                     }
-                    TakeStep::Count { old } => match s.cells[c].epoch == epoch {
-                        true => Some(TakeStep::Delete { old }),
+                    TakeStep::Count => match s.cells[c].epoch == epoch {
+                        true => self.rules.clear_after_state.then_some(TakeStep::Clear),
                         // Fenced: whoever took the cell since has it.
                         false => {
                             s.challengers[ci].clean = false;
@@ -1525,18 +1514,16 @@ impl Model for HostLeaseModel {
                             None
                         }
                     },
-                    TakeStep::Delete { old } => {
-                        s.cells[c].checkpoints &= !epoch_bit(old);
-                        self.rules.clear_after_state.then_some(TakeStep::Clear)
-                    }
                     TakeStep::Clear => {
+                        s.reached_sweep_take_finished |= recovers && s.cells[c].head_ver == ver;
                         self.clear(&mut s, ci, c, ver);
                         None
                     }
                 };
                 match next {
                     Some(step) => {
-                        s.challengers[ci].pc = ChallengerPc::Taking { cell, epoch, ver, step };
+                        s.challengers[ci].pc =
+                            ChallengerPc::Taking { cell, epoch, ver, step, recovers };
                     }
                     None => self.next_cell(&mut s, ci, cell),
                 }
@@ -1561,8 +1548,7 @@ impl Model for HostLeaseModel {
 
             Action::UnleasedOpen => {
                 let Unleased::Taking { epoch } = s.unleased else { return None };
-                let checkpoint = s.cells[0].named_checkpoint;
-                s.cells[0].write_state(epoch, checkpoint);
+                s.cells[0].write_state(epoch);
                 s.unleased = match s.cells[0].epoch == epoch {
                     true => Unleased::Open { epoch },
                     false => Unleased::Fenced,
@@ -1593,9 +1579,6 @@ impl Model for HostLeaseModel {
             Property::always("NoCountAfterReclaim", |_, s: &State| s.no_count_after_reclaim()),
             Property::always("NoFenceUnleased", |_, s: &State| s.no_fence_unleased()),
             Property::always("NoDoneBesideATake", |_, s: &State| s.no_done_beside_a_take()),
-            Property::always("NamedCheckpointExists", |m: &Self, s: &State| {
-                s.named_checkpoint_exists(m.num_cells)
-            }),
             Property::always("LiveOpenMarkedInHead", |m: &Self, s: &State| {
                 s.live_open_marked_in_head(m.num_cells, m.num_hosts)
             }),
@@ -1750,17 +1733,6 @@ pub fn run_all(threads: usize) {
         |m, s| s.live_open_marked_in_head(m.num_cells, m.num_hosts),
         threads,
     );
-    check_mutation(
-        "NoCountBeforeDelete",
-        HostLeaseModel {
-            rules: Rules { count_before_delete: false, ..Rules::ALL },
-            ..HostLeaseModel::SWEEP_CRASH
-        },
-        "NamedCheckpointExists",
-        |m, s| s.named_checkpoint_exists(m.num_cells),
-        threads,
-    );
-
     // 3. Reachability witnesses: prove every key scenario is actually exercised.
     check_reaches(
         "ReachesCleanCloseZeroPings",

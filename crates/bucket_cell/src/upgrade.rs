@@ -944,22 +944,6 @@ impl CellState {
     }
 }
 
-/// Whether `checkpoint(cell, seg, _)` is still referenced by a retained version or fork/mirror
-/// pin in `listed` / `head`, so deleting the old checkpoint key after migrating the active
-/// checkpoint to a new epoch would break a historical reference.
-fn checkpoint_referenced(listed: &[Meta], head: &Head, cell: CellId, seg: u64) -> bool {
-    if head.versions.iter().any(|v| v.at == seg) {
-        return true;
-    }
-    listed.iter().any(|meta| match layout::kind(&meta.key) {
-        Kind::Reference { parent, at, .. }
-        | Kind::Pin { parent, at, .. }
-        | Kind::Hold { parent, at, .. } => parent == cell && at == seg,
-        Kind::Mirror { cell: c, at, .. } => c == cell && at == seg,
-        _ => false,
-    })
-}
-
 enum FreezeOutcome {
     Done,
     Raced,
@@ -971,10 +955,6 @@ enum FreezeOutcome {
 /// run, cleared by [`clear_claim`]), so active layout-46 checkpoints
 /// are written at a brand-new immutable key `layout::checkpoint(cell, seg, target_epoch)` rather
 /// than overwritten in place while concurrent readers may cache the old tail (review #2006 #7772).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal helper takes explicit parameters without an extra wrapper struct"
-)]
 async fn finish_freeze(
     bucket: &impl Bucket,
     cell: CellId,
@@ -982,8 +962,6 @@ async fn finish_freeze(
     claimed: &head::Held,
     ring: &Arc<Ring>,
     framed_plan: &BTreeMap<CellId, Reframing<'_>>,
-    listed: &[Meta],
-    migrated_checkpoints: &mut BTreeSet<String>,
     report: &mut Report,
 ) -> Result<FreezeOutcome, Error> {
     let target_epoch = claimed.head.epoch;
@@ -1004,8 +982,9 @@ async fn finish_freeze(
     };
 
     // Migrate an active layout-46 checkpoint to a brand-new key under `target_epoch` before
-    // publishing `EpochState(target_epoch, 0)` (review #2006 #7772).
-    let mut migrated: Option<(String, u64)> = None;
+    // publishing `EpochState(target_epoch, 0)` (review #2006 #7772). The old one stays, converted in
+    // place with the cell's other objects: a fork made since this run listed the bucket may have it
+    // as its origin, which the collector alone can tell before it deletes it.
     if let Some((ckpt_seg, ckpt_ep)) = frozen.head.checkpoint
         && ckpt_ep != target_epoch
     {
@@ -1034,7 +1013,6 @@ async fn finish_freeze(
                 }
             }
             frozen.head.checkpoint = Some((ckpt_seg, target_epoch));
-            migrated = Some((old_ckpt_key, ckpt_seg));
         }
     }
 
@@ -1047,25 +1025,7 @@ async fn finish_freeze(
     }
 
     match states::count(bucket, cell, (target_epoch, target_holder)).await {
-        Ok(()) => {
-            if let Some((old_ckpt_key, ckpt_seg)) = migrated {
-                *report.converted.entry("checkpoint").or_default() += 1;
-                if !checkpoint_referenced(listed, &frozen.head, cell, ckpt_seg) {
-                    match bucket.delete(&old_ckpt_key).await {
-                        Ok(()) | Err(bucket::Error::NotFound) => {
-                            migrated_checkpoints.insert(old_ckpt_key);
-                        }
-                        Err(err) => {
-                            log::warn!(
-                                "cladefs: deleting superseded layout-46 checkpoint {old_ckpt_key}: \
-                                 {err}"
-                            );
-                        }
-                    }
-                }
-            }
-            clear_claim(bucket, snap_key, claimed, report).await
-        }
+        Ok(()) => clear_claim(bucket, snap_key, claimed, report).await,
         Err(Error::Fenced) => {
             report.skipped.push(Left {
                 key: snap_key.to_owned(),
@@ -1511,9 +1471,8 @@ where
     }
 
     // Track cells whose `<C>head` CAS or freeze raced/failed so Step 5B does not convert their
-    // non-head objects, plus old active checkpoint keys already migrated and deleted.
+    // non-head objects.
     let mut raced_cells: BTreeSet<CellId> = BTreeSet::new();
-    let mut migrated_checkpoints: BTreeSet<String> = BTreeSet::new();
 
     // Step 5A: For each healthy candidate cell, CAS `<C>head` FIRST using the exact `snap.version`
     // from Step 1 (`spec_models::host_lease` rules `cas_head_on_snapshot_ver` &
@@ -1649,8 +1608,6 @@ where
                         &claimed,
                         &ring,
                         &framed_plan,
-                        &listed,
-                        &mut migrated_checkpoints,
                         &mut report,
                     )
                     .await?
@@ -1704,8 +1661,8 @@ where
     }
 
     // Step 5B: Convert remaining non-head plain objects (reusing `eligible` so `blocked_head_cells`
-    // are strictly excluded; review #2006 #7779) and remaining framed objects (excluding active
-    // checkpoints already migrated and deleted in Step 5A; review #2006 #7772).
+    // are strictly excluded; review #2006 #7779) and framed objects, those checkpoints that step 5A
+    // superseded among them.
     let ready = |key: &str| {
         eligible(key)
             && layout::owner(key)
@@ -1719,17 +1676,14 @@ where
     let ready_framed: BTreeMap<CellId, Reframing<'_>> = framed_plan
         .into_iter()
         .filter(|(cell, _)| !bad_cells.contains(cell) && !raced_cells.contains(cell))
-        .map(|(cell, mut r)| {
-            r.objects.retain(|(k, _)| !migrated_checkpoints.contains(*k));
-            (cell, r)
-        })
+        .map(|(cell, mut r)| (cell, r))
         .filter(|(_, r)| !r.objects.is_empty())
         .collect();
     let old_framed_count: usize = ready_framed.values().map(|of| of.objects.len()).sum();
     let total_ready_framed = listed
         .iter()
         .map(|m| m.key.as_str())
-        .filter(|k| form(k) == Form::Framed && ready(k) && !migrated_checkpoints.contains(*k))
+        .filter(|k| form(k) == Form::Framed && ready(k))
         .count();
     report.already += total_ready_framed.saturating_sub(old_framed_count) as u64;
     convert_all_framed(bucket, &ready_framed, FROM_14, true, true, options, &mut report).await;
@@ -2674,10 +2628,9 @@ mod tests {
                 .bytes;
             let holds = HashMap::from([(key_id, dek_secret)]);
             assert_eq!(checkpoint::decode_under(&new_ckpt_bytes, &holds).unwrap(), state);
-            assert!(
-                bucket::get(&*bucket, &old_ckpt_key).await.unwrap().is_none(),
-                "unreferenced old layout-46 checkpoint deleted"
-            );
+            // The old one is the collector's to delete: a fork made meanwhile may need it.
+            let old = bucket::get(&*bucket, &old_ckpt_key).await.unwrap().expect("kept").bytes;
+            assert_eq!(checkpoint::decode_under(&old, &holds).unwrap(), state);
         }
 
         // 4. #7773 (failed lazy KMS on 2 timed-out cells does not panic) +
@@ -3215,7 +3168,7 @@ mod tests {
                 unswept.assert_finished(&when).await;
                 stop += 1;
             }
-            // At least the claim, checkpoint, state, deletion and clearing of each cell's take.
+            // At least the claim, checkpoint, state and clearing of each cell's take, and two more.
             assert!(stop >= 10, "{at:?}: a sweep of {stop} writes");
         }
     }
@@ -3247,6 +3200,9 @@ mod tests {
             unswept.open(CRASHED, &held).await.expect("the take stands");
             assert!(unswept.sweep(bucket).await.unwrap().done);
             unswept.assert_readable(CRASHED, "once its taker opened it").await;
+            // Once open it reads as closed, its opener naming no host: with a layout-46 checkpoint to
+            // convert still, the sweep fences that opener, as operating.md says.
+            assert!(matches!(unswept.count(CRASHED, &held).await, Err(Error::Fenced)));
         }
     }
 }
