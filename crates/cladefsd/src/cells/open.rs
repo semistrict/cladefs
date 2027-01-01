@@ -255,11 +255,14 @@ pub(crate) fn parse_upload_interval_ms(
 pub(crate) struct CellError {
     pub(crate) errno: Errno,
     pub(crate) reason: Option<String>,
+    /// True when the cause is `bucket_cell::Error::WalUnreadable` (permanent Peer WAL refusal,
+    /// such as a restarted backup peer incarnation that waiting cannot resolve).
+    pub(crate) wal_unreadable: bool,
 }
 
 impl From<Errno> for CellError {
     fn from(errno: Errno) -> Self {
-        Self { errno, reason: None }
+        Self { errno, reason: None, wal_unreadable: false }
     }
 }
 
@@ -427,8 +430,9 @@ pub(crate) async fn open_here(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenC
 /// status messages (board 14314).
 pub(crate) fn error_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) -> CellError {
     let reason = format!("{err:#}");
+    let wal_unreadable = err.is_wal_unreadable();
     let errno = errno_of(what, err);
-    CellError { errno, reason: (!reason.is_empty()).then_some(reason) }
+    CellError { errno, reason: (!reason.is_empty()).then_some(reason), wal_unreadable }
 }
 
 /// The errno of `err`, which doing `what` failed with: its own; `EBUSY` if it gave up waiting for

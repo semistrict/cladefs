@@ -436,7 +436,7 @@ fn parse_commit_acks(out: &str) -> (Option<u64>, Option<u64>) {
 }
 
 fn op_create_disk(st: &mut OracleState, host: usize) {
-    let cmd = "cladefsctl --timeout 1 create 8388608";
+    let cmd = "cladefsctl --timeout 1 create --fsync wal 8388608";
     match agent_exec(&st.hosts[host], 1200, cmd) {
         AgentReply::Ok(0, out) => {
             if let Some(cid) = extract_cell_id(&out) {
@@ -461,7 +461,7 @@ fn op_create_disk(st: &mut OracleState, host: usize) {
 }
 
 fn op_create_sqlite(st: &mut OracleState, host: usize) {
-    let cmd = "cladefsctl --timeout 1 create --kind sqlite 16777216";
+    let cmd = "cladefsctl --timeout 1 create --kind sqlite --fsync wal 16777216";
     match agent_exec(&st.hosts[host], 1200, cmd) {
         AgentReply::Ok(0, out) => {
             if let Some(cid) = extract_cell_id(&out) {
@@ -670,7 +670,7 @@ fn op_take_and_fence(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
             agent_exec(&st.hosts[new_host], 3000, &format!("cladefsctl --timeout 1 drop {cid}"));
         st.disk_cells[idx].stale_hosts.retain(|&h| h != new_host);
     }
-    let cmd = format!("cladefsctl --timeout 2 take 8388608 {cid} {new_token}");
+    let cmd = format!("cladefsctl --timeout 2 take --fsync wal 8388608 {cid} {new_token}");
     match agent_exec(&st.hosts[new_host], 1500, &cmd) {
         AgentReply::Ok(0, _) => {
             st.disk_cells[idx].owner = new_host;
@@ -1239,7 +1239,7 @@ fn op_concurrent_race(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
                 "cladefs-falsim-driver extent-write {VMS_SOCK_PATH} {cid} \
                  --count 2 --blocks 2 --mode uploaded --seed {seed} --tag {tag}"
             );
-            let tcmd = format!("cladefsctl --timeout 2 take 8388608 {cid} {new_tok}");
+            let tcmd = format!("cladefsctl --timeout 2 take --fsync wal 8388608 {cid} {new_tok}");
             let t1 = std::thread::spawn(move || agent_exec(&owner_addr, 1500, &wcmd));
             let t2 = std::thread::spawn(move || agent_exec(&peer_addr, 1500, &tcmd));
             let r_write = t1.join().unwrap_or(AgentReply::Unreachable);
@@ -1344,7 +1344,8 @@ fn op_take_sqlite(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
     let new_token = st.sqlite_cells[idx].token + 1;
     // Chaos, best effort: a host down or a cell gone already is the state the oracle tracks.
     let _ = agent_exec(&st.hosts[new_host], 800, &format!("cladefsctl --timeout 1 drop {cid}"));
-    let cmd = format!("cladefsctl --timeout 2 take --kind sqlite 16777216 {cid} {new_token}");
+    let cmd =
+        format!("cladefsctl --timeout 2 take --kind sqlite --fsync wal 16777216 {cid} {new_token}");
     match agent_exec(&st.hosts[new_host], 1500, &cmd) {
         AgentReply::Ok(0, _) => {
             st.sqlite_cells[idx].owner = new_host;
@@ -1510,7 +1511,7 @@ fn op_tenant_share_shred(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]
     let cmd = format!(
         "cladefsctl --timeout 1 grant 2 >/dev/null 2>&1 || true; \
          {share_part}\
-         C2=$(cladefsctl --timeout 1 create --tenant 2 8388608 2>/dev/null | awk '{{print $1}}'); \
+         C2=$(cladefsctl --timeout 1 create --tenant 2 --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
          if [ -n \"$C2\" ]; then \
            cladefsctl --timeout 1 version \"$C2\" >/dev/null 2>&1 || true; \
          fi; \
@@ -1837,7 +1838,7 @@ fn op_verify_block(st: &mut OracleState, idx: usize) {
 }
 
 fn op_create_block_cell(st: &mut OracleState, host: usize) {
-    let cmd = "cladefsctl --timeout 1 create 8388608";
+    let cmd = "cladefsctl --timeout 1 create --fsync wal 8388608";
     if let AgentReply::Ok(0, out) = agent_exec(&st.hosts[host], 1200, cmd)
         && let Some(cid) = extract_cell_id(&out)
     {
@@ -2100,7 +2101,7 @@ fn op_block_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
                 st.block_cells[idx].stale_hosts.retain(|&h| h != peer);
             }
             let new_tok = st.block_cells[idx].token + 1;
-            let tcmd = format!("cladefsctl --timeout 2 take 8388608 {cid} {new_tok}");
+            let tcmd = format!("cladefsctl --timeout 2 take --fsync wal 8388608 {cid} {new_tok}");
             if let AgentReply::Ok(0, _) = agent_exec(&st.hosts[peer], 1600, &tcmd) {
                 st.block_cells[idx].owner = peer;
                 st.block_cells[idx].token = new_tok;
@@ -2137,7 +2138,7 @@ fn op_stream_fuzz(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
     // Run stream-fuzz on a freshly created dedicated disk cell so its custom root does not
     // collide with extent-write's v1|commits=... manifest format.
     let cmd = format!(
-        "SC=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+        "SC=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
          if [ -n \"$SC\" ]; then \
            cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$SC\" --seed {seed} --rounds 4; \
            RC=$?; \
@@ -2463,7 +2464,7 @@ fn op_fdisk_window_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
     // GUEST_STREAM(disk=true), run async COMMIT_DIRTY + sync COMMIT_DIRTY|UPLOADED + UNMAP +
     // full COMMIT, detach, and independently verify the committed BlockDevice bytes!
     let cmd = format!(
-        "DC=$(cladefsctl --timeout 1 create 262144 2>/dev/null | awk '{{print $1}}'); \
+        "DC=$(cladefsctl --timeout 1 create --fsync wal 262144 2>/dev/null | awk '{{print $1}}'); \
          if [ -z \"$DC\" ]; then exit 2; fi; \
          rm -f {sock} && \
          cladefs-memory-driver serve-memory {GRPC_SOCK_PATH} {mid} {sock} && \
@@ -2620,7 +2621,7 @@ fn op_hostile_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
                  cladefsctl --timeout 1 cells >/dev/null 2>&1 || true; \
                  cladefsctl --timeout 1 stats >/dev/null 2>&1 || true; \
                  cladefsctl --timeout 1 set-peers 10.0.0.2:7000 10.0.0.3:7000 >/dev/null 2>&1 || true; \
-                 SC=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{print $1}'); \
+                 SC=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{print $1}'); \
                  if [ -n \"$SC\" ]; then \
                    cladefsctl --timeout 1 shred-cell \"$SC\" >/dev/null 2>&1 || true; \
                  fi";
@@ -2648,7 +2649,7 @@ fn op_shred_oracle_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
         0 => {
             // Same-host live CellClient held open across synchronous shred-cell!
             let cmd = format!(
-                "C=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+                "C=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
                  cladefs-falsim-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {seed}"
             );
@@ -2673,7 +2674,7 @@ fn op_shred_oracle_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
             let tenant = 500 + (seq % 128);
             let cmd = format!(
                 "cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
-                 C=$(cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
+                 C=$(cladefsctl --timeout 1 create --tenant {tenant} --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
                  cladefs-falsim-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {seed} --tenant {tenant}"
             );
@@ -2720,7 +2721,7 @@ fn op_resource_drain_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2
              TH0=$(awk '/^Threads:/{{print $2}}' /proc/$DPID/status 2>/dev/null || echo 0); \
              cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
              for k in 1 2 3 4; do \
-               C=$(cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
+               C=$(cladefsctl --timeout 1 create --tenant {tenant} --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
                if [ -n \"$C\" ]; then \
                  cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed $(( {seq} * 10 + k )) --rounds 1 >/dev/null 2>&1 || true; \
                  cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; \
@@ -2797,7 +2798,7 @@ fn op_crash_resume_pair(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
         0 => {
             // DropCell -> mid-op SIGKILL -> restart -> DeleteCell -> assert peer take fails (catches 15630).
             let cmd = format!(
-                "C=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+                "C=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
                  cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode uploaded --seed {seed} --tag drp >/dev/null 2>&1 || exit 2; \
                  DPID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); \
@@ -2822,7 +2823,7 @@ fn op_crash_resume_pair(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
                     {
                         // Peer take of a successfully deleted cell MUST NOT succeed with old data!
                         let peer_cmd = format!(
-                            "if cladefsctl --timeout 1 take 8388608 {cid} 99 >/dev/null 2>&1; then \
+                            "if cladefsctl --timeout 1 take --fsync wal 8388608 {cid} 99 >/dev/null 2>&1; then \
                                if cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 1 >/dev/null 2>&1; then \
                                  printf 'CRASH_RESUME_CORRUPT deleted cell %s resurrected on peer after DropCell->SIGKILL->DeleteCell\\n' {cid}; exit 99; \
                                fi; \
@@ -2885,7 +2886,7 @@ fn op_crash_resume_pair(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
         _ => {
             // EMFILE flood concurrently with GUEST_STREAM + extent-write, then verify full post-flood recovery (14983, 14990, 15015, 15394).
             let cmd = format!(
-                "C=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+                "C=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -z \"$C\" ]; then exit 2; fi; \
                  cladefs-falsim-driver emfile-flood {VMS_SOCK_PATH} 72 450 >/dev/null 2>&1 & \
                  FPID=$!; \
@@ -2894,7 +2895,7 @@ fn op_crash_resume_pair(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2])
                  sleep 0.05; \
                  SOUT=$(cladefs-falsim-driver stream-fuzz {VMS_SOCK_PATH} \"$C\" --seed {} --rounds 1 2>&1); \
                  SRC=$?; \
-                 C2=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+                 C2=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
                  if [ -n \"$C2\" ]; then \
                    WOUT=$(cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C2\" --count 1 --blocks 1 --mode ordered --seed {} --tag emf 2>&1); \
                    WRC=$?; \
@@ -2959,7 +2960,7 @@ fn op_fdisk_race_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
     let host_addr = st.hosts[host].clone();
     let mode_flag = if rng.chance(55) { "--concurrent-race" } else { "--discard-crash-check" };
     let cmd = format!(
-        "DC=$(cladefsctl --timeout 1 create 262144 2>/dev/null | awk '{{print $1}}'); \
+        "DC=$(cladefsctl --timeout 1 create --fsync wal 262144 2>/dev/null | awk '{{print $1}}'); \
          if [ -z \"$DC\" ]; then exit 2; fi; \
          rm -f {sock} && \
          cladefs-memory-driver serve-memory {GRPC_SOCK_PATH} {mid} {sock} && \
@@ -3038,7 +3039,7 @@ fn op_tamper_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) 
     };
     // Create scratch cell, write 2 uploaded extents + version, sync to bucket.
     let setup_cmd = format!(
-        "C=$(cladefsctl --timeout 1 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+        "C=$(cladefsctl --timeout 1 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
          if [ -z \"$C\" ]; then exit 2; fi; \
          cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode uploaded --seed {seed} --tag tmp >/dev/null 2>&1 || exit 2; \
          cladefsctl --timeout 1 version \"$C\" >/dev/null 2>&1 || true; \
@@ -3058,7 +3059,7 @@ fn op_tamper_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) 
         let tcmd = format!(
             "cladefsctl --timeout 1 drop {cid} >/dev/null 2>&1 || true; \
              cladefs-falsim-driver tamper-file /data/cells {cell_part} {mode} {seed}; \
-             cladefsctl --timeout 1 take 8388608 {cid} 55 >/dev/null 2>&1 || true; \
+             cladefsctl --timeout 1 take --fsync wal 8388608 {cid} 55 >/dev/null 2>&1 || true; \
              VOUT=$(cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 0 2>&1); \
              VRC=$?; \
              cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true; \
@@ -3086,7 +3087,7 @@ fn op_tamper_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) 
         let vcmd = format!(
             "TOUT=$(cladefs-falsim-driver s3-tamper 10.0.0.1:9000 cladefs {cid} {mode} {seed} 2>&1); \
              cladefsctl --timeout 1 drop {cid} >/dev/null 2>&1 || true; \
-             cladefsctl --timeout 1 take 8388608 {cid} 66 >/dev/null 2>&1 || true; \
+             cladefsctl --timeout 1 take --fsync wal 8388608 {cid} 66 >/dev/null 2>&1 || true; \
              VOUT=$(cladefs-falsim-driver extent-verify {VMS_SOCK_PATH} {cid} --min-commits 0 2>&1); \
              VRC=$?; \
              cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true; \
@@ -3203,7 +3204,7 @@ fn op_warm_hydrator_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]
         }
         let seed = 175_000 + seq;
         let prep_cmd = format!(
-            "C=$(cladefsctl --timeout 2 create 8388608 2>/dev/null | awk '{{print $1}}'); \
+            "C=$(cladefsctl --timeout 2 create --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
              if [ -z \"$C\" ]; then exit 2; fi; \
              cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 0 32768 {s1} >/dev/null 2>&1 || {{ cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 3; }}; \
              cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 65536 32768 {s2} >/dev/null 2>&1 || {{ cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 4; }}; \
@@ -3306,7 +3307,7 @@ fn op_warm_hydrator_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]
         let seed = 180_000 + seq;
         let cmd = format!(
             "cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
-             C=$(cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
+             C=$(cladefsctl --timeout 1 create --tenant {tenant} --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
              if [ -z \"$C\" ]; then exit 2; fi; \
              cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 4 --mode uploaded --seed {seed} --tag wc{seq} >/dev/null 2>&1 || true; \
              V=$(cladefsctl --timeout 1 version \"$C\" 2>/dev/null | awk '{{print $NF}}'); \
@@ -3530,7 +3531,7 @@ fn op_kms_rotate_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
         };
         let cmd = format!(
             "cladefsctl --timeout 1 grant {tenant} >/dev/null 2>&1 || true; \
-             C=$(cladefsctl --timeout 1 create --tenant {tenant} 8388608 2>/dev/null | awk '{{print $1}}'); \
+             C=$(cladefsctl --timeout 1 create --tenant {tenant} --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
              if [ -z \"$C\" ]; then exit 2; fi; \
              cladefs-falsim-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 1 --blocks 2 --mode uploaded --seed {} --tag kr{seq} >/dev/null 2>&1 || true; \
              {shred_part} \
@@ -3570,7 +3571,7 @@ fn op_lifecycle_acl_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]
         let eph = if rng.chance(50) { " --ephemeral" } else { "" };
         let prep_cmd = format!(
             "cladefsctl --timeout 1 grant {t1} >/dev/null 2>&1 || true; \
-             C=$(cladefsctl --timeout 2 create --tenant {t1} 8388608 2>/dev/null | awk '{{print $1}}'); \
+             C=$(cladefsctl --timeout 2 create --tenant {t1} --fsync wal 8388608 2>/dev/null | awk '{{print $1}}'); \
              if [ -z \"$C\" ]; then exit 2; fi; \
              cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 0 16384 {s1} >/dev/null 2>&1 || {{ cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 3; }}; \
              cladefs-falsim-driver block-op {VMS_SOCK_PATH} \"$C\" write 32768 16384 {s2} >/dev/null 2>&1 || {{ cladefsctl --timeout 1 delete \"$C\" >/dev/null 2>&1 || true; exit 4; }}; \
@@ -4178,7 +4179,7 @@ pub fn run(opts: ChaosOracleOptions) -> Result<()> {
             if let AgentReply::Ok(0, _) = agent_exec(
                 &st.hosts[dst],
                 1400,
-                &format!("cladefsctl --timeout 1 take 8388608 {cid} {tok}"),
+                &format!("cladefsctl --timeout 1 take --fsync wal 8388608 {cid} {tok}"),
             ) {
                 st.disk_cells[i].owner = dst;
                 st.disk_cells[i].token = tok;
@@ -4200,7 +4201,7 @@ pub fn run(opts: ChaosOracleOptions) -> Result<()> {
             if let AgentReply::Ok(0, _) = agent_exec(
                 &st.hosts[dst],
                 1400,
-                &format!("cladefsctl --timeout 1 take 8388608 {cid} {tok}"),
+                &format!("cladefsctl --timeout 1 take --fsync wal 8388608 {cid} {tok}"),
             ) {
                 st.block_cells[i].owner = dst;
                 st.block_cells[i].token = tok;

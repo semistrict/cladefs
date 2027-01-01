@@ -248,11 +248,12 @@ impl PeerWalError {
     pub(crate) fn refusing_take(self, cell: CellId, peer: &WalPeer) -> bucket_cell::Error {
         let wal = peer.incarnation;
         match self {
-            // The peer isn't there, or isn't the one that has them.
-            Self::Unavailable(_) | Self::WrongIncarnation | Self::Draining => {
-                bucket_cell::Error::WalHeld { cell, wal }
-            }
-            Self::Fenced { .. }
+            // The peer isn't reachable right now, or is draining: waiting may resolve it.
+            Self::Unavailable(_) | Self::Draining => bucket_cell::Error::WalHeld { cell, wal },
+            // The peer restarted with a new incarnation (wiping its process-scoped NVMe WAL), or
+            // answered permanently that it cannot serve this replica: waiting will not change it.
+            Self::WrongIncarnation
+            | Self::Fenced { .. }
             | Self::EpochConflict { .. }
             | Self::NotOpen { .. }
             | Self::ResourceExhausted
@@ -651,6 +652,10 @@ struct ActiveReplica {
     disconnected_at: Option<Instant>,
     /// Notifies the active writer stream when this backup enters controlled `SIGTERM` drain.
     drain_tx: DrainSender,
+    /// Holder IDs minted by this host's own orphan self-drainer attempts for this replica, so a
+    /// retry after a transient upload/detach failure recognizes `<C>head` as its own take rather
+    /// than a replacement writer's.
+    self_drain_holders: std::collections::BTreeSet<u64>,
 }
 
 impl ActiveReplica {
@@ -888,6 +893,7 @@ impl PeerWalStore {
             stream_connected: true,
             disconnected_at: None,
             drain_tx: drain_channel().0,
+            self_drain_holders: std::collections::BTreeSet::new(),
         });
         Ok(active.session_of(cell))
     }
@@ -1221,6 +1227,32 @@ impl PeerWalStore {
                 && e.active
                     .as_ref()
                     .is_some_and(|a| a.writer_epoch == writer_epoch && !a.stream_connected)
+        })
+    }
+
+    /// Records `holder` as an orphan self-drain take attempt issued by this host for
+    /// `(cell, writer_epoch)`.
+    pub fn note_self_drain_holder(&self, cell: CellId, writer_epoch: u64, holder: u64) {
+        if holder == 0 {
+            return;
+        }
+        let mut cells = self.lock_cells();
+        if let Some(active) = cells.get_mut(&cell).and_then(|e| e.active.as_mut())
+            && active.writer_epoch == writer_epoch
+        {
+            active.self_drain_holders.insert(holder);
+        }
+    }
+
+    /// Returns whether `holder` matches a prior orphan self-drain take issued by this host for the
+    /// active replica `(cell, writer_epoch)`.
+    pub fn is_self_drain_holder(&self, cell: CellId, writer_epoch: u64, holder: u64) -> bool {
+        if holder == 0 {
+            return false;
+        }
+        let cells = self.lock_cells();
+        cells.get(&cell).and_then(|e| e.active.as_ref()).is_some_and(|a| {
+            a.writer_epoch == writer_epoch && a.self_drain_holders.contains(&holder)
         })
     }
 

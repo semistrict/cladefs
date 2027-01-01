@@ -1369,11 +1369,16 @@ mod imp {
         }
     }
 
+    fn is_directory_bucket(bucket: &str) -> bool {
+        bucket.ends_with("--x-s3") || bucket.ends_with("--xa-s3")
+    }
+
     async fn handle_list_objects(
         state: &Arc<ServerState>,
         bucket: &str,
         raw_query: &str,
     ) -> HttpResponse {
+        let directory_bucket = is_directory_bucket(bucket);
         let params: BTreeMap<String, String> = url::form_urlencoded::parse(raw_query.as_bytes())
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
@@ -1382,6 +1387,25 @@ mod imp {
         let continuation_token =
             params.get("continuation-token").map(String::as_str).filter(|t| !t.is_empty());
         let start_after = params.get("start-after").map(String::as_str).filter(|s| !s.is_empty());
+        if directory_bucket {
+            // AWS S3 Express One Zone directory buckets reject non-`/` prefixes and `start-after`.
+            if !prefix.is_empty() && !prefix.ends_with('/') {
+                return HttpResponse::xml_error(
+                    400,
+                    "InvalidArgument",
+                    "directory bucket prefix must end with '/'",
+                    false,
+                );
+            }
+            if start_after.is_some() {
+                return HttpResponse::xml_error(
+                    400,
+                    "NotImplemented",
+                    "start-after is not supported for directory buckets",
+                    false,
+                );
+            }
+        }
         // In S3 ListObjectsV2, continuation-token supersedes start-after.
         let after = continuation_token.or(start_after);
         let max_keys: usize = match params.get("max-keys") {
@@ -1415,7 +1439,64 @@ mod imp {
         let mut truncated = false;
         let mut listed = 0usize;
 
-        if max_keys > 0 {
+        if max_keys > 0 && directory_bucket {
+            // S3 Express directory buckets return entries in non-lexicographical order; sort by
+            // deterministic FNV-1a hash so continuation tokens paginate cleanly without sorted-key
+            // assumptions.
+            let mut entries: Vec<(u64, String, Option<(SystemTime, String, u64)>)> = Vec::new();
+            let mut prev_entry: Option<&str> = None;
+            for (key, meta) in bstate.objects.range(prefix.to_owned()..) {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                let common = delimiter.and_then(|delim| {
+                    key[prefix.len()..]
+                        .find(delim)
+                        .map(|pos| &key[..prefix.len() + pos + delim.len()])
+                });
+                let entry = common.unwrap_or(key.as_str());
+                if prev_entry == Some(entry) {
+                    continue;
+                }
+                prev_entry = Some(entry);
+                let hash = fnv1a64(entry.as_bytes());
+                let obj = if common.is_some() {
+                    None
+                } else {
+                    Some((meta.mtime, meta.etag.clone(), meta.size))
+                };
+                entries.push((hash, entry.to_owned(), obj));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let after_key = continuation_token.map(|tok| (fnv1a64(tok.as_bytes()), tok));
+            for (hash, entry, obj) in entries {
+                if let Some((ah, at)) = after_key
+                    && (hash < ah || (hash == ah && entry.as_str() <= at))
+                {
+                    continue;
+                }
+                if listed == max_keys {
+                    truncated = true;
+                    break;
+                }
+                listed += 1;
+                if let Some((mtime, etag, size)) = obj {
+                    let modified = bucket_cell::clock::rfc3339_millis(mtime);
+                    contents.push_str(&format!(
+                        "<Contents><Key>{}</Key><LastModified>{modified}</LastModified>\
+                         <ETag>&quot;{}&quot;</ETag><Size>{size}</Size></Contents>",
+                        fmt_key(&entry),
+                        xml_escape(&etag),
+                    ));
+                } else {
+                    prefixes.push_str("<CommonPrefixes><Prefix>");
+                    prefixes.push_str(&fmt_key(&entry));
+                    prefixes.push_str("</Prefix></CommonPrefixes>");
+                }
+                last = Some(entry);
+            }
+            bucket_cell::buggify::probe("s3_express_directory_list");
+        } else if max_keys > 0 {
             for (key, meta) in bstate.objects.range(prefix.to_owned()..) {
                 if !key.starts_with(prefix) {
                     break;
@@ -1683,6 +1764,9 @@ mod imp {
             );
         }
 
+        if is_directory_bucket(bucket) {
+            bucket_cell::buggify::probe("s3_express_directory_put");
+        }
         let mut headers = vec![("ETag", format!("\"{etag}\""))];
         if is_append {
             headers.push(("x-amz-object-size", size.to_string()));

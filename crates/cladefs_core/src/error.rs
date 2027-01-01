@@ -89,6 +89,21 @@ impl Error {
         })
     }
 
+    /// Whether the failure is a permanent Peer WAL backup refusal
+    /// (`bucket_cell::Error::WalUnreadable`, e.g. the backup peer restarted with a new
+    /// incarnation and wiped its process-scoped NVMe WAL) that waiting/retrying cannot resolve.
+    pub fn is_wal_unreadable(&self) -> bool {
+        self.0.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<bucket_cell::Error>(),
+                Some(bucket_cell::Error::WalUnreadable { .. })
+            ) || matches!(
+                cause.downcast_ref::<local_cell::upload::Failure>(),
+                Some(local_cell::upload::Failure::Bucket(bucket_cell::Error::WalUnreadable { .. }))
+            )
+        })
+    }
+
     /// Whether the local cell directory was already unlinked from the running host before a final
     /// durability step (such as syncing the parent directory) failed (hotbed review 406 #2483).
     pub fn local_removed_despite_error(&self) -> bool {

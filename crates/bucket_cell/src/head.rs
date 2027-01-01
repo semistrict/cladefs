@@ -348,11 +348,13 @@ pub enum Still {
     /// Nothing: a placement takes the cell from whoever has it.
     #[default]
     Anything,
-    /// It names this backup peer, of the epoch whose writer it backs up: the peer's own drain of
-    /// what a crashed writer left with it, never of a writer after it, though a take keeps the peer.
-    /// The cell stays in the directory the head names: the writer's, which has all that the peer
-    /// has, and is what is left of the cell should the peer go before it uploaded that.
-    Peer(layout::WalPeer),
+    /// It names this backup peer, still at `epoch` (initially `peer.epoch`, or the epoch of this
+    /// backup peer's own prior orphan-drain attempt if its upload failed transiently and is being
+    /// retried): the peer's own drain of what a crashed writer left with it, never fencing a
+    /// replacement writer that took `<C>head` since. The cell stays in the directory the head
+    /// names: the writer's, which has all that the peer has, and is what is left of the cell
+    /// should the peer go before it uploaded that.
+    Peer { peer: layout::WalPeer, epoch: u64 },
     /// It names the directory the taking writes the cell in ([`Taking::copy`]): an upload of what
     /// that directory holds, with nobody asking for the cell here.
     Here,
@@ -363,7 +365,9 @@ impl Still {
     pub fn check(&self, head: &Head, copy: Option<u64>) -> Result<(), Error> {
         let still = match self {
             Self::Anything => true,
-            Self::Peer(peer) => head.wal_peer.as_ref() == Some(peer) && head.epoch == peer.epoch,
+            Self::Peer { peer, epoch } => {
+                head.wal_peer.as_ref() == Some(peer) && head.epoch == *epoch
+            }
             Self::Here => head.is_in(copy),
         };
         still.then_some(()).ok_or(Error::Fenced)
@@ -534,7 +538,7 @@ pub(crate) async fn take_cancellable(
         }
         // A backup peer only uploads for the cell in the directory the head names; any other taker
         // says its own.
-        let copy = if matches!(taking.still, Still::Peer(_)) { head.copy } else { taking.copy };
+        let copy = if matches!(taking.still, Still::Peer { .. }) { head.copy } else { taking.copy };
         let mut next = Head {
             epoch,
             holder,
@@ -598,7 +602,7 @@ pub(crate) async fn take_cancellable(
                         crate::spec_trace::PeerWalEventKind::Take {
                             head_epoch: held.head.epoch,
                             head_peer: held.head.wal_peer.as_ref().map(Into::into),
-                            as_orphan_drain: matches!(taking.still, Still::Peer(_)),
+                            as_orphan_drain: matches!(taking.still, Still::Peer { .. }),
                             forced_lost: lost || taking.force_drop_wal,
                         }
                     );

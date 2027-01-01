@@ -401,8 +401,16 @@ fn wait_and_checkpoint() -> Result<Vec<Ipv4Addr>> {
 }
 
 fn audit_cluster(hosts: &[Ipv4Addr], model: Option<&Value>) -> Result<()> {
+    // Multi-host Peer WAL clusters may hold orphaned backup replicas whose writers exited or were
+    // partitioned under nemesis; give SIGTERM drain enough budget for `DRAIN_ORPHAN_GRACE` (2 s),
+    // HTTP/2 peer keepalive detection (5 s + 1 s), and tail upload under S3 faults, while still
+    // failing far below `cladefsd`'s 60 s default drain bound on any real drain wedge.
+    let check_drain_ms =
+        if hosts.len() >= 2 { 6_000 } else { cluster_audit_lib::DEFAULT_CLUSTER_DRAIN_MS };
     let opts = ClusterAuditOptions {
+        bucket: env_or("CHAOS_AUDIT_BUCKET", cluster_audit_lib::DEFAULT_BUCKET),
         hosts: hosts.iter().map(|h| format!("{h}:9100")).collect(),
+        check_drain_ms,
         ..ClusterAuditOptions::default()
     };
     cluster_audit::audit_cluster(&opts, model)
@@ -623,6 +631,8 @@ fn drain_and_replace_pod(hosts: &[Ipv4Addr], depart: Ipv4Addr, survivor: Ipv4Add
             c,
             &[
                 "peer_set_peers",
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
                 "k8s_host_added",
                 "k8s_cell_migrated",
                 "k8s_ephemeral_migrated",
@@ -647,6 +657,8 @@ fn k8s_rolling_churn() -> Result<()> {
         .check_coverage(|c| check(
             c,
             &[
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
                 "online_sweep_started_v14",
                 "online_sweep_ratcheted",
                 "online_sweep_pass_ok",
@@ -662,27 +674,77 @@ fn online_sweep() -> Result<()> {
     chaos_client("online_sweep", &[])
 }
 
-#[falsim_test::test(Cluster::standard("full_chaos").suite())]
+#[falsim_test::test(
+    Cluster::standard("full_chaos")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn full_chaos() -> Result<()> {
     chaos_client("full_chaos", &[])
 }
 
-#[falsim_test::test(Cluster::standard("multi_vm_density").suite())]
+/// Explicit `FsyncLevel::Ordered` regression suite preserving non-WAL coverage after multi-host
+/// Falsim suites switched to Peer WAL (`FsyncLevel::Wal`) by default.
+#[falsim_test::test(Cluster::standard("ordered_mode").suite())]
+fn ordered_mode() -> Result<()> {
+    chaos_client("ordered_mode", &[])
+}
+
+/// S3 Express One Zone directory-bucket coverage (`*--x-s3`): enforces trailing-`/` prefixes,
+/// rejects `start-after`, returns unordered listings, and exercises Peer WAL + live GC + nemesis
+/// against the directory bucket.
+#[falsim_test::test(
+    Cluster::standard("s3_express")
+        .s3_express_bucket("cladefs--use1-az4--x-s3")
+        .live_gc()
+        .check_coverage(|c| check(
+            c,
+            &[
+                "s3_express_put",
+                "s3_express_directory_list",
+                "s3_express_directory_put",
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
+            ],
+        ))
+        .suite()
+)]
+fn s3_express() -> Result<()> {
+    chaos_client("full_chaos", &[])
+}
+
+#[falsim_test::test(
+    Cluster::standard("multi_vm_density")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn multi_vm_density() -> Result<()> {
     chaos_client("multi_vm_density", &[])
 }
 
-#[falsim_test::test(Cluster::standard("concurrent_control").suite())]
+#[falsim_test::test(
+    Cluster::standard("concurrent_control")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn concurrent_control() -> Result<()> {
     chaos_client("concurrent_control", &[])
 }
 
-#[falsim_test::test(Cluster::standard("same_path_crash").suite())]
+#[falsim_test::test(
+    Cluster::standard("same_path_crash")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn same_path_crash() -> Result<()> {
     chaos_client("same_path_crash", &[])
 }
 
-#[falsim_test::test(Cluster::standard("discard_resize").suite())]
+#[falsim_test::test(
+    Cluster::standard("discard_resize")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn discard_resize() -> Result<()> {
     chaos_client("discard_resize", &[])
 }
@@ -931,6 +993,7 @@ fn uffd_commit_vq() -> Result<()> {
             "CLADEFS_RSS_SCAN_MS=25",
             "CLADEFSD_JBOD_CAP_MIB=24",
         ])
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
         .suite()
 )]
 fn pressure_reclaim_gc() -> Result<()> {
@@ -941,7 +1004,11 @@ fn pressure_reclaim_gc() -> Result<()> {
 // Chaos-oracle suites
 // ---------------------------------------------------------------------------
 
-#[falsim_test::test(Cluster::standard("mixed").suite())]
+#[falsim_test::test(
+    Cluster::standard("mixed")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn mixed() -> Result<()> {
     chaos_oracle("mixed")
 }
@@ -956,7 +1023,11 @@ fn memory() -> Result<()> {
     chaos_oracle("memory")
 }
 
-#[falsim_test::test(Cluster::standard("fencing").suite())]
+#[falsim_test::test(
+    Cluster::standard("fencing")
+        .check_coverage(|c| check(c, &["peer_wal.peer_attached", "peer_wal.ack_via_peer"]))
+        .suite()
+)]
 fn fencing() -> Result<()> {
     chaos_oracle("fencing")
 }
@@ -1209,7 +1280,13 @@ path = "/data/cells"
         .nested_vm_handover()
         .check_coverage(|c| check(
             c,
-            &["vm_crash_seed_drawn", "vm_crash_steps_checked", "vm_handover_verified"],
+            &[
+                "vm_crash_seed_drawn",
+                "vm_crash_steps_checked",
+                "vm_handover_verified",
+                "peer_wal.peer_attached",
+                "peer_wal.ack_via_peer",
+            ],
         ))
         .suite()
 )]
@@ -1242,7 +1319,7 @@ fn vm_handover() -> Result<()> {
         host_a,
         10_000,
         &format!(
-            "cladefsctl --socket /run/cladefsd/control.sock --timeout 5 create {VM_HANDOVER_DISK_BYTES}"
+            "cladefsctl --socket /run/cladefsd/control.sock --timeout 5 create --fsync wal {VM_HANDOVER_DISK_BYTES}"
         ),
     );
     let cell = match create_out.ok().and_then(|out| first_token(&out).map(str::to_owned)) {

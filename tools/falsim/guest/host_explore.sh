@@ -16,6 +16,10 @@ DAEMON_MEM_BYTES="${DAEMON_MEM_BYTES:-67108864}"
 # What the daemon's memory governor leaves free of the guest's 256 MiB: by default half, which would
 # leave the daemon's caches next to nothing, and the host full.
 DAEMON_HEADROOM_BYTES="${DAEMON_HEADROOM_BYTES:-16777216}"
+# What the disk governor leaves free of the guest's 128 MiB disk: by default min(4 GiB, size/2) =
+# half the disk, which leaves `allowance < 1.25 * headroom` (`spare_for_new_backup() == 0`) so
+# Peer WAL backups are refused as ENOSPC after the first governor tick.
+CLADEFSD_DISK_HEADROOM="${CLADEFSD_DISK_HEADROOM:-10%}"
 
 export CLADEFSD_BUCKET="${CLADEFSD_BUCKET:-s3://cladefs}"
 export CLADEFSD_TOKEN="${CLADEFSD_TOKEN:-1}"
@@ -134,6 +138,7 @@ bytes = "${DAEMON_MEM_BYTES}"
 headroom = "${DAEMON_HEADROOM_BYTES}"
 
 [disk]
+headroom = "${CLADEFSD_DISK_HEADROOM}"
 cache_cap = "${CLADEFSD_PART_CACHE_BYTES}"
 ephemeral_journal = "/data/ephemeral"
 part_cache = true

@@ -1081,6 +1081,9 @@ impl ObjectBucket {
                 break answered;
             };
             let result = result?;
+            if matches!(self.inner.file_create, FileCreate::HttpS3 { s3_express: true, .. }) {
+                crate::buggify::probe("s3_express_put");
+            }
             self.inner.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
             Ok(Version { e_tag: result.e_tag, version: result.version })
         }

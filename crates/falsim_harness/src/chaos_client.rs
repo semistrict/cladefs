@@ -202,6 +202,7 @@ enum Suite {
     DiscardResize,
     MultiVmDensity,
     FullChaos,
+    OrderedMode,
     PressureReclaimGc,
     OnlineSweep,
     K8sRollingChurn,
@@ -215,11 +216,12 @@ impl Suite {
             "discard_resize" => Self::DiscardResize,
             "multi_vm_density" => Self::MultiVmDensity,
             "full_chaos" | "mixed" => Self::FullChaos,
+            "ordered_mode" => Self::OrderedMode,
             "pressure_reclaim_gc" => Self::PressureReclaimGc,
             "online_sweep" => Self::OnlineSweep,
             "k8s_rolling_churn" => Self::K8sRollingChurn,
             other => bail!(
-                "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|online_sweep|k8s_rolling_churn|mixed)"
+                "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|ordered_mode|pressure_reclaim_gc|online_sweep|k8s_rolling_churn|mixed)"
             ),
         };
         Ok((suite, s.to_owned()))
@@ -537,26 +539,33 @@ struct SharedModel {
 impl SharedModel {
     fn new(suite: Suite, suite_name: String, hosts: Vec<String>) -> Self {
         let num_hosts = hosts.len().max(1);
+        // Multi-host Falsim suites default to Peer WAL (`FsyncLevel::Wal`) so every concurrent
+        // chaos workload exercises distributed WAL replication, failover, and recovery. Mixed
+        // suites retain one `Ordered` cell (also preserving `via_vms` creation coverage), and
+        // `OrderedMode` runs the full chaos workload with 100% `FsyncLevel::Ordered` cells.
         let specs: Vec<(CellMode, bool)> = match suite {
             Suite::DiscardResize => {
-                vec![(CellMode::Fdisk, false), (CellMode::Fdisk, false), (CellMode::Fdisk, false)]
+                vec![(CellMode::Fdisk, true), (CellMode::Fdisk, true), (CellMode::Fdisk, true)]
             }
-            Suite::MultiVmDensity => vec![(CellMode::Fdisk, false); 6],
+            Suite::MultiVmDensity => vec![(CellMode::Fdisk, true); 6],
             Suite::FullChaos => {
+                vec![(CellMode::Extent, true), (CellMode::Extent, true), (CellMode::Fdisk, true)]
+            }
+            Suite::OrderedMode => {
                 vec![(CellMode::Extent, false), (CellMode::Extent, false), (CellMode::Fdisk, false)]
             }
             Suite::PressureReclaimGc => vec![
+                (CellMode::Extent, true),
+                (CellMode::Extent, true),
                 (CellMode::Extent, false),
-                (CellMode::Extent, false),
-                (CellMode::Extent, false),
-                (CellMode::Fdisk, false),
-                (CellMode::Fdisk, false),
+                (CellMode::Fdisk, true),
+                (CellMode::Fdisk, true),
             ],
             Suite::OnlineSweep => vec![
+                (CellMode::Extent, true),
+                (CellMode::Extent, true),
                 (CellMode::Extent, false),
-                (CellMode::Extent, false),
-                (CellMode::Extent, false),
-                (CellMode::Fdisk, false),
+                (CellMode::Fdisk, true),
             ],
             Suite::K8sRollingChurn => vec![
                 (CellMode::Extent, true),
@@ -565,11 +574,12 @@ impl SharedModel {
                 (CellMode::Fdisk, true),
                 (CellMode::Extent, false),
             ],
-            Suite::ConcurrentControl | Suite::SamePathCrash => vec![
-                (CellMode::Extent, false),
-                (CellMode::Extent, false),
-                (CellMode::Extent, false),
-            ],
+            Suite::ConcurrentControl => {
+                vec![(CellMode::Extent, true), (CellMode::Extent, true), (CellMode::Extent, false)]
+            }
+            Suite::SamePathCrash => {
+                vec![(CellMode::Extent, true), (CellMode::Extent, true), (CellMode::Extent, true)]
+            }
         };
         // In k8s_rolling_churn, seed initial cells on hosts 0..2 before scaling up host-c.
         let seed_hosts = if suite == Suite::K8sRollingChurn { 2.min(num_hosts) } else { num_hosts };
@@ -1146,7 +1156,7 @@ async fn worker_loop(ctx: Arc<OrchestrateCtx>, worker_id: usize) {
             Suite::MultiVmDensity => {
                 step_multi_vm_density(&ctx, &mut clients, &mut rng).await;
             }
-            Suite::FullChaos => {
+            Suite::FullChaos | Suite::OrderedMode => {
                 step_full_chaos(&ctx, &mut clients, &mut rng).await;
             }
             Suite::PressureReclaimGc => {
@@ -1996,6 +2006,7 @@ async fn do_cancel_mid_rpc(
         "version": version,
         "token": tok,
         "peer": peer,
+        "fsync": if slot.fsync_wal { "wal" } else { "ordered" },
         "capacity": slot.expected_min_size.max(DEFAULT_CELL_CAPACITY),
         "seed": rng.next_u64().max(1),
     });
@@ -2106,8 +2117,10 @@ async fn step_same_path_crash(
     let slot_idx = rng.range(3);
     let roll = rng.range(100);
     if roll < 26 {
-        // Uploaded commits so every commit advances durable `expected_min_commits`.
-        do_commit_extents(ctx, clients, rng, slot_idx, true).await;
+        // Mix Peer WAL commits (`Commit::Ordered` on `Fsync::Wal`) with uploaded commits so both
+        // peer-replicated tails and durable `expected_min_commits` are exercised across crashes.
+        let force_uploaded = rng.chance(40);
+        do_commit_extents(ctx, clients, rng, slot_idx, force_uploaded).await;
     } else if roll < 52 {
         // Drop + re-attach on exact same `(tenant, cell)` path across both hosts!
         do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
@@ -2764,7 +2777,7 @@ async fn do_set_disk_governance(
             "cap_bytes": 48 * 1024 * 1024,
             "cache_cap_bytes": 4 * 1024 * 1024,
             "clear_dirty_budget": true,
-            "clear_headroom": true,
+            "headroom_percent": 10,
         })
     };
     // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
@@ -3019,6 +3032,7 @@ async fn seed_online_sweep_v14_state(
                             "cell": cell,
                             "version": ver,
                             "ephemeral": false,
+                            "fsync": "wal",
                         }),
                         Duration::from_secs(3),
                     )
@@ -3038,7 +3052,7 @@ async fn seed_online_sweep_v14_state(
                                 cladefs_id: Some((f_tenant, f_cell)),
                                 kind: "disk".to_owned(),
                                 mode: CellMode::Extent,
-                                fsync_wal: false,
+                                fsync_wal: true,
                                 deleted: false,
                                 expected_min_size: DEFAULT_CELL_CAPACITY,
                                 expected_min_commits: 0,
@@ -3202,6 +3216,7 @@ async fn run_one_online_sweep(
                             .await;
                             return None;
                         }
+                        bucket_cell::buggify::falsim_device::probe("sweep_online_done");
                     }
                     Ok(Ok(None)) => {
                         ctx.record_fatal(
@@ -3499,13 +3514,15 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                     report.skipped, report.failed
                 );
             }
-            // Release any remaining open or untracked ephemeral cells reported by the sweep
-            // (e.g. a fork whose chaos DeleteCell timed out, or a cell that raced DropCell).
+            // Release any remaining open, Peer-WAL-attached, or untracked ephemeral cells reported
+            // by the sweep (e.g. a fork whose chaos DeleteCell timed out, a cell that raced
+            // DropCell, or a Peer WAL cell whose writer crashed leaving `<C>head.wal_peer` set).
             for left in &report.skipped {
                 if let bucket_cell::layout::Kind::Head { cell } =
                     bucket_cell::layout::kind(&left.key)
                 {
                     let is_eph = left.why.contains("ephemeral");
+                    let is_peer_wal = left.why.contains("Peer WAL");
                     for h in 0..num_hosts {
                         let req = if is_eph {
                             json!({
@@ -3524,6 +3541,52 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                         };
                         // Best-effort cleanup of cells still skipped by the final sweep.
                         let _ = clients.call(ctx, h, &req, Duration::from_secs(2)).await;
+                    }
+                    if is_peer_wal && attempt >= 1 {
+                        // A Peer WAL cell whose writer crashed is no longer open locally, so
+                        // `CloseCell` alone cannot clear `<C>head.wal_peer`. Attach it in Ordered
+                        // mode on a reachable host to recover and upload the backup tail and
+                        // detach `wal_peer`, then drop it cleanly.
+                        let tok = ctx.model.lock().await.alloc_token() + 100;
+                        for h in 0..num_hosts {
+                            let attach = clients
+                                .call(
+                                    ctx,
+                                    h,
+                                    &json!({
+                                        "op": "AttachCell",
+                                        "tenant": cell.tenant,
+                                        "cell": cell.id,
+                                        "capacity": DEFAULT_CELL_CAPACITY,
+                                        "token": tok,
+                                        "kind": "disk",
+                                        "fsync": "ordered",
+                                        "drop_first": true,
+                                        "place_after": true,
+                                    }),
+                                    Duration::from_secs(3),
+                                )
+                                .await;
+                            // Best-effort drop after recovering/detaching Peer WAL.
+                            let _ = clients
+                                .call(
+                                    ctx,
+                                    h,
+                                    &json!({
+                                        "op": "CloseCell",
+                                        "tenant": cell.tenant,
+                                        "cell": cell.id,
+                                        "drop_local": true,
+                                    }),
+                                    Duration::from_secs(2),
+                                )
+                                .await;
+                            if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -3570,7 +3633,7 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                             "clear_cap": true,
                             "cache_cap_bytes": 8 * 1024 * 1024,
                             "clear_dirty_budget": true,
-                            "clear_headroom": true,
+                            "headroom_percent": 10,
                         }),
                         Duration::from_secs(1),
                     )
@@ -3612,49 +3675,6 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                 CellMode::Extent => DEFAULT_CELL_CAPACITY,
                 CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
             });
-            let mut attached_host = None;
-            for attempt in 0..3 {
-                if ctx.fatal_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                let dst = candidates[attempt % candidates.len()];
-                let tok = ctx.model.lock().await.alloc_token() + 100;
-                let attach = clients
-                    .call(
-                        ctx,
-                        dst,
-                        &json!({
-                            "op": "AttachCell",
-                            "tenant": tenant,
-                            "cell": cell,
-                            "capacity": cap,
-                            "token": tok,
-                            "kind": "disk",
-                            "drop_first": true,
-                            "place_after": true,
-                        }),
-                        Duration::from_secs(3),
-                    )
-                    .await;
-                if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true)
-                {
-                    let mut m = ctx.model.lock().await;
-                    m.cells[idx].owner_host_idx = dst;
-                    m.cells[idx].token = tok;
-                    attached_host = Some(dst);
-                    break;
-                }
-                if attempt == 2 {
-                    eprintln!(
-                        "online_sweep post_verify attach failed slot={idx} cell={tenant}/{cell} resp={attach:?}"
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let Some(dst) = attached_host else {
-                all_verified = false;
-                continue;
-            };
             let verify_req = match slot.mode {
                 CellMode::Extent => json!({
                     "op": "VerifyExtents",
@@ -3680,9 +3700,44 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                 }),
             };
             let mut cell_ok = false;
-            for attempt in 0..3 {
+            for attempt in 0..4 {
                 if ctx.fatal_flag.load(Ordering::Acquire) {
                     return;
+                }
+                let dst = candidates[attempt % candidates.len()];
+                let tok = ctx.model.lock().await.alloc_token() + 100;
+                let attach = clients
+                    .call(
+                        ctx,
+                        dst,
+                        &json!({
+                            "op": "AttachCell",
+                            "tenant": tenant,
+                            "cell": cell,
+                            "capacity": cap,
+                            "token": tok,
+                            "kind": "disk",
+                            "fsync": if slot.fsync_wal { "wal" } else { "ordered" },
+                            "drop_first": true,
+                            "place_after": true,
+                        }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                if attach.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) != Some(true)
+                {
+                    if attempt == 3 {
+                        eprintln!(
+                            "online_sweep post_verify attach failed slot={idx} cell={tenant}/{cell} resp={attach:?}"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                {
+                    let mut m = ctx.model.lock().await;
+                    m.cells[idx].owner_host_idx = dst;
+                    m.cells[idx].token = tok;
                 }
                 let resp = clients.call(ctx, dst, &verify_req, Duration::from_secs(4)).await;
                 if resp.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true) {
@@ -3690,7 +3745,7 @@ async fn finish_online_sweep_and_reverify(ctx: &OrchestrateCtx, clients: &mut Ag
                     cell_ok = true;
                     break;
                 }
-                if attempt == 2 {
+                if attempt == 3 {
                     eprintln!(
                         "online_sweep post_verify read failed slot={idx} cell={tenant}/{cell} resp={resp:?}"
                     );
@@ -4486,7 +4541,7 @@ async fn final_verification_pass(ctx: &OrchestrateCtx, clients: &mut AgentClient
                         "clear_cap": true,
                         "cache_cap_bytes": 8 * 1024 * 1024,
                         "clear_dirty_budget": true,
-                        "clear_headroom": true,
+                        "headroom_percent": 10,
                     }),
                     Duration::from_secs(1),
                 )

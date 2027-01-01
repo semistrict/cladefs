@@ -174,12 +174,19 @@ pub fn probe_max(name: &str, value: u64) {
 pub fn sometimes(_id: &'static str, _cond: bool) {}
 
 /// Records an Antithesis-style `sometimes!(cond, id)` reachability goal under Falsim.
+///
+/// Only emits the coverage probe and `sometimes hit` mark when `cond` is true: emitting
+/// `sometimes miss` from shared daemon code populates `report["unmet_properties"]` on suites that
+/// never exercise unrelated paths (e.g. filling a 16 MiB Peer WAL backlog during `uffd_commit_vq`),
+/// which breaks `falsim-test 0.10.0`'s `.allow_virtual_timeouts()` check whenever a branch hits a
+/// nemesis virtual-time deadline. Per-suite required reachability is enforced explicitly via
+/// `Explore::check_coverage` on the emitted `probe(id)`.
 #[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn sometimes(id: &'static str, cond: bool) {
     if cond {
         falsim_cov_impl::probe(id);
+        falsim_cov_impl::sometimes_mark(id, true);
     }
-    falsim_cov_impl::sometimes_mark(id, cond);
 }
 
 /// Records an Antithesis-style `sometimes!(cond, id)` reachability goal for MadSim/test fuzzing.

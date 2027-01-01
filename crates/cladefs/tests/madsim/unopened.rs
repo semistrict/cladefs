@@ -1323,6 +1323,68 @@ async fn cut_short_wal_close_with_uploaded_commits_still_detaches_on_drain() {
     scene.found_by(reader, &written).await;
 }
 
+/// Regression test for the Falsim `concurrent_control` Peer WAL drain wedge: if a `Fsync::Wal`
+/// cell's backup peer restarts (new incarnation, wiping its `<disk>/peer-wal/` scratch) and the
+/// writer host also restarts with un-uploaded local commits (losing `WholeLogs` in memory),
+/// `unattended::upload` receives `EBUSY` (`WalHeld` / `WrongIncarnation`) on preflight. A
+/// subsequent `SIGTERM` drain must finish promptly without spinning in `unattended::finish` until
+/// the shutdown deadline, while still reporting the un-uploaded cell in `Left`.
+#[madsim::test]
+async fn unattended_drain_does_not_wedge_when_backup_peer_restarted() {
+    let scene = Scene::new(3).await;
+    bucket_cell::buggify::disable();
+    let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Wal).await;
+    let mut written = Written { cell, level: FsyncLevel::Wal, blocks: BTreeMap::new() };
+    let bucket = scene.bucket.clone();
+    let written = scene
+        .node(SOURCE)
+        .spawn(async move {
+            let guest = guest().await;
+            guest.open_cell(written.id()).await.unwrap();
+            write_with_a_peer(&guest, &mut written, &bucket).await;
+            // Hold segment uploads so the Peer WAL commits remain un-uploaded when both hosts
+            // crash/restart.
+            std::mem::forget(guest);
+            written
+        })
+        .await
+        .unwrap();
+    let backup = scene.head(&written).await.wal_peer.expect("wal commit attached a backup peer");
+    let backup_host = (2..=3)
+        .find(|&h| peer(h).to_string() == backup.addr)
+        .expect("backup peer matches a cluster host");
+
+    // Freeze SOURCE immediately while `<C>head.wal_peer` still names `backup_host`'s old
+    // incarnation (preventing SOURCE's live uploader from clearing `wal_peer` before we restart
+    // the backup peer), then restart `backup_host` (minting a fresh incarnation and wiping its
+    // `peer-wal/` scratch), then restart SOURCE on its preserved disk (losing in-memory
+    // `WholeLogs`).
+    let source_node = scene.node(SOURCE).id();
+    node_local::kill_now(source_node);
+    host_fs::copy_disk(source_node, source_node);
+    scene.restarts_its_daemon(backup_host).await;
+    restart_host(source_node).await;
+    scene.serves(SOURCE).await;
+    assert_eq!(
+        scene.head(&written).await.wal_peer.as_ref().map(|p| p.incarnation),
+        Some(backup.incarnation),
+        "head still names the restarted backup peer's old incarnation"
+    );
+
+    let started = madsim::time::Instant::now();
+    let drain_budget = Duration::from_secs(10);
+    let left = scene
+        .drained(SOURCE, drain_budget)
+        .await
+        .expect_err("WalHeld cell remains unuploaded on SOURCE");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "drain wedged on restarted backup peer (took {elapsed:?}, budget {drain_budget:?}): {left}"
+    );
+    assert!(left.unuploaded > 0, "WalHeld cell must still be reported as unuploaded: {left}");
+}
+
 /// Regression test for ci-d554adc1 (Cluster F): when a persistent cell's source directory has lost
 /// its `OFFERED` marker (e.g. reclaimed back to `CopyState::Cell`) and another host then takes the
 /// cell via `CreateCell`, `FinishCellHandover` on the source must refuse with `ESTALE` rather than

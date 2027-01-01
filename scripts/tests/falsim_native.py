@@ -24,7 +24,7 @@ class NativeTest(unittest.TestCase):
         launcher = (TOOLS_FALSIM / "run_kvm_explore.sh").read_text()
         scheduled = re.findall(r'^(?:CORE|EXTRA)_SUITES="([^"]+)"', launcher, re.M)
         self.assertCountEqual(cases, " ".join(scheduled).split())
-        self.assertEqual(len(cases), 32)
+        self.assertEqual(len(cases), 34)
         with tempfile.TemporaryDirectory() as tmp, _MockHotbedBridge() as bridge:
             root = "cladefs-snap://fsnap-test"
             other = "cladefs-snap://fsnap-previous"
@@ -44,7 +44,9 @@ class NativeTest(unittest.TestCase):
                       "k8s_ephemeral_migrated", "k8s_host_removed", "k8s_host_drained",
                       "k8s_host_decommissioned", "vm_handover_verified",
                       "uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims",
-                      "uffd_vq_drain_restarted"]
+                      "uffd_vq_drain_restarted",
+                      "peer_wal.peer_attached", "peer_wal.ack_via_peer",
+                      "s3_express_put", "s3_express_directory_list", "s3_express_directory_put"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,
                                                    total_branches=1, failed=0, probes=probes, buggify_sites=4)
@@ -91,7 +93,9 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(len(bridge.explore_calls), len(cases))
             tool.write_bytes(b"two")
             for case, missing in [("uffd_commit_vq", "uffd_vq_commits"),
-                                  ("vm_handover", "vm_handover_verified")]:
+                                  ("vm_handover", "vm_handover_verified"),
+                                  ("mixed", "peer_wal.ack_via_peer"),
+                                  ("s3_express", "s3_express_directory_put")]:
                 probes.remove(missing)
                 report["outcomes"] = [{"max_probes": {
                     f"__falsim_test/falsim-test/exploration::{case}/completed": 1}}]

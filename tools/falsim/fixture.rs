@@ -27,12 +27,17 @@ const TRIGGER_PROBES: &[&str] = &[
     "wal_recover",
     "bucket_head_fenced",
     "upload_fail_fenced",
+    "peer_wal.peer_attached",
+    "peer_wal.ack_via_peer",
     "peer_wal.failover_entered",
     "peer_wal.recovery_staged",
     "peer_wal.handoff_wait_check",
     "sweep_online_cell_converted",
     "host_lease_reaped",
     "writer_cleanup_deleted",
+    "s3_express_put",
+    "s3_express_directory_list",
+    "s3_express_directory_put",
 ];
 
 fn optional(key: &str) -> Result<Option<String>> {
@@ -94,6 +99,7 @@ pub struct Cluster {
     third_host_zones: bool,
     secondary_bucket: bool,
     nested_vm_handover: bool,
+    s3_express_bucket: Option<&'static str>,
     virtual_ms: u64,
     budget_ms: u64,
     bucket_env: Vec<&'static str>,
@@ -111,7 +117,10 @@ impl Cluster {
             third_host_zones: false,
             secondary_bucket: false,
             nested_vm_handover: false,
-            virtual_ms: 20_000,
+            s3_express_bucket: None,
+            // Multi-host clusters default to Peer WAL, whose clean SIGTERM drain may wait out
+            // `DRAIN_ORPHAN_GRACE` (2 s) + orphan tail uploads under S3 faults on both hosts.
+            virtual_ms: 30_000,
             budget_ms: 1_500,
             bucket_env: Vec::new(),
             host_env: Vec::new(),
@@ -141,6 +150,13 @@ impl Cluster {
     pub fn nested_vm_handover(mut self) -> Self {
         self.nested_vm_handover = true;
         self.virtual_ms = 30_000;
+        self
+    }
+
+    /// Use an S3 Express One Zone directory bucket name (e.g. `cladefs--use1-az4--x-s3`) across
+    /// the S3 node, all `cladefsd` hosts, and the cluster auditor.
+    pub fn s3_express_bucket(mut self, bucket: &'static str) -> Self {
+        self.s3_express_bucket = Some(bucket);
         self
     }
 
@@ -207,7 +223,7 @@ impl Cluster {
 
         let mut nodes = Vec::new();
         let mut protected = vec!["driver", "bucket"];
-        let bucket = |name: &str, ip: &str, vars: Vec<&str>| {
+        let bucket = |name: &str, ip: &str, vars: Vec<String>| {
             json!({
                 "name": name, "ip": ip, "role": "service", "root": root,
                 "command": ["/bin/sh", "/app/guest/bucket.sh"], "env": vars,
@@ -215,20 +231,23 @@ impl Cluster {
             })
         };
 
-        let mut bucket_vars = vec![GUEST_PATH, "S3_FAULTS=1", "S3_NO_SYNC=1"];
+        let mut bucket_vars: Vec<String> =
+            [GUEST_PATH, "S3_FAULTS=1", "S3_NO_SYNC=1"].into_iter().map(String::from).collect();
         if self.secondary_bucket {
             protected.push("bucket-b");
             let mut secondary = bucket_vars.clone();
-            secondary.extend([
-                "BUCKET_IP=10.0.0.4",
-                "BUCKET_NAME=cladefs-b",
-                "BUCKET_ROLE=secondary",
-            ]);
+            secondary.extend(
+                ["BUCKET_IP=10.0.0.4", "BUCKET_NAME=cladefs-b", "BUCKET_ROLE=secondary"]
+                    .map(String::from),
+            );
             nodes.push(bucket("bucket-b", "10.0.0.4", secondary));
-            bucket_vars.extend_from_slice(TWO_BUCKET_ENDPOINTS);
-            bucket_vars.push("REMOTE_BUCKET_SPEC=cladefs-b@10.0.0.4:9000");
+            bucket_vars.extend(TWO_BUCKET_ENDPOINTS.iter().copied().map(String::from));
+            bucket_vars.push("REMOTE_BUCKET_SPEC=cladefs-b@10.0.0.4:9000".into());
         }
-        bucket_vars.extend_from_slice(&self.bucket_env);
+        if let Some(express_bucket) = self.s3_express_bucket {
+            bucket_vars.push(format!("BUCKET_NAME={express_bucket}"));
+        }
+        bucket_vars.extend(self.bucket_env.iter().copied().map(String::from));
         nodes.push(bucket("bucket", "10.0.0.1", bucket_vars));
 
         let mut hosts = vec![("host-a", "10.0.0.2", "zone-a"), ("host-b", "10.0.0.3", "zone-b")];
@@ -248,6 +267,10 @@ impl Cluster {
             ];
             if self.third_host_zones {
                 vars.push(format!("CLADEFSD_ZONE={zone}"));
+            }
+            if let Some(express_bucket) = self.s3_express_bucket {
+                vars.push(format!("CLADEFSD_BUCKET=s3://{express_bucket}"));
+                vars.push(format!("CLADEFSD_INIT_BUCKET={express_bucket}"));
             }
             vars.extend(self.host_env.iter().copied().map(String::from));
             if self.secondary_bucket {
@@ -291,6 +314,9 @@ impl Cluster {
                 format!("CHAOS_HOST_IPS={ips}"),
                 format!("CHAOS_BUDGET_MS={}", self.budget_ms),
             ];
+            if let Some(express_bucket) = self.s3_express_bucket {
+                vars.push(format!("CHAOS_AUDIT_BUCKET={express_bucket}"));
+            }
             vars.extend(
                 [
                     "CHAOS_WORKERS=4",

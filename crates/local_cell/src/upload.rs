@@ -309,6 +309,10 @@ pub struct Options {
     pub force_drop_wal: bool,
     /// What the cell's head has to say still for this uploader to take it.
     pub still: head::Still,
+    /// Optional explicit holder ID to stamp into `<C>head.holder` on takeover (used by the Peer
+    /// WAL orphan self-drainer so it can recognize its own prior attempt after a transient upload
+    /// failure without ever fencing a replacement writer).
+    pub holder: Option<u64>,
     /// When `true` (used by `CreateCell` when creating an empty cell that closes immediately
     /// without ever exposing an open handle to a guest), create `<C>head` with `open_host = None`
     /// so creation takes a single `<C>head` PUT instead of create + immediate clear-on-close.
@@ -349,6 +353,7 @@ impl Default for Options {
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
             still: head::Still::Anything,
+            holder: None,
             create_closed: false,
         }
     }
@@ -2087,6 +2092,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         cancel: Cancel,
         probe: Option<BoxFuture<'static, Result<(), Failure>>>,
     ) -> Option<Option<Arc<Writer<B>>>> {
+        let holder = self.options.holder.unwrap_or(holder);
         self.holders.lock().unwrap().0 = holder;
         // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
@@ -2807,10 +2813,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         cell,
                         peer.addr
                     );
-                    return Err(Failure::from(bucket_cell::Error::WalHeld {
-                        cell,
-                        wal: peer.incarnation,
-                    }));
+                    return Err(Failure::from(err.refusing_take(cell, peer)));
                 }
             }
             // cladefs: recovered before the taking under its keys, as the taking will hold them,
@@ -2883,7 +2886,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             } else {
                 None
             };
-        let kept = (!matches!(self.options.still, head::Still::Peer(_)))
+        let kept = (!matches!(self.options.still, head::Still::Peer { .. }))
             .then(|| {
                 self.host.as_ref().and_then(|host| {
                     host.takings.take((cell, recovering.bucket()), placement, &read)
@@ -3186,7 +3189,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     replicator.start_recovery_cleanup(
                         peer,
                         target_recovered,
-                        matches!(self.options.still, head::Still::Peer(_)),
+                        matches!(self.options.still, head::Still::Peer { .. }),
                     );
                 } else {
                     // Nothing past `cold_acked` on `peer`: clear head and drop immediately.
@@ -3199,7 +3202,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     old_peer: (&peer).into(),
                                     orphan_drain: matches!(
                                         self.options.still,
-                                        head::Still::Peer(_)
+                                        head::Still::Peer { .. }
                                     ),
                                     cold: cold_acked,
                                     head_peer: writer.wal_peer().as_ref().map(Into::into),
