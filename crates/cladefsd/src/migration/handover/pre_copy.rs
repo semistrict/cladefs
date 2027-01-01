@@ -90,12 +90,18 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let h = held(&b, p.cell).await?.head;
+    let h = cladefs_core::caller::until_gone(held(&b, p.cell))
+        .await
+        .ok_or_else(|| errno(Errno::ECONNABORTED))??
+        .head;
     if !p.at_source(&h) {
         return Err(stale());
     }
     let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
     refuse_half_promoted(&path).await?;
+    if cladefs_core::caller::is_gone() {
+        return Err(errno(Errno::ECONNABORTED));
+    }
     let grant = Grant {
         key: p.live,
         mode: p.mode,

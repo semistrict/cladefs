@@ -1258,9 +1258,15 @@ impl ExecCtx {
             // Finished before its target has it, the source would lose the one copy of the cell —
             // unless a concurrent take or deletion already moved or ended the cell in the bucket
             // (`FinishCellHandover` removes any offered copy that `head` no longer names).
-            let given = started_resp.offers.first().map(|offer| offer.copy);
+            let [offer] = started_resp.offers.as_slice() else {
+                panic!(
+                    "start_cell_handover for one cell returned offers {:?}",
+                    started_resp.offers
+                );
+            };
+            let given = offer.copy;
             let mut copies = self.dirs_of(src, idx);
-            copies.retain(|dir| Some(cladefs_core::copies::at(dir)) == given);
+            copies.retain(|dir| cladefs_core::copies::at(dir) == given);
             match self.ask_to_finish(idx, src, &plan).await {
                 Some(Ok(())) => {
                     let bucket = self.bucket_beneath_faults().await;
@@ -1275,13 +1281,13 @@ impl ExecCtx {
                             c.contested
                                 && head.token != c.token
                                 && c.takes_asked.contains(&head.token)
-                                && head.copy != given
+                                && head.copy != Some(given)
                         }
                         Some(_) => false,
                     };
                     assert!(
                         taken_or_deleted,
-                        "finished, never received (given={given:?}, head={head:?}): {c:?}"
+                        "finished, never received (given={given}, head={head:?}): {c:?}"
                     );
                     let node = self.cluster.host_node(src);
                     let cell_id = self.cell_of(idx);
@@ -1296,9 +1302,9 @@ impl ExecCtx {
                         !self
                             .dirs_of(src, idx)
                             .iter()
-                            .any(|dir| Some(cladefs_core::copies::at(dir)) == given),
+                            .any(|dir| cladefs_core::copies::at(dir) == given),
                         "host {src} finished plan for cell {cell_id} while offered copy \
-                         {given:?} remains"
+                         {given} remains"
                     );
                     if self.dirs_of(src, idx).is_empty() {
                         self.model.cells[idx].copy_gone(src);

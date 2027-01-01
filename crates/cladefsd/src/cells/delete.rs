@@ -583,9 +583,10 @@ pub(super) async fn delete_alone(
     // end `<child>head` in the bucket just like `DeleteCell` (storage v11).
     let bucket = match delete_bucket || is_ephemeral {
         true => {
-            let bucket = match bucket_of(daemon, &path).await {
-                Ok(bucket) => bucket,
-                Err(errno) => return failed(errno.into()),
+            let bucket = match cladefs_core::caller::until_gone(bucket_of(daemon, &path)).await {
+                Some(Ok(bucket)) => bucket,
+                Some(Err(errno)) => return failed(errno.into()),
+                None => return failed(Errno::ECONNABORTED.into()),
             };
             let left = match child {
                 Some(cell) if !delete_bucket => {
@@ -652,13 +653,18 @@ async fn persistent_beside(
     let named = match deleted {
         Some((_, Some(url))) => {
             let loading = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &url);
-            Some(loading.await.map_err(|err| {
-                log::warn!(
-                    "cladefsd: opening bucket {url}, of the cell at {}: {err:#}",
-                    path.display()
-                );
-                Errno::EIO
-            })?)
+            Some(
+                cladefs_core::caller::until_gone(loading)
+                    .await
+                    .ok_or(Errno::ECONNABORTED)?
+                    .map_err(|err| {
+                        log::warn!(
+                            "cladefsd: opening bucket {url}, of the cell at {}: {err:#}",
+                            path.display()
+                        );
+                        Errno::EIO
+                    })?,
+            )
         }
         Some((_, None)) => None,
         None if exists(&path.join(local_cell::PROMOTING_MARKER)).await? => None,
