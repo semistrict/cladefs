@@ -94,18 +94,42 @@ class NativeTest(unittest.TestCase):
                     self.assertEqual(nodes["host-a"]["mem_mib"], 768 if case == "vm_handover" else 384)
                     self.assertEqual("bucket-b" in nodes, case == "two_bucket_outage")
                     self.assertEqual("host-c" in nodes, case == "k8s_rolling_churn")
-                    self.assertFalse(nodes["bucket"].get("ebpf"))
-                    self.assertFalse(driver.get("ebpf"))
-                    host_ebpf = nodes["host-a"].get("ebpf", [])
-                    self.assertEqual(len(host_ebpf), 2)
-                    self.assertEqual([e["kind"] for e in host_ebpf], ["rust_source", "rust_source"])
-                    self.assertEqual(
-                        [e["name"] for e in host_ebpf],
-                        ["cladefs_kernel_detectors", "cladefs_direct_io_guard"],
-                    )
-                    for entry in host_ebpf:
-                        self.assertEqual(entry["track_procs"], ["cladefsd"])
-                    self.assertIn("ebpf_cladefsd_ext4_buffered_write", host_ebpf[1]["source"])
+                    for ebpf_trigger in (
+                        "ebpf_ext4_punch_hole",
+                        "ebpf_kvm_tdp_map_during_mmu_inval",
+                        "ebpf_uffd_during_kvm_pf",
+                        "ebpf_uffd_wp_during_kvm_pf",
+                        "ebpf_madv_dontneed_vs_uffd",
+                    ):
+                        self.assertIn(ebpf_trigger, opts["trigger_probes"])
+                    for name, node in nodes.items():
+                        if name.startswith("host-"):
+                            host_ebpf = node.get("ebpf", [])
+                            self.assertEqual(len(host_ebpf), 2, name)
+                            self.assertEqual(
+                                [e["kind"] for e in host_ebpf],
+                                ["rust_source", "rust_source"],
+                                name,
+                            )
+                            self.assertEqual(
+                                [e["name"] for e in host_ebpf],
+                                ["cladefs_kernel_detectors", "cladefs_direct_io_guard"],
+                                name,
+                            )
+                            for entry in host_ebpf:
+                                self.assertEqual(entry["track_procs"], ["cladefsd"], name)
+                            self.assertIn(
+                                "ebpf_cladefsd_ext4_buffered_write",
+                                host_ebpf[1]["source"],
+                                name,
+                            )
+                            self.assertIn(
+                                "ebpf_cladefsd_ext4_buffered_read",
+                                host_ebpf[1]["source"],
+                                name,
+                            )
+                        else:
+                            self.assertFalse(node.get("ebpf"), name)
                 attempt, = (Path(tmp) / case).iterdir()
                 self.assertEqual(json.loads((attempt / "repro.json").read_text()), {"seed": 1})
                 self.assertEqual((attempt / "report.html").read_bytes(), b"html")

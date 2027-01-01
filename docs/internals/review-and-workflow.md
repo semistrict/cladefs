@@ -6,15 +6,10 @@ Models make tests and code agree by weakening the tests, and approve their own w
 So:
 
 - **Split roles** when one agent writes the failing test and another the fix (a bug's reproducer, best-of-N): each session writes its role, `implement` or `test`, to `.agent-role` at its worktree's root before anything else, and `scripts/agent-role-guard.py` (a hook in `.claude/settings.json`) holds it to its side: an implementer can't touch tests, specs, mutants or known failures, nor take an assertion out of code; a test writer can't touch code.
-- **Use standard hotbed reviews.**
-  Follow the `hotbed-reviews` skill.
-  Before running a reviewer, pin the exact change with `hotbed review request`.
-  Use the configured reviewer and follow `prs-with-hotbed-review` if it cannot complete the review.
-  - Record `hotbed review start <id>`, `findings`, then `finish` or `fail` for each pass.
-    The caller records these for network-isolated read-only reviewers.
-    Accept or dismiss every finding as you act on it and share `hotbed review link <id>` with the user.
+- **Always run a Dockyard 7 Cloud code review once code changes are done** (skip docs/Markdown-only changes and clean rebases of already-reviewed PRs).
+  Pin the exact commit range with `d7_review_request`, delegate the reviewer (`delegate_task`, `role: "review"`), record findings (`d7_review_start`, `d7_review_findings`, `d7_review_finish`), and triage every finding (`d7_review_triage`).
   - Keep fixes in separate commits between rounds.
-    Review only the new commits, with at most four rounds in total.
+    Review only the new commits, with at most four rounds in total (rounds 3-4 must-fix only).
   - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the Peer WAL and `BlockDevice` journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass review before landing.
     A finding counts once its reproducer is written and red.
 

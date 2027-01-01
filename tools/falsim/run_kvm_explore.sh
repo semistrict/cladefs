@@ -22,6 +22,14 @@ if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
     exit 1
 fi
 
+# Reject retired source/prebuilt downloader pins before choosing a backend so callers never
+# silently run the wrong engine version.
+if [[ -n "${FALSIM_REV:-}" || -n "${FALSIM_GIT_URL:-}" ]]; then
+    echo "error: FALSIM_REV and FALSIM_GIT_URL are retired; falsim-test auto-fetches its pinned release into FALSIM_CACHE_DIR." >&2
+    echo "Override local runs with FALSIM_BIN, FALSIM_KERNEL and FALSIM_INITRD, or Hotbed runs with FALSIM_OVERRIDE_FALSIM, FALSIM_OVERRIDE_KERNEL and FALSIM_OVERRIDE_INITRD." >&2
+    exit 2
+fi
+
 # Capture explicit user overrides before applying defaults.
 FALSIM_BACKEND="${FALSIM_BACKEND:-auto}"
 EXPLORE_SHARDS="${EXPLORE_SHARDS:-1}"

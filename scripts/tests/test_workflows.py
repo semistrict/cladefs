@@ -13,6 +13,7 @@ TASK-274).
 And a job of ci.yml depends on its run's commit or event only where it must, as hotbed reuses a pass
 on the same tree of any job but those."""
 
+import os
 import re
 import subprocess
 import unittest
@@ -121,6 +122,24 @@ class Workflows(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        # On Linux x86_64, retired FALSIM_REV / FALSIM_GIT_URL pins must fail loudly instead of
+        # silently running a different engine version (even when HOTBED_PROJECT is set).
+        if os.uname().sysname == "Linux" and os.uname().machine == "x86_64":
+            for var, value in (
+                ("FALSIM_REV", "v0.10.0"),
+                ("FALSIM_GIT_URL", "https://example.invalid/falsim.git"),
+            ):
+                env = dict(os.environ, HOTBED_PROJECT="cladefs", **{var: value})
+                res = subprocess.run(
+                    ["bash", str(ROOT / "tools" / "falsim" / "run_kvm_explore.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("FALSIM_REV and FALSIM_GIT_URL are retired", res.stderr)
+                self.assertIn("FALSIM_OVERRIDE_FALSIM", res.stderr)
 
 
 if __name__ == "__main__":

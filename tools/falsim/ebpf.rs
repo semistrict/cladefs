@@ -23,9 +23,9 @@ use falsim_test::ebpf::EbpfSpec;
 ///
 /// When `enforce_direct_io` is true (all S3-backed suites), attaches both the general
 /// kernel/ext4/KVM/UFFD detector suite and the strict `O_DIRECT` guard that synchronously fails
-/// any `cladefsd` ext4 buffered write of at least 512 bytes or any `cladefsd` ext4 buffered read.
-/// Set `enforce_direct_io` false for `vm_crash`, whose local `file:///data/bucket` intentionally
-/// uses buffered ext4 I/O.
+/// any `cladefsd` ext4 buffered write or read (`filemap_read` on ext4, covering cold reads,
+/// readahead, and warm page-cache hits) of at least 512 bytes. Set `enforce_direct_io` false for
+/// `vm_crash`, whose local `file:///data/bucket` intentionally uses buffered ext4 I/O.
 pub fn host_detectors(enforce_direct_io: bool) -> Vec<EbpfSpec> {
     if enforce_direct_io {
         vec![cladefs_kernel_detectors(), cladefs_direct_io_guard()]
@@ -38,17 +38,17 @@ pub fn host_detectors(enforce_direct_io: bool) -> Vec<EbpfSpec> {
 mod cladefs_direct_io_guard {
     use core::ffi::c_void;
 
-    use aya_ebpf::{
-        macros::{fentry, fexit},
-        programs::{FEntryContext, FExitContext},
-    };
+    use aya_ebpf::{macros::fexit, programs::FExitContext};
     use falsim_ebpf::{
         btf_field_exists, btf_type_exists, core_read, current_tgid, fail_fmt, fexit_retval,
         is_tracked_proc,
     };
 
-    // Allows tiny metadata markers (21 B `.unmade.new`) while failing any buffered cell/WAL/cache write.
-    const BUFFERED_WRITE_FAIL_MIN_BYTES: i64 = 512;
+    // Linux include/uapi/linux/magic.h EXT4_SUPER_MAGIC.
+    const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+    // Allows tiny metadata markers (21 B `.unmade.new`, small key files) while failing any
+    // buffered cell/WAL/cache read or write.
+    const BUFFERED_IO_FAIL_MIN_BYTES: i64 = 512;
 
     #[fexit(function = "ext4_buffered_write_iter")]
     pub fn on_ext4_buffered_write(ctx: FExitContext) -> u32 {
@@ -58,7 +58,7 @@ mod cladefs_direct_io_guard {
         let Ok(written) = fexit_retval::<i64>(&ctx) else {
             return 0;
         };
-        if written < BUFFERED_WRITE_FAIL_MIN_BYTES {
+        if written < BUFFERED_IO_FAIL_MIN_BYTES {
             return 0;
         }
 
@@ -87,16 +87,49 @@ mod cladefs_direct_io_guard {
         0
     }
 
-    #[fentry(function = "ext4_iomap_read_folio")]
-    pub fn on_ext4_buffered_read(_ctx: FEntryContext) -> u32 {
+    // Hook `filemap_read` (used by default ext4 buffered reads on cold miss, readahead, and warm
+    // page-cache hits; bypassed completely by `O_DIRECT` via `ext4_dio_read_iter`), scoped to
+    // ext4 superblocks via BTF CO-RE (`kiocb -> ki_filp -> f_inode -> i_sb -> s_magic`).
+    #[fexit(function = "filemap_read")]
+    pub fn on_ext4_buffered_read(ctx: FExitContext) -> u32 {
         if !is_tracked_proc() {
             return 0;
+        }
+        let Ok(read_bytes) = fexit_retval::<i64>(&ctx) else {
+            return 0;
+        };
+        if read_bytes < BUFFERED_IO_FAIL_MIN_BYTES {
+            return 0;
+        }
+        if !btf_type_exists!("kiocb")
+            || !btf_field_exists!("kiocb", "ki_filp")
+            || !btf_field_exists!("file", "f_inode")
+            || !btf_field_exists!("inode", "i_sb")
+            || !btf_field_exists!("super_block", "s_magic")
+        {
+            return 0;
+        }
+        let iocb: *const c_void = ctx.arg::<*const c_void>(0);
+        let file: *const c_void =
+            unsafe { core_read!(iocb, "kiocb", "ki_filp").unwrap_or(core::ptr::null()) };
+        let inode: *const c_void =
+            unsafe { core_read!(file, "file", "f_inode").unwrap_or(core::ptr::null()) };
+        let sb: *const c_void =
+            unsafe { core_read!(inode, "inode", "i_sb").unwrap_or(core::ptr::null()) };
+        let magic = unsafe { core_read!(sb, "super_block", "s_magic", u64).unwrap_or(0) };
+        if magic != EXT4_SUPER_MAGIC {
+            return 0;
+        }
+
+        let mut ino: u64 = 0;
+        if btf_field_exists!("inode", "i_ino") {
+            ino = unsafe { core_read!(inode, "inode", "i_ino", u64).unwrap_or(0) };
         }
         let tgid = current_tgid();
         fail_fmt(
             c"ebpf_cladefsd_ext4_buffered_read",
-            c"cladefsd ext4 buffered read: tgid=%llu",
-            &[tgid as u64],
+            c"cladefsd ext4 buffered read: tgid=%llu bytes=%lld ino=%llu",
+            &[tgid as u64, read_bytes as u64, ino],
         );
         0
     }
@@ -121,6 +154,13 @@ mod cladefs_kernel_detectors {
     const SLOT_EBPF_KVM_MMU: u32 = 18;
     const SLOT_EBPF_UFFD: u32 = 19;
 
+    // Linux include/uapi/linux/magic.h EXT4_SUPER_MAGIC.
+    const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+
+    // Linux include/uapi/asm-generic/mman-common.h MADV_DONTNEED*.
+    const MADV_DONTNEED: i32 = 4;
+    const MADV_DONTNEED_LOCKED: i32 = 24;
+
     // Linux arch/x86/kvm/mmu/mmu_internal.h RET_PF_* constants.
     const RET_PF_RETRY: i64 = 1;
     const RET_PF_WRITE_PROTECTED: i64 = 3;
@@ -137,13 +177,11 @@ mod cladefs_kernel_detectors {
     const IDX_EXT4_ERROR_HITS: u32 = 6;
     const IDX_MMU_INVAL_INFLIGHT: u32 = 7;
     const IDX_KVM_PF_INFLIGHT: u32 = 8;
-    const IDX_KVM_PF_HITS: u32 = 9;
-    const IDX_KVM_PRE_FAULT_INFLIGHT: u32 = 10;
-    const IDX_KVM_TDP_RETRY_STREAK: u32 = 11;
-    const IDX_KVM_TDP_RETRY_HITS: u32 = 12;
-    const IDX_UFFD_INFLIGHT: u32 = 13;
-    const IDX_UFFD_HITS: u32 = 14;
-    const IDX_UFFD_WP_INFLIGHT: u32 = 15;
+    const IDX_KVM_PRE_FAULT_INFLIGHT: u32 = 9;
+    const IDX_KVM_TDP_RETRY_STREAK: u32 = 10;
+    const IDX_KVM_TDP_RETRY_HITS: u32 = 11;
+    const IDX_UFFD_INFLIGHT: u32 = 12;
+    const IDX_UFFD_WP_INFLIGHT: u32 = 13;
 
     #[map]
     static COUNTERS: Array<u64> = Array::with_max_entries(16, 0);
@@ -194,7 +232,10 @@ mod cladefs_kernel_detectors {
 
     #[inline(never)]
     fn mm_active_or_cladefsd() -> bool {
-        is_tracked_proc() || counter_get(IDX_UFFD_HITS) > 0 || counter_get(IDX_KVM_PF_HITS) > 0
+        is_tracked_proc()
+            || counter_get(IDX_UFFD_INFLIGHT) > 0
+            || counter_get(IDX_UFFD_WP_INFLIGHT) > 0
+            || counter_get(IDX_KVM_PF_INFLIGHT) > 0
     }
 
     // Group A: O_DIRECT and single-memory-budget detectors (`local_cell`).
@@ -270,14 +311,41 @@ mod cladefs_kernel_detectors {
         0
     }
 
-    #[fentry(function = "ext4_iomap_read_folio")]
-    pub fn on_ext4_buffered_read(_ctx: FEntryContext) -> u32 {
+    #[fexit(function = "filemap_read")]
+    pub fn on_ext4_buffered_read(ctx: FExitContext) -> u32 {
         if !is_tracked_proc() {
             return 0;
         }
+        let Ok(read_bytes) = fexit_retval::<i64>(&ctx) else {
+            return 0;
+        };
+        if read_bytes <= 0 {
+            return 0;
+        }
+        if !btf_type_exists!("kiocb")
+            || !btf_field_exists!("kiocb", "ki_filp")
+            || !btf_field_exists!("file", "f_inode")
+            || !btf_field_exists!("inode", "i_sb")
+            || !btf_field_exists!("super_block", "s_magic")
+        {
+            return 0;
+        }
+        let iocb: *const c_void = ctx.arg::<*const c_void>(0);
+        let file: *const c_void =
+            unsafe { core_read!(iocb, "kiocb", "ki_filp").unwrap_or(core::ptr::null()) };
+        let inode: *const c_void =
+            unsafe { core_read!(file, "file", "f_inode").unwrap_or(core::ptr::null()) };
+        let sb: *const c_void =
+            unsafe { core_read!(inode, "inode", "i_sb").unwrap_or(core::ptr::null()) };
+        let magic = unsafe { core_read!(sb, "super_block", "s_magic", u64).unwrap_or(0) };
+        if magic != EXT4_SUPER_MAGIC {
+            return 0;
+        }
+
         let hits = counter_inc(IDX_EXT4_BUF_READ_HITS);
         probe(c"ebpf_cladefsd_ext4_buffered_read");
         probe_max(c"ebpf_cladefsd_ext4_buffered_reads", hits);
+        probe_max(c"ebpf_cladefsd_ext4_buffered_read_bytes", read_bytes as u64);
         state_set(SLOT_EBPF_IO, 3);
         0
     }
@@ -412,7 +480,6 @@ mod cladefs_kernel_detectors {
     #[fentry(function = "kvm_mmu_page_fault")]
     pub fn on_kvm_mmu_pf_enter(_ctx: FEntryContext) -> u32 {
         let inflight = counter_inc(IDX_KVM_PF_INFLIGHT);
-        let _ = counter_inc(IDX_KVM_PF_HITS);
         probe(c"ebpf_kvm_mmu_page_fault");
         probe_max(c"ebpf_kvm_pf_inflight", inflight);
         state_set(SLOT_EBPF_KVM_MMU, 1);
@@ -510,7 +577,6 @@ mod cladefs_kernel_detectors {
     #[fentry(function = "handle_userfault")]
     pub fn on_handle_userfault_enter(_ctx: FEntryContext) -> u32 {
         let inflight = counter_inc(IDX_UFFD_INFLIGHT);
-        let _ = counter_inc(IDX_UFFD_HITS);
         probe(c"ebpf_handle_userfault");
         probe_max(c"ebpf_uffd_inflight", inflight);
         state_set(SLOT_EBPF_UFFD, 1);
@@ -559,9 +625,18 @@ mod cladefs_kernel_detectors {
         0
     }
 
-    #[fentry(function = "madvise_dontneed_free_valid_vma")]
-    pub fn on_madvise_dontneed(_ctx: FEntryContext) -> u32 {
-        if !mm_active_or_cladefsd() {
+    // Hook `do_madvise(mm, start, len_in, behavior)` on exit so `MADV_FREE` and rejected calls
+    // never emit `MADV_DONTNEED` collision triggers.
+    #[fexit(function = "do_madvise")]
+    pub fn on_madvise_dontneed(ctx: FExitContext) -> u32 {
+        let behavior = ctx.arg::<i32>(3);
+        if behavior != MADV_DONTNEED && behavior != MADV_DONTNEED_LOCKED {
+            return 0;
+        }
+        let Ok(ret) = fexit_retval::<i32>(&ctx) else {
+            return 0;
+        };
+        if ret != 0 || !mm_active_or_cladefsd() {
             return 0;
         }
         probe(c"ebpf_madvise_dontneed");

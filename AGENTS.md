@@ -67,7 +67,7 @@ Every persistent on-disk and bucket format family is pinned by an append-only go
 - **Never write a test around a bug:** File a task first, cite it in a comment, and explain any weakened check or newly added lint/rule suppression in a `Weakens-tests:` trailer in both commit and PR squash messages (`scripts/test-weakening.py`).
 - **Every bug exposes a blind spot and questions the structure:** Name why tests stayed green, add a test for the bug class, put the bug back and confirm the test fails, look around for the same blind spot, and check whether structure can make the class impossible.
 - **Check `dead-ends/` before designing** and add a file when abandoning an approach; never delete dead-end files.
-- **Agents check agents:** Use `.agent-role` split roles when separating test/fix sessions, and run Hotbed reviews for load-bearing changes.
+- **Agents check agents:** Always run a D7 code review once code changes are done (skip docs-only), and use `.agent-role` split roles.
 - See [testing-and-verification.md](docs/internals/testing-and-verification.md) and [review-and-workflow.md](docs/internals/review-and-workflow.md).
 
 ## Internal docs by area
