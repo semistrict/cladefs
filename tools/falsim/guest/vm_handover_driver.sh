@@ -104,21 +104,21 @@ handover_cell() {
     while [ "$_try" -lt 6 ]; do
         _try=$((_try + 1))
         check_panics || return 1
-        _dst_inc=$(run_checked "$_dst" 5000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move incarnation /run/cladefsd/control.sock" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
+        _dst_inc=$(run_checked "$_dst" 5000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move incarnation /run/cladefsd/control.sock" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
         [ -n "$_dst_inc" ] || { sleep 0.25; continue; }
-        _plan=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move plan /run/cladefsd/control.sock $_cell $_dst_inc $_src_peer" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
+        _plan=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move plan /run/cladefsd/control.sock $_cell $_dst_inc $_src_peer" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
         [ -n "$_plan" ] || { sleep 0.25; continue; }
         # Best-effort pre-copy (may be interrupted by nemesis; start+receive still transfers).
-        agent_exec "$_dst" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move pre-copy /run/cladefsd/control.sock $_plan" >/dev/null 2>&1 || true
-        _offered=$(run_checked "$_src" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move start /run/cladefsd/control.sock $_plan" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
+        agent_exec "$_dst" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move pre-copy /run/cladefsd/control.sock $_plan" >/dev/null 2>&1 || true
+        _offered=$(run_checked "$_src" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move start /run/cladefsd/control.sock $_plan" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
         [ -n "$_offered" ] || { sleep 0.25; continue; }
-        if run_checked "$_dst" 15000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move receive /run/cladefsd/control.sock $_offered" >/dev/null; then
+        if run_checked "$_dst" 15000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move receive /run/cladefsd/control.sock $_offered" >/dev/null; then
             # Best-effort finish on source; once receive succeeded, target owns the cell.
-            agent_exec "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move finish /run/cladefsd/control.sock $_offered" >/dev/null 2>&1 || true
+            agent_exec "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move finish /run/cladefsd/control.sock $_offered" >/dev/null 2>&1 || true
             return 0
         fi
         # Receive failed (e.g., partition): ask source to abort so we learn whether target moved it.
-        _aborted=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-memory-driver move abort /run/cladefsd/control.sock $_offered" | awk 'NF{print $1; exit}') || true
+        _aborted=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-memory-driver move abort /run/cladefsd/control.sock $_offered" | awk 'NF{print $1; exit}') || true
         if [ "$_aborted" = "MOVED" ]; then
             return 0
         fi
@@ -134,7 +134,7 @@ drain_and_replace_pod() {
     _depart="$1"
     _survivor="$2"
     # Remove departing pod from survivor's peer list before terminating it.
-    agent_exec "$_survivor" 4000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers ${_survivor}:7000" >/dev/null 2>&1 || true
+    agent_exec "$_survivor" 4000 "/app/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers ${_survivor}:7000" >/dev/null 2>&1 || true
     # Clean SIGTERM drain + disk wipe on departing pod.
     _drain_out=$(agent_exec "$_depart" 8000 'touch /tmp/pod-wipe-on-restart; PID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); if [ -n "$PID" ]; then kill -TERM "$PID" 2>/dev/null || true; _i=0; while [ "$_i" -lt 100 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.05; _i=$((_i + 1)); done; if kill -0 "$PID" 2>/dev/null; then rm -f /tmp/pod-wipe-on-restart; echo "DRAIN_TIMEOUT"; exit 1; fi; fi; echo "DRAIN_OK"')
     if printf '%s\n' "$_drain_out" | grep -q "DRAIN_TIMEOUT"; then
@@ -145,8 +145,8 @@ drain_and_replace_pod() {
     check_panics || return 1
     # Wait for fresh wiped-disk pod incarnation and re-add it to peers.
     if wait_host_ready "$_depart"; then
-        agent_exec "$_survivor" 4000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers 10.0.0.2:7000 10.0.0.3:7000" >/dev/null 2>&1 || true
-        agent_exec "$_depart" 4000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers 10.0.0.2:7000 10.0.0.3:7000" >/dev/null 2>&1 || true
+        agent_exec "$_survivor" 4000 "/app/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers 10.0.0.2:7000 10.0.0.3:7000" >/dev/null 2>&1 || true
+        agent_exec "$_depart" 4000 "/app/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers 10.0.0.2:7000 10.0.0.3:7000" >/dev/null 2>&1 || true
     fi
     return 0
 }
@@ -160,10 +160,10 @@ run_checked 10.0.0.3 3000 "mkdir -p /run/vm" >/dev/null
 
 # Create and format the disk cell on host-a BEFORE signaling setup_complete so every branch forks
 # from an already-formatted multi-host cluster.
-CELL=$(run_checked 10.0.0.2 10000 "/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 5 create $DISK_BYTES" | awk 'NF{print $1; exit}')
+CELL=$(run_checked 10.0.0.2 10000 "/app/bin/cladefsctl --socket /run/cladefsd/control.sock --timeout 5 create $DISK_BYTES" | awk 'NF{print $1; exit}')
 [ -n "$CELL" ] || { report_fail "vm_handover_create" "failed to create disk cell on host-a"; exit 1; }
 
-run_checked 10.0.0.2 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash host-round /run/cladefsd/control.sock /run/cladefsd/vms.sock /vm /run/vm --cell $CELL --seed 0 --durable 0 --steps 0 --vcpus $VM_VCPUS --format --daemon-log /tmp/logs/cladefsd.log" >/dev/null || {
+run_checked 10.0.0.2 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-vm-crash host-round /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm --cell $CELL --seed 0 --durable 0 --steps 0 --vcpus $VM_VCPUS --format --daemon-log /tmp/logs/cladefsd.log" >/dev/null || {
     report_fail "vm_handover_format" "formatting cell $CELL on host-a failed"
     exit 1
 }
@@ -171,7 +171,7 @@ run_checked 10.0.0.2 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash hos
 printf '%s\n' '{"antithesis_setup":{"status":"complete"}}' >> /dev/falsim 2>/dev/null || true
 sleep 0.02
 
-SEED=$(/bin/cladefs-vm-crash draw-seed | awk 'NF{print $1; exit}')
+SEED=$(/app/bin/cladefs-vm-crash draw-seed | awk 'NF{print $1; exit}')
 [ -n "$SEED" ] || SEED=1
 
 OWNER="10.0.0.2"
@@ -188,7 +188,7 @@ while [ "$_r" -le "$VM_ROUNDS" ]; do
     if [ $(( _r % 2 )) -eq 1 ]; then
         _extra="$_extra --kill"
     fi
-    _res=$(run_checked "$OWNER" 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash host-round /run/cladefsd/control.sock /run/cladefsd/vms.sock /vm /run/vm --cell $CELL --seed $SEED --durable $DURABLE --steps $VM_STEPS --vcpus $VM_VCPUS --daemon-log /tmp/logs/cladefsd.log $_extra") || {
+    _res=$(run_checked "$OWNER" 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-vm-crash host-round /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm --cell $CELL --seed $SEED --durable $DURABLE --steps $VM_STEPS --vcpus $VM_VCPUS --daemon-log /tmp/logs/cladefsd.log $_extra") || {
         check_panics || exit 1
         report_fail "vm_handover_round" "round=$_r owner=$OWNER cell=$CELL durable=$DURABLE failed"
         exit 1
@@ -199,6 +199,7 @@ while [ "$_r" -le "$VM_ROUNDS" ]; do
     MAY_LOSE=$(printf '%s\n' "$_line" | sed -n 's/.*disk_failed=\([0-9][0-9]*\).*/\1/p')
 
     if handover_cell "$OWNER" "$OTHER" "$CELL"; then
+        touch /tmp/handover-received
         _old_owner="$OWNER"
         OWNER="$OTHER"
         OTHER="$_old_owner"
@@ -215,7 +216,7 @@ done
 check_panics || exit 1
 _extra=""
 [ "$MAY_LOSE" = "1" ] && _extra="--may-lose"
-run_checked "$OWNER" 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash host-round /run/cladefsd/control.sock /run/cladefsd/vms.sock /vm /run/vm --cell $CELL --seed $SEED --durable $DURABLE --steps 0 --vcpus $VM_VCPUS --daemon-log /tmp/logs/cladefsd.log $_extra" >/dev/null || {
+run_checked "$OWNER" 45000 "CLADEFS_FALSIM_NO_SANCOV=1 /app/bin/cladefs-vm-crash host-round /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm --cell $CELL --seed $SEED --durable $DURABLE --steps 0 --vcpus $VM_VCPUS --daemon-log /tmp/logs/cladefsd.log $_extra" >/dev/null || {
     check_panics || exit 1
     report_fail "vm_handover_final_check" "final check on $OWNER cell=$CELL durable=$DURABLE failed"
     exit 1

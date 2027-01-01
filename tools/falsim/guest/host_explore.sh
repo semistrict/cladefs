@@ -10,6 +10,9 @@
 # cladefsd panic or BUGGIFY VIOLATION straight to `/dev/falsim`.
 set -eu
 
+# The chaos agent and Firecracker launcher use absolute /bin paths.
+ln -sf /app/bin/* /bin/
+
 export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 NODE_NAME="${NODE_NAME:-host}"
 DAEMON_MEM_BYTES="${DAEMON_MEM_BYTES:-67108864}"
@@ -43,7 +46,7 @@ export AWS_REGION="${AWS_REGION:-us-east-1}"
 export AWS_DEFAULT_REGION="$AWS_REGION"
 export AWS_ENDPOINT="${AWS_ENDPOINT:-http://10.0.0.1:9000}"
 export AWS_ALLOW_HTTP="true"
-export SSL_CERT_FILE="/tmp/ca.pem"
+export SSL_CERT_FILE="/app/peer-tls/ca.crt"
 
 mkdir -p /run/cladefsd /data/cells /data/ephemeral /tmp/logs
 
@@ -173,7 +176,7 @@ TOML
 [peers]
 address = "${CLADEFSD_PEER_ADDRESS}"
 peers = [${PEERS_TOML}]
-tls_dir = "/tmp/peer-tls"
+tls_dir = "/app/peer-tls"
 TOML
     if [ -n "${CLADEFSD_ZONE:-}" ]; then
         cat >> /tmp/cladefsd.toml <<TOML

@@ -67,7 +67,7 @@ fn workload(case: &str, fast: bool) -> Result<()> {
     sim::checkpoint()?;
 
     if !fast {
-        return run(Command::new("/bin/cladefs-falsim-driver")
+        return run(Command::new("/app/bin/cladefs-falsim-driver")
             .arg("chaos-oracle")
             .args(hosts.iter().map(|h| format!("{h}:9100")))
             .args(["--ops", "36", "--suite", case, "--budget-ms", "3000"]));
@@ -75,13 +75,13 @@ fn workload(case: &str, fast: bool) -> Result<()> {
 
     const MODEL: &str = "/tmp/chaos-model.json";
     if case == "uffd_commit_vq" {
-        script("/tmp/uffd_commit_vq.sh")?;
+        script("/app/guest/uffd_commit_vq.sh")?;
         // UFFD can observe a transient create failure before any cells exist.
         if !std::path::Path::new(MODEL).try_exists()? {
             std::fs::write(MODEL, br#"{"cells":{}}"#)?;
         }
     } else {
-        let mut client = Command::new("/bin/cladefs-chaos-client");
+        let mut client = Command::new("/app/bin/cladefs-chaos-client");
         client.arg("orchestrate").args(hosts.iter().map(|h| format!("{h}:9101")));
         if case == "k8s_rolling_churn" {
             client.args(["--zones", "zone-a,zone-b,zone-c"]);
@@ -98,7 +98,7 @@ fn workload(case: &str, fast: bool) -> Result<()> {
         ]))?;
     }
     let agents = hosts.iter().map(|h| format!("{h}:9100")).collect::<Vec<_>>().join(",");
-    run(Command::new("/bin/cladefs-cluster-audit").args([
+    run(Command::new("/app/bin/cladefs-cluster-audit").args([
         "cluster",
         "--s3",
         "http://10.0.0.1:9000",
@@ -165,10 +165,14 @@ workloads!(
 // The nested VM workloads already signal setup after formatting the disk.
 #[falsim_test::test(fixture::suite("vm_crash").expect("configuring the VM host"))]
 fn vm_crash() -> Result<()> {
-    script("/tmp/vm_host.sh")
+    script("/app/guest/vm_host.sh")
 }
 
 #[falsim_test::test(fixture::suite("vm_handover").expect("configuring the VM hosts"))]
 fn vm_handover() -> Result<()> {
-    script("/tmp/vm_handover_driver.sh")
+    script("/app/guest/vm_handover_driver.sh")?;
+    if std::path::Path::new("/tmp/handover-received").try_exists()? {
+        falsim_test::sdk::probe!("vm_handover_verified");
+    }
+    Ok(())
 }

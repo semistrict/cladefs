@@ -55,6 +55,8 @@ class _MockHotbedBridge:
         self.latest_by_name: dict[str, str] = {}
         self.plan_calls: list[dict] = []
         self.commit_calls: list[dict] = []
+        self.mounts: dict[str, dict] = {}
+        self.uploads: list[dict] = []
         self.explore_calls: list[dict] = []
         self.run_calls: list[dict] = []
         self.next_snap = 1
@@ -82,6 +84,14 @@ class _MockHotbedBridge:
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
+                if self.path.endswith("/mounts"):
+                    digest = hashlib.sha256(body).hexdigest()
+                    with tarfile.open(fileobj=io.BytesIO(body), mode="r:") as archive:
+                        bridge.uploads.append({m.name: m.mode for m in archive})
+                    ref = {"root_ref": f"cladefs-snap://fsnap-{digest[:16]}", "root_hash": digest}
+                    bridge.mounts[digest] = ref
+                    self._send_json(200, ref)
+                    return
                 if self.path.endswith("/rootfs/plan"):
                     req = json.loads(body.decode("utf-8"))
                     bridge.plan_calls.append(req)
@@ -216,6 +226,10 @@ class _MockHotbedBridge:
                 self._send_json(404, {"error": f"unknown path {self.path}"})
 
             def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/bridge/mounts/"):
+                    ref = bridge.mounts.get(self.path.split("/")[-1])
+                    self._send_json(200 if ref else 404, ref or {})
+                    return
                 prefix = "/bridge/runs/fsim-test-1/artifacts/"
                 if self.path.startswith(prefix):
                     name = self.path[len(prefix) :]
@@ -395,8 +409,8 @@ class FalsimRunnerScriptsTest(unittest.TestCase):
     def test_run_kvm_explore_selects_native_tests(self) -> None:
         runner = (TOOLS_FALSIM / "run_kvm_explore.sh").read_text(encoding="utf-8")
         self.assertIn("//tools/falsim:exploration", runner)
-        self.assertIn('"$FALSIM_TEST_BINARY" --exact --nocapture "$suite"', runner)
-        self.assertIn('"$FALSIM_TEST_BINARY" --list', runner)
+        self.assertIn('"$runner" --exact --nocapture "$suite"', runner)
+        self.assertIn('"$runner" --list', runner)
         self.assertNotIn("explore.ts", runner)
         self.assertNotIn("FALSIM_TS_SDK", runner)
         self.assertNotIn("explore.py", runner)
@@ -405,6 +419,7 @@ class FalsimRunnerScriptsTest(unittest.TestCase):
     def test_shell_scripts_have_valid_bash_syntax(self) -> None:
         for script in (
             "build_rootfs.sh",
+            "build_runtime.sh",
             "run_kvm_explore.sh",
             "guest/host_explore.sh",
             "guest/uffd_commit_vq.sh",

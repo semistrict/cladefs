@@ -52,7 +52,6 @@ cladefs_rust_test(
 cladefs_rust_test(
     name = "exploration",
     srcs = ["exploration.rs", "fixture.rs"],
-    compile_data = ["//crates/cladefs:peer_tls_testdata"] + glob(["guest/*.sh"]),
     crate_root = "exploration.rs",
     tags = ["manual", "requires-kvm"],
     visibility = ["//scripts/tests:__pkg__"],

@@ -4,18 +4,9 @@
 
 use anyhow::{Context, Result, ensure};
 use falsim_test::{ClusterSpecFile, Coverage, DiskFaults, Explore, Suite};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::env;
 use std::path::PathBuf;
-
-const CA: &str = include_str!("../../crates/cladefs/tests/peer-tls/ca.crt");
-const CERT: &str = include_str!("../../crates/cladefs/tests/peer-tls/peer.crt");
-const KEY: &str = include_str!("../../crates/cladefs/tests/peer-tls/peer.key");
-const DRIVER: &str = "/bin/cladefs-falsim-test";
-
-fn file(name: &str, contents: &str) -> Value {
-    json!({"path": format!("/tmp/{name}"), "contents": contents})
-}
 
 fn optional(key: &str) -> Result<Option<String>> {
     match env::var(key) {
@@ -45,7 +36,6 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
             "sched_fuzz_ppm": 100000, "nodes": [{
                 "name": "vm-host", "root": root, "ip": "10.0.0.2", "nested_kvm": true,
                 "disk_mib": 512, "disk_mount": "/data",
-                "files": [file("vm_host.sh", include_str!("guest/vm_host.sh"))],
                 "env": ["VM_ROUNDS=3", "VM_STEPS=24", "VM_VCPUS=2"]
             }]
         }))?);
@@ -60,9 +50,8 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
     let bucket = |name: &str, ip: &str, vars: Vec<&str>| {
         json!({
             "name": name, "ip": ip, "role": "service", "root": root,
-            "command": ["/bin/sh", "/tmp/bucket.sh"], "env": vars,
+            "command": ["/bin/sh", "/app/guest/bucket.sh"], "env": vars,
             "mem_mib": 128, "disk_mib": 192, "disk_mount": "/data",
-            "files": [file("bucket.sh", include_str!("guest/bucket.sh")), file("ca.pem",CA)]
         })
     };
     let mut vars = vec!["S3_FAULTS=1", "S3_NO_SYNC=1"];
@@ -92,7 +81,7 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
             "CLADEFSD_TOKEN=1".into(),
             format!("CLADEFSD_PEER_ADDRESS={ip}:7000"),
             format!("CLADEFSD_PEERS={peers}"),
-            "CLADEFSD_PEER_TLS=/tmp/peer-tls".into(),
+            "CLADEFSD_PEER_TLS=/app/peer-tls".into(),
         ];
         if churn {
             vars.push(format!("CLADEFSD_ZONE={zone}"));
@@ -144,11 +133,9 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
         }
         let mut node = json!({
             "name": name, "ip": ip, "role": "service", "root": root,
-            "command": ["/bin/sh", "/tmp/host_explore.sh"], "env": vars,
+            "command": ["/bin/sh", "/app/guest/host_explore.sh"], "env": vars,
             "mem_mib": if vm {768} else if sancov {384} else {256},
             "disk_mib": if vm {512} else {128}, "disk_mount": "/data", "nested_kvm": vm,
-            "files": [file("ca.pem",CA), file("peer-tls/ca.crt",CA), file("peer-tls/peer.crt",CERT),
-                file("peer-tls/peer.key",KEY), file("host_explore.sh", include_str!("guest/host_explore.sh"))]
         });
         if name == "host-b" {
             node["clock_skew_ms"] = json!(250);
@@ -157,27 +144,22 @@ fn cluster(case: &str, root: &str, sancov: bool) -> Result<ClusterSpecFile> {
         nodes.push(node);
     }
     let ips = hosts.iter().map(|h| h.1).collect::<Vec<_>>().join(" ");
-    let mut files = vec![file("ca.pem", CA)];
     let driver = if handover {
-        files.push(file("vm_handover_driver.sh", include_str!("guest/vm_handover_driver.sh")));
         vec!["VM_ROUNDS=2".into(), "VM_STEPS=12".into(), "VM_VCPUS=2".into()]
     } else {
-        if case == "uffd_commit_vq" {
-            files.push(file("uffd_commit_vq.sh", include_str!("guest/uffd_commit_vq.sh")));
-        }
         let budget = if sweep || churn { 5000 } else { 1500 };
         let mut vars = vec![format!("CHAOS_HOST_IPS={ips}"), format!("CHAOS_BUDGET_MS={budget}")];
         vars.extend([
             "CHAOS_WORKERS=4", "CLADEFS_FALSIM_NO_SANCOV=1",
             "AWS_ACCESS_KEY_ID=cladefstest", "AWS_SECRET_ACCESS_KEY=cladefstestsecret",
             "AWS_REGION=us-east-1", "AWS_DEFAULT_REGION=us-east-1", "AWS_ALLOW_HTTP=true",
-            "AWS_ENDPOINT=http://10.0.0.1:9000", "SSL_CERT_FILE=/tmp/ca.pem",
+            "AWS_ENDPOINT=http://10.0.0.1:9000", "SSL_CERT_FILE=/app/peer-tls/ca.crt",
             "CLADEFS_MASTER_KEY=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
         ].map(String::from));
         vars
     };
     nodes.push(json!({"name": "driver", "ip": "10.0.0.10", "root": root, "mem_mib": 128,
-        "files": files, "env": driver}));
+        "env": driver}));
     // A second fault during a nested VM handover can consume its whole
     // virtual deadline. Keep network faults but leave host kills to the driver.
     let scale = if handover { 2 } else { 1 };
@@ -261,6 +243,9 @@ pub fn suite(case: &str) -> Result<Suite> {
         }
     }
     let mut search = Explore::new(setting("EXPLORE_BRANCHES", 500)?)
+        // A partition may outlast the virtual deadline. Keep the raw outcome,
+        // and require a completed test plus the suite's coverage assertions.
+        .allow_virtual_timeouts()
         .sample_ms(50)
         .epoch(1_795_651_200)
         .buggify()
@@ -311,9 +296,13 @@ pub fn suite(case: &str) -> Result<Suite> {
                     ],
                 )
             },
-            "vm_crash" | "vm_handover" => {
-                |c| check(c, &["vm_crash_seed_drawn", "vm_crash_steps_checked"])
+            "uffd_commit_vq" => {
+                |c| check(c, &["uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims"])
             }
+            "vm_handover" => |c| {
+                check(c, &["vm_crash_seed_drawn", "vm_crash_steps_checked", "vm_handover_verified"])
+            },
+            "vm_crash" => |c| check(c, &["vm_crash_seed_drawn", "vm_crash_steps_checked"]),
             _ => |c| check(c, &[]),
         });
     if case != "vm_crash" {
@@ -355,7 +344,11 @@ pub fn suite(case: &str) -> Result<Suite> {
     }
     let artifacts = setting("FALSIM_ARTIFACTS", String::from("target/falsim-artifacts"))?;
     let suite = Suite::new(spec)
-        .test_node(if case == "vm_crash" { "vm-host" } else { "driver" }, DRIVER)
+        .runtime_dir(
+            env::var("FALSIM_RUNTIME_DIR")
+                .context("set FALSIM_RUNTIME_DIR to the built application tree")?,
+        )
+        .test_node(if case == "vm_crash" { "vm-host" } else { "driver" })
         .seed(setting("EXPLORE_SEED", 1)?)
         .max_workers(setting("EXPLORE_JOBS", 1)?)
         .wall_timeout_ms(

@@ -6,6 +6,9 @@
 # Falsim guest script for the S3 bucket node: cladefs-falsim-s3, crash-persisted, with BUGGIFY faults.
 set -eu
 
+# The chaos agent and Firecracker launcher use absolute /bin paths.
+ln -sf /app/bin/* /bin/
+
 export PATH="/bin:/falsim/tools/bin:$PATH"
 BUCKET_IP="${BUCKET_IP:-10.0.0.1}"
 BUCKET_PORT="${BUCKET_PORT:-9000}"
@@ -16,7 +19,7 @@ export AWS_REGION="${AWS_REGION:-us-east-1}"
 export AWS_DEFAULT_REGION="$AWS_REGION"
 export AWS_ENDPOINT="http://${BUCKET_IP}:${BUCKET_PORT}"
 export AWS_ALLOW_HTTP="true"
-export SSL_CERT_FILE="/tmp/ca.pem"
+export SSL_CERT_FILE="/app/peer-tls/ca.crt"
 export CLADEFS_MASTER_KEY="${CLADEFS_MASTER_KEY:-0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20}"
 
 mkdir -p /tmp/s3-logs /data/s3

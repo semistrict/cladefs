@@ -28,7 +28,13 @@ class NativeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, _MockHotbedBridge() as bridge:
             root = "cladefs-snap://fsnap-test"
             other = "cladefs-snap://fsnap-previous"
+            runtime = Path(tmp) / "runtime"
+            runtime.mkdir()
+            tool = runtime / "tool"
+            tool.write_bytes(b"one")
+            tool.chmod(0o755)
             env = dict(os.environ, FALSIM_BACKEND="hotbed", HOTBED_FALSIM_URL=bridge.url,
+                       FALSIM_HOME=tmp, FALSIM_RUNTIME_DIR=str(runtime),
                        FALSIM_ROOTFS=root, FALSIM_HOST_B_ROOTFS=other, FALSIM_ARTIFACTS=tmp,
                        FALSIM_HOTBED_SHARDS="2", EXPLORE_JOBS="3", EXPLORE_BRANCHES="7")
             probes = ["fdisk_commit", "vm_crash_seed_drawn", "vm_crash_steps_checked",
@@ -36,7 +42,8 @@ class NativeTest(unittest.TestCase):
                       "online_sweep_final_done", "online_sweep_post_verified", "host_lease_pong_sent",
                       "sweep_online_done", "peer_set_peers", "k8s_host_added", "k8s_cell_migrated",
                       "k8s_ephemeral_migrated", "k8s_host_removed", "k8s_host_drained",
-                      "k8s_host_decommissioned"]
+                      "k8s_host_decommissioned", "vm_handover_verified",
+                      "uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,
                                                    total_branches=1, failed=0, probes=probes, buggify_sites=4)
@@ -59,8 +66,15 @@ class NativeTest(unittest.TestCase):
                                  "setup_complete" if case.startswith("vm_") else "falsim-rust-checkpoint")
                 nodes = {n["name"]: n for n in req["spec"]["nodes"]}
                 driver, = [n for n in nodes.values() if n["role"] == "driver"]
-                self.assertEqual(driver["command"][:3], ["/bin/cladefs-falsim-test", "--exact", case])
+                self.assertEqual(driver["command"][:3], ["/app/.falsim-test", "--exact", case])
                 self.assertEqual(driver["root"], root)
+                ref, = bridge.mounts.values()
+                for node in nodes.values():
+                    self.assertEqual(node["mounts"], [
+                        dict(source=ref["root_ref"], target="/app", read_only=True)])
+                self.assertEqual(len(bridge.uploads), 1)
+                self.assertTrue(bridge.uploads[0][".falsim-test"] & 0o111)
+                self.assertEqual(bridge.uploads[0]["tool"], 0o755)
                 if case == "vm_crash":
                     self.assertTrue(driver["nested_kvm"])
                     self.assertEqual(len(nodes), 1)
@@ -74,11 +88,40 @@ class NativeTest(unittest.TestCase):
                 self.assertEqual(json.loads((attempt / "repro.json").read_text()), {"seed": 1})
                 self.assertEqual((attempt / "report.html").read_bytes(), b"html")
             self.assertEqual(len(bridge.explore_calls), len(cases))
+            tool.write_bytes(b"two")
+            for case, missing in [("uffd_commit_vq", "uffd_vq_commits"),
+                                  ("vm_handover", "vm_handover_verified")]:
+                probes.remove(missing)
+                report["outcomes"] = [{"max_probes": {
+                    f"__falsim_test/falsim-test/exploration::{case}/completed": 1}}]
+                self.assertIn(f"missing required probe {missing}", invoke(case).stderr)
+                probes.append(missing)
+            self.assertEqual(len(bridge.uploads), 2)
+            driver = bridge.explore_calls[-1]["spec"]["nodes"][-1]
+            self.assertEqual(driver["root"], root)
+            self.assertNotEqual(driver["mounts"][0]["source"], ref["root_ref"])
             report["outcomes"] = [{}]
             self.assertNotEqual(invoke("mixed").returncode, 0)
             report["outcomes"] = [{"max_probes": {"__falsim_test/falsim-test/exploration::mixed/completed": 1}}]
             report["buggify_sites"] = 0
             self.assertIn("no BUGGIFY", invoke("mixed").stderr)
+            # A slow branch may exhaust virtual time, but a simultaneous
+            # assertion, or a search with no completed test, must fail.
+            key = "__falsim_test/falsim-test/exploration::mixed/completed"
+            deadline = dict(stop="max_virtual_time", passed=False, budget_cutoff=False,
+                            max_probes={key: 0},
+                            failure_reasons=["cluster reached max_virtual_ms before driver completed"])
+            report.update(verdict="failed", total_branches=2, failed=1, errors=0,
+                          buggify_sites=4, outcomes=[
+                              dict(max_probes={key: 1}, passed=True, failure_reasons=[]), deadline])
+            result = invoke("mixed")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("inconclusive=1", result.stderr)
+            deadline["failure_reasons"].append("node driver failed")
+            self.assertNotEqual(invoke("mixed").returncode, 0)
+            deadline["failure_reasons"].pop()
+            report.update(passed=0, failed=2, outcomes=[deadline, deadline])
+            self.assertNotEqual(invoke("mixed").returncode, 0)
             bridge.explore_error = {"type": "error", "message": "worker lost"}
             self.assertIn("worker lost", invoke("mixed").stderr)
 

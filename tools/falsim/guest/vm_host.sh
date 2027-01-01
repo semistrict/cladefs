@@ -8,6 +8,9 @@
 # disk kept. The node ends as cladefs-vm-crash does.
 set -eu
 
+# The chaos agent and Firecracker launcher use absolute /bin paths.
+ln -sf /app/bin/* /bin/
+
 export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 export CLADEFS_MASTER_KEY="0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 export CLADEFS_DISK_PRIVATE_BYTES="${CLADEFS_DISK_PRIVATE_BYTES:-16384}"
@@ -66,7 +69,7 @@ done
 rc=0
 # Edge coverage is the daemon's, not the harness's; its probes count all the same.
 CLADEFS_FALSIM_NO_SANCOV=1 /bin/cladefs-vm-crash host \
-    /run/cladefsd/control.sock /run/cladefsd/vms.sock /vm /run/vm \
+    /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm \
     --rounds "${VM_ROUNDS:-3}" --steps "${VM_STEPS:-24}" \
     --vcpus "${VM_VCPUS:-2}" --daemon-log /tmp/logs/cladefsd.log || rc=$?
 [ "$rc" = 0 ] || tail -n 40 /run/vm/firecracker.log /tmp/logs/cladefsd.log >&2

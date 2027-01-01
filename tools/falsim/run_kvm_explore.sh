@@ -123,10 +123,7 @@ mkdir -p "$ARTIFACTS_DIR"
 export FALSIM_ARTIFACTS="$ARTIFACTS_DIR"
 bazel build --config=musl-x86_64 //tools/falsim:exploration
 runner="$(bazel cquery --config=musl-x86_64 --output=files //tools/falsim:exploration)"
-export FALSIM_TEST_BINARY="$ARTIFACTS_DIR/cladefs-falsim-test"
-install -m 755 "$runner" "$FALSIM_TEST_BINARY.new"
-mv "$FALSIM_TEST_BINARY.new" "$FALSIM_TEST_BINARY"
-tests="$("$FALSIM_TEST_BINARY" --list)"
+tests="$("$runner" --list)"
 if (( ${#SUITES[@]} == 0 )); then echo "no suites selected" >&2; exit 2; fi
 for suite in "${SUITES[@]}"; do
     if ! grep -Fxq -- "$suite: test" <<< "$tests"; then
@@ -162,25 +159,21 @@ if [[ "$FALSIM_BACKEND" == hotbed ]]; then
     ROOTFS_TARGET=hotbed
     suffix=snapshot
 fi
-variant=falsim
-vm_variant=vm
-if [[ "$SANCOV" == 1 ]]; then
-    variant=sancov
-    vm_variant=vm-sancov
+export FALSIM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-os-x86_64.$suffix"
+export OUT_DIR="$ARTIFACTS_DIR"
+if [[ -z "${CACHE_DIR:-}" && -w /work/.hotbed ]]; then export CACHE_DIR=/work/.hotbed; fi
+if [[ "$SKIP_ROOTFS_BUILD" != 1 || ! -f "$FALSIM_ROOTFS" ]]; then
+    ROOTFS_TARGET="$ROOTFS_TARGET" FALSIM_INITRD="$FALSIM_INITRD" tools/falsim/build_rootfs.sh
 fi
-ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-$variant-x86_64.$suffix"
-VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-$vm_variant-x86_64.$suffix"
-# The vm_* suites boot cladefs's own Firecracker and guest kernel, from an image that holds them.
 VM=0
 for suite in "${SUITES[@]}"; do
     case "$suite" in vm_*) VM=1 ;; esac
 done
-if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ] || { [ "$VM" = 1 ] && [ ! -f "$VM_ROOTFS" ]; }; then
-    ROOTFS_TARGET="$ROOTFS_TARGET" VM="$VM" SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
-        "$REPO_ROOT/tools/falsim/build_rootfs.sh"
-else
-    echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
-fi
+VM="$VM" tools/falsim/build_runtime.sh
+runtime="$ARTIFACTS_DIR/runtime-falsim-x86_64"
+if [[ "$SANCOV" == 1 ]]; then runtime="$ARTIFACTS_DIR/runtime-falsim-sancov-x86_64"; fi
+if [[ "$VM" == 1 ]]; then runtime="$runtime-vm"; fi
+export FALSIM_RUNTIME_DIR="$runtime"
 
 # Each suite keeps its own report. Falsim's explore sometimes never returns (board 17626): a
 # suite gets its budget, bounded minimization budget, one branch's wall timeout, and a margin,
@@ -229,16 +222,14 @@ bounded() {
 }
 failed=0
 for suite in "${SUITES[@]}"; do
-    image="$ROOTFS"
     jobs="$EXPLORE_JOBS"
     if [[ "$suite" == vm_* ]]; then
-        image="$VM_ROOTFS"
         jobs="$EXPLORE_VM_JOBS"
     fi
     echo "=== $suite ($FALSIM_BACKEND, $EXPLORE_BRANCHES branches, $jobs jobs) ==="
     set +e
-    bounded "$SUITE_LIMIT_S" env FALSIM_ROOTFS="$image" EXPLORE_JOBS="$jobs" \
-        "$FALSIM_TEST_BINARY" --exact --nocapture "$suite"
+    bounded "$SUITE_LIMIT_S" env EXPLORE_JOBS="$jobs" \
+        "$runner" --exact --nocapture "$suite"
     rc=$?
     set -e
     if (( rc != 0 )); then
