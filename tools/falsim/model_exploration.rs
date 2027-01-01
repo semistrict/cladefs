@@ -1200,16 +1200,22 @@ impl VmExecutor {
         }
         let (_, ip) = self.host_info(host);
         let mut boot = fetch_host_boot_id(ip);
+        let mut incarnation = fetch_incarnation(ip);
         if self.nemesis {
-            // Known for sure, or the next look would take this boot for a crash since.
+            // Both for sure, and of one boot: the same one before its incarnation was told as after.
+            // Without the one, the next look would take this boot for a crash since. Without the
+            // other, or with the next boot's, the wrong one would be given up.
+            let mut told = false;
             for _ in 0..HEAL_ATTEMPTS {
-                if boot.is_some() {
+                told = boot.is_some() && incarnation.is_some() && fetch_host_boot_id(ip) == boot;
+                if told {
                     break;
                 }
                 std::thread::sleep(HEAL_AGAIN_AFTER);
                 boot = fetch_host_boot_id(ip);
+                incarnation = fetch_incarnation(ip);
             }
-            ensure!(boot.is_some(), "host {host} does not tell its boot");
+            ensure!(told, "host {host} does not tell its boot and that boot's incarnation");
         }
         if let Some(boot_id) = boot {
             let prev = self.host_boots.insert(host, boot_id);
@@ -1221,18 +1227,6 @@ impl VmExecutor {
                     c.record_host_boot(host, boot_id);
                 }
             }
-        }
-        let mut incarnation = fetch_incarnation(ip);
-        if self.nemesis {
-            // As its boot: an ephemeral cell made by one that is not known could not be given up.
-            for _ in 0..HEAL_ATTEMPTS {
-                if incarnation.is_some() {
-                    break;
-                }
-                std::thread::sleep(HEAL_AGAIN_AFTER);
-                incarnation = fetch_incarnation(ip);
-            }
-            ensure!(incarnation.is_some(), "host {host} does not tell its incarnation");
         }
         if let Some(incarnation) = incarnation {
             self.host_incarnations.insert(host, incarnation);
