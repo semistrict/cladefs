@@ -29,8 +29,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const TRACE_COLLECTOR_PORT: u16 = 9199;
 pub const TRACE_COLLECTOR_ADDR: &str = "10.0.0.10:9199";
 const MAX_COLLECTOR_CONNS: usize = 64;
-const MAX_COLLECTOR_EVENTS: usize = 100_000;
+const MAX_COLLECTOR_EVENTS: usize = 16_384;
 const MAX_ENVELOPE_LINE_BYTES: usize = 65_536;
+const MAX_CAUSAL_EDGES: usize = 200_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum RawWalId {
@@ -453,6 +454,7 @@ fn now_wall_ns() -> u64 {
 
 struct CollectorShared {
     events: Mutex<Vec<RawEnvelope>>,
+    declared_loss_barriers: Mutex<Vec<(RawWalId, u64)>>,
     arrival_seq: AtomicU64,
     parse_errors: AtomicU64,
     first_parse_error: Mutex<Option<String>>,
@@ -493,6 +495,7 @@ impl PeerWalTraceCollector {
         listener.set_nonblocking(true)?;
         let shared = Arc::new(CollectorShared {
             events: Mutex::new(Vec::new()),
+            declared_loss_barriers: Mutex::new(Vec::new()),
             arrival_seq: AtomicU64::new(1),
             parse_errors: AtomicU64::new(0),
             first_parse_error: Mutex::new(None),
@@ -576,12 +579,37 @@ impl PeerWalTraceCollector {
         guard.push(env);
     }
 
+    pub fn record_declare_loss_barrier(&self, peer_inc: RawWalId) {
+        let arrival = self.shared.arrival_seq.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .declared_loss_barriers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((peer_inc, arrival));
+    }
+
     pub fn snapshot_since(
         &self,
         start_idx: usize,
         seed_boots: &[(u8, u64)],
     ) -> Result<Vec<RawPeerWalEvent>> {
-        std::thread::sleep(Duration::from_millis(35));
+        // Wait briefly until active daemon trace streams go quiet (no new envelopes for 45ms,
+        // capped at 350ms) so in-flight trailing events arrive before snapshotting.
+        let settle_deadline = Instant::now() + Duration::from_millis(350);
+        let mut last_len =
+            self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let mut quiet_since = Instant::now();
+        while Instant::now() < settle_deadline {
+            std::thread::sleep(Duration::from_millis(15));
+            let cur_len =
+                self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+            if cur_len != last_len {
+                last_len = cur_len;
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= Duration::from_millis(45) {
+                break;
+            }
+        }
         let parse_errs = self.shared.parse_errors.load(Ordering::Acquire);
         if parse_errs > 0 {
             let sample = self
@@ -597,13 +625,27 @@ impl PeerWalTraceCollector {
             !self.shared.overflowed.load(Ordering::Acquire),
             "Peer WAL trace collector overflowed (event or connection limit exceeded)"
         );
-        let slice: Vec<RawEnvelope> = {
+        let (prefix_max_by_proc, slice): (HashMap<u64, u64>, Vec<RawEnvelope>) = {
             let guard =
                 self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.get(start_idx..).unwrap_or(&[]).to_vec()
+            let split = start_idx.min(guard.len());
+            let mut prefix_max: HashMap<u64, u64> = HashMap::new();
+            for env in guard.get(..split).unwrap_or(&[]) {
+                if env.proc_id > 0 {
+                    let entry = prefix_max.entry(env.proc_id).or_insert(0);
+                    *entry = (*entry).max(env.seq);
+                }
+            }
+            (prefix_max, guard.get(split..).unwrap_or(&[]).to_vec())
         };
-        check_envelope_completeness(&slice)?;
-        let ordered = causal_sort_envelopes(slice)?;
+        let declared_barriers = self
+            .shared
+            .declared_loss_barriers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        check_envelope_completeness(&slice, &prefix_max_by_proc)?;
+        let ordered = causal_sort_envelopes(slice, &declared_barriers)?;
         let mut out = Vec::with_capacity(seed_boots.len() + ordered.len());
         for &(host, boot_id) in seed_boots {
             if boot_id != 0 {
@@ -624,18 +666,32 @@ impl PeerWalTraceCollector {
     where
         F: Fn(&RawPeerWalEvent) -> bool,
     {
+        self.wait_for_matching(start_idx, timeout, |ev| pred(ev).then_some(())).is_some()
+    }
+
+    pub fn wait_for_matching<F, T>(
+        &self,
+        start_idx: usize,
+        timeout: Duration,
+        extract: F,
+    ) -> Option<T>
+    where
+        F: Fn(&RawPeerWalEvent) -> Option<T>,
+    {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             {
                 let guard =
                     self.shared.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.get(start_idx..).unwrap_or(&[]).iter().any(|e| pred(&e.event)) {
-                    return true;
+                if let Some(found) =
+                    guard.get(start_idx..).unwrap_or(&[]).iter().find_map(|e| extract(&e.event))
+                {
+                    return Some(found);
                 }
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        false
+        None
     }
 }
 
@@ -711,14 +767,26 @@ fn handle_trace_conn(mut stream: TcpStream, shared: Arc<CollectorShared>) {
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(err) => {
+                if !pending.is_empty() {
+                    shared.note_parse_error(format!(
+                        "read error ({err}) with {} buffered byte(s)",
+                        pending.len()
+                    ));
+                }
+                break;
+            }
         }
     }
 }
 
 /// Verifies that no daemon dropped events and that every process's `seq` numbers are strictly
-/// contiguous with no gaps or duplicates.
-fn check_envelope_completeness(slice: &[RawEnvelope]) -> Result<()> {
+/// contiguous from its boundary at `start_idx` (or `1` for newly started processes) with no
+/// prefix gaps, internal gaps, or duplicates.
+fn check_envelope_completeness(
+    slice: &[RawEnvelope],
+    prefix_max_by_proc: &HashMap<u64, u64>,
+) -> Result<()> {
     let mut seqs_by_proc: HashMap<u64, Vec<u64>> = HashMap::new();
     for env in slice {
         if env.dropped > 0 {
@@ -735,6 +803,15 @@ fn check_envelope_completeness(slice: &[RawEnvelope]) -> Result<()> {
     }
     for (proc_id, mut seqs) in seqs_by_proc {
         seqs.sort_unstable();
+        let expected_first =
+            prefix_max_by_proc.get(&proc_id).copied().unwrap_or(0).saturating_add(1);
+        if let Some(&first) = seqs.first()
+            && first != expected_first
+        {
+            bail!(
+                "Peer WAL trace prefix gap for proc_id={proc_id}: expected first seq={expected_first}, saw seq={first}"
+            );
+        }
         for pair in seqs.windows(2) {
             if pair[0] == pair[1] {
                 bail!("Peer WAL trace duplicate seq={} for proc_id={proc_id}", pair[0]);
@@ -748,21 +825,32 @@ fn check_envelope_completeness(slice: &[RawEnvelope]) -> Result<()> {
 }
 
 /// Orders envelopes collected from independent guest VMs by per-process FIFO sequence (`proc_id`)
-/// plus strictly physical cross-VM send->receive causality, breaking concurrent ties by
-/// `(ts_ns, seq, arrival)`. Never reorders protocol safety checks (`PeerAppend` vs `AckViaPeer`,
-/// `FenceAndRead` vs `FinishRecovery`, or `DropReplica`), and fails hard on any cycle.
-fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
+/// plus indexed physical cross-VM send->receive causality, breaking concurrent ties by
+/// `(ts_ns, arrival, seq)`. Never reorders protocol safety checks (`PeerAppend` vs `AckViaPeer`,
+/// `FenceAndRead` vs `FinishRecovery`, or `DropReplica`), bounds graph size, and fails hard on
+/// any cycle.
+fn causal_sort_envelopes(
+    slice: Vec<RawEnvelope>,
+    declared_loss_barriers: &[(RawWalId, u64)],
+) -> Result<Vec<RawEnvelope>> {
     let n = slice.len();
     if n <= 1 {
         return Ok(slice);
     }
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg: Vec<usize> = vec![0; n];
-    let mut add_edge = |u: usize, v: usize| {
+    let mut edge_count: usize = 0;
+    let mut add_edge = |u: usize, v: usize| -> Result<()> {
         if u != v {
+            edge_count = edge_count.saturating_add(1);
+            ensure!(
+                edge_count <= MAX_CAUSAL_EDGES,
+                "Peer WAL trace causal graph exceeded {MAX_CAUSAL_EDGES} edges ({n} envelopes)"
+            );
             adj[u].push(v);
             indeg[v] += 1;
         }
+        Ok(())
     };
 
     // 1. Exact per-process FIFO order across reconnects, keyed by `proc_id`.
@@ -775,72 +863,139 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
     for mut idxs in by_proc.into_values() {
         idxs.sort_by_key(|&i| (slice[i].seq, slice[i].arrival));
         for pair in idxs.windows(2) {
-            add_edge(pair[0], pair[1]);
+            add_edge(pair[0], pair[1])?;
         }
     }
 
     // 2. Synchronous driver-stamped CrashHost and post-restart RegisterHost happen after all
-    //    events already delivered before the driver recorded them.
-    for (c_idx, env) in slice.iter().enumerate() {
+    //    events already delivered before the driver recorded them. Connect only the latest prior
+    //    envelope per `proc_id` (and latest prior `proc_id == 0` barrier) so edge count is O(P)
+    //    per barrier while preserving full transitivity via per-process FIFO chains.
+    let mut by_arrival: Vec<usize> = (0..n).collect();
+    by_arrival.sort_by_key(|&i| slice[i].arrival);
+    let mut latest_per_proc: HashMap<u64, usize> = HashMap::new();
+    let mut latest_driver_barrier: Option<usize> = None;
+    for idx in by_arrival {
+        let env = &slice[idx];
         if env.proc_id == 0
             && matches!(
                 env.event.kind,
                 RawPeerWalEventKind::CrashHost { .. } | RawPeerWalEventKind::RegisterHost { .. }
             )
         {
-            for (u_idx, prev) in slice.iter().enumerate() {
-                if prev.arrival < env.arrival {
-                    add_edge(u_idx, c_idx);
-                }
+            if let Some(prev_bar) = latest_driver_barrier {
+                add_edge(prev_bar, idx)?;
             }
+            for &prev_idx in latest_per_proc.values() {
+                add_edge(prev_idx, idx)?;
+            }
+            latest_driver_barrier = Some(idx);
+        } else if env.proc_id > 0 {
+            latest_per_proc.insert(env.proc_id, idx);
         }
     }
 
-    // 3. Strictly physical cross-VM RPC happens-before edges (never ordering protocol safety
+    // 3. Indexed physical cross-VM RPC happens-before edges (never ordering protocol safety
     //    properties such as PeerAppend -> AckViaPeer, FenceAndRead -> FinishRecovery, or
     //    DropReplica).
+    let mut local_commits: HashMap<((u64, u64), u64, u64), Vec<usize>> = HashMap::new();
+    let mut start_attaches: HashMap<((u64, u64), u64, RawWalId), Vec<usize>> = HashMap::new();
+    let mut start_handoffs: HashMap<((u64, u64), u64, RawWalId), Vec<usize>> = HashMap::new();
+    let mut start_drains: HashMap<RawWalId, Vec<usize>> = HashMap::new();
+    let mut takes_by_epoch: HashMap<((u64, u64), u64), Vec<usize>> = HashMap::new();
+    let mut declare_losses: Vec<(usize, RawWalId, u64)> = Vec::new();
+
     for (u, eu) in slice.iter().enumerate() {
-        for (v, ev) in slice.iter().enumerate() {
-            if u == v {
-                continue;
+        let cell = eu.event.cell;
+        match &eu.event.kind {
+            RawPeerWalEventKind::LocalCommit { writer_epoch, seq, .. } => {
+                if let Some(c) = cell {
+                    local_commits.entry((c, *writer_epoch, *seq)).or_default().push(u);
+                }
             }
-            let same_cell = eu.event.cell.is_some() && eu.event.cell == ev.event.cell;
-            let causal = match (&eu.event.kind, &ev.event.kind) {
-                // Writer constructs ReplicaRecord bytes at LocalCommit(seq) before sending Append.
-                (
-                    RawPeerWalEventKind::LocalCommit { writer_epoch: e1, seq: s1, .. },
-                    RawPeerWalEventKind::PeerAppend { writer_epoch: e2, seq: s2, .. },
-                ) => same_cell && e1 == e2 && s1 == s2,
-                // Writer opens stream / starts attach before backup appends for that epoch.
-                (
-                    RawPeerWalEventKind::StartAttach { writer_epoch: e1, target, .. },
-                    RawPeerWalEventKind::PeerAppend { backup_inc, writer_epoch: e2, .. },
-                ) => same_cell && e1 == e2 && target.incarnation == *backup_inc,
-                // Writer starts handoff to new_peer before new_peer appends for that epoch.
-                (
-                    RawPeerWalEventKind::StartHandoff { writer_epoch: e1, new_peer, .. },
-                    RawPeerWalEventKind::PeerAppend { backup_inc, writer_epoch: e2, .. },
-                ) => same_cell && e1 == e2 && new_peer.incarnation == *backup_inc,
-                // Backup enters drain before sending DrainRequested that initiates StartHandoff.
-                (
-                    RawPeerWalEventKind::StartBackupDrain { backup_inc, .. },
-                    RawPeerWalEventKind::StartHandoff { old_peer, .. },
-                ) => old_peer.incarnation == *backup_inc,
-                // Taker mints head_epoch before calling FenceAndRead(new_epoch = head_epoch).
-                (
-                    RawPeerWalEventKind::Take { head_epoch: e1, .. },
-                    RawPeerWalEventKind::FenceAndRead { writer_epoch: e2, .. },
-                ) => same_cell && e1 == e2,
-                // Driver synchronously completed declare-wal-lost before calling forced Take.
-                (
-                    RawPeerWalEventKind::DeclarePeerLoss { .. },
-                    RawPeerWalEventKind::Take { forced_lost: true, .. },
-                ) => eu.arrival < ev.arrival,
-                _ => false,
-            };
-            if causal {
-                add_edge(u, v);
+            RawPeerWalEventKind::StartAttach { writer_epoch, target, .. } => {
+                if let Some(c) = cell {
+                    start_attaches
+                        .entry((c, *writer_epoch, target.incarnation))
+                        .or_default()
+                        .push(u);
+                }
             }
+            RawPeerWalEventKind::StartHandoff { writer_epoch, new_peer, .. } => {
+                if let Some(c) = cell {
+                    start_handoffs
+                        .entry((c, *writer_epoch, new_peer.incarnation))
+                        .or_default()
+                        .push(u);
+                }
+            }
+            RawPeerWalEventKind::StartBackupDrain { backup_inc, .. } => {
+                start_drains.entry(*backup_inc).or_default().push(u);
+            }
+            RawPeerWalEventKind::Take { head_epoch, .. } => {
+                if let Some(c) = cell {
+                    takes_by_epoch.entry((c, *head_epoch)).or_default().push(u);
+                }
+            }
+            RawPeerWalEventKind::DeclarePeerLoss { backup_inc } => {
+                declare_losses.push((u, *backup_inc, eu.arrival));
+            }
+            _ => {}
+        }
+    }
+
+    for (v, ev) in slice.iter().enumerate() {
+        let cell = ev.event.cell;
+        match &ev.event.kind {
+            RawPeerWalEventKind::PeerAppend { backup_inc, writer_epoch, seq, .. } => {
+                if let Some(c) = cell {
+                    if let Some(us) = local_commits.get(&(c, *writer_epoch, *seq)) {
+                        for &u in us {
+                            add_edge(u, v)?;
+                        }
+                    }
+                    if let Some(us) = start_attaches.get(&(c, *writer_epoch, *backup_inc)) {
+                        for &u in us {
+                            add_edge(u, v)?;
+                        }
+                    }
+                    if let Some(us) = start_handoffs.get(&(c, *writer_epoch, *backup_inc)) {
+                        for &u in us {
+                            add_edge(u, v)?;
+                        }
+                    }
+                }
+            }
+            RawPeerWalEventKind::StartHandoff { old_peer, .. } => {
+                if let Some(us) = start_drains.get(&old_peer.incarnation) {
+                    for &u in us {
+                        add_edge(u, v)?;
+                    }
+                }
+            }
+            RawPeerWalEventKind::FenceAndRead { writer_epoch, .. } => {
+                if let Some(c) = cell
+                    && let Some(us) = takes_by_epoch.get(&(c, *writer_epoch))
+                {
+                    for &u in us {
+                        add_edge(u, v)?;
+                    }
+                }
+            }
+            RawPeerWalEventKind::Take { forced_lost: true, .. } => {
+                // Only order a DeclarePeerLoss before a forced Take when the driver explicitly
+                // observed the declare-wal-lost command complete before issuing the forced Take.
+                for &(u, peer_inc, decl_arrival) in &declare_losses {
+                    let driver_sequenced =
+                        declared_loss_barriers.iter().any(|&(bar_inc, bar_arr)| {
+                            bar_inc == peer_inc && decl_arrival <= bar_arr && bar_arr < ev.arrival
+                        });
+                    if driver_sequenced {
+                        add_edge(u, v)?;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -848,7 +1003,7 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
     for (i, &deg) in indeg.iter().enumerate() {
         if deg == 0 {
             let e = &slice[i];
-            heap.push(Reverse(((e.ts_ns, e.seq, e.arrival), i)));
+            heap.push(Reverse(((e.ts_ns, e.arrival, e.seq), i)));
         }
     }
     let mut order = Vec::with_capacity(n);
@@ -860,7 +1015,7 @@ fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Result<Vec<RawEnvelope>> {
             indeg[v] -= 1;
             if indeg[v] == 0 {
                 let e = &slice[v];
-                heap.push(Reverse(((e.ts_ns, e.seq, e.arrival), v)));
+                heap.push(Reverse(((e.ts_ns, e.arrival, e.seq), v)));
             }
         }
     }

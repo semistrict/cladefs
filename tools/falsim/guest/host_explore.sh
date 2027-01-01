@@ -201,7 +201,6 @@ TOML
     echo "$CLADEFSD_PID" > /run/cladefsd/cladefsd.pid
     wait "$CLADEFSD_PID"
     RC=$?
-    echo "$RC" > /tmp/last-cladefsd-rc
     rm -f /run/cladefsd/cladefsd.pid
     set -e
 
@@ -219,8 +218,11 @@ TOML
         echo "CLADEFSD_CONFIG node=${NODE_NAME} line=${LINE}"
         exit 1
     fi
+    WIPED=0
     if [ -f /tmp/intentional-kill ]; then
         rm -f /tmp/intentional-kill
+        printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+        mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
         sleep 0.05
         continue
     fi
@@ -229,10 +231,15 @@ TOML
         if [ "$RC" -eq 0 ]; then
             rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
             mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+            WIPED=1
         fi
+        printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+        mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
         sleep 0.05
         continue
     fi
+    printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+    mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
     if [ "$RC" -ge 128 ]; then
         # Who sent it: the kernel's own word (an OOM kill names its victim and the memory it held).
         KERN=$(busybox dmesg 2>/dev/null | grep -iE "oom|killed process|out of memory" | tail -n 3 | tr '\n' ' ')

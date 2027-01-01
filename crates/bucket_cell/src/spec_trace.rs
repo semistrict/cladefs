@@ -272,15 +272,18 @@ mod falsim {
     fn worker_loop(addr: SocketAddr, shared: Arc<(Mutex<TraceQueue>, Condvar)>) {
         let (lock, cvar) = &*shared;
         let mut stream: Option<TcpStream> = None;
+        // Worker owns one popped in-flight line across retries so a full producer queue can never
+        // evict the line currently being written or cause the worker to drop a different line.
+        let mut in_flight: Option<Vec<u8>> = None;
         loop {
-            let line = {
+            if in_flight.is_none() {
                 let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 while q.pending.is_empty() {
                     q = cvar.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                q.pending.front().cloned()
-            };
-            let Some(bytes) = line else {
+                in_flight = q.pending.pop_front();
+            }
+            let Some(bytes) = in_flight.as_ref() else {
                 continue;
             };
             if stream.is_none() {
@@ -292,10 +295,8 @@ mod falsim {
                 }
             }
             if let Some(s) = stream.as_mut() {
-                if s.write_all(&bytes).is_ok() {
-                    let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    // Front item was just flushed to TCP; remove it (queue may have rotated on cap).
-                    let _ = q.pending.pop_front();
+                if s.write_all(bytes).is_ok() {
+                    in_flight = None;
                 } else {
                     stream = None;
                     std::thread::sleep(Duration::from_millis(10));
@@ -311,6 +312,14 @@ mod falsim {
         let (lock, cvar) = &**WORKER;
         let cli_bytes = {
             let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *HOST_ID != 0 && q.pending.len() >= MAX_PENDING_LINES {
+                // Charge overflow before encoding so the newly enqueued envelope carries the
+                // updated `dropped` count and the collector always observes the loss.
+                let evicted = q.pending.pop_front();
+                if evicted.is_some() {
+                    q.dropped = q.dropped.saturating_add(1);
+                }
+            }
             // Falsim guest virtual clock captured under the queue lock in exact `seq` order.
             let ts_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -335,10 +344,6 @@ mod falsim {
                 // and exit immediately after emitting; flush synchronously so the event is never lost.
                 Some(line)
             } else {
-                if q.pending.len() >= MAX_PENDING_LINES {
-                    q.pending.pop_front();
-                    q.dropped = q.dropped.saturating_add(1);
-                }
                 q.pending.push_back(line);
                 cvar.notify_one();
                 None
