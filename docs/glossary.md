@@ -263,6 +263,7 @@ _Avoid_: store
 
 **Host lease**: A per-process challenger-writes liveness protocol (`hosts/<id>/{ping,pong}`, storage 15 / bucket layout 47) paired with `Record::open_host` on persistent cell heads.
 Each `cladefsd` process polls its `ping` key with conditional GETs (zero steady-state PUTs) and writes `pong` with its open `(cell, epoch)` set only when challenged, allowing online tools such as `cladefsctl sweep-storage` to skip live open cells and reclaim crashed hosts' `open_host` markers after a timeout.
+A sweep names itself in `open_host` while it takes a cell, by an ID nobody answers for, so that a later sweep finishes what a killed one left.
 
 **Block device**: A cell's contents as an array of logical blocks backed by extents (`block_device::BlockDevice`).
 A disk cell can hold an ext4 or a raw image; one made before 2026-12-26 may hold an XFS, which still opens, with a warning.

@@ -1667,6 +1667,12 @@ Persistent cells record the opening extent daemon's boot ID in `Record::open_hos
    Cells whose host timed out (crashed) are reclaimed by bumping their epoch, freezing the crashed epoch (preserving `copy` so a restarted daemon in the same pod can still upload local commits), and clearing `open_host`.
    Closed layout-46 cells and cells with active layout-46 checkpoints convert under a conditional CAS on their snapshotted head ETag (fencing delayed pre-ratchet writes and migrating active checkpoints to new immutable keys).
    While any cell is skipped, blocked, or failed, `sweep-storage` leaves `storage_versions` unchanged (`[14, 15]`) and exits non-zero; once all cells close and zero layout-46 objects remain, it shrinks `storage_versions` to `[15]` and exits `0`.
+   **A sweep that is killed or fails midway** may leave a cell with its take unfinished: until that take is over, forks of the cell fail and `cladefs-gc` leaves it alone.
+   Run the sweep again: the cell's `open_host` names the sweep that stopped, which answers no challenge, so the new run waits `--lease-wait` once and finishes the cell.
+   Two sweeps at once are safe: one may take a cell over from the other, which then reports it skipped.
+   A cell reported as `mid-take, and its head does not say by whom` is never finished by a sweep, because a live browser client's take or a hand-over in progress looks the same.
+   Builds before 2027-01 left such a cell when their sweep was killed.
+   If a cell stays so, open it for writing once, close it, and sweep again.
    `cladefs-gc` skips hosts still named in any cell's `open_host` and reaps unmodified `hosts/<id>/{ping,pong}` objects older than 24 hours once every lease object for that host is stale.
 
 ### Running two builds side by side
