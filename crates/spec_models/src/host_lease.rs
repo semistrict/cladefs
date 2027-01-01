@@ -542,6 +542,8 @@ pub struct ChallengerState {
     pub snap_ver: [u8; MAX_CELLS],
     pub snap_epoch: [u8; MAX_CELLS],
     pub snap_format: [Format; MAX_CELLS],
+    /// Whether the newest state named a checkpoint of the old format, read once the pings were over.
+    pub snap_old_checkpoint: [bool; MAX_CELLS],
     pub disposition: [CellDisposition; MAX_CELLS],
     /// Whether `Child` was already genuinely open on a live unpartitioned host at scan time.
     pub child_was_open_at_scan: bool,
@@ -555,6 +557,7 @@ impl ChallengerState {
         snap_ver: [0; MAX_CELLS],
         snap_epoch: [0; MAX_CELLS],
         snap_format: [Format::Old; MAX_CELLS],
+        snap_old_checkpoint: [true; MAX_CELLS],
         disposition: [CellDisposition::Closed; MAX_CELLS],
         child_was_open_at_scan: false,
         clean: true,
@@ -1328,11 +1331,14 @@ impl Model for HostLeaseModel {
             Action::ChallengerBeginConvert { ch } => {
                 let ci = ch as usize;
                 let mut cs = s.challengers[ci];
-                // The newest state is read once every ping is answered or waited out.
+                // The newest state is read once every ping is answered or waited out, under the head as
+                // it was scanned: one of an earlier epoch is of a cell mid-take, one of a later epoch
+                // of a cell taken since (`Joined::Behind`), and both are skipped.
                 for c in 0..self.num_cells {
+                    cs.snap_old_checkpoint[c] = s.cells[c].old_checkpoint;
                     if self.rules.skip_unfinished_take
                         && cs.disposition[c] != CellDisposition::TimedOut
-                        && s.cells[c].mid_take()
+                        && s.cells[c].frozen_epoch != cs.snap_epoch[c]
                     {
                         cs.disposition[c] = CellDisposition::SkipOpen;
                         if c == 0 && matches!(s.unleased, Unleased::Taking { .. }) {
@@ -1356,15 +1362,15 @@ impl Model for HostLeaseModel {
                 }
                 let disp = s.challengers[ci].disposition[c];
                 let snap_ver = s.challengers[ci].snap_ver[c];
+                // By what it read, never by how the cell is now, which its CAS alone finds out. With
+                // the rule removed, a cell mid-take is one to take.
+                let must_take = s.challengers[ci].snap_format[c] == Format::Old
+                    || s.challengers[ci].snap_old_checkpoint[c]
+                    || (!self.rules.skip_unfinished_take && s.cells[c].mid_take());
                 let should_convert = match disp {
                     CellDisposition::Closed
                     | CellDisposition::ConfirmedClosed
-                    | CellDisposition::TimedOut => {
-                        s.challengers[ci].snap_format[c] == Format::Old
-                            || disp != CellDisposition::Closed
-                            || s.cells[c].old_checkpoint
-                            || s.cells[c].mid_take()
-                    }
+                    | CellDisposition::TimedOut => must_take || disp != CellDisposition::Closed,
                     CellDisposition::SkipOpen
                     | CellDisposition::SkipAncestor
                     | CellDisposition::NeedsCheck(_) => false,
@@ -1414,10 +1420,7 @@ impl Model for HostLeaseModel {
                         // Its head write: a take of the next epoch, which the steps after finish; or,
                         // of a cell already converted that a live host closed, `open_host` cleared in
                         // place.
-                        let needs_freeze = disp == CellDisposition::TimedOut
-                            || s.challengers[ci].snap_format[c] == Format::Old
-                            || s.cells[c].old_checkpoint
-                            || s.cells[c].mid_take();
+                        let needs_freeze = disp == CellDisposition::TimedOut || must_take;
                         let taken = needs_freeze && self.rules.freeze_epoch_on_timeout;
                         let signed_before = s.cells[c].open_host;
                         if disp == CellDisposition::TimedOut {
