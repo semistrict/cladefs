@@ -625,12 +625,13 @@ mod cladefs_kernel_detectors {
         0
     }
 
-    // Hook `do_madvise(mm, start, len_in, behavior)` on exit so `MADV_FREE` and rejected calls
-    // never emit `MADV_DONTNEED` collision triggers.
+    // Hook `do_madvise(mm, start, len_in, behavior)` on exit so `MADV_FREE`, zero-length no-ops,
+    // and rejected calls never emit `MADV_DONTNEED` collision triggers.
     #[fexit(function = "do_madvise")]
     pub fn on_madvise_dontneed(ctx: FExitContext) -> u32 {
+        let len_in = ctx.arg::<u64>(2);
         let behavior = ctx.arg::<i32>(3);
-        if behavior != MADV_DONTNEED && behavior != MADV_DONTNEED_LOCKED {
+        if len_in == 0 || (behavior != MADV_DONTNEED && behavior != MADV_DONTNEED_LOCKED) {
             return 0;
         }
         let Ok(ret) = fexit_retval::<i32>(&ctx) else {
