@@ -789,7 +789,7 @@ fn orchestrate_handles_crash_lost_ordered_tail_and_fenced_final_verify() {
                 &a.addr,
                 &b.addr,
                 "--suite",
-                "concurrent_control",
+                "ordered_mode",
                 "--workers",
                 "3",
                 "--budget-ms",
@@ -868,4 +868,44 @@ fn orchestrate_handles_crash_lost_ordered_tail_and_fenced_final_verify() {
         }
         assert!(saw_controlled, "controlled cell-0 must be present in model output");
     }
+}
+
+#[test]
+fn orchestrate_flags_lost_peer_wal_tail_as_data_loss() {
+    let cluster = Arc::new(MockCluster {
+        next_cell: AtomicU64::new(CONTROLLED_CELL_ID),
+        drop_ordered_tail_on_sync: true,
+        inject_final_fence: false,
+        saw_force_reopen_verify: AtomicBool::new(false),
+        saw_final_reattach_and_verify: AtomicBool::new(false),
+        saw_controlled_tail_sync: AtomicU64::new(0),
+        cells: Mutex::new(HashMap::new()),
+    });
+    let a = MockAgentServer::start(0, Arc::clone(&cluster));
+    let b = MockAgentServer::start(1, Arc::clone(&cluster));
+    let model_dir = tempfile::tempdir().unwrap();
+    let model_path = model_dir.path().join("model.json");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cladefs-chaos-client"))
+        .args([
+            "orchestrate",
+            &a.addr,
+            &b.addr,
+            "--suite",
+            "concurrent_control",
+            "--workers",
+            "3",
+            "--budget-ms",
+            "650",
+            "--model-out",
+            model_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("DATA_LOSS"),
+        "Peer WAL suite must flag dropped WAL-acked commits as DATA_LOSS, got status={:?} stderr={stderr}",
+        output.status
+    );
 }

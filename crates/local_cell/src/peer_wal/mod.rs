@@ -1274,16 +1274,18 @@ impl PeerWalStore {
             .is_some_and(|a| a.writer_epoch == writer_epoch && a.self_drain_holder == Some(holder))
     }
 
-    /// Records a failed orphan self-drain attempt for `(cell, writer_epoch)` and schedules the
-    /// next retry with bounded exponential backoff (`50ms..=500ms` while draining, `2s..=30s`
-    /// while serving).
-    pub fn note_orphan_drain_failed(&self, cell: CellId, writer_epoch: u64) {
+    /// Schedules the next orphan self-drain check for `(cell, writer_epoch)` with bounded
+    /// exponential backoff (`50ms..=500ms` while draining, `2s..=30s` while serving), whether
+    /// because an attempt failed or because another writer currently holds `<C>head`. Reads
+    /// `is_draining()` under `self.cells` so a concurrent `start_drain()` reset is never
+    /// overwritten with serving-mode delays.
+    pub fn defer_orphan_drain(&self, cell: CellId, writer_epoch: u64) {
+        let mut cells = self.lock_cells();
         let (first, max) = if self.is_draining() {
             (Duration::from_millis(50), Duration::from_millis(500))
         } else {
             (Duration::from_secs(2), Duration::from_secs(30))
         };
-        let mut cells = self.lock_cells();
         if let Some(active) = cells.get_mut(&cell).and_then(|e| e.active.as_mut())
             && active.writer_epoch == writer_epoch
         {

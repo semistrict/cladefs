@@ -2596,11 +2596,12 @@ async fn do_pressure_reclaim_burst(
     if cur.deleted || cur.cladefs_id != Some((tenant, cell)) {
         return;
     }
+    let min_durable = cur.min_durable_commits();
     let vreq = json!({
         "op": "VerifyExtents",
         "tenant": tenant,
         "cell": cell,
-        "expected_min_commits": cur.min_durable_commits(),
+        "expected_min_commits": min_durable,
         "expected_min_size": cur.expected_min_size,
         "strict_min": false,
         "max_extents": 32,
@@ -2609,6 +2610,38 @@ async fn do_pressure_reclaim_burst(
     if let Some(resp) = clients.call(ctx, cur.owner_host_idx, &vreq, Duration::from_secs(4)).await
         && resp.get("ok").and_then(Value::as_bool) == Some(true)
     {
+        let got_commits = req_u64(&resp, "commits", 0);
+        let got_cap = req_u64(&resp, "capacity", 0);
+        let m = ctx.model.lock().await;
+        let now = &m.cells[slot_idx];
+        if now.cladefs_id == Some((tenant, cell)) && !now.deleted && now.owner_gen == cur.owner_gen
+        {
+            if got_commits < min_durable {
+                drop(m);
+                ctx.record_fatal(
+                    "data_loss",
+                    format!(
+                        "DATA_LOSS pressure-reclaim commit regression on {} ({tenant}/{cell}): got {got_commits} < expected_min {min_durable}",
+                        cur.logical_id
+                    ),
+                )
+                .await;
+                return;
+            }
+            if got_cap < cur.expected_min_size {
+                drop(m);
+                ctx.record_fatal(
+                    "size_regression",
+                    format!(
+                        "DATA_LOSS pressure-reclaim size regression on {} ({tenant}/{cell}): got {got_cap} < expected_min {}",
+                        cur.logical_id, cur.expected_min_size
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+        drop(m);
         ctx.probes.inc_verifies();
         bucket_cell::buggify::falsim_device::probe("pressure_reclaim_verify_ok");
     }

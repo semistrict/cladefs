@@ -959,7 +959,7 @@ async fn drain_one_orphan(
         Ok(b) => b,
         Err(err) => {
             log::warn!("cladefsd: peer WAL orphan drainer resolving bucket for {cell}: {err}");
-            store.note_orphan_drain_failed(cell, writer_epoch);
+            store.defer_orphan_drain(cell, writer_epoch);
             return;
         }
     };
@@ -967,7 +967,7 @@ async fn drain_one_orphan(
         Ok(read) => read,
         Err(err) => {
             log::warn!("cladefsd: peer WAL orphan drainer reading head for {cell}: {err}");
-            store.note_orphan_drain_failed(cell, writer_epoch);
+            store.defer_orphan_drain(cell, writer_epoch);
             return;
         }
     };
@@ -980,7 +980,7 @@ async fn drain_one_orphan(
         }
         Err(err) => {
             log::warn!("cladefsd: peer WAL orphan drainer decoding head for {cell}: {err}");
-            store.note_orphan_drain_failed(cell, writer_epoch);
+            store.defer_orphan_drain(cell, writer_epoch);
             return;
         }
     };
@@ -997,8 +997,9 @@ async fn drain_one_orphan(
         && store.is_self_drain_holder(cell, writer_epoch, head.holder);
     if head.epoch != self_peer.epoch && !retry_self_drain {
         // A replacement writer or a hand-over took `<C>head` already, preserving
-        // `wal_peer` until it finishes recovering/uploading the tail. Never fence it, and keep our
-        // local replica intact until `<C>head.wal_peer` is cleared.
+        // `wal_peer` until it finishes recovering/uploading the tail. Never fence it, keep our
+        // local replica intact until `<C>head.wal_peer` is cleared, and back off polling `<C>head`.
+        store.defer_orphan_drain(cell, writer_epoch);
         return;
     }
     if retry_self_drain {
@@ -1065,7 +1066,7 @@ async fn drain_one_orphan(
         }
     }
     if !succeeded {
-        store.note_orphan_drain_failed(cell, writer_epoch);
+        store.defer_orphan_drain(cell, writer_epoch);
     }
     // Best-effort removal of ephemeral orphan-drain scratch dir; wiped again on next boot.
     let _ = host_fs::aio::remove_dir_all(&scratch).await;

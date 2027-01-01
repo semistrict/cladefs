@@ -303,6 +303,15 @@ impl DiskCellModel {
     fn min_durable(&self) -> u64 {
         if self.fsync_wal { self.min_uploaded.max(self.min_wal_durable) } else { self.min_uploaded }
     }
+
+    fn record_wal_take(&mut self, new_owner: usize, new_token: u64, old_owner: usize) {
+        self.owner = new_owner;
+        self.token = new_token;
+        self.fsync_wal = true;
+        if !self.stale_hosts.contains(&old_owner) {
+            self.stale_hosts.push(old_owner);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -690,11 +699,7 @@ fn op_take_and_fence(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
     let cmd = format!("cladefsctl --timeout 2 take --fsync wal 8388608 {cid} {new_token}");
     match agent_exec(&st.hosts[new_host], 1500, &cmd) {
         AgentReply::Ok(0, _) => {
-            st.disk_cells[idx].owner = new_host;
-            st.disk_cells[idx].token = new_token;
-            if !st.disk_cells[idx].stale_hosts.contains(&old_host) {
-                st.disk_cells[idx].stale_hosts.push(old_host);
-            }
+            st.disk_cells[idx].record_wal_take(new_host, new_token, old_host);
             st.takeovers += 1;
             bucket_cell::buggify::falsim_device::probe("op_take_ok");
             st.note(format!("take {cid} h{old_host}->h{new_host} tok={new_token}"));
@@ -742,7 +747,7 @@ fn op_version_and_fork(st: &mut OracleState, rng: &mut ChaosRng, prefer_ephemera
     let idx = rng.range(st.disk_cells.len());
     let host = st.disk_cells[idx].owner;
     let cid = st.disk_cells[idx].id.clone();
-    let snap_min = st.disk_cells[idx].min_uploaded;
+    let snap_min = st.disk_cells[idx].min_durable();
     let ver_id = if !st.disk_cells[idx].versions.is_empty() && rng.chance(40) {
         let vi = rng.range(st.disk_cells[idx].versions.len());
         st.disk_cells[idx].versions[vi].clone()
@@ -1265,14 +1270,11 @@ fn op_concurrent_race(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
             let r_take = t2.join().unwrap_or(AgentReply::Unreachable);
             bucket_cell::buggify::falsim_device::probe("op_race_write_vs_take");
 
+            let was_wal = st.disk_cells[idx].fsync_wal;
             let mut take_ok = false;
             if let AgentReply::Ok(0, _) = &r_take {
                 take_ok = true;
-                st.disk_cells[idx].owner = peer;
-                st.disk_cells[idx].token = new_tok;
-                if !st.disk_cells[idx].stale_hosts.contains(&owner) {
-                    st.disk_cells[idx].stale_hosts.push(owner);
-                }
+                st.disk_cells[idx].record_wal_take(peer, new_tok, owner);
                 st.takeovers += 1;
                 st.note(format!("race_take_won {cid} h{owner}->h{peer} tok={new_tok}"));
             }
@@ -1283,6 +1285,10 @@ fn op_concurrent_race(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
                 let (any_c, up_c) = parse_commit_acks(out);
                 if let Some(c) = any_c {
                     st.disk_cells[idx].max_acked = st.disk_cells[idx].max_acked.max(c);
+                    if was_wal {
+                        st.disk_cells[idx].min_wal_durable =
+                            st.disk_cells[idx].min_wal_durable.max(c);
+                    }
                 }
                 if let Some(c) = up_c {
                     st.disk_cells[idx].min_uploaded = st.disk_cells[idx].min_uploaded.max(c);

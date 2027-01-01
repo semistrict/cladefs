@@ -407,9 +407,9 @@ fn audit_cluster(hosts: &[Ipv4Addr], model: Option<&Value>, wal_drain: bool) -> 
     // 3 s default for `ordered_mode` and single-host suites (still far below `cladefsd`'s 60 s
     // default drain bound on any real drain wedge).
     let check_drain_ms =
-        if wal_drain { 10_000 } else { cluster_audit_lib::DEFAULT_CLUSTER_DRAIN_MS };
+        if wal_drain { 10_000 } else { cluster_audit::DEFAULT_CLUSTER_DRAIN_MS };
     let opts = ClusterAuditOptions {
-        bucket: env_or("CHAOS_AUDIT_BUCKET", cluster_audit_lib::DEFAULT_BUCKET),
+        bucket: env_or("CHAOS_AUDIT_BUCKET", cluster_audit::DEFAULT_BUCKET),
         hosts: hosts.iter().map(|h| format!("{h}:9100")).collect(),
         check_drain_ms,
         ..ClusterAuditOptions::default()
