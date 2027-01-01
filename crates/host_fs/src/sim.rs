@@ -1524,6 +1524,7 @@ impl File {
         assert_may_block("File::set_len");
         record_op_at(OpKind::MutMeta, &self.at);
         self.with(|fs| {
+            read_only(&self.at)?;
             let adds = len > fs.data(self.inode)?.len() as u64;
             faulted(
                 format_args!("setting inode {}'s length to {len}", self.inode),

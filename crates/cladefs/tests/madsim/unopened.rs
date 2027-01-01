@@ -241,6 +241,24 @@ impl Scene {
         }
     }
 
+    /// Has the source make its new cells on `disk` of its two.
+    async fn makes_on(&self, disk: usize) {
+        let placed = async move {
+            use DiskPlacementMode::{DiskPlacementDrain, DiskPlacementReadWrite};
+            let mut client = connect(SOURCE).await;
+            for (at, placement) in [(disk, DiskPlacementReadWrite), (1 - disk, DiskPlacementDrain)]
+            {
+                let governed = SetDiskGovernanceRequest {
+                    id: format!("disk-{at}"),
+                    placement: Some(placement as i32),
+                    ..SetDiskGovernanceRequest::default()
+                };
+                client.set_disk_governance(governed).await.unwrap();
+            }
+        };
+        self.manager.spawn(placed).await.unwrap();
+    }
+
     /// Waits until `host` uploaded every commit of `cell` it holds.
     async fn uploaded(&self, host: u8, cell: &Written) {
         let bound = Bound::new(UPLOADED_WITHIN);
@@ -859,20 +877,7 @@ async fn a_read_only_disk_keeps_no_other_from_serving() {
     let (mut cells, mut guests) = (Vec::new(), Vec::new());
     for disk in [1 - broken, broken] {
         scene.gate.set(Odds::NONE);
-        let placed = async move {
-            use DiskPlacementMode::{DiskPlacementDrain, DiskPlacementReadWrite};
-            let mut client = connect(SOURCE).await;
-            for (at, placement) in [(disk, DiskPlacementReadWrite), (1 - disk, DiskPlacementDrain)]
-            {
-                let governed = SetDiskGovernanceRequest {
-                    id: format!("disk-{at}"),
-                    placement: Some(placement as i32),
-                    ..SetDiskGovernanceRequest::default()
-                };
-                client.set_disk_governance(governed).await.unwrap();
-            }
-        };
-        scene.manager.spawn(placed).await.unwrap();
+        scene.makes_on(disk).await;
         let (on_it, its): (Vec<_>, Vec<_>) =
             scene.writing(FsyncLevel::Ordered, 2).await.into_iter().unzip();
         cells.push(on_it);
@@ -934,6 +939,40 @@ async fn a_read_only_disk_keeps_no_other_from_serving() {
     for cell in there.iter().chain(&elsewhere) {
         scene.has(SOURCE, cell).await;
     }
+}
+
+/// A cell leaves a host whose disk with it is read-only, and comes back to the host's other disk. The
+/// first repaired, the host has two directories of the cell, neither marked by a hand-over: it opens
+/// the one that came back, though it lists the other first.
+#[madsim::test]
+async fn a_disk_come_back_hides_no_cell_that_came_back_first() {
+    let kept = Kept { extra_rw_disks: 1, ..Kept::peer_wal(2) };
+    let scene = Scene::of(2, kept, world()).await;
+    scene.makes_on(0).await;
+    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
+    scene.gate.set(Odds::NONE);
+    scene.uploaded(SOURCE, &cell).await;
+    guest.close();
+    let node = scene.node(SOURCE).id();
+    let disk = scene.roots[0].join("disk0");
+    kill_down(node).await;
+    host_fs::faults::make_read_only(node, &disk);
+    node_local::start(node);
+    scene.serves(SOURCE).await;
+
+    scene.found_by(2, &cell).await;
+    let cell = scene.written_on_by(2, cell).await;
+    let opening = cell.clone();
+    let guest = scene.node(2).spawn(async move { opened(&opening).await }).await.unwrap();
+    let plan = scene.quiesced_at(2, MADE + 90, &cell, guest).await;
+    scene.moves(plan, 2, SOURCE).await;
+    scene.has(SOURCE, &cell).await;
+
+    host_fs::faults::revive_disk(node, &disk);
+    restart_host(node).await;
+    scene.serves(SOURCE).await;
+    scene.has(SOURCE, &cell).await;
+    scene.drained(SOURCE, DRAIN).await.unwrap_or_else(|left| panic!("{left}"));
 }
 
 /// A cell moved as soon as it was made: its source took it and never wrote to it, so that its head

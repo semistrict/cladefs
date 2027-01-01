@@ -16,7 +16,7 @@
 
 pub use cladefs_config::{DiskHeadroom, DiskPlacement, DiskPolicy};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -364,6 +364,8 @@ pub struct HostDisk {
 pub(crate) struct Disks {
     disks: Arc<Mutex<Vec<Weak<HostDisk>>>>,
     woken: Arc<(Mutex<bool>, Condvar)>,
+    /// The policies of disks not registered yet, by their roots ([`HostDisk::expect_on`]).
+    expected: Arc<Mutex<Vec<(PathBuf, DiskPolicy)>>>,
 }
 
 impl Disks {
@@ -371,6 +373,7 @@ impl Disks {
         Self {
             disks: Arc::new(Mutex::new(Vec::new())),
             woken: Arc::new((Mutex::new(false), Condvar::new())),
+            expected: Arc::default(),
         }
     }
 }
@@ -386,13 +389,28 @@ impl HostDisk {
         Self::of_disks_async(&host.disks, path).await
     }
 
+    /// Has the disk at `root`, which can't be registered yet, be under `policy` from when it is, by
+    /// whatever path below `root`: one that was offline as its daemon booted, and is back.
+    pub fn expect_on(host: &crate::Host, root: &Path, policy: DiskPolicy) {
+        host.disks.expected.lock().unwrap().push((root.to_owned(), policy));
+    }
+
     fn find_live_disk(disks: &Disks, dev: u64) -> Option<Arc<Self>> {
         let mut live = disks.disks.lock().unwrap();
         live.retain(|disk| disk.strong_count() > 0);
         live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
     }
 
-    fn insert_or_get_disk(disks: &Disks, dev: u64, dir: host_fs::aio::File) -> Arc<Self> {
+    fn insert_or_get_disk(
+        disks: &Disks,
+        dev: u64,
+        path: &Path,
+        dir: host_fs::aio::File,
+    ) -> Arc<Self> {
+        let expected = {
+            let expected = disks.expected.lock().unwrap();
+            expected.iter().find(|(root, _)| path.starts_with(root)).map(|(_, of)| of.clone())
+        };
         let mut live = disks.disks.lock().unwrap();
         live.retain(|disk| disk.strong_count() > 0);
         if let Some(disk) =
@@ -401,6 +419,10 @@ impl HostDisk {
             return disk;
         }
         let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
+        // Before anyone else has it.
+        if let Some(policy) = expected {
+            disk.set_policy(policy);
+        }
         live.push(Arc::downgrade(&disk));
         disk
     }
@@ -419,7 +441,7 @@ impl HostDisk {
         // sync host_fs: synchronous disk descriptor open for `of_disks`; async callers use
         // `of_disks_async`.
         let dir = host_fs::aio::File::from_inner(host_fs::File::open(path)?);
-        Ok(Self::insert_or_get_disk(disks, dev, dir))
+        Ok(Self::insert_or_get_disk(disks, dev, path, dir))
     }
 
     /// Async counterpart to [`Self::of_disks`] using per-syscall `host_fs::aio`.
@@ -432,7 +454,7 @@ impl HostDisk {
         // Open outside `disks.disks` so a stalled filesystem registration never blocks
         // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
         let dir = host_fs::aio::File::open(path).await?;
-        Ok(Self::insert_or_get_disk(disks, dev, dir))
+        Ok(Self::insert_or_get_disk(disks, dev, path, dir))
     }
 
     /// The disk of the filesystem `path` is on for the process's default host outside `madsim`.
@@ -904,5 +926,26 @@ mod tests {
         assert!(woken(), "refused for the cache alone");
         disk.cache.set(4 << 20);
         assert!(disk.admit_backup(4 << 10), "once the cache gave way");
+    }
+
+    /// A disk that was offline as its daemon booted is under its own policy once its part cache's
+    /// shard has it registered, not none. In simulation a host's disks are all one device.
+    #[test]
+    fn a_disk_registered_late_is_under_the_policy_expected_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("disk/part-cache");
+        std::fs::create_dir_all(&shard).unwrap();
+        for (root, its) in [(dir.path().join("disk"), true), (dir.path().join("dis"), false)] {
+            let host = crate::Host::new();
+            let policy = DiskPolicy {
+                cache_cap: Some(1 << 20),
+                placement: DiskPlacement::ReadOnly,
+                ..DiskPolicy::default()
+            };
+            HostDisk::expect_on(&host, &root, policy);
+            let disk = HostDisk::of_on(&host, &shard).unwrap();
+            assert_eq!(disk.cache_cap(), its.then_some(1 << 20), "{}", root.display());
+            assert_eq!(disk.placement() == DiskPlacement::ReadOnly, its, "{}", root.display());
+        }
     }
 }

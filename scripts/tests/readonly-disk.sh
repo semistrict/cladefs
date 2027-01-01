@@ -13,15 +13,26 @@
 #   fs-error      an error ext4 finds itself (trigger_fs_error), mounted errors=remount-ro
 #   no-peer-wal   as remount, disk 1's peer-wal/ removed first
 #   part-cache    as remount, with [disk].part_cache
+#   alias         as remount, disk 1 configured a second time by a symlink: the daemon refuses that
 #
-# Usage, as root: readonly-disk.sh CLADEFSD CLADEFSCTL [CASE...]. Exits 1 if any case fails.
+# Usage, as root: readonly-disk.sh CLADEFSD CLADEFSCTL [CASE...], each case once at most. Exits 1 if
+# any case fails.
 set -euo pipefail
 
 (( EUID == 0 )) || { echo "$0: loop devices and mounts need root" >&2; exit 2; }
 (( $# >= 2 )) || { echo "usage: $0 CLADEFSD CLADEFSCTL [CASE...]" >&2; exit 2; }
 cladefsd=$(realpath "$1") cladefsctl=$(realpath "$2")
 shift 2
-(( $# )) || set -- writable remount fs-error no-peer-wal part-cache
+cases=" writable remount fs-error no-peer-wal part-cache alias "
+# shellcheck disable=SC2086 # Its words are the cases.
+(( $# )) || set -- $cases
+# Before any is a directory's name, or has anything mounted there.
+seen=" "
+for case in "$@"; do
+    [[ $case =~ ^[a-z-]+$ && $cases == *" $case "* ]] || { echo "$0: no case $case" >&2; exit 2; }
+    [[ $seen != *" $case "* ]] || { echo "$0: $case twice" >&2; exit 2; }
+    seen+="$case "
+done
 export CLADEFS_MASTER_KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 unset CLADEFS_CONFIG CLADEFSD_TOKEN
 top=$(mktemp -d /tmp/readonly-disk.XXXXXX)
@@ -123,7 +134,7 @@ TOML
 
     case $case in
         writable) ;;
-        remount | part-cache) mount -o remount,ro "$dir/disk1" ;;
+        remount | part-cache | alias) mount -o remount,ro "$dir/disk1" ;;
         no-peer-wal)
             rm -r "$dir/disk1/peer-wal"
             mount -o remount,ro "$dir/disk1"
@@ -133,8 +144,11 @@ TOML
             device=$(basename "$(findmnt -n -o SOURCE "$dir/disk1")")
             echo 1 > "/sys/fs/ext4/$device/trigger_fs_error"
             ;;
-        *) echo "  no such case"; return 2 ;;
     esac
+    if [[ $case == alias ]]; then
+        ln -s disk1 "$dir/alias"
+        printf '[[disks]]\nid = "alias"\npath = "%s"\n' "$dir/alias" >> "$dir/cladefs.toml"
+    fi
     echo "  disk1 is mounted $(findmnt -n -o OPTIONS "$dir/disk1")"
     local said
     if said=$(touch "$dir/disk1/probe" 2>&1); then
@@ -146,7 +160,16 @@ TOML
     fi
 
     local failed=0
-    if start "$dir/second.log"; then
+    if [[ $case == alias ]]; then
+        if start "$dir/second.log"; then
+            echo "  FAILED: cladefsd serves with one disk configured twice"
+            failed=1
+        elif ! grep -q 'the directory of disk disk1' "$dir/second.log"; then
+            echo "  FAILED: cladefsd doesn't say that one disk is configured twice:"
+            tail -n 5 "$dir/second.log" | sed 's/^/    /'
+            failed=1
+        fi
+    elif start "$dir/second.log"; then
         echo "  cladefsd serves; its disks:"
         grep -E '\.(id|state) ' "$dir/disks" | sed 's/^/    /'
         if said=$(ctl version "$cell0" 2>&1); then

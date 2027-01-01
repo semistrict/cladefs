@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) const CELLS_SUBDIR: &str = "cells";
 /// Subdirectory inside each managed disk root holding that disk's part-cache shard.
 pub(crate) const PART_CACHE_SUBDIR: &str = "part-cache";
+/// The file made in a managed disk's root, and removed, as its daemon boots ([`takes_writes`]).
+const PROBE: &str = ".cladefsd-probe";
 
 /// One managed local disk inside [`DiskPool`].
 #[derive(Debug)]
@@ -209,6 +211,18 @@ async fn own(root: &std::path::Path) -> Result<host_fs::aio::Flock, String> {
     })
 }
 
+/// Makes a file on the disk at `root`, locked, and removes it: one that takes no writes, a file
+/// system its kernel made read-only, fails that, whatever its mount's options say, where making the
+/// directories it has already doesn't. A full one takes writes, once it has room.
+async fn takes_writes(root: &Path) -> std::io::Result<()> {
+    let probe = root.join(PROBE);
+    match host_fs::aio::File::create(&probe).await {
+        Ok(_) => host_fs::aio::remove_file(&probe).await,
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// A configured multi-disk JBOD entry that failed at boot with `EIO`, or takes no writes (`EROFS`,
 /// as ext4 leaves a disk whose journal it aborted), retained offline for the lifetime of this daemon
 /// process, the others serving (board 15027, review 424 #2633, review 427 #2663-#2666):
@@ -296,6 +310,8 @@ impl DiskPool {
                         format!("disk {id} ({}): the directory of disk {other}", root.display()),
                     ));
                 }
+                // Whatever becomes of it from here on, offline too.
+                roots.insert(root.clone(), id.clone());
                 let owned = own(&root).await.map_err(|err| {
                     let eio = err.contains("Input/output error") || err.contains("os error 5");
                     (eio, format!("disk {id} ({}): {err}", root.display()))
@@ -324,9 +340,11 @@ impl DiskPool {
                 host_fs::aio::create_dir_all(&cells_dir).await.map_err(|err| {
                     (is_disks(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
                 })?;
-                local_cell::peer_wal::wipe(&root).await.map_err(|err| {
-                    let why = format!("disk {id} ({}): wiping its peer-wal: {err}", root.display());
-                    (is_disks(&err), why)
+                takes_writes(&root).await.map_err(|err| {
+                    (
+                        is_disks(&err),
+                        format!("disk {id} ({}): writing to it: {err}", root.display()),
+                    )
                 })?;
                 if enable_part_cache {
                     host_fs::aio::create_dir_all(&part_cache_dir).await.map_err(|err| {
@@ -342,7 +360,6 @@ impl DiskPool {
             .await;
             match opened {
                 Ok((id, cells_dir, part_cache_dir, host_disk, policy, owned, root)) => {
-                    roots.insert(root.clone(), id.clone());
                     if let Some(dev) = host_disk.dev() {
                         let count = dev_counts.entry(dev).or_insert(0);
                         *count += 1;
@@ -362,6 +379,8 @@ impl DiskPool {
                          and the daemon restarted"
                     );
                     part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
+                    // Its part cache's shard is used again once it is back, as it was configured.
+                    HostDisk::expect_on(host.bucket(), &entry.path, policy.clone());
                     degraded.push(DegradedDisk { id, policy });
                     last_eio = Some(msg);
                 }
@@ -731,8 +750,9 @@ impl DiskPool {
         Ok(match found {
             Found::Cell(path) => Some(path),
             Found::AskHead => {
-                let offered = |copy: &CellCopy| copy.state == CopyState::Offered;
-                self.copies(cell).into_iter().find(offered).map(|copy| copy.path)
+                let copies = self.copies(cell);
+                let of = |state| copies.iter().find(|copy| copy.state == state);
+                of(CopyState::Offered).or(of(CopyState::Cell)).map(|copy| copy.path.clone())
             }
             Found::Nowhere => None,
         })
@@ -745,6 +765,9 @@ impl DiskPool {
         self.told(cell)?;
         let mut ask = false;
         let (copies, whole) = self.look(cell);
+        // Two that nothing marks: one was on a disk that was offline while the cell left this host
+        // and came back to another disk. Its head says which is the cell.
+        let unmarked = copies.iter().filter(|copy| copy.state == CopyState::Cell).count();
         for CellCopy { path, state } in copies {
             if state == CopyState::Left || !there(&path).await? {
                 continue;
@@ -752,7 +775,7 @@ impl DiskPool {
             // Its making may have begun since: it is reserved from before it has a directory.
             self.told(cell)?;
             match state {
-                CopyState::Cell => return Ok(Found::Cell(path)),
+                CopyState::Cell if unmarked == 1 => return Ok(Found::Cell(path)),
                 _ => ask = true,
             }
         }
@@ -1174,6 +1197,22 @@ mod tests {
         pool.forget(cell, &path);
         let found = pool.find_with(cell, async |_: &Path| Ok(false)).await;
         assert_eq!(found, Ok(Found::Nowhere));
+    }
+
+    /// A pool refused for one of its disks, which another daemon has, removes nothing from those
+    /// before it: that disk may be anywhere below one of them.
+    #[tokio::test]
+    async fn a_pool_refused_removes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("disk");
+        let inner = outer.join("peer-wal").join("other");
+        let kept = inner.join(CELLS_SUBDIR).join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let _other = own(&inner).await.unwrap();
+        let refused = DiskPool::from_roots(&local_cell::Host::new(), &[outer, inner]).await;
+        let why = refused.err().expect("another daemon's disk taken");
+        assert!(why.contains("another extent daemon owns it"), "{why}");
+        assert!(kept.exists());
     }
 }
 
