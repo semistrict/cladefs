@@ -393,10 +393,16 @@ impl ExecCtx {
         idx: usize,
         host: u8,
     ) -> Result<(), Option<tonic::Status>> {
+        let boots = self.cluster.state.boots(host);
         let cell = &mut self.model.cells[idx];
         cell.copy_in_doubt(host);
         let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
-        self.ask(cli.drop_cell(dropping)).await?;
+        if let Err(err) = self.ask(cli.drop_cell(dropping)).await {
+            if err.is_none() && self.cluster.state.boots(host) == boots {
+                self.model.cells[idx].drop_unanswered(host);
+            }
+            return Err(err);
+        }
         self.model.cells[idx].copy_gone(host);
         Ok(())
     }
@@ -411,7 +417,7 @@ impl ExecCtx {
     }
 
     /// The bucket's objects as they are, whatever its faults.
-    async fn bucket_beneath_faults(&self) -> Arc<ObjectBucket> {
+    pub(super) async fn bucket_beneath_faults(&self) -> Arc<ObjectBucket> {
         let ObjectsCopy { bucket, writing } = self.cluster.copy_objects();
         writing.await;
         bucket
@@ -594,7 +600,9 @@ impl ExecCtx {
         let (in_trouble, is_out) = (self.disk_in_trouble(host), self.disk_is_out(host));
         let Some(c) = self.model.cells.iter_mut().find(|c| c.cell == cell_id) else { return };
         c.closing_refused = in_trouble;
-        if is_out && !c.ordered_pending.is_empty() {
+        let closed_with_disk_out = is_out && !c.ordered_pending.is_empty();
+        c.guest_released(host);
+        if closed_with_disk_out {
             self.observer().milestone("closed_with_its_disk_out");
         }
     }
@@ -1170,6 +1178,7 @@ impl ExecCtx {
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
+            let boots = self.cluster.state.boots(h);
             match self.ask(cli.drop_cell(DropCellRequest { tenant, cell: cell_id })).await {
                 Ok(_) => {
                     let c = &mut self.model.cells[idx];
@@ -1178,7 +1187,11 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Err(refused) => {
-                    self.model.cells[idx].maybe_dropped();
+                    if refused.is_none() && self.cluster.state.boots(h) == boots {
+                        self.model.cells[idx].drop_unanswered(h);
+                    } else {
+                        self.model.cells[idx].maybe_dropped();
+                    }
                     not_done(refused)
                 }
             }
@@ -2246,16 +2259,16 @@ impl ExecCtx {
                 .await;
             match run_res {
                 Ok((g, Ok(()))) => {
-                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     let c = &mut self.model.cells[idx];
                     c.free_acknowledged(ext, commit);
                     c.commit_acknowledged(commit);
+                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     Outcome::Committed { uploaded: commit == SimCommit::Uploaded, wal: is_wal }
                 }
                 Ok((g, Err((at_commit, errno)))) => {
-                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     self.model.cells[idx].free_interrupted(ext);
                     self.model.cells[idx].uncommitted = true;
+                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
                 // Its host died, the free told or not.

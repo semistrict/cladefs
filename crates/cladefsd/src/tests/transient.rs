@@ -1473,6 +1473,92 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     bucket.proxy.set_mode(Mode::Serve);
 }
 
+/// Regression for ci-7889c9b1 (`zonal_gcs_buckets_keep_what_was_told` seed 20261231211251): when
+/// object storage stalls while a host has a `Staged` or `Offered` handover directory (`Found::AskHead`)
+/// and a `DropCell` caller times out and disconnects, `copies::settle` must cancel promptly at
+/// `caller::until_gone` instead of staying stuck in `calls_work` and waking up later to drop a live
+/// copy once the bucket recovers.
+#[test]
+fn abandoned_drop_cell_on_stalled_bucket_cancels_and_preserves_cell() {
+    use crate::control::proto::{
+        CellKind, CreateCellRequest, DropCellRequest, StatCellRequest, SyncCellRequest,
+    };
+    use crate::disks::CopyState;
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    runtime
+        .block_on(client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }))
+        .unwrap();
+    let cell_id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    let pool = daemon.disk_pool().expect("managed disk pool");
+    let copies = pool.copies(cell_id);
+    assert_eq!(copies.len(), 1, "created cell must have one managed directory");
+    let cell_path = copies[0].path.clone();
+    // Mark the directory `Staged` so `DiskPool::find` returns `Found::AskHead` and `DropCell`
+    // queries `<C>head` via `copies::settle`.
+    pool.set(cell_id, &cell_path, CopyState::Staged);
+
+    bucket.proxy.set_mode(Mode::Stall);
+
+    for round in 0..3 {
+        let before_requests = bucket.proxy.counts().requests;
+        let mut rpc_client = client.clone();
+        let req = DropCellRequest { tenant: created.tenant, cell: created.cell };
+        let call = runtime.spawn(async move { rpc_client.drop_cell(req).await });
+        eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+            daemon.calls_work.count() == 1 && bucket.proxy.counts().requests > before_requests
+        });
+        assert_eq!(
+            daemon.calls_work.count(),
+            1,
+            "round {round}: DropCell must be active on the server before client disconnect"
+        );
+        assert!(
+            bucket.proxy.counts().requests > before_requests,
+            "round {round}: DropCell must reach the stalled copies::settle head GET"
+        );
+        call.abort();
+        let join_err = runtime.block_on(call).expect_err("aborted client RPC must not succeed");
+        assert!(join_err.is_cancelled(), "round {round}: client RPC must end cancelled");
+        eventually(Duration::from_secs(5), Poll::Sleep(20), || daemon.calls_work.count() == 0);
+        assert_eq!(
+            daemon.calls_work.count(),
+            0,
+            "round {round}: abandoned DropCell must cancel and release calls_work"
+        );
+    }
+
+    // Restore `CopyState::Cell` and unstall the bucket: `calls_work == 0` already ensures every
+    // abandoned `DropCell` exited, and `StatCell` + `SyncCell` verify the live cell and its
+    // metadata remained intact before a fresh `DropCell` and `drain_daemon`.
+    pool.set(cell_id, &cell_path, CopyState::Cell);
+    bucket.proxy.set_mode(Mode::Serve);
+    let stat = runtime
+        .block_on(client.stat_cell(StatCellRequest { tenant: created.tenant, cell: created.cell }))
+        .expect("preserved cell must still stat cleanly after abandoned DropCell")
+        .into_inner();
+    assert_eq!(stat.capacity, 4 << 20);
+    runtime
+        .block_on(client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }))
+        .expect("preserved cell must still sync cleanly after abandoned DropCell");
+    runtime
+        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .unwrap();
+
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
+    assert_eq!(drained, Ok(()), "drain must not wedge on abandoned DropCell calls");
+}
+
 /// Board 17395: a drain fails when an uploader stops for a failure of the host's own, commits it
 /// acknowledged not uploaded: a host whose disk goes with it (an instance's NVMe) is ended once
 /// its daemon exits cleanly, and those commits with it. One cell alone is open, its commits in the

@@ -42,9 +42,12 @@ fn failed(doing: &str, cell: CellId, err: bucket_cell::Error) -> Errno {
 
 /// Reads the cell's taking record (one GET, no state-epoch listing): `settle` and `swept` inspect
 /// only taking-record ownership/swaps/deletion/origin, so avoiding `states::newest` keeps drain
-/// sweeps fast even after many empty handover epochs.
+/// sweeps fast even after many empty handover epochs. Cancels promptly on control-RPC caller
+/// disconnect (`caller::until_gone`) while remaining uncancellable in background sweeps.
 async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Errno> {
-    let head = bucket_cell::head::get_record(bucket, cell).await;
+    let head = cladefs_core::caller::until_gone(bucket_cell::head::get_record(bucket, cell))
+        .await
+        .ok_or(Errno::ECONNABORTED)?;
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 
@@ -310,9 +313,12 @@ async fn swept(
     let dead = match winner(&said, head) {
         Some(host) => {
             let origin = head.and_then(Head::origin);
-            bucket_cell::lifecycle::incarnation_decommissioned(&*bucket, host, cell, origin)
-                .await
-                .map_err(|err| failed("looking for the tombstone of the host of", cell, err))?
+            cladefs_core::caller::until_gone(bucket_cell::lifecycle::incarnation_decommissioned(
+                &*bucket, host, cell, origin,
+            ))
+            .await
+            .ok_or(Errno::ECONNABORTED)?
+            .map_err(|err| failed("looking for the tombstone of the host of", cell, err))?
         }
         None => false,
     };
@@ -450,7 +456,7 @@ pub(crate) async fn given_by(copy: &CellCopy, plan: &[u8; 32]) -> Result<bool, E
 /// Removes the directories that were `cell`'s here, and are kept until told otherwise, for `DropCell`:
 /// whether any was. Waits for whoever has one, unlike [`sweep`].
 pub(crate) async fn remove_left(d: &Arc<Daemon>, cell: CellId) -> Result<bool, Errno> {
-    let _taking = crate::migration::target::taking(d, cell).await;
+    let _taking = crate::migration::target::taking_cancelable(d, cell).await?;
     sweep(d, cell).await?;
     let pool = pool(d)?;
     let mut removed = false;

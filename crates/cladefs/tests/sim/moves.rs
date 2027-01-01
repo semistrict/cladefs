@@ -655,13 +655,23 @@ impl ExecCtx {
         for m in &self.moves {
             let kept = |at: u8, losses: u64| at == host && self.disk_losses(host) == losses;
             let c = &self.model.cells[m.cell];
-            let whole = !c.contested && !c.disk_lost && !c.on_left_copy && c.crash.is_none();
+            let whole = !c.contested
+                && !c.disk_lost
+                && !c.on_left_copy
+                && c.crash.is_none()
+                && !c.late_drops.contains(&m.src);
             if kept(m.src, m.src_losses) && c.owner == host && whole {
                 its.push((m.cell, c.token));
             }
             // One taken there lacks what its source alone had, and that host can't answer for it.
+            // A destination with an unanswered `DropCell` in flight may also have lost the local
+            // copy before draining, so it cannot vouch for the source's pending commits.
             let up_since = self.cluster.state.boots(host) == m.dst_boots;
-            if kept(m.dst, m.dst_losses) && up_since && !m.was_taken() {
+            if kept(m.dst, m.dst_losses)
+                && up_since
+                && !m.was_taken()
+                && !c.late_drops.contains(&m.dst)
+            {
                 its.push((m.cell, m.target_token()));
             }
         }
@@ -1144,9 +1154,14 @@ impl ExecCtx {
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
         let c = &self.model.cells[idx];
-        if !c.is_ephemeral() && !c.contested && self.drop_copy(&mut dst_cli, idx, dst).await.is_ok()
-        {
-            self.observer().milestone("stale_copy_dropped");
+        if !c.is_ephemeral() && !c.contested {
+            match self.drop_copy(&mut dst_cli, idx, dst).await {
+                Ok(()) => self.observer().milestone("stale_copy_dropped"),
+                // Unanswered: `DropCell` names no plan and must not be raced with a hand-over onto
+                // `dst` (`docs/operating.md`).
+                Err(None) => return Outcome::GaveUp,
+                Err(Some(_)) => {}
+            }
         }
 
         if matches!(
@@ -1237,10 +1252,64 @@ impl ExecCtx {
             }
             Err(None) => Err(Outcome::GaveUp),
         };
-        if action == HandoverAction::StartAndAbort && started.is_ok() {
-            // Finished before its target has it, the source would lose the one copy of the cell.
+        if action == HandoverAction::StartAndAbort
+            && let Ok(started_resp) = &started
+        {
+            // Finished before its target has it, the source would lose the one copy of the cell —
+            // unless a concurrent take or deletion already moved or ended the cell in the bucket
+            // (`FinishCellHandover` removes any offered copy that `head` no longer names).
+            let [offer] = started_resp.offers.as_slice() else {
+                panic!(
+                    "start_cell_handover for one cell returned offers {:?}",
+                    started_resp.offers
+                );
+            };
+            let given = offer.copy;
+            let mut copies = self.dirs_of(src, idx);
+            copies.retain(|dir| cladefs_core::copies::at(dir) == given);
             match self.ask_to_finish(idx, src, &plan).await {
-                Some(Ok(())) => panic!("finished, never received: {:?}", self.model.cells[idx]),
+                Some(Ok(())) => {
+                    let bucket = self.bucket_beneath_faults().await;
+                    let head = bucket_cell::head::get(&*bucket, self.cell_of(idx))
+                        .await
+                        .expect("a bucket of no faults reads")
+                        .filter(|head| !head.deleted());
+                    let c = &self.model.cells[idx];
+                    let taken_or_deleted = match &head {
+                        None => c.maybe_deleted,
+                        Some(head) if !c.is_ephemeral() => {
+                            c.contested
+                                && head.token != c.token
+                                && c.takes_asked.contains(&head.token)
+                                && head.copy != Some(given)
+                        }
+                        Some(_) => false,
+                    };
+                    assert!(
+                        taken_or_deleted,
+                        "finished, never received (given={given}, head={head:?}): {c:?}"
+                    );
+                    let node = self.cluster.host_node(src);
+                    let cell_id = self.cell_of(idx);
+                    for copy in &copies {
+                        assert!(
+                            !host_fs::may_outlive_a_crash(node, copy),
+                            "host {src} says that {}, which cell {cell_id} left, is gone",
+                            copy.display()
+                        );
+                    }
+                    assert!(
+                        !self
+                            .dirs_of(src, idx)
+                            .iter()
+                            .any(|dir| cladefs_core::copies::at(dir) == given),
+                        "host {src} finished plan for cell {cell_id} while offered copy \
+                         {given} remains"
+                    );
+                    if self.dirs_of(src, idx).is_empty() {
+                        self.model.cells[idx].copy_gone(src);
+                    }
+                }
                 Some(Err(Refused(Some(Errno::EBUSY), _))) => {
                     self.observer().milestone("handover_finished_too_soon");
                 }

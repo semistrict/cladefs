@@ -333,6 +333,10 @@ pub struct CellModel<Incarnation> {
     /// By host, the fewest versions that a making asked of it which gave no answer keeps, if any
     /// drops the rest: it may be made yet, after others told made since, until its daemon ends.
     pub late_keeps: BTreeMap<u8, usize>,
+    /// Hosts where a `DropCell` asked of this cell gave no answer: it names no plan or token, so it
+    /// may still drop a copy on that host (including one moved or taken there since) until that
+    /// host's daemon ends (`docs/operating.md`).
+    pub late_drops: BTreeSet<u8>,
     /// True if forked from another cell's version.
     pub forked: bool,
     /// Number of host moves (`TakeCell` / `HandoverCell`).
@@ -412,6 +416,7 @@ impl<Incarnation> CellModel<Incarnation> {
             unseen_versions: 0,
             unseen_keeps: BTreeSet::new(),
             late_keeps: BTreeMap::new(),
+            late_drops: BTreeSet::new(),
             forked: false,
             moves: 0,
             stale_tokens: Vec::new(),
@@ -513,6 +518,12 @@ impl<Incarnation> CellModel<Incarnation> {
     /// Whether what this cell's WAL alone holds may be dropped, as asked, at any moment.
     fn wal_may_be_dropped(&self) -> bool {
         self.is_wal() && self.wal.forced_take_in_flight
+    }
+
+    /// Whether an unanswered `DropCell` on the current owner may still drop its local copy at any
+    /// moment (`docs/operating.md`).
+    fn copy_may_be_dropped(&self) -> bool {
+        self.late_drops.contains(&self.owner)
     }
 
     /// The write of `extent` was acknowledged by a commit of `commit`.
@@ -707,6 +718,9 @@ impl<Incarnation> CellModel<Incarnation> {
         self.contested = false;
         self.disk_lost = false;
         self.closing_refused = false;
+        if self.copy_may_be_dropped() {
+            self.maybe_dropped();
+        }
     }
 
     /// Whether its owner has it for sure, by the token the model has: no other host may, nor may
@@ -729,6 +743,26 @@ impl<Incarnation> CellModel<Incarnation> {
         self.contested = true;
         self.copy_in_doubt(self.owner);
         self.files_left();
+    }
+
+    /// A `DropCell` asked of `host` gave no answer: it names no plan or token, so it may still
+    /// remove a copy of this cell on `host` (even one taken or handed over there later) until
+    /// `host`'s daemon ends (`docs/operating.md`). While a guest holds the cell open on `host`,
+    /// `hold_for_removal` excludes `DropCell` until [`Self::guest_released`].
+    pub fn drop_unanswered(&mut self, host: u8) {
+        self.late_drops.insert(host);
+        self.copy_in_doubt(host);
+        if host == self.owner && !self.guest_open {
+            self.maybe_dropped();
+        }
+    }
+
+    /// The last guest holding this cell on `host` released it: if an unanswered `DropCell` is still
+    /// in flight on `host`, it can now acquire `hold_for_removal` and drop the local copy.
+    pub fn guest_released(&mut self, host: u8) {
+        if host == self.owner && self.copy_may_be_dropped() {
+            self.maybe_dropped();
+        }
     }
 
     /// The cell's files are gone from its host, as with the host's disk.
@@ -853,6 +887,9 @@ impl<Incarnation> CellModel<Incarnation> {
         (self.crash, self.closing_refused, self.contested) = (None, false, false);
         self.opened_by_owner = false;
         self.crashed_since(since);
+        if self.copy_may_be_dropped() {
+            self.maybe_dropped();
+        }
     }
 
     /// It was taken on `host`, at `token`, from under its hand-over there, whose source's files stay
@@ -863,6 +900,9 @@ impl<Incarnation> CellModel<Incarnation> {
         self.taken(host, token, false);
         (self.moving, self.crash) = (None, None);
         self.crashed_since(since);
+        if self.copy_may_be_dropped() {
+            self.maybe_dropped();
+        }
     }
 
     /// Its owner, which has it since a moment ago, crashed as `since` says, if it did.
@@ -1242,6 +1282,7 @@ impl<Incarnation> ClusterModel<Incarnation> {
             }
             // What its daemon was asked ended with it.
             cell.late_keeps.remove(&host);
+            cell.late_drops.remove(&host);
             if lose_disk {
                 cell.copy_gone(host);
             }

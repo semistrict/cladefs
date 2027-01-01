@@ -381,7 +381,7 @@ pub(crate) async fn start(
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     // Held by the abort too, while it looks for the cell's offer.
-    let _taking = target::taking(d, p.cell).await;
+    let _taking = target::taking_cancelable(d, p.cell).await.map_err(errno)?;
     let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
     offer(d, &b, &p, &path).await
 }
@@ -396,7 +396,9 @@ async fn offer(
 ) -> Result<(Digest32, Offer), Status> {
     let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
     refuse_half_promoted(path).await?;
-    let mut current = held(b, p.cell).await?;
+    let mut current = cladefs_core::caller::until_gone(held(b, p.cell))
+        .await
+        .ok_or_else(|| errno(Errno::ECONNABORTED))??;
     let mut offer = Offer::of(&current.head).map_err(|_| stale())?;
     if offer.copy != copy_at(path) || !p.at_source(&current.head) {
         return Err(stale());
@@ -490,7 +492,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         return Err(saying(Errno::ESTALE, "the plan moves its cell from another host".to_owned()));
     }
     // Under the lock that an offer and a move of the cell hold to their end.
-    let _taking = target::taking(d, p.cell).await;
+    let _taking = target::taking_cancelable(d, p.cell).await.map_err(errno)?;
     let pool = pool(d)?;
     pool.list_rest().await;
     if bucket_cell::buggify!(0.25) {
@@ -498,7 +500,11 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
     }
     copies::sweep(d, p.cell).await.map_err(errno)?;
     // After the sweep: a directory that the head names no more, it never names again.
-    let head = head::get(&*b, p.cell).await.map_err(failed)?.filter(|head| !head.deleted());
+    let head = cladefs_core::caller::until_gone(head::get(&*b, p.cell))
+        .await
+        .ok_or_else(|| errno(Errno::ECONNABORTED))?
+        .map_err(failed)?
+        .filter(|head| !head.deleted());
     let (copies, whole) = pool.look(p.cell);
     let named =
         |copy: &CellCopy| head.as_ref().is_some_and(|head| head.copy == Some(copy_at(&copy.path)));
@@ -547,9 +553,9 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     // Under the lock that an offer and a move of the cell hold to their end.
-    pre_copy::cancel_plan(d, &p).await;
+    pre_copy::cancel_plan(d, &p).await.map_err(errno)?;
     let kept = {
-        let _taking = target::taking(d, p.cell).await;
+        let _taking = target::taking_cancelable(d, p.cell).await.map_err(errno)?;
         match take_back(d, p.cell, &p.id).await? {
             TakenBack::Kept => Ok(()),
             // Never offered here, or moved, or its marker went since: its head alone knows.
@@ -559,7 +565,10 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
                 if bucket_cell::buggify!(0.25) {
                     bucket_cell::buggify::hold(ABORT_HOLD).await;
                 }
-                let head = head::get(&*b, p.cell).await.map_err(failed)?;
+                let head = cladefs_core::caller::until_gone(head::get(&*b, p.cell))
+                    .await
+                    .ok_or_else(|| errno(Errno::ECONNABORTED))?
+                    .map_err(failed)?;
                 match head.filter(|head| !head.deleted()) {
                     None => Err(saying(
                         Errno::ENOENT,

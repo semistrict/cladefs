@@ -90,12 +90,18 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let h = held(&b, p.cell).await?.head;
+    let h = cladefs_core::caller::until_gone(held(&b, p.cell))
+        .await
+        .ok_or_else(|| errno(Errno::ECONNABORTED))??
+        .head;
     if !p.at_source(&h) {
         return Err(stale());
     }
     let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
     refuse_half_promoted(&path).await?;
+    if cladefs_core::caller::is_gone() {
+        return Err(errno(Errno::ECONNABORTED));
+    }
     let grant = Grant {
         key: p.live,
         mode: p.mode,
@@ -159,19 +165,20 @@ async fn forget(d: &Daemon, cell: CellId, key: Key) {
 
 // Cancel before quiescence without touching the source head or fencing its uploader.
 pub(crate) async fn cancel(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
-    cancel_plan(d, &Plan::decode(req.as_ref())?).await;
+    cancel_plan(d, &Plan::decode(req.as_ref())?).await.map_err(errno)?;
     Ok(())
 }
 
-pub(super) async fn cancel_plan(d: &Arc<Daemon>, p: &Plan) {
+pub(super) async fn cancel_plan(d: &Arc<Daemon>, p: &Plan) -> Result<(), Errno> {
     revoke(d, p).await;
     let stop = d.migrations.pre_copy.pulls.lock().unwrap().get(&p.live).cloned();
     if let Some(stop) = stop {
         stop.send_replace(());
-        stop.closed().await;
+        cladefs_core::caller::until_gone(stop.closed()).await.ok_or(Errno::ECONNABORTED)?;
     }
-    let _taking = target::taking(d, p.cell).await;
+    let _taking = target::taking_cancelable(d, p.cell).await?;
     forget(d, p.cell, p.live).await;
+    Ok(())
 }
 
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
