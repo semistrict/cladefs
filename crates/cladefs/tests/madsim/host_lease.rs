@@ -684,6 +684,7 @@ impl SweptWorld {
             }
         };
         tokio::select! {
+            biased;
             ended = sweeping => panic!("the sweep ended, its state held: {ended:?}"),
             () = taken => {}
         }
