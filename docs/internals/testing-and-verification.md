@@ -42,8 +42,8 @@ Every tool below runs through Bazel (never raw `cargo`):
   Inside a workspace the SDK uses the built-in bridge.
   On a workstation it uses the signed-in CLI with `HOTBED_PROJECT` defaulting to `cladefs`.
   Use `EXPLORE_SHARDS` for multiple Hotbed workers and `EXPLORE_JOBS` for concurrent branches per worker.
-  Use `FALSIM_BACKEND=local` on a KVM machine for the checksum-verified v0.9.0 runtime, or set `FALSIM_BIN`, `FALSIM_KERNEL` and `FALSIM_INITRD` together.
-  The Rust framework builds from `vendor/falsim` until its checkpoint, prepared-node, and directory-mount APIs ship.
+  Use `FALSIM_BACKEND=local` on a KVM machine to fetch the checksum-verified prebuilt runtime for the pinned `vendor/falsim` commit, or set `FALSIM_BIN`, `FALSIM_KERNEL` and `FALSIM_INITRD` together.
+  The Rust framework crates (`falsim-sdk`, `falsim-trace`, `falsim-test`) build directly from the `vendor/falsim` submodule so both repositories can evolve together.
   List cases with `bazel run --config=musl-x86_64 //tools/falsim:exploration -- --list` (or run `bazel-bin/tools/falsim/exploration --list` after the first build).
   To rerun one test directly, set `HOTBED_PROJECT=cladefs FALSIM_BACKEND=hotbed FALSIM_ROOTFS=target/falsim-artifacts/cladefs-rootfs-os-x86_64.snapshot FALSIM_RUNTIME_DIR=target/falsim-artifacts/runtime-falsim-sancov-x86_64` and run `bazel-bin/tools/falsim/exploration --exact mixed --nocapture`.
   Use `runtime-falsim-sancov-x86_64-vm` for `vm_*` tests.

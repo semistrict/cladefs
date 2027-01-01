@@ -134,7 +134,8 @@ done
 
 if [[ "$FALSIM_BACKEND" == local ]]; then
     if [[ -z "${FALSIM_BIN:-}" ]]; then
-        fetch=(python3 tools/falsim/prebuilt.py --rev "${FALSIM_REV:-v0.9.0}"
+        rev="${FALSIM_REV:-$(git -C "$REPO_ROOT/vendor/falsim" rev-parse HEAD)}"
+        fetch=(python3 tools/falsim/prebuilt.py --rev "$rev"
             --cache-dir "$FALSIM_CACHE_DIR" --git-url "$FALSIM_GIT_URL")
         if [[ -n "${FALSIM_RELEASE_BASE_URL:-}" ]]; then
             fetch+=(--release-base-url "$FALSIM_RELEASE_BASE_URL")

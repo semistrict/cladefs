@@ -93,24 +93,26 @@ run_checked() {
     esac
 }
 
-# Hand a disk cell over from $1 (src IP) to $2 (dst IP) via CellMove; retries across transient
-# nemesis partitions/pauses, aborting cleanly if start succeeded on src and receive failed.
+# Hand a persistent disk cell over from $1 (src IP) to $2 (dst IP) via CellMove; retries across
+# transient nemesis partitions/pauses, aborting cleanly if start succeeded on src and receive failed.
 handover_cell() {
     _src="$1"
     _dst="$2"
     _cell="$3"
+    _src_tok="$4"
+    _dst_tok="$5"
     _src_peer="${_src}:7000"
     _try=0
     while [ "$_try" -lt 6 ]; do
         _try=$((_try + 1))
         check_panics || return 1
-        _dst_inc=$(run_checked "$_dst" 5000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move incarnation /run/cladefsd/control.sock" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
-        [ -n "$_dst_inc" ] || { sleep 0.25; continue; }
-        _plan=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move plan /run/cladefsd/control.sock $_cell $_dst_inc $_src_peer" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
+        _plan=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move plan-persistent /run/cladefsd/control.sock $_cell $_src_peer $_src_tok $_dst_tok" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
         [ -n "$_plan" ] || { sleep 0.25; continue; }
         # Best-effort pre-copy (may be interrupted by nemesis; start+receive still transfers).
         agent_exec "$_dst" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move pre-copy /run/cladefsd/control.sock $_plan" >/dev/null 2>&1 || true
-        _offered=$(run_checked "$_src" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move start /run/cladefsd/control.sock $_plan" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
+        _quiesced=$(run_checked "$_src" 8000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move quiesce /run/cladefsd/control.sock $_plan" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
+        [ -n "$_quiesced" ] || { sleep 0.25; continue; }
+        _offered=$(run_checked "$_src" 10000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move start /run/cladefsd/control.sock $_quiesced" | awk 'NF{print $1; exit}') || { sleep 0.25; continue; }
         [ -n "$_offered" ] || { sleep 0.25; continue; }
         if run_checked "$_dst" 15000 "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move receive /run/cladefsd/control.sock $_offered" >/dev/null; then
             # Best-effort finish on source; once receive succeeded, target owns the cell.
@@ -176,6 +178,7 @@ SEED=$(cladefs-vm-crash draw-seed | awk 'NF{print $1; exit}')
 
 OWNER="10.0.0.2"
 OTHER="10.0.0.3"
+TOKEN=1
 DURABLE=0
 MAY_LOSE=0
 
@@ -198,7 +201,10 @@ while [ "$_r" -le "$VM_ROUNDS" ]; do
     DURABLE=$(printf '%s\n' "$_line" | sed -n 's/.*durable=\([0-9][0-9]*\).*/\1/p')
     MAY_LOSE=$(printf '%s\n' "$_line" | sed -n 's/.*disk_failed=\([0-9][0-9]*\).*/\1/p')
 
-    if handover_cell "$OWNER" "$OTHER" "$CELL"; then
+    _next_token=$((TOKEN + 1))
+    if handover_cell "$OWNER" "$OTHER" "$CELL" "$TOKEN" "$_next_token"; then
+        touch /tmp/handover-received
+        TOKEN="$_next_token"
         _old_owner="$OWNER"
         OWNER="$OTHER"
         OTHER="$_old_owner"

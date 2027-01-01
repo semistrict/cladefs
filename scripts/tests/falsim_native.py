@@ -42,7 +42,7 @@ class NativeTest(unittest.TestCase):
                       "online_sweep_final_done", "online_sweep_post_verified", "host_lease_pong_sent",
                       "sweep_online_done", "peer_set_peers", "k8s_host_added", "k8s_cell_migrated",
                       "k8s_ephemeral_migrated", "k8s_host_removed", "k8s_host_drained",
-                      "k8s_host_decommissioned",
+                      "k8s_host_decommissioned", "vm_handover_verified",
                       "uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,
@@ -90,7 +90,7 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(len(bridge.explore_calls), len(cases))
             tool.write_bytes(b"two")
             for case, missing in [("uffd_commit_vq", "uffd_vq_commits"),
-                                  ("vm_handover", "vm_crash_steps_checked")]:
+                                  ("vm_handover", "vm_handover_verified")]:
                 probes.remove(missing)
                 report["outcomes"] = [{"max_probes": {
                     f"__falsim_test/falsim-test/exploration::{case}/completed": 1}}]

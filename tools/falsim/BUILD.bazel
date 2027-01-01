@@ -18,6 +18,18 @@ _LINUX_X86_64 = [
 ]
 
 rust_library(
+    name = "falsim_sdk",
+    srcs = ["//vendor:falsim_sdk_srcs"],
+    crate_root = "//vendor:falsim/sdk/rust/src/lib.rs",
+    edition = "2021",
+    tags = ["manual"],
+    target_compatible_with = _LINUX_X86_64,
+    deps = [
+        "@falsim_crates//:serde_json",
+    ],
+)
+
+rust_library(
     name = "falsim_trace",
     srcs = ["//vendor:falsim_trace_srcs"],
     crate_root = "//vendor:falsim/crates/falsim-trace/src/lib.rs",
@@ -41,7 +53,10 @@ rust_library(
     proc_macro_deps = all_crate_deps(package_name = "", proc_macro = True),
     tags = ["manual"],
     target_compatible_with = _LINUX_X86_64,
-    deps = [":falsim_trace"] + all_crate_deps(package_name = "", normal = True),
+    deps = [
+        ":falsim_sdk",
+        ":falsim_trace",
+    ] + all_crate_deps(package_name = "", normal = True),
 )
 
 cladefs_rust_test(
