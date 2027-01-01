@@ -1189,6 +1189,7 @@ mod linux_main {
         }
         let force_reopen = req_bool(req, "force_reopen", false);
         let race_duplicate = req_bool(req, "race_duplicate", false);
+        let keep_open = req_bool(req, "keep_open", true);
         let key = (tenant, cell);
 
         if force_reopen {
@@ -1206,7 +1207,12 @@ mod linux_main {
                 Ok(Ok(c)) => {
                     let cap = c.capacity();
                     let eph = c.is_ephemeral();
-                    state.open_cells.lock().await.insert(key, Arc::new(c));
+                    if keep_open {
+                        state.open_cells.lock().await.insert(key, Arc::new(c));
+                    } else {
+                        // A panic in its drop was printed by the hook; closed either way.
+                        let _ = tokio::task::spawn_blocking(move || drop(c)).await;
+                    }
                     json!({ "ok": true, "tenant": tenant, "cell": cell, "capacity": cap, "ephemeral": eph })
                 }
                 Ok(Err(err)) => classify_cladefs_error("OpenCell(race)", &err),
@@ -1214,14 +1220,22 @@ mod linux_main {
             };
         }
 
-        match state.get_or_open_cell(tenant, cell, true).await {
-            Ok(c) => json!({
-                "ok": true,
-                "tenant": c.tenant(),
-                "cell": c.cell(),
-                "capacity": c.capacity(),
-                "ephemeral": c.is_ephemeral(),
-            }),
+        match state.get_or_open_cell(tenant, cell, keep_open).await {
+            Ok(c) => {
+                let resp = json!({
+                    "ok": true,
+                    "tenant": c.tenant(),
+                    "cell": c.cell(),
+                    "capacity": c.capacity(),
+                    "ephemeral": c.is_ephemeral(),
+                });
+                if !keep_open {
+                    drop(c);
+                    // Temporary open requested: release any cached handle for this cell.
+                    let _ = state.close_cell_now(key).await;
+                }
+                resp
+            }
             Err(v) => v,
         }
     }
@@ -1399,8 +1413,8 @@ mod linux_main {
             target_tenant,
             persistent: Some(!ephemeral),
             warm,
-            token: None,
-            capacity: None,
+            token: if ephemeral { None } else { req_opt_u64(req, "token") },
+            capacity: if ephemeral { None } else { req_opt_u64(req, "capacity") },
             fsync: if req_str(req, "fsync").is_some() { parse_fsync_level(req) } else { 0 },
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.fork_cell(grpc_req)).await {
@@ -1695,6 +1709,8 @@ mod linux_main {
         };
         if !keep_open {
             drop(client);
+            // Temporary handle requested: ensure no cached entry survives this call.
+            let _ = state.close_cell_now(key).await;
         }
         reply
     }
@@ -1749,6 +1765,11 @@ mod linux_main {
                 Ok(Ok(())) => {}
                 Ok(Err(errno)) => {
                     state.evict_if_lost(key, &client).await;
+                    if !keep_open {
+                        drop(client);
+                        // Temporary handle requested: ensure no cached entry survives this call.
+                        let _ = state.close_cell_now(key).await;
+                    }
                     let mut reply = classify_errno("ModelWriteCommit.write", errno);
                     reply["told"] = json!(told);
                     reply["asked"] = json!(asked);
@@ -1759,6 +1780,11 @@ mod linux_main {
                 // Timed out: answered as a transient failure, preserving partial progress.
                 Err(_) => {
                     state.evict_if_lost(key, &client).await;
+                    if !keep_open {
+                        drop(client);
+                        // Temporary handle requested: ensure no cached entry survives this call.
+                        let _ = state.close_cell_now(key).await;
+                    }
                     return json!({
                         "ok": false,
                         "fatal": false,
@@ -1782,6 +1808,11 @@ mod linux_main {
                 }
                 Ok(Err(errno)) => {
                     state.evict_if_lost(key, &client).await;
+                    if !keep_open {
+                        drop(client);
+                        // Temporary handle requested: ensure no cached entry survives this call.
+                        let _ = state.close_cell_now(key).await;
+                    }
                     let mut reply = classify_errno("ModelWriteCommit.commit", errno);
                     reply["told"] = json!(told);
                     reply["asked"] = json!(asked);
@@ -1792,6 +1823,11 @@ mod linux_main {
                 // Timed out: commit outcome is ambiguous; return asked so model marks unsure.
                 Err(_) => {
                     state.evict_if_lost(key, &client).await;
+                    if !keep_open {
+                        drop(client);
+                        // Temporary handle requested: ensure no cached entry survives this call.
+                        let _ = state.close_cell_now(key).await;
+                    }
                     return json!({
                         "ok": false,
                         "fatal": false,
@@ -1807,6 +1843,8 @@ mod linux_main {
         }
         if !keep_open {
             drop(client);
+            // Temporary handle requested: ensure no cached entry survives this call.
+            let _ = state.close_cell_now(key).await;
         }
         json!({ "ok": true, "told": told, "asked": asked })
     }
@@ -1833,6 +1871,11 @@ mod linux_main {
             Ok(Ok(())) => {}
             Ok(Err(errno)) => {
                 state.evict_if_lost(key, &client).await;
+                if !keep_open {
+                    drop(client);
+                    // Temporary handle requested: ensure no cached entry survives this call.
+                    let _ = state.close_cell_now(key).await;
+                }
                 let mut reply = classify_errno("ModelFreeCommit.free", errno);
                 reply["at_commit"] = json!(false);
                 reply["raw_errno"] = json!(errno.raw());
@@ -1841,6 +1884,11 @@ mod linux_main {
             // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.evict_if_lost(key, &client).await;
+                if !keep_open {
+                    drop(client);
+                    // Temporary handle requested: ensure no cached entry survives this call.
+                    let _ = state.close_cell_now(key).await;
+                }
                 return json!({
                     "ok": false,
                     "fatal": false,
@@ -1879,6 +1927,8 @@ mod linux_main {
             };
         if !keep_open {
             drop(client);
+            // Temporary handle requested: ensure no cached entry survives this call.
+            let _ = state.close_cell_now(key).await;
         }
         reply
     }
@@ -1947,6 +1997,14 @@ mod linux_main {
                 }
                 Ok(Err(errno)) => {
                     state.evict_if_lost(key, &client).await;
+                    if is_fatal_errno(errno) {
+                        if !keep_open {
+                            drop(client);
+                            // Temporary handle requested: ensure no cached entry survives this call.
+                            let _ = state.close_cell_now(key).await;
+                        }
+                        return classify_errno("ModelReadExtents.read", errno);
+                    }
                     results.push(json!({
                         "cell": ext_cell,
                         "seq": ext_seq,
@@ -1970,6 +2028,8 @@ mod linux_main {
         }
         if !keep_open {
             drop(client);
+            // Temporary handle requested: ensure no cached entry survives this call.
+            let _ = state.close_cell_now(key).await;
         }
         json!({ "ok": true, "results": results })
     }
