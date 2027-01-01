@@ -2415,9 +2415,11 @@ fn drain_uploads_staged_copy_when_late_move_wins_before_fence() {
     );
 }
 
-/// Regression test for review `rev_rbwE6rrpJb4G0rDz` finding #4:
-/// a corrupt `OFFERED` marker missing `swaps` must fail closed with `Errno::EIO` and leave
-/// `OFFERED` intact rather than clearing it without fencing `<C>head`.
+/// Regression test for review `rev_rbwE6rrpJb4G0rDz` finding #4 and `rev_N1WUS_L8SZnuc5HN`
+/// finding #1:
+/// a corrupt `OFFERED` marker missing `swaps` or ahead of `head.swaps` must fail closed with
+/// `Errno::EIO` and leave `OFFERED` intact in both `copies::sweep` and direct `copies::reclaim`
+/// rather than clearing it without fencing `<C>head`.
 #[test]
 fn sweep_rejects_offered_marker_without_swaps() {
     use crate::control::proto::{CellKind, CreateCellRequest};
@@ -2438,6 +2440,10 @@ fn sweep_rejects_offered_marker_without_swaps() {
         .into_inner();
     let cell = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
     let path = daemon.cell_path(cell).expect("created cell must be in the disk pool");
+    let head = runtime.block_on(async {
+        let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+        bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
+    });
 
     let corrupt = HandOver { plan: [0x77; 32], swaps: None, target: 0, digest: [0x88; 32] };
     let pool = daemon.disk_pool().expect("disk pool");
@@ -2447,5 +2453,32 @@ fn sweep_rejects_offered_marker_without_swaps() {
     let res = daemon.block_on(crate::copies::sweep(daemon, cell));
     assert_eq!(res, Err(Errno::EIO), "corrupt OFFERED marker missing swaps must fail with EIO");
     assert!(path.join(OFFERED).exists(), "corrupt OFFERED marker must not be removed unfenced");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
+
+    // Also verify a marker with `swaps` ahead of `head.swaps` is rejected by both `sweep` and
+    // direct `reclaim` (`take_back`), never clearing `OFFERED` unfenced.
+    let ahead = HandOver {
+        plan: [0x77; 32],
+        swaps: Some(head.swaps.saturating_add(1)),
+        target: 0,
+        digest: [0x88; 32],
+    };
+    ahead.write_on(daemon.host.local(), &path, OFFERED).unwrap();
+
+    let sweep_ahead = daemon.block_on(crate::copies::sweep(daemon, cell));
+    assert_eq!(
+        sweep_ahead,
+        Err(Errno::EIO),
+        "OFFERED marker with swaps ahead of head must fail sweep with EIO"
+    );
+    assert!(path.join(OFFERED).exists(), "ahead OFFERED marker must remain after sweep");
+
+    let reclaim_ahead = daemon.block_on(crate::copies::reclaim(daemon, &path));
+    assert_eq!(
+        reclaim_ahead,
+        Err(Errno::EIO),
+        "OFFERED marker with swaps ahead of head must fail direct reclaim with EIO"
+    );
+    assert!(path.join(OFFERED).exists(), "ahead OFFERED marker must remain after reclaim");
     assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
 }

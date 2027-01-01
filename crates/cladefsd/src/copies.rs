@@ -178,7 +178,18 @@ pub(crate) async fn take_back(
     let offer = Offer { copy: copies::at(path), swaps, epoch: 0, whole_through: None };
     let withdrawn = withdraw(&*daemon_bucket_on(d)?, cell, &offer).await;
     match withdrawn.map_err(|err| failed("withdrawing the offer of", cell, err))? {
-        Withdrawn::Kept(_) => unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some),
+        Withdrawn::Kept(held) if held.head.swaps > swaps => {
+            unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some)
+        }
+        Withdrawn::Kept(held) => {
+            log::warn!(
+                "cladefsd: offered marker in {} for cell {cell} has swaps {swaps} ahead of \
+                 head swaps {}; refusing to clear OFFERED unfenced",
+                path.display(),
+                held.head.swaps
+            );
+            Err(Errno::EIO)
+        }
         Withdrawn::Left(_) => Ok(None),
     }
 }

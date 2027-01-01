@@ -1934,13 +1934,28 @@ pub(crate) mod tests {
     #[test]
     fn aws_timeout_option_bounds_stalled_s3_request_below_default_stall() {
         use std::io::{Read as _, Write as _};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         use std::sync::atomic::AtomicBool;
+
+        struct ServerGuard {
+            stop: Arc<AtomicBool>,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(thread) = self.thread.take() {
+                    // Join the test listener on both normal exit and panic unwind.
+                    let _ = thread.join();
+                }
+            }
+        }
 
         // Bind a local listener that reads each incoming HTTP request, signals receipt to the
         // test, stalls the first PUT and first GET without responding, and answers the retrying
         // second GET on a fresh TCP connection.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_server = Arc::clone(&stop);
@@ -1948,11 +1963,21 @@ pub(crate) mod tests {
         let server = std::thread::spawn(move || {
             let mut held = Vec::new();
             let mut gets_seen = 0u32;
-            while let Ok((mut stream, _)) = listener.accept() {
-                if stop_server.load(Ordering::Acquire) {
-                    break;
+            while !stop_server.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                // Accepted sockets inherit nonblocking mode on some platforms; switch back to
+                // blocking with a bounded read timeout for request header parsing.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
                 }
-                // Bounded read so a wakeup or half-open socket never hangs server teardown.
+                // Bounded read so a half-open socket never hangs server teardown.
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -1996,6 +2021,7 @@ pub(crate) mod tests {
             }
             drop(held);
         });
+        let _server_guard = ServerGuard { stop, thread: Some(server) };
 
         assert!(
             options::is_bucket_option("AWS_TIMEOUT"),
@@ -2068,10 +2094,5 @@ pub(crate) mod tests {
                 && elapsed < std::time::Duration::from_secs(2),
             "expected stalled-then-retried GET to take ~250ms + backoff, got {elapsed:?}"
         );
-
-        stop.store(true, Ordering::Release);
-        // Wake the blocking `listener.accept()` call so the test server exits cleanly.
-        let _ = TcpStream::connect(addr);
-        server.join().unwrap();
     }
 }
