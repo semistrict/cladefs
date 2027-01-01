@@ -1138,8 +1138,25 @@ impl Shard {
                 let mut to_forget = Vec::new();
                 {
                     let mut kept = self.shard.kept.lock().unwrap();
-                    let mut pending: std::collections::VecDeque<Evicted> =
-                        self.current.take().into_iter().chain(self.queue.drain(..)).collect();
+                    let mut pending = std::collections::VecDeque::new();
+                    if let Some(current) = self.current.take() {
+                        match current {
+                            Evicted::Punch { key, part, .. } => {
+                                // `self.files.punch` was already in flight and may have punched
+                                // the hole on disk before cancellation: never resurrect it into
+                                // `object.kept` via `restore_punched`.
+                                if let Some(gone) = kept.cancel_punch(&key, part) {
+                                    pending.push_back(gone);
+                                }
+                            }
+                            Evicted::Remove { key, .. } => {
+                                kept.evicting.remove(&key);
+                                kept.superseded.remove(&key);
+                                to_forget.push(key);
+                            }
+                        }
+                    }
+                    pending.extend(self.queue.drain(..));
                     while let Some(item) = pending.pop_front() {
                         match item {
                             Evicted::Punch { key, part, .. } => {
@@ -1315,5 +1332,82 @@ impl Drop for Shard {
         let kept = self.kept.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes = kept.bytes;
         kept.give(bytes);
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::super::Cache;
+    use crate::layout;
+    use extent_device::ExtentId;
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    const KEY: &str = "tenants/0000000000001/cells/0000000000001/\
+                       e/0000000000001/seg/0000000000000";
+
+    fn two_part_segment() -> Vec<u8> {
+        // Two incompressible 1 MiB parts so `keep_framed_object` stores parts 0 and 1 raw.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let data: Vec<u8> = (0..(2 * extent_frame::PART) as usize)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let contents = layout::Contents {
+            extents: vec![(ExtentId::new(1, 1), 0, data.len() as u64)],
+            ..layout::Contents::default()
+        };
+        let footer = layout::Chain::new(layout::test_cell(1), 1, 0, 0).close(contents);
+        layout::Segment { data, footer }.encode(crate::testing::encrypting(layout::test_cell(1)))
+    }
+
+    /// Regression test for `ci-57fc4c23` / `ci-cbda1dc1` (State B: cancelled while in-flight
+    /// awaiting the file I/O lock): `EvictGuard::drop` must not resurrect the in-flight `current`
+    /// punch into `object.kept`, while an unstarted queued punch for part 1 is restored cleanly.
+    #[test]
+    fn cancelled_evict_mid_punch_does_not_resurrect_part() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::open(dir.path(), 8 * extent_frame::PART).await.unwrap();
+            let framed = two_part_segment();
+
+            assert!(cache.keep_framed_object(KEY, &framed).await.unwrap());
+            let shard = &cache.shards[0];
+            assert!(shard.holds_readable_part(KEY, 0));
+            assert!(shard.holds_readable_part(KEY, 1));
+
+            let part0_len = shard.kept.lock().unwrap().objects[KEY].len(0);
+            let before_bytes = cache.bytes();
+            let evicted = {
+                let mut kept = shard.kept.lock().unwrap();
+                vec![kept.evict(KEY, 0).unwrap(), kept.evict(KEY, 1).unwrap()]
+            };
+
+            // Hold the per-key read lock so `evict` sets `guard.current = Some(Punch(0))` and
+            // suspends inside `Files::punch` before punching part 0; dropping `fut` cancels it.
+            let io_read = shard.files.io_lock(KEY).read().await;
+            let mut fut = Box::pin(shard.evict(evicted));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            drop(fut);
+            drop(io_read);
+
+            assert!(
+                !shard.holds_readable_part(KEY, 0),
+                "in-flight cancelled punch for part 0 must not be resurrected into object.kept"
+            );
+            assert!(
+                shard.holds_readable_part(KEY, 1),
+                "queued unstarted punch for part 1 must be restored cleanly"
+            );
+            assert!(shard.kept.lock().unwrap().objects[KEY].busy.is_empty());
+            assert_eq!(cache.bytes(), before_bytes - part0_len);
+        });
     }
 }

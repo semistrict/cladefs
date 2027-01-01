@@ -346,3 +346,82 @@ async fn opened_holdings_reflects_disk_before_shared_block_budget_eviction() {
         "opened_holdings() must preserve obj-b part 0 before set_budget eviction: live={live_holdings:?}, opened={opened:?}"
     );
 }
+
+/// Regression test for `ci-57fc4c23` / `ci-cbda1dc1`: cancelling `Cache::set_budget` mid-`punch_hole`
+/// (after `fs.punch` has punched part 0 on disk, during post-syscall NVMe latency) must not
+/// resurrect part 0 into `object.kept`, so a fresh `Cache::open_on` matches live holdings and bytes.
+#[madsim::test]
+async fn cancelled_evict_after_punch_matches_fresh_cache() {
+    use bucket_cell::cache::Cache;
+    use bucket_cell::layout;
+    use extent_device::ExtentId;
+    use std::path::PathBuf;
+
+    const KEY: &str = "tenants/0000000000001/cells/0000000000001/\
+                       e/0000000000001/seg/0000000000000";
+
+    let dir = PathBuf::from("/cancel-punch-reopen-test");
+    host_fs::aio::create_dir_all(&dir).await.unwrap();
+    let host = bucket_cell::Host::new();
+    let budget = 8 * extent_frame::PART;
+
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let data: Vec<u8> = (0..(2 * extent_frame::PART) as usize)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let contents = layout::Contents {
+        extents: vec![(ExtentId::new(1, 1), 0, data.len() as u64)],
+        ..layout::Contents::default()
+    };
+    let footer = layout::Chain::new(layout::test_cell(1), 1, 0, 0).close(contents);
+    let framed = layout::Segment { data, footer }
+        .encode(bucket_cell::testing::encrypting(layout::test_cell(1)));
+
+    let live_holdings = {
+        let cache = Cache::open_on(&host, &dir, budget).await.unwrap();
+        assert!(cache.keep_framed_object(KEY, &framed).await.unwrap());
+        let before = cache.holdings();
+        assert!(before.shards[0].as_ref().unwrap()[KEY].contains_key(&0));
+        assert!(before.shards[0].as_ref().unwrap()[KEY].contains_key(&1));
+
+        // Lower budget to keep part 1 + tail while evicting (punching) part 0; inject post-syscall
+        // write/punch latency so `timeout` drops `set_budget` AFTER `fs.punch` runs on disk.
+        host_fs::faults::set_latency(host_fs::faults::Latency {
+            write_us: (20_000, 20_000),
+            ..host_fs::faults::Latency::NONE
+        });
+        let tight = extent_frame::PART + 64 * 1024;
+        let timed_out =
+            madsim::time::timeout(Duration::from_millis(5), cache.set_limit(tight)).await;
+        host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+        assert!(timed_out.is_err(), "set_limit must be cancelled mid-punch by timeout");
+
+        let after = cache.holdings();
+        assert!(
+            !after.shards[0].as_ref().unwrap()[KEY].contains_key(&0),
+            "in-flight punched part 0 must not be resurrected by EvictGuard::drop: {after:?}"
+        );
+        assert!(
+            after.shards[0].as_ref().unwrap()[KEY].contains_key(&1),
+            "part 1 must stay cached: {after:?}"
+        );
+        after
+    };
+
+    let reopened = Cache::open_on(&host, &dir, budget).await.unwrap();
+    let opened = reopened.opened_holdings();
+    assert_eq!(
+        opened.shards[0].as_ref().unwrap()[KEY],
+        live_holdings.shards[0].as_ref().unwrap()[KEY],
+        "fresh cache must agree on remaining parts after mid-punch cancel"
+    );
+    assert_eq!(
+        opened.bytes, live_holdings.bytes,
+        "fresh cache must agree on cached bytes after mid-punch cancel"
+    );
+}

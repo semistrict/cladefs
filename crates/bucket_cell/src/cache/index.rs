@@ -295,9 +295,10 @@ impl Index {
         }
     }
 
-    /// Restores part `part` of `key` whose `punch_hole` failed with an I/O error: if the object is
-    /// not forgotten, its blocks remain allocated on disk so the part is kept and accounted again;
-    /// if the object was forgotten meanwhile, releases it for full removal (board 15049).
+    /// Restores part `part` of `key` whose `punch_hole` failed with an I/O error (or was never
+    /// started because an outer future was dropped while queued): if the object is not forgotten,
+    /// its blocks remain allocated on disk so the part is kept and accounted again; if the object
+    /// was forgotten meanwhile, releases it for full removal (board 15049).
     pub(super) fn restore_punched(&mut self, key: &str, part: u64) -> Option<Evicted> {
         let (forgotten, len) = {
             let object = self.objects.get_mut(key).expect("an object its busy parts keep");
@@ -311,6 +312,20 @@ impl Index {
         self.keep(key, part);
         self.touch(key, TAIL);
         None
+    }
+
+    /// Releases an in-flight `Evicted::Punch` whose async future was dropped before completion:
+    /// unlike a queued punch that never started, the blocking `punch_hole` syscall may already
+    /// have punched the hole on disk (or may not have reached disk yet), so we must not resurrect
+    /// the part into `object.kept` or re-count its bytes. Under MadSim, record `part` in
+    /// `object.left` so a fresh daemon seeing untouched blocks on disk (when cancelled before the
+    /// syscall) is accounted for just like a cancelled write.
+    pub(super) fn cancel_punch(&mut self, key: &str, part: u64) -> Option<Evicted> {
+        let object = self.objects.get_mut(key).expect("an object its busy parts keep");
+        #[cfg(madsim)]
+        object.left.insert(part);
+        object.busy.remove(&part);
+        self.release(key)
     }
 
     /// Drops part `part` of the object at `key`, kept: its tail drops the object. Returns what that

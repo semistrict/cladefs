@@ -235,6 +235,23 @@ impl Shadow {
             {
                 continue;
             }
+            // Only excuse `EACCES` when the snapshot bucket head itself proves the cell is
+            // permanently shredded (`head.shredded == true`), and either the live daemon already
+            // halted the cell for shred (`held.shredded_cells.contains(cell)` and not serving
+            // healthy in `held.cells`) or the live daemon is permitted an unpolled remote shred
+            // (`unpolled_shred_ok`). Never excuse `EACCES` on an unshredded cell.
+            if let Err(Errno::EACCES) = open {
+                let live_shredded =
+                    held.shredded_cells.contains(cell) && !held.cells.contains_key(cell);
+                if live_shredded || unpolled_shred_ok.contains(cell) {
+                    let (checking, id) = (daemon.clone(), *cell);
+                    let shredded =
+                        shadow.spawn(async move { checking.head_shredded(id).await }).await;
+                    if matches!(shredded, Ok(Ok(true))) {
+                        continue;
+                    }
+                }
+            }
             if let Err(errno) = open {
                 let decided = match known {
                     Some(Decided { state: true, .. }) => "decided",

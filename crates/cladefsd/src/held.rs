@@ -159,6 +159,15 @@ impl Daemon {
         Ok(head.is_some_and(|head| head.deleted()))
     }
 
+    /// cladefs: whether `cell`'s head in the daemon's bucket is marked permanently shredded
+    /// (`head.shredded == true`): concrete snapshot evidence used by `madsim::reopen` before
+    /// excusing `Errno::EACCES` on a shadow open.
+    pub async fn head_shredded(self: &Arc<Self>, cell: CellId) -> Result<bool, String> {
+        let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
+        let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
+        Ok(head.is_some_and(|head| head.shredded))
+    }
+
     /// cladefs: whether `cell`'s head in the daemon's bucket is a local fork's being made, live
     /// (not ended, `Made::Forking`, claimed by its maker: epoch past 0, as a restore's of the
     /// bucket's path is not) at the placement `token`: what `madsim::reopen` refuses to excuse a
