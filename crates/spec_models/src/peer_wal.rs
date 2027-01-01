@@ -636,7 +636,8 @@ pub enum Action {
     IssueAttachCas { h: u8 },
     /// In-flight attach CAS of `h` lands in `<C>head`.
     LandAttachCas { h: u8 },
-    /// Serving host `h` gives up attaching its target and drops it.
+    /// Serving host `h` gives up attaching its target, whose replica stays until a `Drop` or a
+    /// sweep removes it.
     AbortAttach { h: u8 },
 
     /// Serving host `h` creates the next local commit (`committed + 1`), either opening a new
@@ -1714,18 +1715,13 @@ impl Model for PeerWalModel {
                 });
             }
             Action::AbortAttach { h } => {
-                let Some(WriterPhase::Serving { epoch, ctrl, .. }) = &mut s.writer[idx(h)] else {
+                let Some(WriterPhase::Serving { ctrl, .. }) = &mut s.writer[idx(h)] else {
                     return None;
                 };
-                let PeerCtrl::Attaching { target, .. } = *ctrl else {
+                let PeerCtrl::Attaching { .. } = *ctrl else {
                     return None;
                 };
                 *ctrl = PeerCtrl::Detached;
-                if last.inc[idx(target.host)] == target.inc
-                    && last.replica[idx(target.host)].is_some_and(|r| r.writer_epoch == *epoch)
-                {
-                    s.replica[idx(target.host)] = None;
-                }
             }
             Action::LocalCommit { h, mid_segment } => {
                 let Some(WriterPhase::Serving { committed, ctrl, masks, .. }) =
