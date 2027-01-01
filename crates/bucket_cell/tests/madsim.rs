@@ -353,8 +353,6 @@ async fn opened_holdings_reflects_disk_before_shared_block_budget_eviction() {
 #[madsim::test]
 async fn cancelled_evict_after_punch_matches_fresh_cache() {
     use bucket_cell::cache::Cache;
-    use bucket_cell::layout;
-    use extent_device::ExtentId;
     use std::path::PathBuf;
 
     const KEY: &str = "tenants/0000000000001/cells/0000000000001/\
@@ -364,23 +362,7 @@ async fn cancelled_evict_after_punch_matches_fresh_cache() {
     host_fs::aio::create_dir_all(&dir).await.unwrap();
     let host = bucket_cell::Host::new();
     let budget = 8 * extent_frame::PART;
-
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let data: Vec<u8> = (0..(2 * extent_frame::PART) as usize)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    let contents = layout::Contents {
-        extents: vec![(ExtentId::new(1, 1), 0, data.len() as u64)],
-        ..layout::Contents::default()
-    };
-    let footer = layout::Chain::new(layout::test_cell(1), 1, 0, 0).close(contents);
-    let framed = layout::Segment { data, footer }
-        .encode(bucket_cell::testing::encrypting(layout::test_cell(1)));
+    let framed = framed_object(1, (2 * extent_frame::PART) as usize);
 
     let live_holdings = {
         let cache = Cache::open_on(&host, &dir, budget).await.unwrap();
@@ -433,8 +415,6 @@ async fn cancelled_evict_after_punch_matches_fresh_cache() {
 #[madsim::test]
 async fn failed_whole_object_eviction_preserves_cancelled_punch_left_marker() {
     use bucket_cell::cache::Cache;
-    use bucket_cell::layout;
-    use extent_device::ExtentId;
     use std::path::PathBuf;
 
     const KEY: &str = "tenants/0000000000001/cells/0000000000001/\
@@ -444,23 +424,7 @@ async fn failed_whole_object_eviction_preserves_cancelled_punch_left_marker() {
     host_fs::aio::create_dir_all(&dir).await.unwrap();
     let host = bucket_cell::Host::new();
     let budget = 8 * extent_frame::PART;
-
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let data: Vec<u8> = (0..(2 * extent_frame::PART) as usize)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    let contents = layout::Contents {
-        extents: vec![(ExtentId::new(1, 1), 0, data.len() as u64)],
-        ..layout::Contents::default()
-    };
-    let footer = layout::Chain::new(layout::test_cell(1), 1, 0, 0).close(contents);
-    let framed = layout::Segment { data, footer }
-        .encode(bucket_cell::testing::encrypting(layout::test_cell(1)));
+    let framed = framed_object(2, (2 * extent_frame::PART) as usize);
 
     let cache = Cache::open_on(&host, &dir, budget).await.unwrap();
     assert!(cache.keep_framed_object(KEY, &framed).await.unwrap());
