@@ -178,53 +178,72 @@ async fn refused(cell: &LocalCell<MemDir>, dir: &MemDir, data: [&[u8]; 2]) -> Ex
     extents[0]
 }
 
+/// What the extents of a commit refused hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holding {
+    /// Data that compresses, framed in files of a sector or two, each made before the next extent
+    /// is sealed.
+    Compresses,
+    /// Data that doesn't, framed in place, in the raw files, once every extent is sealed.
+    Random,
+}
+
 /// A full disk refuses a commit the file of the second of two extents stored on their own, the
 /// first's made; then, the second freed and a block of the first written, `at` bytes into it, the
 /// commit is made again, the file's name the same, and the host loses power. A power loss keeps both
-/// the old file and the new commit's record often enough only as they are few sectors: what the
-/// extents hold compresses, and a block alone, which the open segment holds too, is written again.
-pub async fn a_commit_made_again_leaves_a_prefix(kept: Kept, at: usize) {
+/// the old file and the new commit's record often enough only as few sectors of them are left to
+/// it: the raw files of extents that don't compress are written back first, and not their names; and
+/// a block alone, which the open segment holds too, is written again.
+pub async fn a_commit_made_again_leaves_a_prefix(kept: Kept, holding: Holding, at: usize) {
     let dir = MemDir::serial();
     let cell = kept.made(dir.clone());
     let mut held = vec![contents(&cell)];
-    let extent = refused(&cell, &dir, [&[0x51; OWN]; 2]).await;
+    let data = match holding {
+        Holding::Compresses => vec![0x51; OWN],
+        Holding::Random => random(1, OWN),
+    };
+    let extent = refused(&cell, &dir, [&data, &data]).await;
+    written_back(&dir, |path| path.starts_with("open-extents/"));
     cell.write(extent, at as u64, &[0x52; BLOCK]).await.unwrap();
     cell.commit(None).await.unwrap();
     held.push(contents(&cell));
     let least = if kept == Kept::PeerWal { 0 } else { 1 };
     for loss in 0..1024 {
-        let at = format!("{kept:?}, written at {at}, loss {loss}");
+        let at = format!("{kept:?}, {holding:?}, written at {at}, loss {loss}");
         drop(reopened(kept, dir.crash(loss), &held, least, &at));
     }
 }
 
-/// As [`a_commit_made_again_leaves_a_prefix`] says, of extents that don't compress, whose files are
-/// their raw files, framed in place: the first's, framed, is written to past its end, then made
-/// again. The disk has written back all but that by the time the host loses power: the raw file as
-/// the first commit framed it, and the second's record.
+/// As [`a_commit_made_again_leaves_a_prefix`] says, of extents that don't compress, the first
+/// written to past its end, where its first framing is. The disk has written back all but that by
+/// the time the host loses power: the raw file as the first commit framed it, the second's record,
+/// and every name.
 pub async fn a_longer_commit_made_again_leaves_a_prefix(kept: Kept) {
     let dir = MemDir::serial();
     let cell = kept.made(dir.clone());
     let mut held = vec![contents(&cell)];
-    let mut rng = StdRng::seed_from_u64(1);
-    let mut random = |len| (0..len).map(|_| rng.random()).collect::<Vec<u8>>();
-    let extent = refused(&cell, &dir, [&random(OWN), &random(OWN)]).await;
+    let extent = refused(&cell, &dir, [&random(1, OWN), &random(2, OWN)]).await;
     written_back(&dir, |path| path.starts_with("open-extents/"));
-    cell.write(extent, OWN as u64, &random(BLOCK)).await.unwrap();
+    cell.write(extent, OWN as u64, &random(3, BLOCK)).await.unwrap();
     cell.commit(None).await.unwrap();
     held.push(contents(&cell));
     written_back(&dir, |path| !path.contains("extents/"));
+    for (path, _) in dir.files() {
+        dir.sync_dir(path.rsplit_once('/').map_or("", |(parent, _)| parent)).unwrap();
+    }
     let least = if kept == Kept::PeerWal { 0 } else { 1 };
     drop(reopened(kept, dir.synced(), &held, least, &format!("{kept:?}, longer")));
 }
 
-/// The disk `dir` is on writes back its files at the paths `which` says, and every directory's
-/// entries.
+/// `len` bytes that don't compress, as `seed` draws them.
+fn random(seed: u64, len: usize) -> Vec<u8> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    (0..len).map(|_| rng.random()).collect()
+}
+
+/// The disk `dir` is on writes back its files at the paths `which` says, and not their names.
 fn written_back(dir: &MemDir, which: impl Fn(&str) -> bool) {
-    for (path, _) in dir.files() {
-        if which(&path) {
-            dir.open(&path, false).unwrap().sync().unwrap();
-        }
-        dir.sync_dir(path.rsplit_once('/').map_or("", |(parent, _)| parent)).unwrap();
+    for (path, _) in dir.files().iter().filter(|(path, _)| which(path)) {
+        dir.open(path, false).unwrap().sync().unwrap();
     }
 }
