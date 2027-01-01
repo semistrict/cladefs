@@ -43,7 +43,8 @@ class NativeTest(unittest.TestCase):
                       "sweep_online_done", "peer_set_peers", "k8s_host_added", "k8s_cell_migrated",
                       "k8s_ephemeral_migrated", "k8s_host_removed", "k8s_host_drained",
                       "k8s_host_decommissioned", "vm_handover_verified",
-                      "uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims"]
+                      "uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims",
+                      "uffd_vq_drain_restarted"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,
                                                    total_branches=1, failed=0, probes=probes, buggify_sites=4)

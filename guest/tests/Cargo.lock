@@ -899,6 +899,7 @@ dependencies = [
  "extent_frame",
  "extent_keys",
  "fail",
+ "falsim_harness",
  "formats",
  "futures",
  "libc",
@@ -1492,6 +1493,21 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "falsim_harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base32_id",
+ "bucket_cell",
+ "extent_keys",
+ "formats",
+ "libc",
+ "madsim-tokio",
+ "serde_json",
+ "url",
+]
 
 [[package]]
 name = "fastrand"

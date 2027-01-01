@@ -68,6 +68,7 @@ _MEMBER_CARGO_MANIFESTS = [
     "//crates/extent_device:Cargo.toml",
     "//crates/extent_frame:Cargo.toml",
     "//crates/extent_keys:Cargo.toml",
+    "//crates/falsim_harness:Cargo.toml",
     "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
     "//crates/formats_macros:Cargo.toml",

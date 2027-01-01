@@ -78,6 +78,11 @@ pub struct Options {
     /// `open_host == None` are treated as closed rather than skipped as potentially still open on
     /// a pre-ratchet daemon that has not yet polled `metadata.json` (review #2016 #7816).
     pub ratchet_settle: Duration,
+    /// When set by a Falsim guest driver built without `falsim_cov` (e.g. `--config=musl-x86_64`),
+    /// emit `sweep_online_*` coverage probes directly through `buggify::falsim_device` so
+    /// exploration coverage checks and scheduling triggers remain active without enabling SanCov
+    /// or changing production `cladefsctl` behavior.
+    pub emit_falsim_probes: bool,
 }
 
 impl Default for Options {
@@ -88,8 +93,19 @@ impl Default for Options {
             lease_wait: host_lease::DEFAULT_WAIT,
             lease_poll: host_lease::DEFAULT_CHECK_POLL,
             ratchet_settle: DEFAULT_RATCHET_SETTLE,
+            emit_falsim_probes: false,
         }
     }
+}
+
+fn sweep_probe(emit_falsim_probes: bool, name: &str) {
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    if emit_falsim_probes {
+        crate::buggify::falsim_device::probe(name);
+        return;
+    }
+    let _ = emit_falsim_probes; // Used only on Linux non-MadSim Falsim driver runs.
+    crate::buggify::probe(name);
 }
 
 /// An object or cell it did not convert, and why.
@@ -1303,11 +1319,11 @@ where
     for (&cell, st) in &states {
         match st {
             CellState::SkipOpen(why) => {
-                crate::buggify::probe("sweep_online_skip_open");
+                sweep_probe(options.emit_falsim_probes, "sweep_online_skip_open");
                 report.skipped.push(Left { key: layout::head(cell), why: why.clone() });
             }
             CellState::SkipAncestor(why) => {
-                crate::buggify::probe("sweep_online_skip_ancestor");
+                sweep_probe(options.emit_falsim_probes, "sweep_online_skip_ancestor");
                 report.skipped.push(Left { key: layout::head(cell), why: why.clone() });
             }
             _ => {}
@@ -1556,7 +1572,7 @@ where
             };
             match bucket::update(bucket, &snap.key, bytes, &snap.version).await? {
                 Updated::Changed => {
-                    crate::buggify::probe("sweep_online_conflict_skipped");
+                    sweep_probe(options.emit_falsim_probes, "sweep_online_conflict_skipped");
                     raced_cells.insert(cell);
                     report.skipped.push(Left {
                         key: snap.key.clone(),
@@ -1587,9 +1603,12 @@ where
                     {
                         FreezeOutcome::Done => {
                             if matches!(st, CellState::TimedOut) {
-                                crate::buggify::probe("sweep_online_freeze_timed_out");
+                                sweep_probe(
+                                    options.emit_falsim_probes,
+                                    "sweep_online_freeze_timed_out",
+                                );
                             }
-                            crate::buggify::probe("sweep_online_cell_converted");
+                            sweep_probe(options.emit_falsim_probes, "sweep_online_cell_converted");
                             *report.converted.entry("head").or_default() += 1;
                         }
                         FreezeOutcome::Raced | FreezeOutcome::Failed => {
@@ -1615,11 +1634,11 @@ where
             };
             match bucket::update(bucket, &snap.key, bytes, &snap.version).await? {
                 Updated::Updated(_) => {
-                    crate::buggify::probe("sweep_online_cell_converted");
+                    sweep_probe(options.emit_falsim_probes, "sweep_online_cell_converted");
                     *report.converted.entry("head").or_default() += 1;
                 }
                 Updated::Changed => {
-                    crate::buggify::probe("sweep_online_conflict_skipped");
+                    sweep_probe(options.emit_falsim_probes, "sweep_online_conflict_skipped");
                     raced_cells.insert(cell);
                     report.skipped.push(Left {
                         key: snap.key.clone(),
@@ -1733,7 +1752,7 @@ where
             Updated::Changed => continue,
         }
     }
-    crate::buggify::probe("sweep_online_done");
+    sweep_probe(options.emit_falsim_probes, "sweep_online_done");
     report.done = true;
     Ok(report)
 }
@@ -2225,6 +2244,7 @@ mod tests {
             lease_wait: Duration::from_millis(60),
             lease_poll: Duration::from_millis(5),
             ratchet_settle: Duration::ZERO,
+            emit_falsim_probes: false,
         };
         let report1 = convert(&*bucket, async |_| Ok(CachingKms::new(master.clone())), fast_opts)
             .await
@@ -2381,6 +2401,7 @@ mod tests {
             lease_wait: Duration::from_millis(60),
             lease_poll: Duration::from_millis(5),
             ratchet_settle: Duration::ZERO,
+            emit_falsim_probes: false,
         };
 
         // 1. #7765 + #7766: storage-14 `head::birth` normalizes `open_host` to `None`, and

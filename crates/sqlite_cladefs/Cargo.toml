@@ -40,6 +40,7 @@ tokio.workspace = true
 base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs = { path = "../cladefs" }
+falsim_harness.workspace = true
 libc.workspace = true
 # The daemon a process embeds, whose cells a VFS opens in the process (daemon::Cells, board 16889).
 libcladefs.workspace = true

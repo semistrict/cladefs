@@ -149,6 +149,11 @@ cladefs_rust_binary(
 # memory-cell driver, the bucket audit and the fast S3 server the explorer's guests run.
 # Harness binaries run with CLADEFS_FALSIM_NO_SANCOV=1 (SanCov targets cladefsd and cladefs-gc),
 # so their own binary crates skip SanCov instrumentation while keeping falsim_cov probes enabled.
+_HARNESS_EXTRA_DEPS = {
+    "cladefs-chaos-client": ["//crates/falsim_harness"],
+    "cladefs-cluster-audit": ["//crates/falsim_harness"],
+}
+
 [
     cladefs_rust_binary(
         name = name,
@@ -157,7 +162,7 @@ cladefs_rust_binary(
         proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
         sancov = False,
         target_compatible_with = ["@platforms//os:linux"],
-        deps = _PROD_BIN_DEPS,
+        deps = _PROD_BIN_DEPS + _HARNESS_EXTRA_DEPS.get(name, []),
     )
     for name in [
         "cladefs-chaos-client",

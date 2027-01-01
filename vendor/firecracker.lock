@@ -1043,6 +1043,7 @@ dependencies = [
  "extent_frame",
  "extent_keys",
  "fail",
+ "falsim_harness",
  "formats",
  "futures",
  "libc",
@@ -1796,6 +1797,21 @@ dependencies = [
  "log",
  "once_cell",
  "rand 0.8.8",
+]
+
+[[package]]
+name = "falsim_harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base32_id",
+ "bucket_cell",
+ "extent_keys",
+ "formats",
+ "libc",
+ "madsim-tokio",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

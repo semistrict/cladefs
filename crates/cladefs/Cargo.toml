@@ -43,6 +43,9 @@ url.workspace = true
 cladefsd.workspace = true
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+falsim_harness.workspace = true
+
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { workspace = true, features = ["extended"] }
 

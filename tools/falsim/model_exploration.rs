@@ -401,7 +401,7 @@ fn explore_ops(seeds: &[Vec<Op>]) -> Result<Vec<Op>> {
         .map(|seq| {
             seq.iter()
                 .map(|op| {
-                    let text = model_serde_json::to_string(op)?;
+                    let text = serde_json::to_string(op)?;
                     Ok(serde_json::from_str(&text)?)
                 })
                 .collect::<Result<Vec<Value>>>()
@@ -412,7 +412,7 @@ fn explore_ops(seeds: &[Vec<Op>]) -> Result<Vec<Op>> {
         .into_iter()
         .map(|value| {
             let text = serde_json::to_string(&value)?;
-            Ok(model_serde_json::from_str(&text)?)
+            Ok(serde_json::from_str(&text)?)
         })
         .collect()
 }

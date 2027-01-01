@@ -168,6 +168,7 @@ _MEMBER_MANIFESTS = [
     "//crates/extent_device:Cargo.toml",
     "//crates/extent_frame:Cargo.toml",
     "//crates/extent_keys:Cargo.toml",
+    "//crates/falsim_harness:Cargo.toml",
     "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
     "//crates/formats_macros:Cargo.toml",
@@ -549,7 +550,9 @@ http_file(
 )
 
 # Keep the Falsim Rust test harness separate from cladefs's MadSim-specific
-# Tokio and tonic dependencies.
+# Tokio and tonic dependencies, while unifying shared public-API types (`anyhow`,
+# `serde`, `serde_json`) with `@crates` so `//tools/falsim:exploration` links
+# cladefs's in-process harness libraries without duplicate crate types.
 falsim = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
 falsim.render_config(platforms_template = "@@//tools/platforms:{triple}")
 [
@@ -565,6 +568,31 @@ falsim.render_config(platforms_template = "@@//tools/platforms:{triple}")
         ("serde_json", "=1.0.151", True, []),
     ]
 ]
+falsim.annotation(
+    crate = "anyhow",
+    override_target_lib = "@crates//:anyhow",
+    repositories = ["falsim_crates"],
+)
+falsim.annotation(
+    crate = "serde",
+    override_target_lib = "@crates//:serde",
+    repositories = ["falsim_crates"],
+)
+falsim.annotation(
+    crate = "serde_core",
+    override_target_lib = "@crates//:serde_core",
+    repositories = ["falsim_crates"],
+)
+falsim.annotation(
+    crate = "serde_derive",
+    override_target_proc_macro = "@crates//:serde_derive",
+    repositories = ["falsim_crates"],
+)
+falsim.annotation(
+    crate = "serde_json",
+    override_target_lib = "@crates//:serde_json",
+    repositories = ["falsim_crates"],
+)
 falsim.from_specs(
     name = "falsim_crates",
     supported_platform_triples = [

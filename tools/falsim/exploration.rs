@@ -5,116 +5,608 @@
 //! Host discovery and guest execution use the same libtest cases.
 mod fixture;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use bucket_cell::buggify::falsim_device;
+use falsim_harness::chaos_client::{self, OrchestrateOptions};
+use falsim_harness::chaos_oracle::{self, ChaosOracleOptions};
+use falsim_harness::cluster_audit::{self, ClusterAuditOptions};
 use falsim_test::sim;
 use fixture::{Cluster, check};
+use serde_json::{Value, json};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::process::Command;
-use std::time::Duration;
+use std::os::unix::fs::FileTypeExt;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-const MODEL: &str = "/tmp/chaos-model.json";
+const MASTER_KEY: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+const VM_HANDOVER_DISK_BYTES: u64 = 134_217_728;
+const MAX_EXEC_HEADER_BYTES: usize = 1024;
+const MAX_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
 
-fn ready(ip: Ipv4Addr) -> Result<()> {
-    let health = || -> Result<String> {
-        let timeout = Duration::from_secs(2);
-        let mut socket = TcpStream::connect_timeout(&(ip, 9100).into(), timeout)?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
-        socket.write_all(b"HEALTH\n")?;
-        let mut response = String::new();
-        BufReader::new(socket.take(4096)).read_line(&mut response)?;
-        Ok(response)
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_owned())
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> Result<T> {
+    match std::env::var(key) {
+        Ok(raw) if !raw.is_empty() => {
+            raw.parse().map_err(|_| anyhow::anyhow!("invalid {key}={raw:?}"))
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_falsim_devices() -> Result<()> {
+    ensure!(
+        std::fs::metadata("/dev/falsim")?.file_type().is_char_device(),
+        "missing Falsim device"
+    );
+    ensure!(std::fs::metadata("/dev/falsim-cov")?.len() > 0, "empty coverage region");
+    Ok(())
+}
+
+fn report_fail(id: &str, tag: &str, msg: &str) {
+    falsim_device::always_fail(id, msg);
+    eprintln!("{tag} id={id} msg={msg}");
+}
+
+fn agent_health(ip: Ipv4Addr) -> Result<String> {
+    let timeout = Duration::from_secs(2);
+    let mut socket = TcpStream::connect_timeout(&(ip, 9100).into(), timeout)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.write_all(b"HEALTH\n")?;
+    let mut response = String::new();
+    BufReader::new(socket.take(4096)).read_line(&mut response)?;
+    Ok(response)
+}
+
+enum ExecReply {
+    Ok(i32, String),
+    Timeout(String),
+    Truncated { rc: Option<i32>, body: String, err: String },
+    Unreachable(String),
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "header read timed out"));
+        };
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "header read timed out"));
+        }
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF before EXEC response header newline",
+                ));
+            }
+            Ok(_) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Ok(String::from_utf8_lossy(&line).into_owned());
+                }
+                if line.len() >= max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "EXEC response header exceeded limit",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_exact_bounded(
+    reader: &mut BufReader<TcpStream>,
+    len: usize,
+    deadline: Instant,
+) -> std::result::Result<Vec<u8>, (Vec<u8>, std::io::Error)> {
+    let mut buf = Vec::with_capacity(len.min(4096));
+    let mut chunk = [0u8; 4096];
+    while buf.len() < len {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err((
+                buf,
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timed out"),
+            ));
+        };
+        if remaining.is_zero() {
+            return Err((
+                buf,
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timed out"),
+            ));
+        }
+        if let Err(err) = reader.get_ref().set_read_timeout(Some(remaining)) {
+            return Err((buf, err));
+        }
+        let want = (len - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => {
+                let got = buf.len();
+                return Err((
+                    buf,
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("truncated EXEC body ({got} of {len} bytes)"),
+                    ),
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((buf, err)),
+        }
+    }
+    Ok(buf)
+}
+
+fn agent_exec_with_timeout(
+    ip: Ipv4Addr,
+    timeout_ms: u64,
+    reply_timeout: Duration,
+    cmd: &str,
+) -> ExecReply {
+    let mut stream = match TcpStream::connect_timeout(&(ip, 9100).into(), Duration::from_secs(2)) {
+        Ok(s) => s,
+        Err(err) => return ExecReply::Unreachable(format!("connect {ip}:9100: {err}")),
     };
-    for _ in 0..60 {
+    if let Err(err) = stream.set_write_timeout(Some(Duration::from_secs(2))) {
+        return ExecReply::Unreachable(format!("set_write_timeout {ip}:9100: {err}"));
+    }
+
+    let req = format!("EXEC {timeout_ms} {cmd}\n");
+    if let Err(err) = stream.write_all(req.as_bytes()).and_then(|()| stream.flush()) {
+        return ExecReply::Unreachable(format!("write {ip}:9100: {err}"));
+    }
+
+    let deadline = Instant::now() + reply_timeout;
+    let mut reader = BufReader::new(stream);
+    let hdr = match read_bounded_line(&mut reader, deadline, MAX_EXEC_HEADER_BYTES) {
+        Ok(h) => h,
+        Err(err) => return ExecReply::Unreachable(format!("read header {ip}:9100: {err}")),
+    };
+    let parts: Vec<&str> = hdr.split_whitespace().collect();
+    match parts.as_slice() {
+        ["RC", rc_s, len_s] => {
+            let Ok(rc) = rc_s.parse::<i32>() else {
+                return ExecReply::Unreachable(format!(
+                    "malformed RC code from {ip}:9100: {:?}",
+                    hdr.trim()
+                ));
+            };
+            let Ok(len) = len_s.parse::<usize>() else {
+                return ExecReply::Unreachable(format!(
+                    "malformed RC length from {ip}:9100: {:?}",
+                    hdr.trim()
+                ));
+            };
+            if len > MAX_EXEC_OUTPUT_BYTES {
+                return ExecReply::Unreachable(format!(
+                    "oversized RC body from {ip}:9100: {len} > {MAX_EXEC_OUTPUT_BYTES}"
+                ));
+            }
+            match read_exact_bounded(&mut reader, len, deadline) {
+                Ok(buf) => ExecReply::Ok(rc, String::from_utf8_lossy(&buf).into_owned()),
+                Err((partial, err)) => ExecReply::Truncated {
+                    rc: Some(rc),
+                    body: String::from_utf8_lossy(&partial).into_owned(),
+                    err: format!("read RC body {ip}:9100: {err}"),
+                },
+            }
+        }
+        ["TIMEOUT", len_s] => {
+            let Ok(len) = len_s.parse::<usize>() else {
+                return ExecReply::Unreachable(format!(
+                    "malformed TIMEOUT length from {ip}:9100: {:?}",
+                    hdr.trim()
+                ));
+            };
+            if len > MAX_EXEC_OUTPUT_BYTES {
+                return ExecReply::Unreachable(format!(
+                    "oversized TIMEOUT body from {ip}:9100: {len} > {MAX_EXEC_OUTPUT_BYTES}"
+                ));
+            }
+            match read_exact_bounded(&mut reader, len, deadline) {
+                Ok(buf) => ExecReply::Timeout(String::from_utf8_lossy(&buf).into_owned()),
+                Err((partial, err)) => ExecReply::Truncated {
+                    rc: None,
+                    body: String::from_utf8_lossy(&partial).into_owned(),
+                    err: format!("read TIMEOUT body {ip}:9100: {err}"),
+                },
+            }
+        }
+        _ => ExecReply::Unreachable(format!("malformed reply from {ip}:9100: {:?}", hdr.trim())),
+    }
+}
+
+fn agent_exec(ip: Ipv4Addr, timeout_ms: u64, cmd: &str) -> ExecReply {
+    agent_exec_with_timeout(
+        ip,
+        timeout_ms,
+        Duration::from_millis(timeout_ms.saturating_add(5_000)),
+        cmd,
+    )
+}
+
+// Match the original `uffd_commit_vq.sh` bounded reply cap (`ceil(timeout_ms/1000) + 2`,
+// clamped to 3..=7s) so stalled connections under nemesis partitions do not consume the suite's
+// 20-second virtual budget before drain recovery and cluster audit.
+fn uffd_agent_exec(ip: Ipv4Addr, timeout_ms: u64, cmd: &str) -> ExecReply {
+    let reply_secs = timeout_ms.div_ceil(1_000).saturating_add(2).clamp(3, 7);
+    agent_exec_with_timeout(ip, timeout_ms, Duration::from_secs(reply_secs), cmd)
+}
+
+fn agent_exec_checked(ip: Ipv4Addr, timeout_ms: u64, cmd: &str) -> Result<String> {
+    match agent_exec(ip, timeout_ms, cmd) {
+        ExecReply::Ok(0, body) => Ok(body),
+        ExecReply::Ok(rc, body) => {
+            eprintln!("agent_exec {ip} rc={rc}: {body}");
+            bail!("command on {ip} exited with rc={rc}")
+        }
+        ExecReply::Timeout(body) => {
+            eprintln!("agent_exec {ip} timeout: {body}");
+            bail!("command on {ip} timed out after {timeout_ms}ms")
+        }
+        ExecReply::Truncated { rc, body, err } => {
+            eprintln!("agent_exec {ip} truncated (rc={rc:?}): {err}\n{body}");
+            bail!("truncated reply from {ip}: {err}")
+        }
+        ExecReply::Unreachable(err) => {
+            eprintln!("agent_exec {ip} unreachable: {err}");
+            bail!("host {ip} unreachable: {err}")
+        }
+    }
+}
+
+fn first_token(text: &str) -> Option<&str> {
+    text.split_whitespace().next()
+}
+
+fn wait_host_ready(ip: Ipv4Addr, tries: usize) -> Result<()> {
+    for _ in 0..tries {
         // The host agent starts concurrently with this test. Refused connections
         // during boot are expected, but a reported daemon panic is terminal.
-        if let Ok(response) = health() {
-            ensure!(!response.starts_with("PANIC"), "{ip}: {response}");
+        if let Ok(response) = agent_health(ip) {
+            if response.starts_with("PANIC") {
+                report_fail("cladefsd_panic", "DRIVER_FAIL", &format!("host={ip} {response}"));
+                bail!("{ip}: {response}");
+            }
             if response.starts_with("OK") {
                 return Ok(());
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    anyhow::bail!("host {ip} never became healthy")
+    bail!("host {ip} never became healthy")
 }
 
-fn script(path: &str) -> Result<()> {
-    let status =
-        Command::new("/bin/sh").arg(path).status().with_context(|| format!("starting {path}"))?;
-    ensure!(status.success(), "{path} exited with {status}");
-    Ok(())
+/// Ask `cladefs-chaos-client agent` on `ip:9101` to close all cached `CellClient` handles so
+/// no lingering test-agent pidfd holds a draining `cladefsd` open (TASK-79.100). Returns `true`
+/// only when the agent acknowledged `CloseAllCells` with `ok: true`.
+fn close_agent_cells(ip: Ipv4Addr) -> bool {
+    let timeout = Duration::from_secs(2);
+    let Ok(mut stream) = TcpStream::connect_timeout(&(ip, 9101).into(), timeout) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    if stream.write_all(b"{\"op\":\"CloseAllCells\"}\n").and_then(|()| stream.flush()).is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    let Ok(n) = BufReader::new(stream.take(4096)).read_line(&mut line) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    serde_json::from_str::<Value>(line.trim())
+        .ok()
+        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+        == Some(true)
 }
 
-fn run(command: &mut Command) -> Result<()> {
-    let status = command.status().with_context(|| format!("starting {command:?}"))?;
-    ensure!(status.success(), "{command:?} exited with {status}");
+/// Check whether `host-a` can reach the S3 mock endpoint (`10.0.0.1:9000`) — used to distinguish
+/// a genuine `cladefsd` SIGTERM drain hang from an active nemesis S3 partition preventing
+/// `host.unuploaded` from flushing (mirroring `cladefs-cluster-audit host`).
+fn host_can_reach_s3(ip: Ipv4Addr) -> bool {
+    matches!(
+        uffd_agent_exec(
+            ip,
+            1_000,
+            "printf '' | nc -w 1 10.0.0.1 9000 >/dev/null 2>&1 && echo REACHABLE || echo BLOCKED",
+        ),
+        ExecReply::Ok(0, ref body) if body.contains("REACHABLE")
+    )
+}
+
+/// Wait for `cladefsd` on `ip` to exit `old_pid` after SIGTERM and come back healthy under a new
+/// incarnation PID (verifying our boot-scoped `/tmp/uffd-sigterm.<old_pid>` marker, PID change,
+/// liveness, both sockets, and `/tmp/cladefsd-exit.<old_pid>` atomically on the host). Returns
+/// `Ok(true)` only when the supervisor recorded exit status `0` for `old_pid` in the original boot
+/// (a clean SIGTERM drain), and `Ok(false)` when the daemon restarted after a non-zero exit or a
+/// cold host replacement came back healthy (even if the replacement reused `old_pid`), so neither
+/// case falsely awards `uffd_vq_drain_restarted` or falsely reports `uffd_vq_drain_hang`.
+fn wait_host_restarted(ip: Ipv4Addr, old_pid: u32, tries: usize) -> Result<bool> {
+    let check_cmd = format!(
+        r#"pid="$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true)"; if [ ! -f /tmp/uffd-sigterm.{old_pid} ]; then if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ -S /run/cladefsd/control.sock ] && [ -S /run/cladefsd/vms.sock ]; then printf 'REPLACED %s\n' "$pid"; fi; elif [ -n "$pid" ] && [ "$pid" != "{old_pid}" ] && kill -0 "$pid" 2>/dev/null && [ -S /run/cladefsd/control.sock ] && [ -S /run/cladefsd/vms.sock ]; then rc="$(awk '{{print $1}}' /tmp/cladefsd-exit.{old_pid} 2>/dev/null || echo missing)"; printf 'RESTARTED %s %s\n' "$pid" "$rc"; fi"#
+    );
+    for _ in 0..tries {
+        if let Ok(response) = agent_health(ip)
+            && response.starts_with("PANIC")
+        {
+            report_fail("cladefsd_panic", "DRIVER_FAIL", &format!("host={ip} {response}"));
+            bail!("{ip}: {response}");
+        }
+        if let ExecReply::Ok(0, body) = uffd_agent_exec(ip, 1_000, &check_cmd)
+            && let Some(clean_exit) = body.lines().find_map(|line| {
+                if let Some(rest) = line.strip_prefix("REPLACED ") {
+                    return rest.trim().parse::<u32>().ok().map(|_| false);
+                }
+                let mut parts = line.strip_prefix("RESTARTED ")?.split_whitespace();
+                let pid = parts.next()?.parse::<u32>().ok()?;
+                let rc = parts.next()?;
+                (pid != old_pid).then_some(rc == "0")
+            })
+        {
+            return Ok(clean_exit);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("host {ip} pid {old_pid} never drained and restarted healthy")
+}
+
+fn check_panics(hosts: &[Ipv4Addr]) -> Result<()> {
+    for &host in hosts {
+        if let Ok(response) = agent_health(host)
+            && response.starts_with("PANIC")
+        {
+            report_fail("cladefsd_panic", "DRIVER_FAIL", &format!("host={host} {response}"));
+            bail!("cladefsd panic on {host}: {response}");
+        }
+    }
     Ok(())
 }
 
 fn wait_and_checkpoint() -> Result<Vec<Ipv4Addr>> {
-    use std::os::unix::fs::FileTypeExt;
-    ensure!(
-        std::fs::metadata("/dev/falsim")?.file_type().is_char_device(),
-        "missing Falsim device"
-    );
-    ensure!(std::fs::metadata("/dev/falsim-cov")?.len() > 0, "empty coverage region");
+    ensure_falsim_devices()?;
     let hosts = std::env::var("CHAOS_HOST_IPS")?;
     let hosts =
         hosts.split_whitespace().map(str::parse::<Ipv4Addr>).collect::<Result<Vec<_>, _>>()?;
     ensure!(!hosts.is_empty(), "missing hosts");
-    for host in &hosts {
-        ready(*host)?;
+    for &host in &hosts {
+        wait_host_ready(host, 60)?;
     }
     sim::checkpoint()?;
     Ok(hosts)
 }
 
-fn audit_cluster(hosts: &[Ipv4Addr]) -> Result<()> {
-    let agents = hosts.iter().map(|h| format!("{h}:9100")).collect::<Vec<_>>().join(",");
-    run(Command::new("cladefs-cluster-audit").args([
-        "cluster",
-        "--s3",
-        "http://10.0.0.1:9000",
-        "--bucket",
-        "cladefs",
-        "--model",
-        MODEL,
-        "--hosts",
-        &agents,
-        "--check-drain-ms",
-        "3000",
-    ]))
+fn audit_cluster(hosts: &[Ipv4Addr], model: Option<&Value>) -> Result<()> {
+    let opts = ClusterAuditOptions {
+        hosts: hosts.iter().map(|h| format!("{h}:9100")).collect(),
+        ..ClusterAuditOptions::default()
+    };
+    cluster_audit::audit_cluster(&opts, model)
 }
 
-/// Run the concurrent in-process chaos client followed by an independent cluster audit.
-fn chaos_client(suite: &str, extra_args: &[&str]) -> Result<()> {
+/// Run the concurrent in-process chaos client followed by an independent in-memory cluster audit.
+fn chaos_client(suite: &str, zones: &[&str]) -> Result<()> {
     let hosts = wait_and_checkpoint()?;
-    run(Command::new("cladefs-chaos-client")
-        .arg("orchestrate")
-        .args(hosts.iter().map(|h| format!("{h}:9101")))
-        .args(extra_args)
-        .args([
-            "--suite",
-            suite,
-            "--workers",
-            "4",
-            "--budget-ms",
-            &std::env::var("CHAOS_BUDGET_MS")?,
-            "--model-out",
-            MODEL,
-        ]))?;
-    audit_cluster(&hosts)
+    let budget_ms: u64 = std::env::var("CHAOS_BUDGET_MS")
+        .context("reading CHAOS_BUDGET_MS")?
+        .parse()
+        .context("parsing CHAOS_BUDGET_MS")?;
+    let model = chaos_client::orchestrate(OrchestrateOptions {
+        hosts: hosts.iter().map(|h| format!("{h}:9101")).collect(),
+        zones: zones.iter().copied().map(String::from).collect(),
+        suite: suite.to_owned(),
+        workers: 4,
+        budget_ms,
+        stop: None,
+    })?;
+    audit_cluster(&hosts, Some(&model))
 }
 
-/// Run the serial chaos oracle, which verifies each operation against its in-process model.
+/// Run the serial chaos oracle in-process, verifying each operation against its model.
 fn chaos_oracle(suite: &str) -> Result<()> {
     let hosts = wait_and_checkpoint()?;
-    run(Command::new("cladefs-falsim-driver")
-        .arg("chaos-oracle")
-        .args(hosts.iter().map(|h| format!("{h}:9100")))
-        .args(["--ops", "36", "--suite", suite, "--budget-ms", "3000"]))
+    ensure!(hosts.len() >= 2, "chaos_oracle requires at least 2 hosts (got {})", hosts.len());
+    chaos_oracle::run(ChaosOracleOptions {
+        host_a: format!("{}:9100", hosts[0]),
+        host_b: format!("{}:9100", hosts[1]),
+        ops: 36,
+        suite: suite.to_owned(),
+        budget_ms: 3000,
+    })
+}
+
+fn dump_log_tail(path: &str, lines: usize) {
+    if let Ok(raw) = std::fs::read(path) {
+        let text = String::from_utf8_lossy(&raw);
+        let all: Vec<&str> = text.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        for line in &all[start..] {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn parse_kv_u64(line: &str, key: &str) -> Option<u64> {
+    let prefix = format!("{key}=");
+    line.split_whitespace().find_map(|tok| tok.strip_prefix(&prefix)?.parse::<u64>().ok())
+}
+
+// Hand a persistent disk cell over from `src` to `dst` via `CellMove`, retrying across transient
+// nemesis partitions/pauses and aborting cleanly if `start` succeeded on `src` and `receive`
+// failed.
+fn handover_cell(
+    hosts: &[Ipv4Addr],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    cell: &str,
+    src_tok: u64,
+    dst_tok: u64,
+) -> Result<bool> {
+    let src_peer = format!("{src}:7000");
+    for _ in 0..6 {
+        check_panics(hosts)?;
+        let plan_cmd = format!(
+            "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move plan-persistent \
+             /run/cladefsd/control.sock {cell} {src_peer} {src_tok} {dst_tok}"
+        );
+        let Ok(plan_out) = agent_exec_checked(src, 8_000, &plan_cmd) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let Some(plan) = first_token(&plan_out).map(str::to_owned) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+
+        // Best-effort pre-copy (may be interrupted by nemesis; start+receive still transfers).
+        let _ = agent_exec(
+            dst,
+            10_000,
+            &format!(
+                "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move pre-copy \
+                 /run/cladefsd/control.sock {plan}"
+            ),
+        );
+
+        let Ok(quiesced_out) = agent_exec_checked(
+            src,
+            8_000,
+            &format!(
+                "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move quiesce \
+                 /run/cladefsd/control.sock {plan}"
+            ),
+        ) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let Some(quiesced) = first_token(&quiesced_out).map(str::to_owned) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+
+        let Ok(offered_out) = agent_exec_checked(
+            src,
+            10_000,
+            &format!(
+                "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move start \
+                 /run/cladefsd/control.sock {quiesced}"
+            ),
+        ) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let Some(offered) = first_token(&offered_out).map(str::to_owned) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+
+        if agent_exec_checked(
+            dst,
+            15_000,
+            &format!(
+                "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move receive \
+                 /run/cladefsd/control.sock {offered}"
+            ),
+        )
+        .is_ok()
+        {
+            // Best-effort finish on source; once receive succeeded, target owns the cell.
+            let _ = agent_exec(
+                src,
+                8_000,
+                &format!(
+                    "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move finish \
+                     /run/cladefsd/control.sock {offered}"
+                ),
+            );
+            return Ok(true);
+        }
+
+        // Receive failed (e.g., partition): ask source to abort so we learn whether target moved it.
+        if let Ok(aborted_out) = agent_exec_checked(
+            src,
+            8_000,
+            &format!(
+                "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move abort \
+                 /run/cladefsd/control.sock {offered}"
+            ),
+        ) && first_token(&aborted_out) == Some("MOVED")
+        {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(false)
+}
+
+// Drain and replace a host pod after migrating its VM off: removes the departing host from the
+// surviving host's peer list, sends SIGTERM with `/tmp/pod-wipe-on-restart` so cladefsd drains
+// clean and boots a fresh empty-disk pod incarnation, then restores the peer list.
+fn drain_and_replace_pod(hosts: &[Ipv4Addr], depart: Ipv4Addr, survivor: Ipv4Addr) -> Result<()> {
+    // Best-effort peer list shrink before draining `depart`; partitions may drop this RPC.
+    let _ = agent_exec(
+        survivor,
+        4_000,
+        &format!(
+            "cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers {survivor}:7000"
+        ),
+    );
+    let drain_cmd = r#"touch /tmp/pod-wipe-on-restart; PID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); if [ -n "$PID" ]; then kill -TERM "$PID" 2>/dev/null || true; _i=0; while [ "$_i" -lt 100 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.05; _i=$((_i + 1)); done; if kill -0 "$PID" 2>/dev/null; then rm -f /tmp/pod-wipe-on-restart; echo "DRAIN_TIMEOUT"; exit 1; fi; fi; echo "DRAIN_OK""#;
+    let drain_timed_out = match agent_exec(depart, 8_000, drain_cmd) {
+        ExecReply::Ok(_, body) | ExecReply::Timeout(body) | ExecReply::Truncated { body, .. } => {
+            body.contains("DRAIN_TIMEOUT")
+        }
+        ExecReply::Unreachable(_) => false,
+    };
+    if drain_timed_out {
+        check_panics(hosts)?;
+        eprintln!("vm_handover: pod drain on {depart} timed out (likely partitioned); continuing");
+        return Ok(());
+    }
+    check_panics(hosts)?;
+    if wait_host_ready(depart, 80).is_ok() {
+        let all_peers = "10.0.0.2:7000 10.0.0.3:7000";
+        // Best-effort peer list restoration after replacement pod comes up.
+        let _ = agent_exec(
+            survivor,
+            4_000,
+            &format!(
+                "cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers {all_peers}"
+            ),
+        );
+        let _ = agent_exec(
+            depart,
+            4_000,
+            &format!(
+                "cladefsctl --socket /run/cladefsd/control.sock --timeout 3 set-peers {all_peers}"
+            ),
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +634,7 @@ fn chaos_oracle(suite: &str) -> Result<()> {
         .suite()
 )]
 fn k8s_rolling_churn() -> Result<()> {
-    chaos_client("k8s_rolling_churn", &["--zones", "zone-a,zone-b,zone-c"])
+    chaos_client("k8s_rolling_churn", &["zone-a", "zone-b", "zone-c"])
 }
 
 #[falsim_test::test(
@@ -197,17 +689,235 @@ fn discard_resize() -> Result<()> {
 
 #[falsim_test::test(
     Cluster::standard("uffd_commit_vq")
-        .check_coverage(|c| check(c, &["uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims"]))
+        .check_coverage(|c| check(
+            c,
+            &["uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims", "uffd_vq_drain_restarted"]
+        ))
         .suite()
 )]
 fn uffd_commit_vq() -> Result<()> {
     let hosts = wait_and_checkpoint()?;
-    script("/app/guest/uffd_commit_vq.sh")?;
-    // UFFD can observe a transient create failure before any cells exist.
-    if !std::path::Path::new(MODEL).try_exists()? {
-        std::fs::write(MODEL, br#"{"cells":{}}"#)?;
+    let host_a = hosts[0];
+    let vq_rounds = env_parse::<u64>("CHAOS_VQ_ROUNDS", 2)?.max(10);
+    let vq_threads = env_parse::<u64>("CHAOS_VQ_THREADS", 4)?;
+    let workers = env_parse::<usize>("CHAOS_WORKERS", 4)?;
+    let budget_ms = env_parse::<u64>("CHAOS_BUDGET_MS", 1500)?;
+
+    // Create a dedicated memory cell on host-a via chaos-agent (retry across startup races).
+    let mut mem_cell: Option<String> = None;
+    for _ in 0..5 {
+        if let ExecReply::Ok(0, body) = uffd_agent_exec(
+            host_a,
+            5_000,
+            "cladefs-memory-driver create-ephemeral-memory /run/cladefsd/control.sock 1048576",
+        ) && let Some(id) = first_token(&body)
+        {
+            mem_cell = Some(id.to_owned());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
-    audit_cluster(&hosts)
+    let Some(mem_cell) = mem_cell else {
+        eprintln!("uffd_commit_vq: failed to create memory cell on host-a");
+        check_panics(&hosts)?;
+        let empty_model = json!({"cells": []});
+        return audit_cluster(&hosts, Some(&empty_model));
+    };
+
+    // Concurrently hit host-a/host-b with the in-process chaos orchestrator.
+    let stop = Arc::new(AtomicBool::new(false));
+    let orch_opts = OrchestrateOptions {
+        hosts: hosts.iter().map(|h| format!("{h}:9101")).collect(),
+        zones: Vec::new(),
+        suite: "concurrent_control".to_owned(),
+        workers,
+        budget_ms,
+        stop: Some(Arc::clone(&stop)),
+    };
+    let orch_handle = std::thread::spawn(move || chaos_client::orchestrate(orch_opts));
+    let abort_orch = |stop: &AtomicBool, handle: std::thread::JoinHandle<Result<Value>>| {
+        stop.store(true, Ordering::Release);
+        // Foreground failure already reported via `report_fail`; wait for the cancelled
+        // orchestrator thread to unwind without masking the primary error.
+        let _ = handle.join();
+    };
+
+    // Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + clean-node reclaim + reopen
+    // integrity stress on host-a. `commit-vq-stress` triggers `ShrinkMemory(0)` in-process
+    // concurrently with faults & commits.
+    let phase1_cmd = format!(
+        "cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock \
+         --control /run/cladefsd/control.sock --cell {mem_cell} \
+         --rounds {vq_rounds} --threads {vq_threads} --reclaim-nodes 4"
+    );
+    match uffd_agent_exec(host_a, 6_000, &phase1_cmd) {
+        ExecReply::Ok(rc, body) => {
+            println!("RC {rc} {}\n{body}", body.len());
+            if body.contains("UFFD_CORRUPT") || rc == 99 {
+                report_fail(
+                    "uffd_vq_corrupt",
+                    "DRIVER_FAIL",
+                    &format!("phase1 rc={rc} host-a cell={mem_cell}"),
+                );
+                abort_orch(&stop, orch_handle);
+                bail!("uffd_vq_corrupt phase1 rc={rc} cell={mem_cell}");
+            }
+        }
+        ExecReply::Timeout(body) => {
+            println!("TIMEOUT {}\n{body}", body.len());
+            if body.contains("UFFD_CORRUPT") {
+                report_fail(
+                    "uffd_vq_corrupt",
+                    "DRIVER_FAIL",
+                    &format!("phase1 timeout host-a cell={mem_cell}"),
+                );
+                abort_orch(&stop, orch_handle);
+                bail!("uffd_vq_corrupt phase1 timeout cell={mem_cell}");
+            }
+        }
+        ExecReply::Truncated { rc, body, err } => {
+            eprintln!("uffd_commit_vq phase1 truncated (rc={rc:?}): {err}\n{body}");
+            if rc == Some(99) || body.contains("UFFD_CORRUPT") {
+                report_fail(
+                    "uffd_vq_corrupt",
+                    "DRIVER_FAIL",
+                    &format!("phase1 truncated rc={rc:?} host-a cell={mem_cell}"),
+                );
+                abort_orch(&stop, orch_handle);
+                bail!("uffd_vq_corrupt phase1 truncated rc={rc:?} cell={mem_cell}");
+            }
+        }
+        ExecReply::Unreachable(err) => {
+            eprintln!("uffd_commit_vq phase1 unreachable: {err}");
+        }
+    }
+    if let Err(err) = check_panics(&hosts) {
+        abort_orch(&stop, orch_handle);
+        return Err(err);
+    }
+
+    // Foreground Phase 2: SIGTERM clean drain while UFFD + F_COMMIT_VQ is actively running.
+    let drain_cmd = format!(
+        "cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock \
+         --control /run/cladefsd/control.sock --cell {mem_cell} \
+         --rounds 6 --threads {vq_threads} --seed 99"
+    );
+    let drain_handle = std::thread::spawn(move || uffd_agent_exec(host_a, 4_000, &drain_cmd));
+    std::thread::sleep(Duration::from_millis(150));
+    let sigterm_reply = uffd_agent_exec(
+        host_a,
+        2_000,
+        r#"if [ -f /run/cladefsd/cladefsd.pid ]; then pid="$(cat /run/cladefsd/cladefsd.pid)"; if [ -n "$pid" ] && : > "/tmp/uffd-sigterm.${pid}" && kill -TERM "$pid" 2>/dev/null; then printf 'SIGNALED %s\n' "$pid"; fi; fi"#,
+    );
+    let signaled_pid: Option<u32> = match &sigterm_reply {
+        ExecReply::Ok(0, body) => {
+            body.lines().find_map(|line| line.strip_prefix("SIGNALED ")?.trim().parse::<u32>().ok())
+        }
+        ExecReply::Ok(rc, body) => {
+            eprintln!("uffd_commit_vq sigterm rc={rc}: {body}");
+            None
+        }
+        ExecReply::Timeout(body) => {
+            eprintln!("uffd_commit_vq sigterm timeout: {body}");
+            None
+        }
+        ExecReply::Truncated { err, .. } | ExecReply::Unreachable(err) => {
+            eprintln!("uffd_commit_vq sigterm unreachable (partitioned): {err}");
+            None
+        }
+    };
+    let drain_reply = match drain_handle.join() {
+        Ok(reply) => reply,
+        Err(_) => {
+            report_fail(
+                "uffd_vq_drain_panic",
+                "DRIVER_FAIL",
+                &format!("drain stress thread panicked host-a cell={mem_cell}"),
+            );
+            abort_orch(&stop, orch_handle);
+            bail!("uffd_vq_drain_panic cell={mem_cell}");
+        }
+    };
+    let corrupt = match &drain_reply {
+        ExecReply::Ok(rc, body) => *rc == 99 || body.contains("UFFD_CORRUPT"),
+        ExecReply::Timeout(body) => body.contains("UFFD_CORRUPT"),
+        ExecReply::Truncated { rc, body, .. } => *rc == Some(99) || body.contains("UFFD_CORRUPT"),
+        ExecReply::Unreachable(_) => false,
+    };
+    if corrupt {
+        report_fail("uffd_vq_corrupt", "DRIVER_FAIL", &format!("drain host-a cell={mem_cell}"));
+        match drain_reply {
+            ExecReply::Ok(_, body)
+            | ExecReply::Timeout(body)
+            | ExecReply::Truncated { body, .. } => eprintln!("{body}"),
+            ExecReply::Unreachable(_) => {}
+        }
+        abort_orch(&stop, orch_handle);
+        bail!("uffd_vq_corrupt during drain cell={mem_cell}");
+    }
+
+    // Join the concurrent orchestrator BEFORE waiting for SIGTERM drain exit so `orchestrate`
+    // releases all long-lived `CellClient` pidfds via `CloseAllCells` (TASK-79.100); otherwise a
+    // live `keep_open` chaos handle on host-a intentionally keeps `cladefsd` draining until the
+    // orchestrator closes it.
+    let model = orch_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("concurrent orchestrator thread panicked"))??;
+
+    // Verify host-a drained cleanly (exit status 0 recorded in `/tmp/cladefsd-exit.<old_pid>`)
+    // without hanging or panicking and came back as a fresh incarnation when SIGTERM was
+    // acknowledged. Confirm `CloseAllCells` on host-a's agent before attributing a stalled drain
+    // to `cladefsd` (TASK-79.100).
+    let close_acked = close_agent_cells(host_a);
+    if let Some(old_pid) = signaled_pid {
+        match wait_host_restarted(host_a, old_pid, 60) {
+            Ok(true) => falsim_device::probe("uffd_vq_drain_restarted"),
+            Ok(false) => {
+                eprintln!(
+                    "uffd_commit_vq: host-a pid {old_pid} restarted without clean exit-0 record \
+                     (failed drain or cold host replacement); skipping uffd_vq_drain_restarted"
+                );
+            }
+            Err(err) => {
+                check_panics(&hosts)?;
+                if close_acked && host_can_reach_s3(host_a) {
+                    report_fail(
+                        "uffd_vq_drain_hang",
+                        "DRIVER_FAIL",
+                        &format!("host-a pid {old_pid} did not drain and recover after SIGTERM"),
+                    );
+                    return Err(err);
+                }
+                eprintln!(
+                    "uffd_commit_vq: host-a pid {old_pid} did not finish draining \
+                     (close_acked={close_acked}, likely partitioned from S3/driver); \
+                     skipping uffd_vq_drain_restarted probe on this branch"
+                );
+            }
+        }
+    } else {
+        eprintln!(
+            "uffd_commit_vq: SIGTERM not acknowledged on host-a (likely partitioned); \
+             skipping uffd_vq_drain_restarted probe on this branch"
+        );
+        if let Err(err) = wait_host_ready(host_a, 60) {
+            check_panics(&hosts)?;
+            if close_acked && host_can_reach_s3(host_a) {
+                report_fail(
+                    "uffd_vq_drain_hang",
+                    "DRIVER_FAIL",
+                    "host-a did not recover after partitioned drain attempt",
+                );
+                return Err(err);
+            }
+        }
+    }
+    check_panics(&hosts)?;
+
+    // Best-effort cleanup of the ephemeral memory cell before cluster audit; failure is non-fatal.
+    let _ = uffd_agent_exec(host_a, 2_000, &format!("cladefsctl --timeout 2 delete {mem_cell}"));
+
+    audit_cluster(&hosts, Some(&model))
 }
 
 #[falsim_test::test(
@@ -352,7 +1062,146 @@ fn lifecycle_acl() -> Result<()> {
         .suite()
 )]
 fn vm_crash() -> Result<()> {
-    script("/app/guest/vm_host.sh")
+    ensure_falsim_devices()?;
+
+    let vm_host_fail = |id: &str, msg: &str| -> anyhow::Error {
+        report_fail(id, "VM_HOST_FAILED", msg);
+        dump_log_tail("/tmp/logs/cladefsd.log", 40);
+        anyhow::anyhow!("VM_HOST_FAILED {id}: {msg}")
+    };
+
+    let disk_private_bytes = env_or("CLADEFS_DISK_PRIVATE_BYTES", "16384");
+    let log_level = env_or("CLADEFS_LOG_LEVEL", "info");
+    let daemon_mem_bytes = env_or("DAEMON_MEM_BYTES", "67108864");
+    let daemon_headroom_bytes = env_or("DAEMON_HEADROOM_BYTES", "16777216");
+    let vm_rounds = env_or("VM_ROUNDS", "3");
+    let vm_steps = env_or("VM_STEPS", "24");
+    let vm_vcpus = env_or("VM_VCPUS", "2");
+
+    for dir in ["/run/cladefsd", "/run/vm", "/data/cells", "/data/bucket", "/tmp/logs"] {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
+    }
+    if !std::fs::metadata("/dev/kvm").is_ok_and(|m| m.file_type().is_char_device()) {
+        return Err(vm_host_fail("vm_host", "this node has no /dev/kvm: is nested_kvm on?"));
+    }
+
+    let config = format!(
+        r#"[daemon]
+vm_socket = "/run/cladefsd/vms.sock"
+control_socket = "/run/cladefsd/control.sock"
+token = 1
+
+[bucket]
+url = "file:///data/bucket"
+
+[memory]
+bytes = "{daemon_mem_bytes}"
+headroom = "{daemon_headroom_bytes}"
+
+[disk]
+cache_cap = "8388608"
+part_cache = true
+
+[[disks]]
+id = "disk-0"
+path = "/data/cells"
+"#
+    );
+    std::fs::write("/tmp/cladefsd.toml", config).context("writing /tmp/cladefsd.toml")?;
+
+    let fmt_status = Command::new("cladefsctl")
+        .args(["format-bucket", "file:///data/bucket"])
+        .env("CLADEFS_MASTER_KEY", MASTER_KEY)
+        .env("CLADEFS_DISK_PRIVATE_BYTES", &disk_private_bytes)
+        .env("CLADEFS_LOG_LEVEL", &log_level)
+        .status()
+        .context("running cladefsctl format-bucket")?;
+    ensure!(fmt_status.success(), "cladefsctl format-bucket exited with {fmt_status}");
+
+    // Run cladefsd with injected failures enabled (board #19967): cladefs-vm-crash detects when a
+    // round's disk failed and checks that the disk holds a valid ordered prefix of acknowledged
+    // steps.
+    let log_out = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open("/tmp/logs/cladefsd.log")
+        .context("opening /tmp/logs/cladefsd.log")?;
+    let log_err = log_out.try_clone().context("cloning cladefsd.log fd")?;
+    let mut daemon = Command::new("cladefsd")
+        .args(["--config", "/tmp/cladefsd.toml"])
+        .env("CLADEFS_MASTER_KEY", MASTER_KEY)
+        .env("CLADEFS_DISK_PRIVATE_BYTES", &disk_private_bytes)
+        .env("CLADEFS_LOG_LEVEL", &log_level)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .context("starting cladefsd")?;
+
+    let mut ready = false;
+    for _ in 0..200 {
+        let probe_ok = Command::new("cladefsctl")
+            .args(["--socket", "/run/cladefsd/control.sock", "cells"])
+            .env("CLADEFS_MASTER_KEY", MASTER_KEY)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if probe_ok {
+            ready = true;
+            break;
+        }
+        if daemon.try_wait()?.is_some() {
+            return Err(vm_host_fail("cladefsd_exited", "before it served"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !ready {
+        return Err(vm_host_fail("cladefsd_unready", "after 200 tries"));
+    }
+
+    // Edge coverage is the daemon's, not the harness's; its probes count all the same.
+    let vm_status = Command::new("cladefs-vm-crash")
+        .args([
+            "host",
+            "/run/cladefsd/control.sock",
+            "/run/cladefsd/vms.sock",
+            "/app/vm",
+            "/run/vm",
+            "--rounds",
+            &vm_rounds,
+            "--steps",
+            &vm_steps,
+            "--vcpus",
+            &vm_vcpus,
+            "--daemon-log",
+            "/tmp/logs/cladefsd.log",
+        ])
+        .env("CLADEFS_MASTER_KEY", MASTER_KEY)
+        .env("CLADEFS_DISK_PRIVATE_BYTES", &disk_private_bytes)
+        .env("CLADEFS_LOG_LEVEL", &log_level)
+        .env("CLADEFS_FALSIM_NO_SANCOV", "1")
+        .status()
+        .context("running cladefs-vm-crash host")?;
+
+    if !vm_status.success() {
+        dump_log_tail("/run/vm/firecracker.log", 40);
+        dump_log_tail("/tmp/logs/cladefsd.log", 40);
+    }
+    if let Ok(raw) = std::fs::read("/tmp/logs/cladefsd.log") {
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(line) =
+            text.lines().find(|l| l.contains("panicked at") || l.contains("BUGGIFY VIOLATION"))
+        {
+            return Err(vm_host_fail("cladefsd_panic", line));
+        }
+    }
+    if daemon.try_wait()?.is_some() {
+        return Err(vm_host_fail("cladefsd_exited", "while VMs ran"));
+    }
+    ensure!(vm_status.success(), "cladefs-vm-crash host exited with {vm_status}");
+    Ok(())
 }
 
 #[falsim_test::test(
@@ -365,9 +1214,177 @@ fn vm_crash() -> Result<()> {
         .suite()
 )]
 fn vm_handover() -> Result<()> {
-    script("/app/guest/vm_handover_driver.sh")?;
-    if std::path::Path::new("/tmp/handover-received").try_exists()? {
+    ensure_falsim_devices()?;
+
+    let vm_rounds = env_parse::<u64>("VM_ROUNDS", 2)?;
+    let vm_steps = env_parse::<u64>("VM_STEPS", 12)?;
+    let vm_vcpus = env_parse::<u64>("VM_VCPUS", 2)?;
+    let host_a = Ipv4Addr::new(10, 0, 0, 2);
+    let host_b = Ipv4Addr::new(10, 0, 0, 3);
+    let hosts = [host_a, host_b];
+
+    if let Err(err) = wait_host_ready(host_a, 80) {
+        report_fail("vm_handover_host_a_unready", "VM_HANDOVER_FAIL", "host-a unready");
+        return Err(err);
+    }
+    if let Err(err) = wait_host_ready(host_b, 80) {
+        report_fail("vm_handover_host_b_unready", "VM_HANDOVER_FAIL", "host-b unready");
+        return Err(err);
+    }
+
+    // Ensure work dirs exist on both hosts.
+    agent_exec_checked(host_a, 3_000, "mkdir -p /run/vm")?;
+    agent_exec_checked(host_b, 3_000, "mkdir -p /run/vm")?;
+
+    // Create and format the disk cell on host-a BEFORE signaling setup_complete so every branch
+    // forks from an already-formatted multi-host cluster.
+    let create_out = agent_exec_checked(
+        host_a,
+        10_000,
+        &format!(
+            "cladefsctl --socket /run/cladefsd/control.sock --timeout 5 create {VM_HANDOVER_DISK_BYTES}"
+        ),
+    );
+    let cell = match create_out.ok().and_then(|out| first_token(&out).map(str::to_owned)) {
+        Some(id) => id,
+        None => {
+            report_fail(
+                "vm_handover_create",
+                "VM_HANDOVER_FAIL",
+                "failed to create disk cell on host-a",
+            );
+            bail!("failed to create disk cell on host-a");
+        }
+    };
+
+    let format_cmd = format!(
+        "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-vm-crash host-round \
+         /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm \
+         --cell {cell} --seed 0 --durable 0 --steps 0 --vcpus {vm_vcpus} \
+         --format --daemon-log /tmp/logs/cladefsd.log"
+    );
+    if let Err(err) = agent_exec_checked(host_a, 45_000, &format_cmd) {
+        report_fail(
+            "vm_handover_format",
+            "VM_HANDOVER_FAIL",
+            &format!("formatting cell {cell} on host-a failed"),
+        );
+        return Err(err);
+    }
+
+    falsim_device::setup_complete();
+
+    let seed = falsim_device::below(u64::MAX);
+    if seed != 0 {
+        falsim_device::probe("vm_crash_seed_drawn");
+    }
+
+    let mut owner = host_a;
+    let mut other = host_b;
+    let mut token: u64 = 1;
+    let mut durable: u64 = 0;
+    let mut may_lose = false;
+    let mut handover_received = false;
+
+    for round in 1..=vm_rounds {
+        check_panics(&hosts)?;
+        let mut extra = String::new();
+        if may_lose {
+            extra.push_str(" --may-lose");
+        }
+        // Kill mid-write on odd rounds, cleanly stop on even rounds before handing over.
+        if round % 2 == 1 {
+            extra.push_str(" --kill");
+        }
+        let round_cmd = format!(
+            "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-vm-crash host-round \
+             /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm \
+             --cell {cell} --seed {seed} --durable {durable} --steps {vm_steps} \
+             --vcpus {vm_vcpus} --daemon-log /tmp/logs/cladefsd.log{extra}"
+        );
+        let res = match agent_exec_checked(owner, 45_000, &round_cmd) {
+            Ok(out) => out,
+            Err(err) => {
+                check_panics(&hosts)?;
+                report_fail(
+                    "vm_handover_round",
+                    "VM_HANDOVER_FAIL",
+                    &format!("round={round} owner={owner} cell={cell} durable={durable} failed"),
+                );
+                return Err(err);
+            }
+        };
+        let Some(line) = res.lines().rfind(|l| l.contains("VM_ROUND_RESULT")) else {
+            report_fail(
+                "vm_handover_parse",
+                "VM_HANDOVER_FAIL",
+                &format!("missing VM_ROUND_RESULT on round {round}"),
+            );
+            bail!("missing VM_ROUND_RESULT on round {round}");
+        };
+        let Some(new_durable) = parse_kv_u64(line, "durable") else {
+            report_fail(
+                "vm_handover_parse",
+                "VM_HANDOVER_FAIL",
+                &format!("missing durable= in {line:?}"),
+            );
+            bail!("missing durable= in {line:?}");
+        };
+        let Some(disk_failed) = parse_kv_u64(line, "disk_failed").filter(|&v| v <= 1) else {
+            report_fail(
+                "vm_handover_parse",
+                "VM_HANDOVER_FAIL",
+                &format!("missing or invalid disk_failed= in {line:?}"),
+            );
+            bail!("missing or invalid disk_failed= in {line:?}");
+        };
+        durable = new_durable;
+        may_lose = disk_failed != 0;
+
+        let next_token = token + 1;
+        if handover_cell(&hosts, owner, other, &cell, token, next_token)? {
+            handover_received = true;
+            token = next_token;
+            let old_owner = owner;
+            owner = other;
+            other = old_owner;
+            // Exercise Kubernetes-style pod termination + wiped-disk replacement on the evacuated
+            // host.
+            drain_and_replace_pod(&hosts, old_owner, owner)?;
+        } else {
+            // If nemesis kept the cluster partitioned across all retries, keep verifying on
+            // current owner.
+            eprintln!(
+                "vm_handover: round {round} handover skipped after retries (partitioned); \
+                 continuing on {owner}"
+            );
+        }
+    }
+
+    // Final verification VM round on the new owner (steps=0: mount, verify every step, clean
+    // reboot).
+    check_panics(&hosts)?;
+    let extra = if may_lose { " --may-lose" } else { "" };
+    let final_cmd = format!(
+        "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-vm-crash host-round \
+         /run/cladefsd/control.sock /run/cladefsd/vms.sock /app/vm /run/vm \
+         --cell {cell} --seed {seed} --durable {durable} --steps 0 \
+         --vcpus {vm_vcpus} --daemon-log /tmp/logs/cladefsd.log{extra}"
+    );
+    if let Err(err) = agent_exec_checked(owner, 45_000, &final_cmd) {
+        check_panics(&hosts)?;
+        report_fail(
+            "vm_handover_final_check",
+            "VM_HANDOVER_FAIL",
+            &format!("final check on {owner} cell={cell} durable={durable} failed"),
+        );
+        return Err(err);
+    }
+
+    check_panics(&hosts)?;
+    if handover_received {
         falsim_test::sdk::probe!("vm_handover_verified");
     }
+    println!("VM_HANDOVER_OK cell={cell} durable={durable} owner={owner} rounds={vm_rounds}");
     Ok(())
 }
