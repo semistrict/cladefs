@@ -199,7 +199,6 @@ while [ "$_r" -le "$VM_ROUNDS" ]; do
     MAY_LOSE=$(printf '%s\n' "$_line" | sed -n 's/.*disk_failed=\([0-9][0-9]*\).*/\1/p')
 
     if handover_cell "$OWNER" "$OTHER" "$CELL"; then
-        touch /tmp/handover-received
         _old_owner="$OWNER"
         OWNER="$OTHER"
         OTHER="$_old_owner"

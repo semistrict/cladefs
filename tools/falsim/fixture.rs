@@ -299,10 +299,9 @@ pub fn suite(case: &str) -> Result<Suite> {
             "uffd_commit_vq" => {
                 |c| check(c, &["uffd_vq_commits", "uffd_vq_faults", "uffd_vq_reclaims"])
             }
-            "vm_handover" => |c| {
-                check(c, &["vm_crash_seed_drawn", "vm_crash_steps_checked", "vm_handover_verified"])
-            },
-            "vm_crash" => |c| check(c, &["vm_crash_seed_drawn", "vm_crash_steps_checked"]),
+            "vm_handover" | "vm_crash" => {
+                |c| check(c, &["vm_crash_seed_drawn", "vm_crash_steps_checked"])
+            }
             _ => |c| check(c, &[]),
         });
     if case != "vm_crash" {

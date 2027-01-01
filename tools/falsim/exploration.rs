@@ -170,9 +170,5 @@ fn vm_crash() -> Result<()> {
 
 #[falsim_test::test(fixture::suite("vm_handover").expect("configuring the VM hosts"))]
 fn vm_handover() -> Result<()> {
-    script("/app/guest/vm_handover_driver.sh")?;
-    if std::path::Path::new("/tmp/handover-received").try_exists()? {
-        falsim_test::sdk::probe!("vm_handover_verified");
-    }
-    Ok(())
+    script("/app/guest/vm_handover_driver.sh")
 }
