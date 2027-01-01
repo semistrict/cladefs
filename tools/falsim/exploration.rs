@@ -1034,31 +1034,246 @@ fn pressure_reclaim_gc() -> Result<()> {
     chaos_client("pressure_reclaim_gc", &[])
 }
 
+/// What only bad or missing data makes `extent-verify` say: never a fault that passes.
 fn is_verify_corruption(body: &str) -> bool {
     body.contains("CORRUPT")
         || body.contains("recovered commits")
         || body.contains("expected tag")
         || body.contains("forbidden tag")
-        || body.contains("missing/unreadable live extent")
+        || body.contains("root version")
+        || body.contains("in root")
+        || body.contains("not valid UTF-8")
         || body.contains("DATA_LOSS")
         || body.contains("BUGGIFY VIOLATION")
         || body.contains("panicked at")
 }
 
-/// Targeted Peer WAL reachability suite enforcing the two `sometimes` goals that default 128 MiB
-/// workloads do not reach:
-/// 1. `peer_wal.recovery_with_own_extents` — writing a 4 MiB (`large_extent`) own extent in a Peer
-///    WAL commit, crashing and wiping the writer pod before S3 upload, and taking over on the
-///    backup peer with full byte-for-byte readback verification.
-/// 2. `peer_wal.sent_after_waiting_for_room` — streaming multi-MiB commits against a 6 MiB
-///    `[peers].wal_recovery_limit` while an earlier segment uploads and trims, forcing a commit to
-///    wait for Peer WAL backlog room and then resume sending to the backup peer.
+/// The daemon's words for `bucket_cell::Error::WalRestarted` alone: the backup peer is back
+/// without what it held. `WalHeld` and `WalUnreadable` may pass, so they are retried.
+const WAL_RESTARTED: &str = "which restarted with a new incarnation";
+
+/// Shell that names the daemon about to acknowledge commits, as `WRITER pid=N`, and marks its boot
+/// (`/tmp` goes with the VM), so that [`PeerWalCell::writer_is_gone`] can tell it from a later one.
+const NAME_WRITER: &str = r#"PID=$(cat /run/cladefsd/cladefsd.pid) && [ -n "$PID" ] && kill -0 "$PID" && : > "/tmp/peer-wal-writer.$PID" && echo "WRITER pid=$PID" || exit 3; "#;
+
+/// A cell of [`peer_wal_reachability`]'s, and what its guest was told is durable.
+struct PeerWalCell {
+    id: String,
+    /// The commits acknowledged, which every readback must find.
+    committed: u64,
+    /// Those of them acknowledged from the bucket, which outlive both the writer and its peer.
+    uploaded: u64,
+    /// The host and daemon that acknowledged the last of them.
+    writer: (Ipv4Addr, u64),
+    next_token: u64,
+}
+
+/// What became of a cell's acknowledged commits.
+#[derive(PartialEq)]
+enum Readback {
+    Verified,
+    /// The writer's daemon and its backup peer both ended before the bucket had the tail, which
+    /// one backup peer does not survive.
+    DoubleLoss,
+}
+
+impl PeerWalCell {
+    /// A new `Fsync::Wal` cell on `host` with one commit in the bucket.
+    fn create(hosts: &[Ipv4Addr], host: Ipv4Addr, deadline: Instant) -> Result<Self> {
+        // The bursts of a branch whose hosts keep failing have to fit.
+        const CAPACITY: u64 = 256 << 20;
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            check_panics(hosts)?;
+            let made = agent_exec(
+                host,
+                6_000,
+                &format!(
+                    "cladefsctl --socket /run/cladefsd/control.sock --timeout 5 \
+                     create --fsync wal {CAPACITY}"
+                ),
+            );
+            if let ExecReply::Ok(0, body) = &made
+                && let Some(id) = first_token(body)
+            {
+                let mut cell = Self {
+                    id: id.to_owned(),
+                    committed: 0,
+                    uploaded: 0,
+                    writer: (host, 0),
+                    next_token: 2,
+                };
+                // A replaced host has lost the cell before its first commit: make another then.
+                for _ in 0..4 {
+                    let flags = "--count 1 --blocks 1 --mode uploaded --seed 11 --tag init";
+                    last = exec_text(&cell.write(host, 8_000, "", flags, "")).to_owned();
+                    if cell.committed > 0 {
+                        cell.uploaded = cell.committed;
+                        return Ok(cell);
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            } else {
+                last = exec_text(&made).to_owned();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        report_fail("peer_wal_create_stuck", "DRIVER_FAIL", &format!("host={host} {last}"));
+        bail!("no cell could be made on {host}: {last}")
+    }
+
+    /// Runs `extent-write` with `flags` on `host`, started after `before`, then `after` if it
+    /// succeeded, counting what was acknowledged however it ended.
+    fn write(
+        &mut self,
+        host: Ipv4Addr,
+        timeout_ms: u64,
+        before: &str,
+        flags: &str,
+        after: &str,
+    ) -> ExecReply {
+        let id = &self.id;
+        let reply = agent_exec(
+            host,
+            timeout_ms,
+            &format!(
+                "{NAME_WRITER}{before}CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
+                 /run/cladefsd/vms.sock {id} {flags} || exit 4; {after}"
+            ),
+        );
+        let body = exec_text(&reply);
+        let acked = body
+            .lines()
+            .filter(|line| line.starts_with("COMMIT_ACK "))
+            .filter_map(|line| parse_kv_u64(line, "commits"))
+            .max();
+        if let Some(acked) = acked {
+            self.committed = self.committed.max(acked);
+            if let Some(pid) = writer_pid(body) {
+                self.writer = (host, pid);
+            }
+        }
+        reply
+    }
+
+    /// Whether the daemon that acknowledged the last commits is known to have ended.
+    fn writer_is_gone(&self) -> bool {
+        let (host, pid) = self.writer;
+        let same = format!(
+            r#"if [ -e /tmp/peer-wal-writer.{pid} ] && [ "$(cat /run/cladefsd/cladefsd.pid 2>/dev/null)" = {pid} ] && kill -0 {pid} 2>/dev/null; then echo SAME; else echo GONE; fi"#
+        );
+        matches!(agent_exec(host, 2_000, &same), ExecReply::Ok(0, body) if body.contains("GONE"))
+    }
+
+    /// Reads every acknowledged commit back on `host`, taking the cell there if it isn't there.
+    ///
+    /// Faults pass, so it goes on until `deadline`, and a cell that can't be read by then fails the
+    /// branch: it is one that never opens again. Only a proven [`Readback::DoubleLoss`] excuses it.
+    fn read_back(
+        &mut self,
+        hosts: &[Ipv4Addr],
+        host: Ipv4Addr,
+        expect_tag: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Readback> {
+        let id = self.id.clone();
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            check_panics(hosts)?;
+            let expect = expect_tag.map(|tag| format!("--expect-tag {tag}")).unwrap_or_default();
+            let verified = agent_exec(
+                host,
+                10_000,
+                &format!(
+                    "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-verify \
+                     /run/cladefsd/vms.sock {id} --min-commits {} {expect}",
+                    self.committed
+                ),
+            );
+            match &verified {
+                ExecReply::Ok(0, _) => return Ok(Readback::Verified),
+                ExecReply::Ok(rc, body) if is_verify_corruption(body) => {
+                    let msg = format!("cell={id} committed={} rc={rc} {body}", self.committed);
+                    report_fail("peer_wal_acked_commit_lost", "DRIVER_FAIL", &msg);
+                    bail!("peer_wal_acked_commit_lost {msg}");
+                }
+                ExecReply::Ok(..)
+                | ExecReply::Timeout(_)
+                | ExecReply::Truncated { .. }
+                | ExecReply::Unreachable(_) => {}
+            }
+
+            // Refused if the host has the cell's directory, whose log a take must not pass over.
+            // `sync` then opens the cell, and says why it can't be where the VM socket has an errno.
+            let token = self.next_token;
+            self.next_token += 1;
+            let taken = agent_exec(
+                host,
+                18_000,
+                &format!(
+                    "{NAME_WRITER}cladefsctl --socket /run/cladefsd/control.sock --timeout 8 \
+                     take --fsync wal {} {id} {token} 2>&1 && echo TAKEN || \
+                     cladefsctl --socket /run/cladefsd/control.sock --timeout 8 sync {id} 2>&1",
+                    256u64 << 20
+                ),
+            );
+            let took = exec_text(&taken);
+            if took.contains("TAKEN")
+                && let Some(pid) = writer_pid(took)
+            {
+                self.writer = (host, pid);
+            } else if took.contains(WAL_RESTARTED) && self.writer_is_gone() {
+                eprintln!("peer_wal_reachability: cell {id} lost its writer and its peer: {took}");
+                falsim_device::probe("peer_wal_double_loss");
+                self.committed = self.uploaded;
+                return Ok(Readback::DoubleLoss);
+            }
+            last = format!("verify: {} take: {took}", exec_text(&verified));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let msg = format!("cell={id} host={host} committed={} {last}", self.committed);
+        report_fail("peer_wal_cell_stuck", "DRIVER_FAIL", &msg);
+        bail!("peer_wal_cell_stuck {msg}")
+    }
+
+    fn model(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": "disk",
+            "expected_min_commits": self.committed,
+            "owner_host": self.writer.0.to_string(),
+        })
+    }
+}
+
+/// What a command said, or why nothing is known of it.
+fn exec_text(reply: &ExecReply) -> &str {
+    match reply {
+        ExecReply::Ok(_, body)
+        | ExecReply::Timeout(body)
+        | ExecReply::Truncated { body, .. }
+        | ExecReply::Unreachable(body) => body,
+    }
+}
+
+fn writer_pid(body: &str) -> Option<u64> {
+    body.lines().find(|line| line.starts_with("WRITER ")).and_then(|line| parse_kv_u64(line, "pid"))
+}
+
+/// Requires the two Peer WAL goals that no other suite's workload reaches:
+/// 1. `peer_wal.recovery_with_own_extents`: a 4 MiB own extent is acknowledged by the backup peer,
+///    the writer is killed and its disk wiped, and the peer's host takes the cell over.
+/// 2. `peer_wal.sent_after_waiting_for_room`: commits pass a 6 MiB `[peers].wal_recovery_limit`
+///    while earlier segments upload, so that one waits for room and then goes to the peer.
+///
+/// Every acknowledged commit is read back after each. The workload's deadline leaves the audit time
+/// before the branch's own limit, which would pass a cell that never opens for a slow branch.
 #[falsim_test::test(
     Cluster::standard("peer_wal_reachability")
-        .host_disk_mib(256)
-        .bucket_disk_mib(384)
+        .host_disk_mib(512)
+        .bucket_disk_mib(768)
         .host_env(&["CLADEFSD_WAL_RECOVERY_LIMIT=6MiB"])
-        .virtual_ms(60_000)
+        .virtual_ms(200_000)
         .check_coverage(|c| check(
             c,
             &[
@@ -1068,300 +1283,101 @@ fn is_verify_corruption(body: &str) -> bool {
                 "peer_wal.recovery_with_own_extents",
                 "peer_wal.waited_for_room",
                 "peer_wal.sent_after_waiting_for_room",
+                "peer_wal_own_extent_verified",
+                "peer_wal_room_burst_verified",
             ],
         ))
         .suite()
 )]
 fn peer_wal_reachability() -> Result<()> {
-    const CELL_CAPACITY: u64 = 67_108_864;
-
     let hosts = wait_and_checkpoint()?;
-    ensure!(hosts.len() >= 2, "peer_wal_reachability requires at least 2 hosts");
-    let host_a = hosts[0];
-    let host_b = hosts[1];
-    let mut model_cells: Vec<Value> = Vec::new();
+    let &[host_a, host_b, ..] = hosts.as_slice() else { bail!("two hosts are needed") };
+    let deadline = Instant::now() + Duration::from_secs(110);
 
-    // Phase 1: Large (>= 4 MiB) own-extent write replicated via Peer WAL, followed by immediate
-    // writer pod crash with ephemeral NVMe wipe and takeover + full byte verification on host-b.
-    let mut cell_a: Option<String> = None;
+    // Phase 1. Killed as soon as the commit is acknowledged, before the 1 s upload interval.
+    let mut own = PeerWalCell::create(&hosts, host_a, deadline)?;
+    // The supervisor wipes the disk only of the daemon named, killed by this signal, and leaves a
+    // receipt that it did.
+    let crash = r#"echo "$PID" > /tmp/pod-wipe-on-crash; kill -9 "$PID" || { rm -f /tmp/pod-wipe-on-crash; exit 5; }; i=0; while [ ! -e "/tmp/cladefsd-exit.$PID" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done; read -r RC WIPED < "/tmp/cladefsd-exit.$PID" || exit 6; echo "CRASHED rc=$RC wiped=$WIPED""#;
+    let mut crashed = false;
     for _ in 0..5 {
         check_panics(&hosts)?;
-        if let ExecReply::Ok(0, body) = agent_exec(
+        let before = own.committed;
+        let reply = own.write(
             host_a,
-            6_000,
-            &format!(
-                "cladefsctl --socket /run/cladefsd/control.sock --timeout 5 \
-                 create --fsync wal {CELL_CAPACITY}"
-            ),
-        ) && let Some(id) = first_token(&body)
-        {
-            cell_a = Some(id.to_owned());
+            14_000,
+            "",
+            "--count 1 --blocks 1024 --mode ordered --seed 42 --tag own_ext",
+            crash,
+        );
+        match &reply {
+            ExecReply::Ok(0, body) => {
+                ensure!(body.contains("CRASHED rc=137 wiped=1"), "the writer wasn't wiped: {body}");
+                crashed = true;
+            }
+            ExecReply::Ok(6, body) => bail!("the supervisor left no receipt of the crash: {body}"),
+            ExecReply::Ok(..)
+            | ExecReply::Timeout(_)
+            | ExecReply::Truncated { .. }
+            | ExecReply::Unreachable(_) => {}
+        }
+        // Without an answer the commit and the crash may have happened: read back what is known.
+        if own.committed > before || !matches!(reply, ExecReply::Ok(..)) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        eprintln!("peer_wal_reachability: own extent not written: {}", exec_text(&reply));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let tag = (own.committed > own.uploaded).then_some("own_ext");
+    if own.read_back(&hosts, host_b, tag, deadline)? == Readback::Verified && crashed {
+        falsim_device::probe("peer_wal_own_extent_verified");
     }
 
-    if let Some(cell_a) = cell_a {
-        let mut init_ok = false;
-        for _ in 0..4 {
-            check_panics(&hosts)?;
-            if matches!(
-                agent_exec(
-                    host_a,
-                    8_000,
-                    &format!(
-                        "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
-                         /run/cladefsd/vms.sock {cell_a} --count 1 --blocks 1 \
-                         --mode uploaded --seed 11 --tag init"
-                    ),
-                ),
-                ExecReply::Ok(0, _)
-            ) {
-                init_ok = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        if init_ok {
-            model_cells.push(json!({
-                "id": cell_a,
-                "kind": "disk",
-                "expected_min_commits": 1,
-                "owner_host": host_a.to_string(),
-            }));
-
-            // Commit a 4 MiB (1024 * 4 KiB) own extent in Peer WAL mode and immediately SIGKILL +
-            // wipe host-a's ephemeral disk before the 1 s background upload interval fires so host-b
-            // must recover the own extent from its Peer WAL replica.
-            let write_and_crash_cmd = format!(
-                r#"CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write /run/cladefsd/vms.sock {cell_a} --count 1 --blocks 1024 --mode ordered --seed 42 --tag own_ext && {{ touch /tmp/intentional-kill /tmp/pod-wipe-on-crash; PID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); if [ -n "$PID" ]; then kill -9 "$PID" 2>/dev/null || true; fi; echo OWN_EXTENT_CRASHED; }}"#
-            );
-            let crashed_after_own = match agent_exec(host_a, 12_000, &write_and_crash_cmd) {
-                ExecReply::Ok(0, body) => body.contains("OWN_EXTENT_CRASHED"),
-                ExecReply::Ok(rc, body) => {
-                    eprintln!("peer_wal_reachability: phase1 write/crash rc={rc}: {body}");
-                    false
-                }
-                ExecReply::Timeout(body) => {
-                    eprintln!("peer_wal_reachability: phase1 write/crash timeout: {body}");
-                    false
-                }
-                ExecReply::Truncated { err, .. } | ExecReply::Unreachable(err) => {
-                    eprintln!("peer_wal_reachability: phase1 write/crash transport error: {err}");
-                    false
-                }
-            };
-            check_panics(&hosts)?;
-
-            if crashed_after_own {
-                let mut taken = false;
-                for _ in 0..8 {
-                    check_panics(&hosts)?;
-                    match agent_exec(
-                        host_b,
-                        10_000,
-                        &format!(
-                            "cladefsctl --socket /run/cladefsd/control.sock --timeout 8 \
-                             take --fsync wal {CELL_CAPACITY} {cell_a} 2"
-                        ),
-                    ) {
-                        ExecReply::Ok(0, _) => {
-                            taken = true;
-                            break;
-                        }
-                        ExecReply::Ok(_, body)
-                            if body.contains("restarted")
-                                || body.contains("WalRestarted")
-                                || body.contains("WalHeld") =>
-                        {
-                            // Nemesis concurrently restarted host-b while host-a was killed and
-                            // wiped (double-node loss in f=1 Peer WAL); stop retrying on this branch.
-                            eprintln!(
-                                "peer_wal_reachability: double-node WAL loss under nemesis: {body}"
-                            );
-                            break;
-                        }
-                        ExecReply::Ok(_, _)
-                        | ExecReply::Timeout(_)
-                        | ExecReply::Truncated { .. }
-                        | ExecReply::Unreachable(_) => {
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                    }
-                }
-
-                if taken {
-                    for _ in 0..4 {
-                        check_panics(&hosts)?;
-                        match agent_exec(
-                            host_b,
-                            10_000,
-                            &format!(
-                                "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-verify \
-                                 /run/cladefsd/vms.sock {cell_a} --min-commits 2 --expect-tag own_ext"
-                            ),
-                        ) {
-                            ExecReply::Ok(0, _) => break,
-                            ExecReply::Ok(rc, body) if is_verify_corruption(&body) => {
-                                report_fail(
-                                    "peer_wal_own_extent_corrupt",
-                                    "DRIVER_FAIL",
-                                    &format!("cell={cell_a} rc={rc} {body}"),
-                                );
-                                bail!("peer_wal_own_extent_corrupt cell={cell_a} rc={rc}: {body}");
-                            }
-                            ExecReply::Ok(_, _)
-                            | ExecReply::Timeout(_)
-                            | ExecReply::Truncated { .. }
-                            | ExecReply::Unreachable(_) => {
-                                std::thread::sleep(Duration::from_millis(150));
-                            }
-                        }
-                    }
-                }
-
-                // Wait for the replacement pod on host-a to boot healthy so Phase 2 has an active
-                // backup peer available (if nemesis keeps host-a partitioned, Phase 2 handles it).
-                if let Err(err) = wait_host_ready(host_a, 60) {
-                    check_panics(&hosts)?;
-                    eprintln!("peer_wal_reachability: host-a restart wait skipped: {err}");
-                }
-            }
-        }
-    }
-
-    // Phase 2: Stream 1.5 MiB ordered commits against the 6 MiB `[peers].wal_recovery_limit` while
-    // overlapping background `cladefsctl sync` closes and uploads the first segment to S3. Once
-    // held(S1) + held(S2) + next_commit > 6 MiB, the commit enters `ReplicatePlan::Full`, waits
-    // for S1's cold-ack trim, and then resumes replicating to the backup peer.
-    let writer = if agent_health(host_b).is_ok_and(|r| r.starts_with("OK")) {
-        host_b
-    } else {
-        host_a
-    };
-    let mut cell_b: Option<String> = None;
-    for _ in 0..5 {
+    // Phase 2, with the replacement pod on `host_a` for a backup peer.
+    while let Err(err) = wait_host_ready(host_a, 20) {
         check_panics(&hosts)?;
-        if let ExecReply::Ok(0, body) = agent_exec(
-            writer,
-            6_000,
-            &format!(
-                "cladefsctl --socket /run/cladefsd/control.sock --timeout 5 \
-                 create --fsync wal {CELL_CAPACITY}"
-            ),
-        ) && let Some(id) = first_token(&body)
-        {
-            cell_b = Some(id.to_owned());
+        ensure!(Instant::now() < deadline, "host-a never came back: {err}");
+    }
+    let mut room = PeerWalCell::create(&hosts, host_b, deadline)?;
+    let id = room.id.clone();
+    // Closes segments under the burst, so that their uploads make room on the peer. They may fail
+    // as any upload may: the coverage check is what requires that room was made.
+    let syncs = format!(
+        "(for _ in 1 2; do sleep 0.1; cladefsctl --socket /run/cladefsd/control.sock --timeout 10 \
+         sync {id}; done) >/dev/null 2>&1 & "
+    );
+    let (mut bursts, mut attempt) = (0, 0u64);
+    while bursts < 2 {
+        attempt += 1;
+        let flags = format!(
+            "--count 8 --blocks 384 --mode ordered --seed {} --tag room{attempt} --delay-ms 15",
+            100 + attempt
+        );
+        let reply = room.write(host_b, 15_000, &syncs, &flags, "");
+        let complete =
+            matches!(&reply, ExecReply::Ok(0, body) if body.contains("EXTENT_WRITE_OK"));
+        if !complete {
+            // A crash, a pause or an injected I/O error may end a burst, but not every one.
+            eprintln!("peer_wal_reachability: burst {attempt} ended: {}", exec_text(&reply));
+        }
+        if room.read_back(&hosts, host_b, None, deadline)? == Readback::DoubleLoss {
             break;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        if complete {
+            bursts += 1;
+        }
+        ensure!(
+            bursts == 2 || Instant::now() < deadline,
+            "{bursts} of 2 bursts were acknowledged whole in {attempt} attempts: {}",
+            exec_text(&reply)
+        );
     }
-
-    if let Some(cell_b) = cell_b {
-        let mut committed: u64 = 0;
-        for _ in 0..4 {
-            check_panics(&hosts)?;
-            if matches!(
-                agent_exec(
-                    writer,
-                    8_000,
-                    &format!(
-                        "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
-                         /run/cladefsd/vms.sock {cell_b} --count 1 --blocks 1 \
-                         --mode uploaded --seed 70 --tag init"
-                    ),
-                ),
-                ExecReply::Ok(0, _)
-            ) {
-                committed = 1;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        if committed >= 1 {
-            model_cells.push(json!({
-                "id": cell_b,
-                "kind": "disk",
-                "expected_min_commits": 1,
-                "owner_host": writer.to_string(),
-            }));
-
-            // Attach the backup peer on a small ordered commit before starting the backlog burst.
-            if matches!(
-                agent_exec(
-                    writer,
-                    8_000,
-                    &format!(
-                        "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write \
-                         /run/cladefsd/vms.sock {cell_b} --count 1 --blocks 1 \
-                         --mode ordered --seed 71 --tag attach"
-                    ),
-                ),
-                ExecReply::Ok(0, _)
-            ) {
-                committed = 2;
-            }
-
-            for round in 1..=2u64 {
-                check_panics(&hosts)?;
-                let seed = 100 + round;
-                let burst_cmd = format!(
-                    r#"(sleep 0.06; cladefsctl --socket /run/cladefsd/control.sock --timeout 10 sync {cell_b} >/dev/null 2>&1 || true; sleep 0.14; cladefsctl --socket /run/cladefsd/control.sock --timeout 10 sync {cell_b} >/dev/null 2>&1 || true) & SYNC_PID=$!; CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-write /run/cladefsd/vms.sock {cell_b} --count 8 --blocks 384 --mode ordered --seed {seed} --tag room{round} --delay-ms 15; RC=$?; wait "$SYNC_PID" 2>/dev/null || true; exit "$RC""#
-                );
-                let reply_body = match agent_exec(writer, 15_000, &burst_cmd) {
-                    ExecReply::Ok(_, body)
-                    | ExecReply::Timeout(body)
-                    | ExecReply::Truncated { body, .. } => Some(body),
-                    ExecReply::Unreachable(_) => None,
-                };
-                if let Some(body) = reply_body {
-                    for line in body.lines() {
-                        if line.starts_with("COMMIT_ACK ")
-                            && let Some(n) = parse_kv_u64(line, "commits")
-                        {
-                            committed = committed.max(n);
-                        }
-                    }
-                }
-                check_panics(&hosts)?;
-
-                for _ in 0..4 {
-                    check_panics(&hosts)?;
-                    match agent_exec(
-                        writer,
-                        10_000,
-                        &format!(
-                            "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-falsim-driver extent-verify \
-                             /run/cladefsd/vms.sock {cell_b} --min-commits {committed}"
-                        ),
-                    ) {
-                        ExecReply::Ok(0, _) => break,
-                        ExecReply::Ok(rc, body) if is_verify_corruption(&body) => {
-                            report_fail(
-                                "peer_wal_room_wait_corrupt",
-                                "DRIVER_FAIL",
-                                &format!("cell={cell_b} round={round} rc={rc} {body}"),
-                            );
-                            bail!(
-                                "peer_wal_room_wait_corrupt cell={cell_b} round={round} rc={rc}: {body}"
-                            );
-                        }
-                        ExecReply::Ok(_, _)
-                        | ExecReply::Timeout(_)
-                        | ExecReply::Truncated { .. }
-                        | ExecReply::Unreachable(_) => {
-                            std::thread::sleep(Duration::from_millis(150));
-                        }
-                    }
-                }
-            }
-        }
+    if bursts == 2 {
+        falsim_device::probe("peer_wal_room_burst_verified");
     }
 
     check_panics(&hosts)?;
-    audit_cluster(&hosts, Some(&json!({ "cells": model_cells })), true)
+    audit_cluster(&hosts, Some(&json!({ "cells": [own.model(), room.model()] })), true)
 }
 
 // ---------------------------------------------------------------------------

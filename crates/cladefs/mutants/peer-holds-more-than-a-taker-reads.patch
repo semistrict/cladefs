@@ -12,8 +12,9 @@
 -            if held.saturating_add(write_len) > limit {
 +            if held.saturating_add(write_len) > limit.max(u64::MAX) {
                  let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
-                 if !active.reopened {
-                     bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
+                 if !active.reopened
+                     && held.saturating_add(write_len) > self.recovery_limit.every_taker_reads()
+                 {
 --- a/crates/local_cell/src/peer_wal/replicator.rs
 +++ b/crates/local_cell/src/peer_wal/replicator.rs
 @@ -159,7 +159,7 @@

@@ -727,16 +727,23 @@ pub enum RecoveryLimit {
 impl RecoveryLimit {
     /// The limit now. It only rises.
     pub fn bytes(&self) -> u64 {
-        let read_at = |ratchet: &formats::Ratchet| {
-            if ratchet.storage() >= STREAMED_TAKES {
-                MAX_RECOVERY_BYTES
-            } else {
-                MAX_RECOVERY_BYTES_AT_ONCE
-            }
-        };
         match self {
-            Self::Of(ratchet) => read_at(ratchet),
-            Self::Capped { ratchet, cap } => read_at(ratchet).min(*cap),
+            Self::Capped { cap, .. } => self.every_taker_reads().min(*cap),
+            Self::Of(_) | Self::Fixed(_) => self.every_taker_reads(),
+        }
+    }
+
+    /// What no writer may pass, whatever its peer's operator set: a writer doesn't know a lower
+    /// limit of its peer's, whose refusal is then no fault of its own.
+    fn every_taker_reads(&self) -> u64 {
+        match self {
+            Self::Of(ratchet) | Self::Capped { ratchet, .. } => {
+                if ratchet.storage() >= STREAMED_TAKES {
+                    MAX_RECOVERY_BYTES
+                } else {
+                    MAX_RECOVERY_BYTES_AT_ONCE
+                }
+            }
             Self::Fixed(bytes) => *bytes,
         }
     }
@@ -954,7 +961,9 @@ impl PeerWalStore {
             let (held, limit) = (active.held(), self.recovery_limit());
             if held.saturating_add(write_len) > limit {
                 let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
-                if !active.reopened {
+                if !active.reopened
+                    && held.saturating_add(write_len) > self.recovery_limit.every_taker_reads()
+                {
                     bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
                 }
                 return Err(refused);
@@ -1848,6 +1857,35 @@ mod tests {
             }
             assert_eq!(both, 0, "of {ROUNDS} rounds, the disk's room was given twice");
         });
+    }
+
+    /// A writer knows its own limit alone. One whose peer's operator set a lower has records refused
+    /// that it may send, as while the limit is rolled out, and only its own limit holds it to blame.
+    #[tokio::test]
+    async fn a_peer_with_a_lower_limit_refuses_and_blames_no_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let host_disk = {
+            let root = root.clone();
+            host_fs::blocking_async(move || HostDisk::of(&root)).await.unwrap()
+        };
+        let frame = sample_record(1, 0).frame_bytes().unwrap();
+        let cell = CellId { tenant: 1, id: 43 };
+        let ratchet = Arc::new(formats::Ratchet::at(STREAMED_TAKES));
+        for (limit, blamed) in [
+            (RecoveryLimit::Capped { ratchet, cap: frame }, false),
+            (RecoveryLimit::Fixed(frame), true),
+        ] {
+            let disks = vec![PeerWalDisk { root: root.clone(), host_disk: host_disk.clone() }];
+            let store = PeerWalStore::open(0x3001, disks, limit).await.unwrap();
+            let session = store.open_replica(cell, 2, 0).await.unwrap();
+            store.append(&session, &sample_record(1, 0)).await.unwrap();
+            assert!(bucket_cell::buggify::violations().is_empty());
+            let refused = store.append(&session, &sample_record(2, 0)).await.unwrap_err();
+            assert!(matches!(refused, PeerWalError::BacklogFull { .. }), "{refused}");
+            assert_eq!(!bucket_cell::buggify::violations().is_empty(), blamed);
+            assert_eq!(read(&store, cell, 3).await, [sample_record(1, 0)]);
+        }
     }
 
     /// A disk fails a replica's writes and removals: what is on it counts, and nothing else does.

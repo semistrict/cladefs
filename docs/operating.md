@@ -598,12 +598,12 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
     It knows until its daemon restarts.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
-A backup peer holds at most 1 GiB of a cell that object storage lacks.
+A backup peer holds at most 1 GiB of a cell that object storage lacks, or less if [`[peers].wal_recovery_limit`](#peer-networking-and-sites) says so.
 A replacement host reads it a record at a time, onto its own disk.
 A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead.
 What a peer holds counts against its disk's `cap`, but never takes the disk's `headroom`, which is left to the peer's own cells.
 It does make the tenants' weighted shares smaller while the disk is under pressure, so that a tenant past its share is refused writes sooner.
-A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for 1 GiB for each cell that may be that far behind at once.
+A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for that much for each cell that may be that far behind at once.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 
@@ -693,9 +693,11 @@ Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and mov
   Direct TCP peering is strictly intra-site; hosts in different sites sharing a bucket exchange data through the bucket alone.
   Update peer lists dynamically with `SetScopedPeers`, which names each peer's `site` and keeps those of the daemon's own, or with `cladefsctl set-peers`, whose addresses are all of the site of the daemon it asks.
 - **`[peers].migration_idle_secs`:** seconds before an idle incoming live copy is timed out and cleaned up (default 300).
-- **`[peers].wal_recovery_limit`:** optional per-cell byte ceiling on un-uploaded Peer WAL backlog held by a backup peer, capped by the bucket storage version's recovery limit (256 MiB before storage 14, 1 GiB from storage 14 on).
+- **`[peers].wal_recovery_limit`:** optional per-cell byte ceiling on the Peer WAL backlog a backup peer holds for a cell, capped by the bucket storage version's recovery limit (256 MiB before storage 14, 1 GiB from storage 14 on).
   A lower limit takes less of a peer's disk and leaves less for a takeover to read, but an `Fsync::Wal` commit past it waits for object storage.
-  Set it alike on every host sharing a bucket: a peer with a lower limit than its writer's refuses records the writer still sends it.
+  It counts the peer's files: each record with its framing, in whole 4 KiB blocks, until the segment it is in has been uploaded and dropped.
+  A record larger than the limit waits for object storage even when the peer holds nothing, so allow for several of the largest commits: below 4 KiB, every commit waits.
+  Set it alike on every host sharing a bucket: a peer with a lower limit than its writer's refuses records the writer still sends it, and the writer falls back to object storage for them, as it does when it loses a peer.
 
 ---
 

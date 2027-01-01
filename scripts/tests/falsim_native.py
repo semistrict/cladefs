@@ -49,6 +49,7 @@ class NativeTest(unittest.TestCase):
                       "peer_wal.handoff_under_lag", "peer_wal.failover_under_lag",
                       "peer_wal.recovery_staged", "peer_wal.recovery_with_own_extents",
                       "peer_wal.waited_for_room", "peer_wal.sent_after_waiting_for_room",
+                      "peer_wal_own_extent_verified", "peer_wal_room_burst_verified",
                       "s3_express_put", "s3_express_directory_list", "s3_express_directory_put"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,
