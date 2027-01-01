@@ -1189,6 +1189,10 @@ impl PeerWalCell {
     /// `faults` doesn't let through is read again with none. A cell that healthy hosts can't read
     /// fails the branch: it is one that never opens again. Only a proven [`Readback::DoubleLoss`]
     /// excuses it.
+    ///
+    /// Half the branches read with no faults from the start. A takeover that is broken fails until
+    /// the nemesis ends the peer too, and then looks like a double loss: only where the peer stays
+    /// up does it have no excuse.
     fn read_back(
         &mut self,
         hosts: &[Ipv4Addr],
@@ -1198,6 +1202,9 @@ impl PeerWalCell {
     ) -> Result<Readback> {
         let id = self.id.clone();
         let mut last = String::new();
+        if !faults.calm && falsim_device::below(2) == 0 {
+            faults.stop(hosts)?;
+        }
         let calm_limit = Duration::from_secs(40);
         let mut deadline = match faults.calm {
             true => Instant::now() + calm_limit,
