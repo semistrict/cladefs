@@ -421,9 +421,8 @@ class FalsimRunnerScriptsTest(unittest.TestCase):
             "build_rootfs.sh",
             "build_runtime.sh",
             "run_kvm_explore.sh",
+            "guest/bucket.sh",
             "guest/host_explore.sh",
-            "guest/uffd_commit_vq.sh",
-            "guest/vm_handover_driver.sh",
         ):
             shell = "sh" if script.startswith("guest/") else "bash"
             proc = subprocess.run(

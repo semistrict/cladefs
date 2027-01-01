@@ -612,10 +612,60 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
-#[cfg(all(falsim_cov, target_os = "linux"))]
+/// Direct Falsim guest-device reporting (`/dev/falsim-cov` and `/dev/falsim`) for Falsim
+/// exploration driver harnesses compiled outside `--config=falsim*`.
+///
+/// Production code must keep using the top-level [`probe`], [`always_fail`], and [`below`]
+/// helpers (which compile to no-ops outside `--config=falsim*`). Harness drivers running inside a
+/// Falsim guest VM (`//tools/falsim:exploration`, `cladefs-chaos-client`, `cladefs-cluster-audit`,
+/// `cladefs-falsim-driver`) call these functions so probes, `always_fail`, `below`, and
+/// `setup_complete` stay active even when the test binary is built with `--config=musl-x86_64`.
+/// Outside a Falsim guest VM (where `/dev/falsim-cov` and `/dev/falsim` do not exist), every call
+/// is a clean no-op.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub mod falsim_device {
+    use super::falsim_cov_impl;
+
+    /// Counts a named coverage probe in `/dev/falsim-cov` (zero VM exits).
+    pub fn probe(name: &str) {
+        falsim_cov_impl::probe(name);
+    }
+
+    /// Records the maximum `u64` value seen at a continuous progress probe in `/dev/falsim-cov`.
+    pub fn probe_max(name: &str, value: u64) {
+        falsim_cov_impl::probe_max(name, value);
+    }
+
+    /// Records a `sometimes` reachability goal in `/dev/falsim-cov` and `/dev/falsim`.
+    pub fn sometimes(id: &str, cond: bool) {
+        if cond {
+            falsim_cov_impl::probe(id);
+        }
+        falsim_cov_impl::sometimes_mark(id, cond);
+    }
+
+    /// Reports a hard property violation to Falsim's `/dev/falsim` device.
+    pub fn always_fail(id: &str, msg: &str) {
+        falsim_cov_impl::sdk_line("always fail", id, msg);
+    }
+
+    /// Deterministic draw below `bound` backed by `/dev/falsim-cov`'s branch seed.
+    pub fn below(bound: u64) -> u64 {
+        falsim_cov_impl::below(bound)
+    }
+
+    /// Signals `setup_complete` on `/dev/falsim` and pauses briefly so Falsim snapshots before
+    /// per-branch execution diverges.
+    pub fn setup_complete() {
+        falsim_cov_impl::tell(r#"{"antithesis_setup":{"status":"complete"}}"#);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
 mod falsim_cov_impl {
     use std::collections::BTreeSet;
-    use std::ffi::{c_int, c_long, c_void};
+    use std::ffi::{c_int, c_void};
     // Falsim guest devices (`/dev/falsim*` and `/falsim/*`) sit outside the simulation.
     use std::fs::{File, OpenOptions};
     use std::io::Write as _;
@@ -632,44 +682,66 @@ mod falsim_cov_impl {
         // Falsim guest devices may be absent outside Falsim or on a node vs inner VM; skip missing.
         paths.iter().find_map(|path| options.open(path).ok())
     }
+    #[cfg(falsim_cov)]
     const SIZE: usize = 4 << 20;
     const CONTROL_LEN: usize = 0x28000;
     const MAGIC: u32 = u32::from_le_bytes(*b"FCOV");
     const VERSION: u32 = 3;
     const BUGGIFY_ENABLED: usize = 8;
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     const BUGGIFY_ACTIVATE_PPM: usize = 12;
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     const BUGGIFY_FIRE_PPM: usize = 16;
     const BUGGIFY_SEED: usize = 24;
     const NAMES_USED: usize = 32;
     const SITES_FULL: usize = 36;
     const NAMES_FULL: usize = 40;
+    #[cfg(falsim_cov)]
     const SANCOV_MODULES: usize = 44;
+    #[cfg(falsim_cov)]
     const SANCOV_PARTIAL: usize = 48;
+    #[cfg(falsim_cov)]
     const SANCOV_LOST: usize = 56;
+    #[cfg(falsim_cov)]
     const COUNTERS_USED: usize = 64;
+    #[cfg(falsim_cov)]
     const MODULES_FULL: usize = 68;
     const NOW_NS: usize = 72;
     const EVENTS_USED: usize = 80;
+    #[cfg(falsim_cov)]
     const STATE_SLOTS: usize = super::state_slot::STATE_SLOTS;
+    #[cfg(falsim_cov)]
     const STATE_ACTIVE_OFFSET: usize = 128;
+    #[cfg(falsim_cov)]
     const STATE_SLOTS_OFFSET: usize = 160;
     const MAX_POINT_PROBES: usize = 16;
     const POINT_PROBES_COUNT: usize = 416;
     const POINT_PROBES_OFFSET: usize = 424;
     const MODULES_OFFSET: usize = 0x800;
 
+    #[cfg(falsim_cov)]
     const _: () = assert!(STATE_ACTIVE_OFFSET + STATE_SLOTS <= STATE_SLOTS_OFFSET);
+    #[cfg(falsim_cov)]
     const _: () = assert!(STATE_SLOTS_OFFSET.is_multiple_of(8));
+    #[cfg(falsim_cov)]
     const _: () = assert!(STATE_SLOTS_OFFSET + STATE_SLOTS * 8 <= POINT_PROBES_COUNT);
     const _: () = assert!(POINT_PROBES_OFFSET.is_multiple_of(8));
     const _: () = assert!(POINT_PROBES_OFFSET + MAX_POINT_PROBES * 8 <= MODULES_OFFSET);
+    #[cfg(falsim_cov)]
     const MODULE_SIZE: usize = 32;
+    #[cfg(falsim_cov)]
     const MODULES: usize = 64;
+    #[cfg(falsim_cov)]
     const MOD_OFFSET: usize = 8;
+    #[cfg(falsim_cov)]
     const MOD_LEN: usize = 12;
+    #[cfg(falsim_cov)]
     const MOD_STATE: usize = 16;
+    #[cfg(falsim_cov)]
     const MODULE_CLAIMING: u32 = 0;
+    #[cfg(falsim_cov)]
     const MODULE_READY: u32 = 1;
+    #[cfg(falsim_cov)]
     const MODULE_NO_ROOM: u32 = 2;
     const SITES_OFFSET: usize = 0x1000;
     const SITE_SIZE: usize = 32;
@@ -682,7 +754,9 @@ mod falsim_cov_impl {
     const EV_HASH: usize = 0;
     const EV_TIME: usize = 8;
     const EV_BUCKET: usize = 16;
+    #[cfg(falsim_cov)]
     const COUNTERS_OFFSET: usize = CONTROL_LEN;
+    #[cfg(falsim_cov)]
     const COUNTERS_LEN: usize = SIZE - CONTROL_LEN;
     const SITE_NAME_OFF: usize = 8;
     const SITE_NAME_LEN: usize = 12;
@@ -691,25 +765,37 @@ mod falsim_cov_impl {
     const SITE_CALLS: usize = 16;
     const SITE_HITS: usize = 24;
     const KIND_PROBE: u8 = 1;
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     const KIND_BUGGIFY: u8 = 2;
     const KIND_MAX: u8 = 4;
     const MAX_HASH_SALT: u64 = 0x4d41_585f_5052_4f42;
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     const STATE_UNDRAWN: u8 = 0;
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     const STATE_INACTIVE: u8 = 1;
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     const STATE_ACTIVE: u8 = 2;
     const NO_NAME: u32 = u32::MAX;
 
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
     const MAP_SHARED: c_int = 1;
+    #[cfg(falsim_cov)]
     const MAP_FIXED: c_int = 0x10;
+    #[cfg(falsim_cov)]
     const SC_PAGESIZE: c_int = 30;
+    #[cfg(falsim_cov)]
     const SEEK_SET: i16 = 0;
+    #[cfg(falsim_cov)]
     const F_WRLCK: i16 = 1;
+    #[cfg(falsim_cov)]
     const F_UNLCK: i16 = 2;
+    #[cfg(falsim_cov)]
     const F_SETLK: c_int = 6;
+    #[cfg(falsim_cov)]
     const F_SETLKW: c_int = 7;
 
+    #[cfg(falsim_cov)]
     #[repr(C)]
     struct Flock {
         l_type: i16,
@@ -728,7 +814,9 @@ mod falsim_cov_impl {
             fd: c_int,
             off: i64,
         ) -> *mut c_void;
-        fn sysconf(name: c_int) -> c_long;
+        #[cfg(falsim_cov)]
+        fn sysconf(name: c_int) -> std::ffi::c_long;
+        #[cfg(falsim_cov)]
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
@@ -891,6 +979,7 @@ mod falsim_cov_impl {
         None
     }
 
+    #[cfg(falsim_cov)]
     pub fn state_tag(slot: usize, value: u64) {
         if slot >= STATE_SLOTS {
             return;
@@ -902,10 +991,12 @@ mod falsim_cov_impl {
         r.u8(STATE_ACTIVE_OFFSET + slot).store(1, Ordering::Release);
     }
 
+    #[cfg(falsim_cov)]
     pub fn state_tag_str(slot: usize, label: &str) {
         state_tag(slot, hash_bytes(label.as_bytes()));
     }
 
+    #[cfg(falsim_cov)]
     pub fn state_clear(slot: usize) {
         if slot >= STATE_SLOTS {
             return;
@@ -990,7 +1081,7 @@ mod falsim_cov_impl {
         }
     }
 
-    #[cfg(not(any(test, feature = "testing")))]
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     fn buggify_with(r: Region, name: &str, p: f64) -> bool {
         let hash = hash_bytes(name.as_bytes());
         let Some(e) = find(r, hash, name, KIND_BUGGIFY) else {
@@ -1028,7 +1119,7 @@ mod falsim_cov_impl {
         draw(seed, hash, call) % 1_000_000 < u64::from(ppm)
     }
 
-    #[cfg(not(any(test, feature = "testing")))]
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     pub fn buggify_at(file: &'static str, line: u32, p: f64) -> bool {
         let Some(r) = region() else {
             return false;
@@ -1040,7 +1131,7 @@ mod falsim_cov_impl {
         buggify_with(r, &name, p)
     }
 
-    #[cfg(not(any(test, feature = "testing")))]
+    #[cfg(all(falsim_cov, not(any(test, feature = "testing"))))]
     pub fn buggify_named(name: &str, p: f64) -> bool {
         let Some(r) = region() else {
             return false;
@@ -1072,7 +1163,6 @@ mod falsim_cov_impl {
 
     /// Emits `falsim-sdk 1 sometimes hit|miss <id>` at most once per `(id, hit)` per process so
     /// Falsim records the `sometimes` property catalog without paying a VM exit on repeat hits.
-    #[cfg(not(any(test, feature = "testing")))]
     pub fn sometimes_mark(id: &str, cond: bool) {
         // Per-process deduplication of `/dev/falsim` `sometimes` marks (outside the simulation).
         static SENT: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
@@ -1095,6 +1185,7 @@ mod falsim_cov_impl {
         }
     }
 
+    #[cfg(falsim_cov)]
     fn parse_hex_at(bytes: &[u8], mut pos: usize) -> Option<(u64, usize)> {
         let start = pos;
         let mut v: u64 = 0;
@@ -1111,6 +1202,7 @@ mod falsim_cov_impl {
         if pos == start { None } else { Some((v, pos)) }
     }
 
+    #[cfg(falsim_cov)]
     fn skip_ws_required(bytes: &[u8], mut pos: usize) -> Option<usize> {
         let start = pos;
         while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
@@ -1119,6 +1211,7 @@ mod falsim_cov_impl {
         if pos == start { None } else { Some(pos) }
     }
 
+    #[cfg(falsim_cov)]
     fn skip_token_required(bytes: &[u8], mut pos: usize) -> Option<usize> {
         let start = pos;
         while pos < bytes.len() && bytes[pos] != b' ' && bytes[pos] != b'\t' {
@@ -1127,6 +1220,7 @@ mod falsim_cov_impl {
         if pos == start { None } else { Some(pos) }
     }
 
+    #[cfg(falsim_cov)]
     fn parse_maps_line(line: &str) -> Option<(u64, u64, u64, &str)> {
         let bytes = line.as_bytes();
         let (map_start, pos) = parse_hex_at(bytes, 0)?;
@@ -1148,6 +1242,7 @@ mod falsim_cov_impl {
         Some((map_start, map_end, map_off, &line[pos..]))
     }
 
+    #[cfg(falsim_cov)]
     fn resolve_dso_in_maps(maps: &str, addr: usize) -> Option<(&str, u64)> {
         let addr = addr as u64;
         let mut prev: Option<(u64, u64, u64, &str)> = None;
@@ -1178,6 +1273,7 @@ mod falsim_cov_impl {
         None
     }
 
+    #[cfg(falsim_cov)]
     fn module_key(start_addr: usize, len: u64, n: u64) -> u64 {
         // Guest `/proc/self/*` inspection for SanCov module identity sits outside the simulation.
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
@@ -1189,6 +1285,7 @@ mod falsim_cov_impl {
         if key == 0 { 1 } else { key }
     }
 
+    #[cfg(falsim_cov)]
     fn module_lock(fd: c_int, l_type: i16) -> bool {
         let fl = Flock { l_type, l_whence: SEEK_SET, l_start: 1, l_len: 1, l_pid: 0 };
         let cmd = if l_type == F_UNLCK { F_SETLK } else { F_SETLKW };
@@ -1204,6 +1301,7 @@ mod falsim_cov_impl {
         }
     }
 
+    #[cfg(falsim_cov)]
     fn finish_claim(r: Region, e: usize, len: u32) {
         let off = r.u32(COUNTERS_USED).fetch_add(len, Ordering::Relaxed);
         let fits =
@@ -1217,6 +1315,7 @@ mod falsim_cov_impl {
             .store(if fits { MODULE_READY } else { MODULE_NO_ROOM }, Ordering::Release);
     }
 
+    #[cfg(falsim_cov)]
     fn claim_module(r: Region, fd: c_int, key: u64, len: u32) -> Option<usize> {
         // Process-wide lock serializing `/dev/falsim-cov` module registration (outside the simulation).
         static MODULE_LOCK: Mutex<()> = Mutex::new(());
@@ -1253,6 +1352,7 @@ mod falsim_cov_impl {
         found
     }
 
+    #[cfg(falsim_cov)]
     fn map_section(start: *mut u8, stop: *mut u8) {
         // Process-wide table of SanCov sections already mapped in this guest process (outside the simulation).
         static MAPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -1336,6 +1436,7 @@ mod falsim_cov_impl {
     /// # Safety
     /// Called only by LLVM's `sancov` module constructor with `[start, stop)` delimiting the
     /// module's `__sancov_cntrs` section.
+    #[cfg(falsim_cov)]
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
         map_section(start, stop);
@@ -1346,12 +1447,14 @@ mod falsim_cov_impl {
     /// # Safety
     /// Called only by LLVM's `sancov` module constructor with `[start, stop)` delimiting the
     /// module's `__sancov_bools` section.
+    #[cfg(falsim_cov)]
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __sanitizer_cov_bool_flag_init(start: *mut bool, stop: *mut bool) {
         map_section(start.cast(), stop.cast());
     }
 
     /// Compiler-invoked constructor for `__sancov_pcs` (kept in binary for offline naming).
+    #[cfg(falsim_cov)]
     #[unsafe(no_mangle)]
     pub extern "C" fn __sanitizer_cov_pcs_init(_beg: *const usize, _end: *const usize) {}
 }

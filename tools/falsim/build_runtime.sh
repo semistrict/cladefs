@@ -60,6 +60,9 @@ stage_stripped() {
 
 for bin in "${BINS[@]}"; do
     base="$(basename "$bin")"
+    if [ "$VM" != 1 ] && [ "$base" = "cladefs-vm-crash" ]; then
+        continue
+    fi
     stage_stripped "$bin" "$STAGE/bin/$base" "$base"
 done
 chmod 755 "$STAGE"/bin/*

@@ -27,12 +27,17 @@ cladefs_rust_test(
         "manual",
         "requires-kvm",
     ],
-    target_compatible_with = _LINUX_X86_64,
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": _LINUX_X86_64,
+    }),
     visibility = ["//scripts/tests:__pkg__"],
     deps = [
-        "@falsim_crates//:anyhow",
+        "//crates/bucket_cell",
+        "//crates/falsim_harness",
+        "@crates//:anyhow",
+        "@crates//:serde_json",
         "@falsim_crates//:falsim-test",
-        "@falsim_crates//:serde_json",
     ],
 )
 
@@ -43,23 +48,22 @@ cladefs_rust_test(
         "model_exploration.rs",
         "model_wal_trace.rs",
     ],
-    aliases = {
-        "@crates//:serde_json": "model_serde_json",
-    },
     crate_root = "model_exploration.rs",
     tags = [
         "manual",
         "requires-kvm",
     ],
-    target_compatible_with = _LINUX_X86_64,
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": _LINUX_X86_64,
+    }),
     deps = [
         "//crates/base32_id",
         "//crates/cladefs_model",
         "//crates/extent_device",
         "//crates/spec_models",
+        "@crates//:anyhow",
         "@crates//:serde_json",
-        "@falsim_crates//:anyhow",
         "@falsim_crates//:falsim-test",
-        "@falsim_crates//:serde_json",
     ],
 )

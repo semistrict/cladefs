@@ -262,6 +262,14 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   kms/real.rs kms/retry.rs kms/trust.rs kms/vars.rs lib.rs pure_crypto.rs random.rs testing.rs
   testing/gcp.rs testing/openbao.rs xts.rs
 
+crate falsim_harness harness
+e2e //crates/falsim_harness:falsim_harness_test falsim_harness/src/chaos_oracle.rs transient_block_op_error_accepts_faults_and_rejects_corruption
+  chaos_oracle.rs lib.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  chaos_client.rs
+e2e //crates/cladefs:cladefs_cluster_audit_test cladefs/src/bin/cladefs-cluster-audit.rs classify_host_failure_keeps_distinct_categories
+  cluster_audit.rs
+
 crate fault_injection harness
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
   lib.rs seccomp.rs syscalls.rs

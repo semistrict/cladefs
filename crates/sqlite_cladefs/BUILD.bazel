@@ -89,7 +89,10 @@ cladefs_rust_binary(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     sancov = False,
     target_compatible_with = ["@platforms//os:linux"],
-    deps = [":sqlite_cladefs"] + _PROD_DEPS + all_crate_deps(normal = True),
+    deps = [
+        ":sqlite_cladefs",
+        "//crates/falsim_harness",
+    ] + _PROD_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_test(

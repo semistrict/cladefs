@@ -1,0 +1,38 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@cladefs_crate_deps//:defs.bzl", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*"], allow_empty = True),
+)
+
+# Lean driver-side Falsim harness library (`sancov = False`): shared between
+# `//tools/falsim:exploration` and the host CLI wrappers without pulling
+# `cladefsd`, `cladefs_core`, `local_cell`, `rusqlite`, or `tonic`.
+cladefs_rust_library(
+    name = "falsim_harness",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = MADSIM_TOKIO_ALIAS,
+    sancov = False,
+    deps = [
+        "//crates/base32_id",
+        "//crates/bucket_cell",
+        "//crates/extent_keys",
+        "//crates/formats",
+    ] + all_crate_deps(normal = True),
+)
+
+cladefs_rust_test(
+    name = "falsim_harness_test",
+    size = "small",
+    aliases = MADSIM_TOKIO_ALIAS,
+    crate = ":falsim_harness",
+)
