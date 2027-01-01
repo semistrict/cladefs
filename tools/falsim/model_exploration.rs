@@ -50,6 +50,7 @@ const DEFAULT_CELL_CAPACITY: u64 = 8 * 1024 * 1024;
 const LARGE_CELL_CAPACITY: u64 = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 6;
 const MAX_READERS: usize = 8;
+const DISK_MARK: &str = "/data/.model-disk";
 /// How often, and how far apart, anything is tried once every fault is healed.
 const HEAL_ATTEMPTS: usize = 150;
 const HEAL_AGAIN_AFTER: Duration = Duration::from_millis(100);
@@ -833,8 +834,24 @@ struct PendingHandover {
     taken: TakenBeside,
     /// An abort said that the cell stays on its source: no `receive` may land after that.
     said_stayed: bool,
+    /// An answer said that the cell moved.
+    said_moved: bool,
     /// The cell opened on `dst`, which only a landed move allows.
     opened_on_target: bool,
+}
+
+/// Fails unless what `plan`'s callers were told of its cell agrees.
+fn ensure_told(agreed: bool, plan: &PendingHandover, what: &str) -> Result<()> {
+    sdk::always!(
+        agreed,
+        "hand-over-answers-disagree",
+        "cell {} from host {} to {} is {what}: {plan:?}",
+        plan.cell_id,
+        plan.src,
+        plan.dst
+    );
+    ensure!(agreed, "cell {} from host {} to {} is {what}", plan.cell_id, plan.src, plan.dst);
+    Ok(())
 }
 
 /// Crashes of one host that the executor knows of.
@@ -920,6 +937,8 @@ struct VmExecutor {
     host_crashes: BTreeMap<u8, HostCrashes>,
     /// The daemon's last refusal to take or open a cell, for checks that turn on its reason.
     last_refusal: Option<Value>,
+    /// The last take got as far as a `CreateCell` that may have reached the bucket.
+    take_begun: bool,
     /// Final verification has begun: what it does itself says nothing of what the steps reach.
     healed: bool,
     plan_seq: u64,
@@ -983,6 +1002,7 @@ impl VmExecutor {
             late_plan_flip: false,
             host_crashes: BTreeMap::new(),
             last_refusal: None,
+            take_begun: false,
             healed: false,
             plan_seq: 1,
             wal_follows_witness: track_wal_follows.then(WalFollowsWitness::default),
@@ -1038,6 +1058,54 @@ impl VmExecutor {
         self
     }
 
+    /// Leaves a file on `host`'s disk, which is there for as long as that disk is.
+    fn mark_disk(&self, host: u8) -> Result<()> {
+        let (_, ip) = self.host_info(host);
+        let mark = format!("touch {DISK_MARK} && sync {DISK_MARK} /data");
+        for _ in 0..HEAL_ATTEMPTS {
+            // Cut off or restarting under nemesis: asked again.
+            if matches!(chaos_agent_exec(ip, 4000, &mark), Ok((Some(0), _))) {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("host {host}'s disk can't be marked");
+    }
+
+    fn mark_disks(&self) -> Result<()> {
+        (1..=self.host_count()).try_for_each(|host| self.mark_disk(host))
+    }
+
+    /// Tells the model of a crash of `host` that nemesis made, if one did: its disk is another, or
+    /// its daemon's boot is.
+    fn note_unseen_crash(&mut self, host: u8) -> Result<()> {
+        let (_, ip) = self.host_info(host);
+        let look = format!("if [ -e {DISK_MARK} ]; then echo kept; else echo lost; fi");
+        let mut kept = None;
+        for _ in 0..HEAL_ATTEMPTS {
+            if let Ok((Some(0), said)) = chaos_agent_exec(ip, 4000, &look) {
+                kept = Some(said.contains("kept"));
+                break;
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        let kept = kept.with_context(|| format!("host {host}'s disk can't be read, healed"))?;
+        let known = self.host_boots.get(&host).copied();
+        let crash = match (kept, known.is_some() && fetch_host_boot_id(ip) == known) {
+            (false, _) => Crash::DiskLost,
+            (true, false) => Crash::PowerLost,
+            (true, true) => return Ok(()),
+        };
+        record_falsim_hit(&format!("model_unseen_crash.{crash:?}"));
+        let incarnation = self.host_incarnations.get(&host).copied().unwrap_or(0);
+        if incarnation != 0 {
+            self.lost_incarnations.insert(incarnation);
+        }
+        self.note_host_crash(host, crash, incarnation);
+        self.model.on_host_restart(host);
+        Ok(())
+    }
+
     fn refresh_host_identities(&mut self, host: u8) -> Result<()> {
         let (_, ip) = self.host_info(host);
         if let Some(boot_id) = fetch_host_boot_id(ip) {
@@ -1056,6 +1124,9 @@ impl VmExecutor {
             && inc != 0
         {
             self.host_incarnations.insert(host, inc);
+        }
+        if self.nemesis {
+            self.mark_disk(host)?;
         }
         self.send_zones(host)
     }
@@ -1110,6 +1181,8 @@ impl VmExecutor {
             }
         }
         self.wal_attach_cells.clear();
+        let zones: Vec<&str> = (1..=self.host_count()).map(|host| self.zone_of(host)).collect();
+        let zone = |host: u8| zones.get(usize::from(host.saturating_sub(1)));
         for c in &mut self.model.cells {
             if c.deleted || !c.is_wal() {
                 continue;
@@ -1122,7 +1195,7 @@ impl VmExecutor {
                         RawWalId::Boot(b) => Some(b),
                         RawWalId::LegacyUuid(_) => None,
                     };
-                    let cross_zone = backup_host != c.owner;
+                    let cross_zone = zone(backup_host) != zone(c.owner);
                     c.wal.phase = WalPhase::Attached { cross_zone };
                     if cross_zone {
                         self.report.milestone("wal_attached_cross_zone");
@@ -1393,6 +1466,7 @@ impl VmExecutor {
             "force_drop_wal": force_drop_wal,
         });
 
+        self.take_begun = true;
         let create_resp = match self.call_host(host, &create_req) {
             Ok(v) => v,
             Err(_) => return Err(None),
@@ -1414,6 +1488,8 @@ impl VmExecutor {
         if !already_exists {
             return Err(Some(create_resp));
         }
+        // Refused for the copy there, before it asked the bucket anything.
+        self.take_begun = false;
         if host == owner && force_drop_wal {
             return Err(Some(create_resp));
         }
@@ -1466,6 +1542,7 @@ impl VmExecutor {
                 return Err(Some(drop_resp));
             }
         }
+        self.take_begun = true;
         let retry_resp = match self.call_host(host, &create_req) {
             Ok(v) => v,
             Err(_) => return Err(None),
@@ -2040,11 +2117,7 @@ impl VmExecutor {
         let new_token = self.model.alloc_token();
         let took = self.take_or_place(idx, dst, new_token, force_drop_wal);
         self.last_refusal = took.as_ref().err().cloned().flatten();
-        if let Err(why) = &took
-            && force_drop_wal
-            && was_wal
-            && !why.as_ref().is_some_and(|resp| code_of(resp) == "AlreadyExists")
-        {
+        if took.is_err() && self.take_begun && force_drop_wal && was_wal {
             // It may have dropped the Peer WAL before it failed, which only the head says.
             self.model.cells[idx].forced_take_unsure();
         }
@@ -2353,6 +2426,16 @@ impl VmExecutor {
                 }
                 c.head_durable = true;
                 self.report.milestone("version_made");
+                // No guest writes to a block image: each version is of what it was made with.
+                let image = self
+                    .model
+                    .block_versions
+                    .range((cell_id, 0)..=(cell_id, u64::MAX))
+                    .next()
+                    .map(|(_, image)| image.clone());
+                if let Some(image) = image {
+                    self.model.block_versions.insert((cell_id, ver_id), image);
+                }
             }
             Ok(Outcome::Done)
         } else {
@@ -3006,19 +3089,26 @@ impl VmExecutor {
                 continue;
             }
             let item = by_ext.get(&ext).copied().context("missing version reader unsure extent")?;
-            if item.get("status").and_then(Value::as_str) == Some("ok") {
-                let actual =
-                    decode_hex(item.get("data_hex").and_then(Value::as_str).unwrap_or(""))?;
-                let want = spec.bytes();
-                let matches = actual == want;
-                sdk::always!(
-                    matches,
-                    "version-reader-byte-mismatch",
-                    "CORRUPT unsure version reader extent cell={} ver={} ext={ext:?}",
-                    reader.meta.cell_id,
-                    reader.meta.version_id
-                );
-                ensure!(matches, "CORRUPT unsure version reader extent {ext:?}");
+            match item.get("status").and_then(Value::as_str) {
+                // Never written, or read whole.
+                Some("enoent") => {}
+                Some("ok") => {
+                    let actual =
+                        decode_hex(item.get("data_hex").and_then(Value::as_str).unwrap_or(""))?;
+                    let matches = actual == spec.bytes();
+                    sdk::always!(
+                        matches,
+                        "version-reader-byte-mismatch",
+                        "CORRUPT unsure version reader extent cell={} ver={} ext={ext:?}",
+                        reader.meta.cell_id,
+                        reader.meta.version_id
+                    );
+                    ensure!(matches, "CORRUPT unsure version reader extent {ext:?}");
+                }
+                _ => {
+                    ensure!(!fault_free, "version reader error on healthy host {host}: {item}");
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -4230,6 +4320,7 @@ impl VmExecutor {
             dst_mark: self.crashes_of(dst),
             taken: TakenBeside::No,
             said_stayed: false,
+            said_moved: false,
             opened_on_target: false,
         }))
     }
@@ -4279,6 +4370,24 @@ impl VmExecutor {
         Ok(())
     }
 
+    /// Whether the directory that `plan` offered is on its source's disks; `None` if they can't be
+    /// read.
+    fn offered_copy_left(&self, plan: &PendingHandover) -> Option<bool> {
+        let copy = plan.offers.first()?.get("copy")?.as_u64()?;
+        let (_, ip) = self.host_info(plan.src);
+        let find = format!(
+            "find /data -type d -path '*/cells/{}/{}.{}'",
+            base32_id::Padded(plan.tenant),
+            base32_id::Padded(plan.cell_id),
+            base32_id::Padded(copy)
+        );
+        match chaos_agent_exec(ip, 4000, &find) {
+            Ok((Some(0), found)) => Some(!found.trim().is_empty()),
+            // The host may be down by now.
+            Ok(_) | Err(_) => None,
+        }
+    }
+
     /// Has the source of `plan`, whose cell moved, remove the copy that it left.
     fn finish_handover_source(&mut self, plan: &PendingHandover) -> Result<()> {
         if self.is_host_down(plan.src) {
@@ -4287,11 +4396,22 @@ impl VmExecutor {
         // Unanswered or failed, the copy is in nobody's way.
         let Ok(resp) = self.call_host(plan.src, &plan.base_req("finish")) else { return Ok(()) };
         if is_ok(&resp) {
-            self.report.milestone(if plan.is_eph {
-                "ephemeral_source_copy_removed"
-            } else {
-                "persistent_source_copy_removed"
-            });
+            // Unread, its disk says nothing either way.
+            if let Some(left) = self.offered_copy_left(plan) {
+                sdk::always!(
+                    !left,
+                    "finished-copy-left",
+                    "host {} says that the copy cell {} left is gone, and has it",
+                    plan.src,
+                    plan.cell_id
+                );
+                ensure!(!left, "host {} kept the copy cell {} left", plan.src, plan.cell_id);
+                self.report.milestone(if plan.is_eph {
+                    "ephemeral_source_copy_removed"
+                } else {
+                    "persistent_source_copy_removed"
+                });
+            }
         } else if errno_of(&resp) == "EBUSY" {
             sdk::always!(
                 false,
@@ -4308,14 +4428,11 @@ impl VmExecutor {
     /// The cell is its target's, by an answer: what that host lost since, the cell lost too.
     fn note_handed_over(&mut self, idx: usize, plan: PendingHandover) -> Result<()> {
         let since = self.crashed_since(plan.dst, plan.dst_mark);
-        let agreed = !plan.said_stayed && plan.taken != TakenBeside::Landed;
-        sdk::always!(
-            agreed,
-            "hand-over-answers-disagree",
-            "cell {} is told moved, after it was told otherwise: {plan:?}",
-            plan.cell_id
-        );
-        ensure!(agreed, "cell {} is told moved, after it was told otherwise", plan.cell_id);
+        ensure_told(
+            !plan.said_stayed && plan.taken != TakenBeside::Landed,
+            &plan,
+            "told moved, after it was told otherwise",
+        )?;
         self.finish_handover_source(&plan)?;
         let cell = &mut self.model.cells[idx];
         if plan.is_eph {
@@ -4387,6 +4504,7 @@ impl VmExecutor {
         match plan.taken {
             TakenBeside::No => self.settle_failed_handover(idx, plan, answered),
             TakenBeside::Landed => {
+                ensure_told(!plan.said_moved, &plan, "told moved, and was taken instead")?;
                 let since = self.crashed_since(plan.dst, plan.dst_mark);
                 let cell = &mut self.model.cells[idx];
                 cell.taken_beside(plan.dst, plan.target_token, since);
@@ -4686,6 +4804,7 @@ impl VmExecutor {
                     && v.get("ok").and_then(Value::as_bool) == Some(true)
                 {
                     if v.get("moved").and_then(Value::as_bool) == Some(true) {
+                        plan.said_moved = true;
                         self.report.milestone("handover_moved_unanswered");
                     } else {
                         plan.said_stayed = true;
@@ -4700,23 +4819,16 @@ impl VmExecutor {
                 if let Ok(sr) = self.call_host(plan.src, &plan.base_req("start"))
                     && sr.get("ok").and_then(Value::as_bool) == Some(true)
                 {
-                    // Duplicate receive under the same plan is idempotent; final join reconciles.
-                    let _ = self.call_host(plan.dst, &plan.base_req("receive"));
+                    // Refused once the cell has moved: the first call says.
+                    let again = self.call_host(plan.dst, &plan.base_req("receive"));
+                    plan.said_moved |= matches!(&again, Ok(resp) if is_ok(resp));
                     return Ok(true);
                 }
                 Ok(false)
             }
             During::OpenOnSource => {
-                if let Ok(resp) = self.call_host(
-                    plan.src,
-                    &json!({
-                        "op": "OpenCell",
-                        "tenant": plan.tenant,
-                        "cell": plan.cell_id,
-                        "keep_open": false,
-                    }),
-                ) && resp.get("ok").and_then(Value::as_bool) == Some(true)
-                {
+                // It gets the cell or an error, never a stale copy: read while its guest has it.
+                if self.op_guest_read_verify(Some(idx))? == Outcome::Done {
                     self.report.milestone("offered_cell_opened_on_source");
                     return Ok(true);
                 }
@@ -4830,9 +4942,9 @@ impl VmExecutor {
                 // Its files are there from now on, for a crash to take.
                 plan.dst_mark = self.crashes_of(plan.dst);
                 self.report.milestone("taken_beside_its_hand_over");
-                if let Ok(r) = self.call_host(plan.dst, &plan.base_req("receive"))
-                    && errno_of(&r) == "ESTALE"
-                {
+                let late = self.call_host(plan.dst, &plan.base_req("receive"));
+                plan.said_moved |= matches!(&late, Ok(resp) if is_ok(resp));
+                if matches!(&late, Ok(resp) if errno_of(resp) == "ESTALE") {
                     self.report.milestone("move_of_a_taken_cell_refused");
                 }
                 Ok(true)
@@ -4917,6 +5029,7 @@ impl VmExecutor {
                     Ok(Outcome::Done)
                 } else {
                     self.report.milestone("handover_taken_back");
+                    ensure_told(!pending.said_moved, &pending, "told to stay, after it moved")?;
                     sdk::always!(
                         !pending.opened_on_target,
                         "opened-where-it-is-not",
@@ -5135,18 +5248,22 @@ impl VmExecutor {
         }
     }
 
+    fn zone_of(&self, host: u8) -> &'static str {
+        match host {
+            1 => "az-a",
+            2 => "az-b",
+            _ if self.alternating_zones => "az-a",
+            _ => "az-c",
+        }
+    }
+
     /// Tells `host` of the hosts in `peer_mask`, and itself, each with its zone.
     fn send_peers(&self, host: u8, peer_mask: u8) -> Result<Value> {
         let mut peers = Vec::new();
         for other in 1..=self.host_count() {
             if (peer_mask & (1 << (other - 1))) != 0 || other == host {
                 let (_, ip) = self.host_info(other);
-                let zone = match other {
-                    1 => "az-a",
-                    2 => "az-b",
-                    _ if self.alternating_zones => "az-a",
-                    _ => "az-c",
-                };
+                let zone = self.zone_of(other);
                 peers.push(json!({ "address": format!("{ip}:7000"), "zone": zone }));
             }
         }
@@ -5627,7 +5744,9 @@ impl VmExecutor {
                 self.model.cells[idx].cell
             );
         }
-        self.report.milestone("reopen_equivalence_checked");
+        // Not MadSim's `reopen_equivalence_checked`, which compares a second daemon, on a copy of
+        // the same disk and bucket, with the one that has the cells open.
+        self.report.milestone("reopened_after_restart");
         Ok(Outcome::Done)
     }
 
@@ -5960,6 +6079,9 @@ impl VmExecutor {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
             }
+            if self.nemesis && !was_down {
+                self.note_unseen_crash(h)?;
+            }
             self.refresh_host_identities(h)?;
         }
 
@@ -6091,6 +6213,8 @@ impl VmExecutor {
             }
         }
 
+        self.settle_deletions_healed()?;
+
         // Ephemeral cells: each lost with its host is gone for good, and each other is whole, and
         // is whole once it moved again.
         for idx in 0..self.model.cells.len() {
@@ -6216,11 +6340,7 @@ impl VmExecutor {
                     );
                     sdk::always!(true, "public-base-writer-refused");
                     // Sync the public base copy before moving so ordered writes reach cold storage.
-                    let synced = self.op_sync_cell(Some(idx))?;
-                    ensure!(
-                        synced == Outcome::Done,
-                        "syncing public base cell {cid} on host {owner} before remote verification failed: {synced:?}"
-                    );
+                    self.sync_healed(idx)?;
                 }
                 let verify_host = self.pick_other_host(owner, owner);
                 let mut verified = false;
@@ -6489,6 +6609,53 @@ impl VmExecutor {
         bail!("{ending:?} of cell {cell_id} answers not, healed");
     }
 
+    /// The cells, as TENANT/CELL, that the bucket has a live head of.
+    fn live_heads(&self) -> Result<BTreeSet<String>> {
+        let mut last = String::new();
+        for _ in 0..HEAL_ATTEMPTS {
+            let (rc, out) =
+                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--cells"], &[])?;
+            if rc == 0 {
+                let first = |line: &str| line.split_whitespace().next().map(str::to_owned);
+                return Ok(out.lines().filter_map(first).collect());
+            }
+            last = out;
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("the live cells of a healed bucket can't be listed: {last}");
+    }
+
+    /// Learns from the bucket what became of each cell whose deletion gave no sure answer, so that
+    /// one that survived is read as any other. One told deleted must be gone.
+    fn settle_deletions_healed(&mut self) -> Result<()> {
+        let live = self.live_heads()?;
+        for cell in &mut self.model.cells {
+            // What a shredding leaves of a cell reads no more, its head there or not.
+            if cell.shredded || cell.shred_unsure || cell.lost {
+                continue;
+            }
+            let lives = live.contains(&cell_b32(cell.tenant, cell.cell));
+            if cell.deleted {
+                sdk::always!(
+                    !lives,
+                    "deleted-cell-lives",
+                    "cell {} was told deleted, and its head lives",
+                    cell.cell
+                );
+                ensure!(!lives, "cell {} was told deleted, and its head lives", cell.cell);
+            } else if cell.maybe_deleted && lives {
+                cell.maybe_deleted = false;
+                // Its host may have closed it before it refused.
+                cell.contested |= !cell.is_ephemeral();
+                self.report.milestone("final_cell_outlived_its_deletion");
+            } else if cell.maybe_deleted {
+                cell.deleted = true;
+                self.report.milestone("final_cell_maybe_deleted");
+            }
+        }
+        Ok(())
+    }
+
     /// Decommissions a host lost for good, which a healed bucket must allow.
     fn decommission_healed(&mut self, incarnation: u64) -> Result<()> {
         let req = json!({ "op": "DecommissionHost", "incarnation": incarnation, "none_ok": true });
@@ -6533,13 +6700,12 @@ impl VmExecutor {
             }
             let (swept, out) =
                 driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--lease", "2"], &[])?;
-            let (listed, live) =
-                driver_run_bin("/app/bin/cladefs-gc", &["s3://cladefs", "--cells"], &[])?;
-            if swept == 0 && listed == 0 && !live.contains(&id) {
+            let live = self.live_heads()?;
+            if swept == 0 && !live.contains(&id) {
                 self.report.milestone("final_ephemeral_lost");
                 return Ok(false);
             }
-            said.push(format!("collector rc={swept}: {out}; live cells rc={listed}: {live}"));
+            said.push(format!("collector rc={swept}: {out}; live cells: {live:?}"));
             std::thread::sleep(HEAL_AGAIN_AFTER);
         }
         bail!("ephemeral cell {id}, its host decommissioned, has a head still: {said:?}");
@@ -6647,6 +6813,20 @@ impl VmExecutor {
             }
         }
         Ok(())
+    }
+
+    /// Has all that cell `idx` holds uploaded, trying a while, as a healed host must.
+    fn sync_healed(&mut self, idx: usize) -> Result<()> {
+        let mut last = Outcome::GaveUp;
+        for _ in 0..HEAL_ATTEMPTS {
+            last = self.op_sync_cell(Some(idx))?;
+            // Skipped: its host has nothing of it to upload.
+            if matches!(last, Outcome::Done | Outcome::Skipped) {
+                return Ok(());
+            }
+            std::thread::sleep(HEAL_AGAIN_AFTER);
+        }
+        bail!("cell {} syncs not, healed: {last:?}", self.model.cells[idx].cell);
     }
 
     fn open_block_image_healed(&mut self, idx: usize) -> Result<()> {
@@ -6772,16 +6952,11 @@ impl VmExecutor {
         for idx in &live {
             let c = &self.model.cells[*idx];
             if !c.deleted && !c.shredded && !c.maybe_deleted && !c.is_ephemeral() {
-                let synced = self.op_sync_cell(Some(*idx))?;
-                ensure!(
-                    matches!(synced, Outcome::Done | Outcome::Skipped),
-                    "cell {} syncs not, healed: {synced:?}",
-                    self.model.cells[*idx].cell
-                );
+                self.sync_healed(*idx)?;
             }
         }
-        // Sweep until one finds nothing to take: what each says it deleted and retired.
-        let mut quiet = false;
+        // Sweep until two in a row find nothing to take: what each says it deleted and retired.
+        let mut quiet = 0;
         let mut said = String::new();
         for _ in 0..HEAL_ATTEMPTS {
             let (rc, out) =
@@ -6792,29 +6967,48 @@ impl VmExecutor {
                 .lines()
                 .find(|line| line.contains(" held by other passes"))
                 .with_context(|| format!("a collector sweep without its totals: {out}"))?;
-            quiet = total.contains("deleted 0 (") && total.contains("retired 0 references");
+            let idle = total.contains("deleted 0 (") && total.contains("retired 0 references");
+            quiet = if idle { quiet + 1 } else { 0 };
             said = out;
-            if quiet {
+            if quiet == 2 {
                 break;
             }
         }
-        ensure!(quiet, "the collector never finds the bucket clean: {said}");
-        // Re-verify all surviving non-public, non-block persistent cells after GC sweeps.
+        ensure!(quiet == 2, "the collector never finds the bucket clean: {said}");
+        // Every host starts anew, without its disk, so that what is read comes from the bucket and
+        // from no cache. One with an ephemeral cell, which has nothing there, stays.
+        for host in 1..=self.host_count() {
+            let keeps = |c: &CellModel<u64>| !c.deleted && c.is_ephemeral() && c.owner == host;
+            if self.model.cells.iter().any(keeps) {
+                continue;
+            }
+            let drained = self.op_drain_host(host, true, true)?;
+            ensure!(drained == Outcome::Done, "host {host} drains not, healed: {drained:?}");
+        }
         for idx in live {
             let c = &self.model.cells[idx];
-            if !c.deleted
-                && !c.shredded
-                && !c.maybe_deleted
-                && !c.is_ephemeral()
-                && !c.block_image
-                && c.public() == Publicness::No
-            {
-                ensure!(
-                    self.op_guest_read_verify(Some(idx))? == Outcome::Done,
-                    "post-GC read verify failed for cell {}",
-                    self.model.cells[idx].cell
-                );
+            if c.deleted || c.shredded || c.maybe_deleted || c.is_ephemeral() {
+                continue;
             }
+            let (owner, retake) = (c.owner, c.needs_reopen || c.contested);
+            let read = !c.block_image && c.public() == Publicness::No;
+            let mut done = false;
+            for _ in 0..HEAL_ATTEMPTS {
+                done = !(retake && self.model.cells[idx].needs_reopen)
+                    || self.op_take_cell(Some(idx), owner, false)? == Outcome::Done;
+                done = done && (!read || self.op_guest_read_verify(Some(idx))? == Outcome::Done);
+                if done {
+                    break;
+                }
+                std::thread::sleep(HEAL_AGAIN_AFTER);
+            }
+            ensure!(
+                done,
+                "cell {} reads not once the collector is done: {:?}",
+                self.model.cells[idx].cell,
+                self.last_refusal
+            );
+            self.verify_versions_healed(idx)?;
         }
         self.report.milestone("gc_quiet_verified");
         Ok(())
@@ -6960,6 +7154,7 @@ fn run_corpus_ops_workload() -> Result<()> {
     }
 
     let ops = explore_ops(&seeds)?;
+    exec.mark_disks()?;
     for op in ops {
         exec.execute_op(op)?;
     }
@@ -7576,6 +7771,7 @@ fn run_profiles_and_corpus_workload() -> Result<()> {
     }
 
     let ops = explore_ops(&seeds)?;
+    exec.mark_disks()?;
     for op in ops {
         exec.execute_op(op)?;
     }
@@ -7968,7 +8164,7 @@ fn fencing_probe_ordering() -> Result<()> {
         .suite()
 )]
 fn model_corpus_ops() -> Result<()> {
-    run_corpus_ops_workload()
+    reported(run_corpus_ops_workload())
 }
 
 #[falsim_test::test(
@@ -7981,7 +8177,7 @@ fn model_corpus_ops() -> Result<()> {
         .suite()
 )]
 fn model_profiles_and_corpus() -> Result<()> {
-    run_profiles_and_corpus_workload()
+    reported(run_profiles_and_corpus_workload())
 }
 
 #[falsim_test::test(
