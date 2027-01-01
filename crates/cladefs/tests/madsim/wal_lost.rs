@@ -8,12 +8,14 @@
 
 use super::{
     ATTACH_WITHIN, WalLatencyGuard, create_wal_disk, host_index_for_addr, lose_writer_with_a_tail,
-    open_cell_retrying, take_wal_cell, wait_for_attached_peer, wal_block,
+    open_cell_retrying, take_wal_cell, take_wal_request, wait_for_attached_peer,
+    wait_head_wal_peer_cleared, wal_block,
 };
-use crate::{Bound, Kept, connect, daemon_on, guest, hosts_keeping, manager};
+use crate::{Bound, Cuts, Kept, connect, daemon_on, guest, hosts_keeping, manager};
 use bucket_cell::faults::{Odds, Seeded, SeededBackend};
-use bucket_cell::layout::{CellId, Record};
+use bucket_cell::layout::{CellId, Record, WalPeer};
 use bucket_cell::object_bucket::ObjectBucket;
+use bucket_cell::spec_trace::{PeerWalEventKind, PeerWalRecorder};
 use cladefs::cladefsd::guest::Guest;
 use futures::stream::BoxStream;
 use madsim::runtime::NodeHandle;
@@ -214,6 +216,25 @@ async fn unread(
     .unwrap()
 }
 
+/// Once `writer` has heard all it will, it never asked `peer`, which the head may name, to drop its
+/// replica of `cell`: whether the request would have come too late to matter, or been lost.
+async fn assert_never_asked_to_drop(
+    recorder: &PeerWalRecorder,
+    writer: NodeId,
+    cell: CellId,
+    peer: &WalPeer,
+) {
+    madsim::time::sleep(Duration::from_secs(10)).await;
+    let asked = recorder.snapshot().into_iter().find(|event| {
+        event.cell == Some(cell)
+            && event.host == node_local::node_id_u64(writer)
+            && matches!(event.kind, PeerWalEventKind::SendDropReplica {
+                backup_inc, writer_epoch, ..
+            } if peer.names(writer_epoch, backup_inc))
+    });
+    assert!(asked.is_none(), "the writer asked {peer:?} to drop: {asked:?}");
+}
+
 /// How a replica a taker was to read ended.
 #[derive(Debug)]
 struct Fate {
@@ -263,6 +284,7 @@ async fn a_handoffs_answer_is_lost(mended: Mended) {
     const HOSTS: u8 = 4;
     const TAIL: u64 = 4;
     let _latency = WalLatencyGuard::nvme();
+    let recorder = PeerWalRecorder::start();
     let (bucket, reach) = Reach::world();
     let (nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::peer_wal(HOSTS));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
@@ -307,7 +329,7 @@ async fn a_handoffs_answer_is_lost(mended: Mended) {
         }
     });
     let draining = node(b1).id();
-    let _drain = node(b1)
+    let drain = node(b1)
         .spawn(async move { daemon_on(draining).unwrap().drain(Duration::from_secs(600)).await });
     let (before, across) = madsim::time::timeout(Duration::from_secs(40), tail_rx)
         .await
@@ -364,6 +386,11 @@ async fn a_handoffs_answer_is_lost(mended: Mended) {
          its guest was answered across the hand-off from host {b1} to {b2}, and {lost_before:?} \
          from before; the end of host {b2}'s replica: {fate:?}"
     );
+    assert_never_asked_to_drop(&recorder, writer_node, id, &second).await;
+    // The guest idles on, and its writer can take nothing off the head any more.
+    let drained = madsim::time::timeout(Duration::from_secs(60), drain).await;
+    let drained = drained.expect("the first peer waits for a writer that was taken from").unwrap();
+    assert!(drained.is_ok(), "{drained:?}");
 }
 
 #[madsim::test]
@@ -430,6 +457,7 @@ async fn a_cell_whose_named_replica_is_gone_is_refused() {
 async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
     const HOSTS: u8 = 3;
     let _latency = WalLatencyGuard::nvme();
+    let recorder = PeerWalRecorder::start();
     let (bucket, reach) = Reach::world();
     let (nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::peer_wal(HOSTS));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
@@ -465,7 +493,8 @@ async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
         madsim::time::sleep(Duration::from_millis(1)).await;
     }
     let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
-    let peer = host_index_for_addr(&head.wal_peer.expect("the attach landed").addr, HOSTS);
+    let named = head.wal_peer.expect("the attach landed");
+    let peer = host_index_for_addr(&named.addr, HOSTS);
     let taker = (2..=HOSTS).find(|host| *host != peer).unwrap();
 
     let taken = Arc::new(AtomicBool::new(false));
@@ -485,4 +514,118 @@ async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
         "host {taker} took the cell from host 1: {took:?}; its head named host {peer}, whose \
          replica ended so: {fate:?}"
     );
+    assert_never_asked_to_drop(&recorder, writer_node, id, &named).await;
+}
+
+/// As [`a_cell_whose_named_replica_is_gone_is_refused`], its writer alive, and the only one left
+/// with what its guest was answered: the taker is refused before it fences that writer, which then
+/// uploads it all.
+#[madsim::test]
+async fn a_writer_whose_named_replica_is_gone_is_not_fenced() {
+    const HOSTS: u8 = 3;
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, reach) = Reach::world();
+    let (nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::peer_wal(HOSTS));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let node = |host: u8| nodes[usize::from(host) - 1].clone();
+    let mgr = manager();
+    all_serve(&mgr, HOSTS).await;
+    let cell = create_wal_disk(&mgr).await;
+    let id = CellId { tenant: 0, id: cell };
+
+    let (attached_tx, attached_rx) = futures::channel::oneshot::channel();
+    let (tail_tx, tail_rx) = futures::channel::oneshot::channel();
+    let (done_tx, done_rx) = futures::channel::oneshot::channel();
+    let (close_tx, close_rx) = futures::channel::oneshot::channel::<()>();
+    let writer = node(1).spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await);
+        let mut answered = BTreeMap::new();
+        commit_block(&g, cell, 200, &mut answered).await;
+        attached_tx.send(()).unwrap();
+        tail_rx.await.unwrap();
+        for step in 0..3 {
+            commit_block(&g, cell, 300 + step, &mut answered).await;
+        }
+        done_tx.send(answered).unwrap();
+        close_rx.await.unwrap();
+        g.close();
+    });
+    attached_rx.await.unwrap();
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+    reach.cut_off(Some(node(1).id()));
+    tail_tx.send(()).unwrap();
+    let answered = madsim::time::timeout(Duration::from_secs(15), done_rx).await;
+    let answered = answered.expect("SETUP: the peer answers no commit").unwrap();
+
+    let peer = host_index_for_addr(&attached.addr, HOSTS);
+    let taker = (2..=HOSTS).find(|host| *host != peer).unwrap();
+    let store = daemon_on(node(peer).id()).unwrap().peer_wal_store().unwrap().clone();
+    let (inc, epoch) = (attached.incarnation, attached.epoch);
+    let gone = async move { store.drop_replica(id, inc, epoch).await };
+    node(peer).spawn(gone).await.unwrap().unwrap();
+
+    let refused = mgr.spawn(async move { take_wal_cell(taker, cell, 20, false).await });
+    let refused = refused.await.unwrap().expect_err("the cell opens without its commits");
+    assert!(refused.message().contains("no longer has them"), "{refused}");
+    let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+    assert_eq!(head.epoch, epoch, "the refused taker fenced the writer");
+
+    reach.cut_off(None);
+    close_tx.send(()).unwrap();
+    writer.await.unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(30)).await.unwrap();
+    mgr.spawn(async move { take_wal_cell(taker, cell, 21, false).await }).await.unwrap().unwrap();
+    let lost = unread(&node(taker), cell, answered).await;
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// A taker takes the cell, and can't reach the backup its head names until another took it, had the
+/// bucket take all that backup held, and let go of it: nothing is lost, and the first isn't told
+/// that it is.
+#[madsim::test]
+async fn a_taker_taken_from_is_not_told_of_a_loss() {
+    const HOSTS: u8 = 4;
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, reach) = Reach::world();
+    let (nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::peer_wal(HOSTS));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let node = |host: u8| nodes[usize::from(host) - 1].clone();
+    let mgr = manager();
+    all_serve(&mgr, HOSTS).await;
+    let cell = create_wal_disk(&mgr).await;
+    let id = CellId { tenant: 0, id: cell };
+    let faults = reach.bucket.0.gate();
+    let (expected, attached) = lose_writer_with_a_tail(&nodes, &bucket, &faults, cell).await;
+    let peer = host_index_for_addr(&attached.addr, HOSTS);
+    let mut takers = (2..=HOSTS).filter(|host| *host != peer);
+    let (late, second) = (takers.next().unwrap(), takers.next().unwrap());
+
+    let (late_node, peer_node) = (node(late).id(), node(peer).id());
+    let cut = Arc::new(Mutex::new(None));
+    let cutting = Arc::clone(&cut);
+    let (took_tx, took_rx) = futures::channel::oneshot::channel();
+    let mut took_tx = Some(took_tx);
+    reach.on_head(id, move |by, _, _| {
+        if by == late_node
+            && let Some(took) = took_tx.take()
+        {
+            *cutting.lock().unwrap() = Some(Cuts::default().both_ways(late_node, peer_node));
+            took.send(()).unwrap();
+        }
+    });
+    let taking = mgr.spawn(async move {
+        connect(late).await.create_cell(take_wal_request(cell, 20, false)).await.map(drop)
+    });
+    took_rx.await.unwrap();
+    mgr.spawn(async move { take_wal_cell(second, cell, 21, false).await }).await.unwrap().unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(30)).await.unwrap();
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    drop(cut.lock().unwrap().take());
+
+    let refused = taking.await.unwrap().expect_err("a taker taken from has the cell");
+    eprintln!("OUTCOME late taker: {}", refused.message());
+    assert!(!refused.message().contains("no longer has them"), "nothing is lost: {refused}");
+    let lost = unread(&node(second), cell, expected).await;
+    assert!(lost.is_empty(), "{lost:?}");
 }

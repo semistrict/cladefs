@@ -285,6 +285,9 @@ struct Shared {
     /// Synchronized under `self.state` with `closing` so `stop_background` deterministically knows
     /// whether a cut-short abort interrupted an in-flight HTTP PUT (review #2118 #8483).
     in_flight_head_writes: usize,
+    /// The peers a write was to have the head name, and whose answer never came: its caller gave up
+    /// on it, or it failed. The head may name one until a later write of it is answered.
+    maybe_named: Vec<WalPeer>,
     /// Handles for background transition/watcher tasks (`run_failover`, `handle_drain_requested`,
     /// drain watcher) aborted when the cell closes or its uploader stops so a closed cell can
     /// never mutate `<C>head` afterwards (board 20833).
@@ -429,6 +432,7 @@ impl PeerWalReplicator {
                 segments_in_bucket: None,
                 closing: false,
                 in_flight_head_writes: 0,
+                maybe_named: Vec::new(),
                 bg_tasks: Vec::new(),
             }),
             transition_lock: tokio::sync::Mutex::new(()),
@@ -473,7 +477,44 @@ impl PeerWalReplicator {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.admit_head_write(&mut g)?
         };
-        Some(admitted.run(write).await)
+        Some(self.cleared(admitted.run(write).await))
+    }
+
+    /// The `answer` to a write that takes `wal_peer` off the head, which then names none.
+    fn cleared(
+        &self,
+        answer: Result<bool, bucket_cell::Error>,
+    ) -> Result<bool, bucket_cell::Error> {
+        if answer.is_ok() {
+            self.lock_state().maybe_named.clear();
+        }
+        answer
+    }
+
+    /// Gives up `stream`, whose peer no write was to name since it opened. Its replica goes with it,
+    /// unless an earlier stream's write to the same peer may have named it: the peer went on from
+    /// the replica of that one, as it does for a writer's epoch.
+    async fn give_up(&self, stream: &TrackedStream) {
+        let peer = stream.peer();
+        let maybe_named = (self.lock_state().maybe_named.iter())
+            .any(|named| named.names(peer.epoch, peer.incarnation));
+        stream.close(!maybe_named).await;
+    }
+
+    /// Lets go of the stream to a peer failed over from, its replica left to it: this writer can't
+    /// take it off the head any more, and the peer, hearing nothing of that, would take the writer
+    /// for one that will, and never end its own drain.
+    fn leave_failed_over(&self) {
+        let left = match &mut self.lock_state().ctrl {
+            Ctrl::Failover { old_stream, .. } => old_stream.take(),
+            _ => None,
+        };
+        // Its end is what the peer hears.
+        drop(left);
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Runs `write`, `admitted`, which has `<C>head` name `stream`'s peer, and lets go of `stream`
@@ -493,6 +534,8 @@ impl PeerWalReplicator {
     where
         F: Future<Output = Result<bool, bucket_cell::Error>>,
     {
+        // Until it is answered, which a caller that gives up on this never hears.
+        self.lock_state().maybe_named.push(stream.peer().clone());
         let named = admitted
             .run(async {
                 let named = write.await;
@@ -504,8 +547,11 @@ impl PeerWalReplicator {
             })
             .await;
         match &named {
-            Ok(true) => {}
-            Ok(false) => stream.close(true).await,
+            Ok(true) => self.lock_state().maybe_named.clear(),
+            Ok(false) => {
+                self.lock_state().maybe_named.clear();
+                stream.close(true).await;
+            }
             // Returned below.
             Err(_) => {
                 bucket_cell::buggify::probe("peer_wal.kept_as_maybe_named");
@@ -610,6 +656,7 @@ impl PeerWalReplicator {
     /// never mutate `<C>head` after close.
     pub fn uploads_ended(&self, why: Failure) {
         self.stop_background();
+        self.leave_failed_over();
         self.cold.end(why);
     }
 
@@ -726,7 +773,7 @@ impl PeerWalReplicator {
             if bucket_cell::buggify!(0.25)
                 && !self.hold_or_closing(std::time::Duration::from_millis(500)).await
             {
-                stream.close(true).await;
+                self.give_up(&stream).await;
                 return Ok(false);
             }
             let admitted = {
@@ -744,7 +791,7 @@ impl PeerWalReplicator {
                 admitted
             };
             let Some(admitted) = admitted else {
-                stream.close(true).await;
+                self.give_up(&stream).await;
                 return Ok(false);
             };
             // Rule `cas_before_ack`: publish `wal_peer` in `<C>head` BEFORE using `stream` to ACK.
@@ -1327,6 +1374,8 @@ impl PeerWalReplicator {
                     );
                 }
                 old.close(true).await;
+            } else if !self.is_closing() {
+                self.leave_failed_over();
             }
             return;
         };
@@ -1372,7 +1421,7 @@ impl PeerWalReplicator {
             }
         };
         let Some((_watermark, _need_cold)) = entered else {
-            new_stream.close(true).await;
+            self.give_up(&new_stream).await;
             return;
         };
 
@@ -1427,7 +1476,7 @@ impl PeerWalReplicator {
                 WaitStep::Ready(admitted) => break admitted,
                 WaitStep::Closing => return,
                 WaitStep::Aborted => {
-                    new_stream.close(true).await;
+                    self.give_up(&new_stream).await;
                     return;
                 }
                 WaitStep::Wait(wait_target) => {
@@ -1580,6 +1629,10 @@ impl PeerWalReplicator {
         let Some(Ok(swapped)) =
             self.clear_on_head(self.head.swap_wal_peer(Some(failed_peer.clone()), None)).await
         else {
+            // Closing, its close clears the head, or the uploader that ended lets go of it.
+            if !self.is_closing() {
+                self.leave_failed_over();
+            }
             return;
         };
         let old_stream = {
@@ -1714,6 +1767,7 @@ impl PeerWalReplicator {
                 }
             })
             .await;
+        let res = self.cleared(res);
         if let Ok(swapped) = res {
             if swapped {
                 if failover_old.is_none() && !streams.is_empty() {
@@ -1827,6 +1881,8 @@ mod tests {
         peer: Mutex<Option<WalPeer>>,
         swaps: Mutex<Vec<Option<WalPeer>>>,
         fail_next_swap: AtomicBool,
+        /// The next write that names a first peer lands at once, and is never answered.
+        lose_next_set: AtomicBool,
         /// The next swap lands at once, and is answered only once this is sent.
         hold_next_swap: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
@@ -1843,6 +1899,9 @@ mod tests {
             let changed = *p != next;
             *p = next.clone();
             self.swaps.lock().unwrap().push(next);
+            if self.lose_next_set.swap(false, Ordering::AcqRel) {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(async move { Ok(changed) })
         }
         fn swap_wal_peer(
@@ -1925,6 +1984,8 @@ mod tests {
     struct MockClient {
         peers: Vec<String>,
         streams: Mutex<HashMap<String, Arc<MockStream>>>,
+        /// Done as the next stream opens.
+        on_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         recovery_limit: u64,
     }
 
@@ -1957,12 +2018,16 @@ mod tests {
             _base_commit: u64,
             addr: &str,
         ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
+            if let Some(on_open) = self.on_open.lock().unwrap().take() {
+                on_open();
+            }
             let (drain_tx, drain_rx) = crate::peer_wal::drain_channel();
             let stream = Arc::new(MockStream {
                 peer: WalPeer {
                     epoch: writer_epoch,
+                    // The same each time a stream opens, as that of a peer that runs on.
                     incarnation: bucket_cell::layout::WalId::Boot(
-                        node_local::sim_random_u64().unwrap_or_else(rand::random) | 1,
+                        addr.bytes().fold(1, |id: u64, byte| id * 31 + u64::from(byte)) | 1,
                     ),
                     addr: addr.to_owned(),
                 },
@@ -2016,6 +2081,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let urged = Arc::new(Mutex::new(Vec::new()));
@@ -2072,6 +2138,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2125,6 +2192,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(cell, 1, 4, client, head, Arc::new(|_| {}));
@@ -2193,6 +2261,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep =
@@ -2260,6 +2329,37 @@ mod tests {
         closing_in_a_handoff_traces_its_detach(false);
     }
 
+    /// An attach whose caller gave up on it once its head write landed is tried again, and given up
+    /// before it writes: the peer, which goes on from the replica the head names, isn't to drop it.
+    #[tokio::test]
+    async fn an_attach_given_up_leaves_what_one_before_it_may_have_named() {
+        let head = Arc::new(MockHead::default());
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let cell = CellId { tenant: 1, id: 80 };
+        let rep =
+            PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        head.lose_next_set.store(true, Ordering::Release);
+        let given_up = tokio::spawn({
+            let rep = Arc::clone(&rep);
+            async move { rep.ensure_attached().await }
+        });
+        settle().await;
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        assert_eq!(head.current_wal_peer().unwrap().addr, "peer1:9100");
+
+        let closing = Arc::clone(&rep);
+        *client.on_open.lock().unwrap() = Some(Box::new(move || closing.stop_background()));
+        assert!(!rep.ensure_attached().await.unwrap());
+        let again = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        assert!(!again.dropped.load(Ordering::Acquire), "the head names it");
+    }
+
     #[test]
     fn failed_handoff_swap_recovers_via_failover_and_drops_b1() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2268,6 +2368,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2366,6 +2467,7 @@ mod tests {
                 inner: MockClient {
                     peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                     streams: Mutex::new(HashMap::new()),
+                    on_open: Mutex::default(),
                     recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
                 },
                 gate_addr: "peer2:9100".into(),
@@ -2434,6 +2536,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2502,6 +2605,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2543,6 +2647,7 @@ mod tests {
         let client = Arc::new(MockClient {
             peers: vec!["peer1:9100".into()],
             streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
             recovery_limit: 2 * rec(1).record.frame_bytes().unwrap(),
         });
         let urged = Arc::new(Mutex::new(Vec::new()));
@@ -2634,6 +2739,7 @@ mod tests {
         let client = Arc::new(MockClient {
             peers: vec!["peer1:9100".into()],
             streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
             recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
         });
         let head = Arc::new(MockHead::default());
@@ -2652,6 +2758,7 @@ mod tests {
         let client = Arc::new(MockClient {
             peers: vec!["peer1:9100".into(), "peer2:9100".into()],
             streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
             recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
         });
         let head = Arc::new(MockHead::default());

@@ -630,6 +630,8 @@ When another host takes an affected cell, the daemon warns, clears `wal_peer` in
   cladefsctl take --force-drop-wal CAPACITY TENANT/CELL TOKEN
   ```
   This explicitly drops the unrecoverable tail and resumes from the latest uploaded state.
+- **A peer that runs on without the replica (`WalGone`):** use `--force-drop-wal` for that cell alone, once its writer's host is known to be gone: while it lives it has every commit, and uploads them itself.
+  Never declare such a peer lost: it still backs other cells, whose tails every later take would then drop.
 
 ## Encryption, KMS backends, and shredding
 

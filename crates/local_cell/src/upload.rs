@@ -2842,7 +2842,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         cell,
                         peer.addr
                     );
-                    return Err(Failure::from(err.refusing_take(cell, peer)));
+                    let refused = Failure::from(err.refusing_take(cell, peer));
+                    // Nothing is taken yet: asked again, it goes by the head there is then.
+                    let wal = peer.incarnation;
+                    let late = bucket_cell::Error::WalHeld { cell, wal };
+                    return Err(if_named_still(&**bucket, cell, &found, refused, late).await);
                 }
             }
             // cladefs: recovered before the taking under its keys, as the taking will hold them,
@@ -3162,7 +3166,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 keys: &keys,
                 in_bucket: state.last_commit,
             };
-            (recovering, recovered_peer_commit) = takeover.recover(recovering).await?;
+            (recovering, recovered_peer_commit) = match takeover.recover(recovering).await {
+                Ok(recovered) => recovered,
+                Err(failure) => {
+                    let (cell, late) = (writer.cell(), bucket_cell::Error::Fenced);
+                    return Err(if_named_still(&**bucket, cell, &head_now, failure, late).await);
+                }
+            };
         } else if self.options.force_drop_wal {
             // Explicit force-drop: discard any stale local WAL files so force-dropped commits
             // never resurrect on reopen.
@@ -3672,6 +3682,26 @@ enum AckOutcome {
     WaitingForFraming,
     /// Local WAL start-file update failed with a transient OS error; retry after backoff.
     RetryLater,
+}
+
+/// `failure`, if it isn't that a backup peer no longer has the replica of `cell` that its head, `seen`,
+/// named ([`bucket_cell::Error::WalGone`]), or the head names that replica still. Else whoever had
+/// the head name it no more saw to what it held first, and nothing is lost: this taker was `late`.
+async fn if_named_still<B: bucket_cell::Bucket>(
+    bucket: &B,
+    cell: CellId,
+    seen: &Head,
+    failure: Failure,
+    late: bucket_cell::Error,
+) -> Failure {
+    if !matches!(failure, Failure::Bucket(bucket_cell::Error::WalGone { .. })) {
+        return failure;
+    }
+    match head::get(bucket, cell).await {
+        Ok(Some(head)) if (head.epoch, &head.wal_peer) == (seen.epoch, &seen.wal_peer) => failure,
+        Ok(_) => late.into(),
+        Err(error) => error.into(),
+    }
 }
 
 /// cladefs: whether `cell`'s record, read again by a GET now, is still the object `read` read, no

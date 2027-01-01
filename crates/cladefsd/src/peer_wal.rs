@@ -386,12 +386,12 @@ pub(crate) async fn serve_check(
         req.home,
         req.root,
     )?;
-    let _cell = parse_cell(req.tenant, req.cell)?;
+    let cell = parse_cell(req.tenant, req.cell)?;
     let expected = parse_wal_id(req.expected_boot_id, &req.expected_incarnation)?;
     let store = daemon
         .peer_wal_store()
         .ok_or_else(|| Status::unavailable("peer WAL store is not enabled on this host"))?;
-    let matches = store.check_incarnation(expected);
+    let matches = store.check_replica(cell, expected).map_err(peer_wal_err_to_status)?;
     Ok(Response::new(proto::PeerWalCheckResponse { matches }))
 }
 
@@ -656,7 +656,7 @@ impl PeerWalClient for GrpcPeerWalClient {
                 let store = daemon
                     .peer_wal_store()
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
-                return Ok(store.check_incarnation(peer.incarnation));
+                return store.check_replica(cell, peer.incarnation);
             }
             let (mut client, _channel) =
                 peers::client_on(&daemon, &peer.addr).map_err(PeerWalError::Unavailable)?;

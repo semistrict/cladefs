@@ -331,6 +331,8 @@ pub struct PeerWalModel {
     pub allow_moves: bool,
     /// A writer may give up attaching a peer, and the `Drop` of an abandoned attach or of either end
     /// of a hand-off may be lost. Only traces need these steps, and exhaustive checks would grow.
+    /// So is an attach given up with its CAS issued, a writer that hears it was taken from with
+    /// nothing else to do, or that its CAS landed after it was.
     pub traced_aborts: bool,
     /// Hand-overs are asked for again once their moves landed, their target's daemon restarted.
     pub asks_again: bool,
@@ -512,6 +514,9 @@ pub struct State {
     /// True if an orphan drain ever took the cell away from a whole log of commits S3 lacked: one
     /// crash more, of the peer, would lose them.
     pub whole_log_disowned: bool,
+    /// The last CAS that landed unheard, its writer's epoch and the peer it named, which its writer
+    /// may hear of after another took the cell ([`PeerWalModel::traced_aborts`]).
+    pub landed: Option<PeerRef>,
     /// Crash counter.
     pub crashes: u8,
 
@@ -571,6 +576,7 @@ impl State {
             gap_corrupted: self.gap_corrupted,
             take_refused: self.take_refused,
             whole_log_disowned: self.whole_log_disowned,
+            landed: self.landed.map(|p| p.permute(map)),
             crashes: self.crashes,
             w_steady_peer_ack: self.w_steady_peer_ack,
             w_zero_pause_handoff: self.w_zero_pause_handoff,
@@ -637,6 +643,8 @@ pub enum Action {
     /// The attach or handoff CAS that `h` issued lands in `<C>head`, and `h` hasn't heard: it may
     /// crash, or another take the cell, before it does.
     LandUnheard { h: u8 },
+    /// Serving host `h` hears that another took the cell, and ends its streams.
+    HearTaken { h: u8 },
     /// Serving host `h` hears that its attach CAS landed.
     LandAttachCas { h: u8 },
     /// Serving host `h` gives up attaching its target and drops it (safe only if the CAS was never
@@ -730,6 +738,7 @@ impl State {
             gap_corrupted: false,
             take_refused: false,
             whole_log_disowned: false,
+            landed: None,
             crashes: 0,
             w_steady_peer_ack: false,
             w_zero_pause_handoff: false,
@@ -1201,6 +1210,10 @@ impl Model for PeerWalModel {
                         }
                     }
 
+                    if self.traced_aborts && epoch != state.head_epoch {
+                        actions.push(Action::HearTaken { h });
+                    }
+
                     match ctrl {
                         PeerCtrl::Detached => {
                             // Pick a healthy non-draining peer `b != h` to attach.
@@ -1219,10 +1232,11 @@ impl Model for PeerWalModel {
                             if cas_sent && state.unheard(h).is_some() {
                                 actions.push(Action::LandUnheard { h });
                             }
-                            if self.traced_aborts
-                                && (!cas_sent || !self.rules.abort_only_before_cas)
-                            {
-                                actions.push(Action::AbortAttach { h, drop_lost: false });
+                            if self.traced_aborts {
+                                if !cas_sent || !self.rules.abort_only_before_cas {
+                                    actions.push(Action::AbortAttach { h, drop_lost: false });
+                                }
+                                // With no `Drop` sent, it may be given up at any time.
                                 actions.push(Action::AbortAttach { h, drop_lost: true });
                             }
                             // Allow appending to `target` while attaching; if `cas_before_ack` is
@@ -1731,7 +1745,11 @@ impl Model for PeerWalModel {
             Action::LandUnheard { h } => {
                 let peer = last.unheard(h)?;
                 s.name_peer(peer);
+                if self.traced_aborts {
+                    s.landed = Some(peer);
+                }
             }
+            Action::HearTaken { h } => s.writer[idx(h)] = None,
             Action::LandAttachCas { h } => {
                 let Some(WriterPhase::Serving {
                     epoch,
@@ -1743,12 +1761,13 @@ impl Model for PeerWalModel {
                 else {
                     return None;
                 };
-                if epoch != last.head_epoch {
+                if epoch == last.head_epoch {
+                    s.name_peer(target);
+                } else if last.landed != Some(target) {
                     // Fenced!
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
-                s.name_peer(target);
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
@@ -2001,13 +2020,17 @@ impl Model for PeerWalModel {
                 else {
                     return None;
                 };
-                if epoch != last.head_epoch {
+                if epoch == last.head_epoch {
+                    s.name_peer(new_peer);
+                } else if last.landed != Some(new_peer) {
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
-                s.name_peer(new_peer);
                 // Drop `old`'s replica now that CAS succeeded.
-                if !drop_lost && last.inc[idx(old.host)] == old.inc {
+                if !drop_lost
+                    && last.inc[idx(old.host)] == old.inc
+                    && last.replica[idx(old.host)].is_some_and(|r| r.writer_epoch == old.epoch)
+                {
                     s.replica[idx(old.host)] = None;
                 }
                 if self.track_witnesses && last.acked >= watermark {

@@ -680,8 +680,10 @@ enum Closes {
 async fn run_zero_pause_handoff(closes: Closes) -> TraceReport<State, Action> {
     let recorder = PeerWalRecorder::start();
     let (bucket, faults) = world();
-    if closes == Closes::Later {
-        bucket_cell::buggify::disable();
+    match closes {
+        Closes::Later => bucket_cell::buggify::disable(),
+        // Its writer hears of it late, unless the run has BUGGIFY off.
+        Closes::AsIssued => bucket_cell::buggify::force("peer_wal.named_unheard"),
     }
     faults.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peer_wal(3));

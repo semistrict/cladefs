@@ -836,6 +836,17 @@ impl PeerWalStore {
         expected_inc == self.incarnation()
     }
 
+    /// As [`Self::check_incarnation`], for a taker of `cell`, whose head names this process: refused
+    /// if it has no replica of the cell, before the taker fences a writer that may live on with the
+    /// only copy of what that one held.
+    pub fn check_replica(&self, cell: CellId, expected_inc: WalId) -> Result<bool, PeerWalError> {
+        if !self.check_incarnation(expected_inc) {
+            return Ok(false);
+        }
+        let holds = self.lock_cells().get(&cell).is_some_and(|entry| entry.active.is_some());
+        if holds { Ok(true) } else { Err(PeerWalError::NoReplica) }
+    }
+
     /// Opens a backup session for `(cell, writer_epoch)` starting after `base_commit`, which any
     /// before it of the same epoch has no say in from then on. Enforces `open_checks_epoch`.
     pub async fn open_replica(
@@ -1417,7 +1428,8 @@ pub trait PeerWalClient: Send + Sync {
     /// `exclude` and preferring a distinct `zone` / failure domain when configured.
     fn pick_peer(&self, exclude: &[String]) -> Option<String>;
     /// Preflight check (`PeerWalCheck`, rule `check_peer_before_take`): returns `Ok(true)` iff
-    /// `peer.addr` is reachable and holds `peer.incarnation`.
+    /// `peer.addr` is reachable and holds `peer.incarnation`, and [`PeerWalError::NoReplica`] if it
+    /// does but has no replica of `cell`.
     fn check_peer(
         &self,
         cell: CellId,
@@ -1543,11 +1555,11 @@ impl PeerWalClient for InProcessPeerWalClient {
 
     fn check_peer(
         &self,
-        _cell: CellId,
+        cell: CellId,
         peer: &WalPeer,
     ) -> BoxFuture<'static, Result<bool, PeerWalError>> {
-        let ok = self.store.check_incarnation(peer.incarnation);
-        Box::pin(async move { Ok(ok) })
+        let holds = self.store.check_replica(cell, peer.incarnation);
+        Box::pin(async move { holds })
     }
 
     fn fence_and_read(

@@ -381,8 +381,8 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
                         bucket_cell::buggify::probe("unattended_drain_wal_restarted");
                         log::error!(
                             "cladefsd: drain giving up on cell {cell} at {}: what its \
-                             backup peer held is gone ({why}); recover via \
-                             declare-wal-lost or --force-drop-wal",
+                             backup peer held is gone, as docs/operating.md says under \
+                             \"Permanent double-node loss\": {why}",
                             path.display()
                         );
                     } else {

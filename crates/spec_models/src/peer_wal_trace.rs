@@ -902,7 +902,9 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 }
             }
             PeerWalTraceEvent::LandAttachCas { host, writer_epoch, peer } => {
-                if next.head_peer != Some(peer) {
+                // As a late [`PeerWalTraceEvent::LandHandoffCas`].
+                let late = prev.head_epoch != writer_epoch && prev.landed == Some(peer);
+                if !late && next.head_peer != Some(peer) {
                     return Err(format!(
                         "LandAttachCas head_peer: model={:?} impl={peer:?}",
                         next.head_peer
@@ -1088,7 +1090,9 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                 }
             }
             PeerWalTraceEvent::LandHandoffCas { host, writer_epoch, old_peer, new_peer } => {
-                if prev.head_epoch != writer_epoch {
+                // Its writer may hear of it after another took the cell, if it landed before.
+                let late = prev.head_epoch != writer_epoch;
+                if late && prev.landed != Some(new_peer) {
                     return Err(format!(
                         "LandHandoffCas writer_epoch={writer_epoch} is fenced by head_epoch={}",
                         prev.head_epoch
@@ -1106,7 +1110,7 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                         ));
                     }
                 }
-                if next.head_peer != Some(new_peer) {
+                if !late && next.head_peer != Some(new_peer) {
                     return Err(format!(
                         "LandHandoffCas head_peer: model={:?} impl={new_peer:?}",
                         next.head_peer
@@ -1381,6 +1385,19 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
                         .map(|h| Action::LandUnheard { h }),
                 );
             }
+            // A writer may give an attach up unheard of, and begin another. What it issued before
+            // landed or not.
+            Some(PeerWalTraceEvent::StartAttach { host, .. }) => {
+                actions.push(Action::LandUnheard { h: *host });
+                actions.push(Action::AbortAttach { h: *host, drop_lost: true });
+            }
+            // A backup sweeps once the stream ended of a writer that heard it was taken from.
+            Some(PeerWalTraceEvent::SweepReplica { writer_epoch, .. }) => {
+                actions.extend(
+                    Self::writer_host_for_epoch(state, *writer_epoch)
+                        .map(|h| Action::HearTaken { h }),
+                );
+            }
             _ => {}
         }
     }
@@ -1396,6 +1413,7 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
             Action::StartAttach { .. } => "StartAttach",
             Action::IssueAttachCas { .. } => "IssueAttachCas",
             Action::LandUnheard { .. } => "LandUnheard",
+            Action::HearTaken { .. } => "HearTaken",
             Action::LandAttachCas { .. } => "LandAttachCas",
             Action::AbortAttach { .. } => "AbortAttach",
             Action::LocalCommit { .. } => "LocalCommit",
@@ -2079,6 +2097,36 @@ mod tests {
                     if crashed {
                         continue;
                     }
+                    // Its writer hears that it was taken from, or nothing: the peer the head doesn't
+                    // name sweeps its replica.
+                    if found != Some(named) {
+                        let mut swept = taken.clone();
+                        swept.push(PeerWalTraceEvent::SweepReplica {
+                            backup_host: named.host,
+                            backup_inc: named.inc,
+                            writer_epoch: named.epoch,
+                        });
+                        validate_peer_wal_trace(Rules::ALL, &swept).unwrap_or_else(|err| {
+                            panic!("{named:?} swept, {found:?} found: {err}")
+                        });
+                    }
+                    // Or that it landed, which it did only if the taker found it.
+                    let mut heard = taken.clone();
+                    heard.push(match before {
+                        None => PeerWalTraceEvent::LandAttachCas {
+                            host: 1,
+                            writer_epoch: 1,
+                            peer: named,
+                        },
+                        Some(old_peer) => PeerWalTraceEvent::LandHandoffCas {
+                            host: 1,
+                            writer_epoch: 1,
+                            old_peer,
+                            new_peer: named,
+                        },
+                    });
+                    let landed = validate_peer_wal_trace(Rules::ALL, &heard);
+                    assert_eq!(landed.is_ok(), found == Some(named), "{named:?}, {found:?} found");
                     let request = PeerWalTraceEvent::SendDropReplica {
                         host: 1,
                         backup_host: named.host,
