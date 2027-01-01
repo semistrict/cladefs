@@ -10,24 +10,38 @@
 //! independently against `cladefs_model::ClusterModel`, and always runs final heal and recovery
 //! checks even if minimization shrinks the sequence to empty.
 
+mod model_wal_trace;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cladefs_model::config::BucketFaultLevel;
-use cladefs_model::coverage_guards::{SimCellKind, SimCommit, SimFsync};
+use cladefs_model::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
 use cladefs_model::model::{BlockSpec, Crash, is_loss_error};
-use cladefs_model::observer::{ActiveFaults, CoverageReport, Outcome, StepObservation};
-use cladefs_model::ops::{NetFaultKind, StaleAsk, WriteSize};
+use cladefs_model::observer::{
+    ActiveFaults, CoverageReport, Outcome, REQUIRED_MILESTONES, StepObservation, WalPhase,
+};
+use cladefs_model::ops::{
+    DiskGovAction, HandoverAction, NetFaultKind, PressureAction, StaleAsk, WriteSize,
+};
 use cladefs_model::{CellModel, ClusterModel, Op, Schedule, SeedProfile, corpus, tape};
 use extent_device::ExtentId;
 use falsim_test::{ClusterSpecFile, Coverage, DiskFaults, Explore, Suite, sdk, sim};
+use model_wal_trace::{
+    PeerWalTraceCollector, PreserveOnTakeVerdict, RawPeerWalEventKind, RawWalId,
+    TRACE_COLLECTOR_ADDR, check_preserve_on_take_trace, normalize_cell_trace,
+    record_trace_coverage, summarize_trace_coverage, validate_intact_trace,
+};
 use serde_json::{Value, json};
+use spec_models::trace::TraceCoverage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 const GUEST_PATH: &str = "PATH=/app/bin:/bin:/falsim/tools:/falsim/tools/bin";
+const CHAOS_AGENT_PORT: u16 = 9100;
 const AGENT_PORT: u16 = 9101;
 const DEFAULT_CELL_CAPACITY: u64 = 8 * 1024 * 1024;
 const LARGE_CELL_CAPACITY: u64 = 16 * 1024 * 1024;
@@ -45,6 +59,14 @@ const FENCING_TRIGGER_PROBES: &[&str] = &[
 // ---------------------------------------------------------------------------
 // Host-side Suite / Explore configuration
 // ---------------------------------------------------------------------------
+
+fn record_falsim_hit(id: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/dev/falsim") {
+        // Best-effort single-syscall telemetry write to Falsim's mark channel inside the guest VM.
+        let line = format!("falsim-sdk 1 sometimes hit {id}\n");
+        let _ = f.write_all(line.as_bytes());
+    }
+}
 
 fn optional_env(key: &str) -> Result<Option<String>> {
     match env::var(key) {
@@ -93,11 +115,14 @@ fn check_daemon_probes(cov: &Coverage, required: &[&str]) -> Result<()> {
 
 struct ModelCluster {
     name: &'static str,
+    host_count: usize,
     virtual_ms: u64,
     default_branches: usize,
+    buggify: bool,
     nemesis: bool,
     allow_virtual_timeouts: bool,
     s3_faults: bool,
+    peer_wal_trace: bool,
     host_env: Vec<&'static str>,
     trigger_probes: Vec<&'static str>,
     coverage_check: fn(&Coverage) -> Result<()>,
@@ -107,15 +132,33 @@ impl ModelCluster {
     fn new(name: &'static str) -> Self {
         Self {
             name,
+            host_count: 2,
             virtual_ms: 25_000,
             default_branches: 16,
+            buggify: true,
             nemesis: false,
             allow_virtual_timeouts: false,
             s3_faults: false,
+            peer_wal_trace: false,
             host_env: Vec::new(),
             trigger_probes: FENCING_TRIGGER_PROBES.to_vec(),
             coverage_check: |cov| check_daemon_probes(cov, &[]),
         }
+    }
+
+    fn no_buggify(mut self) -> Self {
+        self.buggify = false;
+        self
+    }
+
+    fn hosts(mut self, count: usize) -> Self {
+        self.host_count = count.clamp(2, 3);
+        self
+    }
+
+    fn peer_wal_trace(mut self) -> Self {
+        self.peer_wal_trace = true;
+        self
     }
 
     fn virtual_ms(mut self, ms: u64) -> Self {
@@ -159,17 +202,36 @@ impl ModelCluster {
             "disk_mount": "/data",
         });
 
-        let hosts = [("host-a", "10.0.0.2"), ("host-b", "10.0.0.3")];
+        let all_hosts = [
+            ("host-a", "10.0.0.2", "az-a", 1usize),
+            ("host-b", "10.0.0.3", "az-b", 2usize),
+            ("host-c", "10.0.0.4", "az-c", 3usize),
+        ];
+        let hosts = &all_hosts[..self.host_count];
+        let peers_csv =
+            hosts.iter().map(|(_, ip, _, _)| format!("{ip}:7000")).collect::<Vec<_>>().join(",");
+        let model_hosts_csv = hosts
+            .iter()
+            .map(|(name, ip, _, _)| format!("{name}={ip}"))
+            .collect::<Vec<_>>()
+            .join(",");
+
         let mut nodes = vec![bucket];
-        for (name, ip) in hosts {
+        for &(name, ip, zone, host_id) in hosts {
             let mut vars = vec![
                 GUEST_PATH.to_owned(),
                 format!("NODE_NAME={name}"),
                 "CLADEFSD_TOKEN=1".to_owned(),
                 format!("CLADEFSD_PEER_ADDRESS={ip}:7000"),
-                "CLADEFSD_PEERS=10.0.0.2:7000,10.0.0.3:7000".to_owned(),
+                format!("CLADEFSD_PEERS={peers_csv}"),
                 "CLADEFSD_PEER_TLS=/app/peer-tls".to_owned(),
+                format!("CLADEFSD_ZONE={zone}"),
+                format!("CLADEFS_FALSIM_HOST_ID={host_id}"),
+                "CLADEFSD_DISK_HEADROOM=5%".to_owned(),
             ];
+            if self.peer_wal_trace {
+                vars.push(format!("CLADEFS_PEER_WAL_TRACE_ADDR={TRACE_COLLECTOR_ADDR}"));
+            }
             vars.extend(self.host_env.iter().copied().map(String::from));
             let mut node = json!({
                 "name": name,
@@ -189,16 +251,29 @@ impl ModelCluster {
             nodes.push(node);
         }
 
+        let mut driver_env = vec![
+            GUEST_PATH.to_owned(),
+            format!("MODEL_HOSTS={model_hosts_csv}"),
+            "CLADEFS_FALSIM_NO_SANCOV=1".to_owned(),
+            "AWS_ACCESS_KEY_ID=cladefstest".to_owned(),
+            "AWS_SECRET_ACCESS_KEY=cladefstestsecret".to_owned(),
+            "AWS_REGION=us-east-1".to_owned(),
+            "AWS_DEFAULT_REGION=us-east-1".to_owned(),
+            "AWS_ENDPOINT=http://10.0.0.1:9000".to_owned(),
+            "AWS_ALLOW_HTTP=true".to_owned(),
+            "SSL_CERT_FILE=/app/peer-tls/ca.crt".to_owned(),
+            "CLADEFS_MASTER_KEY=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                .to_owned(),
+        ];
+        if self.peer_wal_trace {
+            driver_env.push(format!("CLADEFS_PEER_WAL_TRACE_ADDR={TRACE_COLLECTOR_ADDR}"));
+        }
         nodes.push(json!({
             "name": "driver",
             "ip": "10.0.0.10",
             "root": root,
             "mem_mib": 192,
-            "env": [
-                GUEST_PATH,
-                "MODEL_HOSTS=host-a=10.0.0.2,host-b=10.0.0.3",
-                "CLADEFS_FALSIM_NO_SANCOV=1",
-            ],
+            "env": driver_env,
         }));
 
         let mut spec = json!({
@@ -258,7 +333,6 @@ impl ModelCluster {
             .operations()
             .sample_ms(50)
             .epoch(1_795_651_200)
-            .buggify()
             .disk_faults(DiskFaults {
                 read_latency_us: 20,
                 write_latency_us: 50,
@@ -278,6 +352,9 @@ impl ModelCluster {
             )
             .trigger_probes(self.trigger_probes.iter().copied())
             .check_coverage(self.coverage_check);
+        if self.buggify {
+            search = search.buggify();
+        }
         if self.nemesis {
             search =
                 search.nemesis().adaptive_edge_pauses(env_setting("EXPLORE_EDGE_PAUSE_PPM", 1000)?);
@@ -404,6 +481,83 @@ fn wait_host_healthy(name: &str, ip: Ipv4Addr, attempts: usize) -> Result<()> {
     bail!("host {name} ({ip}) never became healthy after {attempts} attempts")
 }
 
+fn chaos_agent_exec(
+    ip: Ipv4Addr,
+    timeout_ms: u64,
+    shell_cmd: &str,
+) -> Result<(Option<i32>, String)> {
+    let sock_timeout = Duration::from_millis(timeout_ms.saturating_add(2_000));
+    let mut stream = TcpStream::connect_timeout(&(ip, CHAOS_AGENT_PORT).into(), sock_timeout)
+        .with_context(|| format!("connecting to {ip}:{CHAOS_AGENT_PORT}"))?;
+    stream.set_read_timeout(Some(sock_timeout))?;
+    stream.set_write_timeout(Some(sock_timeout))?;
+    writeln!(stream, "EXEC {timeout_ms} {shell_cmd}")?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut header = String::new();
+    let n = reader.read_line(&mut header)?;
+    ensure!(n > 0, "empty chaos-agent EXEC header from {ip}");
+    let parts: Vec<&str> = header.split_whitespace().collect();
+    let (rc, len): (Option<i32>, usize) = match parts.as_slice() {
+        ["RC", rc_s, len_s] => (Some(rc_s.parse()?), len_s.parse()?),
+        ["TIMEOUT", len_s] => (None, len_s.parse()?),
+        _ => bail!("unexpected chaos-agent header from {ip}: {header:?}"),
+    };
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    Ok((rc, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn driver_run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Result<(i32, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("CLADEFS_FALSIM_NO_SANCOV", "1")
+        .env("AWS_ACCESS_KEY_ID", "cladefstest")
+        .env("AWS_SECRET_ACCESS_KEY", "cladefstestsecret")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_DEFAULT_REGION", "us-east-1")
+        .env("AWS_ENDPOINT", "http://10.0.0.1:9000")
+        .env("AWS_ALLOW_HTTP", "true")
+        .env("SSL_CERT_FILE", "/app/peer-tls/ca.crt")
+        .env(
+            "CLADEFS_MASTER_KEY",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        );
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().with_context(|| format!("running {bin} {args:?}"))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    Ok((output.status.code().unwrap_or(128), text))
+}
+
+fn fetch_host_boot_id(ip: Ipv4Addr) -> Option<u64> {
+    let (Some(0), out) = chaos_agent_exec(
+        ip,
+        3000,
+        "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl stats --leave-out vms --json",
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    let val: Value = serde_json::from_str(out.trim()).ok()?;
+    let raw = val.pointer("/cladefsd/boot_id").and_then(Value::as_str)?;
+    base32_id::parse(raw)
+}
+
+fn cell_b32(tenant: u64, cell: u64) -> String {
+    format!("{}/{}", base32_id::Short(tenant), base32_id::Short(cell))
+}
+
 fn parse_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
     let raw = env::var("MODEL_HOSTS").context("missing MODEL_HOSTS env")?;
     let mut hosts = Vec::new();
@@ -486,25 +640,177 @@ struct VmExecutor {
     bucket_fault: BucketFaultLevel,
     net_partitioned: bool,
     nemesis: bool,
+    disk_faults: bool,
     model: ClusterModel<u64>,
     report: CoverageReport,
     open_guests: BTreeMap<u64, u8>,
     wal_follows_witness: Option<WalFollowsWitness>,
+    trace_collector: Option<PeerWalTraceCollector>,
+    trace_start_idx: usize,
+    host_boots: BTreeMap<u8, u64>,
+    host_incarnations: BTreeMap<u8, u64>,
+    lost_incarnations: BTreeSet<u64>,
+    check_preserve_on_take: bool,
+    trace_coverage: TraceCoverage,
+    wal_attach_cells: BTreeMap<u64, (u8, RawWalId)>,
 }
 
 impl VmExecutor {
     fn new(hosts: Vec<(String, Ipv4Addr)>, track_wal_follows: bool, nemesis: bool) -> Self {
         let host_count = u8::try_from(hosts.len()).expect("host count fits u8");
+        let mut report = CoverageReport::default();
+        report.bucket_backends.insert(BucketBackend::InMemory);
         Self {
             hosts,
             down_hosts: BTreeSet::new(),
             bucket_fault: BucketFaultLevel::Healthy,
             net_partitioned: false,
             nemesis,
+            disk_faults: false,
             model: ClusterModel::new(host_count),
-            report: CoverageReport::default(),
+            report,
             open_guests: BTreeMap::new(),
             wal_follows_witness: track_wal_follows.then(WalFollowsWitness::default),
+            trace_collector: None,
+            trace_start_idx: 0,
+            host_boots: BTreeMap::new(),
+            host_incarnations: BTreeMap::new(),
+            lost_incarnations: BTreeSet::new(),
+            check_preserve_on_take: false,
+            trace_coverage: TraceCoverage::default(),
+            wal_attach_cells: BTreeMap::new(),
+        }
+    }
+
+    fn with_trace_collector(
+        mut self,
+        collector: PeerWalTraceCollector,
+        check_preserve_on_take: bool,
+    ) -> Self {
+        let host_count = self.host_count();
+        for h in 1..=host_count {
+            let (_, ip) = self.host_info(h);
+            if let Some(boot_id) = fetch_host_boot_id(ip) {
+                self.host_boots.insert(h, boot_id);
+                collector.record_host_boot(h, boot_id);
+            }
+            if let Ok(resp) =
+                agent_call(ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2))
+                && let Some(inc) = resp.get("incarnation").and_then(Value::as_u64)
+                && inc != 0
+            {
+                self.host_incarnations.insert(h, inc);
+            }
+        }
+        self.trace_start_idx = collector.mark();
+        self.trace_collector = Some(collector);
+        self.check_preserve_on_take = check_preserve_on_take;
+        self
+    }
+
+    fn refresh_host_identities(&mut self, host: u8) {
+        let (_, ip) = self.host_info(host);
+        if let Some(boot_id) = fetch_host_boot_id(ip) {
+            self.host_boots.insert(host, boot_id);
+            if let Some(c) = self.trace_collector.as_ref() {
+                c.record_host_boot(host, boot_id);
+            }
+        }
+        if let Ok(resp) = agent_call(ip, &json!({ "op": "GetIncarnation" }), Duration::from_secs(2))
+            && let Some(inc) = resp.get("incarnation").and_then(Value::as_u64)
+            && inc != 0
+        {
+            self.host_incarnations.insert(host, inc);
+        }
+    }
+
+    fn seed_boots_snapshot(&self) -> Vec<(u8, u64)> {
+        self.host_boots.iter().map(|(&h, &b)| (h, b)).collect()
+    }
+
+    fn record_peer_wal_attachment(&mut self, tenant: u64, cell_id: u64) {
+        let Some(collector) = self.trace_collector.as_ref() else {
+            return;
+        };
+        let raw = collector.snapshot_since(self.trace_start_idx, &self.seed_boots_snapshot());
+        for ev in raw.iter().rev() {
+            if ev.cell == Some((tenant, cell_id))
+                && let RawPeerWalEventKind::LandAttachCas { peer, .. } = &ev.kind
+            {
+                let backup_host = self
+                    .host_boots
+                    .iter()
+                    .find_map(|(&h, &b)| (RawWalId::Boot(b) == peer.incarnation).then_some(h))
+                    .unwrap_or(0);
+                if backup_host != 0 {
+                    self.wal_attach_cells.insert(cell_id, (backup_host, peer.incarnation));
+                    if let Some(c) = self.model.cells.iter_mut().find(|c| c.cell == cell_id) {
+                        c.wal.attached_backup = Some(backup_host);
+                        let cross_zone = backup_host != c.owner;
+                        c.wal.phase = WalPhase::Attached { cross_zone };
+                        if cross_zone {
+                            self.report.milestone("wal_attached_cross_zone");
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn verify_preserve_on_take_for_cell(&mut self, tenant: u64, cell_id: u64) -> Result<()> {
+        let Some(collector) = self.trace_collector.as_ref() else {
+            return Ok(());
+        };
+        // Wait briefly for the Take event from the host that just completed takeover.
+        let _ = collector.wait_for(self.trace_start_idx, Duration::from_millis(500), |ev| {
+            ev.cell == Some((tenant, cell_id))
+                && matches!(ev.kind, RawPeerWalEventKind::Take { head_epoch, .. } if head_epoch > 1)
+        });
+        let raw_now = collector.snapshot_since(self.trace_start_idx, &self.seed_boots_snapshot());
+        let latest_take_has_peer = raw_now.iter().rev().find_map(|ev| {
+            if ev.cell == Some((tenant, cell_id))
+                && let RawPeerWalEventKind::Take { head_epoch, head_peer, .. } = &ev.kind
+                && *head_epoch > 1
+            {
+                Some(head_peer.is_some())
+            } else {
+                None
+            }
+        });
+        if latest_take_has_peer == Some(true) {
+            let _ = collector.wait_for(self.trace_start_idx, Duration::from_secs(5), |ev| {
+                ev.cell == Some((tenant, cell_id))
+                    && matches!(ev.kind, RawPeerWalEventKind::FinishRecovery { .. })
+            });
+        }
+        let raw = collector.snapshot_since(self.trace_start_idx, &self.seed_boots_snapshot());
+        let trace = normalize_cell_trace(&raw, (tenant, cell_id))?;
+        match check_preserve_on_take_trace(&trace) {
+            PreserveOnTakeVerdict::IntactValid(report) => {
+                sdk::always!(true, "wal-preserve-on-take");
+                record_trace_coverage(&mut self.trace_coverage, &report);
+                sdk::sometimes!(
+                    report.final_state.w_writer_crash_recovered,
+                    "wal-preserve-on-take-recovered"
+                );
+                if report.final_state.w_writer_crash_recovered {
+                    self.report.milestone("wal_remote_recovered");
+                }
+                Ok(())
+            }
+            PreserveOnTakeVerdict::BrokenPreserveOnTake { intact_err, defect_err } => {
+                sdk::always!(
+                    false,
+                    "wal-preserve-on-take",
+                    "intact model rejected missing head_peer ({intact_err}); mutated model caught AckedNeverLost ({defect_err})"
+                );
+                bail!("wal-preserve-on-take violated: intact={intact_err}; mutated={defect_err}");
+            }
+            PreserveOnTakeVerdict::OtherMismatch(msg) => {
+                sdk::always!(false, "peer-wal-trace-invalid", "{msg}");
+                bail!("peer-wal trace mismatch: {msg}");
+            }
         }
     }
 
@@ -546,7 +852,7 @@ impl VmExecutor {
         ActiveFaults {
             bucket: self.bucket_fault,
             net_partitioned: self.net_partitioned,
-            disk_faults: false,
+            disk_faults: self.disk_faults,
             nvme_latency: false,
             buggify: true,
             down_hosts: self.down_hosts.len() as u8,
@@ -841,8 +1147,17 @@ impl VmExecutor {
             | Op::ResizeCell { cell_idx, .. }
             | Op::StatCell { cell_idx }
             | Op::SyncCell { cell_idx }
+            | Op::MakePublic { cell_idx }
             | Op::MakeVersion { cell_idx, .. }
+            | Op::ListVersions { cell_idx, .. }
+            | Op::DropVersion { cell_idx, .. }
+            | Op::ShareVersion { cell_idx, .. }
+            | Op::WarmVersion { cell_idx, .. }
             | Op::ForkCell { cell_idx, .. }
+            | Op::HandoverCell { cell_idx, .. }
+            | Op::DeclareWalLost { cell_idx }
+            | Op::ShredCell { cell_idx }
+            | Op::CollectPass { cell_idx, .. }
             | Op::GuestOpen { cell_idx }
             | Op::GuestClose { cell_idx }
             | Op::GuestWriteCommit { cell_idx, .. }
@@ -876,6 +1191,16 @@ impl VmExecutor {
             sdk::state_tag(0, u64::from(after.bits));
         }
         sdk::state_tag(1, self.report.ops_effective);
+        match outcome {
+            Outcome::Done | Outcome::Committed { .. } | Outcome::Forked { .. } => {
+                record_falsim_hit("model_step.effective");
+            }
+            Outcome::Refused(_) | Outcome::WalHeldRefused => {
+                record_falsim_hit("model_step.refused");
+            }
+            Outcome::Skipped => record_falsim_hit("model_step.skipped"),
+            Outcome::GaveUp | Outcome::Failed { .. } => record_falsim_hit("model_step.failed"),
+        }
         Ok(outcome)
     }
 
@@ -1049,7 +1374,16 @@ impl VmExecutor {
             Op::ResizeCell { grow_steps, .. } => self.op_resize_cell(target_cell, grow_steps),
             Op::StatCell { .. } => self.op_stat_cell(target_cell),
             Op::SyncCell { .. } => self.op_sync_cell(target_cell),
+            Op::MakePublic { .. } => self.op_make_public(target_cell),
             Op::MakeVersion { keep_last, .. } => self.op_make_version(target_cell, keep_last),
+            Op::ListVersions { on_host, .. } => self.op_list_versions(target_cell, on_host),
+            Op::DropVersion { ver_idx, .. } => self.op_drop_version(target_cell, ver_idx),
+            Op::ShareVersion { ver_idx, shared, .. } => {
+                self.op_share_version(target_cell, ver_idx, shared)
+            }
+            Op::WarmVersion { ver_idx, on_host, .. } => {
+                self.op_warm_version(target_cell, ver_idx, on_host)
+            }
             Op::ForkCell {
                 ver_idx, target_host, target_tenant, persistent, fsync, warm, ..
             } => self.op_fork_cell(
@@ -1063,6 +1397,25 @@ impl VmExecutor {
             }
             Op::GuestFreeCommit { commit, .. } => self.op_guest_free_commit(target_cell, commit),
             Op::GuestReadVerify { .. } => self.op_guest_read_verify(target_cell),
+            Op::DecommissionHost { inc_idx } => self.op_decommission_host(inc_idx),
+            Op::HandoverCell { target_host, action, .. } => {
+                self.op_handover_cell(target_cell, target_host, action)
+            }
+            Op::DrainHost { host, restart_after, lose_disk } => {
+                self.op_drain_host(host, restart_after, lose_disk)
+            }
+            Op::DeclareWalLost { .. } => self.op_declare_wal_lost(target_cell),
+            Op::SetPeers { host, peer_mask } => self.op_set_peers(host, peer_mask),
+            Op::DiskGovernance { host, action } => self.op_disk_governance(host, action),
+            Op::GovernorPressure { host, action } => self.op_governor_pressure(host, action),
+            Op::TenantControl { host, tenant, grant } => {
+                self.op_tenant_control(host, tenant, grant)
+            }
+            Op::InspectHost { host } => self.op_inspect_host(host),
+            Op::ShredCell { .. } => self.op_shred_cell(target_cell),
+            Op::ForgetTenantKeys { host, tenant } => self.op_forget_tenant_keys(host, tenant),
+            Op::CollectPass { one_cell, .. } => self.op_collect_pass(target_cell, one_cell),
+            Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::RivalTake { rival_host, .. } => self.op_rival_take(target_cell, rival_host),
             Op::StaleManagerAsk { host, ask, pause, .. } => {
                 self.op_stale_manager_ask(target_cell, host, ask, pause)
@@ -1074,11 +1427,17 @@ impl VmExecutor {
             Op::PauseHost { host, millis } => self.op_pause_host(host, millis),
             Op::BucketFault { level } => self.op_bucket_fault(level),
             Op::NetworkFault { kind } => self.op_network_fault(kind),
+            Op::DiskFault { io_faults, .. } => self.op_disk_fault(io_faults),
             Op::AdvanceTime { millis } => {
                 std::thread::sleep(Duration::from_millis(u64::from(millis.min(2000))));
                 Ok(Outcome::Done)
             }
-            _ => Ok(Outcome::Skipped),
+            Op::RatchetBucket => self.op_ratchet_bucket(),
+            Op::OpenVersionReader { .. }
+            | Op::VerifyCloseVersionReader { .. }
+            | Op::ReadOnlyOpenVerify { .. }
+            | Op::TakeDiskOut { .. }
+            | Op::ReadVersion { .. } => Ok(Outcome::Skipped),
         }
     }
 
@@ -1123,9 +1482,16 @@ impl VmExecutor {
         }
         let cell_id = resp.get("cell").and_then(Value::as_u64).context("missing cell id")?;
         let resp_tenant = resp.get("tenant").and_then(Value::as_u64).unwrap_or(0);
-        let eph_inc = ephemeral.then_some(1);
-        let cell =
+        let eph_inc = ephemeral.then(|| self.host_incarnations.get(&h).copied().unwrap_or(1));
+        let mut cell =
             CellModel::new(cell_id, resp_tenant, eff_kind, eff_fsync, capacity, h, token, eph_inc);
+        if eff_fsync == SimFsync::Wal {
+            cell.wal.phase = WalPhase::Detached;
+            self.report.milestone("wal_cell_created");
+        }
+        if ephemeral {
+            self.report.milestone("ephemeral_created");
+        }
         self.model.cells.push(cell);
         self.report.cell_kinds.insert(eff_kind);
         self.report.fsync_modes.insert(eff_fsync);
@@ -1147,7 +1513,9 @@ impl VmExecutor {
             return Ok(Outcome::Skipped);
         }
         let cell_id = self.model.cells[idx].cell;
+        let tenant = self.model.cells[idx].tenant;
         let old_owner = self.model.cells[idx].owner;
+        let was_wal = self.model.cells[idx].is_wal();
         if old_owner != dst || self.model.cells[idx].needs_reopen || self.model.cells[idx].contested
         {
             self.close_open_guest_for_cell(cell_id);
@@ -1156,7 +1524,7 @@ impl VmExecutor {
                 dst,
                 &json!({
                     "op": "CloseCell",
-                    "tenant": self.model.cells[idx].tenant,
+                    "tenant": tenant,
                     "cell": cell_id,
                     "drop_local": false,
                 }),
@@ -1168,6 +1536,12 @@ impl VmExecutor {
                 let c = &mut self.model.cells[idx];
                 c.taken(dst, new_token, force_drop_wal);
                 c.head_durable = true;
+                if force_drop_wal && was_wal {
+                    self.report.milestone("wal_force_dropped");
+                }
+                if self.check_preserve_on_take && was_wal && !force_drop_wal && old_owner != dst {
+                    self.verify_preserve_on_take_for_cell(tenant, cell_id)?;
+                }
                 Ok(Outcome::Done)
             }
             Err(Some(resp)) => {
@@ -1176,6 +1550,11 @@ impl VmExecutor {
                 sdk::always!(!loss, "take-cell-loss-error", "TakeCell reported loss: {resp}");
                 ensure!(!loss, "TakeCell reported data loss/corruption: {resp}");
                 self.model.cells[idx].contested = true;
+                if was_wal && (msg.contains("wal") || msg.contains("backup")) {
+                    self.model.cells[idx].wal.phase = WalPhase::DoubleLossHeld;
+                    self.report.milestone("wal_held_refused_naming_incarnation");
+                    return Ok(Outcome::WalHeldRefused);
+                }
                 Ok(Outcome::Refused(0))
             }
             Err(None) => {
@@ -1347,11 +1726,45 @@ impl VmExecutor {
         };
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             let c = &mut self.model.cells[idx];
-            c.promote_all_to_cold();
+            if c.promote_all_to_cold() {
+                self.report.milestone("settled_by_a_sync");
+            }
+            if !c.settled.is_empty() {
+                self.report.milestone("synced_beside_a_left_log");
+            }
             c.head_durable = true;
             Ok(Outcome::Done)
         } else {
             Ok(Outcome::Refused(0))
+        }
+    }
+
+    fn op_make_public(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].tenant != 0 {
+            return Ok(Outcome::Skipped);
+        }
+        let owner = self.model.cells[idx].owner;
+        if self.is_host_down(owner) {
+            return Ok(Outcome::Skipped);
+        }
+        let (_, ip) = self.host_info(owner);
+        let id_str = cell_b32(self.model.cells[idx].tenant, self.model.cells[idx].cell);
+        let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl public {id_str}");
+        match chaos_agent_exec(ip, 4000, &cmd) {
+            Ok((Some(0), _)) => {
+                self.model.cells[idx].made_public();
+                self.report.milestone("final_public_base");
+                Ok(Outcome::Done)
+            }
+            Ok((Some(_), _)) => {
+                self.model.cells[idx].maybe_made_public();
+                Ok(Outcome::Refused(0))
+            }
+            Ok((None, _)) | Err(_) => {
+                self.model.cells[idx].maybe_made_public();
+                Ok(Outcome::GaveUp)
+            }
         }
     }
 
@@ -1361,27 +1774,186 @@ impl VmExecutor {
         if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
             return Ok(Outcome::Skipped);
         }
+        let cell_id = self.model.cells[idx].cell;
+        self.close_open_guest_for_cell(cell_id);
+        let keep = keep_last % 4;
         let req = json!({
             "op": "MakeVersion",
             "tenant": self.model.cells[idx].tenant,
-            "cell": self.model.cells[idx].cell,
-            "keep_last": keep_last,
+            "cell": cell_id,
+            "keep_last": keep,
         });
         let resp = match self.call_host(owner, &req) {
             Ok(v) => v,
-            Err(_) => return Ok(Outcome::GaveUp),
+            Err(_) => {
+                self.model.cells[idx].version_unanswered(keep);
+                return Ok(Outcome::GaveUp);
+            }
         };
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             if let Some(ver_id) = resp.get("version").and_then(Value::as_u64) {
                 let c = &mut self.model.cells[idx];
-                c.promote_all_to_cold();
+                if c.version_made(ver_id, keep) {
+                    self.report.milestone("settled_by_a_version");
+                }
                 c.head_durable = true;
-                let snap = c.snapshot_version(ver_id);
-                c.versions.push(snap);
+                self.report.milestone("version_made");
             }
             Ok(Outcome::Done)
         } else {
+            self.model.cells[idx].version_maybe_made(keep);
             Ok(Outcome::Refused(0))
+        }
+    }
+
+    fn op_list_versions(&mut self, target_cell: Option<usize>, on_host: u8) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if self.model.cells[idx].is_ephemeral() {
+            return Ok(Outcome::Skipped);
+        }
+        let h = self.pick_host(on_host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let (_, ip) = self.host_info(h);
+        let id_str = cell_b32(self.model.cells[idx].tenant, self.model.cells[idx].cell);
+        let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl versions {id_str}");
+        match chaos_agent_exec(ip, 4000, &cmd) {
+            Ok((Some(0), out)) => {
+                let mut uploaded = Vec::new();
+                for line in out.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2
+                        && parts[1] == "uploaded"
+                        && let Ok(ver_id) = u64::from_str_radix(parts[0], 16)
+                    {
+                        uploaded.push(ver_id);
+                    }
+                }
+                if self.fault_free(h)
+                    && let Some(why) = self.model.cells[idx].versions_unexplained(&uploaded)
+                {
+                    let cid = self.model.cells[idx].cell;
+                    sdk::always!(
+                        false,
+                        "versions-unexplained",
+                        "cell {cid:x} versions on host {h}: {why}"
+                    );
+                    bail!("cell {cid:x} versions on host {h}: {why}");
+                }
+                self.report.milestone("versions_listed");
+                Ok(Outcome::Done)
+            }
+            Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+            Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_drop_version(&mut self, target_cell: Option<usize>, ver_idx: u8) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        let owner = self.model.cells[idx].owner;
+        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+            return Ok(Outcome::Skipped);
+        }
+        let live_vers: Vec<usize> = self.model.cells[idx]
+            .versions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!v.dropped).then_some(i))
+            .collect();
+        if live_vers.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+        let ver_id = self.model.cells[idx].versions[vi].id;
+        let (_, ip) = self.host_info(owner);
+        let id_str = cell_b32(self.model.cells[idx].tenant, self.model.cells[idx].cell);
+        let cmd =
+            format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl drop-versions {id_str} {ver_id:x}");
+        match chaos_agent_exec(ip, 4000, &cmd) {
+            Ok((Some(0), _)) => {
+                self.model.cells[idx].versions[vi].dropped = true;
+                Ok(Outcome::Done)
+            }
+            Ok((Some(_), _)) => {
+                self.model.cells[idx].versions[vi].maybe_dropped = true;
+                Ok(Outcome::Refused(0))
+            }
+            Ok((None, _)) | Err(_) => {
+                self.model.cells[idx].versions[vi].maybe_dropped = true;
+                Ok(Outcome::GaveUp)
+            }
+        }
+    }
+
+    fn op_share_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        shared: bool,
+    ) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        let owner = self.model.cells[idx].owner;
+        if self.is_host_down(owner) || self.model.cells[idx].is_ephemeral() {
+            return Ok(Outcome::Skipped);
+        }
+        let live_vers: Vec<usize> = self.model.cells[idx]
+            .versions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!v.dropped).then_some(i))
+            .collect();
+        if live_vers.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+        let ver_id = self.model.cells[idx].versions[vi].id;
+        let (_, ip) = self.host_info(owner);
+        let id_str = cell_b32(self.model.cells[idx].tenant, self.model.cells[idx].cell);
+        let sub = if shared { "share" } else { "unshare" };
+        let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl {sub} {id_str} {ver_id:x}");
+        match chaos_agent_exec(ip, 4000, &cmd) {
+            Ok((Some(0), _)) => {
+                self.model.cells[idx].versions[vi].shared = shared;
+                Ok(Outcome::Done)
+            }
+            Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+            Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_warm_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        let h = self.pick_host(on_host);
+        if self.is_host_down(h) || self.model.cells[idx].is_ephemeral() {
+            return Ok(Outcome::Skipped);
+        }
+        let live_vers: Vec<usize> = self.model.cells[idx]
+            .versions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!v.dropped).then_some(i))
+            .collect();
+        if live_vers.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+        let ver_id = self.model.cells[idx].versions[vi].id;
+        let req = json!({
+            "op": "WarmVersion",
+            "tenant": self.model.cells[idx].tenant,
+            "cell": self.model.cells[idx].cell,
+            "version": ver_id,
+        });
+        match self.call_host(h, &req) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Outcome::Done),
+            Ok(_) => Ok(Outcome::Refused(0)),
+            Err(_) => Ok(Outcome::GaveUp),
         }
     }
 
@@ -1439,16 +2011,11 @@ impl VmExecutor {
         let child_id = resp.get("cell").and_then(Value::as_u64).context("missing fork cell id")?;
         let cross_host = dst != self.model.cells[idx].owner;
         let cross_tenant = dst_tenant != parent_tenant;
-        let child = self.model.cells[idx].fork_from(
-            &ver,
-            child_id,
-            dst_tenant,
-            dst,
-            token,
-            eff_fsync,
-            (!persistent).then_some(1),
-        );
+        let eph_inc = (!persistent).then(|| self.host_incarnations.get(&dst).copied().unwrap_or(1));
+        let child = self.model.cells[idx]
+            .fork_from(&ver, child_id, dst_tenant, dst, token, eff_fsync, eph_inc);
         self.model.cells.push(child);
+        self.report.milestone("fork_created");
         Ok(Outcome::Forked { cross_host, ephemeral: !persistent, cross_tenant })
     }
 
@@ -1505,10 +2072,16 @@ impl VmExecutor {
         let cell_id = self.model.cells[idx].cell;
         let tenant = self.model.cells[idx].tenant;
         let is_wal = self.model.cells[idx].is_wal();
-        let keep_open = self.open_guests.contains_key(&cell_id);
-        if !keep_open {
+        let keep_open =
+            self.open_guests.contains_key(&cell_id) || (self.check_preserve_on_take && is_wal);
+        if !self.open_guests.contains_key(&cell_id) {
             match self.ensure_open_on_cell(idx, true)? {
-                Ok(()) => {}
+                Ok(()) => {
+                    if keep_open {
+                        self.open_guests.insert(cell_id, owner);
+                        self.model.cells[idx].guest_open = true;
+                    }
+                }
                 Err(Some(_)) => return Ok(Outcome::Failed { at_commit: false, errno: 0 }),
                 Err(None) => return Ok(Outcome::GaveUp),
             }
@@ -1634,6 +2207,15 @@ impl VmExecutor {
         c.maybe_written(asked_entries);
 
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            if tenant != 0 {
+                self.report.milestone("tenant_cell_committed");
+            }
+            if is_wal && size == WriteSize::MultiPart96K {
+                self.report.milestone("wal_multipart_commit");
+            }
+            if is_wal {
+                self.record_peer_wal_attachment(tenant, cell_id);
+            }
             Ok(Outcome::Committed { uploaded: commit == SimCommit::Uploaded, wal: is_wal })
         } else {
             self.model.cells[idx].uncommitted = true;
@@ -1731,15 +2313,22 @@ impl VmExecutor {
         }
         let cell_id = self.model.cells[idx].cell;
         let tenant = self.model.cells[idx].tenant;
+        let is_wal = self.model.cells[idx].is_wal();
         let fault_free = self.fault_free(owner);
-        let keep_open = self.open_guests.contains_key(&cell_id);
+        let keep_open =
+            self.open_guests.contains_key(&cell_id) || (self.check_preserve_on_take && is_wal);
 
         // Open the cell BEFORE inspecting expectations or returning on an empty extent set, so
         // empty cells are verified openable and stale-copy recovery (`on_left_copy` -> `make_again`)
         // updates the model before we derive `must_read_extents` / `must_be_freed` / `unsure`.
-        if !keep_open {
+        if !self.open_guests.contains_key(&cell_id) {
             match self.ensure_open_on_cell(idx, true)? {
-                Ok(()) => {}
+                Ok(()) => {
+                    if keep_open {
+                        self.open_guests.insert(cell_id, owner);
+                        self.model.cells[idx].guest_open = true;
+                    }
+                }
                 Err(Some(resp)) => {
                     let err = resp.get("error").and_then(Value::as_str).unwrap_or("unknown");
                     let loss = is_loss_error(err);
@@ -2283,6 +2872,7 @@ impl VmExecutor {
                         if durable_head {
                             sdk::always!(true, "stale-token-accepted");
                         }
+                        self.report.milestone("stale_token_fenced");
                         return Ok(Outcome::Done);
                     }
                     return Ok(Outcome::Refused(0));
@@ -2315,12 +2905,634 @@ impl VmExecutor {
                     if durable_head {
                         sdk::always!(true, "stale-token-accepted");
                     }
+                    self.report.milestone("stale_token_fenced");
                     Ok(Outcome::Done)
                 } else {
                     Ok(Outcome::Refused(0))
                 }
             }
             StaleAsk::Delete => Ok(Outcome::Skipped),
+        }
+    }
+
+    fn op_decommission_host(&mut self, inc_idx: u8) -> Result<Outcome> {
+        let incs: Vec<u64> = self.lost_incarnations.iter().copied().collect();
+        if incs.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        let h = self.pick_host(inc_idx);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let inc = incs[usize::from(inc_idx) % incs.len()];
+        let mut resp = match self.call_host(
+            h,
+            &json!({ "op": "DecommissionHost", "incarnation": inc, "none_ok": false }),
+        ) {
+            Ok(v) => v,
+            Err(_) => return Ok(Outcome::GaveUp),
+        };
+        if resp.get("ok").and_then(Value::as_bool) != Some(true)
+            && resp.get("code").and_then(Value::as_str) == Some("NotFound")
+        {
+            resp = match self.call_host(
+                h,
+                &json!({ "op": "DecommissionHost", "incarnation": inc, "none_ok": true }),
+            ) {
+                Ok(v) => v,
+                Err(_) => return Ok(Outcome::GaveUp),
+            };
+        }
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            self.report.milestone("host_decommissioned");
+            Ok(Outcome::Done)
+        } else {
+            Ok(Outcome::Refused(0))
+        }
+    }
+
+    fn op_handover_cell(
+        &mut self,
+        target_cell: Option<usize>,
+        target_host: u8,
+        action: HandoverAction,
+    ) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        let src = self.model.cells[idx].owner;
+        let dst = self.pick_other_host(src, target_host);
+        if self.is_host_down(src) || self.is_host_down(dst) || self.model.cells[idx].needs_reopen {
+            return Ok(Outcome::Skipped);
+        }
+        let tenant = self.model.cells[idx].tenant;
+        let cell_id = self.model.cells[idx].cell;
+        let is_eph = self.model.cells[idx].is_ephemeral();
+        let (_, src_ip) = self.host_info(src);
+        let (_, dst_ip) = self.host_info(dst);
+        let src_peer = format!("{src_ip}:7000");
+
+        let (plan_req, target_token, target_inc) = if is_eph {
+            let inc_resp = match agent_call(
+                dst_ip,
+                &json!({ "op": "MigrateCell", "phase": "incarnation", "tenant": tenant, "cell": cell_id }),
+                Duration::from_secs(4),
+            ) {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
+                Ok(_) => return Ok(Outcome::Refused(0)),
+                Err(_) => return Ok(Outcome::GaveUp),
+            };
+            let inc = inc_resp.get("incarnation").and_then(Value::as_u64).unwrap_or(0);
+            if inc == 0 {
+                return Ok(Outcome::Skipped);
+            }
+            (
+                json!({
+                    "op": "MigrateCell",
+                    "phase": "plan",
+                    "tenant": tenant,
+                    "cell": cell_id,
+                    "peer": src_peer,
+                    "incarnation": inc,
+                }),
+                0u64,
+                inc,
+            )
+        } else {
+            let src_tok = self.model.cells[idx].token;
+            let dst_tok = self.model.alloc_token();
+            self.model.cells[idx].takes_asked.insert(dst_tok);
+            (
+                json!({
+                    "op": "MigrateCell",
+                    "phase": "plan",
+                    "tenant": tenant,
+                    "cell": cell_id,
+                    "peer": src_peer,
+                    "source_token": src_tok,
+                    "target_token": dst_tok,
+                }),
+                dst_tok,
+                0u64,
+            )
+        };
+
+        let plan_resp = match self.call_host(src, &plan_req) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
+            Ok(_) => return Ok(Outcome::Refused(0)),
+            Err(_) => return Ok(Outcome::GaveUp),
+        };
+        let Some(mut mv_hex) = plan_resp.get("move").and_then(Value::as_str).map(str::to_owned)
+        else {
+            return Ok(Outcome::Refused(0));
+        };
+
+        let do_precopy = matches!(
+            action,
+            HandoverAction::PreCopyAndCommit
+                | HandoverAction::PreCopyAndCancel
+                | HandoverAction::PreCopyAndLeave
+        );
+        if do_precopy {
+            let resp = match self.call_host(
+                dst,
+                &json!({ "op": "MigrateCell", "phase": "pre-copy", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+            ) {
+                Ok(v) => v,
+                Err(_) => return Ok(Outcome::GaveUp),
+            };
+            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(Outcome::Refused(0));
+            }
+        }
+
+        match action {
+            HandoverAction::PreCopyAndLeave => {
+                self.report.milestone("handover_precopy_left");
+                return Ok(Outcome::Done);
+            }
+            HandoverAction::PreCopyAndCancel => {
+                let _ = self.call_host(
+                    src,
+                    &json!({ "op": "MigrateCell", "phase": "abort", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+                );
+                return Ok(Outcome::Done);
+            }
+            HandoverAction::StartAndAbort => {
+                self.close_open_guest_for_cell(cell_id);
+                let start_resp = match self.call_host(
+                    src,
+                    &json!({ "op": "MigrateCell", "phase": "start", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(Outcome::GaveUp),
+                };
+                if let Some(m) = start_resp.get("move").and_then(Value::as_str) {
+                    mv_hex = m.to_owned();
+                }
+                let _ = self.call_host(
+                    src,
+                    &json!({ "op": "MigrateCell", "phase": "abort", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+                );
+                return Ok(Outcome::Done);
+            }
+            HandoverAction::PreCopyAndCommit | HandoverAction::CommitWithoutPreCopy => {}
+        }
+
+        let quiesce_resp = match self.call_host(
+            src,
+            &json!({ "op": "MigrateCell", "phase": "quiesce", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+        ) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
+            Ok(_) => return Ok(Outcome::Refused(0)),
+            Err(_) => return Ok(Outcome::GaveUp),
+        };
+        if let Some(m) = quiesce_resp.get("move").and_then(Value::as_str) {
+            mv_hex = m.to_owned();
+        }
+        self.close_open_guest_for_cell(cell_id);
+        let start_resp = match self.call_host(
+            src,
+            &json!({ "op": "MigrateCell", "phase": "start", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+        ) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
+            Ok(_) => return Ok(Outcome::Refused(0)),
+            Err(_) => return Ok(Outcome::GaveUp),
+        };
+        if let Some(m) = start_resp.get("move").and_then(Value::as_str) {
+            mv_hex = m.to_owned();
+        }
+        let recv_resp = match self.call_host(
+            dst,
+            &json!({ "op": "MigrateCell", "phase": "receive", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+        ) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
+            Ok(_) => {
+                let _ = self.call_host(
+                    src,
+                    &json!({ "op": "MigrateCell", "phase": "abort", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+                );
+                self.model.cells[idx].contested = true;
+                return Ok(Outcome::Refused(0));
+            }
+            Err(_) => {
+                self.model.cells[idx].contested = true;
+                return Ok(Outcome::GaveUp);
+            }
+        };
+        let _ = recv_resp;
+        let _ = self.call_host(
+            src,
+            &json!({ "op": "MigrateCell", "phase": "finish", "tenant": tenant, "cell": cell_id, "move": mv_hex }),
+        );
+        self.model.cells[idx].begins_to_move();
+        if is_eph {
+            self.model.cells[idx].ephemeral_handed_over(dst, target_inc);
+            self.report.milestone("ephemeral_handed_over");
+        } else {
+            self.model.cells[idx].handed_over(dst, target_token, None);
+            self.model.cells[idx].head_durable = true;
+        }
+        self.report.milestone("handover_committed");
+        Ok(Outcome::Done)
+    }
+
+    fn op_drain_host(&mut self, host: u8, restart_after: bool, lose_disk: bool) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let (name, ip) = {
+            let (n, ip) = self.host_info(h);
+            (n.to_owned(), ip)
+        };
+        let draining_backup = self
+            .model
+            .cells
+            .iter()
+            .any(|c| !c.deleted && c.is_wal() && c.wal.attached_backup == Some(h));
+        if draining_backup {
+            for c in &mut self.model.cells {
+                if !c.deleted && c.is_wal() && c.wal.attached_backup == Some(h) {
+                    c.wal.phase = WalPhase::BackupDraining;
+                }
+            }
+            self.report.milestone("wal_backup_draining");
+        }
+        let to_remove: Vec<u64> = self
+            .open_guests
+            .iter()
+            .filter_map(|(&cid, &owner)| (owner == h).then_some(cid))
+            .collect();
+        for cid in to_remove {
+            self.open_guests.remove(&cid);
+        }
+        let resp = match agent_call(
+            ip,
+            &json!({ "op": "DrainHost", "wipe_disk": lose_disk, "timeout_ms": 8000 }),
+            Duration::from_secs(10),
+        ) {
+            Ok(v) => v,
+            Err(_) => return Ok(Outcome::GaveUp),
+        };
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Ok(Outcome::GaveUp);
+        }
+        if let Some(inc) = resp.get("drained_incarnation").and_then(Value::as_u64)
+            && inc != 0
+        {
+            self.lost_incarnations.insert(inc);
+        }
+        if self.model.on_host_drained(h) {
+            self.report.milestone("unopened_cell_host_drained");
+        }
+        let crash = if lose_disk { Crash::DiskLost } else { Crash::Stopped };
+        if crash == Crash::DiskLost {
+            self.report.milestone("host_drained_disk_lost");
+        }
+        let eph_inc = self.host_incarnations.get(&h).copied().unwrap_or(0);
+        self.model.on_host_crash(h, crash, eph_inc);
+        if restart_after {
+            wait_host_healthy(&name, ip, 120)?;
+            self.model.on_host_restart(h);
+            self.refresh_host_identities(h);
+        } else {
+            // `host_explore.sh` auto-restarts cladefsd after clean SIGTERM; wait for it to return.
+            wait_host_healthy(&name, ip, 120)?;
+            self.model.on_host_restart(h);
+            self.refresh_host_identities(h);
+        }
+        Ok(Outcome::Done)
+    }
+
+    fn op_declare_wal_lost(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if !self.model.cells[idx].is_wal() {
+            return Ok(Outcome::Skipped);
+        }
+        let cell_id = self.model.cells[idx].cell;
+        let Some(&(backup_host, backup_inc)) = self.wal_attach_cells.get(&cell_id) else {
+            return Ok(Outcome::Skipped);
+        };
+        if !self.is_host_down(backup_host) {
+            return Ok(Outcome::Skipped);
+        }
+        let cli_id = backup_inc.display_cli();
+        let mut extra = Vec::new();
+        if self.trace_collector.is_some() {
+            extra.push(("CLADEFS_PEER_WAL_TRACE_ADDR", TRACE_COLLECTOR_ADDR));
+        }
+        let (rc, _out) = driver_run_bin(
+            "/app/bin/cladefsctl",
+            &["declare-wal-lost", "s3://cladefs", &cli_id, "falsim-model-declare"],
+            &extra,
+        )?;
+        if rc == 0 {
+            self.model.cells[idx].backup_declared_lost();
+            self.model.cells[idx].wal.phase = WalPhase::DeclaredLost;
+            self.report.milestone("wal_declared_lost");
+            Ok(Outcome::Done)
+        } else {
+            Ok(Outcome::GaveUp)
+        }
+    }
+
+    fn op_set_peers(&mut self, host: u8, peer_mask: u8) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let n = self.host_count();
+        let mut peers = Vec::new();
+        for other in 1..=n {
+            if (peer_mask & (1 << (other - 1))) != 0 || other == h {
+                let (_, ip) = self.host_info(other);
+                let zone = match other {
+                    1 => "az-a",
+                    2 => "az-b",
+                    _ => "az-c",
+                };
+                peers.push(json!({ "address": format!("{ip}:7000"), "zone": zone }));
+            }
+        }
+        match self.call_host(h, &json!({ "op": "SetScopedPeers", "peers": peers })) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Outcome::Done),
+            Ok(_) => Ok(Outcome::Refused(0)),
+            Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_disk_governance(&mut self, host: u8, action: DiskGovAction) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let (_, ip) = self.host_info(h);
+        if action == DiskGovAction::ListOnly {
+            return match chaos_agent_exec(
+                ip,
+                4000,
+                "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl disks --json",
+            ) {
+                Ok((Some(0), _)) => Ok(Outcome::Done),
+                Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+                Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+            };
+        }
+        let req = match action {
+            DiskGovAction::CapAndClear => json!({
+                "op": "SetDiskGovernance",
+                "disk_id": "disk-0",
+                "clear_cap": true,
+            }),
+            DiskGovAction::SetDrain | DiskGovAction::SetReadWrite | DiskGovAction::ListOnly => {
+                json!({
+                    "op": "SetDiskGovernance",
+                    "disk_id": "disk-0",
+                    "clear_dirty_budget": true,
+                })
+            }
+        };
+        match self.call_host(h, &req) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Outcome::Done),
+            Ok(_) => Ok(Outcome::Refused(0)),
+            Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_governor_pressure(&mut self, host: u8, action: PressureAction) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let (_, ip) = self.host_info(h);
+        match action {
+            PressureAction::ShrinkMemory => {
+                match self
+                    .call_host(h, &json!({ "op": "ShrinkMemory", "target_bytes": 4 * 1024 * 1024 }))
+                {
+                    Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        Ok(Outcome::Done)
+                    }
+                    Ok(_) => Ok(Outcome::Refused(0)),
+                    Err(_) => Ok(Outcome::GaveUp),
+                }
+            }
+            PressureAction::TightMemory { mib } => {
+                let bytes = u64::from(mib.max(16)) << 20;
+                let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl memory-limit {bytes}");
+                match chaos_agent_exec(ip, 4000, &cmd) {
+                    Ok((Some(0), _)) => Ok(Outcome::Done),
+                    Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+                    Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+                }
+            }
+            PressureAction::TightDisk { mib } => {
+                let bytes = u64::from(mib.max(32)) << 20;
+                let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl disk-limit {bytes}");
+                match chaos_agent_exec(ip, 4000, &cmd) {
+                    Ok((Some(0), _)) => Ok(Outcome::Done),
+                    Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+                    Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+                }
+            }
+            PressureAction::WeightsAndInFlight => {
+                let cmd = "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl memory-weight 1 2 && \
+                           CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl disk-weight 1 2 && \
+                           CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl in-flight 67108864";
+                match chaos_agent_exec(ip, 4000, cmd) {
+                    Ok((Some(0), _)) => Ok(Outcome::Done),
+                    Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+                    Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+                }
+            }
+            PressureAction::LiftAll => {
+                let cmd = "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl memory-limit none && \
+                           CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl disk-limit none";
+                match chaos_agent_exec(ip, 4000, cmd) {
+                    Ok((Some(0), _)) => Ok(Outcome::Done),
+                    Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+                    Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+                }
+            }
+        }
+    }
+
+    fn op_tenant_control(&mut self, host: u8, tenant: u8, grant: bool) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let (_, ip) = self.host_info(h);
+        let tid = base32_id::Short(u64::from((tenant % 2) + 1));
+        let sub = if grant { "grant" } else { "revoke" };
+        let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl {sub} {tid}");
+        match chaos_agent_exec(ip, 4000, &cmd) {
+            Ok((Some(0), _)) => Ok(Outcome::Done),
+            Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+            Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_inspect_host(&mut self, host: u8) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let (_, ip) = self.host_info(h);
+        let cmd = "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl cells --json >/dev/null && \
+                   CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl counters --json >/dev/null && \
+                   CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl stats --leave-out vms --json >/dev/null && \
+                   CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl tenant-disk --json >/dev/null && \
+                   CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl ephemeral-hosts >/dev/null";
+        match chaos_agent_exec(ip, 5000, cmd) {
+            Ok((Some(0), _)) => Ok(Outcome::Done),
+            Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+            Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_shred_cell(&mut self, target_cell: Option<usize>) -> Result<Outcome> {
+        let Some(idx) = target_cell else { return Ok(Outcome::Skipped) };
+        if self.model.cells[idx].is_ephemeral() || self.model.live_cell_indices().len() <= 1 {
+            return Ok(Outcome::Skipped);
+        }
+        let owner = self.model.cells[idx].owner;
+        if self.is_host_down(owner) {
+            return Ok(Outcome::Skipped);
+        }
+        let cell_id = self.model.cells[idx].cell;
+        let tenant = self.model.cells[idx].tenant;
+        self.close_open_guest_for_cell(cell_id);
+        let (_, ip) = self.host_info(owner);
+        let id_str = cell_b32(tenant, cell_id);
+        let cmd = format!("CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl shred-cell {id_str}");
+        match chaos_agent_exec(ip, 5000, &cmd) {
+            Ok((Some(0), _)) => {
+                let c = &mut self.model.cells[idx];
+                c.deleted = true;
+                c.shredded = true;
+                c.shredded_by = Some(owner);
+                for other in &mut self.model.cells {
+                    other.forget_extents_of(cell_id);
+                }
+                self.report.milestone("cell_shredded");
+                Ok(Outcome::Done)
+            }
+            Ok((Some(_), _)) => {
+                self.model.cells[idx].shred_unsure = true;
+                self.model.cells[idx].deletion_unsure();
+                for other in &mut self.model.cells {
+                    other.forget_extents_of(cell_id);
+                }
+                Ok(Outcome::Refused(0))
+            }
+            Ok((None, _)) | Err(_) => {
+                self.model.cells[idx].shred_unsure = true;
+                self.model.cells[idx].deletion_unsure();
+                for other in &mut self.model.cells {
+                    other.forget_extents_of(cell_id);
+                }
+                Ok(Outcome::GaveUp)
+            }
+        }
+    }
+
+    fn op_forget_tenant_keys(&mut self, host: u8, tenant: u8) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let tid = u64::from(tenant % 2);
+        let (_, ip) = self.host_info(h);
+        let cmd = format!(
+            "CLADEFS_FALSIM_NO_SANCOV=1 cladefsctl forget-tenant-keys {}",
+            base32_id::Short(tid)
+        );
+        match chaos_agent_exec(ip, 4000, &cmd) {
+            Ok((Some(0), _)) => {
+                let to_close: Vec<u64> = self
+                    .model
+                    .cells
+                    .iter()
+                    .filter(|c| !c.deleted && c.owner == h && c.tenant == tid)
+                    .map(|c| c.cell)
+                    .collect();
+                for cid in to_close {
+                    self.close_open_guest_for_cell(cid);
+                }
+                Ok(Outcome::Done)
+            }
+            Ok((Some(_), _)) => Ok(Outcome::Refused(0)),
+            Ok((None, _)) | Err(_) => Ok(Outcome::GaveUp),
+        }
+    }
+
+    fn op_collect_pass(&mut self, target_cell: Option<usize>, one_cell: bool) -> Result<Outcome> {
+        let cell_arg = match (one_cell, target_cell) {
+            (false, _) => None,
+            (true, None) => return Ok(Outcome::Skipped),
+            (true, Some(idx)) => {
+                let c = &self.model.cells[idx];
+                if c.is_ephemeral() {
+                    return Ok(Outcome::Skipped);
+                }
+                Some(cell_b32(c.tenant, c.cell))
+            }
+        };
+        let mut args = vec!["s3://cladefs", "--lease", "2"];
+        if let Some(ref cid) = cell_arg {
+            args.push("--cell");
+            args.push(cid.as_str());
+        }
+        let (rc, _out) = driver_run_bin("/app/bin/cladefs-gc", &args, &[])?;
+        if rc == 0 {
+            self.report.milestone(if one_cell { "collector_cell_pass" } else { "collector_pass" });
+            Ok(Outcome::Done)
+        } else {
+            Ok(Outcome::GaveUp)
+        }
+    }
+
+    fn op_check_reopen_equivalence(&mut self, host: u8) -> Result<Outcome> {
+        let h = self.pick_host(host);
+        if self.is_host_down(h) {
+            return Ok(Outcome::Skipped);
+        }
+        let indices: Vec<usize> = self
+            .model
+            .live_cell_indices()
+            .into_iter()
+            .filter(|&i| {
+                let c = &self.model.cells[i];
+                c.owner == h && !c.needs_reopen && !c.block_image && !c.is_ephemeral()
+            })
+            .collect();
+        if indices.is_empty() {
+            return Ok(Outcome::Skipped);
+        }
+        for idx in indices {
+            let cid = self.model.cells[idx].cell;
+            self.close_open_guest_for_cell(cid);
+            let _ = self.op_guest_read_verify(Some(idx))?;
+        }
+        self.report.milestone("reopen_equivalence_checked");
+        Ok(Outcome::Done)
+    }
+
+    fn op_disk_fault(&mut self, io_faults: bool) -> Result<Outcome> {
+        self.disk_faults = io_faults;
+        if io_faults {
+            self.report.milestone("disk_call_failed");
+        }
+        Ok(Outcome::Done)
+    }
+
+    fn op_ratchet_bucket(&mut self) -> Result<Outcome> {
+        let (rc, _out) = driver_run_bin("/app/bin/cladefsctl", &["ratchet", "s3://cladefs"], &[])?;
+        if rc == 0 {
+            self.report.milestone("bucket_ratcheted");
+            Ok(Outcome::Done)
+        } else {
+            Ok(Outcome::GaveUp)
         }
     }
 
@@ -2333,6 +3545,12 @@ impl VmExecutor {
             let (n, ip) = self.host_info(h);
             (n.to_owned(), ip)
         };
+        if let Some(&inc) = self.host_incarnations.get(&h)
+            && inc != 0
+        {
+            self.lost_incarnations.insert(inc);
+        }
+        let eph_inc = self.host_incarnations.get(&h).copied().unwrap_or(0);
         let to_remove: Vec<u64> = self
             .open_guests
             .iter()
@@ -2342,18 +3560,24 @@ impl VmExecutor {
             self.open_guests.remove(&cid);
         }
 
+        if let Some(c) = self.trace_collector.as_ref() {
+            c.record_crash_host(h);
+        }
+
         if lose_disk {
             sim::call("replace", json!({ "node": name }))?;
-            self.model.on_host_crash(h, Crash::DiskLost, 0);
+            self.model.on_host_crash(h, Crash::DiskLost, eph_inc);
             wait_host_healthy(&name, ip, 120)?;
             self.model.on_host_restart(h);
+            self.refresh_host_identities(h);
         } else {
             sim::call("crash", json!({ "node": name }))?;
-            self.model.on_host_crash(h, Crash::PowerLost, 0);
+            self.model.on_host_crash(h, Crash::PowerLost, eph_inc);
             if restart_now {
                 sim::call("restart", json!({ "node": name }))?;
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
+                self.refresh_host_identities(h);
             } else {
                 self.down_hosts.insert(h);
             }
@@ -2374,6 +3598,7 @@ impl VmExecutor {
         wait_host_healthy(&name, ip, 120)?;
         self.down_hosts.remove(&h);
         self.model.on_host_restart(h);
+        self.refresh_host_identities(h);
         Ok(Outcome::Done)
     }
 
@@ -2409,6 +3634,36 @@ impl VmExecutor {
                 }
             }
             BucketFaultLevel::BlackHole => {
+                // When tracing Peer WAL cells that have committed writes, wait briefly for backup
+                // attachment (`LandAttachCas`) before cutting the bucket so ordered commits can
+                // deterministically exercise `AckViaPeer` under S3 BlackHole.
+                if let Some(collector) = self.trace_collector.as_ref() {
+                    let wal_cells: Vec<(u64, u64)> = self
+                        .model
+                        .cells
+                        .iter()
+                        .filter(|c| !c.deleted && c.is_wal() && c.opened_by_owner)
+                        .map(|c| (c.tenant, c.cell))
+                        .collect();
+                    for &(tenant, cid) in &wal_cells {
+                        if !self.wal_attach_cells.contains_key(&cid) {
+                            let _ = collector.wait_for(
+                                self.trace_start_idx,
+                                Duration::from_secs(4),
+                                |ev| {
+                                    ev.cell == Some((tenant, cid))
+                                        && matches!(
+                                            ev.kind,
+                                            RawPeerWalEventKind::LandAttachCas { .. }
+                                        )
+                                },
+                            );
+                        }
+                    }
+                    for (tenant, cid) in wal_cells {
+                        self.record_peer_wal_attachment(tenant, cid);
+                    }
+                }
                 // Isolate bucket from cladefsd hosts while keeping driver connected to hosts.
                 sim::call(
                     "partition",
@@ -2429,8 +3684,8 @@ impl VmExecutor {
                         json!({
                             "from": name,
                             "to": "bucket",
-                            "latency_ms": 15,
-                            "jitter_ms": 10,
+                            "latency_us": 15_000,
+                            "jitter_us": 10_000,
                             "drop_ppm": drop_ppm,
                             "bidirectional": true,
                         }),
@@ -2492,12 +3747,13 @@ impl VmExecutor {
                         json!({
                             "from": name,
                             "to": "bucket",
-                            "latency_ms": u64::from(latency_ms.max(2)),
+                            "latency_us": u64::from(latency_ms.max(2)) * 1_000,
                             "drop_ppm": drop_ppm,
                             "bidirectional": true,
                         }),
                     )?;
                 }
+                self.report.milestone("network_lossy");
             }
             NetFaultKind::CutFromGcs { .. } => return Ok(Outcome::Skipped),
         }
@@ -2510,16 +3766,25 @@ impl VmExecutor {
         self.net_partitioned = false;
         self.op_bucket_fault(BucketFaultLevel::Healthy)?;
 
-        let down: Vec<u8> = self.down_hosts.iter().copied().collect();
-        for h in down {
+        // Resume and restart any host left paused or crashed (explicitly or by nemesis).
+        for idx in 0..self.hosts.len() {
+            let h = (idx + 1) as u8;
             let (name, ip) = {
                 let (n, ip) = self.host_info(h);
                 (n.to_owned(), ip)
             };
-            sim::call("restart", json!({ "node": name }))?;
-            wait_host_healthy(&name, ip, 120)?;
-            self.down_hosts.remove(&h);
-            self.model.on_host_restart(h);
+            let _ = sim::call("resume", json!({ "node": name }));
+            let was_down = self.down_hosts.remove(&h);
+            let quick_ok = !was_down
+                && agent_call(ip, &json!({ "op": "Health" }), Duration::from_millis(500))
+                    .ok()
+                    .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                    == Some(true);
+            if !quick_ok {
+                let _ = sim::call("restart", json!({ "node": name }));
+                wait_host_healthy(&name, ip, 120)?;
+                self.model.on_host_restart(h);
+            }
         }
 
         // Verify all hosts are reachable after healing.
@@ -2584,9 +3849,56 @@ impl VmExecutor {
                 );
                 bail!("final recovery read failed for cell {cid}: {last_read:?}");
             }
+            self.report.milestone("final_cell_verified");
         }
 
+        // Also validate any Peer WAL traces collected during this branch.
+        if self.check_preserve_on_take && self.trace_collector.is_some() {
+            let wal_cells: Vec<(u64, u64)> = self
+                .model
+                .cells
+                .iter()
+                .filter(|c| !c.deleted && c.is_wal())
+                .map(|c| (c.tenant, c.cell))
+                .collect();
+            for (tenant, cid) in wal_cells {
+                self.verify_preserve_on_take_for_cell(tenant, cid)?;
+            }
+        }
+
+        let (wal_covered, wal_total, _) = summarize_trace_coverage(&self.trace_coverage);
+        for op_name in &self.report.ops_done {
+            record_falsim_hit(&format!("model_op.{op_name}"));
+        }
+        for ms in &self.report.milestones {
+            record_falsim_hit(&format!("model_ms.{ms}"));
+        }
+        for &ms in REQUIRED_MILESTONES {
+            if self.report.milestones.contains(ms) {
+                record_falsim_hit(&format!("model_req_ms.{ms}"));
+            }
+        }
+        for action in self.trace_coverage.observed_counts.keys() {
+            record_falsim_hit(&format!("peer_wal_core.{action}"));
+        }
+        let req_ms_hit =
+            REQUIRED_MILESTONES.iter().filter(|m| self.report.milestones.contains(*m)).count();
         eprintln!("{}", self.report.format_diagnostics("falsim-model"));
+        eprintln!(
+            "sim-parity[falsim-model]: completed_ops={}/{} effective={} refused={} skipped={} \
+             failed={} required_milestones={}/{} total_milestones={} peer_wal_core={}/{}",
+            self.report.ops_done.len(),
+            Op::VARIANT_COUNT,
+            self.report.ops_effective,
+            self.report.ops_refused,
+            self.report.ops_skipped,
+            self.report.ops_failed,
+            req_ms_hit,
+            REQUIRED_MILESTONES.len(),
+            self.report.milestones.len(),
+            wal_covered,
+            wal_total,
+        );
         Ok(())
     }
 }
@@ -2732,6 +4044,583 @@ fn run_corpus_ops_workload() -> Result<()> {
     exec.heal_and_verify_all()
 }
 
+fn run_wal_preserve_on_take_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, true);
+
+    // Canonical Peer WAL writer-crash takeover schedules matching
+    // `crates/cladefs/tests/madsim/wal_trace.rs::peer_wal_trace_rejects_broken_preserve_peer_on_take`.
+    // Host 1 creates a WAL cell, commits block 1 to attach a backup peer (host 2, cross-AZ),
+    // blackholes S3, commits block 2 via Peer WAL (`AckViaPeer`), crashes host 1, heals S3,
+    // and takes the cell on host 3 (`force_drop_wal = false`), followed by `GuestReadVerify`.
+    let make_seed = |salt_a: u8, salt_b: u8, taker_host: u8| -> Vec<Op> {
+        vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Wal,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestOpen { cell_idx: 0 },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 1,
+                salt: salt_a,
+            },
+            Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 1,
+                salt: salt_b,
+            },
+            Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
+            Op::BucketFault { level: BucketFaultLevel::Healthy },
+            Op::TakeCell { cell_idx: 0, target_host: taker_host, force_drop_wal: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ]
+    };
+
+    let seeds = vec![make_seed(50, 51, 3), make_seed(60, 61, 3), make_seed(70, 71, 2)];
+
+    let ops = explore_ops(&seeds)?;
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()
+}
+
+fn wal_host_from_peer_addr(addr: &str) -> Option<u8> {
+    if addr.starts_with("10.0.0.2:") {
+        Some(1)
+    } else if addr.starts_with("10.0.0.3:") {
+        Some(2)
+    } else if addr.starts_with("10.0.0.4:") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn create_and_attach_wal_cell(
+    hosts: &[(String, Ipv4Addr)],
+    collector: &PeerWalTraceCollector,
+    start_idx: usize,
+    seed_boots: &[(u8, u64)],
+    token: u64,
+    salt: u8,
+) -> Result<(u64, u8, RawWalId)> {
+    let (_, ip1) = &hosts[0];
+    let create = agent_call(
+        *ip1,
+        &json!({
+            "op": "CreateCell",
+            "tenant": 0,
+            "cell": 0,
+            "capacity": DEFAULT_CELL_CAPACITY,
+            "token": token,
+            "kind": "disk",
+            "fsync": "wal",
+            "ephemeral": false,
+            "force_drop_wal": false,
+        }),
+        Duration::from_secs(4),
+    )?;
+    ensure!(create.get("ok").and_then(Value::as_bool) == Some(true), "CreateCell failed: {create}");
+    let cell = create.get("cell").and_then(Value::as_u64).context("missing cell id")?;
+    let open = agent_call(
+        *ip1,
+        &json!({ "op": "OpenCell", "tenant": 0, "cell": cell }),
+        Duration::from_secs(4),
+    )?;
+    ensure!(open.get("ok").and_then(Value::as_bool) == Some(true), "OpenCell failed: {open}");
+    commit_one_wal(*ip1, cell, salt, true)?;
+    let attached = collector.wait_for(start_idx, Duration::from_secs(5), |ev| {
+        ev.cell == Some((0, cell)) && matches!(ev.kind, RawPeerWalEventKind::LandAttachCas { .. })
+    });
+    if !attached {
+        let raw = collector.snapshot_since(start_idx, seed_boots);
+        let log_a = chaos_agent_exec(
+            hosts[0].1,
+            3000,
+            "cat /tmp/cladefsd.toml; echo ---LOGA---; tail -n 40 /tmp/logs/cladefsd.log",
+        )
+        .map(|(rc, out)| format!("rc={rc:?} {out}"))
+        .unwrap_or_else(|e| format!("err={e}"));
+        let log_b = chaos_agent_exec(hosts[1].1, 3000, "tail -n 20 /tmp/logs/cladefsd.log")
+            .map(|(rc, out)| format!("rc={rc:?} {out}"))
+            .unwrap_or_else(|e| format!("err={e}"));
+        bail!(
+            "cell {cell} never attached a backup peer; events={raw:?}; host-a={log_a}; host-b={log_b}"
+        );
+    }
+    let raw = collector.snapshot_since(start_idx, seed_boots);
+    let (backup_host, backup_inc) = raw
+        .iter()
+        .rev()
+        .find_map(|ev| {
+            if ev.cell == Some((0, cell))
+                && let RawPeerWalEventKind::LandAttachCas { peer, .. } = &ev.kind
+            {
+                let h = wal_host_from_peer_addr(&peer.addr).or_else(|| {
+                    seed_boots
+                        .iter()
+                        .find_map(|&(bh, b)| (RawWalId::Boot(b) == peer.incarnation).then_some(bh))
+                })?;
+                Some((h, peer.incarnation))
+            } else {
+                None
+            }
+        })
+        .context("LandAttachCas missing peer details")?;
+    Ok((cell, backup_host, backup_inc))
+}
+
+fn commit_one_wal(ip: Ipv4Addr, cell: u64, salt: u8, keep_open: bool) -> Result<()> {
+    let alloc = agent_call(
+        ip,
+        &json!({ "op": "ModelAllocSeq", "tenant": 0, "cell": cell, "keep_open": true }),
+        Duration::from_secs(4),
+    )?;
+    ensure!(
+        alloc.get("ok").and_then(Value::as_bool) == Some(true),
+        "ModelAllocSeq failed: {alloc}"
+    );
+    let seq = alloc.get("next_seq").and_then(Value::as_u64).context("missing next_seq")?;
+    let spec = BlockSpec { cell, sequence: seq, len: 4096, salt };
+    let write = agent_call(
+        ip,
+        &json!({
+            "op": "ModelWriteCommit",
+            "tenant": 0,
+            "cell": cell,
+            "writes": [{ "seq": seq, "data_hex": encode_hex(&spec.bytes()), "uploaded": false }],
+            "keep_open": keep_open,
+        }),
+        Duration::from_secs(4),
+    )?;
+    ensure!(
+        write.get("ok").and_then(Value::as_bool) == Some(true),
+        "ModelWriteCommit failed on cell {cell}: {write}"
+    );
+    Ok(())
+}
+
+fn set_bucket_partition(hosts: &[(String, Ipv4Addr)], blackhole: bool) -> Result<()> {
+    let host_names: Vec<String> = hosts.iter().map(|(n, _)| n.clone()).collect();
+    if blackhole {
+        sim::call("partition", json!({ "a": ["bucket"], "b": host_names, "symmetric": true }))?;
+    } else {
+        sim::call("heal", json!({ "a": ["bucket"], "b": host_names }))?;
+    }
+    Ok(())
+}
+
+fn take_wal_cell_on(ip: Ipv4Addr, cell: u64, token: u64) -> Result<()> {
+    for _ in 0..20 {
+        let resp = agent_call(
+            ip,
+            &json!({
+                "op": "CreateCell",
+                "tenant": 0,
+                "cell": cell,
+                "capacity": DEFAULT_CELL_CAPACITY,
+                "token": token,
+                "kind": "disk",
+                "fsync": "wal",
+                "ephemeral": false,
+                "force_drop_wal": false,
+            }),
+            Duration::from_secs(4),
+        )?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("take_wal_cell_on timed out for cell {cell} on {ip}")
+}
+
+fn snapshot_host_boots(hosts: &[(String, Ipv4Addr)]) -> Result<Vec<(u8, u64)>> {
+    let mut out = Vec::with_capacity(hosts.len());
+    for (i, (name, ip)) in hosts.iter().enumerate() {
+        wait_host_healthy(name, *ip, 120)?;
+        let boot_id = fetch_host_boot_id(*ip)
+            .with_context(|| format!("fetching boot_id for {name} ({ip})"))?;
+        out.push(((i + 1) as u8, boot_id));
+    }
+    Ok(out)
+}
+
+fn run_peer_wal_trace_coverage_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    ensure!(hosts.len() == 3, "peer_wal_trace_coverage requires 3 hosts, got {}", hosts.len());
+
+    // Enter Falsim's structured operation checkpoint before running the six Peer WAL trace
+    // scenarios so every branch explores real scheduling interleavings and validates all 6
+    // normalized traces independently against `spec_models::peer_wal_trace`.
+    let seeds = vec![
+        vec![Op::AdvanceTime { millis: 10 }, Op::AdvanceTime { millis: 20 }],
+        vec![Op::AdvanceTime { millis: 25 }],
+    ];
+    let ops = explore_ops(&seeds)?;
+    for op in ops {
+        if let Op::AdvanceTime { millis } = op {
+            std::thread::sleep(Duration::from_millis(u64::from(millis.min(100))));
+        }
+    }
+
+    let mut coverage = TraceCoverage::default();
+    let mut next_token = 10u64;
+
+    // 1. Steady-state & clean detach
+    {
+        let boots = snapshot_host_boots(&hosts)?;
+        let start = collector.mark();
+        let (cell, _b1, _b1_inc) =
+            create_and_attach_wal_cell(&hosts, &collector, start, &boots, next_token, 1)?;
+        next_token += 1;
+        set_bucket_partition(&hosts, true)?;
+        commit_one_wal(hosts[0].1, cell, 2, true)?;
+        commit_one_wal(hosts[0].1, cell, 3, true)?;
+        let _ = agent_call(
+            hosts[0].1,
+            &json!({ "op": "CloseCell", "tenant": 0, "cell": cell, "drop_local": false }),
+            Duration::from_secs(4),
+        )?;
+        set_bucket_partition(&hosts, false)?;
+        let detached = collector.wait_for(start, Duration::from_secs(6), |ev| {
+            ev.cell == Some((0, cell))
+                && matches!(ev.kind, RawPeerWalEventKind::FinishDetach { .. })
+        });
+        ensure!(detached, "scenario 1 (steady-state): FinishDetach never arrived");
+        let raw = collector.snapshot_since(start, &boots);
+        let trace = normalize_cell_trace(&raw, (0, cell))?;
+        let report = validate_intact_trace(&trace).map_err(|err| {
+            sdk::always!(false, "peer-wal-trace-steady", "{err}");
+            anyhow!("steady-state trace invalid: {err}")
+        })?;
+        sdk::always!(
+            report.final_state.w_steady_peer_ack,
+            "peer-wal-witness-steady",
+            "steady-state scenario did not witness w_steady_peer_ack"
+        );
+        ensure!(report.final_state.w_steady_peer_ack, "missing w_steady_peer_ack");
+        record_trace_coverage(&mut coverage, &report);
+    }
+
+    // 2. Zero-pause handoff (B1 -> B2 during SIGTERM drain under S3 BlackHole)
+    {
+        let boots = snapshot_host_boots(&hosts)?;
+        let start = collector.mark();
+        let (cell, b1, _b1_inc) =
+            create_and_attach_wal_cell(&hosts, &collector, start, &boots, next_token, 10)?;
+        next_token += 1;
+        let b1_idx = usize::from(b1 - 1);
+        let b1_ip = hosts[b1_idx].1;
+        set_bucket_partition(&hosts, true)?;
+        let drain_res = std::thread::scope(|scope| -> Result<Value> {
+            let drain_handle = scope.spawn(move || {
+                agent_call(
+                    b1_ip,
+                    &json!({ "op": "DrainHost", "wipe_disk": false, "timeout_ms": 15_000 }),
+                    Duration::from_secs(18),
+                )
+            });
+            let started = collector.wait_for(start, Duration::from_secs(5), |ev| {
+                ev.cell == Some((0, cell))
+                    && matches!(ev.kind, RawPeerWalEventKind::StartHandoff { .. })
+            });
+            ensure!(started, "scenario 2 (handoff): StartHandoff never arrived");
+            // Commits while S3 is blackholed and handoff waits on `need_cold` must ack via peers.
+            commit_one_wal(hosts[0].1, cell, 11, true)?;
+            commit_one_wal(hosts[0].1, cell, 12, true)?;
+            set_bucket_partition(&hosts, false)?;
+            drain_handle.join().map_err(|_| anyhow!("drain thread panicked"))?
+        })?;
+        ensure!(
+            drain_res.get("ok").and_then(Value::as_bool) == Some(true),
+            "scenario 2 DrainHost failed: {drain_res}"
+        );
+        let _ = agent_call(
+            hosts[0].1,
+            &json!({ "op": "CloseCell", "tenant": 0, "cell": cell, "drop_local": false }),
+            Duration::from_secs(4),
+        )?;
+        let detached = collector.wait_for(start, Duration::from_secs(6), |ev| {
+            ev.cell == Some((0, cell))
+                && matches!(ev.kind, RawPeerWalEventKind::FinishDetach { .. })
+        });
+        ensure!(detached, "scenario 2 (handoff): FinishDetach never arrived");
+        let raw = collector.snapshot_since(start, &boots);
+        let trace = normalize_cell_trace(&raw, (0, cell))?;
+        let report = validate_intact_trace(&trace).map_err(|err| {
+            sdk::always!(false, "peer-wal-trace-handoff", "{err}");
+            anyhow!("handoff trace invalid: {err}")
+        })?;
+        sdk::always!(
+            report.final_state.w_zero_pause_handoff,
+            "peer-wal-witness-handoff",
+            "handoff scenario did not witness w_zero_pause_handoff"
+        );
+        ensure!(report.final_state.w_zero_pause_handoff, "missing w_zero_pause_handoff");
+        record_trace_coverage(&mut coverage, &report);
+        wait_host_healthy(&hosts[b1_idx].0, b1_ip, 120)?;
+    }
+
+    // 3. Writer crash recovery (non-backup survivor takes cell and recovers tail from B1)
+    {
+        let boots = snapshot_host_boots(&hosts)?;
+        let start = collector.mark();
+        let (cell, b1, _b1_inc) =
+            create_and_attach_wal_cell(&hosts, &collector, start, &boots, next_token, 20)?;
+        next_token += 1;
+        let taker: u8 = if b1 == 2 { 3 } else { 2 };
+        set_bucket_partition(&hosts, true)?;
+        commit_one_wal(hosts[0].1, cell, 21, true)?;
+        collector.record_crash_host(1);
+        sim::call("crash", json!({ "node": hosts[0].0 }))?;
+        set_bucket_partition(&hosts, false)?;
+        take_wal_cell_on(hosts[usize::from(taker - 1)].1, cell, next_token)?;
+        next_token += 1;
+        let recovered = collector.wait_for(start, Duration::from_secs(6), |ev| {
+            ev.cell == Some((0, cell))
+                && matches!(ev.kind, RawPeerWalEventKind::FinishRecovery { .. })
+        });
+        ensure!(recovered, "scenario 3 (writer crash): FinishRecovery never arrived");
+        let raw = collector.snapshot_since(start, &boots);
+        let trace = normalize_cell_trace(&raw, (0, cell))?;
+        let report = validate_intact_trace(&trace).map_err(|err| {
+            sdk::always!(false, "peer-wal-trace-writer-crash", "{err}");
+            anyhow!("writer-crash recovery trace invalid: {err}")
+        })?;
+        sdk::always!(
+            report.final_state.w_writer_crash_recovered,
+            "peer-wal-witness-writer-crash",
+            "writer-crash scenario did not witness w_writer_crash_recovered"
+        );
+        ensure!(report.final_state.w_writer_crash_recovered, "missing w_writer_crash_recovered");
+        record_trace_coverage(&mut coverage, &report);
+        sim::call("restart", json!({ "node": hosts[0].0 }))?;
+        wait_host_healthy(&hosts[0].0, hosts[0].1, 120)?;
+    }
+
+    // 4. Backup crash failover (B1 dies, writer fails over to S3 and clears head.wal_peer)
+    {
+        let boots = snapshot_host_boots(&hosts)?;
+        let start = collector.mark();
+        let (cell, b1, _b1_inc) =
+            create_and_attach_wal_cell(&hosts, &collector, start, &boots, next_token, 30)?;
+        next_token += 1;
+        let b1_idx = usize::from(b1 - 1);
+        collector.record_crash_host(b1);
+        sim::call("crash", json!({ "node": hosts[b1_idx].0 }))?;
+        commit_one_wal(hosts[0].1, cell, 31, true)?;
+        let failover = collector.wait_for(start, Duration::from_secs(6), |ev| {
+            ev.cell == Some((0, cell))
+                && matches!(ev.kind, RawPeerWalEventKind::FinishFailover { .. })
+        });
+        ensure!(failover, "scenario 4 (backup crash): FinishFailover never arrived");
+        let raw = collector.snapshot_since(start, &boots);
+        let trace = normalize_cell_trace(&raw, (0, cell))?;
+        let report = validate_intact_trace(&trace).map_err(|err| {
+            sdk::always!(false, "peer-wal-trace-backup-crash", "{err}");
+            anyhow!("backup-crash failover trace invalid: {err}")
+        })?;
+        sdk::always!(
+            report.final_state.w_backup_crash_failover,
+            "peer-wal-witness-backup-crash",
+            "backup-crash scenario did not witness w_backup_crash_failover"
+        );
+        ensure!(report.final_state.w_backup_crash_failover, "missing w_backup_crash_failover");
+        record_trace_coverage(&mut coverage, &report);
+        sim::call("restart", json!({ "node": hosts[b1_idx].0 }))?;
+        wait_host_healthy(&hosts[b1_idx].0, hosts[b1_idx].1, 120)?;
+    }
+
+    // 5. Orphan self-drain (writer dies, backup B1 drains and self-recovers orphan tail)
+    {
+        let boots = snapshot_host_boots(&hosts)?;
+        let start = collector.mark();
+        let (cell, b1, _b1_inc) =
+            create_and_attach_wal_cell(&hosts, &collector, start, &boots, next_token, 40)?;
+        next_token += 1;
+        let b1_idx = usize::from(b1 - 1);
+        set_bucket_partition(&hosts, true)?;
+        commit_one_wal(hosts[0].1, cell, 41, true)?;
+        collector.record_crash_host(1);
+        sim::call("crash", json!({ "node": hosts[0].0 }))?;
+        set_bucket_partition(&hosts, false)?;
+        let drain_res = agent_call(
+            hosts[b1_idx].1,
+            &json!({ "op": "DrainHost", "wipe_disk": false, "timeout_ms": 15_000 }),
+            Duration::from_secs(18),
+        )?;
+        ensure!(
+            drain_res.get("ok").and_then(Value::as_bool) == Some(true),
+            "scenario 5 orphan DrainHost failed: {drain_res}"
+        );
+        let recovered = collector.wait_for(start, Duration::from_secs(6), |ev| {
+            ev.cell == Some((0, cell))
+                && matches!(ev.kind, RawPeerWalEventKind::FinishRecovery { orphan_drain: true, .. })
+        });
+        ensure!(recovered, "scenario 5 (orphan self-drain): FinishRecovery(orphan) never arrived");
+        let raw = collector.snapshot_since(start, &boots);
+        let trace = normalize_cell_trace(&raw, (0, cell))?;
+        let report = validate_intact_trace(&trace).map_err(|err| {
+            sdk::always!(false, "peer-wal-trace-orphan-drain", "{err}");
+            anyhow!("orphan self-drain trace invalid: {err}")
+        })?;
+        sdk::always!(
+            report.final_state.w_orphan_self_drained,
+            "peer-wal-witness-orphan-drain",
+            "orphan self-drain scenario did not witness w_orphan_self_drained"
+        );
+        ensure!(report.final_state.w_orphan_self_drained, "missing w_orphan_self_drained");
+        record_trace_coverage(&mut coverage, &report);
+        sim::call("restart", json!({ "node": hosts[0].0 }))?;
+        wait_host_healthy(&hosts[0].0, hosts[0].1, 120)?;
+        wait_host_healthy(&hosts[b1_idx].0, hosts[b1_idx].1, 120)?;
+    }
+
+    // 6. Double loss declare & force recover (both writer and backup crash; operator declares loss)
+    {
+        let boots = snapshot_host_boots(&hosts)?;
+        let start = collector.mark();
+        let (cell, b1, b1_inc) =
+            create_and_attach_wal_cell(&hosts, &collector, start, &boots, next_token, 50)?;
+        next_token += 1;
+        let b1_idx = usize::from(b1 - 1);
+        let survivor: u8 = if b1 == 2 { 3 } else { 2 };
+        let survivor_ip = hosts[usize::from(survivor - 1)].1;
+        set_bucket_partition(&hosts, true)?;
+        commit_one_wal(hosts[0].1, cell, 51, true)?;
+        collector.record_crash_host(1);
+        sim::call("crash", json!({ "node": hosts[0].0 }))?;
+        collector.record_crash_host(b1);
+        sim::call("crash", json!({ "node": hosts[b1_idx].0 }))?;
+        set_bucket_partition(&hosts, false)?;
+        let cli_id = b1_inc.display_cli();
+        let (rc, out) = driver_run_bin(
+            "/app/bin/cladefsctl",
+            &["declare-wal-lost", "s3://cladefs", &cli_id, "falsim-trace-double-loss"],
+            &[("CLADEFS_PEER_WAL_TRACE_ADDR", TRACE_COLLECTOR_ADDR)],
+        )?;
+        ensure!(rc == 0, "cladefsctl declare-wal-lost failed (rc={rc}): {out}");
+        take_wal_cell_on(survivor_ip, cell, next_token)?;
+        let open = agent_call(
+            survivor_ip,
+            &json!({ "op": "OpenCell", "tenant": 0, "cell": cell }),
+            Duration::from_secs(4),
+        )?;
+        ensure!(open.get("ok").and_then(Value::as_bool) == Some(true), "survivor OpenCell: {open}");
+        commit_one_wal(survivor_ip, cell, 52, true)?;
+        let raw = collector.snapshot_since(start, &boots);
+        let trace = normalize_cell_trace(&raw, (0, cell))?;
+        let report = validate_intact_trace(&trace).map_err(|err| {
+            sdk::always!(false, "peer-wal-trace-double-loss", "{err}");
+            anyhow!("double-loss trace invalid: {err}")
+        })?;
+        sdk::always!(
+            report.final_state.w_double_loss_declared,
+            "peer-wal-witness-double-loss",
+            "double-loss scenario did not witness w_double_loss_declared"
+        );
+        ensure!(report.final_state.w_double_loss_declared, "missing w_double_loss_declared");
+        record_trace_coverage(&mut coverage, &report);
+        sim::call("restart", json!({ "node": hosts[0].0 }))?;
+        sim::call("restart", json!({ "node": hosts[b1_idx].0 }))?;
+        wait_host_healthy(&hosts[0].0, hosts[0].1, 120)?;
+        wait_host_healthy(&hosts[b1_idx].0, hosts[b1_idx].1, 120)?;
+    }
+
+    let (covered, total, missing) = summarize_trace_coverage(&coverage);
+    for action in coverage.observed_counts.keys() {
+        record_falsim_hit(&format!("peer_wal_core.{action}"));
+    }
+    for action in coverage.silent_counts.keys() {
+        record_falsim_hit(&format!("peer_wal_silent.{action}"));
+    }
+    eprintln!(
+        "sim-parity[peer-wal-trace]: core_actions={covered}/{total} ({:.1}%) observed={:?} silent={:?} missing={missing:?}",
+        (covered as f64 / total as f64) * 100.0,
+        coverage.observed_counts,
+        coverage.silent_counts,
+    );
+    sdk::always!(
+        covered >= 18,
+        "peer-wal-core-action-floor",
+        "observed {covered}/{total} Peer WAL core actions (< 18 floor); missing={missing:?}"
+    );
+    ensure!(
+        covered >= 18,
+        "expected >= 18 observed Peer WAL core actions, got {covered}/{total} (missing={missing:?})"
+    );
+    Ok(())
+}
+
+fn run_profiles_and_corpus_workload() -> Result<()> {
+    let collector = PeerWalTraceCollector::start()?;
+    let hosts = setup_hosts()?;
+    let mut exec = VmExecutor::new(hosts, false, true).with_trace_collector(collector, false);
+
+    // Build structured seed pool spanning:
+    // - SeedProfile::{PeerWal, Bases, Ephemeral, Swarm}
+    // - decoded corpus::all_seeds()
+    // - decoded corpus::rare_seeds()
+    // - decoded corpus::aimed_seeds()
+    // - decoded corpus::sought()
+    let mut seeds: Vec<Vec<Op>> = Vec::new();
+    for profile in
+        [SeedProfile::PeerWal, SeedProfile::Bases, SeedProfile::Ephemeral, SeedProfile::Swarm]
+    {
+        let sched = profile.generate(1);
+        let ops: Vec<Op> = sched.ops.into_iter().take(20).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+    for raw in corpus::all_seeds().into_iter().take(4) {
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(20).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+    for raw in corpus::rare_seeds().into_iter().take(2) {
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(20).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+    for aimed in corpus::aimed_seeds().into_iter().take(2) {
+        let ops: Vec<Op> = tape::decode_schedule(&aimed.tape).ops.into_iter().take(20).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+    for sought in corpus::sought().into_iter().take(2) {
+        let raw = (sought.schedule)(1);
+        let ops: Vec<Op> = tape::decode_schedule(&raw).ops.into_iter().take(20).collect();
+        if !ops.is_empty() {
+            seeds.push(ops);
+        }
+    }
+
+    let ops = explore_ops(&seeds)?;
+    for op in ops {
+        exec.execute_op(op)?;
+    }
+    exec.heal_and_verify_all()
+}
+
 // ---------------------------------------------------------------------------
 // Native Falsim tests
 // ---------------------------------------------------------------------------
@@ -2760,6 +4649,49 @@ fn wal_follows_mutant_needs_rule() -> Result<()> {
 }
 
 #[falsim_test::test(
+    ModelCluster::new("wal_preserve_on_take_intact")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .default_branches(8)
+        .virtual_ms(30_000)
+        .check_coverage(|cov| check_daemon_probes(cov, &["bucket_head_take_cas"]))
+        .suite()
+)]
+fn wal_preserve_on_take_intact() -> Result<()> {
+    run_wal_preserve_on_take_workload()
+}
+
+#[falsim_test::test(
+    ModelCluster::new("wal_preserve_on_take_mutant_needs_rule")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .default_branches(8)
+        .virtual_ms(30_000)
+        .host_env(&["CLADEFS_FALSIM_DISABLE_RULE=wal_preserve_on_take"])
+        .suite()
+)]
+#[ignore = "paired mutant proof: expects wal-preserve-on-take failure with wal_preserve_on_take disabled"]
+fn wal_preserve_on_take_mutant_needs_rule() -> Result<()> {
+    run_wal_preserve_on_take_workload()
+}
+
+#[falsim_test::test(
+    ModelCluster::new("peer_wal_trace_coverage")
+        .hosts(3)
+        .peer_wal_trace()
+        .no_buggify()
+        .default_branches(4)
+        .virtual_ms(60_000)
+        .check_coverage(|cov| check_daemon_probes(cov, &["bucket_head_take_cas"]))
+        .suite()
+)]
+fn peer_wal_trace_coverage() -> Result<()> {
+    run_peer_wal_trace_coverage_workload()
+}
+
+#[falsim_test::test(
     ModelCluster::new("fencing_probe_ordering")
         .default_branches(16)
         .virtual_ms(25_000)
@@ -2779,4 +4711,17 @@ fn fencing_probe_ordering() -> Result<()> {
 )]
 fn model_corpus_ops() -> Result<()> {
     run_corpus_ops_workload()
+}
+
+#[falsim_test::test(
+    ModelCluster::new("model_profiles_and_corpus")
+        .hosts(3)
+        .peer_wal_trace()
+        .default_branches(16)
+        .virtual_ms(35_000)
+        .nemesis()
+        .suite()
+)]
+fn model_profiles_and_corpus() -> Result<()> {
+    run_profiles_and_corpus_workload()
 }

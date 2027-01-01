@@ -1,0 +1,1267 @@
+// Copyright 2027 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Real-VM Peer WAL trace collector, normalizer, and independent Stateright validator for
+//! `//tools/falsim:model_exploration`.
+//!
+//! Guest `cladefsd` processes built with `--config=falsim*` stream `PeerWalTraceEnvelope` JSON
+//! lines from `bucket_cell::spec_trace` to the driver VM when `CLADEFS_PEER_WAL_TRACE_ADDR` is
+//! set. This module collects, orders, normalizes, and validates those real post-state traces
+//! against `spec_models::peer_wal_trace::validate_peer_wal_trace`, mirroring
+//! `crates/cladefs/tests/madsim/wal_trace.rs`.
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::Value;
+use spec_models::peer_wal::{Action, PeerRef, Rules as ModelRules, State};
+use spec_models::peer_wal_trace::{
+    PEER_WAL_CORE_ACTIONS, PeerWalTraceAdapter, PeerWalTraceEvent, validate_peer_wal_trace,
+};
+use spec_models::trace::{AttemptFailure, TraceCoverage, TraceMismatch, TraceReport};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const TRACE_COLLECTOR_PORT: u16 = 9199;
+pub const TRACE_COLLECTOR_ADDR: &str = "10.0.0.10:9199";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RawWalId {
+    Boot(u64),
+    LegacyUuid([u8; 16]),
+}
+
+impl RawWalId {
+    pub fn display_cli(&self) -> String {
+        match *self {
+            Self::Boot(id) => base32_id::Short(id).to_string(),
+            Self::LegacyUuid(b) => format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15]
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawPeerSnap {
+    pub epoch: u64,
+    pub incarnation: RawWalId,
+    pub addr: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawPeerWalEvent {
+    pub cell: Option<(u64, u64)>,
+    pub host: u64,
+    pub kind: RawPeerWalEventKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawPeerWalEventKind {
+    RegisterHost {
+        incarnation: RawWalId,
+    },
+    Take {
+        head_epoch: u64,
+        head_peer: Option<RawPeerSnap>,
+        as_orphan_drain: bool,
+        forced_lost: bool,
+    },
+    FenceAndRead {
+        backup_host: u64,
+        backup_inc: RawWalId,
+        writer_epoch: u64,
+        promised_epoch: u64,
+        replica_end: u64,
+    },
+    UploadToS3 {
+        writer_epoch: u64,
+        cold: u64,
+    },
+    FinishRecovery {
+        writer_epoch: u64,
+        old_peer: RawPeerSnap,
+        orphan_drain: bool,
+        cold: u64,
+        head_peer: Option<RawPeerSnap>,
+    },
+    StartAttach {
+        writer_epoch: u64,
+        target: RawPeerSnap,
+        base_commit: u64,
+    },
+    IssueAttachCas {
+        writer_epoch: u64,
+        target: RawPeerSnap,
+    },
+    LandAttachCas {
+        writer_epoch: u64,
+        peer: RawPeerSnap,
+    },
+    LocalCommit {
+        writer_epoch: u64,
+        seq: u64,
+        mid_segment: bool,
+    },
+    PeerAppend {
+        backup_host: u64,
+        backup_inc: RawWalId,
+        writer_epoch: u64,
+        seq: u64,
+        replica_end: u64,
+    },
+    FailHandoffNewAppend {
+        writer_epoch: u64,
+        seq: u64,
+        need_cold: u64,
+    },
+    AckViaPeer {
+        writer_epoch: u64,
+        seq: u64,
+        max_peer_acked: u64,
+        acked: u64,
+    },
+    AckViaS3 {
+        writer_epoch: u64,
+        seq: u64,
+        cold: u64,
+        acked: u64,
+    },
+    StartBackupDrain {
+        backup_host: u64,
+        backup_inc: RawWalId,
+    },
+    StartHandoff {
+        writer_epoch: u64,
+        old_peer: RawPeerSnap,
+        new_peer: RawPeerSnap,
+        watermark: u64,
+        need_cold: u64,
+    },
+    IssueHandoffCas {
+        writer_epoch: u64,
+        old_peer: RawPeerSnap,
+        new_peer: RawPeerSnap,
+        cold: u64,
+        need_cold: u64,
+    },
+    LandHandoffCas {
+        writer_epoch: u64,
+        old_peer: RawPeerSnap,
+        new_peer: RawPeerSnap,
+    },
+    DetectBackupFailed {
+        writer_epoch: u64,
+        old_peer: RawPeerSnap,
+        max_peer_acked: u64,
+    },
+    FinishFailover {
+        writer_epoch: u64,
+        old_peer: RawPeerSnap,
+        cold: u64,
+        head_peer: Option<RawPeerSnap>,
+    },
+    StartDetach {
+        writer_epoch: u64,
+        committed: u64,
+        max_peer_acked: u64,
+    },
+    FinishDetach {
+        writer_epoch: u64,
+        cold: u64,
+        head_peer: Option<RawPeerSnap>,
+    },
+    DropReplica {
+        backup_host: u64,
+        backup_inc: RawWalId,
+        writer_epoch: u64,
+        is_sweep: bool,
+    },
+    CrashHost {
+        crashed_host: u64,
+    },
+    DeclarePeerLoss {
+        backup_inc: RawWalId,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RawEnvelope {
+    ts_ns: u64,
+    seq: u64,
+    arrival: u64,
+    conn_id: u64,
+    event: RawPeerWalEvent,
+}
+
+fn req_u64(v: &Value, key: &str) -> Result<u64> {
+    v.get(key).and_then(Value::as_u64).with_context(|| format!("missing u64 field {key:?} in {v}"))
+}
+
+fn req_bool(v: &Value, key: &str) -> Result<bool> {
+    v.get(key)
+        .and_then(Value::as_bool)
+        .with_context(|| format!("missing bool field {key:?} in {v}"))
+}
+
+fn parse_wal_id(v: &Value) -> Result<RawWalId> {
+    if let Some(id) = v.get("Boot").and_then(Value::as_u64) {
+        return Ok(RawWalId::Boot(id));
+    }
+    if let Some(arr) = v.get("LegacyUuid").and_then(Value::as_array) {
+        ensure!(arr.len() == 16, "LegacyUuid expected 16 bytes, got {}", arr.len());
+        let mut bytes = [0u8; 16];
+        for (i, item) in arr.iter().enumerate() {
+            bytes[i] = u8::try_from(item.as_u64().context("LegacyUuid byte not u64")?)?;
+        }
+        return Ok(RawWalId::LegacyUuid(bytes));
+    }
+    bail!("invalid WalId JSON: {v}")
+}
+
+fn parse_peer_snap(v: &Value) -> Result<RawPeerSnap> {
+    let epoch = req_u64(v, "epoch")?;
+    let inc_val = v.get("incarnation").context("PeerSnap missing incarnation")?;
+    let incarnation = parse_wal_id(inc_val)?;
+    let addr = v.get("addr").and_then(Value::as_str).context("PeerSnap missing addr")?.to_owned();
+    Ok(RawPeerSnap { epoch, incarnation, addr })
+}
+
+fn parse_opt_peer_snap(v: &Value, key: &str) -> Result<Option<RawPeerSnap>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(obj) => Ok(Some(parse_peer_snap(obj)?)),
+    }
+}
+
+fn parse_event_kind(v: &Value) -> Result<RawPeerWalEventKind> {
+    let obj = v.as_object().context("PeerWalEventKind must be JSON object")?;
+    let (tag, body) = obj.iter().next().context("empty PeerWalEventKind object")?;
+    Ok(match tag.as_str() {
+        "RegisterHost" => RawPeerWalEventKind::RegisterHost {
+            incarnation: parse_wal_id(
+                body.get("incarnation").context("RegisterHost missing incarnation")?,
+            )?,
+        },
+        "Take" => RawPeerWalEventKind::Take {
+            head_epoch: req_u64(body, "head_epoch")?,
+            head_peer: parse_opt_peer_snap(body, "head_peer")?,
+            as_orphan_drain: req_bool(body, "as_orphan_drain")?,
+            forced_lost: req_bool(body, "forced_lost")?,
+        },
+        "FenceAndRead" => RawPeerWalEventKind::FenceAndRead {
+            backup_host: req_u64(body, "backup_host")?,
+            backup_inc: parse_wal_id(
+                body.get("backup_inc").context("FenceAndRead missing backup_inc")?,
+            )?,
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            promised_epoch: req_u64(body, "promised_epoch")?,
+            replica_end: req_u64(body, "replica_end")?,
+        },
+        "UploadToS3" => RawPeerWalEventKind::UploadToS3 {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            cold: req_u64(body, "cold")?,
+        },
+        "FinishRecovery" => RawPeerWalEventKind::FinishRecovery {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            old_peer: parse_peer_snap(
+                body.get("old_peer").context("FinishRecovery missing old_peer")?,
+            )?,
+            orphan_drain: req_bool(body, "orphan_drain")?,
+            cold: req_u64(body, "cold")?,
+            head_peer: parse_opt_peer_snap(body, "head_peer")?,
+        },
+        "StartAttach" => RawPeerWalEventKind::StartAttach {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            target: parse_peer_snap(body.get("target").context("StartAttach missing target")?)?,
+            base_commit: req_u64(body, "base_commit")?,
+        },
+        "IssueAttachCas" => RawPeerWalEventKind::IssueAttachCas {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            target: parse_peer_snap(body.get("target").context("IssueAttachCas missing target")?)?,
+        },
+        "LandAttachCas" => RawPeerWalEventKind::LandAttachCas {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            peer: parse_peer_snap(body.get("peer").context("LandAttachCas missing peer")?)?,
+        },
+        "LocalCommit" => RawPeerWalEventKind::LocalCommit {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            seq: req_u64(body, "seq")?,
+            mid_segment: req_bool(body, "mid_segment")?,
+        },
+        "PeerAppend" => RawPeerWalEventKind::PeerAppend {
+            backup_host: req_u64(body, "backup_host")?,
+            backup_inc: parse_wal_id(
+                body.get("backup_inc").context("PeerAppend missing backup_inc")?,
+            )?,
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            seq: req_u64(body, "seq")?,
+            replica_end: req_u64(body, "replica_end")?,
+        },
+        "FailHandoffNewAppend" => RawPeerWalEventKind::FailHandoffNewAppend {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            seq: req_u64(body, "seq")?,
+            need_cold: req_u64(body, "need_cold")?,
+        },
+        "AckViaPeer" => RawPeerWalEventKind::AckViaPeer {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            seq: req_u64(body, "seq")?,
+            max_peer_acked: req_u64(body, "max_peer_acked")?,
+            acked: req_u64(body, "acked")?,
+        },
+        "AckViaS3" => RawPeerWalEventKind::AckViaS3 {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            seq: req_u64(body, "seq")?,
+            cold: req_u64(body, "cold")?,
+            acked: req_u64(body, "acked")?,
+        },
+        "StartBackupDrain" => RawPeerWalEventKind::StartBackupDrain {
+            backup_host: req_u64(body, "backup_host")?,
+            backup_inc: parse_wal_id(
+                body.get("backup_inc").context("StartBackupDrain missing backup_inc")?,
+            )?,
+        },
+        "StartHandoff" => RawPeerWalEventKind::StartHandoff {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            old_peer: parse_peer_snap(
+                body.get("old_peer").context("StartHandoff missing old_peer")?,
+            )?,
+            new_peer: parse_peer_snap(
+                body.get("new_peer").context("StartHandoff missing new_peer")?,
+            )?,
+            watermark: req_u64(body, "watermark")?,
+            need_cold: req_u64(body, "need_cold")?,
+        },
+        "IssueHandoffCas" => RawPeerWalEventKind::IssueHandoffCas {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            old_peer: parse_peer_snap(
+                body.get("old_peer").context("IssueHandoffCas missing old_peer")?,
+            )?,
+            new_peer: parse_peer_snap(
+                body.get("new_peer").context("IssueHandoffCas missing new_peer")?,
+            )?,
+            cold: req_u64(body, "cold")?,
+            need_cold: req_u64(body, "need_cold")?,
+        },
+        "LandHandoffCas" => RawPeerWalEventKind::LandHandoffCas {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            old_peer: parse_peer_snap(
+                body.get("old_peer").context("LandHandoffCas missing old_peer")?,
+            )?,
+            new_peer: parse_peer_snap(
+                body.get("new_peer").context("LandHandoffCas missing new_peer")?,
+            )?,
+        },
+        "DetectBackupFailed" => RawPeerWalEventKind::DetectBackupFailed {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            old_peer: parse_peer_snap(
+                body.get("old_peer").context("DetectBackupFailed missing old_peer")?,
+            )?,
+            max_peer_acked: req_u64(body, "max_peer_acked")?,
+        },
+        "FinishFailover" => RawPeerWalEventKind::FinishFailover {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            old_peer: parse_peer_snap(
+                body.get("old_peer").context("FinishFailover missing old_peer")?,
+            )?,
+            cold: req_u64(body, "cold")?,
+            head_peer: parse_opt_peer_snap(body, "head_peer")?,
+        },
+        "StartDetach" => RawPeerWalEventKind::StartDetach {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            committed: req_u64(body, "committed")?,
+            max_peer_acked: req_u64(body, "max_peer_acked")?,
+        },
+        "FinishDetach" => RawPeerWalEventKind::FinishDetach {
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            cold: req_u64(body, "cold")?,
+            head_peer: parse_opt_peer_snap(body, "head_peer")?,
+        },
+        "DropReplica" => RawPeerWalEventKind::DropReplica {
+            backup_host: req_u64(body, "backup_host")?,
+            backup_inc: parse_wal_id(
+                body.get("backup_inc").context("DropReplica missing backup_inc")?,
+            )?,
+            writer_epoch: req_u64(body, "writer_epoch")?,
+            is_sweep: req_bool(body, "is_sweep")?,
+        },
+        "CrashHost" => {
+            RawPeerWalEventKind::CrashHost { crashed_host: req_u64(body, "crashed_host")? }
+        }
+        "DeclarePeerLoss" => RawPeerWalEventKind::DeclarePeerLoss {
+            backup_inc: parse_wal_id(
+                body.get("backup_inc").context("DeclarePeerLoss missing backup_inc")?,
+            )?,
+        },
+        other => bail!("unknown PeerWalEventKind variant {other:?}"),
+    })
+}
+
+fn parse_envelope(line: &str, arrival: u64, conn_id: u64) -> Result<RawEnvelope> {
+    let val: Value = serde_json::from_str(line.trim())?;
+    let ts_ns = req_u64(&val, "ts_ns")?;
+    let seq = req_u64(&val, "seq")?;
+    let ev = val.get("event").context("envelope missing event")?;
+    let cell = match ev.get("cell") {
+        None | Some(Value::Null) => None,
+        Some(obj) => Some((req_u64(obj, "tenant")?, req_u64(obj, "id")?)),
+    };
+    let host = req_u64(ev, "host")?;
+    let kind = parse_event_kind(ev.get("kind").context("event missing kind")?)?;
+    Ok(RawEnvelope { ts_ns, seq, arrival, conn_id, event: RawPeerWalEvent { cell, host, kind } })
+}
+
+fn now_wall_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// TCP trace collector running inside the `driver` VM on `0.0.0.0:9199`.
+pub struct PeerWalTraceCollector {
+    events: Arc<Mutex<Vec<RawEnvelope>>>,
+    arrival_seq: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl PeerWalTraceCollector {
+    pub fn start() -> Result<Self> {
+        let listener = TcpListener::bind(("0.0.0.0", TRACE_COLLECTOR_PORT)).with_context(|| {
+            format!("binding Peer WAL trace collector on {TRACE_COLLECTOR_PORT}")
+        })?;
+        listener.set_nonblocking(true)?;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let arrival_seq = Arc::new(AtomicU64::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let events_bg = Arc::clone(&events);
+        let arrival_bg = Arc::clone(&arrival_seq);
+        let stop_bg = Arc::clone(&stop);
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let evs = Arc::clone(&events_bg);
+                        let arr = Arc::clone(&arrival_bg);
+                        let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        std::thread::spawn(move || handle_trace_conn(stream, evs, arr, cid));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self { events, arrival_seq, stop })
+    }
+
+    pub fn mark(&self) -> usize {
+        self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    pub fn record_host_boot(&self, host: u8, boot_id: u64) {
+        if boot_id == 0 {
+            return;
+        }
+        let arrival = self.arrival_seq.fetch_add(1, Ordering::Relaxed);
+        let env = RawEnvelope {
+            ts_ns: 0,
+            seq: 0,
+            arrival,
+            conn_id: 0,
+            event: RawPeerWalEvent {
+                cell: None,
+                host: u64::from(host),
+                kind: RawPeerWalEventKind::RegisterHost { incarnation: RawWalId::Boot(boot_id) },
+            },
+        };
+        self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(env);
+    }
+
+    pub fn record_crash_host(&self, host: u8) {
+        // Let any in-flight TCP trace packets from the dying host arrive before stamping CrashHost.
+        std::thread::sleep(Duration::from_millis(30));
+        let arrival = self.arrival_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_ts = guard.iter().map(|e| e.ts_ns).max().unwrap_or(0);
+        let env = RawEnvelope {
+            ts_ns: now_wall_ns().max(max_ts.saturating_add(1)),
+            seq: u64::MAX,
+            arrival,
+            conn_id: 0,
+            event: RawPeerWalEvent {
+                cell: None,
+                host: u64::from(host),
+                kind: RawPeerWalEventKind::CrashHost { crashed_host: u64::from(host) },
+            },
+        };
+        guard.push(env);
+    }
+
+    pub fn snapshot_since(
+        &self,
+        start_idx: usize,
+        seed_boots: &[(u8, u64)],
+    ) -> Vec<RawPeerWalEvent> {
+        std::thread::sleep(Duration::from_millis(35));
+        let slice: Vec<RawEnvelope> = {
+            let guard = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(start_idx..).unwrap_or(&[]).to_vec()
+        };
+        let ordered = causal_sort_envelopes(slice);
+        let mut out = Vec::with_capacity(seed_boots.len() + ordered.len());
+        for &(host, boot_id) in seed_boots {
+            if boot_id != 0 {
+                out.push(RawPeerWalEvent {
+                    cell: None,
+                    host: u64::from(host),
+                    kind: RawPeerWalEventKind::RegisterHost {
+                        incarnation: RawWalId::Boot(boot_id),
+                    },
+                });
+            }
+        }
+        out.extend(ordered.into_iter().map(|e| e.event));
+        out
+    }
+
+    pub fn wait_for<F>(&self, start_idx: usize, timeout: Duration, pred: F) -> bool
+    where
+        F: Fn(&RawPeerWalEvent) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            {
+                let guard = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.get(start_idx..).unwrap_or(&[]).iter().any(|e| pred(&e.event)) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+}
+
+impl Drop for PeerWalTraceCollector {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn handle_trace_conn(
+    stream: TcpStream,
+    events: Arc<Mutex<Vec<RawEnvelope>>>,
+    arrival_seq: Arc<AtomicU64>,
+    conn_id: u64,
+) {
+    // Non-zero timeout keeps reader threads bounded if a guest VM crashes mid-connection.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let arrival = arrival_seq.fetch_add(1, Ordering::Relaxed);
+                if let Ok(env) = parse_envelope(&line, arrival, conn_id) {
+                    events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(env);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Orders envelopes collected from independent guest VMs by per-process FIFO sequence plus strict
+/// cross-VM message-passing happens-before causality, breaking concurrent ties by `(ts_ns, seq,
+/// arrival)`. Never adds, drops, or modifies events or post-states.
+fn causal_sort_envelopes(slice: Vec<RawEnvelope>) -> Vec<RawEnvelope> {
+    let n = slice.len();
+    if n <= 1 {
+        return slice;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+    let mut add_edge = |u: usize, v: usize| {
+        if u != v {
+            adj[u].push(v);
+            indeg[v] += 1;
+        }
+    };
+
+    // 1. Exact per-process FIFO order along each TCP connection.
+    let mut by_conn: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, env) in slice.iter().enumerate() {
+        if env.conn_id > 0 {
+            by_conn.entry(env.conn_id).or_default().push(idx);
+        }
+    }
+    for mut idxs in by_conn.into_values() {
+        idxs.sort_by_key(|&i| (slice[i].seq, slice[i].arrival));
+        for pair in idxs.windows(2) {
+            add_edge(pair[0], pair[1]);
+        }
+    }
+
+    // 2. Synchronous driver-issued CrashHost happens after all events already delivered before it.
+    for (c_idx, env) in slice.iter().enumerate() {
+        if matches!(env.event.kind, RawPeerWalEventKind::CrashHost { .. }) {
+            for (u_idx, prev) in slice.iter().enumerate() {
+                if prev.arrival < env.arrival {
+                    add_edge(u_idx, c_idx);
+                }
+            }
+        }
+    }
+
+    // 3. Cross-VM RPC happens-before (send -> receive on distinct guest clocks).
+    for (u, eu) in slice.iter().enumerate() {
+        for (v, ev) in slice.iter().enumerate() {
+            if u == v {
+                continue;
+            }
+            let same_cell = eu.event.cell.is_some() && eu.event.cell == ev.event.cell;
+            let causal = match (&eu.event.kind, &ev.event.kind) {
+                // Writer commits locally before sending PeerWalAppend(seq) to backup.
+                (
+                    RawPeerWalEventKind::LocalCommit { writer_epoch: e1, seq: s1, .. },
+                    RawPeerWalEventKind::PeerAppend { writer_epoch: e2, seq: s2, .. },
+                ) => same_cell && e1 == e2 && s1 == s2,
+                // Backup appends seq before writer receives PeerWalAck(seq).
+                (
+                    RawPeerWalEventKind::PeerAppend { writer_epoch: e1, seq: s1, .. },
+                    RawPeerWalEventKind::AckViaPeer { writer_epoch: e2, seq: s2, .. },
+                ) => same_cell && e1 == e2 && s1 == s2,
+                // Writer opens stream / starts attach before backup appends for that epoch.
+                (
+                    RawPeerWalEventKind::StartAttach { writer_epoch: e1, target, .. },
+                    RawPeerWalEventKind::PeerAppend { backup_inc, writer_epoch: e2, .. },
+                ) => same_cell && e1 == e2 && target.incarnation == *backup_inc,
+                // Writer starts handoff to new_peer before new_peer appends for that epoch.
+                (
+                    RawPeerWalEventKind::StartHandoff { writer_epoch: e1, new_peer, .. },
+                    RawPeerWalEventKind::PeerAppend { backup_inc, writer_epoch: e2, .. },
+                ) => same_cell && e1 == e2 && new_peer.incarnation == *backup_inc,
+                // Backup enters drain before writer starts handoff off that backup.
+                (
+                    RawPeerWalEventKind::StartBackupDrain { backup_inc, .. },
+                    RawPeerWalEventKind::StartHandoff { old_peer, .. },
+                ) => old_peer.incarnation == *backup_inc,
+                // Taker takes head at epoch e before calling FenceAndRead(e) on backup.
+                (
+                    RawPeerWalEventKind::Take { head_epoch: e1, .. },
+                    RawPeerWalEventKind::FenceAndRead { writer_epoch: e2, .. },
+                ) => same_cell && e1 == e2,
+                // Backup completes FenceAndRead(e) before taker finishes recovery at epoch e.
+                (
+                    RawPeerWalEventKind::FenceAndRead { writer_epoch: e1, .. },
+                    RawPeerWalEventKind::FinishRecovery { writer_epoch: e2, .. },
+                ) => same_cell && e1 == e2,
+                // Operator declares peer lost synchronously before forced Take.
+                (
+                    RawPeerWalEventKind::DeclarePeerLoss { .. },
+                    RawPeerWalEventKind::Take { forced_lost: true, .. },
+                ) => true,
+                _ => false,
+            };
+            if causal {
+                add_edge(u, v);
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<((u64, u64, u64), usize)>> = BinaryHeap::new();
+    for (i, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            let e = &slice[i];
+            heap.push(Reverse(((e.ts_ns, e.seq, e.arrival), i)));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    while let Some(Reverse((_, u))) = heap.pop() {
+        seen[u] = true;
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                let e = &slice[v];
+                heap.push(Reverse(((e.ts_ns, e.seq, e.arrival), v)));
+            }
+        }
+    }
+    if order.len() < n {
+        let mut rest: Vec<usize> = (0..n).filter(|&i| !seen[i]).collect();
+        rest.sort_by_key(|&i| (slice[i].ts_ns, slice[i].seq, slice[i].arrival));
+        order.extend(rest);
+    }
+
+    let mut slots: Vec<Option<RawEnvelope>> = slice.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// Normalizes a raw real-VM Peer WAL trace for `cell` into `PeerWalTraceEvent`s (exact counterpart
+/// of `crates/cladefs/tests/madsim/wal_trace.rs::normalize_cell_trace`).
+pub fn normalize_cell_trace(
+    raw: &[RawPeerWalEvent],
+    cell: (u64, u64),
+) -> Result<Vec<PeerWalTraceEvent>> {
+    let mut raw_commits: BTreeSet<u64> = BTreeSet::new();
+    let mut raw_epochs: BTreeSet<u64> = BTreeSet::new();
+    let mut record_epoch = |e: u64| {
+        if e > 0 {
+            raw_epochs.insert(e);
+        }
+    };
+    for ev in raw {
+        if ev.cell != Some(cell) {
+            continue;
+        }
+        match &ev.kind {
+            RawPeerWalEventKind::LocalCommit { writer_epoch, seq, .. } => {
+                record_epoch(*writer_epoch);
+                if *seq > 0 {
+                    raw_commits.insert(*seq);
+                }
+            }
+            RawPeerWalEventKind::Take { head_epoch, head_peer, .. } => {
+                record_epoch(*head_epoch);
+                if let Some(p) = head_peer {
+                    record_epoch(p.epoch);
+                }
+            }
+            RawPeerWalEventKind::FenceAndRead { writer_epoch, promised_epoch, .. } => {
+                record_epoch(*writer_epoch);
+                record_epoch(*promised_epoch);
+            }
+            RawPeerWalEventKind::UploadToS3 { writer_epoch, .. }
+            | RawPeerWalEventKind::PeerAppend { writer_epoch, .. }
+            | RawPeerWalEventKind::FailHandoffNewAppend { writer_epoch, .. }
+            | RawPeerWalEventKind::AckViaPeer { writer_epoch, .. }
+            | RawPeerWalEventKind::AckViaS3 { writer_epoch, .. }
+            | RawPeerWalEventKind::StartDetach { writer_epoch, .. }
+            | RawPeerWalEventKind::DropReplica { writer_epoch, .. } => {
+                record_epoch(*writer_epoch);
+            }
+            RawPeerWalEventKind::FinishRecovery { writer_epoch, old_peer, head_peer, .. }
+            | RawPeerWalEventKind::FinishFailover { writer_epoch, old_peer, head_peer, .. } => {
+                record_epoch(*writer_epoch);
+                record_epoch(old_peer.epoch);
+                if let Some(p) = head_peer {
+                    record_epoch(p.epoch);
+                }
+            }
+            RawPeerWalEventKind::FinishDetach { writer_epoch, head_peer, .. } => {
+                record_epoch(*writer_epoch);
+                if let Some(p) = head_peer {
+                    record_epoch(p.epoch);
+                }
+            }
+            RawPeerWalEventKind::StartAttach { writer_epoch, target, .. }
+            | RawPeerWalEventKind::IssueAttachCas { writer_epoch, target } => {
+                record_epoch(*writer_epoch);
+                record_epoch(target.epoch);
+            }
+            RawPeerWalEventKind::LandAttachCas { writer_epoch, peer } => {
+                record_epoch(*writer_epoch);
+                record_epoch(peer.epoch);
+            }
+            RawPeerWalEventKind::StartHandoff { writer_epoch, old_peer, new_peer, .. }
+            | RawPeerWalEventKind::IssueHandoffCas { writer_epoch, old_peer, new_peer, .. }
+            | RawPeerWalEventKind::LandHandoffCas { writer_epoch, old_peer, new_peer } => {
+                record_epoch(*writer_epoch);
+                record_epoch(old_peer.epoch);
+                record_epoch(new_peer.epoch);
+            }
+            RawPeerWalEventKind::DetectBackupFailed { writer_epoch, old_peer, .. } => {
+                record_epoch(*writer_epoch);
+                record_epoch(old_peer.epoch);
+            }
+            RawPeerWalEventKind::RegisterHost { .. }
+            | RawPeerWalEventKind::StartBackupDrain { .. }
+            | RawPeerWalEventKind::CrashHost { .. }
+            | RawPeerWalEventKind::DeclarePeerLoss { .. } => {}
+        }
+    }
+
+    let seq_list: Vec<u64> = raw_commits.into_iter().collect();
+    let map_seq = |s: u64| -> u8 {
+        if s == 0 {
+            return 0;
+        }
+        match seq_list.binary_search(&s) {
+            Ok(i) => u8::try_from(i + 1).unwrap_or(u8::MAX),
+            Err(_) => u8::MAX,
+        }
+    };
+
+    let epoch_list: Vec<u64> = raw_epochs.into_iter().collect();
+    let map_epoch = |e: u64| -> u8 {
+        if e == 0 {
+            return 0;
+        }
+        match epoch_list.binary_search(&e) {
+            Ok(i) => u8::try_from(i + 1).unwrap_or(u8::MAX),
+            Err(_) => u8::MAX,
+        }
+    };
+
+    let valid_host = |raw_host: u64| -> Option<u8> {
+        let h = u8::try_from(raw_host).ok()?;
+        (1..=3).contains(&h).then_some(h)
+    };
+
+    let mut host_inc = [1u8; 3];
+    let mut inc_map: HashMap<RawWalId, (u8, u8)> = HashMap::new();
+    let mut has_writer = [false; 3];
+    let mut has_replica = [false; 3];
+    let mut out = Vec::new();
+
+    let map_peer = |peer: &RawPeerSnap,
+                    inc_map: &HashMap<RawWalId, (u8, u8)>,
+                    map_epoch: &dyn Fn(u64) -> u8|
+     -> Result<PeerRef> {
+        let &(host, inc) = inc_map.get(&peer.incarnation).ok_or_else(|| {
+            anyhow!("unknown peer incarnation {:?} ({})", peer.incarnation, peer.addr)
+        })?;
+        Ok(PeerRef { epoch: map_epoch(peer.epoch), host, inc })
+    };
+
+    for ev in raw {
+        match &ev.kind {
+            RawPeerWalEventKind::RegisterHost { incarnation } => {
+                if let Some(h) = valid_host(ev.host) {
+                    inc_map.entry(*incarnation).or_insert((h, host_inc[usize::from(h - 1)]));
+                }
+            }
+            RawPeerWalEventKind::CrashHost { crashed_host } => {
+                if let Some(h) = valid_host(*crashed_host) {
+                    let i = usize::from(h - 1);
+                    if has_writer[i] || has_replica[i] {
+                        out.push(PeerWalTraceEvent::CrashHost { host: h });
+                        has_writer[i] = false;
+                        has_replica[i] = false;
+                        host_inc[i] = host_inc[i].saturating_add(1);
+                    }
+                }
+            }
+            RawPeerWalEventKind::StartBackupDrain { backup_host, .. } => {
+                if let Some(b) = valid_host(*backup_host)
+                    && has_replica[usize::from(b - 1)]
+                {
+                    out.push(PeerWalTraceEvent::StartBackupDrain { backup_host: b });
+                }
+            }
+            RawPeerWalEventKind::DeclarePeerLoss { backup_inc } => {
+                if let Some(&(backup_host, backup_inc)) = inc_map.get(backup_inc) {
+                    out.push(PeerWalTraceEvent::DeclarePeerLoss { backup_host, backup_inc });
+                }
+            }
+            kind if ev.cell == Some(cell) => match kind {
+                RawPeerWalEventKind::Take {
+                    head_epoch,
+                    head_peer,
+                    as_orphan_drain,
+                    forced_lost,
+                } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let head_epoch = map_epoch(*head_epoch);
+                    let head_peer = head_peer
+                        .as_ref()
+                        .map(|p| map_peer(p, &inc_map, &map_epoch))
+                        .transpose()?;
+                    has_writer[usize::from(host - 1)] = true;
+                    out.push(PeerWalTraceEvent::Take {
+                        host,
+                        head_epoch,
+                        head_peer,
+                        as_orphan_drain: *as_orphan_drain,
+                        forced_lost: *forced_lost,
+                    });
+                }
+                RawPeerWalEventKind::FenceAndRead {
+                    backup_host,
+                    backup_inc,
+                    writer_epoch,
+                    promised_epoch,
+                    replica_end,
+                } => {
+                    let Some(bh) = valid_host(*backup_host) else { continue };
+                    let b_inc = match inc_map.get(backup_inc) {
+                        Some(&(reg_host, inc)) if reg_host == bh => inc,
+                        _ => u8::MAX,
+                    };
+                    out.push(PeerWalTraceEvent::FenceAndRead {
+                        backup_host: bh,
+                        backup_inc: b_inc,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        promised_epoch: map_epoch(*promised_epoch),
+                        replica_end: map_seq(*replica_end),
+                    });
+                }
+                RawPeerWalEventKind::UploadToS3 { writer_epoch, cold } => {
+                    let c = map_seq(*cold);
+                    if c == 0 {
+                        continue;
+                    }
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    out.push(PeerWalTraceEvent::UploadToS3 {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        cold: c,
+                    });
+                }
+                RawPeerWalEventKind::FinishRecovery {
+                    writer_epoch,
+                    old_peer,
+                    orphan_drain,
+                    cold,
+                    head_peer,
+                } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch)?;
+                    let head_peer = head_peer
+                        .as_ref()
+                        .map(|p| map_peer(p, &inc_map, &map_epoch))
+                        .transpose()?;
+                    has_replica[usize::from(old_peer.host - 1)] = false;
+                    if *orphan_drain {
+                        has_writer[usize::from(host - 1)] = false;
+                    }
+                    out.push(PeerWalTraceEvent::FinishRecovery {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        old_peer,
+                        orphan_drain: *orphan_drain,
+                        cold: map_seq(*cold),
+                        head_peer,
+                    });
+                }
+                RawPeerWalEventKind::StartAttach { writer_epoch, target, .. } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let target = map_peer(target, &inc_map, &map_epoch)?;
+                    has_replica[usize::from(target.host - 1)] = true;
+                    out.push(PeerWalTraceEvent::StartAttach {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        target,
+                    });
+                }
+                RawPeerWalEventKind::IssueAttachCas { writer_epoch, target } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let target = map_peer(target, &inc_map, &map_epoch)?;
+                    out.push(PeerWalTraceEvent::IssueAttachCas {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        target,
+                    });
+                }
+                RawPeerWalEventKind::LandAttachCas { writer_epoch, peer } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let peer = map_peer(peer, &inc_map, &map_epoch)?;
+                    out.push(PeerWalTraceEvent::LandAttachCas {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        peer,
+                    });
+                }
+                RawPeerWalEventKind::LocalCommit { writer_epoch, seq, mid_segment } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    out.push(PeerWalTraceEvent::LocalCommit {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        seq: map_seq(*seq),
+                        mid_segment: *mid_segment,
+                    });
+                }
+                RawPeerWalEventKind::PeerAppend {
+                    backup_host,
+                    backup_inc,
+                    writer_epoch,
+                    seq,
+                    replica_end,
+                } => {
+                    let Some(bh) = valid_host(*backup_host) else { continue };
+                    let b_inc = match inc_map.get(backup_inc) {
+                        Some(&(reg_host, inc)) if reg_host == bh => inc,
+                        _ => u8::MAX,
+                    };
+                    out.push(PeerWalTraceEvent::PeerAppend {
+                        backup_host: bh,
+                        backup_inc: b_inc,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        seq: map_seq(*seq),
+                        replica_end: map_seq(*replica_end),
+                    });
+                }
+                RawPeerWalEventKind::FailHandoffNewAppend { writer_epoch, seq, need_cold } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    out.push(PeerWalTraceEvent::FailHandoffNewAppend {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        seq: map_seq(*seq),
+                        need_cold: map_seq(*need_cold),
+                    });
+                }
+                RawPeerWalEventKind::AckViaPeer { writer_epoch, seq, max_peer_acked, acked } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    out.push(PeerWalTraceEvent::AckViaPeer {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        seq: map_seq(*seq),
+                        max_peer_acked: map_seq(*max_peer_acked),
+                        acked: map_seq(*acked),
+                    });
+                }
+                RawPeerWalEventKind::AckViaS3 { writer_epoch, seq, cold, acked } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    out.push(PeerWalTraceEvent::AckViaS3 {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        seq: map_seq(*seq),
+                        cold: map_seq(*cold),
+                        acked: map_seq(*acked),
+                    });
+                }
+                RawPeerWalEventKind::StartHandoff {
+                    writer_epoch,
+                    old_peer,
+                    new_peer,
+                    watermark,
+                    need_cold,
+                } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch)?;
+                    let new_peer = map_peer(new_peer, &inc_map, &map_epoch)?;
+                    has_replica[usize::from(new_peer.host - 1)] = true;
+                    let nc = map_seq(*need_cold);
+                    let wm = if nc != u8::MAX && need_cold.checked_add(1) == Some(*watermark) {
+                        nc.saturating_add(1)
+                    } else {
+                        u8::MAX
+                    };
+                    out.push(PeerWalTraceEvent::StartHandoff {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        old_peer,
+                        new_peer,
+                        watermark: wm,
+                        need_cold: nc,
+                    });
+                }
+                RawPeerWalEventKind::IssueHandoffCas {
+                    writer_epoch,
+                    old_peer,
+                    new_peer,
+                    cold,
+                    need_cold,
+                } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch)?;
+                    let new_peer = map_peer(new_peer, &inc_map, &map_epoch)?;
+                    out.push(PeerWalTraceEvent::IssueHandoffCas {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        old_peer,
+                        new_peer,
+                        cold: map_seq(*cold),
+                        need_cold: map_seq(*need_cold),
+                    });
+                }
+                RawPeerWalEventKind::LandHandoffCas { writer_epoch, old_peer, new_peer } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch)?;
+                    let new_peer = map_peer(new_peer, &inc_map, &map_epoch)?;
+                    has_replica[usize::from(old_peer.host - 1)] = false;
+                    out.push(PeerWalTraceEvent::LandHandoffCas {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        old_peer,
+                        new_peer,
+                    });
+                }
+                RawPeerWalEventKind::DetectBackupFailed {
+                    writer_epoch,
+                    old_peer,
+                    max_peer_acked,
+                } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch)?;
+                    out.push(PeerWalTraceEvent::DetectBackupFailed {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        old_peer,
+                        max_peer_acked: map_seq(*max_peer_acked),
+                    });
+                }
+                RawPeerWalEventKind::FinishFailover { writer_epoch, old_peer, cold, head_peer } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let old_peer = map_peer(old_peer, &inc_map, &map_epoch)?;
+                    let head_peer = head_peer
+                        .as_ref()
+                        .map(|p| map_peer(p, &inc_map, &map_epoch))
+                        .transpose()?;
+                    out.push(PeerWalTraceEvent::FinishFailover {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        old_peer,
+                        cold: map_seq(*cold),
+                        head_peer,
+                    });
+                }
+                RawPeerWalEventKind::StartDetach { writer_epoch, committed, max_peer_acked } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    out.push(PeerWalTraceEvent::StartDetach {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        committed: map_seq(*committed),
+                        max_peer_acked: map_seq(*max_peer_acked),
+                    });
+                }
+                RawPeerWalEventKind::FinishDetach { writer_epoch, cold, head_peer } => {
+                    let Some(host) = valid_host(ev.host) else { continue };
+                    let head_peer = head_peer
+                        .as_ref()
+                        .map(|p| map_peer(p, &inc_map, &map_epoch))
+                        .transpose()?;
+                    has_writer[usize::from(host - 1)] = false;
+                    out.push(PeerWalTraceEvent::FinishDetach {
+                        host,
+                        writer_epoch: map_epoch(*writer_epoch),
+                        cold: map_seq(*cold),
+                        head_peer,
+                    });
+                }
+                RawPeerWalEventKind::DropReplica {
+                    backup_host,
+                    backup_inc,
+                    writer_epoch,
+                    is_sweep,
+                } => {
+                    let Some(b) = valid_host(*backup_host) else { continue };
+                    let b_inc = match inc_map.get(backup_inc) {
+                        Some(&(reg_host, inc)) if reg_host == b => {
+                            has_replica[usize::from(b - 1)] = false;
+                            inc
+                        }
+                        _ => u8::MAX,
+                    };
+                    let epoch = map_epoch(*writer_epoch);
+                    if *is_sweep {
+                        out.push(PeerWalTraceEvent::SweepReplica {
+                            backup_host: b,
+                            backup_inc: b_inc,
+                            writer_epoch: epoch,
+                        });
+                    } else {
+                        out.push(PeerWalTraceEvent::DropReplica {
+                            backup_host: b,
+                            backup_inc: b_inc,
+                            writer_epoch: epoch,
+                        });
+                    }
+                }
+                RawPeerWalEventKind::RegisterHost { .. }
+                | RawPeerWalEventKind::CrashHost { .. }
+                | RawPeerWalEventKind::StartBackupDrain { .. }
+                | RawPeerWalEventKind::DeclarePeerLoss { .. } => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+pub enum PreserveOnTakeVerdict {
+    IntactValid(TraceReport<State, Action>),
+    /// The intact `PeerWalModel` rejected the missing `head_peer` on `Take`, AND the mutated
+    /// `PeerWalModel` (`preserve_peer_on_take = false`) confirmed `InvariantViolated("AckedNeverLost")`.
+    BrokenPreserveOnTake {
+        intact_err: String,
+        defect_err: String,
+    },
+    /// Any other unexpected trace mismatch.
+    OtherMismatch(String),
+}
+
+pub fn check_preserve_on_take_trace(trace: &[PeerWalTraceEvent]) -> PreserveOnTakeVerdict {
+    match validate_peer_wal_trace(ModelRules::ALL, trace) {
+        Ok(report) => PreserveOnTakeVerdict::IntactValid(report),
+        Err(intact_err) => {
+            let missing_head_peer = intact_err.failures.iter().any(|f| {
+                matches!(f, AttemptFailure::PostStateMismatch { reason, .. } if reason.contains("head_peer"))
+            });
+            if !missing_head_peer {
+                return PreserveOnTakeVerdict::OtherMismatch(format!("{intact_err}"));
+            }
+            let mutated_rules = ModelRules { preserve_peer_on_take: false, ..ModelRules::ALL };
+            match validate_peer_wal_trace(mutated_rules, trace) {
+                Err(defect_err)
+                    if defect_err.failures.iter().any(|f| {
+                        matches!(
+                            f,
+                            AttemptFailure::InvariantViolated { property: "AckedNeverLost", .. }
+                        )
+                    }) =>
+                {
+                    PreserveOnTakeVerdict::BrokenPreserveOnTake {
+                        intact_err: format!("{intact_err}"),
+                        defect_err: format!("{defect_err}"),
+                    }
+                }
+                Err(other_err) => PreserveOnTakeVerdict::OtherMismatch(format!(
+                    "intact rejected head_peer ({intact_err}), but mutated model did not flag AckedNeverLost ({other_err})"
+                )),
+                Ok(_) => PreserveOnTakeVerdict::OtherMismatch(format!(
+                    "intact rejected head_peer ({intact_err}), but mutated model unexpectedly passed"
+                )),
+            }
+        }
+    }
+}
+
+pub fn validate_intact_trace(
+    trace: &[PeerWalTraceEvent],
+) -> std::result::Result<TraceReport<State, Action>, TraceMismatch<State, Action>> {
+    validate_peer_wal_trace(ModelRules::ALL, trace)
+}
+
+pub fn record_trace_coverage(cov: &mut TraceCoverage, report: &TraceReport<State, Action>) {
+    cov.record(report, &PeerWalTraceAdapter);
+}
+
+pub fn summarize_trace_coverage(cov: &TraceCoverage) -> (usize, usize, Vec<&'static str>) {
+    cov.against(PEER_WAL_CORE_ACTIONS)
+}

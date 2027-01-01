@@ -818,6 +818,10 @@ pub fn rules() -> Rules {
                 log::warn!("FALSIM MUTANT: disabled protocol rule wal_follows");
                 Rules { wal_follows: false, ..Rules::ALL }
             }
+            "wal_preserve_on_take" => {
+                log::warn!("FALSIM MUTANT: disabled protocol rule wal_preserve_on_take");
+                Rules { wal_preserve_on_take: false, ..Rules::ALL }
+            }
             other => panic!("unknown CLADEFS_FALSIM_DISABLE_RULE={other:?}"),
         }
     });

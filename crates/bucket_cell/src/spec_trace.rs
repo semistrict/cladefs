@@ -13,6 +13,7 @@
 //! zero runtime cost.
 
 use crate::layout::{CellId, WalId, WalPeer};
+use serde::{Deserialize, Serialize};
 
 /// Emits a [`PeerWalEvent`] when a [`PeerWalRecorder`] is active in a `testing` build;
 /// `emit_peer_wal` is an `#[inline(always)]` no-op in production builds.
@@ -35,7 +36,7 @@ macro_rules! trace_peer_wal {
 }
 
 /// Snapshot of a `WalPeer` captured from real implementation state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerSnap {
     pub epoch: u64,
     pub incarnation: WalId,
@@ -48,19 +49,29 @@ impl From<&WalPeer> for PeerSnap {
     }
 }
 
+/// Wire envelope sent by Linux `--config=falsim*` daemons when `CLADEFS_PEER_WAL_TRACE_ADDR` is
+/// configured so the driver VM can order and validate real multi-host Peer WAL traces.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PeerWalTraceEnvelope {
+    pub ts_ns: u64,
+    pub seq: u64,
+    pub event: PeerWalEvent,
+}
+
 /// One recorded Peer WAL implementation event with real post-state fields.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerWalEvent {
     /// Cell this event pertains to (`None` for host-wide events like drain, crash, or loss
     /// declaration).
     pub cell: Option<CellId>,
-    /// Numeric host identity (under `madsim`, `node_local::current_node_id()`).
+    /// Numeric host identity (under `madsim`, `node_local::current_node_id()`; under Falsim,
+    /// `CLADEFS_FALSIM_HOST_ID`).
     pub host: u64,
     pub kind: PeerWalEventKind,
 }
 
 /// Real Peer WAL protocol transitions captured directly from production code paths.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PeerWalEventKind {
     /// A `PeerWalStore` booted on `host` with process-scoped `incarnation`.
     RegisterHost { incarnation: WalId },
@@ -145,7 +156,19 @@ pub enum PeerWalEventKind {
 /// Returns the numeric host identity for the current execution context.
 #[inline(always)]
 pub fn current_host_id() -> u64 {
-    #[cfg(feature = "full")]
+    #[cfg(all(
+        feature = "full",
+        falsim_cov,
+        target_os = "linux",
+        not(any(test, feature = "testing"))
+    ))]
+    {
+        falsim::host_id()
+    }
+    #[cfg(all(
+        feature = "full",
+        not(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))
+    ))]
     {
         node_local::current_node_id()
     }
@@ -156,9 +179,119 @@ pub fn current_host_id() -> u64 {
 }
 
 /// No-op in production and `keyless-gc` builds so LLVM eliminates event closures completely.
-#[cfg(not(all(feature = "full", any(test, feature = "testing"))))]
+#[cfg(not(any(
+    all(feature = "full", any(test, feature = "testing")),
+    all(feature = "full", falsim_cov, target_os = "linux")
+)))]
 #[inline(always)]
 pub fn emit_peer_wal(_make: impl FnOnce() -> PeerWalEvent) {}
+
+/// Linux `--config=falsim*` Peer WAL trace streaming sink.
+///
+/// Inactive (zero allocations/syscalls) unless `CLADEFS_PEER_WAL_TRACE_ADDR` is explicitly set in
+/// the guest daemon environment. Never compiled into production builds.
+#[cfg(all(feature = "full", falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+mod falsim {
+    use super::{PeerWalEvent, PeerWalTraceEnvelope};
+    use std::collections::VecDeque;
+    use std::io::Write as _;
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const MAX_PENDING_LINES: usize = 4096;
+
+    // Per-process Falsim host ID configured by the cluster spec (`1`, `2`, `3`, ...).
+    static HOST_ID: LazyLock<u64> = LazyLock::new(|| {
+        std::env::var("CLADEFS_FALSIM_HOST_ID")
+            .ok() // Absent when trace streaming is unused; default to 0.
+            .and_then(|raw| raw.trim().parse::<u64>().ok()) // Non-numeric defaults to 0.
+            .unwrap_or(0)
+    });
+
+    // Per-process Falsim driver trace collector address (`None` when tracing is disabled).
+    static TRACE_ADDR: LazyLock<Option<SocketAddr>> = LazyLock::new(|| {
+        std::env::var("CLADEFS_PEER_WAL_TRACE_ADDR")
+            .ok() // Absent in all non-trace Falsim runs.
+            .and_then(|raw| raw.trim().parse::<SocketAddr>().ok()) // Invalid address disables tracing.
+    });
+
+    // Per-process monotonic sequence number breaking ties within the same virtual nanosecond.
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TraceSink {
+        stream: Option<TcpStream>,
+        pending: VecDeque<Vec<u8>>,
+    }
+
+    // Per-process TCP sink and bounded boot-time queue for Falsim Peer WAL trace events.
+    static SINK: LazyLock<Mutex<TraceSink>> =
+        LazyLock::new(|| Mutex::new(TraceSink { stream: None, pending: VecDeque::new() }));
+
+    pub fn host_id() -> u64 {
+        *HOST_ID
+    }
+
+    fn flush_sink(addr: SocketAddr, sink: &mut TraceSink) {
+        if sink.pending.is_empty() {
+            return;
+        }
+        if sink.stream.is_none() {
+            let timeout = Duration::from_millis(100);
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) {
+                // Best-effort low-latency TCP options on trace socket.
+                let _ = stream.set_nodelay(true);
+                // Best-effort bounded write timeout so trace I/O never stalls daemon tasks.
+                let _ = stream.set_write_timeout(Some(timeout));
+                sink.stream = Some(stream);
+            } else {
+                return;
+            }
+        }
+        while let Some(front) = sink.pending.front() {
+            let Some(stream) = sink.stream.as_mut() else {
+                break;
+            };
+            if stream.write_all(front).is_err() {
+                sink.stream = None;
+                break;
+            }
+            sink.pending.pop_front();
+        }
+    }
+
+    pub fn emit_peer_wal(make: impl FnOnce() -> PeerWalEvent) {
+        let Some(addr) = *TRACE_ADDR else {
+            return;
+        };
+        // Falsim guest virtual clock shared across VMs for cross-host causal trace ordering.
+        let ts_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let envelope = PeerWalTraceEnvelope { ts_ns, seq, event: make() };
+        let Ok(mut line) = serde_json::to_vec(&envelope) else {
+            return;
+        };
+        line.push(b'\n');
+        let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sink.pending.len() >= MAX_PENDING_LINES {
+            sink.pending.pop_front();
+        }
+        sink.pending.push_back(line);
+        flush_sink(addr, &mut sink);
+    }
+}
+
+#[cfg(all(
+    feature = "full",
+    falsim_cov,
+    target_os = "linux",
+    not(any(test, feature = "testing"))
+))]
+pub use falsim::emit_peer_wal;
 
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 mod active {
