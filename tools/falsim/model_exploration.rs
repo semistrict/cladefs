@@ -1560,6 +1560,13 @@ impl VmExecutor {
     }
 
     fn dispatch_op(&mut self, op: Op, target_cell: Option<usize>) -> Result<Outcome> {
+        // Never dispatch any cell-targeted operation while a handover on that cell is unsettled;
+        // `heal_and_verify_all` settles `pending_handovers` definitively via `abort` first.
+        if let Some(idx) = target_cell
+            && self.model.cells[idx].is_moving()
+        {
+            return Ok(Outcome::Skipped);
+        }
         match op {
             Op::CreateCell {
                 host,
