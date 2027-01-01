@@ -665,10 +665,13 @@ async fn persistent_beside(
         None => return Ok(false),
     };
     let bucket = named.as_deref().unwrap_or(bucket);
-    let head = bucket_cell::head::get(bucket, cell).await.map_err(|err| {
-        log::warn!("cladefsd: the head of {cell}, whose copy is dropped: {err:#}");
-        cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
-    })?;
+    let head = cladefs_core::caller::until_gone(bucket_cell::head::get(bucket, cell))
+        .await
+        .ok_or(Errno::ECONNABORTED)?
+        .map_err(|err| {
+            log::warn!("cladefsd: the head of {cell}, whose copy is dropped: {err:#}");
+            cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
+        })?;
     Ok(head.is_some_and(|head| !head.deleted() && head.ephemeral_owner.is_none()))
 }
 

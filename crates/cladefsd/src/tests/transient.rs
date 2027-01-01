@@ -1480,7 +1480,9 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
 /// copy once the bucket recovers.
 #[test]
 fn abandoned_drop_cell_on_stalled_bucket_cancels_and_preserves_cell() {
-    use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest, SyncCellRequest};
+    use crate::control::proto::{
+        CellKind, CreateCellRequest, DropCellRequest, StatCellRequest, SyncCellRequest,
+    };
     use crate::disks::CopyState;
     let bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
@@ -1526,8 +1528,8 @@ fn abandoned_drop_cell_on_stalled_bucket_cancels_and_preserves_cell() {
             "round {round}: DropCell must reach the stalled copies::settle head GET"
         );
         call.abort();
-        // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
-        let _ = runtime.block_on(call);
+        let join_err = runtime.block_on(call).expect_err("aborted client RPC must not succeed");
+        assert!(join_err.is_cancelled(), "round {round}: client RPC must end cancelled");
         eventually(Duration::from_secs(5), Poll::Sleep(20), || daemon.calls_work.count() == 0);
         assert_eq!(
             daemon.calls_work.count(),
@@ -1536,13 +1538,19 @@ fn abandoned_drop_cell_on_stalled_bucket_cancels_and_preserves_cell() {
         );
     }
 
-    // Restore `CopyState::Cell` and unstall the bucket: no abandoned `DropCell` may remain running
-    // to delete the live copy after recovery.
+    // Restore `CopyState::Cell` and unstall the bucket: `calls_work == 0` already ensures every
+    // abandoned `DropCell` exited, and `StatCell` + `SyncCell` verify the live cell and its
+    // metadata remained intact before a fresh `DropCell` and `drain_daemon`.
     pool.set(cell_id, &cell_path, CopyState::Cell);
     bucket.proxy.set_mode(Mode::Serve);
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(cell_path.exists(), "abandoned DropCell must not wake up and delete the live cell");
-    // A fresh DropCell now succeeds cleanly against the preserved cell, and drain does not wedge.
+    let stat = runtime
+        .block_on(client.stat_cell(StatCellRequest { tenant: created.tenant, cell: created.cell }))
+        .expect("preserved cell must still stat cleanly after abandoned DropCell")
+        .into_inner();
+    assert_eq!(stat.capacity, 4 << 20);
+    runtime
+        .block_on(client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }))
+        .expect("preserved cell must still sync cleanly after abandoned DropCell");
     runtime
         .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
         .unwrap();

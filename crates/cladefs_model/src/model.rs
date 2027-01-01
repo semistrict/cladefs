@@ -531,9 +531,7 @@ impl<Incarnation> CellModel<Incarnation> {
         self.next_seq = self.next_seq.max(extent.sequence + 1);
         self.uncommitted = false;
         self.committed(extent);
-        if commit == SimCommit::Ordered
-            && (self.wal_may_be_dropped() || (!self.is_wal() && self.copy_may_be_dropped()))
-        {
+        if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
             self.unsure.insert(extent, spec);
             return;
         }
@@ -565,9 +563,7 @@ impl<Incarnation> CellModel<Incarnation> {
     /// extent in `durable`, for losing the free brings the uploaded extent back.
     pub fn free_acknowledged(&mut self, extent: ExtentId, commit: SimCommit) {
         self.uncommitted = false;
-        if commit == SimCommit::Ordered
-            && (self.wal_may_be_dropped() || (!self.is_wal() && self.copy_may_be_dropped()))
-        {
+        if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
             self.free_interrupted(extent);
             return;
         }
@@ -613,7 +609,7 @@ impl<Incarnation> CellModel<Incarnation> {
     /// may hold a commit of it.
     /// Whether any reads otherwise than when it was settled last: a log left went on.
     pub fn settle(&mut self, present: Vec<(ExtentId, BlockSpec)>, absent: Vec<ExtentId>) -> bool {
-        if self.wal_may_be_dropped() || self.copy_may_be_dropped() || self.uncommitted {
+        if self.wal_may_be_dropped() || self.uncommitted {
             return false;
         }
         let mut turned = false;
@@ -751,11 +747,20 @@ impl<Incarnation> CellModel<Incarnation> {
 
     /// A `DropCell` asked of `host` gave no answer: it names no plan or token, so it may still
     /// remove a copy of this cell on `host` (even one taken or handed over there later) until
-    /// `host`'s daemon ends (`docs/operating.md`).
+    /// `host`'s daemon ends (`docs/operating.md`). While a guest holds the cell open on `host`,
+    /// `hold_for_removal` excludes `DropCell` until [`Self::guest_released`].
     pub fn drop_unanswered(&mut self, host: u8) {
         self.late_drops.insert(host);
         self.copy_in_doubt(host);
-        if host == self.owner {
+        if host == self.owner && !self.guest_open {
+            self.maybe_dropped();
+        }
+    }
+
+    /// The last guest holding this cell on `host` released it: if an unanswered `DropCell` is still
+    /// in flight on `host`, it can now acquire `hold_for_removal` and drop the local copy.
+    pub fn guest_released(&mut self, host: u8) {
+        if host == self.owner && self.copy_may_be_dropped() {
             self.maybe_dropped();
         }
     }
@@ -895,6 +900,9 @@ impl<Incarnation> CellModel<Incarnation> {
         self.taken(host, token, false);
         (self.moving, self.crash) = (None, None);
         self.crashed_since(since);
+        if self.copy_may_be_dropped() {
+            self.maybe_dropped();
+        }
     }
 
     /// Its owner, which has it since a moment ago, crashed as `since` says, if it did.

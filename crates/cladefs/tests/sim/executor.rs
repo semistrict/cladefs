@@ -600,7 +600,9 @@ impl ExecCtx {
         let (in_trouble, is_out) = (self.disk_in_trouble(host), self.disk_is_out(host));
         let Some(c) = self.model.cells.iter_mut().find(|c| c.cell == cell_id) else { return };
         c.closing_refused = in_trouble;
-        if is_out && !c.ordered_pending.is_empty() {
+        let closed_with_disk_out = is_out && !c.ordered_pending.is_empty();
+        c.guest_released(host);
+        if closed_with_disk_out {
             self.observer().milestone("closed_with_its_disk_out");
         }
     }
@@ -2257,16 +2259,16 @@ impl ExecCtx {
                 .await;
             match run_res {
                 Ok((g, Ok(()))) => {
-                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     let c = &mut self.model.cells[idx];
                     c.free_acknowledged(ext, commit);
                     c.commit_acknowledged(commit);
+                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     Outcome::Committed { uploaded: commit == SimCommit::Uploaded, wal: is_wal }
                 }
                 Ok((g, Err((at_commit, errno)))) => {
-                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     self.model.cells[idx].free_interrupted(ext);
                     self.model.cells[idx].uncommitted = true;
+                    self.leave_open_if(had_open, cell_id, owner, g).await;
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
                 // Its host died, the free told or not.
