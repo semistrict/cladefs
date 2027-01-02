@@ -191,7 +191,7 @@ struct Turns {
     of: BTreeMap<PathBuf, Turn>,
     due: BTreeSet<(Instant, PathBuf)>,
     /// Cells whose `open_to_upload` failed permanently with `WalRestarted` (backup peer restarted
-    /// with a new incarnation) during the final drain pass (`Ending::NoneComes`): waiting cannot
+    /// with a new incarnation) or `WalGone` (it has no replica of the cell any more) during the final drain pass (`Ending::NoneComes`): waiting cannot
     /// recover them, so drain stops retrying them rather than wedging until the shutdown deadline.
     /// Transient `WalHeld` (`Unavailable` / `Draining`) and `WalUnreadable` (e.g. peer disk `Io`)
     /// refusals continue retrying normally.
@@ -305,8 +305,8 @@ impl Turns {
         self.set(path, Turn { left, at, retry: retry * 2 });
     }
 
-    /// Stops retrying `path` during the final drain pass because its Peer WAL backup restarted
-    /// with a new incarnation (`WalRestarted`).
+    /// Stops retrying `path` during the final drain pass because what its Peer WAL backup held
+    /// is gone for good (`WalRestarted`, `WalGone`).
     fn give_up_wal(&mut self, path: PathBuf) {
         self.forget(&path);
         self.wal_blocked.insert(path);
@@ -370,19 +370,19 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
                     Err(CellError {
                         errno: Errno::EIO,
                         reason: Some(err.to_string()),
-                        wal_restarted: false,
+                        wal_lost: false,
                     })
                 });
                 let ending_now = *told.ending.borrow_and_update();
-                let wal_blocked = matches!(&ended, Err(CellError { wal_restarted: true, .. }))
+                let wal_blocked = matches!(&ended, Err(CellError { wal_lost: true, .. }))
                     && ending_now == Ending::NoneComes;
                 if let Err(why) = ended {
                     if wal_blocked {
                         bucket_cell::buggify::probe("unattended_drain_wal_restarted");
                         log::error!(
-                            "cladefsd: drain giving up on cell {cell} at {}: backup peer \
-                             restarted with a new incarnation ({why}); recover via \
-                             declare-wal-lost or --force-drop-wal",
+                            "cladefsd: drain giving up on cell {cell} at {}: what its \
+                             backup peer held is gone, as docs/operating.md says under \
+                             \"Permanent double-node loss\": {why}",
                             path.display()
                         );
                     } else {

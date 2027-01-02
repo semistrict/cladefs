@@ -145,6 +145,7 @@ impl Takeover<'_> {
             log::warn!("cladefs: reading cell {cell} off its backup peer {}: {err}", peer.addr);
             Failure::from(err.refusing_take(cell, peer))
         };
+        fail::fail_point!("peer_wal::fence");
         let mut records = client.fence_and_read(cell, epoch, peer).await.map_err(refused)?;
         while let Some(record) = records.next().await {
             let record = record.map_err(refused)?;

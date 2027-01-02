@@ -97,6 +97,10 @@ When backup `B1` receives `SIGTERM`:
      Such a commit waits for S3.
    - Once the CAS succeeds, `W` stops sending to `B1` and sends `Drop` (`drop_after_cas`).
    - `W` may give a handoff up only before the CAS is issued (`abort_only_before_cas`): after, which peer the head names is not known until the CAS answers.
+     A CAS that fails, as another host took the cell, may have landed before that, and its answer been lost: `W` then closes its stream to `B2` without a `Drop`, and `B2` deletes the replica itself if the head doesn't name it (section 6).
+     The same goes for the CAS that names a first peer, and for one whose caller gave up on it: until a later CAS of `W` is answered, a new stream to that peer, which goes on from the same replica, is closed without a `Drop` too.
+     Once `W` knows that another host took the cell, it ends its streams to both, so that each sees to its own replica.
+     Not while its CAS may still land: a peer whose stream ended deletes what the head doesn't name yet.
    - With no `B2` to be had, `W` stops sending to `B1`, waits for S3 to have every commit, clears `wal_peer`, and drops `B1`.
      Its stream to `B1` stays open meanwhile: closed, `B1` would take the cell for an orphan (section 6) and fence `W`.
 3. Beside all this, `B1` closes and uploads the cells it is itself the writer of.
@@ -120,7 +124,7 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
 ### 5. Uncontrolled Writer Loss (S3-Assisted Recovery)
 
 1. Replacement host `T` reads `<C>head` and, if `wal_peer = Some((E, B1, I1))`, **verifies `B1` (`PeerWalCheck`, `inc == I1`) before bumping `<C>head.epoch`** (`check_peer_before_take`).
-   If `B1` is unreachable or has a different incarnation (and is not declared lost), `T` refuses the take without touching `<C>head`—preventing a spurious takeover from fencing a live writer `W` that still holds the only surviving copy of commits after a backup crash.
+   If `B1` is unreachable, has a different incarnation (and is not declared lost), or has no replica of the cell, `T` refuses the take without touching `<C>head`—preventing a spurious takeover from fencing a live writer `W` that still holds the only surviving copy of commits after a backup crash.
 2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving** `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
 3. `T` calls `PeerWalFenceAndRead(cell, new_epoch = E+1, expected_incarnation = I1)` on `B1`.
 4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds, reading each as `T` takes it.
@@ -146,6 +150,9 @@ A target that restarted hears of it again when the hand-over is asked for again,
 A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
 
 A take whose `B1` restarted with a fresh incarnation is refused with `WalRestarted`, as waiting for `B1` to come back can never recover the wiped NVMe replica.
+So is one whose `B1` has run on and has no replica of the cell, with `WalGone` (`named_replica_is_there`): the head names `B1` from before the first commit `B1` acknowledges until S3 has them all, so a replica that is missing went by a fault, and may have held commits S3 lacks.
+A `B1` of a build before this check answers as one that holds nothing, so the refusal counts only once every host is upgraded.
+`T` reads the head again first: a `T` that was late finds that it no longer names that replica, and nothing was lost.
 Any other refusal from `B1` (such as a local disk read error) is reported as `WalUnreadable`, and unattended drain keeps retrying transient errors.
 
 ### 6. Orphan Self-Drain on `B1`

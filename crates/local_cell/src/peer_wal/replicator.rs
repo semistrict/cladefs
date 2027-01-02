@@ -305,6 +305,9 @@ struct Shared {
     /// Synchronized under `self.state` with `closing` so `stop_background` deterministically knows
     /// whether a cut-short abort interrupted an in-flight HTTP PUT (review #2118 #8483).
     in_flight_head_writes: usize,
+    /// The peers a write was to have the head name, and whose answer never came: its caller gave up
+    /// on it, or it failed. The head may name one until a later write of it is answered.
+    maybe_named: Vec<WalPeer>,
     /// Handles for background transition/watcher tasks (`run_failover`, `handle_drain_requested`,
     /// drain watcher) aborted when the cell closes or its uploader stops so a closed cell can
     /// never mutate `<C>head` afterwards (board 20833).
@@ -364,6 +367,50 @@ impl Watermark {
     }
 }
 
+/// The BUGGIFY site at which a write naming a peer was made, and its writer has yet to hear of it.
+const NAMED_UNHEARD: &str = "peer_wal.named_unheard";
+
+/// A `<C>head` write admitted, counted in [`Shared::in_flight_head_writes`] until it is answered.
+/// Dropped before, whether it lands isn't known: the host is told, so that a later hand-over's offer
+/// fences the abandoned HTTP PUT (review #2118 #8483).
+struct HeadWrite<'a> {
+    replicator: &'a PeerWalReplicator,
+    answered: bool,
+}
+
+/// What came of asking `<C>head` to name a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    /// A conditional write named it, after which none asked for before can land.
+    Written,
+    /// It was named already, as the writer's last reading of the head says: one asked for before, of
+    /// another peer, may land still.
+    Already,
+    /// The head names another.
+    Other,
+}
+
+impl HeadWrite<'_> {
+    async fn run<T>(mut self, write: impl Future<Output = T>) -> T {
+        let answer = write.await;
+        self.answered = true;
+        answer
+    }
+}
+
+impl Drop for HeadWrite<'_> {
+    fn drop(&mut self) {
+        {
+            let state = &self.replicator.state;
+            let mut g = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.in_flight_head_writes = g.in_flight_head_writes.saturating_sub(1);
+        }
+        if !self.answered {
+            self.replicator.note_uncertain_head_write();
+        }
+    }
+}
+
 /// Writer-side Peer WAL replicator owned by an open `Fsync::Wal` cell.
 pub struct PeerWalReplicator {
     cell: CellId,
@@ -414,6 +461,7 @@ impl PeerWalReplicator {
                 segments_in_bucket: None,
                 closing: false,
                 in_flight_head_writes: 0,
+                maybe_named: Vec::new(),
                 bg_tasks: Vec::new(),
             }),
             transition_lock: tokio::sync::Mutex::new(()),
@@ -434,48 +482,129 @@ impl PeerWalReplicator {
         }
     }
 
-    /// Runs a `<C>head` write while tracking `in_flight_head_writes` under `self.state`.
-    /// When `allow_when_closing` is `false`, refuses to start if `closing` is already set.
-    /// If the future is dropped/aborted mid-flight, invokes `on_uncertain_head_write` so a
-    /// subsequent handover offer fences the abandoned HTTP PUT (review #2118 #8483).
-    async fn guarded_head_write<F>(
-        &self,
-        allow_when_closing: bool,
-        write: F,
-    ) -> Option<Result<bool, bucket_cell::Error>>
+    /// Counts a `<C>head` write about to be made, of whose admission `g` is the lock: none once
+    /// closing.
+    fn admit_head_write<'a>(&'a self, g: &mut Shared) -> Option<HeadWrite<'a>> {
+        if g.closing {
+            return None;
+        }
+        Some(self.count_head_write(g))
+    }
+
+    fn count_head_write<'a>(&'a self, g: &mut Shared) -> HeadWrite<'a> {
+        g.in_flight_head_writes = g.in_flight_head_writes.saturating_add(1);
+        HeadWrite { replicator: self, answered: false }
+    }
+
+    /// Runs `write`, which takes `wal_peer` off `<C>head`, unless the replicator closes: none then,
+    /// the write not made.
+    async fn clear_on_head<F>(&self, write: F) -> Option<Result<bool, bucket_cell::Error>>
     where
         F: Future<Output = Result<bool, bucket_cell::Error>>,
     {
-        {
+        let admitted = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !allow_when_closing && g.closing {
-                return None;
+            self.admit_head_write(&mut g)?
+        };
+        Some(self.cleared(admitted.run(write).await))
+    }
+
+    /// The `answer` to a write that takes `wal_peer` off the head, which then names none.
+    fn cleared(
+        &self,
+        answer: Result<bool, bucket_cell::Error>,
+    ) -> Result<bool, bucket_cell::Error> {
+        // Else nothing was written, and a write asked for before may land still.
+        if matches!(answer, Ok(true)) {
+            self.lock_state().maybe_named.clear();
+        }
+        answer
+    }
+
+    /// Gives up `stream`, whose peer no write was to name since it opened. Its replica goes with it,
+    /// unless the head names it, as far as this writer knows, or an earlier stream's write to the
+    /// same peer may have: the peer went on from the replica of that one, as it does for a writer's
+    /// epoch.
+    async fn give_up(&self, stream: &TrackedStream) {
+        let peer = stream.peer();
+        let known = self.head.current_wal_peer();
+        let maybe_named = (self.lock_state().maybe_named.iter().chain(&known))
+            .any(|named| named.names(peer.epoch, peer.incarnation));
+        stream.close(!maybe_named).await;
+    }
+
+    /// Lets go of every stream, each peer's replica left to it, if `why` says that another took the
+    /// cell, which this writer can do nothing for any more: a peer that hears nothing of that takes
+    /// the writer for one that will, and never ends its own drain. And it attaches none from then on:
+    /// the peer it left may be the one the taker reads, and would go on from the same replica.
+    ///
+    /// Not for another reason. A write of this writer's that names a peer may land still, as none
+    /// can once another wrote the head, and that peer, its stream ended, would sweep the replica as
+    /// one the head doesn't name.
+    fn leave_if_taken(&self, why: &bucket_cell::Error) {
+        if !matches!(why, bucket_cell::Error::Fenced | bucket_cell::Error::Deleted) {
+            return;
+        }
+        let left = {
+            let mut g = self.lock_state();
+            g.closing = true;
+            std::mem::replace(&mut g.ctrl, Ctrl::Detached)
+        };
+        // The streams' end is what the peers hear.
+        drop(left);
+        // A record may wait for room on one.
+        self.state_changed.notify_waiters();
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `write`, `admitted`, which has `<C>head` name `stream`'s peer, and lets go of `stream`
+    /// unless the head names it: whether it does, or why that isn't known.
+    ///
+    /// The one place that decides what becomes of a peer whose naming was asked for. Its replica is
+    /// dropped only if the head is known not to name it (rule `abort_only_before_cas`): a write that
+    /// failed may have landed, its answer lost before another host took the cell, and that host then
+    /// reads this replica, which may hold commits answered for. Kept for nothing, the peer finds it
+    /// an orphan, and sweeps it.
+    async fn name_on_head<F>(
+        &self,
+        admitted: HeadWrite<'_>,
+        stream: &TrackedStream,
+        write: F,
+    ) -> Result<bool, bucket_cell::Error>
+    where
+        F: Future<Output = Result<Named, bucket_cell::Error>>,
+    {
+        // Until it is answered, which a caller that gives up on this never hears.
+        {
+            let maybe_named = &mut self.lock_state().maybe_named;
+            if !maybe_named.contains(stream.peer()) {
+                maybe_named.push(stream.peer().clone());
             }
-            g.in_flight_head_writes = g.in_flight_head_writes.saturating_add(1);
         }
-        struct HeadWriteGuard<'a> {
-            replicator: &'a PeerWalReplicator,
-            armed: bool,
-        }
-        impl Drop for HeadWriteGuard<'_> {
-            fn drop(&mut self) {
-                {
-                    let mut g = self
-                        .replicator
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    g.in_flight_head_writes = g.in_flight_head_writes.saturating_sub(1);
+        let named = admitted
+            .run(async {
+                let named = write.await;
+                // The answer comes late, commits going on.
+                if bucket_cell::buggify!(0.25, NAMED_UNHEARD) {
+                    bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
                 }
-                if self.armed {
-                    self.replicator.note_uncertain_head_write();
-                }
+                named
+            })
+            .await;
+        match &named {
+            Ok(Named::Written) => self.lock_state().maybe_named.clear(),
+            Ok(Named::Already) => {}
+            Ok(Named::Other) => stream.close(true).await,
+            // Returned below.
+            Err(_) => {
+                bucket_cell::buggify::probe("peer_wal.kept_as_maybe_named");
+                stream.close(false).await;
             }
         }
-        let mut guard = HeadWriteGuard { replicator: self, armed: true };
-        let res = write.await;
-        guard.armed = false;
-        Some(res)
+        Ok(named? != Named::Other)
     }
 
     /// Sleeps for `bucket_cell::buggify::hold(dur)` unless `closing` becomes true first.
@@ -573,6 +702,9 @@ impl PeerWalReplicator {
     /// never mutate `<C>head` after close.
     pub fn uploads_ended(&self, why: Failure) {
         self.stop_background();
+        if let Failure::Bucket(why) = &why {
+            self.leave_if_taken(why);
+        }
         self.cold.end(why);
     }
 
@@ -689,28 +821,35 @@ impl PeerWalReplicator {
             if bucket_cell::buggify!(0.25)
                 && !self.hold_or_closing(std::time::Duration::from_millis(500)).await
             {
-                stream.close(true).await;
+                self.give_up(&stream).await;
                 return Ok(false);
             }
-            bucket_cell::trace_peer_wal!(
-                Some(self.cell),
-                bucket_cell::spec_trace::PeerWalEventKind::IssueAttachCas {
-                    writer_epoch: self.writer_epoch,
-                    target: (&peer).into(),
+            let admitted = {
+                let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let admitted = self.admit_head_write(&mut g);
+                if admitted.is_some() {
+                    bucket_cell::trace_peer_wal!(
+                        Some(self.cell),
+                        bucket_cell::spec_trace::PeerWalEventKind::IssueAttachCas {
+                            writer_epoch: self.writer_epoch,
+                            target: (&peer).into(),
+                        }
+                    );
                 }
-            );
+                admitted
+            };
+            let Some(admitted) = admitted else {
+                self.give_up(&stream).await;
+                return Ok(false);
+            };
             // Rule `cas_before_ack`: publish `wal_peer` in `<C>head` BEFORE using `stream` to ACK.
-            match self.guarded_head_write(false, self.head.set_wal_peer(Some(peer))).await {
-                None => {
-                    stream.close(true).await;
-                    return Ok(false);
-                }
-                Some(Err(err)) => {
-                    stream.close(true).await;
-                    return Err(err);
-                }
-                Some(Ok(_)) => {}
-            }
+            // Written or not, the head then names the peer: false says that it did already.
+            let named = self.head.set_wal_peer(Some(peer));
+            let named = async {
+                let written = named.await?;
+                Ok(if written { Named::Written } else { Named::Already })
+            };
+            self.name_on_head(admitted, &stream, named).await?;
             let closing = {
                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.closing {
@@ -1264,10 +1403,12 @@ impl PeerWalReplicator {
             if !self.wait_cold_or_closing(target).await {
                 return;
             }
-            if let Some(Ok(swapped)) = self
-                .guarded_head_write(false, self.head.swap_wal_peer(Some(draining_peer), None))
-                .await
-            {
+            let cleared =
+                self.clear_on_head(self.head.swap_wal_peer(Some(draining_peer), None)).await;
+            if let Some(Err(why)) = &cleared {
+                self.leave_if_taken(why);
+            }
+            if let Some(Ok(swapped)) = cleared {
                 {
                     let mut g =
                         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1332,24 +1473,26 @@ impl PeerWalReplicator {
             }
         };
         let Some((_watermark, _need_cold)) = entered else {
-            new_stream.close(true).await;
+            self.give_up(&new_stream).await;
             return;
         };
 
         // Rule `handoff_waits_cold_watermark`: urge background S3 upload of `<= need_cold` while
         // commits keep flying at peer-RTT speed! Loop because mid-segment continuations routed to
         // `old` only (review #1552 #6510) may advance `need_cold` before `cas_issued` becomes true.
-        // Check `self.cold.current() >= *need_cold` and set `*cas_issued = true` atomically under
-        // `self.state` (rule `abort_only_before_cas`).
-        loop {
-            enum WaitStep {
-                Ready,
+        // Check `self.cold.current() >= *need_cold`, set `*cas_issued = true` and admit the CAS
+        // atomically under `self.state`, and make it with nothing waited for between: a hand-off is
+        // given up before that, or not at all (rule `abort_only_before_cas`).
+        let admitted = loop {
+            enum WaitStep<'a> {
+                Ready(HeadWrite<'a>),
                 Wait(u64),
                 Closing,
                 Aborted,
             }
             let step = {
                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let g = &mut *g;
                 if g.closing {
                     WaitStep::Closing
                 } else {
@@ -1372,7 +1515,7 @@ impl PeerWalReplicator {
                                         need_cold: *need_cold,
                                     }
                                 );
-                                WaitStep::Ready
+                                WaitStep::Ready(self.count_head_write(g))
                             } else {
                                 WaitStep::Wait(*need_cold)
                             }
@@ -1382,10 +1525,10 @@ impl PeerWalReplicator {
                 }
             };
             match step {
-                WaitStep::Ready => break,
+                WaitStep::Ready(admitted) => break admitted,
                 WaitStep::Closing => return,
                 WaitStep::Aborted => {
-                    new_stream.close(true).await;
+                    self.give_up(&new_stream).await;
                     return;
                 }
                 WaitStep::Wait(wait_target) => {
@@ -1395,25 +1538,15 @@ impl PeerWalReplicator {
                     }
                 }
             }
-        }
-
-        if bucket_cell::buggify!(0.25)
-            && !self.hold_or_closing(std::time::Duration::from_millis(500)).await
-        {
-            new_stream.close(true).await;
-            return;
-        }
-        // Swap `<C>head.wal_peer: old -> new_peer` while dual-acking continues (`zero pause`).
-        let Some(swapped) = self
-            .guarded_head_write(
-                false,
-                self.head.swap_wal_peer(Some(draining_peer.clone()), Some(new_peer)),
-            )
-            .await
-        else {
-            new_stream.close(true).await;
-            return;
         };
+
+        // Swap `<C>head.wal_peer: old -> new_peer` while dual-acking continues (`zero pause`).
+        let swap = self.head.swap_wal_peer(Some(draining_peer.clone()), Some(new_peer));
+        let named = async {
+            let swapped = swap.await?;
+            Ok(if swapped { Named::Written } else { Named::Other })
+        };
+        let swapped = self.name_on_head(admitted, &new_stream, named).await;
         match swapped {
             Ok(true) => {
                 {
@@ -1437,19 +1570,13 @@ impl PeerWalReplicator {
                 old.close(true).await;
                 self.spawn_drain_watcher(&new_stream);
             }
-            Ok(false) => {
-                // Head changed under us: drop the unused `new_stream` and transition out of
-                // `Handoff` into `Failover` (keeping `old` stream open until S3 catches up and
-                // `old` is dropped; review #1540 #6490, review #1550 #6509).
-                new_stream.close(true).await;
-                self.abort_handoff_to_failover(draining_peer, old);
-            }
+            // `new_stream` is let go of. Transition out of `Handoff` into `Failover`, so that commits
+            // don't stay stuck dual-acking while `old` stays open until S3 catches up and the head
+            // no longer names it (review #1540 #6490, review #1550 #6509).
+            Ok(false) => self.abort_handoff_to_failover(draining_peer, old),
             Err(err) => {
-                // Fenced or transient bucket failure: drop the unused `new_stream` and transition
-                // out of `Handoff` into `Failover` so commits don't stay stuck dual-acking while
-                // `old` stays open until S3 catches up (review #1540 #6490, review #1550 #6509).
                 log::warn!("peer WAL: handoff swap_wal_peer failed: {err}");
-                new_stream.close(true).await;
+                self.leave_if_taken(&err);
                 self.abort_handoff_to_failover(draining_peer, old);
             }
         }
@@ -1556,11 +1683,14 @@ impl PeerWalReplicator {
             return;
         }
 
-        let Some(Ok(swapped)) = self
-            .guarded_head_write(false, self.head.swap_wal_peer(Some(failed_peer.clone()), None))
+        let swapped = match self
+            .clear_on_head(self.head.swap_wal_peer(Some(failed_peer.clone()), None))
             .await
-        else {
-            return;
+        {
+            Some(Ok(swapped)) => swapped,
+            Some(Err(why)) => return self.leave_if_taken(&why),
+            // Closing, which clears the head itself.
+            None => return,
         };
         let old_stream = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1681,15 +1811,20 @@ impl PeerWalReplicator {
         if bucket_cell::buggify!(0.25) {
             bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
         }
-        let res = self
-            .guarded_head_write(true, async {
+        // Its own close: admitted, closing or not.
+        let admitted = {
+            let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.count_head_write(&mut g)
+        };
+        let res = admitted
+            .run(async {
                 match clear_open_host {
                     true => self.head.detach_wal_and_clear_open_host().await,
                     false => self.head.set_wal_peer(None).await,
                 }
             })
-            .await
-            .expect("allow_when_closing is true");
+            .await;
+        let res = self.cleared(res);
         if let Ok(swapped) = res {
             if swapped {
                 if failover_old.is_none() && !streams.is_empty() {
@@ -1803,6 +1938,10 @@ mod tests {
         peer: Mutex<Option<WalPeer>>,
         swaps: Mutex<Vec<Option<WalPeer>>>,
         fail_next_swap: AtomicBool,
+        /// The next swap finds that another took the cell.
+        taken: AtomicBool,
+        /// The next write that names a first peer lands at once, and is never answered.
+        lose_next_set: AtomicBool,
         /// The next swap lands at once, and is answered only once this is sent.
         hold_next_swap: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
@@ -1819,6 +1958,9 @@ mod tests {
             let changed = *p != next;
             *p = next.clone();
             self.swaps.lock().unwrap().push(next);
+            if self.lose_next_set.swap(false, Ordering::AcqRel) {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(async move { Ok(changed) })
         }
         fn swap_wal_peer(
@@ -1826,6 +1968,9 @@ mod tests {
             expected: Option<WalPeer>,
             next: Option<WalPeer>,
         ) -> BoxFuture<'static, Result<bool, bucket_cell::Error>> {
+            if self.taken.load(Ordering::Acquire) {
+                return Box::pin(async { Err(bucket_cell::Error::Fenced) });
+            }
             if self.fail_next_swap.swap(false, Ordering::AcqRel) {
                 return Box::pin(async { Ok(false) });
             }
@@ -1901,6 +2046,8 @@ mod tests {
     struct MockClient {
         peers: Vec<String>,
         streams: Mutex<HashMap<String, Arc<MockStream>>>,
+        /// Done as the next stream opens.
+        on_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         recovery_limit: u64,
     }
 
@@ -1933,12 +2080,16 @@ mod tests {
             _base_commit: u64,
             addr: &str,
         ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
+            if let Some(on_open) = self.on_open.lock().unwrap().take() {
+                on_open();
+            }
             let (drain_tx, drain_rx) = crate::peer_wal::drain_channel();
             let stream = Arc::new(MockStream {
                 peer: WalPeer {
                     epoch: writer_epoch,
+                    // The same each time a stream opens, as that of a peer that runs on.
                     incarnation: bucket_cell::layout::WalId::Boot(
-                        node_local::sim_random_u64().unwrap_or_else(rand::random) | 1,
+                        addr.bytes().fold(1, |id: u64, byte| id * 31 + u64::from(byte)) | 1,
                     ),
                     addr: addr.to_owned(),
                 },
@@ -1992,6 +2143,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let urged = Arc::new(Mutex::new(Vec::new()));
@@ -2048,6 +2200,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2101,6 +2254,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(cell, 1, 4, client, head, Arc::new(|_| {}));
@@ -2169,6 +2323,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep =
@@ -2236,6 +2391,145 @@ mod tests {
         closing_in_a_handoff_traces_its_detach(false);
     }
 
+    /// An attach whose caller gave up on it once its head write landed is tried again, and given up
+    /// before it writes: the peer, which goes on from the replica the head names, isn't to drop it.
+    #[tokio::test]
+    async fn an_attach_given_up_leaves_what_one_before_it_may_have_named() {
+        let head = Arc::new(MockHead::default());
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let cell = CellId { tenant: 1, id: 80 };
+        let rep =
+            PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        head.lose_next_set.store(true, Ordering::Release);
+        let given_up = tokio::spawn({
+            let rep = Arc::clone(&rep);
+            async move { rep.ensure_attached().await }
+        });
+        settle().await;
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        assert_eq!(head.current_wal_peer().unwrap().addr, "peer1:9100");
+
+        let closing = Arc::clone(&rep);
+        *client.on_open.lock().unwrap() = Some(Box::new(move || closing.stop_background()));
+        assert!(!rep.ensure_attached().await.unwrap());
+        let again = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        assert!(!again.dropped.load(Ordering::Acquire), "the head names it");
+    }
+
+    /// An attach finds its peer on the head already, where one before it, never heard of, put it:
+    /// nothing was written, so a write of another peer's, asked for before too, may land still, and
+    /// that peer isn't to drop its replica. Once a write lands, it may.
+    #[tokio::test]
+    async fn a_peer_named_already_settles_no_earlier_write() {
+        let head = Arc::new(MockHead::default());
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let cell = CellId { tenant: 1, id: 84 };
+        let rep =
+            PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        head.lose_next_set.store(true, Ordering::Release);
+        let given_up = tokio::spawn({
+            let rep = Arc::clone(&rep);
+            async move { rep.ensure_attached().await }
+        });
+        settle().await;
+        given_up.abort();
+        let other = TrackedStream::new(client.open_stream(cell, 1, 0, "peer2:9100").await.unwrap());
+        rep.lock_state().maybe_named.push(other.peer().clone());
+
+        assert!(rep.ensure_attached().await.unwrap());
+        rep.give_up(&other).await;
+        let stream = client.streams.lock().unwrap().get("peer2:9100").unwrap().clone();
+        assert!(!stream.dropped.load(Ordering::Acquire), "its write may land still");
+
+        rep.detach_and_close(0).await.unwrap();
+        rep.give_up(&other).await;
+        assert!(stream.dropped.load(Ordering::Acquire), "no write before the last can land");
+    }
+
+    /// A writer that fails over hears that another took the cell, whose head names the peer still: a
+    /// later commit doesn't have it attach that peer again, nor then drop what the taker reads.
+    #[tokio::test]
+    async fn a_writer_taken_from_attaches_no_peer() {
+        let head = Arc::new(MockHead::default());
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let cell = CellId { tenant: 1, id: 83 };
+        let rep =
+            PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        rep.replicate(rec(1)).await.unwrap();
+        let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        head.taken.store(true, Ordering::Release);
+        // The peer answers nothing more.
+        drop(stream.drain_tx.lock().unwrap().take());
+        rep.note_cold_ack(1, Some(0));
+        settle().await;
+
+        let opened = Arc::new(AtomicBool::new(false));
+        let opening = Arc::clone(&opened);
+        *client.on_open.lock().unwrap() =
+            Some(Box::new(move || opening.store(true, Ordering::Release)));
+        let commit = replicating(&rep, 2).await;
+        assert!(!opened.load(Ordering::Acquire), "a writer taken from opens a stream");
+        rep.uploads_ended(bucket_cell::Error::Fenced.into());
+        commit.await.unwrap().unwrap_err();
+        assert!(!stream.dropped.load(Ordering::Acquire), "the taker's head names it");
+    }
+
+    /// The uploader ends as a hand-off's head write is out: the peers, which sweep what the head
+    /// doesn't name once their streams end, keep them unless another took the cell, as the write may
+    /// land.
+    #[tokio::test]
+    async fn an_uploader_that_ends_leaves_a_handoffs_peers_only_once_taken_from() {
+        for taken in [false, true] {
+            let head = Arc::new(MockHead::default());
+            let client = Arc::new(MockClient {
+                peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+                streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+            });
+            let cell = CellId { tenant: 1, id: 81 + u64::from(taken) };
+            let rep =
+                PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+            rep.replicate(rec(1)).await.unwrap();
+            let (_answer, held) = tokio::sync::oneshot::channel();
+            *head.hold_next_swap.lock().unwrap() = Some(held);
+            let stream = |peer| client.streams.lock().unwrap().get(peer).unwrap().clone();
+            stream("peer1:9100").drain_tx.lock().unwrap().as_ref().unwrap().trigger();
+            settle().await;
+            rep.note_cold_ack(1, Some(0));
+            settle().await;
+            assert_eq!(head.current_wal_peer().unwrap().addr, "peer2:9100", "the write is out");
+
+            rep.uploads_ended(match taken {
+                true => bucket_cell::Error::Fenced.into(),
+                false => Failure::msg("its disk failed"),
+            });
+            settle().await;
+            for peer in ["peer1:9100", "peer2:9100"] {
+                // The client's own, and this one: the writer's would be a third.
+                let ended = Arc::strong_count(&stream(peer)) == 2;
+                assert_eq!(ended, taken, "{peer}, taken from: {taken}");
+                assert!(!stream(peer).dropped.load(Ordering::Acquire), "{peer}");
+            }
+        }
+    }
+
     #[test]
     fn failed_handoff_swap_recovers_via_failover_and_drops_b1() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2244,6 +2538,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2342,6 +2637,7 @@ mod tests {
                 inner: MockClient {
                     peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                     streams: Mutex::new(HashMap::new()),
+                    on_open: Mutex::default(),
                     recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
                 },
                 gate_addr: "peer2:9100".into(),
@@ -2410,6 +2706,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2478,6 +2775,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
                 recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
@@ -2519,6 +2817,7 @@ mod tests {
         let client = Arc::new(MockClient {
             peers: vec!["peer1:9100".into()],
             streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
             recovery_limit: 2 * rec(1).record.frame_bytes().unwrap(),
         });
         let urged = Arc::new(Mutex::new(Vec::new()));
@@ -2610,6 +2909,7 @@ mod tests {
         let client = Arc::new(MockClient {
             peers: vec!["peer1:9100".into()],
             streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
             recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
         });
         let head = Arc::new(MockHead::default());
@@ -2628,6 +2928,7 @@ mod tests {
         let client = Arc::new(MockClient {
             peers: vec!["peer1:9100".into(), "peer2:9100".into()],
             streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
             recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
         });
         let head = Arc::new(MockHead::default());

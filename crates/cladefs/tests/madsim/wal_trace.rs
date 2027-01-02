@@ -668,10 +668,23 @@ async fn run_steady_state_and_clean_detach() -> TraceReport<State, Action> {
     report
 }
 
-async fn run_zero_pause_handoff() -> TraceReport<State, Action> {
+/// When the guest of [`run_zero_pause_handoff`] closes its cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closes {
+    /// Once the drained peer is gone.
+    Later,
+    /// As soon as the hand-off's head write is issued, whatever the run's BUGGIFY sites hold back.
+    AsIssued,
+}
+
+async fn run_zero_pause_handoff(closes: Closes) -> TraceReport<State, Action> {
     let recorder = PeerWalRecorder::start();
     let (bucket, faults) = world();
-    bucket_cell::buggify::disable();
+    match closes {
+        Closes::Later => bucket_cell::buggify::disable(),
+        // Its writer hears of it late, unless the run has BUGGIFY off.
+        Closes::AsIssued => bucket_cell::buggify::force("peer_wal.named_unheard"),
+    }
     faults.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peer_wal(3));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
@@ -731,8 +744,24 @@ async fn run_zero_pause_handoff() -> TraceReport<State, Action> {
     during_done_rx.await.unwrap();
     // Unblock S3 so `need_cold` uploads, handoff CAS lands, and B1 drain finishes cleanly.
     faults.set(Odds::NONE);
-    drain_task.await.unwrap().unwrap();
-    close_tx.send(()).unwrap();
+    if closes == Closes::AsIssued {
+        let issued = || {
+            recorder.snapshot().iter().any(|ev| {
+                ev.cell == Some(CellId { tenant: 0, id: cell })
+                    && matches!(ev.kind, PeerWalEventKind::IssueHandoffCas { .. })
+            })
+        };
+        let bound = Bound::new(Duration::from_secs(30));
+        while !issued() {
+            assert!(!bound.passed(), "the hand-off's head write is never issued, {bound}");
+            madsim::time::sleep(Duration::from_micros(100)).await;
+        }
+        close_tx.send(()).unwrap();
+        drain_task.await.unwrap().unwrap();
+    } else {
+        drain_task.await.unwrap().unwrap();
+        close_tx.send(()).unwrap();
+    }
     writer.await.unwrap();
     wait_wal_peer_cleared(&bucket, cell).await;
 
@@ -986,7 +1015,14 @@ async fn peer_wal_trace_steady_state_and_clean_detach() {
 
 #[madsim::test]
 async fn peer_wal_trace_zero_pause_handoff() {
-    let _ = run_zero_pause_handoff().await;
+    let _ = run_zero_pause_handoff(Closes::Later).await;
+}
+
+/// A writer that closes once its hand-off's head write is issued may not give the new peer up as
+/// though it never was.
+#[madsim::test]
+async fn peer_wal_trace_closing_as_a_handoff_is_issued() {
+    let _ = run_zero_pause_handoff(Closes::AsIssued).await;
 }
 
 #[madsim::test]
@@ -1020,7 +1056,7 @@ fn peer_wal_trace_suite_coverage() {
             rt.block_on(fut)
         };
     coverage.record(&run(1, Box::pin(run_steady_state_and_clean_detach())), &PeerWalTraceAdapter);
-    coverage.record(&run(2, Box::pin(run_zero_pause_handoff())), &PeerWalTraceAdapter);
+    coverage.record(&run(2, Box::pin(run_zero_pause_handoff(Closes::Later))), &PeerWalTraceAdapter);
     coverage.record(&run(3, Box::pin(run_writer_crash_recovery())), &PeerWalTraceAdapter);
     coverage.record(&run(4, Box::pin(run_backup_crash_failover())), &PeerWalTraceAdapter);
     coverage.record(&run(5, Box::pin(run_orphan_self_drain())), &PeerWalTraceAdapter);

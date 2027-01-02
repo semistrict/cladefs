@@ -255,14 +255,14 @@ pub(crate) fn parse_upload_interval_ms(
 pub(crate) struct CellError {
     pub(crate) errno: Errno,
     pub(crate) reason: Option<String>,
-    /// True when the cause is `bucket_cell::Error::WalRestarted` (permanent backup peer
-    /// incarnation restart that waiting/retrying cannot resolve).
-    pub(crate) wal_restarted: bool,
+    /// What a backup peer held of the cell is gone for good ([`cladefs_core::Error::is_wal_lost`]):
+    /// waiting or retrying cannot resolve it.
+    pub(crate) wal_lost: bool,
 }
 
 impl From<Errno> for CellError {
     fn from(errno: Errno) -> Self {
-        Self { errno, reason: None, wal_restarted: false }
+        Self { errno, reason: None, wal_lost: false }
     }
 }
 
@@ -430,9 +430,9 @@ pub(crate) async fn open_here(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenC
 /// status messages (board 14314).
 pub(crate) fn error_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) -> CellError {
     let reason = format!("{err:#}");
-    let wal_restarted = err.is_wal_restarted();
+    let wal_lost = err.is_wal_lost();
     let errno = errno_of(what, err);
-    CellError { errno, reason: (!reason.is_empty()).then_some(reason), wal_restarted }
+    CellError { errno, reason: (!reason.is_empty()).then_some(reason), wal_lost }
 }
 
 /// The errno of `err`, which doing `what` failed with: its own; `EBUSY` if it gave up waiting for

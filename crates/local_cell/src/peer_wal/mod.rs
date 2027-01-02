@@ -226,6 +226,10 @@ pub enum PeerWalError {
     EpochConflict { existing_epoch: u64 },
     #[error("no active replica session for {cell} epoch {writer_epoch}")]
     NotOpen { cell: CellId, writer_epoch: u64 },
+    /// The peer, up since it was attached, has no replica of a cell whose head names one of its: a
+    /// fault whatever made it go, as a head that names a peer no more comes before its `Drop`.
+    #[error("backup peer no longer has the cell's replica, which the cell's head names")]
+    NoReplica,
     #[error("backup peer out of disk capacity")]
     ResourceExhausted,
     /// The peer holds as much of the cell as it may, less than `needed` bytes: the record
@@ -253,6 +257,8 @@ impl PeerWalError {
             // The peer restarted with a new incarnation (wiping its process-scoped NVMe WAL):
             // waiting can never recover this replica.
             Self::WrongIncarnation => bucket_cell::Error::WalRestarted { cell, wal },
+            // Nor if the peer let go of it: it never comes back.
+            Self::NoReplica => bucket_cell::Error::WalGone { cell, wal },
             // Any other refusal (including transient peer disk `Io`): report why it failed while
             // letting unattended drain keep retrying transient errors.
             Self::Fenced { .. }
@@ -830,6 +836,17 @@ impl PeerWalStore {
         expected_inc == self.incarnation()
     }
 
+    /// As [`Self::check_incarnation`], for a taker of `cell`, whose head names this process: refused
+    /// if it has no replica of the cell, before the taker fences a writer that may live on with the
+    /// only copy of what that one held.
+    pub fn check_replica(&self, cell: CellId, expected_inc: WalId) -> Result<bool, PeerWalError> {
+        if !self.check_incarnation(expected_inc) {
+            return Ok(false);
+        }
+        let holds = self.lock_cells().get(&cell).is_some_and(|entry| entry.active.is_some());
+        if holds { Ok(true) } else { Err(PeerWalError::NoReplica) }
+    }
+
     /// Opens a backup session for `(cell, writer_epoch)` starting after `base_commit`, which any
     /// before it of the same epoch has no say in from then on. Enforces `open_checks_epoch`.
     pub async fn open_replica(
@@ -1046,7 +1063,9 @@ impl PeerWalStore {
     }
 
     /// Atomically fences `cell` at `new_epoch` (`fence_before_read`), and gives every stored
-    /// [`ReplicaRecord`] in segment/append order, read as it is asked for.
+    /// [`ReplicaRecord`] in segment/append order, read as it is asked for: refused, if it has no
+    /// replica of the cell, as one that holds nothing reads no different from one that is gone with
+    /// commits answered for (board 20613).
     ///
     /// Acquires the per-cell `io_lock` before raising `promised_epoch` and snapshotting segment
     /// offsets so no concurrent `append` can straddle the fence (review #1540 #6485).
@@ -1082,8 +1101,8 @@ impl PeerWalStore {
                 replica_end,
             }
         );
-        let segments = entry.active.iter().flat_map(|active| active.segments.values());
-        let files: VecDeque<Reading> = segments
+        let Some(active) = &entry.active else { return Err(PeerWalError::NoReplica) };
+        let files: VecDeque<Reading> = (active.segments.values())
             .map(|segment| Reading { file: Arc::clone(&segment.file), at: 0, len: segment.offset })
             .collect();
         let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit());
@@ -1409,7 +1428,8 @@ pub trait PeerWalClient: Send + Sync {
     /// `exclude` and preferring a distinct `zone` / failure domain when configured.
     fn pick_peer(&self, exclude: &[String]) -> Option<String>;
     /// Preflight check (`PeerWalCheck`, rule `check_peer_before_take`): returns `Ok(true)` iff
-    /// `peer.addr` is reachable and holds `peer.incarnation`.
+    /// `peer.addr` is reachable and holds `peer.incarnation`, and [`PeerWalError::NoReplica`] if it
+    /// does but has no replica of `cell`.
     fn check_peer(
         &self,
         cell: CellId,
@@ -1535,11 +1555,11 @@ impl PeerWalClient for InProcessPeerWalClient {
 
     fn check_peer(
         &self,
-        _cell: CellId,
+        cell: CellId,
         peer: &WalPeer,
     ) -> BoxFuture<'static, Result<bool, PeerWalError>> {
-        let ok = self.store.check_incarnation(peer.incarnation);
-        Box::pin(async move { Ok(ok) })
+        let holds = self.store.check_replica(cell, peer.incarnation);
+        Box::pin(async move { holds })
     }
 
     fn fence_and_read(

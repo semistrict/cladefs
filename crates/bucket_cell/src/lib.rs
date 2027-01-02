@@ -503,6 +503,13 @@ pub enum Error {
          incarnation; pass force_drop_wal to drop them"
     )]
     WalRestarted { cell: layout::CellId, wal: layout::WalId },
+    /// cladefs: as [`Error::WalRestarted`], but the backup peer runs on, and has nothing of the cell
+    /// any more, which a fault alone explains (board 20613): waiting will never recover the tail.
+    #[error(
+        "cell {cell} has un-uploaded commits on backup peer {wal}, which no longer has them; pass \
+         force_drop_wal to drop them"
+    )]
+    WalGone { cell: layout::CellId, wal: layout::WalId },
     /// cladefs: as [`Error::WalHeld`], but the backup peer is there, and answered that it can't
     /// give what it holds, for `why`, which may still be transient (e.g. a local disk read error).
     #[error(
