@@ -694,6 +694,20 @@ struct Progress {
     ages: Ages,
     /// The offer of the cell to another host, which pauses the uploader while it stands.
     offering: Offering,
+    /// The checkpoint that the cell's close would write, wanted before it.
+    close_checkpoint: CloseCheckpoint,
+}
+
+/// How far the checkpoint is that a cell's close writes, if one is due, wanted before the close
+/// ([`Uploader::checkpointed_to_close`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CloseCheckpoint {
+    /// Wanted by nobody, or answered.
+    #[default]
+    Settled,
+    Wanted,
+    /// Under way, or tried.
+    Begun,
 }
 
 /// cladefs: a cell's versions ([`Remote::versions`], TASK-476), by their commits' levels.
@@ -1214,6 +1228,37 @@ impl<D: Dir> Uploader<D> {
     pub fn make_wal_durable(&self, through: u64) -> BoxFuture<'static, Result<(), Failure>> {
         let shared = self.shared.clone();
         async move { shared.make_wal_durable_inner(through).await }.boxed()
+    }
+
+    /// Writes the checkpoint that the cell's close would, if one is due, and returns once it is
+    /// written, or failed to be: for a close to come, which whoever wants the cell waits for, and
+    /// which has a write or two of its head left then. At once, if the uploader stopped. The cell
+    /// goes on meanwhile as it is.
+    pub async fn checkpointed_to_close(&self) {
+        let shared = &self.shared;
+        let asked = {
+            let mut progress = shared.progress();
+            let asked = progress.failed.is_none() && !progress.stop;
+            if asked && progress.close_checkpoint == CloseCheckpoint::Settled {
+                progress.close_checkpoint = CloseCheckpoint::Wanted;
+            }
+            asked
+        };
+        if !asked {
+            return;
+        }
+        shared.wake.notify_one();
+        loop {
+            let changed = shared.changed.listen();
+            {
+                let progress = shared.progress();
+                let settled = progress.close_checkpoint == CloseCheckpoint::Settled;
+                if settled || progress.failed.is_some() || progress.stop {
+                    return;
+                }
+            }
+            changed.await;
+        }
     }
 
     /// What has the uploader, once it stops, or as it is stopping, stop at once (TASK-216): as a
@@ -2079,6 +2124,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             {
                 self.punch_logged(&writer).await;
             }
+            if !stop {
+                self.checkpoint_to_close(&writer, &mut state);
+            }
             self.schedule_work(&writer, &bucket, &mut state, stop);
             let happened = self.poll_next_event(&mut state, stop).await;
             if let Err(err) = self.handle_event(&writer, &mut state, happened, stop).await {
@@ -2486,9 +2534,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 state.slots.checkpoint_work = None;
                 // cladefs: queue a relocation + inline cleanup round for after this checkpoint
                 // (started at the top of the loop once any earlier round has ended, doc-27,
-                // board 10918, board 18874).
-                state.relocate_wanted = true;
-                state.cleanup_wanted = true;
+                // board 10918, board 18874). None before a close, which would have more to upload.
+                let closing = self.progress().close_checkpoint != CloseCheckpoint::Settled;
+                state.relocate_wanted |= !closing;
+                state.cleanup_wanted |= !closing;
                 // cladefs: if enough segments were acknowledged while this checkpoint was in
                 // flight, start the next checkpoint now instead of waiting for another
                 // acknowledgement (board 16813). Require `slots.acknowledged_segments > slots.checkpointed`
@@ -2539,6 +2588,47 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
+    /// Whether a close writes a checkpoint, `uncheckpointed` segments having been acknowledged since
+    /// the last was begun, and `freed` the newest that freed extents.
+    fn close_checkpoint_due(
+        &self,
+        writer: &Writer<B>,
+        uncheckpointed: u64,
+        freed: Option<u64>,
+    ) -> bool {
+        let head = writer.head();
+        let checkpoint_at = head.checkpoint.map(|(at, _)| at);
+        let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
+        uncheckpointed >= self.options.checkpoint_min_on_close
+            || (uncheckpointed > 0 && checkpoint_at.is_none())
+            || freed.is_some_and(uncovered)
+            || head.versions.iter().any(|version| uncovered(version.at))
+    }
+
+    /// Begins the checkpoint wanted for a close to come ([`Uploader::checkpointed_to_close`]), none
+    /// being under way; or answers that there is none to wait for, as none is due or it was tried.
+    fn checkpoint_to_close(&self, writer: &Arc<Writer<B>>, state: &mut UploadLoop) {
+        let wanted = self.progress().close_checkpoint;
+        if wanted == CloseCheckpoint::Settled || state.slots.checkpoint_work.is_some() {
+            return;
+        }
+        let slots = &mut state.slots;
+        let uncheckpointed = slots.acknowledged_segments.saturating_sub(slots.checkpointed);
+        let due = wanted == CloseCheckpoint::Wanted
+            && self.close_checkpoint_due(writer, uncheckpointed, state.freed);
+        self.progress().close_checkpoint = match due {
+            true => CloseCheckpoint::Begun,
+            false => CloseCheckpoint::Settled,
+        };
+        if due {
+            bucket_cell::buggify::probe("upload.checkpointed_to_close");
+            slots.checkpointed = slots.acknowledged_segments;
+            slots.checkpoint_work = Some(Self::checkpointing(writer.clone()));
+        } else {
+            self.changed.notify(usize::MAX);
+        }
+    }
+
     async fn wind_down_clean(
         &self,
         writer: &Writer<B>,
@@ -2550,16 +2640,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // Decide whether a close checkpoint will run so that when no checkpoint follows, Peer WAL
         // detach clears both `wal_peer` and `open_host` in a single `<C>head` CAS.
         let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
-        let head = writer.head();
-        let checkpoint_at = head.checkpoint.map(|(at, _)| at);
-        let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
-        let no_checkpoint_yet = checkpoint_at.is_none();
-        let uncheckpointed_free = freed.is_some_and(uncovered);
-        let uncheckpointed_version = head.versions.iter().any(|version| uncovered(version.at));
-        let checkpointing = uncheckpointed >= self.options.checkpoint_min_on_close
-            || (uncheckpointed > 0 && no_checkpoint_yet)
-            || uncheckpointed_free
-            || uncheckpointed_version;
+        let checkpointing = self.close_checkpoint_due(writer, uncheckpointed, freed);
 
         // Clean shutdown: all durable local commits are now cold-acknowledged, so
         // clear `Record::wal_peer = None` via CAS (and `open_host = None` if no close

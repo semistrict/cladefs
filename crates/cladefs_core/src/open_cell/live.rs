@@ -619,6 +619,15 @@ impl LiveCell {
         Ok(Admitted(self))
     }
 
+    /// Returns once its close, to come as nobody has it, has little left to do in its bucket: the
+    /// checkpoint that the close would write is written, or failed to be. The cell goes on meanwhile
+    /// as it is, for whoever comes back to it.
+    pub async fn checkpointed_to_close(&self) {
+        if let Some(uploader) = &self.uploader {
+            uploader.checkpointed_to_close().await;
+        }
+    }
+
     /// Places the cell, as it is in memory, at the placement whose fencing token is `token`, which
     /// its directory and then its head say from then on, so that no host of an earlier placement
     /// takes it: its writer writes on. `ESTALE`, and nothing changed, if a later placement has it;

@@ -14,11 +14,6 @@ impl<D: Dir> Recovering<D> {
         self.bucket_ratchet = Some(ratchet);
     }
 
-    /// Its directory.
-    pub(crate) fn dir(&self) -> &D {
-        &*self.dir
-    }
-
     /// The cell.
     pub fn cell(&self) -> CellId {
         self.file.cell
