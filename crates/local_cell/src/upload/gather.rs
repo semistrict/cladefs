@@ -328,7 +328,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// cladefs: if not `urgent`, the interval's, the open segment the guest is filling stays open
     /// for its next commit, up to `Options::filling_wait` (TASK-92.41).
     pub(super) async fn gather(
-        &self,
+        self: &Arc<Self>,
         writer: &Arc<Writer<B>>,
         in_flight: &mut InFlight,
         (close, urgent): (bool, bool),
@@ -543,7 +543,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             segments.push(Uploading { segment, spec, tag, continues });
         }
         let took = !segments.is_empty();
-        in_flight.upload(writer, &self.spawn, &self.stop_token, segments);
+        in_flight.upload(&Arc::downgrade(self), writer, &self.spawn, &self.stop_token, segments);
         Ok(Gathered {
             took,
             data,
