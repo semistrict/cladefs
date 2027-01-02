@@ -80,12 +80,33 @@ pub(super) trait CellWriter: cell_table::Writer {
         &self,
         capacity: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>;
+    /// The PID of the VM process it writes its cell for, that process's own while this isn't
+    /// [going](cell_table::Writer::going): none of one in the daemon's own process, whose VMs, a
+    /// test's or an embedder's, it doesn't tell apart.
+    fn vm_process(&self) -> std::io::Result<Option<libc::pid_t>>;
     /// It, if it is a VM process's connection.
     #[cfg_attr(
         not(all(target_os = "linux", not(madsim))),
         allow(dead_code, reason = "used only on non-madsim Linux builds")
     )]
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>>;
+}
+
+/// An ephemeral cell that the VM process `pid` has open, a disk's or its memory's, if it has any.
+pub(super) fn ephemeral_cell_of(
+    daemon: &Daemon,
+    pid: libc::pid_t,
+) -> std::io::Result<Option<CellId>> {
+    for (key, cell) in daemon.table.cells() {
+        if cell.is_ephemeral()
+            && let Some(writer) = daemon.table.writer(&key)
+            && writer.vm_process()? == Some(pid)
+            && !writer.going()
+        {
+            return Ok(Some(cell.cell()));
+        }
+    }
+    Ok(None)
 }
 
 /// Holds the cell `key` names on `daemon` for `connection` to write it, once a connection whose VM

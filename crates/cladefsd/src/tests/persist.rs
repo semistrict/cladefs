@@ -18,7 +18,7 @@ const SAVES: u64 = 200;
 /// Every save of a paused VM's memory succeeds, whatever its image freed after the commit before: a
 /// batch of the extents it no longer names, every so many saves, which failed that save with
 /// `EBUSY`, "changes since the last commit are uncommitted". Of a persistent cell, a version each;
-/// of an ephemeral one, a checkpoint.
+/// of an ephemeral one, which a move saves, a commit.
 #[test]
 fn every_save_of_a_vms_memory_succeeds() {
     super::host();

@@ -227,6 +227,10 @@ impl cells::CellWriter for Connection {
         Box::pin(Connection::resize(self, capacity))
     }
 
+    fn vm_process(&self) -> std::io::Result<Option<libc::pid_t>> {
+        self.peer.process.as_ref().map_or(Ok(None), VmProcess::pid)
+    }
+
     fn connection(self: Arc<Self>) -> Option<Arc<Connection>> {
         Some(self)
     }
@@ -454,6 +458,26 @@ impl Connection {
     /// Its cell, once it has opened one.
     pub(super) fn cell(&self) -> Option<&Arc<OpenCell>> {
         self.open_cell.get()
+    }
+
+    /// An ephemeral cell of its VM's, if it has any: its own, `open_cell`, or another that its VM
+    /// process has open, a disk's or its memory's, which the VMM, asking device by device, doesn't
+    /// know of.
+    fn ephemeral_cell_of_vm(
+        &self,
+        open_cell: &OpenCell,
+    ) -> Result<Option<cladefs_core::CellId>, Errno> {
+        if open_cell.is_ephemeral() {
+            return Ok(Some(open_cell.cell()));
+        }
+        let found = cells::CellWriter::vm_process(self).and_then(|pid| match pid {
+            Some(pid) => cells::ephemeral_cell_of(self.daemon(), pid),
+            None => Ok(None),
+        });
+        found.map_err(|err| {
+            log::warn!("cladefsd: finding the cells of cell {}'s VM: {err}", open_cell.cell());
+            Errno::EIO
+        })
     }
 
     pub(super) fn has_block_image(&self) -> bool {
@@ -744,12 +768,22 @@ impl Connection {
             }
             Request::Root => open_cell.root().map(|root| *payload = root),
             Request::Version { require_frozen } => {
+                // First, before anything of the VM is changed, or its guest's filesystem asked to
+                // be frozen: no snapshot can hold an ephemeral cell, which ends with its VM.
+                if let Some(ephemeral) = self.ephemeral_cell_of_vm(open_cell)? {
+                    log::warn!(
+                        "cladefsd: a snapshot of the VM of cell {} refused: its cell {ephemeral} \
+                         is ephemeral, which ends with the VM: it can be moved, not suspended",
+                        open_cell.cell()
+                    );
+                    return Err(Errno::ENOTSUP);
+                }
                 if *require_frozen && !self.frozen.load(Ordering::Acquire) {
                     return Err(Errno::EPERM);
                 }
                 // For an F_DISK device, flush any dirty disk pages and pending discards into the
                 // cell's `BlockDevice` (and seal any uncommitted dying frees left by
-                // `BlockDevice::flush`) before creating a consistent cell version/checkpoint.
+                // `BlockDevice::flush`) before creating a consistent cell version.
                 // Read-only disks never accept mutations, so skip flushing them.
                 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                 let _disk_guard = if self.is_disk() && !self.is_read_only() {
@@ -766,26 +800,10 @@ impl Connection {
                     image.drain().await?;
                     open_cell.commit_image_frees().await?;
                 }
-                // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
-                // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window
-                // holds private pages, whose bytes no extent holds (TASK-203). Each refusal says
-                // why here, as the VMM's error can't (TASK-92.14).
+                // A VM snapshot's: a version of its cell (doc-20), refused while the window holds
+                // private pages, whose bytes no extent holds (TASK-203). Each refusal says why
+                // here, as the VMM's error can't (TASK-92.14).
                 // Boxed, as a cell's opening is (`serve_message`, TASK-707).
-                let cell = open_cell.cell();
-                if open_cell.is_ephemeral() {
-                    let committed =
-                        Box::pin(open_cell.quiesce_ephemeral()).await.map_err(|err| {
-                            if err.errno() == Some(Errno::EBUSY) {
-                                log::warn!("cladefsd: an ephemeral snapshot refused: {err:#}");
-                            }
-                            cells::errno_of(format_args!("quiescing ephemeral cell"), err)
-                        })?;
-                    reply.set_body(
-                        &Forked { version: 0, tenant: cell.tenant, committed, ephemeral: true }
-                            .to_body(),
-                    );
-                    return Ok(());
-                }
                 let version = Box::pin(open_cell.make_version(None)).await.map_err(|err| {
                     if err.errno() == Some(Errno::EBUSY) {
                         log::warn!("cladefsd: a version refused: {err:#}");
@@ -793,10 +811,7 @@ impl Connection {
                     cells::errno_of(format_args!("making a version"), err)
                 })?;
                 self.versions_made.with(Mutex::lock).insert(version);
-                reply.set_body(
-                    &Forked { version, tenant: cell.tenant, committed: 0, ephemeral: false }
-                        .to_body(),
-                );
+                reply.set_body(&Forked { version, tenant: open_cell.cell().tenant }.to_body());
                 Ok(())
             }
             // cladefs: a version it made, which a VM snapshot failing past it names nowhere

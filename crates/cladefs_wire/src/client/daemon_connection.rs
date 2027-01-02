@@ -172,22 +172,6 @@ impl DaemonConnection {
         self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Disk))
     }
 
-    /// cladefs: reopens an existing host-local ephemeral cell at `cell_dir` in place for a local
-    /// VM snapshot restore, verifying its `(tenant, cell)` ID and latest commit `committed`
-    /// (`ENOENT` if missing, `EINVAL` if not ephemeral, `EEXIST` if modified or replaced).
-    pub fn open_ephemeral_at_commit(
-        self,
-        cell_dir: impl AsRef<Path>,
-        cell: CellId,
-        committed: u64,
-        capacity: u64,
-    ) -> Result<CellClient, Error> {
-        self.opening(
-            cell_dir.as_ref(),
-            Opening::LocalEphemeral { tenant: cell.tenant, cell: cell.id, committed, capacity },
-        )
-    }
-
     /// The cell at `cell_dir`, of `capacity` bytes, forked from the version `from` if it doesn't
     /// exist: of a VM restored from a snapshot (TASK-39.1), on any host. cladefs: the daemon opens
     /// the version once for the restores of one snapshot here, and keeps it open for them

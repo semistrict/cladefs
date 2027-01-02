@@ -199,6 +199,15 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
             };
             let (mut writer, mut live) = boot("writer", &src, &cell.to_string())?;
             hear(&mut live, "written")?;
+            // Its memory an ephemeral cell, the writer can't be suspended, though its disk is
+            // persistent: refused, no version of the disk made, it goes on with both, as what it
+            // does next says.
+            writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            writer.suspend_refused(&setup.tmp_dir.join("suspended.state"))?;
+            let of = ListVersionsRequest { tenant: cell.tenant, cell: cell.id };
+            let versions = ctrl.call(async |c| c.list_versions(of).await)?.versions;
+            ensure!(versions.is_empty(), "a refused snapshot made {versions:?}");
+            writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
             let first = make(&mut writer)?;
             let target = format!("{cell}@{first}");
             let (one, mut a) = boot("one", &dst, &target)?;

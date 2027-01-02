@@ -202,7 +202,7 @@ fn codec_seeds() -> Vec<Vec<u8>> {
     });
     seeds.push(pack_header_payload(Header::new(wire::REPLY, 2).with_body(&info.to_body()), &[]));
 
-    let forked = Forked { version: 99, tenant: 7, committed: 0, ephemeral: false };
+    let forked = Forked { version: 99, tenant: 7 };
     seeds.push(pack_header_payload(Header::new(wire::REPLY, 3).with_body(&forked.to_body()), &[]));
 
     let mappings_bytes = codec::mappings_payload(&[mapping, zero_mapping]);

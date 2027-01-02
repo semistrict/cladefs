@@ -362,6 +362,8 @@ impl EmbeddedCell {
 pub(crate) trait ServedTo: Send + Sync {
     /// Whether it is gone, though what serves it may not have seen so yet.
     fn gone(&self) -> bool;
+    /// Its PID, its own while it isn't gone: none of the daemon's own process.
+    fn pid(&self) -> Option<libc::pid_t>;
 }
 
 impl EmbeddedCell {
@@ -408,6 +410,10 @@ impl CellWriter for EmbeddedCell {
             }
             open_cell.set_capacity(capacity).await
         })
+    }
+
+    fn vm_process(&self) -> std::io::Result<Option<libc::pid_t>> {
+        Ok(self.served_to.get().and_then(|process| process.pid()))
     }
 
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {

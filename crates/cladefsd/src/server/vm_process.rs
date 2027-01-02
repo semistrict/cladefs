@@ -677,6 +677,11 @@ impl VmProcess {
         match *self {}
     }
 
+    #[cfg(madsim)]
+    pub(super) fn pid(&self) -> std::io::Result<Option<libc::pid_t>> {
+        match *self {}
+    }
+
     /// Race-free PID of this VM process read from `/proc/self/fdinfo/<pidfd>`: none once it has
     /// exited and been reaped (`Pid: -1`). An error if it can't be read, or the process is in a PID
     /// namespace this one doesn't see (`Pid: 0`).

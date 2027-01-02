@@ -808,8 +808,8 @@ fn serve_new_memory_kind(
     Ok(cell)
 }
 
-/// cladefs: serves an existing memory cell `cell` (for example, an ephemeral memory cell reopened
-/// in place) on `cladefsd` at `socket`. Retries `EBUSY` briefly while a prior VM process that held
+/// cladefs: serves an existing memory cell `cell` (for example, an ephemeral memory cell handed
+/// over) on `cladefsd` at `socket`. Retries `EBUSY` briefly while a prior VM process that held
 /// `cell` finishes closing.
 pub fn serve_existing_memory(
     cladefsd: &Path,

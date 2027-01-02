@@ -343,9 +343,7 @@ impl Connection {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
                     | codec::Opening::SqliteVersion(_)
-                    | codec::Opening::DiskVersion(_)
-                    | codec::Opening::LocalEphemeral { .. }
-                    | codec::Opening::ExistingEphemeralMemory { .. } => {
+                    | codec::Opening::DiskVersion(_) => {
                         return Err(Errno::EINVAL);
                     }
                     codec::Opening::Create(_, _) | codec::Opening::CreateEphemeral(_, _) => {
@@ -577,69 +575,6 @@ impl Connection {
                 if !open_cell.is_ephemeral() || open_cell.kind() != Some(*kind) {
                     cladefs_core::open_cell::release(open_cell).await;
                     return Err(Errno::EINVAL);
-                }
-                open_cell
-            }
-            (None, &codec::Opening::LocalEphemeral { tenant, cell, committed, capacity: _ }) => {
-                let exists = cells::exists(path).await?
-                    && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?;
-                if !exists {
-                    return Err(Errno::ENOENT);
-                }
-                let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
-                let expected = cladefs_core::CellId { tenant, id: cell };
-                let checked = (|| -> Result<(), Errno> {
-                    if !open_cell.is_ephemeral() {
-                        return Err(Errno::EINVAL);
-                    }
-                    if open_cell.cell() != expected {
-                        log::warn!(
-                            "cladefsd: refusing local ephemeral restore of {expected} into {}: \
-                             holds cell {}",
-                            path.display(),
-                            open_cell.cell()
-                        );
-                        return Err(Errno::EEXIST);
-                    }
-                    let actual = open_cell.committed()?;
-                    if actual != committed {
-                        log::warn!(
-                            "cladefsd: refusing local ephemeral restore of {expected} at commit \
-                             {committed} into {}: cell is at commit {actual}",
-                            path.display(),
-                        );
-                        return Err(Errno::EEXIST);
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = checked {
-                    cladefs_core::open_cell::release(open_cell).await;
-                    return Err(err);
-                }
-                open_cell
-            }
-            (None, &codec::Opening::ExistingEphemeralMemory { tenant, cell, capacity: _ }) => {
-                let exists = cells::exists(path).await?
-                    && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?;
-                if !exists {
-                    return Err(Errno::ENOENT);
-                }
-                let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
-                let checked = (|| -> Result<(), Errno> {
-                    if !open_cell.is_ephemeral()
-                        || open_cell.kind() != Some(bucket_cell::cell::Kind::Memory)
-                    {
-                        return Err(Errno::EINVAL);
-                    }
-                    if cell != 0 && open_cell.cell() != (cladefs_core::CellId { tenant, id: cell })
-                    {
-                        return Err(Errno::EEXIST);
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = checked {
-                    cladefs_core::open_cell::release(open_cell).await;
-                    return Err(err);
                 }
                 open_cell
             }

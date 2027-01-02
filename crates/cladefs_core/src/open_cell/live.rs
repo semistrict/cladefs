@@ -432,23 +432,6 @@ impl LiveCell {
         self.local.kind()
     }
 
-    /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is
-    /// open (`EBUSY` otherwise), flushes every ordered commit durably to the host's disk, folds
-    /// closed segments into its local checkpoint (punching freed runs), and returns the latest
-    /// commit number to guard stale restores (`EEXIST`). `EINVAL` for a bucket-backed cell.
-    pub async fn quiesce_ephemeral(&self) -> Result<u64, Error> {
-        let admitted = self.admit(Changing::Cell)?;
-        if !self.is_ephemeral() {
-            return Err(Errno::EINVAL.into());
-        }
-        self.at_rest(&admitted, async {
-            let committed = self.make_local().await?;
-            self.local.checkpoint(true).await.map_err(Error::new)?;
-            Ok(committed)
-        })
-        .await
-    }
-
     /// cladefs: the bucket the open cell's description names, which its cell is kept in: what its
     /// daemon attaches it to (TASK-165.6).
     pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::ObjectBucket> {

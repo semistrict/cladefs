@@ -4,7 +4,8 @@
 
 //! A cell whose VM process goes is whole for the next one that opens it, as of its last commit,
 //! durable or only ordered, as a guest's fsyncs are (TASK-26.6.2), for as long as its daemon serves:
-//! what it committed the daemon has, uploaded or not yet.
+//! what it committed the daemon has, uploaded or not yet. An ephemeral cell ends with its VM, which
+//! can't be suspended to have another VM process open it.
 
 // cladefs: the daemon's, on Linux and macOS (board 13065).
 #![cfg(not(madsim))]
@@ -12,7 +13,8 @@
 mod common;
 use common::process::SpawnedDaemon;
 
-use cladefs::{CellClient, ExtentId, VolatileSlice, VolatileSliceMut};
+use cladefs::cladefsd::control::proto::ListVersionsRequest;
+use cladefs::{CellClient, DaemonConnection, Errno, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -102,4 +104,46 @@ fn cells_are_told_when_their_daemon_goes() {
     assert_eq!(lost.recv_timeout(Duration::from_secs(10)), Ok("cell"));
     assert_eq!(write(2), Err(cladefs::Errno::EIO));
     assert!(lost.try_recv().is_err(), "a cell closed was told");
+}
+
+/// A VM with an ephemeral cell can't be suspended, whichever of its cells the VMM asks a version of
+/// first: refused (`ENOTSUP`), it has made none, and each of the VM's cells goes on, as it was. The
+/// same VM is suspended once it has persistent cells alone.
+#[test]
+fn a_vm_with_an_ephemeral_cell_is_not_suspended() {
+    let dir = common::daemon::isolated_test_dir();
+    let (_daemon, socket) = daemon(dir.path());
+    let control = cladefs::testing::Control::connect(cladefs::testing::control_path(&socket));
+    let control = control.unwrap();
+    let persistent = CellClient::connect_new(&socket, 0, 1 << 28).unwrap();
+    let disk = common::cell_of(&persistent);
+    let versions = || {
+        let of = ListVersionsRequest { tenant: disk.tenant, cell: disk.id };
+        control.call(async |client| client.list_versions(of).await).unwrap().versions
+    };
+    let connection = DaemonConnection::connect(&socket).unwrap();
+    let ephemeral = connection.open_disk_ephemeral("0/0", 1 << 28).unwrap();
+    assert!(ephemeral.is_ephemeral() && !persistent.is_ephemeral());
+
+    for cell in [&persistent, &ephemeral] {
+        let extent = |sequence| ExtentId { cell: cell.cell(), sequence };
+        let write = |sequence| {
+            let data = [sequence as u8; 4096];
+            cell.write(extent(sequence), 0, &[VolatileSlice::from(&data[..])]).unwrap();
+            cell.commit_ordered(None).unwrap();
+        };
+        write(1);
+        assert_eq!(cell.make_version(), Err(Errno::ENOTSUP));
+        assert!(versions().is_empty(), "a refused version was made");
+        write(2);
+        for sequence in [1, 2] {
+            let mut read = [0; 4096];
+            cell.read(extent(sequence), 0, &mut [VolatileSliceMut::from(&mut read[..])]).unwrap();
+            assert_eq!(read, [sequence as u8; 4096]);
+        }
+    }
+
+    drop(ephemeral);
+    let made = persistent.make_version().unwrap();
+    assert_eq!(versions().iter().map(|listed| listed.id).collect::<Vec<_>>(), [made.version]);
 }

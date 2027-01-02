@@ -540,7 +540,8 @@ If the daemon goes, by a crash, a kill or running out of memory, each VM sees it
 A VMM snapshots a VM with the device, and restores the snapshot, as many times as it likes, each restored VM with a cell of its own: a zygote's children, suspend-to-RAM, a VM moved to another host.
 The snapshot holds the device's state and names a version of the cell.
 A restore opens a cell forked from that version, or the cell the VM had, if nothing else changed it.
-A host-local ephemeral cell is reopened in place, as of the commit the snapshot recorded.
+A VM with an ephemeral cell can't be snapshotted this way, as the cell ends with the VM: the snapshot is refused (`ENOTSUP`) before anything of the VM changes.
+Such a VM can only move to another host, its cells with it.
 
 **A disk** needs nothing of its guest: with the VM paused, the daemon commits what the window holds that the image doesn't, scanning the window's private pages rather than trusting the runs the guest reported, applies the pending discards, and makes the version.
 The window's mappings are in no snapshot: a restore attaches the forked cell's image at its committed size.

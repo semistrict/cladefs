@@ -127,10 +127,10 @@ pub(super) fn keep_private_pages(
 impl Vm {
     /// Persists its guest memory, Firecracker having saved its device state, its vCPUs paused,
     /// and answers what came of it: the version made, or why none was. Its private pages written
-    /// into the memory cell's image, the image committed, a version made of it (an ephemeral
-    /// cell checkpointed); then each node they were in mapped anew, from the image, so that what
-    /// was private is shared again. Failing before the remap, it leaves the VM as it was, its
-    /// pages private still; a remap failing ends the VM, its memory then neither.
+    /// into the memory cell's image, the image committed, a version made of it (none of an
+    /// ephemeral cell, which moves whole); then each node they were in mapped anew, from the
+    /// image, so that what was private is shared again. Failing before the remap, it leaves the VM
+    /// as it was, its pages private still; a remap failing ends the VM, its memory then neither.
     ///
     /// Its windows' private pages are written into the image too, at each window's part of the
     /// layout, and the record of what its windows map with them ([`record`], board 14696), which
@@ -590,23 +590,24 @@ impl Vm {
         result
     }
 
-    /// A version of its memory cell, made now, its image flushed; of an ephemeral cell, a
-    /// checkpoint: what a persist answers, which `/snapshot/create` returns. Its cell, and the
-    /// version (`CellVersion`'s fields), or 0 and what the checkpoint committed, ephemeral, as a
-    /// memory cell's snapshot was answered before (`memory_cell`).
+    /// A version of its memory cell, made now, its image flushed: what a persist answers, which
+    /// `/snapshot/create` returns. Its cell, and the version (`CellVersion`'s fields); version 0 of
+    /// an ephemeral cell, which has none: its memory moves with the cell, whole.
     pub(super) fn version(&self) -> Result<serde_json::Value, Error> {
         let cell = self.cell().cell();
         if self.cell().is_ephemeral() {
+            // Its VM, paused, is about to go elsewhere: what it was answered for is local before it
+            // does, or it is told now, while it is whole and can go on here, as its disks' cells
+            // are (`Request::Mappings`).
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
-            let committed = (self.runtime)
+            (self.runtime)
                 .block_on(Box::pin(async {
                     self.cell().commit_image_frees().await?;
-                    self.cell().quiesce_ephemeral().await
+                    self.cell().flush_commits().await
                 }))
-                .map_err(|err| Error::Core(err.context("checkpointing its memory cell")))?;
+                .map_err(|errno| Error::cell("committing its memory cell", errno))?;
             return Ok(serde_json::json!({
-                "tenant": cell.tenant, "cell": cell.id, "version": 0,
-                "committed": committed, "ephemeral": true,
+                "tenant": cell.tenant, "cell": cell.id, "version": 0, "ephemeral": true,
             }));
         }
         // cladefs: outside the simulation: a VM memory thread blocks on the runtime.

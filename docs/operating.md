@@ -900,9 +900,12 @@ There are two ways to capture the memory cell version:
    For a full versioned snapshot with backend-served pmem, Firecracker rejects `mem_file_path`.
    - `PUT /snapshot/create` returns `200 OK` with `cladefsd`'s JSON reply:
      - Persistent memory cell: `{"tenant": <u64>, "cell": <u64>, "version": <u64>, "ephemeral": false}`.
-     - Ephemeral memory cell: refused with `{"error": "<message>"}`, unless the snapshot is `for_migration`.
+     - Ephemeral memory cell, in a snapshot `for_migration` alone: `{"tenant": <u64>, "cell": <u64>, "version": 0, "ephemeral": true}`.
      - Persist error inside `cladefsd`: `200 OK` with `{"error": "<message>"}`.
        **Always check for the `"error"` key** before treating the snapshot as persisted.
+   - **A VM with an ephemeral cell, a disk's or its memory's, can't be suspended:** the request fails before anything of the VM changes or a file is written, and the VM can be resumed.
+     Give the VM persistent cells alone, or move it with a snapshot `for_migration`.
+     Its extent devices find this, so a VM with none is not refused: never suspend one whose memory cell is ephemeral.
    - To take a sparse `Diff` memory file from a `Mappings` VM, pass `"snapshot_type": "Diff"` with `"mem_file_path": "<diff.mem>"`.
 2. **Importing an existing Firecracker memory file (`ImportMemory` / `cladefsctl import-memory`):** call `ImportMemory(file, tenant, make_version=true)` (zero pages are discarded as holes).
 
@@ -1622,7 +1625,7 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 
 | Format | Versions | On a mismatch |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `44` (not frozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `45` (not frozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (not frozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen from `46` | Refused by name (`ENOTSUP`). |
 | Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen from `1` | Refused at open. Unknown fields are read past and kept. |
@@ -1633,7 +1636,7 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 | Block devices (`block_device::format::FORMAT`) | Frozen from `3` | Disk, SQLite, and memory cell B-trees. |
 | KMS objects & wrapped keys (`extent_keys::kms`) | Frozen from `bucket` 1, `bucket wrapped` 2, `local`/`real`/`aws`/`openbao` 1 | Refused as unauthentic before calling external KMS. |
 | Ephemeral host journal (`cladefs_core::ephemeral_host::FORMAT`) | Frozen from `2` | The `incarnation` an earlier build kept in `[disk].ephemeral_journal`. The daemon removes it at boot, unread. |
-| Firecracker snapshot extent state (`virtio_extent::persist::FORMAT`) | Frozen from `3` | The restore is refused. |
+| Firecracker snapshot extent state (`virtio_extent::persist::FORMAT`) | Frozen from `3` | The restore is refused. One that names an ephemeral cell, which earlier builds wrote, is read, and its restore refused (`ENOTSUP`). |
 | Machine snapshot metadata (`machined`) | Frozen from `2` | The restore is refused. |
 | Peer service (`peer.proto`, `cladefsd::peers`) | Each family's range read and version written | Hosts of two builds work together while each reads what the other writes. An ephemeral live migration or a Peer WAL session is refused with `ENOTSUP` otherwise. |
 

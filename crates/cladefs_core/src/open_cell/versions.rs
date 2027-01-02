@@ -29,9 +29,9 @@ pub struct CellVersion {
     pub version: u64,
 }
 
-/// cladefs: what a VM snapshot records for one extent device (`CellClient::snapshot_cell`):
-/// either a bucket-backed version (restored by forking on any host), or a host-local ephemeral
-/// cell quiesced at its latest commit (restored in place on the same host).
+/// cladefs: a cell as a VM snapshot's saved extent device names it (`virtio_extent::persist`), a
+/// frozen format's type, which keeps every form a build ever wrote. What is made and restored now
+/// is a [`CellVersion`] alone.
 #[derive(
     Clone,
     Copy,
@@ -45,8 +45,8 @@ pub struct CellVersion {
 pub enum CellSnapshot {
     /// A bucket-backed version of a cell, forked on restore.
     Version(CellVersion),
-    /// A host-local ephemeral cell quiesced at commit `committed`, reopened in place on restore
-    /// (`EEXIST` if the cell was modified or replaced since the snapshot).
+    /// An ephemeral cell, as of commit `committed`: read, as old snapshots hold it, and refused,
+    /// as the cell ended with the VM the snapshot was taken of. Nothing writes it.
     LocalEphemeral {
         /// The cell's tenant.
         tenant: u64,

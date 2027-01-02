@@ -1111,6 +1111,10 @@ impl crate::embedded::ServedTo for Peer {
     fn gone(&self) -> bool {
         Peer::gone(self)
     }
+
+    fn pid(&self) -> Option<libc::pid_t> {
+        (!self.is_self()).then_some(Peer::pid(self))
+    }
 }
 
 /// Direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`) state owned by [`Vm`].

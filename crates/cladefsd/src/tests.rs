@@ -1716,6 +1716,9 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
         fn gone(&self) -> bool {
             self.0.load(Ordering::SeqCst)
         }
+        fn pid(&self) -> Option<libc::pid_t> {
+            None
+        }
     }
     host();
     let daemon = crate::Daemon::process();
