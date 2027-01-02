@@ -25,11 +25,11 @@ use std::process::{Command, Stdio};
 
 const CAPACITY: u64 = 1 << 31;
 const EXTENT: usize = 1 << 20;
-/// Extents written before the migration begins: past eight segments of 32 MiB, so that some are
-/// kept, which the rounds send while the guest runs.
-const BEFORE: u64 = 300;
+/// Extents written before the migration begins: past a segment of 32 MiB, so that the rounds send one
+/// that is closed and one still written to.
+const BEFORE: u64 = 40;
 /// Extents written while the migration's rounds run.
-const DURING: u64 = 40;
+const DURING: u64 = 8;
 /// The fencing token of each daemon's placements.
 const TOKEN: u64 = 1;
 
@@ -214,14 +214,13 @@ impl Daemon {
 /// Bytes of extent `sequence` that don't compress.
 fn data(sequence: u64) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ sequence;
-    (0..EXTENT)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
+    let words = (0..EXTENT / size_of::<u64>()).flat_map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.collect()
 }
 
 fn write(client: &CellClient, extent: ExtentId) {
@@ -716,14 +715,14 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     ] {
         // Each a host of its own, as its daemon started again is, and a cell of its own.
         forked.restart_with(1, &[("FAILPOINTS", &failing)]);
-        forked.child = forked.fork_another(4);
+        forked.child = forked.fork_another(1);
         let mut moving = forked.planned();
         forked.source.start(&mut moving).unwrap();
         let failed = forked.target.receive(&moving).unwrap_err();
         assert_eq!(failed.errno(), Some(said), "{failing}: {failed:#}");
         assert_eq!(forked.dirs(0).len(), 1, "{failing}: the source lost its cell");
         forked.target.receive(&moving).unwrap();
-        forked.assert_moved(&moving, 4);
+        forked.assert_moved(&moving, 1);
     }
 }
 

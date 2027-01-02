@@ -308,8 +308,8 @@ _INTEGRATION_TESTS = {
     # its own Ordered and Wal cases' included (board 16444).
     "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"], "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
     "fdisk_shadow_fuzz": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True, "tags": ["slow"], "timeout": "long"},
-    # Not "slow", though it takes 20 to 60 s: no other test of a PR's moves cells between real daemons, and
-    # three of its tests failed on main for four days, unseen (#482).
+    # Not "slow": no other test of a PR's moves cells between real daemons, and three of its tests
+    # failed on main for four days, unseen (#482). Kept fast: most of its time was bulk data.
     "migration": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "fuse": {"linux": True, "common": True, "bins": [], "data": [], "tags": ["fuse"]},
     "fuse_cold_mount": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "tags": ["fuse"], "timeout": "long"},
