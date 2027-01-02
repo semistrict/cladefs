@@ -191,7 +191,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_host_drains_once_its_vms_have_moved
-  migration/handover.rs migration/handover/pre_copy.rs
+  migration/handover.rs migration/handover/described.rs migration/handover/pre_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs staged_cells_wait_for_their_offer_and_no_longer
   copies.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_disk_back_within_a_drain_holds_it_up_no_longer
@@ -353,9 +353,10 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_move_wai
   cell/index.rs upload/offering.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   cached.rs cell.rs cell/commit.rs cell/ephemeral.rs cell/flush.rs cell/framer.rs
-  cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs
+  cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs cell_dirs.rs cell_dirs/shuttle_tests.rs
+  dir.rs durability.rs extents.rs footprint.rs
   framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
-  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs
+  mem.rs metered.rs on_disk.rs pages.rs pool.rs
   raw.rs relocations.rs seals.rs segments.rs shared.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs unuploaded.rs upload.rs upload/ages.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
