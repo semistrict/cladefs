@@ -56,7 +56,7 @@ class Budgets(unittest.TestCase):
         self.assertEqual([check["budget"] for check in report[0]["checks"]],
                          ["memory", "uploads", "disk"])
         self.assertIn("cladefsd-stats.txt: written for each guest byte: raw 1.0 copied 0.0 "
-                      "framed 0.5 own 0.0 log 0.0 io 1.51", said)
+                      "framed 0.5 own 0.0 io 1.51", said)
         self.assertEqual(report[0]["figures"]["cpu_ns_per_request"], 2000000000 // 410)
 
     def test_a_sample_past_the_memory_budget_fails(self):
