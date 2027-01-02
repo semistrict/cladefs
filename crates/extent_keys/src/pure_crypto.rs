@@ -199,6 +199,7 @@ pub struct HostGcm {
     pub open: fn(&[u8; KEY_LEN], &[u8; 12], &[u8], &mut [u8], &[u8; TAG_LEN]) -> Option<bool>,
 }
 
+// The process's: what it runs in has one AES-GCM. The simulator doesn't build this (`pure-crypto`).
 static HOST_GCM: OnceLock<HostGcm> = OnceLock::new();
 
 /// Has `host` seal and open from now on. The first one given stays.
