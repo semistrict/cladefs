@@ -25,9 +25,10 @@ enum Broken {
     SameIncarnation,
     SourceTokenOfEphemeral,
     TargetTokenOfEphemeral,
+    SourceIncarnationOfPersistent,
 }
 
-const BROKEN: [Broken; 16] = [
+const BROKEN: [Broken; 17] = [
     Broken::Missing,
     Broken::NoCells,
     Broken::TwoCells,
@@ -44,6 +45,7 @@ const BROKEN: [Broken; 16] = [
     Broken::SameIncarnation,
     Broken::SourceTokenOfEphemeral,
     Broken::TargetTokenOfEphemeral,
+    Broken::SourceIncarnationOfPersistent,
 ];
 
 /// A number a sender may put anywhere: the edges as often as the rest.
@@ -62,16 +64,18 @@ fn rising() -> impl Strategy<Value = (u64, u64)> {
 }
 
 fn persistent() -> impl Strategy<Value = HandoverCell> {
-    (rising(), number(), number()).prop_map(|((source_token, target_token), committed, epoch)| {
-        HandoverCell {
+    (rising(), number(), number(), number()).prop_map(
+        |((source_token, target_token), committed, epoch, target_incarnation)| HandoverCell {
             source_token,
             target_token,
             committed,
             // Commits have a writer.
             writer_epoch: if committed == 0 { epoch } else { epoch.max(1) },
+            // Its target's may be left out.
+            target_incarnation,
             ..Default::default()
-        }
-    })
+        },
+    )
 }
 
 fn ephemeral() -> impl Strategy<Value = HandoverCell> {
@@ -157,6 +161,9 @@ fn broken(mut plan: CellHandover, broken: Broken) -> Option<CellHandover> {
         Broken::SameIncarnation => HandoverCell { target_incarnation: 7, ..ephemeral },
         Broken::SourceTokenOfEphemeral => HandoverCell { source_token: 1, ..ephemeral },
         Broken::TargetTokenOfEphemeral => HandoverCell { target_token: 1, ..ephemeral },
+        Broken::SourceIncarnationOfPersistent => {
+            HandoverCell { source_incarnation: 1, ..persistent }
+        }
     };
     plan.cells = vec![cell];
     Some(plan)
@@ -179,8 +186,9 @@ proptest! {
         prop_assert_eq!(decoded.committed, said.committed);
         prop_assert_eq!(decoded.writer_epoch, said.writer_epoch);
         let (tokens, incarnations) = match decoded.mode {
-            Mode::Persistent { source_token, target_token } => {
-                ((source_token, target_token), (0, 0))
+            Mode::Persistent { source_token, target_token, target_inc } => {
+                prop_assert_ne!(target_inc, Some(0));
+                ((source_token, target_token), (0, target_inc.unwrap_or(0)))
             }
             Mode::Ephemeral { source_inc, target_inc } => ((0, 0), (source_inc, target_inc)),
         };
@@ -222,7 +230,7 @@ fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
 fn a_late_abort_on_a_persistent_target_says_the_cell_left_when_shredded_or_reopened() {
     const TARGET: u64 = 8;
     let cell = CellId { tenant: 0, id: 9 };
-    let mode = Mode::Persistent { source_token: 10, target_token: 12 };
+    let mode = Mode::Persistent { source_token: 10, target_token: 12, target_inc: None };
     let p = plan(cell, mode);
     let target_copy = p.copy_of(70 << 32);
     let path = cladefs_core::copies::path(Path::new("/cells"), cell, target_copy);
@@ -260,7 +268,8 @@ fn a_late_abort_on_a_persistent_target_says_the_cell_left_when_shredded_or_reope
 fn a_colliding_source_copy_tag_never_overrides_source_ownership() {
     const SOURCE: u64 = 5;
     let cell = CellId { tenant: 0, id: 9 };
-    let persistent = plan(cell, Mode::Persistent { source_token: 10, target_token: 12 });
+    let persistent =
+        plan(cell, Mode::Persistent { source_token: 10, target_token: 12, target_inc: None });
     let ephemeral = plan(cell, Mode::Ephemeral { source_inc: SOURCE, target_inc: 6 });
 
     for (p, owner) in [(&persistent, None), (&ephemeral, Some(SOURCE))] {

@@ -43,10 +43,14 @@ use bucket_cell::{
         self,
         handover::{Offer, Target, move_cell},
     },
-    layout::{CellId, Head},
+    layout::{CellId, Head, WalId},
     object_bucket::ObjectBucket,
 };
-use cladefs_core::{Errno, copies::at as copy_at};
+use cladefs_core::{
+    Errno,
+    copies::at as copy_at,
+    open_cell::{LiveCell, OfferedCell, UntoldOffer},
+};
 use host_fs::aio;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -110,8 +114,16 @@ fn failed(e: impl Into<anyhow::Error>) -> Status {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
-    Persistent { source_token: u64, target_token: u64 },
-    Ephemeral { source_inc: u64, target_inc: u64 },
+    /// `target_inc` is its target's incarnation, if the plan names it.
+    Persistent {
+        source_token: u64,
+        target_token: u64,
+        target_inc: Option<u64>,
+    },
+    Ephemeral {
+        source_inc: u64,
+        target_inc: u64,
+    },
 }
 
 /// The hand-over of one cell.
@@ -149,7 +161,7 @@ impl Plan {
         if req.secret.len() != 32 || req.secret.iter().all(|&v| v == 0) || c.cell == 0 {
             return Err(invalid());
         }
-        let mode = if c.source_incarnation != 0 || c.target_incarnation != 0 {
+        let mode = if c.source_incarnation != 0 || (c.source_token, c.target_token) == (0, 0) {
             if c.source_incarnation == 0
                 || c.target_incarnation == 0
                 || c.source_incarnation == c.target_incarnation
@@ -166,7 +178,11 @@ impl Plan {
             {
                 return Err(invalid());
             }
-            Mode::Persistent { source_token: c.source_token, target_token: c.target_token }
+            Mode::Persistent {
+                source_token: c.source_token,
+                target_token: c.target_token,
+                target_inc: (c.target_incarnation != 0).then_some(c.target_incarnation),
+            }
         };
         let key: [u8; 32] = Sha256::digest(req.encode_to_vec()).into();
         Ok(Self {
@@ -180,16 +196,35 @@ impl Plan {
         })
     }
 
-    /// Refuses a plan that names another host than this one as the target of its ephemeral cell: its
-    /// source, asked by mistake, or one at the address of a host that was lost, whose incarnation
-    /// the cell's head would name (board 19633). A persistent one's tokens name no host.
-    fn names_as_target(&self, d: &Daemon) -> Result<(), Status> {
+    /// The incarnation of the host that the plan moves its cell to, if it names it.
+    fn target(&self) -> Option<u64> {
         match self.mode {
-            Mode::Ephemeral { target_inc, .. } if target_inc != incarnation(d) => {
+            Mode::Ephemeral { target_inc, .. } => Some(target_inc),
+            Mode::Persistent { target_inc, .. } => target_inc,
+        }
+    }
+
+    /// Refuses a plan that names another host than this one as its target: its source, asked by
+    /// mistake, or one at the address of a host that was lost, whose incarnation an ephemeral cell's
+    /// head would name (board 19633).
+    fn names_as_target(&self, d: &Daemon) -> Result<(), Status> {
+        match self.target() {
+            Some(target) if target != incarnation(d) => {
                 Err(saying(Errno::ESTALE, "the plan moves its cell to another host".to_owned()))
             }
-            Mode::Ephemeral { .. } | Mode::Persistent { .. } => Ok(()),
+            _ => Ok(()),
         }
+    }
+
+    /// Whether the plan may move `offered` to the one host that has, as its backup peer, what its
+    /// bucket lacks of it: once it is there, one daemon's end would lose what two kept.
+    fn may_be_to_backup_of(&self, offered: &OfferedCell) -> bool {
+        let lacking = offered.index.as_ref().is_some_and(|index| !index.segments.is_empty());
+        let backup = offered.head.as_ref().and_then(|head| head.wal_peer.as_ref());
+        lacking
+            && backup.is_some_and(|backup| {
+                self.target().is_none_or(|target| backup.incarnation == WalId::Boot(target))
+            })
     }
 
     fn is_ephemeral(&self) -> bool {
@@ -410,12 +445,8 @@ async fn offered(
     if live.is_ephemeral() != p.is_ephemeral() || !may_move(live.kind(), p.is_ephemeral()) {
         return Err(stale());
     }
-    let refused = |err| failed(anyhow::Error::from(err));
     p.check_log(Some(live.committed().map_err(errno)?))?;
-    let offer = cladefs_core::caller::until_gone(live.offer())
-        .await
-        .ok_or_else(|| errno(Errno::ECONNABORTED))?
-        .map_err(refused)?;
+    let offer = offer_for(p, &live).await?;
     let head = match &offer.cell().head {
         Some(head) => Head::clone(head),
         None => held_cancelable(b, p.cell).await?.head,
@@ -423,6 +454,25 @@ async fn offered(
     let offered = stands(d, p, path, &head, offer.cell().index.clone()).await?;
     offer.stand();
     Ok(offered)
+}
+
+/// Offers `live`, the cell of `p`: once its bucket has all of it, if the plan may move it to its
+/// backup peer.
+async fn offer_for<'a>(p: &Plan, live: &'a LiveCell) -> Result<UntoldOffer<'a>, Status> {
+    use cladefs_core::caller::until_gone;
+    let gone = || errno(Errno::ECONNABORTED);
+    loop {
+        let offer = until_gone(live.offer()).await.ok_or_else(gone)?;
+        let offer = offer.map_err(|err| failed(anyhow::Error::from(err)))?;
+        if !p.may_be_to_backup_of(offer.cell()) {
+            return Ok(offer);
+        }
+        drop(offer);
+        bucket_cell::buggify::probe("handover.uploaded_for_its_backup");
+        // The cell goes on: what it relocates meanwhile is for the next turn.
+        let committed = live.make_local().await.map_err(errno)?;
+        until_gone(live.uploaded(committed)).await.ok_or_else(gone)?.map_err(errno)?;
+    }
 }
 
 /// Has the offer of the cell of `p`, its directory at `path` and its head `head`, which has `index` of
@@ -1068,7 +1118,7 @@ async fn accept(d: &Arc<Daemon>, p: &Plan, peer: &str, coming: &Coming) -> Resul
     if !p.is_ephemeral() {
         host_fs::blocking_async(|| d.host.local().count_handing_over(&staged.path, p.cell)).await;
     }
-    let landed = moved(&b, p, coming, &staged).await;
+    let landed = moved(d, &b, p, coming, &staged).await;
     #[cfg(madsim)]
     if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
         return Err(Status::unavailable("interrupted after its move"));
@@ -1185,7 +1235,7 @@ async fn settle_in(
 ) -> Result<(), Status> {
     host_fs::blocking_async(|| d.host.local().bring(path, p.cell, index)).await.map_err(failed)?;
     match p.mode {
-        Mode::Persistent { source_token, target_token } => {
+        Mode::Persistent { source_token, target_token, .. } => {
             p.check_log(validate(d, path, p.cell, Some(source_token), false).await?)?;
             host_fs::blocking_async(|| {
                 local_cell::place_host_local_on(d.host.local(), path, target_token, false)
@@ -1201,6 +1251,7 @@ async fn settle_in(
 
 /// Moves the cell of `p` here, as `s`: the one write of its head that a hand-over makes.
 async fn moved(
+    d: &Daemon,
     b: &ObjectBucket,
     p: &Plan,
     Coming { digest, offer }: &Coming,
@@ -1208,9 +1259,9 @@ async fn moved(
 ) -> Result<head::Held, Status> {
     let (holder, token) = match p.mode {
         Mode::Persistent { target_token, .. } => (holder(&p.key, digest)?, target_token),
-        Mode::Ephemeral { target_inc, .. } => (target_inc, 0),
+        Mode::Ephemeral { .. } => (0, 0),
     };
-    let target = Target { holder, token, copy: copy_at(&s.path) };
+    let target = Target { host: incarnation(d), holder, token, copy: copy_at(&s.path) };
     move_cell(b, p.cell, offer, target).await.map_err(|err| match err {
         bucket_cell::Error::Stale | bucket_cell::Error::NoCell => offer_ended(p.cell),
         bucket_cell::Error::Decommissioned(_) => {

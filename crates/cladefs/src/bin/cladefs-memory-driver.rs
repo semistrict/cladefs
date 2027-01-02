@@ -434,7 +434,8 @@ mod imp {
     async fn cmd_move(args: &[String]) -> Result<()> {
         const USAGE: &str = "usage: move incarnation GRPC_SOCK | \
              move plan GRPC_SOCK CELL TARGET_INCARNATION SOURCE_PEER | \
-             move plan-persistent GRPC_SOCK CELL SOURCE_PEER SOURCE_TOKEN TARGET_TOKEN | \
+             move plan-persistent GRPC_SOCK CELL SOURCE_PEER SOURCE_TOKEN TARGET_TOKEN \
+             TARGET_INCARNATION | \
              move pre-copy|quiesce|start|receive|finish|abort GRPC_SOCK MOVE";
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let [step, grpc_sock, ref rest @ ..] = args[..] else { bail!(USAGE) };
@@ -452,12 +453,11 @@ mod imp {
                 moving.allow(&mut daemon).await.context("AllowCellPreCopy")?;
                 println!("{}", moving.to_hex());
             }
-            ("plan-persistent", &[cell, peer, source_token, target_token]) => {
+            ("plan-persistent", &[cell, peer, source_token, target_token, target]) => {
                 let moving = CellMove::new_persistent(
                     parse_cell(cell)?,
-                    peer,
-                    source_token.parse()?,
-                    target_token.parse()?,
+                    (source_token.parse()?, peer),
+                    (target_token.parse()?, target.parse()?),
                 );
                 moving.allow(&mut daemon).await.context("AllowCellPreCopy")?;
                 println!("{}", moving.to_hex());

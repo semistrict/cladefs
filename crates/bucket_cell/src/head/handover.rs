@@ -54,7 +54,10 @@ impl Offer {
 /// Whom a hand-over gives a cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// The incarnation of the target's host, for an ephemeral cell; the holder of its writer's taking, for a persistent one.
+    /// The incarnation of the target's host: whose an ephemeral cell is from then on, and which is no
+    /// backup peer of a persistent one it was that of.
+    pub host: u64,
+    /// The holder of a persistent cell's writer's taking: 0 for an ephemeral one.
     pub holder: u64,
     /// The fencing token of the writer's placement: 0 for a cell of an incarnation's.
     pub token: u64,
@@ -66,9 +69,14 @@ pub struct Target {
 fn moved(head: &Head, target: Target) -> Result<Head, Error> {
     let next = Head { copy: Some(target.copy), open_host: None, ..head.clone() };
     Ok(match head.ephemeral_owner {
-        Some(_) => Head { ephemeral_owner: Some(target.holder), ..next },
-        // Its backup peer kept (`preserve_peer_on_take`), until the target uploads what it holds.
+        Some(_) => Head { ephemeral_owner: Some(target.host), ..next },
+        // Its backup peer kept (`preserve_peer_on_take`), until the target uploads what it holds,
+        // unless that is the target: its source uploaded all of it then.
         None => Head {
+            wal_peer: head
+                .wal_peer
+                .clone()
+                .filter(|peer| peer.incarnation != layout::WalId::Boot(target.host)),
             epoch: head
                 .epoch
                 .checked_add(1)
@@ -106,8 +114,8 @@ pub async fn move_cell(
             return Err(Error::Stale);
         }
         if head.ephemeral_owner.is_some() && !checked {
-            if incarnation_decommissioned(bucket, target.holder, cell, head.origin()).await? {
-                return Err(Error::Decommissioned(target.holder));
+            if incarnation_decommissioned(bucket, target.host, cell, head.origin()).await? {
+                return Err(Error::Decommissioned(target.host));
             }
             checked = true;
         }

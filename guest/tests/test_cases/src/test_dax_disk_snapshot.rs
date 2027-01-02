@@ -748,8 +748,8 @@ RUN apk add --no-cache e2fsprogs e2fsprogs-extra util-linux && mkdir /mnt/disk
                         target_token: 2,
                         committed: 0,
                         writer_epoch: 0,
-                        // A durable disk cell's hand-over: no host incarnations (storage v11's
-                        // are an ephemeral cell's).
+                        // A persistent cell's hand-over names no source, and needn't name its
+                        // target: an `Ordered` cell has no backup peer that it could be.
                         source_incarnation: 0,
                         target_incarnation: 0,
                     }],

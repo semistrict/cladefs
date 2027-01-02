@@ -2270,6 +2270,7 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
             cell,
             &old_offer,
             Target {
+                host: daemon.boot_id(),
                 holder: head_before.holder,
                 token: head_before.token,
                 copy: head_before.copy.unwrap_or(1).wrapping_add(100).max(1),
@@ -2348,7 +2349,12 @@ fn drain_removes_an_unlanded_staged_copy() {
             &*bucket_for_move,
             cell,
             &old_offer,
-            Target { holder: head_before.holder, token: head_before.token, copy: staged_copy },
+            Target {
+                host: daemon.boot_id(),
+                holder: head_before.holder,
+                token: head_before.token,
+                copy: staged_copy,
+            },
         )
         .await
     });
@@ -2470,7 +2476,12 @@ fn drain_uploads_staged_copy_when_late_move_wins_before_fence() {
             &*b,
             cell,
             &old_offer,
-            Target { holder: head_before.holder, token: head_before.token, copy: staged_copy },
+            Target {
+                host: daemon.boot_id(),
+                holder: head_before.holder,
+                token: head_before.token,
+                copy: staged_copy,
+            },
         )
         .await
         .expect("delayed move_cell must land while fence is paused");

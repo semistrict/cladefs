@@ -1114,7 +1114,8 @@ impl ExecCtx {
         let CellId { tenant, id: cell } = self.cell_of(idx);
         let salt = self.model.alloc_token();
         let secret = (0u8..32).map(|i| (salt as u8).wrapping_add(i)).collect();
-        // Named by its tokens, or if it is ephemeral, by its hosts' incarnations.
+        // Named by its tokens, and its target or not; or if it is ephemeral, by its hosts'
+        // incarnations.
         let (tokens, incarnations) = if self.model.cells[idx].is_ephemeral() {
             let (Some(source), Some(target)) = (self.incarnation(src), self.incarnation(dst))
             else {
@@ -1131,7 +1132,9 @@ impl ExecCtx {
             }
             ((0, 0), (source, target))
         } else {
-            ((self.model.cells[idx].token, self.model.alloc_token()), (0, 0))
+            let named = madsim::rand::thread_rng().gen_bool(0.5);
+            let target = self.incarnation(dst).filter(|_| named).unwrap_or(0);
+            ((self.model.cells[idx].token, self.model.alloc_token()), (0, target))
         };
         let part = HandoverCell {
             cell,

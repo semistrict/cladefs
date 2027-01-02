@@ -2709,11 +2709,12 @@ mod linux_main {
                     let moved = cladefs::CellId { tenant, id: cell };
                     let source_token = req_u64(req, "source_token", 0);
                     let target_token = req_u64(req, "target_token", 0);
+                    let target = req_u64(req, "incarnation", 0);
                     let moving = if source_token != 0 && target_token != 0 {
-                        CellMove::new_persistent(moved, peer, source_token, target_token)
+                        let (from, to) = ((source_token, peer), (target_token, target));
+                        CellMove::new_persistent(moved, from, to)
                     } else {
                         let source = cell_move::incarnation(client).await?.into_inner();
-                        let target = req_u64(req, "incarnation", 0);
                         CellMove::new(moved, (source, peer), target)
                     };
                     moving.allow(client).await?;

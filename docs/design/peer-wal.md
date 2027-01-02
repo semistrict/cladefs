@@ -148,6 +148,12 @@ A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
 A take whose `B1` restarted with a fresh incarnation is refused with `WalRestarted`, as waiting for `B1` to come back can never recover the wiped NVMe replica.
 Any other refusal from `B1` (such as a local disk read error) is reported as `WalUnreadable`, and unattended drain keeps retrying transient errors.
 
+**A cell never moves onto its only backup** (`offer_for` in `cladefsd`'s `handover.rs`).
+A hand-over gives `T` all that S3 lacks, which `B1` has too, so that either may end.
+If `T` is `B1`'s own daemon, one end would take both, and with them commits that were answered for.
+`W` therefore uploads everything before it offers the cell, if the plan's `target_incarnation` is `B1`'s, or if the plan names no target and `T` may be `B1`.
+The move's write of `<C>head` then clears a `wal_peer` that names `T` itself, and keeps any other.
+
 ### 6. Orphan Self-Drain on `B1`
 
 A `W` whose record `B1` refused isn't dead: `B1` answers nothing more on its stream, but reads on, its `Trim`s and `Drop` included, and takes `W` for lost only once the stream itself ends.

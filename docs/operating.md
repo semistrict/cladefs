@@ -1155,7 +1155,8 @@ For **each VM**, use the following sequence.
 1. Record a `CellHandover` plan for each of this VM's writable disks and SQLite cells in the control plane's durable inventory, not on either host.
    No two plans may claim the same cell.
    Use a fresh secret of 32 random bytes in each.
-   A persistent cell's names its current placement token and a strictly higher target token.
+   A persistent cell's names its current placement token and a strictly higher target token, and should name the destination's incarnation as `target_incarnation` (`GetStats` there returns it as `incarnation`).
+   The destination may be the backup peer of a `WAL` cell, and a source that can't tell has to [wait for uploads](#a-cell-never-moves-onto-its-only-backup).
    An ephemeral cell's names the two hosts' incarnations instead, with both tokens zero ([Peer live migration of ephemeral cells](#peer-live-migration-of-ephemeral-cells)).
    Keep secrets and tickets out of logs.
    Give all plans of the VM to one destination, and no plan to another.
@@ -1186,6 +1187,7 @@ For **each VM**, use the following sequence.
    It returns the digest of the cell's files and index, and an **offer** of it.
    The cell must hold at least the quiesced commit, and every commit it answered (`DATA_LOSS` otherwise).
    A change of writer invalidates the plan even if the placement token stayed the same and all commits uploaded.
+   It waits for the cell's uploads if the destination may be [the cell's backup peer](#a-cell-never-moves-onto-its-only-backup).
    Save each digest and offer with its plan.
    An offer is good for one move: opening the cell on the source, or any other write of its head, ends it.
    A cell has one offer at a time; another plan's is refused with `EBUSY` until the first is aborted.
@@ -1224,7 +1226,22 @@ Use the same secret, cell and tokens when filling in the writer barriers.
 
 If a receive fails or times out, retry the same receive with the original plan, digest and offer before opening any cells.
 The destination goes on with what it had copied whole, and a cell that already moved stays moved.
-If the destination's daemon restarted, it is [a new host](#what-a-hosts-end-takes-with-it): a persistent cell that hadn't moved can still be received there, all of it copied again, and one that had moved is lost with its host.
+If the destination's daemon restarted, it is [a new host](#what-a-hosts-end-takes-with-it): it refuses a plan that names its last incarnation (`ESTALE`), so abort that on the source and move the cell by a fresh plan.
+A persistent cell whose plan names no incarnation can still be received there, all of it copied again.
+One that had moved is lost with its host.
+
+#### A cell never moves onto its only backup
+
+A `WAL` cell's answered commits are in two daemons' memory until the bucket has them: the source's and its backup peer's.
+Moved to the backup peer's host, they would be in one, whose end would lose them.
+So the source uploads them first, and `StartCellHandover` answers only once the bucket has all of the cell:
+
+- **if the plan's `target_incarnation` is the backup peer's;**
+- **if the plan names none,** as the source can't tell then.
+
+During a bucket outage such a call waits, with the VM paused.
+Name the destination in every plan, and give a VM with `WAL` cells another destination than their backup peer's host, if there is one, to keep the pause short.
+An `ORDERED` cell has no backup, and never waits.
 
 #### When only some cells of a VM moved
 

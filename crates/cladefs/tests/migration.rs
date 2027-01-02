@@ -427,7 +427,8 @@ impl Forked {
     /// done.
     fn planned_persistent(&self) -> CellMove {
         let cell = CellId { tenant: self.version.tenant, id: self.version.cell };
-        CellMove::new_persistent(cell, &self.peers[0][0], TOKEN, TOKEN + 1)
+        let source = (TOKEN, self.peers[0][0].as_str());
+        CellMove::new_persistent(cell, source, (TOKEN + 1, self.target.incarnation()))
     }
 
     /// A move of the cell from the source to the target, which copied it already.
@@ -709,7 +710,9 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     let made = CellId { tenant: 0, id: client.cell() };
     write(&client, ExtentId { cell: made.id, sequence: 1 });
     drop(client);
-    let mut moving = CellMove::new_persistent(made, &forked.peers[0][0], TOKEN, TOKEN + 1);
+    let source = (TOKEN, forked.peers[0][0].as_str());
+    let mut moving =
+        CellMove::new_persistent(made, source, (TOKEN + 1, forked.target.incarnation()));
     let failed = forked.source.allow(&moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
     let failed = forked.source.start(&mut moving).unwrap_err();

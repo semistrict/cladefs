@@ -479,7 +479,7 @@ mod handoff {
     async fn hand_over(bucket: &impl Bucket, cell: CellId) {
         use bucket_cell::head::handover::{Offer, Target, move_cell};
         let head = bucket_cell::head::get(bucket, cell).await.unwrap().unwrap();
-        let target = Target { holder: 42, token: 0, copy: 0xb };
+        let target = Target { host: 42, holder: 0, token: 0, copy: 0xb };
         move_cell(bucket, cell, &Offer::of(&head).unwrap(), target).await.unwrap();
     }
     use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};

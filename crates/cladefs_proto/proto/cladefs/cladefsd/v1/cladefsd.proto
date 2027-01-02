@@ -150,7 +150,9 @@ service Cladefsd {
   // With the guest paused, name its last commit and its writer, for the move's plan.
   rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
   // Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
-  // isn't written. The cell stays in the source's memory as it is: a VM that comes back to it here
+  // isn't written, unless the destination may be the backup peer that has what the bucket lacks of
+  // a WAL cell (HandoverCell.target_incarnation): that is uploaded first, as one host would have all
+  // of it otherwise. The cell stays in the source's memory as it is: a VM that comes back to it here
   // ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
   // none of a cell that is open (EBUSY).
   rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
@@ -1721,7 +1723,9 @@ message HandoverCell {
   // QuiesceCellHandover.
   // Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
   uint64 source_incarnation = 7;
-  // Destination host incarnation (GetStats) for an ephemeral cell hand-over.
+  // Destination host incarnation (GetStats). An ephemeral cell's hand-over needs it. A persistent
+  // cell's should have it: the destination refuses a plan that names another host (ESTALE), and
+  // StartCellHandover waits for uploads if this is the cell's backup peer, or zero.
   uint64 target_incarnation = 8;
 }
 

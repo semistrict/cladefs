@@ -4320,30 +4320,17 @@ impl VmExecutor {
         let (_, dst_ip) = self.host_info(dst);
         let peer = format!("{src_ip}:7000");
 
-        let (source_token, target_token, source_inc, target_inc) = if is_eph {
-            let src_inc = match agent_call(
-                src_ip,
-                &json!({ "op": "GetIncarnation" }),
-                Duration::from_secs(3),
-            ) {
-                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    v.get("incarnation").and_then(Value::as_u64).unwrap_or(0)
-                }
-                _ => return Ok(None),
-            };
-            let dst_inc = match agent_call(
-                dst_ip,
-                &json!({ "op": "GetIncarnation" }),
-                Duration::from_secs(3),
-            ) {
-                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    v.get("incarnation").and_then(Value::as_u64).unwrap_or(0)
-                }
-                _ => return Ok(None),
-            };
-            if src_inc == 0 || dst_inc == 0 {
+        // A persistent cell's names its target or not: then its source uploads a `Wal` cell first.
+        let named = is_eph || self.model.cells[idx].token % 2 == 0;
+        let target_inc = match named.then(|| fetch_incarnation(dst_ip)) {
+            Some(None) => return Ok(None),
+            Some(Some(incarnation)) => incarnation,
+            None => 0,
+        };
+        let (source_token, target_token, source_inc) = if is_eph {
+            let Some(src_inc) = fetch_incarnation(src_ip) else {
                 return Ok(None);
-            }
+            };
             if self.model.cells[idx]
                 .ephemeral
                 .as_ref()
@@ -4351,12 +4338,12 @@ impl VmExecutor {
             {
                 return Ok(None);
             }
-            (0, 0, src_inc, dst_inc)
+            (0, 0, src_inc)
         } else {
             let src_tok = self.model.cells[idx].token;
             let dst_tok = self.model.alloc_token();
             self.model.cells[idx].takes_asked.insert(dst_tok);
-            (src_tok, dst_tok, 0, 0)
+            (src_tok, dst_tok, 0)
         };
         let secret_hex = self.next_handover_secret_hex();
         Ok(Some(PendingHandover {

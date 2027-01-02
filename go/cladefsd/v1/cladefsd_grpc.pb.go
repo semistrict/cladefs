@@ -229,7 +229,9 @@ type CladefsdClient interface {
 	// With the guest paused, name its last commit and its writer, for the move's plan.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
 	// Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
-	// isn't written. The cell stays in the source's memory as it is: a VM that comes back to it here
+	// isn't written, unless the destination may be the backup peer that has what the bucket lacks of
+	// a WAL cell (HandoverCell.target_incarnation): that is uploaded first, as one host would have all
+	// of it otherwise. The cell stays in the source's memory as it is: a VM that comes back to it here
 	// ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
 	// none of a cell that is open (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
@@ -1170,7 +1172,9 @@ type CladefsdServer interface {
 	// With the guest paused, name its last commit and its writer, for the move's plan.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
 	// Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
-	// isn't written. The cell stays in the source's memory as it is: a VM that comes back to it here
+	// isn't written, unless the destination may be the backup peer that has what the bucket lacks of
+	// a WAL cell (HandoverCell.target_incarnation): that is uploaded first, as one host would have all
+	// of it otherwise. The cell stays in the source's memory as it is: a VM that comes back to it here
 	// ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
 	// none of a cell that is open (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
