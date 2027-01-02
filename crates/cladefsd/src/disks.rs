@@ -195,10 +195,14 @@ async fn own(root: &std::path::Path) -> Result<host_fs::aio::Flock, String> {
     })
 }
 
-/// A configured multi-disk JBOD entry whose root returned `EIO` at boot, retained offline for the
-/// lifetime of this daemon process (board 15027, review 424 #2633, review 427 #2663-#2666):
+/// A configured multi-disk JBOD entry that failed at boot with `EIO`, or takes no writes (`EROFS`,
+/// as ext4 leaves a disk whose journal it aborted), retained offline for the lifetime of this daemon
+/// process, the others serving (board 15027, review 424 #2633, review 427 #2663-#2666):
 /// - None of the daemon's cells is there, as each daemon starts with none.
-/// - `ListDisks` reports it as `DiskHealthOffline` so operators see the degraded disk.
+/// - `ListDisks` reports it as `DiskHealthOffline`, and `cladefsd_disks_offline_at_boot` counts it,
+///   so operators see the degraded disk.
+/// - Nothing is placed on it, a new cell or a backup of another host's: it is none of
+///   [`DiskPool::disks`].
 /// - We intentionally never attempt lazy in-place recovery via `create_dir_all` on an unmounted
 ///   mountpoint; bringing a failed cell disk back online requires repairing/remounting the disk
 ///   and restarting the daemon.
@@ -224,7 +228,7 @@ pub(crate) struct DiskPool {
     /// lack: one brought by a hand-over among them from when it is the cell ([`DiskPool::set`]).
     host: Arc<local_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
-    /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
+    /// Configured disks that failed to open at boot and remain offline for this run.
     degraded: Vec<DegradedDisk>,
     /// Ordered `<disk>/part-cache` directories for every configured disk, including disks that
     /// failed to open with `EIO` during degraded multi-disk boot so the part cache keeps their
@@ -253,6 +257,10 @@ impl DiskPool {
         }
         let multi = entries.len() > 1;
         let is_eio = |err: &std::io::Error| err.raw_os_error() == Some(libc::EIO);
+        // Of what is written below an entry's directory, which is there: one that isn't, on a
+        // read-only file system, is a path configured wrong.
+        let is_disks =
+            |err: &std::io::Error| is_eio(err) || err.raw_os_error() == Some(libc::EROFS);
         let mut dev_counts: HashMap<u64, usize> = HashMap::new();
         let mut roots: HashMap<PathBuf, String> = HashMap::new();
         let mut raw_disks = Vec::with_capacity(entries.len());
@@ -278,22 +286,27 @@ impl DiskPool {
                         format!("disk {id} ({}): the directory of disk {other}", root.display()),
                     ));
                 }
+                // Whatever becomes of it from here on, offline too.
+                roots.insert(root.clone(), id.clone());
                 let owned = own(&root).await.map_err(|err| {
                     let eio = err.contains("Input/output error") || err.contains("os error 5");
                     (eio, format!("disk {id} ({}): {err}", root.display()))
                 })?;
                 let failed = |what: &Path, err: std::io::Error| {
-                    (is_eio(&err), format!("disk {id} ({}): {err}", what.display()))
+                    (is_disks(&err), format!("disk {id} ({}): {err}", what.display()))
                 };
                 // Before this daemon's own is made, its root locked: whatever is there is no live
-                // daemon's.
-                let earlier =
+                // daemon's. Making that is the first write to the disk, which one that its kernel made
+                // read-only fails, whatever its mount's options say.
+                let mut earlier =
                     crate::boot_dir::earlier(&root).await.map_err(|err| failed(&root, err))?;
-                let boot_dir = crate::boot_dir::make(&root, host.boot_id())
+                let make = async || crate::boot_dir::make(&root, host.boot_id()).await;
+                let boot_dir = crate::boot_dir::with_room(&mut earlier, make)
                     .await
                     .map_err(|err| failed(&root, err))?;
                 let cells_dir = boot_dir.join(CELLS_SUBDIR);
-                host_fs::aio::create_dir(&cells_dir)
+                let make = async || host_fs::aio::create_dir(&cells_dir).await;
+                crate::boot_dir::with_room(&mut earlier, make)
                     .await
                     .map_err(|err| failed(&cells_dir, err))?;
                 let part_cache_dir = root.join(PART_CACHE_SUBDIR);
@@ -312,7 +325,6 @@ impl DiskPool {
             .await;
             match opened {
                 Ok((raw, part_cache_dir, root)) => {
-                    roots.insert(root.clone(), id.clone());
                     if let Some(dev) = raw.host_disk.dev() {
                         let count = dev_counts.entry(dev).or_insert(0);
                         *count += 1;
@@ -327,10 +339,14 @@ impl DiskPool {
                     raw_disks.push(raw);
                 }
                 Err((true, msg)) if multi => {
-                    log::warn!(
-                        "cladefsd: retaining failed disk offline at boot (degraded JBOD): {msg}"
+                    log::error!(
+                        "cladefsd: {msg}: serving without this disk, offline until it is repaired \
+                         and the daemon restarted"
                     );
                     part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
+                    // Its part cache's shard is used again once it is back, as it was configured.
+                    let shard = entry.path.join(PART_CACHE_SUBDIR);
+                    HostDisk::expect_on(host.bucket(), &shard, policy.clone());
                     degraded.push(DegradedDisk { id, policy });
                     last_eio = Some(msg);
                 }
@@ -413,8 +429,8 @@ impl DiskPool {
         &self.disks
     }
 
-    /// Configured disks that booted offline due to `EIO` (reported by `ListDisks` as
-    /// `DiskHealthOffline`; review 427 #2664).
+    /// Configured disks that booted offline (reported by `ListDisks` as `DiskHealthOffline`; review
+    /// 427 #2664).
     pub(crate) fn degraded(&self) -> &[DegradedDisk] {
         &self.degraded
     }
@@ -853,6 +869,22 @@ mod tests {
         assert_eq!(pool.find(cell), Ok(Found::Cell(path.clone())));
         host.begin_removal(&path, None);
         assert_eq!(pool.find(cell), Ok(Found::Nowhere));
+    }
+
+    /// A pool refused for one of its disks, which another daemon has, removes nothing from those
+    /// before it: that disk may be anywhere below one of them.
+    #[tokio::test]
+    async fn a_pool_refused_removes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("disk");
+        let inner = outer.join("peer-wal").join("other");
+        let kept = inner.join(CELLS_SUBDIR).join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let _other = own(&inner).await.unwrap();
+        let refused = DiskPool::from_roots(&local_cell::Host::new(), &[outer, inner]).await;
+        let why = refused.err().expect("another daemon's disk taken");
+        assert!(why.contains("another extent daemon owns it"), "{why}");
+        assert!(kept.exists());
     }
 }
 

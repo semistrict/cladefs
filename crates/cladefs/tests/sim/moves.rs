@@ -28,6 +28,7 @@ use cladefs::cladefsd::control::proto::{
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
+use local_cell::Stage;
 use madsim::rand::Rng as _;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -579,6 +580,17 @@ impl ExecCtx {
         cluster::dirs_of(self.cluster.host_node(host), self.cell_of(idx))
     }
 
+    /// Those of [`Self::dirs_of`] that may have the cell: not one that `host`'s daemon is removing,
+    /// which is no cell's any more, and goes later should the disk fail to remove it now.
+    fn copies_of(&self, host: u8, idx: usize) -> Vec<PathBuf> {
+        let dirs = self.cluster.state.daemon(host).map(|daemon| daemon.cell_dirs());
+        let removing = |(dir, stage)| matches!(stage, Stage::Removing { .. }).then_some(dir);
+        let removed: Vec<_> = dirs.into_iter().flatten().filter_map(removing).collect();
+        let mut copies = self.dirs_of(host, idx);
+        copies.retain(|dir| !removed.contains(dir));
+        copies
+    }
+
     /// Whether `host` has a copy of the cell, whole, that a hand-over brought and hasn't moved the cell
     /// to.
     fn has_staged(&self, host: u8, idx: usize) -> bool {
@@ -783,7 +795,7 @@ impl ExecCtx {
         let (cell, ephemeral) = (self.cell_of(m.cell), self.model.cells[m.cell].is_ephemeral());
         match self.ask_to_finish(m.cell, m.src, &m.plan).await {
             Some(Ok(())) => {
-                let left = self.dirs_of(m.src, m.cell);
+                let left = self.copies_of(m.src, m.cell);
                 for copy in copies {
                     assert!(
                         !left.contains(&copy),
@@ -1284,7 +1296,7 @@ impl ExecCtx {
                     let cell_id = self.cell_of(idx);
                     assert!(
                         !self
-                            .dirs_of(src, idx)
+                            .copies_of(src, idx)
                             .iter()
                             .any(|dir| cladefs_core::copies::at(dir) == given),
                         "host {src} finished plan for cell {cell_id} while offered copy \

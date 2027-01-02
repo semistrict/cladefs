@@ -101,3 +101,24 @@ pub fn install() {
         );
     });
 }
+
+/// Lowers how much of a cell a backup peer holds to `CLADEFSD_FALSIM_WAL_RECOVERY_LIMIT` bytes, if
+/// the guest sets it: a commit waits for room on its peer only once the peer holds 1 GiB of the
+/// cell, more than a guest's disk. No other build reads it.
+#[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+pub(crate) fn lower_recovery_limit(daemon: &crate::daemon::Daemon) -> anyhow::Result<()> {
+    use anyhow::{Context as _, ensure};
+
+    const LIMIT: &str = "CLADEFSD_FALSIM_WAL_RECOVERY_LIMIT";
+    let limit = match std::env::var(LIMIT) {
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        limit => limit.context(LIMIT)?,
+    };
+    let bytes: u64 =
+        limit.parse().with_context(|| format!("{LIMIT} is a number of bytes, not {limit:?}"))?;
+    // The least that any storage version allows, so that this only lowers it.
+    let most = local_cell::peer_wal::MAX_RECOVERY_BYTES_AT_ONCE;
+    ensure!((1..=most).contains(&bytes), "{LIMIT} must be from 1 to {most}, got {bytes}");
+    daemon.set_recovery_limit_for_test(bytes);
+    Ok(())
+}

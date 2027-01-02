@@ -35,6 +35,32 @@ pub(crate) async fn make(root: &Path, boot_id: u64) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// What `make` makes on a disk on which `earlier` is what earlier daemons left: on a full one, once
+/// enough of that is deleted, as its daemon, which would delete it in the background, has to boot
+/// first.
+pub(crate) async fn with_room<T>(
+    earlier: &mut Vec<PathBuf>,
+    make: impl AsyncFn() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut stays = Vec::new();
+    let made = loop {
+        let made = make().await;
+        let full =
+            |err: &io::Error| matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT));
+        if !made.as_ref().is_err_and(full) {
+            break made;
+        }
+        let Some(path) = earlier.pop() else { break made };
+        log::warn!("cladefsd: a full disk: deleting {}, an earlier daemon's", path.display());
+        if let Err(err) = host_fs::aio::remove_dir_all(&path).await {
+            log::warn!("cladefsd: deleting {}, an earlier daemon's, later: {err}", path.display());
+            stays.push(path);
+        }
+    };
+    earlier.append(&mut stays);
+    made
+}
+
 /// What earlier daemons left on the disk at `root`, which the caller has locked and made no boot
 /// directory on yet: so that none of these is a live daemon's, now or later.
 pub(crate) async fn earlier(root: &Path) -> io::Result<Vec<PathBuf>> {
@@ -262,6 +288,34 @@ mod tests {
         assert!(std::fs::symlink_metadata(root.join("cells")).is_err(), "the link is there still");
         assert!(kept.iter().all(|name| root.join(name).exists()));
         assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept");
+    }
+
+    /// A daemon boots on a disk that earlier ones left full: as much of theirs goes first as makes
+    /// room, and the rest is left for later.
+    #[tokio::test]
+    async fn earlier_daemons_directories_make_room_on_a_full_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let of = |boot| root.path().join(format!("{PREFIX}{}", base32_id::Short(boot)));
+        for boot in 1..=3 {
+            std::fs::create_dir_all(of(boot).join("cells")).unwrap();
+        }
+        let gone = root.path().join("gone");
+        let full = async || match of(2).exists() {
+            true => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+            false => Ok(()),
+        };
+        let mut left = vec![of(1), of(2), gone, of(3)];
+        with_room(&mut left, full).await.unwrap();
+        assert!(of(1).exists() && !of(2).exists() && !of(3).exists());
+        assert_eq!(left[0], of(1));
+
+        let never = async || io::Result::<()>::Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(with_room(&mut left, never).await.is_err());
+        let read_only = async || io::Result::<()>::Err(io::Error::from_raw_os_error(libc::EROFS));
+        let mut left = vec![of(4)];
+        std::fs::create_dir(of(4)).unwrap();
+        assert!(with_room(&mut left, read_only).await.is_err());
+        assert!(of(4).exists() && left == [of(4)], "deleted for no room");
     }
 
     /// What can't be deleted yet counts against the disk until it can.

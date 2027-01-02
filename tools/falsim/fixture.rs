@@ -30,6 +30,9 @@ const TRIGGER_PROBES: &[&str] = &[
     "peer_wal.ack_via_peer",
     "peer_wal.failover_entered",
     "peer_wal.recovery_staged",
+    "peer_wal.recovery_with_own_extents",
+    "peer_wal.waited_for_room",
+    "peer_wal.sent_after_waiting_for_room",
     "peer_wal.handoff_wait_check",
     "sweep_online_cell_converted",
     "host_lease_reaped",
@@ -103,6 +106,8 @@ pub struct Cluster {
     secondary_bucket: bool,
     nested_vm_handover: bool,
     s3_express_bucket: Option<&'static str>,
+    host_disk_mib: Option<u64>,
+    bucket_disk_mib: Option<u64>,
     virtual_ms: u64,
     budget_ms: u64,
     bucket_env: Vec<&'static str>,
@@ -121,6 +126,8 @@ impl Cluster {
             secondary_bucket: false,
             nested_vm_handover: false,
             s3_express_bucket: None,
+            host_disk_mib: None,
+            bucket_disk_mib: None,
             // Multi-host clusters default to Peer WAL, whose clean SIGTERM drain may wait out
             // `DRAIN_ORPHAN_GRACE` (2 s) + orphan tail uploads under S3 faults on both hosts.
             virtual_ms: 30_000,
@@ -160,6 +167,16 @@ impl Cluster {
     /// the S3 node, all `cladefsd` hosts, and the cluster auditor.
     pub fn s3_express_bucket(mut self, bucket: &'static str) -> Self {
         self.s3_express_bucket = Some(bucket);
+        self
+    }
+
+    pub fn host_disk_mib(mut self, mib: u64) -> Self {
+        self.host_disk_mib = Some(mib);
+        self
+    }
+
+    pub fn bucket_disk_mib(mut self, mib: u64) -> Self {
+        self.bucket_disk_mib = Some(mib);
         self
     }
 
@@ -226,11 +243,12 @@ impl Cluster {
 
         let mut nodes = Vec::new();
         let mut protected = vec!["driver", "bucket"];
+        let bucket_disk_mib = self.bucket_disk_mib.unwrap_or(192);
         let bucket = |name: &str, ip: &str, vars: Vec<String>| {
             json!({
                 "name": name, "ip": ip, "role": "service", "root": root,
                 "command": ["/bin/sh", "/app/guest/bucket.sh"], "env": vars,
-                "mem_mib": 128, "disk_mib": 192, "disk_mount": "/data",
+                "mem_mib": 128, "disk_mib": bucket_disk_mib, "disk_mount": "/data",
             })
         };
 
@@ -293,11 +311,12 @@ impl Cluster {
             if name == "host-b" {
                 vars.extend(self.host_b_env.iter().copied().map(String::from));
             }
+            let host_disk_mib = self.host_disk_mib.unwrap_or(if vm { 512 } else { 128 });
             let mut node = json!({
                 "name": name, "ip": ip, "role": "service", "root": root,
                 "command": ["/bin/sh", "/app/guest/host_explore.sh"], "env": vars,
                 "mem_mib": if vm { 768 } else if sancov { 384 } else { 256 },
-                "disk_mib": if vm { 512 } else { 128 },
+                "disk_mib": host_disk_mib,
                 "disk_mount": "/data",
                 "nested_kvm": vm,
             });
@@ -320,6 +339,7 @@ impl Cluster {
             if let Some(express_bucket) = self.s3_express_bucket {
                 vars.push(format!("CHAOS_AUDIT_BUCKET={express_bucket}"));
             }
+            vars.push(format!("EXPLORE_IO_ERROR_PPM={}", setting("EXPLORE_IO_ERROR_PPM", 0)?));
             vars.extend(
                 [
                     "CHAOS_WORKERS=4",

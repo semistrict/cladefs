@@ -429,7 +429,7 @@ pub use recovery::{Recovered, State, recover};
 #[cfg(feature = "full")]
 pub use wal::{Rebased, TakenCell, Wal};
 #[cfg(feature = "full")]
-pub use writer::{Body, Objects, Writer};
+pub use writer::{Body, MAX_BODY_EIO_RETRIES, Objects, Reading, Unread, Writer};
 
 /// Extent IDs' sequence numbers carry the epoch of the writer that minted them above this bit,
 /// so that a writer never mints an ID one before it minted, even one whose upload landed after it

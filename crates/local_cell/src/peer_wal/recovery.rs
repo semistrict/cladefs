@@ -767,10 +767,14 @@ mod tests {
             dir.fail_after(Some(operations));
             let cut_short = taken(&dir, held()).await;
             dir.fail_after(None);
-            if let Ok(cell) = cut_short {
+            // One open may have failed by the framing of a segment, which its opening doesn't wait for.
+            if let Ok(cell) = cut_short
+                && cell.last_commit().is_ok()
+            {
                 holds(&cell, HELD, &case);
                 break;
             }
+            assert_eq!(dir.index(), None, "{case}");
             holds(&taken(&dir, held()).await.unwrap(), HELD, &case);
             operations += 1;
         }
@@ -1043,11 +1047,10 @@ mod tests {
         lost.write(40, 0, 1).await;
         lost.cell.commit(None).await.unwrap();
 
+        // All that was committed so far, which is all that anyone is answered for.
         lost.cell.capture(u64::MAX).await.unwrap();
         let records = lost.cell.peer_wal_outbox().take(u64::MAX);
         let records = records.into_iter().map(|placed| (*placed.record).clone()).collect();
-        // What it wrote since its last commit, nobody is answered for.
-        lost.cell.write(ExtentId::new(CELL.id, 41), 0, &[1; BLOCK as usize]).await.unwrap();
         lost.cell.close().await.unwrap();
         (bucket.clone(), records, bucket.with_closed(&dir), lost)
     }

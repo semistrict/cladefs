@@ -267,14 +267,42 @@ pub struct Objects {
     pub data_len: u64,
 }
 
-/// Whether to go on reading an object, by its key, that the host's disk fails to read with an error
-/// ([`Writer::while_unreadable`]).
-type Unreadable = dyn Fn(&str, &std::io::Error) -> bool + Send + Sync;
+/// How often a read of an upload [`Body`] refused with local `EIO` is tried again before whoever
+/// runs the writer is asked whether the disk is to be given up on (boards 15186, 19948).
+pub const MAX_BODY_EIO_RETRIES: u32 = 20;
+
+/// How a host's disk failed the reads of an object for its upload, in a row.
+pub struct Unread<'a> {
+    pub key: &'a str,
+    pub error: &'a std::io::Error,
+    /// How often in a row, and how many of them with `EIO`.
+    pub times: u32,
+    pub eio: u32,
+}
+
+/// What whoever runs a writer makes of the reads for an upload that its host's disk fails
+/// ([`Writer::upload_reading`]).
+pub trait Reading: Send + Sync {
+    /// Whether to read it again, after a pause. Given up on, the writer stops. Asked only of errors
+    /// that may pass.
+    fn goes_on(&self, unread: &Unread<'_>) -> bool;
+    /// The object at `key` was read, after it was [`Unread`].
+    fn read(&self, key: &str);
+}
+
+/// Who waits for a shortage for as long as it lasts, and for a disk [`MAX_BODY_EIO_RETRIES`] tries.
+struct GivesUp;
+
+impl Reading for GivesUp {
+    fn goes_on(&self, unread: &Unread<'_>) -> bool {
+        !is_local_eio(unread.error) || unread.eio <= MAX_BODY_EIO_RETRIES
+    }
+
+    fn read(&self, _: &str) {}
+}
 
 pub struct Writer<B: Bucket> {
     bucket: Arc<B>,
-    /// Who is told of an object that its host's disk goes on failing to read ([`Unreadable`]).
-    unreadable: Option<Arc<Unreadable>>,
     cell: CellId,
     epoch: u64,
     /// What its uploads may hold at once, with those of the writers it shares it with.
@@ -592,7 +620,6 @@ impl<B: Bucket> Writer<B> {
         }
         let writer = Self {
             bucket,
-            unreadable: None,
             cell,
             epoch,
             budget: Budget::new(Limits::UNBOUNDED),
@@ -639,15 +666,6 @@ impl<B: Bucket> Writer<B> {
     /// bounded only by how many at once it is asked for.
     pub fn uploading_within(self, budget: Arc<Budget>) -> Self {
         Self { budget, ..self }
-    }
-
-    /// Asks `unreadable` whether to go on, each time the host's disk fails to read an object it
-    /// uploads with `EIO`, past [`Writer::MAX_BODY_EIO_RETRIES`]. Without, it gives up then, and stops.
-    pub fn while_unreadable(
-        self,
-        unreadable: impl Fn(&str, &std::io::Error) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        Self { unreadable: Some(Arc::new(unreadable)), ..self }
     }
 
     /// The memory budget its uploads share.
@@ -1021,17 +1039,28 @@ impl<B: Bucket> Writer<B> {
     /// which no other writer writes. cladefs: in a span of its own, `upload.segment`, its bucket's
     /// requests children of it (`crate::trace`, TASK-258).
     pub async fn upload(&self, segment: u64) -> Result<(), Error> {
+        self.upload_reading(segment, &GivesUp).await
+    }
+
+    /// Uploads segment `segment`, as [`Writer::upload`] does, going on reading it for as long as
+    /// `reading` says.
+    pub async fn upload_reading(&self, segment: u64, reading: &dyn Reading) -> Result<(), Error> {
         let span = trace::Span::start("upload.segment");
         span.set_cell(self.cell);
         span.set_count(trace::SEGMENT, segment);
-        let uploaded = span.around(self.upload_segment(segment, &span)).await;
+        let uploaded = span.around(self.upload_segment(segment, &span, reading)).await;
         span.result(&uploaded);
         uploaded
     }
 
     /// Uploads segment `segment`, as [`Writer::upload`] says, saying its extents and bytes on
     /// `span`.
-    async fn upload_segment(&self, segment: u64, span: &trace::Span) -> Result<(), Error> {
+    async fn upload_segment(
+        &self,
+        segment: u64,
+        span: &trace::Span,
+        reading: &dyn Reading,
+    ) -> Result<(), Error> {
         let (footer, framed, own) = {
             let inner = self.inner();
             // Always surface a stored permanent error instead of reporting `Ok(())` for pending
@@ -1057,14 +1086,14 @@ impl<B: Bucket> Writer<B> {
             let check = |bytes: &[u8]| {
                 extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))
             };
-            match self.create(&key, &body, check).await? {
+            match self.create(&key, &body, check, reading).await? {
                 Created::Created(_) => Ok(()),
                 Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another extent"))),
             }
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
-        // Keep this site's original line so existing seeds still select it (board 17903).
-        let at_once = if crate::buggify!(0.5) { 1 } else { OWN_AT_ONCE };
+        // By this site's original line, so that existing seeds still select it (board 17903).
+        let at_once = if crate::buggify::fires(file!(), 982, 0.5) { 1 } else { OWN_AT_ONCE };
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
         }
@@ -1077,7 +1106,7 @@ impl<B: Bucket> Writer<B> {
             }
         };
         failpoint!("writer::upload");
-        match self.create(&key, &framed, taken).await {
+        match self.create(&key, &framed, taken, reading).await {
             Err(error) => Err(self.stop(error)),
             Ok(Created::Created(_)) => {
                 failpoint!("writer::uploaded");
@@ -1098,10 +1127,6 @@ impl<B: Bucket> Writer<B> {
         }
     }
 
-    /// How often a read of an upload [`Body`] refused with local `EIO` is tried again before whoever
-    /// runs the writer says whether to go on ([`Writer::while_unreadable`]; boards 15186, 19948).
-    const MAX_BODY_EIO_RETRIES: u32 = 20;
-
     /// Waits until every offloaded `spawn_blocking` [`Body::read`] task started by this writer has
     /// finished executing and dropped its captured `Body`, read buffer, and [`fetch::Slot`]
     /// (board 17253).
@@ -1113,18 +1138,17 @@ impl<B: Bucket> Writer<B> {
 
     /// Reads `body` for upload, retrying transient local resource shortages (`EMFILE`, `ENFILE`,
     /// `ENOMEM`, `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) and local
-    /// `EIO`, for as long as [`Writer::while_unreadable`] says, without permanently stopping the
-    /// writer (boards 15186, 19948): a disk works again, and a writer stopped takes no more of what
-    /// its cell was answered for. Acquires the memory
-    /// budget slot per attempt and drops it across retry pauses so other uploads can make progress
-    /// and free descriptors/memory.
+    /// `EIO`, for as long as `reading` says, without permanently stopping the writer (boards 15186,
+    /// 19948): a disk works again, and a writer stopped takes no more of what its cell was answered
+    /// for. Acquires the memory budget slot per attempt and drops it across retry pauses so other
+    /// uploads can make progress and free descriptors/memory.
     async fn read_body_for_upload(
         &self,
         key: &str,
         body: &Body,
+        reading: &dyn Reading,
     ) -> Result<(Vec<u8>, crate::fetch::Slot), Error> {
-        let mut failures: u32 = 0;
-        let mut eio_attempts: u32 = 0;
+        let (mut times, mut eio) = (0u32, 0u32);
         loop {
             if let Some(error) = &self.inner().stopped {
                 return Err(error.clone());
@@ -1171,8 +1195,11 @@ impl<B: Bucket> Writer<B> {
             // One that failed holds no budget while it waits.
             match read {
                 Ok((mut bytes, mut grant)) => {
-                    if eio_attempts > Self::MAX_BODY_EIO_RETRIES {
-                        log::info!("cladefs: {key} read for its upload after {eio_attempts} EIO");
+                    if times > 0 {
+                        reading.read(key);
+                    }
+                    if eio > MAX_BODY_EIO_RETRIES {
+                        log::info!("cladefs: {key} read for its upload after {eio} EIO");
                     }
                     // Release oversized Vec-doubling slack from repacked/encoded payloads before
                     // shrinking the budget slot so the slot reflects actual heap bytes held across
@@ -1184,32 +1211,25 @@ impl<B: Bucket> Writer<B> {
                     return Ok((bytes, grant));
                 }
                 Err(err) => {
-                    if transient_local_resource(&err) {
-                        failures = failures.saturating_add(1);
-                        if failures == 1 {
-                            log::warn!(
-                                "cladefs: transient local error reading upload body for {key}: \
-                                 {err}; retrying"
-                            );
-                        }
-                        self.bucket.pause(failures).await;
-                    } else if is_local_eio(&err)
-                        && (eio_attempts < Self::MAX_BODY_EIO_RETRIES
-                            || self.unreadable.as_ref().is_some_and(|goes_on| goes_on(key, &err)))
-                    {
-                        eio_attempts = eio_attempts.saturating_add(1);
-                        failures = failures.saturating_add(1);
-                        // Not each, as it may be until the disk is replaced.
-                        if eio_attempts == 1 || eio_attempts == Self::MAX_BODY_EIO_RETRIES + 1 {
-                            log::warn!(
-                                "cladefs: local EIO reading upload body for {key} \
-                                 ({eio_attempts} in a row): {err}; retrying"
-                            );
-                        }
-                        self.bucket.pause(failures).await;
-                    } else {
+                    let is_eio = is_local_eio(&err);
+                    if !is_eio && !transient_local_resource(&err) {
                         return Err(Error::Read(format!("{key}: {err}")));
                     }
+                    times = times.saturating_add(1);
+                    eio = eio.saturating_add(u32::from(is_eio));
+                    if !reading.goes_on(&Unread { key, error: &err, times, eio }) {
+                        return Err(Error::Read(format!("{key}: {err}, {times} times in a row")));
+                    }
+                    // Not each, as it may be until the disk is replaced.
+                    if times == 1 || (is_eio && eio == MAX_BODY_EIO_RETRIES + 1) {
+                        log::warn!(
+                            "cladefs: reading upload body for {key} failed {times} times in a row: \
+                             {err}; retrying"
+                        );
+                    }
+                    self.bucket.pause(times).await;
+                    // A bucket in memory doesn't pause: whoever ends this gets to run.
+                    yield_once().await;
                 }
             }
         }
@@ -1234,8 +1254,9 @@ impl<B: Bucket> Writer<B> {
         key: &str,
         body: &Body,
         check: impl FnOnce(&[u8]) -> Result<(), Error>,
+        reading: &dyn Reading,
     ) -> Result<Created, Error> {
-        let (bytes, _grant) = self.read_body_for_upload(key, body).await?;
+        let (bytes, _grant) = self.read_body_for_upload(key, body, reading).await?;
         check(&bytes)?;
         self.put_object(key, bytes).await
     }
@@ -2058,13 +2079,26 @@ pub fn newborn(cell: CellId, epoch: u64) -> (State, Chain) {
     (state, chain)
 }
 
+/// Lets what else the current thread polls run first.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| match std::mem::replace(&mut yielded, true) {
+        true => std::task::Poll::Ready(()),
+        false => {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 fn transient_local_resource(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
     matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)
         || host_fs::transient_errno(err, false)
 }
 
-/// Whether `err` is a local host `EIO` (`Writer::MAX_BODY_EIO_RETRIES`, board 15186).
+/// Whether `err` is a local host `EIO` ([`MAX_BODY_EIO_RETRIES`], board 15186).
 fn is_local_eio(err: &std::io::Error) -> bool {
     err.raw_os_error() == Some(libc::EIO)
 }
@@ -2111,7 +2145,9 @@ mod read_body_tests {
             let writer_task = Arc::clone(&writer);
             let task = tokio::spawn(async move {
                 futures::future::Abortable::new(
-                    async move { writer_task.read_body_for_upload("segments/test", &body).await },
+                    async move {
+                        writer_task.read_body_for_upload("segments/test", &body, &GivesUp).await
+                    },
                     reg,
                 )
                 .await

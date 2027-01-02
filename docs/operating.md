@@ -484,6 +484,12 @@ The disk governor samples each filesystem every 100 ms (`fstatvfs`) and immediat
 - **Per-disk dirty budget:** `[[disks]].dirty_budget` (or `[disk].dirty_budget`) caps dirty `PageCache` pages on that disk's dedicated flusher thread.
 - **Placement modes and health:** `placement` is `read_write` (new cells + writes + part-cache fills), `drain` (no new cells; existing cells and fills continue), or `read_only` (writes and fills refused with `ENOSPC`; reads continue).
   Runtime health (`online` / `suspect` / `offline` / `returning`) tracks consecutive I/O failures and automatically isolates failing drives without stalling healthy ones.
+- **A disk that fails at boot:** of several `[[disks]]`, one that fails with `EIO` as `cladefsd` opens it, or that is read-only then, as ext4 leaves a disk whose journal it aborted, doesn't keep `cladefsd` from starting: the others serve.
+  It is `offline` in `cladefsctl disks`, counted by the metric `cladefsd_disks_offline_at_boot`, and named with its error in the log.
+  No cell or backup is placed on it, and no cell is missed for it, as each daemon takes its cells from the bucket.
+  Repair or remount it, then restart `cladefsd`.
+  A disk that fails later in the boot, once `cladefsd` opened it, can still end the boot; the next one finds it read-only.
+  A `path` that doesn't exist and can't be made for a read-only file system above it is refused, as configured wrong, but an empty mount point there counts as a disk that failed.
 - **Runtime control:** inspect with `cladefsctl disks` (`ListDisks`) and adjust caps, headroom, dirty budget, or placement live with `cladefsctl set-disk ID ...` (`SetDiskGovernance`).
 - **Ephemeral cells:** `[disk].ephemeral_journal` turns them on.
   It names a directory, in which nothing is kept any more.
@@ -513,8 +519,8 @@ A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends noth
 - **Making a version** of a cell with a commit half made on such a disk fails with `EBUSY` until that commit is made.
 - **Uploads** go on once the disk does.
   A disk failing with `EIO` for more than about a second has what waits for an upload (`SyncCell`, a drain, a commit past its lag) fail with `EIO`; ask again once it works.
-  One that refuses only the reads of what is to be uploaded has them fail after about a minute, and `cladefsd` logs `local EIO reading upload body` with the object's key.
-  It goes on trying for as long as it has the cell, whether or not a VM does, and nothing committed after what can't be read is uploaded meanwhile.
+  One that fails only the reads of what is to be uploaded has them fail after a minute or more, each time it fails one again, and `cladefsd` logs `reading upload body for` with the object's key.
+  It goes on trying for as long as it has the cell, whether or not a VM does, and the bucket acknowledges no commit from the one that can't be read on.
   If the disk never answers, `DropCell` gives the cell up, and a drain does at its deadline: it then goes on from what the bucket has, as after the loss of its host.
   On a full disk they wait, as uploads are what makes room.
   A disk that refuses the record of an upload alone holds nothing up at first; past 1024 segments uploaded and not recorded so, uploads wait for it.

@@ -1780,16 +1780,7 @@ async fn peer_wal_orphan_drain_retries_after_transient_upload_failure() {
 
     // Controlled drain on the backup peer must retry orphan self-drain (`E2 -> E3`), upload `s3`,
     // clear `<C>head.wal_peer`, drop its replica, and finish cleanly instead of wedging.
-    let b1_handle = nodes[(b1_host - 1) as usize].clone();
-    let b1_node = b1_handle.id();
-    let drained = b1_handle
-        .spawn(async move { daemon_on(b1_node).unwrap().drain(Duration::from_secs(15)).await })
-        .await
-        .unwrap();
-    assert!(
-        drained.is_ok(),
-        "backup peer wedged during SIGTERM drain after transient upload::gather failure: {drained:?}"
-    );
+    drain_within(&nodes[(b1_host - 1) as usize], Duration::from_secs(15)).await;
 
     wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
 

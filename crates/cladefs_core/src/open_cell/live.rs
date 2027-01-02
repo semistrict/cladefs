@@ -181,9 +181,8 @@ impl LiveCell {
     /// still reads and changes nothing of it after. Holds no thread while it waits; a cell dropped
     /// unclosed blocks.
     ///
-    /// What its bucket lacks of it, its uploader cut short ([`LiveCell::cut_short`]), stays for its
-    /// next opening here. It fails, closed all the same, if the cell failed, and neither its bucket
-    /// nor its backup peer has all that it committed: that is lost ([`LocalCell::close`]).
+    /// It fails, closed all the same, if the cell failed, and neither its bucket nor its backup peer
+    /// has all that it committed: that is lost ([`LocalCell::close`]).
     pub async fn close(&self) -> Result<()> {
         // At once, before any wait: what opens the cell again meanwhile waits for it (board 11340).
         self.local.closing();
@@ -398,18 +397,13 @@ impl LiveCell {
         deleted.map_err(crate::bucket::failed)
     }
 
-    /// Has its close, to come or under way, upload nothing more: what it hasn't goes on elsewhere.
-    pub fn cut_short(&self) {
-        if let Some(uploader) = &self.uploader {
-            uploader.cut_short();
-        }
-    }
-
     /// Has its close, to come or under way, leave what its bucket lacks of it, neither uploaded nor
     /// kept: the cell is deleted, and nobody needs it.
     pub fn give_up(&self) {
         self.given_up.store(true, std::sync::atomic::Ordering::Release);
-        self.cut_short();
+        if let Some(uploader) = &self.uploader {
+            uploader.cut_short();
+        }
     }
 
     /// The number of the open cell's latest commit.

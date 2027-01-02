@@ -1790,7 +1790,8 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
             Op::ShredCell { cell_idx: 0 },
         ];
         out.push(tape::encode_schedule(&Schedule {
-            madsim_seed: 4_261_412_911,
+            // One whose bucket faults let the cells be made, as about nine in ten do.
+            madsim_seed: 4_261_412_912,
             buggify_salt: 0x1dff,
             config: cfg,
             ops,

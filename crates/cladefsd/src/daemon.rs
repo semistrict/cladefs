@@ -174,8 +174,8 @@ pub struct Daemon {
     pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
     /// Transport-agnostic Peer WAL client installed when peering is configured.
     pub(super) peer_wal_client: OnceLock<Arc<dyn local_cell::peer_wal::PeerWalClient>>,
-    /// The most bytes of a cell a backup peer holds, if a test set another.
-    #[cfg(any(test, feature = "testing"))]
+    /// The most bytes of a cell a backup peer holds, if a test or a Falsim guest set another.
+    #[cfg(any(test, feature = "testing", falsim_cov))]
     recovery_limit: OnceLock<u64>,
     /// Optional `[peers].zone` failure-domain hint preferred when picking a backup peer.
     pub(super) peer_zone: OnceLock<Option<String>>,
@@ -312,7 +312,7 @@ const _: () = {
             part_cache,
             peer_wal_store,
             peer_wal_client,
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(any(test, feature = "testing", falsim_cov))]
             recovery_limit,
             peer_zone,
             accepting,
@@ -384,7 +384,7 @@ const _: () = {
         assert_send_sync(part_cache);
         assert_send_sync(peer_wal_store);
         assert_send_sync(peer_wal_client);
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(any(test, feature = "testing", falsim_cov))]
         assert_send_sync(recovery_limit);
         assert_send_sync(peer_zone);
         assert_send_sync(accepting);
@@ -468,7 +468,7 @@ impl Daemon {
             part_cache: Mutex::new(None),
             peer_wal_store: OnceLock::new(),
             peer_wal_client: OnceLock::new(),
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(any(test, feature = "testing", falsim_cov))]
             recovery_limit: OnceLock::new(),
             peer_zone: OnceLock::new(),
             accepting: Mutex::new(Vec::new()),
@@ -577,7 +577,7 @@ impl Daemon {
 
     /// The most bytes of a cell a backup peer holds, by the storage version of the daemon's bucket.
     pub(super) fn recovery_limit(&self) -> RecoveryLimit {
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(any(test, feature = "testing", falsim_cov))]
         if let Some(limit) = self.recovery_limit.get() {
             return RecoveryLimit::Fixed(*limit);
         }
@@ -586,7 +586,7 @@ impl Daemon {
 
     /// Sets [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
     /// little data; every daemon of a cluster has the same.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "testing", falsim_cov))]
     pub fn set_recovery_limit_for_test(&self, limit: u64) {
         self.recovery_limit.set(limit).expect("the recovery limit is set once");
     }

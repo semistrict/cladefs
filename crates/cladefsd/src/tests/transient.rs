@@ -1890,7 +1890,7 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
 #[test]
 fn an_abandoned_sync_leaves_its_cell_as_it_should_be() {
     use crate::control::proto::{CellKind, CreateCellRequest, SyncCellRequest};
-    let _bucket = Bucket::host();
+    let bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
     let (daemon, runtime, mut client) = controlled(dir.path());
     let making =
@@ -1921,14 +1921,15 @@ fn an_abandoned_sync_leaves_its_cell_as_it_should_be() {
     assert!(!daemon.table.is_waited_for(&crate::cells::cell_dir_key(&path)));
     drop(held);
 
-    // Brought into memory.
-    let (opening, goes_on) = pause_failpoint("open_cell::assembling");
+    // Brought into memory, its bucket answering nothing meanwhile.
+    bucket.proxy.set_mode(Mode::Stall);
     let call = sync();
-    opening.recv_timeout(HEALED_WITHIN).expect("SyncCell opens the cell");
+    let opens = || daemon.cleanup_work.count() > 0;
+    eventually(HEALED_WITHIN, Poll::Sleep(10), opens);
+    assert!(opens(), "SyncCell doesn't open the cell");
     abandon(call);
-    assert!(daemon.cleanup_work.count() > 0, "a drain would not wait for the opening");
-    drop(goes_on);
-    fail::remove("open_cell::assembling");
+    assert!(opens(), "a drain would not wait for the opening");
+    bucket.proxy.set_mode(Mode::Serve);
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, HEALED_WITHIN));
     assert_eq!(drained, Ok(()), "the cell's opening left something behind");
     assert!(daemon.table.is_empty(), "the cell stayed in memory");
@@ -2546,6 +2547,9 @@ fn segment_sizes(bucket: &Bucket) -> BTreeMap<String, u64> {
 fn a_read_for_an_upload_fails_once(overwrites: bool, errno: Option<i32>) -> u64 {
     const LEN: usize = 128 << 10;
     let bucket = Bucket::host();
+    // Both commits in one segment, however long apart: what waits for the second closes it.
+    let interval = &crate::Daemon::process().default_upload_interval;
+    interval.set(Duration::from_secs(3600)).expect("set before any cell is made");
     let rule = failing_reads(errno.unwrap_or(libc::EIO));
     let injector = Injector::install([&rule], fault_injection::seed());
     injector.exempt();

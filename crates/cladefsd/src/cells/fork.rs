@@ -616,7 +616,10 @@ pub(crate) async fn make_version(
     let uploading = async move {
         let uploaded = live.uploaded_detailed(epoch).await;
         if keep_last.is_some() {
-            on.versions.invalidate_cell_block_readers(live.cell());
+            match uploaded {
+                Ok(_) => on.versions.settled(live.cell(), epoch),
+                Err(_) => on.versions.unsettled(live.cell(), epoch),
+            }
         }
         uploaded.map_err(|err| {
             error_of(format_args!("uploading version {id:x} of {}", path.display()), err)

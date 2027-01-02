@@ -19,8 +19,9 @@ use bucket_cell::faults::{Gate, Odds};
 use bucket_cell::head;
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
-    AbortCellHandoverRequest, CellHandover, CellKind, DeleteCellRequest, FsyncLevel, HandoverCell,
-    PlaceCellRequest, ReceiveCellHandoverRequest, StatCellResponse,
+    AbortCellHandoverRequest, CellHandover, CellKind, DeleteCellRequest, DiskHealthMode,
+    DiskPlacementMode, FsyncLevel, HandoverCell, ListDisksRequest, PlaceCellRequest,
+    ReceiveCellHandoverRequest, SetDiskGovernanceRequest, StatCellResponse,
 };
 use cladefs::cladefsd::migration::TargetFault;
 use cladefs::cladefsd::{drain::Left, guest::Guest};
@@ -262,6 +263,24 @@ impl Scene {
             Err(status) if errno(&status) == Some(cladefs::Errno::ESTALE) => None,
             Err(status) => panic!("host {host}: {status}"),
         }
+    }
+
+    /// Has the source make its new cells on `disk` of its two.
+    async fn makes_on(&self, disk: usize) {
+        let placed = async move {
+            use DiskPlacementMode::{DiskPlacementDrain, DiskPlacementReadWrite};
+            let mut client = connect(SOURCE).await;
+            for (at, placement) in [(disk, DiskPlacementReadWrite), (1 - disk, DiskPlacementDrain)]
+            {
+                let governed = SetDiskGovernanceRequest {
+                    id: format!("disk-{at}"),
+                    placement: Some(placement as i32),
+                    ..SetDiskGovernanceRequest::default()
+                };
+                client.set_disk_governance(governed).await.unwrap();
+            }
+        };
+        self.manager.spawn(placed).await.unwrap();
     }
 
     /// Waits until `host` uploaded every commit of `cell` it holds.
@@ -683,6 +702,60 @@ async fn a_drain_uploads_what_moved_unheard(level: FsyncLevel) {
     scene.found_by(other, &cell).await;
 }
 of_each_level!(a_drain_uploads_what_moved_unheard);
+
+/// A disk read-only as its daemon boots, as ext4 leaves one it found an error on, keeps its daemon
+/// from serving nothing: it is offline, and nothing new goes there. What was there the bucket has, as
+/// whatever a daemon leaves, so the cell opens on the other disk and a drain answers Ok. Repaired, and
+/// the daemon started again, it takes cells again.
+#[madsim::test]
+async fn a_read_only_disk_keeps_no_other_from_serving() {
+    let kept = Kept { extra_rw_disks: 1, ..Kept::peer_wal(3) };
+    let scene = Scene::of(3, kept, world()).await;
+    let broken = madsim::rand::random::<usize>() % 2;
+    scene.makes_on(broken).await;
+    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
+    scene.gate.set(Odds::NONE);
+    scene.uploaded(SOURCE, &cell).await;
+    let disk = scene.roots[0].join(format!("disk{broken}"));
+    let on_it = async |id: CellId| {
+        let disk = disk.clone();
+        let at =
+            async move { serving().await.cell_path(id).is_some_and(|at| at.starts_with(disk)) };
+        scene.node(SOURCE).spawn(at).await.unwrap()
+    };
+    let offline = async || {
+        let listing = async move { connect(SOURCE).await.list_disks(ListDisksRequest {}).await };
+        let disks = scene.manager.spawn(listing).await.unwrap().unwrap().into_inner().disks;
+        assert_eq!(disks.len(), 2, "{disks:?}");
+        let offline = |disk: &&_| disk.state == DiskHealthMode::DiskHealthOffline as i32;
+        disks.iter().filter(offline).count()
+    };
+    assert!(on_it(cell.id()).await, "where the cell was made");
+    let node = scene.node(SOURCE).id();
+    kill_down(node).await;
+    drop(guest);
+    host_fs::faults::make_read_only(node, &disk);
+    node_local::start(node);
+    scene.serves(SOURCE).await;
+
+    assert_eq!(offline().await, 1);
+    scene.found_by(SOURCE, &cell).await;
+    assert!(!on_it(cell.id()).await, "the cell on the disk offline");
+    for _ in 0..6 {
+        let made = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
+        assert!(!on_it(CellId { tenant: 0, id: made }).await, "a new cell on the disk offline");
+    }
+    scene.drained(SOURCE, DRAIN).await.unwrap_or_else(|left| panic!("{left}"));
+
+    host_fs::faults::revive_disk(node, &disk);
+    restart_host(node).await;
+    scene.serves(SOURCE).await;
+    assert_eq!(offline().await, 0);
+    scene.makes_on(broken).await;
+    let made = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
+    assert!(on_it(CellId { tenant: 0, id: made }).await, "no new cell on the disk repaired");
+    scene.found_by(SOURCE, &cell).await;
+}
 
 /// A cell moved as soon as it was made: its source took it and never wrote to it, so that its head
 /// is as a take under way leaves it. A drain doesn't wait for that take to end, which it never does.
