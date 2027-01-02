@@ -303,6 +303,9 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         .await
         .unwrap();
 
+    let of_v1 = segments_of(&bucket, cell).await;
+    assert_ne!(of_v1, [""; 0], "`v1` has no segment to reclaim");
+
     // Host 2 opens `v1` cold via `Opening::SqliteVersion` (wrong kind `DiskVersion` is refused).
     let (reader_ready_tx, reader_ready_rx) = tokio::sync::oneshot::channel();
     let (reader_verify_tx, reader_verify_rx) = tokio::sync::oneshot::channel();
@@ -364,9 +367,9 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         })
         .await
         .unwrap();
-    // Flush a deterministic checkpoint past `v1` while host 2's reader still pins it, so `v1`'s
-    // segment is superseded for the live cell (surviving GC pass 1 via the reader's ref, then
-    // reclaimed on pass 2 once the reader closes).
+    // The cell's checkpoint past `v1`, its last before it leaves host 1's memory, comes while host
+    // 2's reader still pins `v1`, so `v1`'s segment is superseded for the live cell (surviving GC
+    // pass 1 via the reader's ref, then reclaimed on pass 2 once the reader closes).
     mgr.spawn(async move {
         connect(1)
             .await
@@ -379,6 +382,7 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
     })
     .await
     .unwrap();
+    checkpointed(&bucket, cell).await;
 
     let mut gc = Collector::new();
     gc.collect(&*bucket, 1).await.unwrap();
@@ -404,12 +408,47 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         assert!(!bound.passed(), "host ref did not retire after close: {bound}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
-    let after = gc.collect(&*bucket, 2).await.unwrap();
-    assert!(after.deleted > 0, "GC must reclaim dropped version after last reader closes");
+    gc.collect(&*bucket, 2).await.unwrap();
+    // By the collector, or by the cell's writer, which cleans up too while it is in memory.
+    let left = segments_of(&bucket, cell).await;
+    assert!(
+        of_v1.iter().all(|key| !left.contains(key)),
+        "the dropped version's segments stay after its last reader closes: {of_v1:?} of {left:?}"
+    );
 
     drop(ended);
     let violations = bucket_cell::buggify::violations();
     assert!(violations.is_empty(), "protocol violations: {violations:?}");
+}
+
+/// Waits until `cell`, all of it in `bucket`, has a checkpoint there past its every segment: its
+/// writer's last, made as its guest went, before it leaves its host's memory.
+async fn checkpointed(bucket: &ObjectBucket, cell: CellId) {
+    let uploaded = segments_of(bucket, cell).await;
+    let newest = uploaded.iter().filter_map(|key| match bucket_cell::layout::kind(key) {
+        bucket_cell::layout::Kind::Segment { segment, .. } => Some(segment),
+        _ => None,
+    });
+    let newest = newest.max().unwrap();
+    let bound = Bound::new(Duration::from_secs(60));
+    loop {
+        let head = bucket_cell::head::get(bucket, cell).await.unwrap().unwrap();
+        if head.checkpoint.is_some_and(|(segment, _)| segment >= newest) {
+            break;
+        }
+        assert!(!bound.passed(), "no checkpoint past segment {newest}, {bound}: {head:?}");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The keys of the segments that `cell` has in `bucket`.
+async fn segments_of(bucket: &ObjectBucket, cell: CellId) -> Vec<String> {
+    let listed = bucket_cell::bucket::list(bucket, &cell.prefix()).await.unwrap();
+    let keys = listed.into_iter().map(|meta| meta.key);
+    keys.filter(|key| {
+        matches!(bucket_cell::layout::kind(key), bucket_cell::layout::Kind::Segment { .. })
+    })
+    .collect()
 }
 
 struct AheadBucket {
@@ -546,15 +585,17 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             if let Some(parent) = dir.parent() {
                 host_fs::create_dir_all_durably(parent).map_err(cladefs::Error::new)?;
             }
-            cladefs::OpenCell::create_at_version_with_on(
-                &host,
-                &dir,
-                (&url, bucket_cell::cell::Kind::Disk),
-                desc,
-                vid,
-                || Ok(()),
-            )
+            Ok::<_, cladefs::Error>(())
         })?;
+        cladefs::OpenCell::create_at_version_with_on(
+            &host,
+            &dir,
+            (&url, bucket_cell::cell::Kind::Disk),
+            desc,
+            vid,
+            || Ok(()),
+        )
+        .await?;
         let keeping = cladefs_core::host_cell::keeping_on(&host)?;
         let arena = cladefs_core::pages::Arena::new_on(&host).map_err(cladefs::Error::new)?;
         cladefs_core::open_cell::Opening::keeping_on(
@@ -782,8 +823,9 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         })
         .await
         .unwrap();
-    // Drop and retake the cell on host 1 so its clean-shutdown checkpoint lands past vid2
-    // (making vid2's segments eligible for GC once the crashed reader's pin is reaped).
+    // Past vid2, which makes its segments eligible for GC once the crashed reader's pin is reaped. Then
+    // drop and retake the cell on host 1.
+    checkpointed(&bucket, cell).await;
     manager
         .spawn(async move {
             let mut client = connect(1).await;
@@ -1641,17 +1683,16 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
             capacity: 1 << 24,
             cell: cell1,
         };
-        host_fs::may_block(|| {
-            host_fs::create_dir_all_durably(dir.parent().unwrap()).unwrap();
-            cladefs::OpenCell::create_at_version_with_on(
-                &host,
-                &dir,
-                (&url, bucket_cell::cell::Kind::Disk),
-                desc,
-                vid1,
-                || Ok(()),
-            )
-        })
+        host_fs::may_block(|| host_fs::create_dir_all_durably(dir.parent().unwrap()).unwrap());
+        cladefs::OpenCell::create_at_version_with_on(
+            &host,
+            &dir,
+            (&url, bucket_cell::cell::Kind::Disk),
+            desc,
+            vid1,
+            || Ok(()),
+        )
+        .await
         .unwrap();
         let keeping = cladefs_core::host_cell::keeping_on(&host).unwrap();
         let arena = cladefs_core::pages::Arena::new_on(&host).unwrap();

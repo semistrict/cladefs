@@ -40,7 +40,6 @@ FAKE_BIN_TESTS = {
         "sim_corpus_reaches_all_modes_and_buggify_sites",
         "sim_coverage_guided_smoke",
         "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take",
-        "logs_need_to_follow_needs_wal_follows",
         "workloads::zombies::takes_needs_x",
         "workloads::zombies::takes_needs_y",
     ],
@@ -343,9 +342,10 @@ class RunTest(unittest.TestCase):
         return phases
 
     def test_ignored_mutation_fails_even_when_searches_are_skipped(self):
-        with mock.patch.dict(os.environ, {"FAKE_IGNORED": "logs_need_to_follow_needs_wal_follows"}):
+        mutated = "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take"
+        with mock.patch.dict(os.environ, {"FAKE_IGNORED": mutated}):
             status, _, calls, _ = self.run_seeds({}, "--no-searches")
-        self.assertIn("missing active negative test for wal_follows", str(status))
+        self.assertIn("missing active negative test for wal_preserve_on_take", str(status))
         self.assertEqual(calls, [])
 
     def test_every_seed_runs_and_only_known_failures_pass(self):
@@ -357,8 +357,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1", "searches"])
         self.assertEqual(phases[-2][1], ONCE)
         self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x",
-                                         "workloads::zombies::takes_needs_y",
-                                         "logs_need_to_follow_needs_wal_follows"})
+                                         "workloads::zombies::takes_needs_y"})
         self.assertEqual(bazel_calls[0][0], "build")
         self.assertEqual(calls[0]["headroom"], "0")
         self.assertEqual(calls[0]["peer_tls"], "crates/cladefs/tests/peer-tls")
@@ -411,8 +410,7 @@ class RunTest(unittest.TestCase):
         phases = self.phase_sequence(calls)
         self.assertEqual(phases[-1][0][0], "searches")
         self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x",
-                                         "workloads::zombies::takes_needs_y",
-                                         "logs_need_to_follow_needs_wal_follows"})
+                                         "workloads::zombies::takes_needs_y"})
         self.assertEqual(phases[-2][1], ONCE)
         for _, test_set in phases[:-2]:
             self.assertFalse(any("_needs_" in t for t in test_set) or test_set & ONCE)

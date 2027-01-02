@@ -4,12 +4,11 @@
 
 //! board 17698: a daemon given its memory (`[memory].bytes`, its governor's ceiling) holds its
 //! caches within it, and its work within the bounds scaled to it ([`dirty`], [`uploads`]), while its
-//! cells write with the bucket refusing their uploads, and as it starts again after a kill: its boot
-//! scan finds the cells, opens them, replays their logs and uploads what they hold while their VMs
-//! open them again. Falsim's full_chaos suite saw a guest's kernel kill such a daemon at 183
-//! MiB of anonymous memory against 64 MiB, seconds after a crash, its page cache and its uploads
-//! going by defaults of their own (256 MiB, 512 MiB) that no budget of its scaled; one daemon serves
-//! every tenant of its host, so that a restart past its memory is a crash loop of every tenant's.
+//! cells write with the bucket refusing their uploads, and as the bucket answers again: it uploads
+//! all that they hold at once, while their VMs, gone meanwhile, open them again. Falsim's full_chaos
+//! suite saw a guest's kernel kill such a daemon at 183 MiB of anonymous memory against 64 MiB, its
+//! page cache and its uploads going by defaults of their own (256 MiB, 512 MiB) that no budget of its
+//! scaled; one daemon serves every tenant of its host, so that its end is every tenant's.
 //!
 //! The daemon's own word of what each holder holds (its stats file's `sustained:` and `uploads:`
 //! lines) is held to its bounds; the kernel's of what the process holds (`RssAnon` and
@@ -43,7 +42,7 @@ fn uploads() -> u64 {
     local_cell::upload::default_upload_memory_for(MEMORY)
 }
 
-/// The cells written before the kill, each this much in extents of [`EXTENT`], committed every
+/// The cells written while the bucket refuses their uploads, each this much in extents of [`EXTENT`], committed every
 /// [`COMMIT`]: more than the daemon's caches and uploads may hold together.
 const CELLS: usize = 4;
 const PER_CELL: usize = 40 << 20;
@@ -286,11 +285,6 @@ fn field(lines: &str, kind: &str, name: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// The commits the daemon whose stats are `lines` made local so far (`local_lag_count`).
-fn local_commits(lines: &str) -> u64 {
-    field(lines, "daemon:", "local_lag_count").unwrap_or(0)
-}
-
 /// The bytes `/proc/PID/status` says of `field`, in KiB there.
 fn kib(status: &str, field: &str) -> u64 {
     let value = status.lines().find_map(|line| line.strip_prefix(field));
@@ -340,7 +334,7 @@ fn past(phase: &str, peaks: &Peaks) -> Vec<String> {
 }
 
 #[test]
-fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
+fn a_daemon_given_its_memory_keeps_to_it_writing_and_catching_up() {
     let setup = Setup::new();
 
     // Cells made while the bucket answers, then written while it refuses every write: their
@@ -379,29 +373,13 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
             });
         }
     });
-    // Its ordered commits made local, as the daemon says, before it is killed: as many as were
-    // made at least, and no more made for a second (the cells' makings' commits among them).
-    let commits = (CELLS * PER_CELL / COMMIT) as u64;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let (mut local, mut since) = (0, Instant::now());
-    while local < commits || since.elapsed() < Duration::from_secs(1) {
-        assert!(Instant::now() < deadline, "the cells' {commits} commits never made local");
-        std::thread::sleep(Duration::from_millis(100));
-        let now = local_commits(&std::fs::read_to_string(&setup.stats).unwrap_or_default());
-        if now != local {
-            (local, since) = (now, Instant::now());
-        }
-    }
     drop(clients);
-    let writing = watch.stop();
-    drop(daemon);
-    let mut over = past("writing", &writing);
+    let mut over = past("writing", &watch.stop());
 
-    // Started again with the bucket answering, slowly, as the exploration's does: the boot scan's
-    // cells opened, their logs replayed and their segments uploaded, while their VMs open them
-    // again, all at once.
+    // The bucket answering, slowly, as the exploration's does: the cells' segments uploaded, while
+    // their VMs open them again, all at once.
+    let watch = Watch::start(daemon.id(), setup.stats.clone());
     setup.fault("latency-ms=100");
-    let (daemon, watch) = setup.start();
     let reopened: Vec<CellClient> = std::thread::scope(|scope| {
         let opening: Vec<_> = cells
             .iter()
@@ -410,17 +388,16 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
         opening.into_iter().map(|opening| opening.join().unwrap()).collect()
     });
     for client in &reopened {
-        assert_eq!(client.root().unwrap(), PER_CELL.to_le_bytes(), "the last commit recovered");
+        assert_eq!(client.root().unwrap(), PER_CELL.to_le_bytes(), "not its last commit");
     }
-    // Until every cell's commits uploaded, the recovered ones among them: an uploaded commit of each.
+    // Until every cell's commits are uploaded: an uploaded commit of each.
     std::thread::scope(|scope| {
         for client in &reopened {
             scope.spawn(move || client.commit(None).unwrap());
         }
     });
     drop(reopened);
-    let restarting = watch.stop();
+    over.extend(past("catching up", &watch.stop()));
     drop(daemon);
-    over.extend(past("starting again", &restarting));
     assert!(over.is_empty(), "past the daemon's budget:\n{}", over.join("\n"));
 }

@@ -22,7 +22,7 @@ use extent_device::DeviceHolder;
 use local_cell::peer_wal::{
     InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalStore,
 };
-use local_cell::{CellId, Description, HeldParts, HostDir, LocalCell, Options as LocalOptions};
+use local_cell::{CellId, Described, Description, HeldParts, Options as LocalOptions};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
@@ -209,10 +209,10 @@ impl StressEnv {
         };
 
         let peer_wal = if cfg.fsync == FsyncMode::Wal {
-            let wal_dir = root_dir.join("peer-wal");
+            let peer_boot_id = bucket_cell::Host::new().boot_id();
+            let wal_dir = root_dir.join(format!("backup-{}", base32_id::Short(peer_boot_id)));
             std::fs::create_dir_all(&wal_dir)?;
             let host_disk = bucket_cell::host_disk::HostDisk::of(&wal_dir)?;
-            let peer_boot_id = bucket_cell::Host::new().boot_id();
             let store = rt.block_on(PeerWalStore::open(
                 peer_boot_id,
                 vec![PeerWalDisk { root: wal_dir, host_disk }],
@@ -378,10 +378,9 @@ impl StressEnv {
             let bucket_label = self.bucket_label.clone();
             let local_host = Arc::clone(self.host.local());
             let recovering = host_fs::blocking_async(move || {
-                std::fs::create_dir_all(&dir_for_make)?;
-                let dir = HostDir::new_on(&local_host, &dir_for_make)?;
-                LocalCell::make(&dir, description, Some(&bucket_label), Some(kind))?;
-                LocalCell::recover_unmade(dir)
+                let described = Described::kept(description, &bucket_label, kind);
+                local_cell::create_host_on(&local_host, &dir_for_make, described)?;
+                local_cell::recover_host_on(&local_host, &dir_for_make)
             })
             .await?;
 
@@ -393,18 +392,8 @@ impl StressEnv {
                 &self.upload,
             )
             .await?;
-            let local_made = Arc::clone(&local);
-            host_fs::blocking_async(move || local_made.made()).await?;
 
-            let opened = Opened {
-                local,
-                bucket: Arc::clone(&self.bucket),
-                uploader,
-                owned_bucket_child: false,
-                created_dir_inode: None,
-                holder: id,
-                token: 1,
-            };
+            let opened = Opened { local, bucket: Arc::clone(&self.bucket), uploader };
             let arena = cladefs_core::pages::Arena::new_on(&self.host)?;
             let opening = Opening::keeping_on(
                 Arc::clone(&self.host),
@@ -412,7 +401,7 @@ impl StressEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+            opening.opened(&cell_dir, opened).await.map_err(anyhow::Error::from)
         })?;
 
         let open_cell = Arc::new(open_cell);
@@ -438,7 +427,6 @@ impl StressEnv {
         cell_id: CellId,
         cell_dir: PathBuf,
         holder: u64,
-        token: u64,
     ) -> Result<OpenedDiskCell> {
         let uploading = self.upload_options(cfg);
         let local_opts = Self::local_options(cfg);
@@ -448,8 +436,7 @@ impl StressEnv {
             let dir_for_open = cell_dir.clone();
             let local_host = Arc::clone(self.host.local());
             let recovering = host_fs::blocking_async(move || {
-                let dir = HostDir::new_on(&local_host, &dir_for_open)?;
-                LocalCell::recover(dir)
+                local_cell::recover_host_on(&local_host, &dir_for_open)
             })
             .await?;
 
@@ -462,15 +449,7 @@ impl StressEnv {
             )
             .await?;
 
-            let opened = Opened {
-                local,
-                bucket: Arc::clone(&self.bucket),
-                uploader,
-                owned_bucket_child: false,
-                created_dir_inode: None,
-                holder,
-                token,
-            };
+            let opened = Opened { local, bucket: Arc::clone(&self.bucket), uploader };
             let arena = cladefs_core::pages::Arena::new_on(&self.host)?;
             let opening = Opening::keeping_on(
                 Arc::clone(&self.host),
@@ -478,7 +457,7 @@ impl StressEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+            opening.opened(&cell_dir, opened).await.map_err(anyhow::Error::from)
         })?;
 
         let open_cell = Arc::new(open_cell);
@@ -501,7 +480,6 @@ impl StressEnv {
         cell_id: CellId,
         subdir: &str,
         holder: u64,
-        token: u64,
         with_part_cache: bool,
     ) -> Result<(Arc<Host>, OpenedDiskCell)> {
         let cold_host = Host::new();
@@ -555,10 +533,9 @@ impl StressEnv {
             let bucket_label = self.bucket_label.clone();
             let local_host = Arc::clone(cold_host.local());
             let recovering = host_fs::blocking_async(move || {
-                std::fs::create_dir_all(&dir_for_make)?;
-                let dir = HostDir::new_on(&local_host, &dir_for_make)?;
-                LocalCell::make(&dir, description, Some(&bucket_label), Some(kind))?;
-                LocalCell::recover_unmade(dir)
+                let described = Described::kept(description, &bucket_label, kind);
+                local_cell::create_host_on(&local_host, &dir_for_make, described)?;
+                local_cell::recover_host_on(&local_host, &dir_for_make)
             })
             .await?;
             let (local, uploader) = local_cell::upload::open(
@@ -569,17 +546,7 @@ impl StressEnv {
                 &upload,
             )
             .await?;
-            let local_made = Arc::clone(&local);
-            host_fs::blocking_async(move || local_made.made()).await?;
-            let opened = Opened {
-                local,
-                bucket: Arc::clone(&self.bucket),
-                uploader,
-                owned_bucket_child: false,
-                created_dir_inode: None,
-                holder,
-                token,
-            };
+            let opened = Opened { local, bucket: Arc::clone(&self.bucket), uploader };
             let arena = cladefs_core::pages::Arena::new_on(&cold_host)?;
             let opening = Opening::keeping_on(
                 Arc::clone(&cold_host),
@@ -587,7 +554,7 @@ impl StressEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+            opening.opened(&cell_dir, opened).await.map_err(anyhow::Error::from)
         })?;
 
         let open_cell = Arc::new(open_cell);

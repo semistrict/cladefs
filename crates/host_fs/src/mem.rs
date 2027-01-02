@@ -81,11 +81,6 @@ struct FileData {
     durable: Vec<u8>,
     /// What changed since its last sync, in order.
     changes: Vec<FileChange>,
-    /// Of `changes`, the first ones, which a sync that failed was to make durable
-    /// ([`Fs::sync_failed`]): no later sync does, and a crash before one keeps any of them.
-    failed: usize,
-    /// Whether a sync of it ever failed: `durable` may lack what `data` holds, synced since.
-    dropped: bool,
     /// Its blocks of [`HOLE`] bytes given back, or never written: past its end once it was
     /// extended, as a file system leaves a file's extension sparse (board 15001). Written since,
     /// none.
@@ -112,7 +107,7 @@ struct DirData {
 
 #[derive(Clone)]
 enum DirChange {
-    /// An entry made, or put over the one there.
+    /// An entry made.
     Set(OsString, u64),
     Remove(OsString),
     /// An entry renamed within the directory, at once.
@@ -139,8 +134,6 @@ impl FileData {
             durable: data.clone(),
             data,
             changes: Vec::new(),
-            failed: 0,
-            dropped: false,
             holes: BTreeSet::new(),
             durable_holes: BTreeSet::new(),
             // madsim supplies the virtual clock through clock_gettime and gettimeofday.
@@ -171,28 +164,10 @@ impl FileData {
         grow(&mut self.data, len);
     }
 
-    /// Makes its bytes durable: all of them, or, a sync of it having failed, those of the pages
-    /// written since, whole, as they are all the host's page cache holds dirty.
+    /// Makes its bytes durable.
     fn sync(&mut self) {
-        if !self.dropped {
-            self.durable = self.data.clone();
-        }
-        let written = std::mem::take(&mut self.changes).into_iter().skip(self.failed);
-        for change in written.filter(|_| self.dropped) {
-            match change {
-                FileChange::SetLen(len) => grow(&mut self.durable, len),
-                FileChange::Write(at, bytes) => {
-                    let page = HOLE as usize;
-                    let end = (at + bytes.len()).next_multiple_of(page).min(self.data.len());
-                    let start = (at / page * page).min(end);
-                    if self.durable.len() < end {
-                        grow(&mut self.durable, end);
-                    }
-                    self.durable[start..end].copy_from_slice(&self.data[start..end]);
-                }
-            }
-        }
-        self.failed = 0;
+        self.durable = self.data.clone();
+        self.changes.clear();
         self.durable_holes = self.holes.clone();
     }
 
@@ -342,27 +317,6 @@ impl Fs {
         found
     }
 
-    /// Whether a crash this instant may leave anything at `path`, whichever of the changes not synced
-    /// it keeps ([`Self::crashed`]): what was removed, too, its parent not synced since.
-    pub fn may_outlive_a_crash(&self, path: &Path) -> bool {
-        let mut found = BTreeSet::from([ROOT]);
-        for name in components(path) {
-            let mut within = BTreeSet::new();
-            for number in found {
-                let Some(Inode::Dir(dir)) = self.inodes.get(&number) else { continue };
-                within.extend(dir.durable.get(&name));
-                within.extend(dir.changes.iter().filter_map(|change| match change {
-                    DirChange::Set(to, inode) | DirChange::Rename(_, to, inode) => {
-                        (*to == name).then_some(inode)
-                    }
-                    DirChange::Remove(_) => None,
-                }));
-            }
-            found = within;
-        }
-        !found.is_empty()
-    }
-
     /// What it holds, as a disk counts it: `file` of the bytes each file takes, but for its holes,
     /// each file once however many names it has, and `dir` for each directory but the root.
     pub fn used(&self, file: impl Fn(u64) -> u64, dir: u64) -> u64 {
@@ -435,20 +389,6 @@ impl Fs {
             return Err(errno(libc::EEXIST));
         }
         let made = self.make(Inode::File(FileData::new(Vec::new())));
-        self.change(parent, DirChange::Set(name, made))?;
-        Ok(made)
-    }
-
-    /// Puts at `path`, over any file there, at once, a file of `bytes` made, written and synced
-    /// beside it: a crash keeps the one there before or this, until its directory is synced.
-    pub fn replace(&mut self, path: &Path, bytes: &[u8]) -> io::Result<u64> {
-        let (parent, name) = self.parent(path)?;
-        if let Some(&there) = self.dir(parent)?.entries.get(&name)
-            && let Some(Inode::Dir(_)) = self.inodes.get(&there)
-        {
-            return Err(errno(libc::EISDIR));
-        }
-        let made = self.make(Inode::File(FileData::new(bytes.to_vec())));
         self.change(parent, DirChange::Set(name, made))?;
         Ok(made)
     }
@@ -637,16 +577,6 @@ impl Fs {
             None => return Err(errno(libc::EBADF)),
         }
         self.journaled();
-        Ok(())
-    }
-
-    /// A sync of the file `inode` that failed, as Linux's page cache has it: what was written since
-    /// the last stays written, read back by whoever reads it, but counts as clean: no later sync
-    /// makes it durable, though it succeeds, but of the pages written again since; and a crash
-    /// before the next keeps any of it.
-    pub fn sync_failed(&mut self, inode: u64) -> io::Result<()> {
-        let file = self.file(inode)?;
-        (file.failed, file.dropped) = (file.changes.len(), true);
         Ok(())
     }
 

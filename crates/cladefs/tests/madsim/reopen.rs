@@ -4,8 +4,9 @@
 
 //! cladefs: reopening anywhere (board 15001, doc-24's "Reopening anywhere"): after any step of a
 //! random workload, right after an error or an injected fault too, a daemon started afresh on a
-//! copy of the host's durable state (its disk as a kill of its process leaves it, the bucket's
-//! objects as they landed) computes the state the live daemon holds. A difference is a bug: an
+//! copy of what its end leaves (its disk as a kill of its process leaves it, the bucket's objects as
+//! they landed) computes the state the live daemon holds of what it told uploaded, and of its part
+//! cache. A difference is a bug: an
 //! error, retry, resume or restart path left memory differing from what is stored, which a restart,
 //! or the daemon's own next read of it, turns into another state (boards 14755, 14767, 14773: each
 //! such a bug, found by reading the code).
@@ -25,11 +26,11 @@
 //! address of its own, its own bucket fault-free, sharing nothing with the live world; fresh
 //! simulated guests open the same cells on the shadow. The check compares:
 //!
-//! - **The cells open**: each opens again; its kind and capacity are the live one's; and, if the
-//!   live cell's last commit was told done at rest (Local or Uploaded) with nothing written since
-//!   ([`Opened::decided`]), its extents and their lengths, its own and inherited bytes, its last
-//!   commit's number and its versions' IDs, uploaded or not. Not its uploads' progress, nor its
-//!   head's epoch: a fresh daemon takes the head anew, and uploads what the live one had yet to.
+//! - **The cells open**: each that the bucket has opens again, from the bucket alone; its kind is the
+//!   live one's; and, if the live cell's last commit was told uploaded with nothing written or made a
+//!   version since ([`Opened::decided`]), its extents and their lengths, its own and inherited bytes,
+//!   its last commit's number and its versions' IDs. Not its capacity, which the control plane gives
+//!   its taker, nor its head's epoch: a fresh daemon takes the head anew.
 //! - **The part cache**: each disk's objects, by key, and the parts of each, and their bytes, as the
 //!   shadow's cache finds them as it opens, before it reads or keeps anything: not as its boot
 //!   leaves them, as an upload the boot goes on with, acknowledging segments the bucket already
@@ -43,12 +44,10 @@
 //! - **The KEKs**: each the live KMS keeps of a cell (made here, or unwrapped and held) is the
 //!   cell's head's, unwrapped afresh by the shadow from the bucket's copy.
 //! - **What a fresh start throws away**: every file or directory the shadow's boot and openings
-//!   removed from the disk, but the cells' own (compared above, as recovery moves acknowledged
-//!   segments into the cache and drops uncommitted extents' files) and the cells at versions the
-//!   live daemon keeps open for forks (its own, made again as forks ask), and the files of objects
-//!   the shadow's part cache opened with, which its work evicted after (compared above, as it
-//!   opened): what the live daemon left that no state of its accounts for, and a restart drops (a
-//!   leak, or worse, state a restart loses).
+//!   removed from the disk, but the live daemon's boot directories, which end with it, and the files
+//!   of objects the shadow's part cache opened with, which its work evicted after (compared above, as
+//!   it opened): what the live daemon left in its part cache that no state of its accounts for, and a
+//!   restart drops.
 //!
 //! Left out, as what legitimately differs: what a fresh daemon starts empty and fills as it works
 //! (the extent cache and its placements, kept cells, footprints of closed cells, connections,
@@ -59,6 +58,8 @@
 //! Once the workload ends, the faults heal, every open cell commits uploaded, and a last check
 //! runs.
 
+use crate::sim::cluster;
+use crate::sim::coverage_guards::SimCellKind;
 use crate::sim::reopening::{self, Decided, Disks, Shadow};
 use crate::{Home, Kept, Seat, connect, guest};
 use bucket_cell::object_bucket::ObjectBucket;
@@ -68,7 +69,7 @@ use cladefs::cladefsd::control::proto::{
     SyncCellRequest,
 };
 use cladefs::cladefsd::guest::Guest;
-use cladefs::{CellId, Commit, ExtentId};
+use cladefs::{CellId, Commit, Errno, ExtentId};
 use madsim::rand::Rng as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -107,8 +108,8 @@ const CALLED_WITHIN: Duration = Duration::from_secs(30);
 /// The capacity of the cells the workload makes.
 const CAPACITY: u64 = 64 << 20;
 
-/// cladefs: board 15001: a daemon started afresh on what the live one left durable, at any step of a
-/// random workload, computes the state the live one holds (the module's docs).
+/// cladefs: board 15001: a daemon started afresh on what the live one left, at any step of a random
+/// workload, computes the state the live one holds (the module's docs).
 #[madsim::test]
 async fn reopened_daemons_compute_what_live_ones_hold() {
     if let Err(found) = reopening().await {
@@ -598,47 +599,66 @@ impl World {
         let host = madsim::runtime::Handle::current().get_node(self.host).unwrap();
         host.spawn(guest()).await.map_err(|err| format!("the host went: {err}"))
     }
+
+    /// Has the host take `cell` from the bucket, as the control plane does once its daemon started
+    /// anew, without it.
+    async fn take(&self, cell: CellId) -> Result<(), Errno> {
+        let of = (SimCellKind::Disk, CAPACITY);
+        reopening::taken_from_the_bucket(cluster::host_ip(HOST), HOST.into(), cell, of).await
+    }
+
+    /// A guest with `cell` open, which the host takes from the bucket if it has it no more.
+    async fn opening(&self, cell: CellId) -> Result<Result<Guest, Errno>, String> {
+        let guest = self.guest().await?;
+        let mut opened = guest.open_cell(cell).await;
+        if opened == Err(Errno::ENOENT) {
+            opened = match self.take(cell).await {
+                Ok(()) => guest.open_cell(cell).await,
+                Err(errno) => Err(errno),
+            };
+        }
+        Ok(opened.map(|_| guest))
+    }
 }
 
 /// A cell the workload has open, through a guest of its own.
 struct Opened {
     guest: Guest,
     cell: CellId,
-    /// The blocks written and committed at rest, Local or Uploaded, not freed since, by their
-    /// extents: of its own, and those it inherits.
+    /// The blocks written and told uploaded, not freed since, by their extents: of its own, and
+    /// those it inherits.
     blocks: BTreeMap<ExtentId, Vec<u8>>,
-    /// The blocks written and committed ordered since: at rest with the next commit at rest, and
+    /// The blocks written and committed ordered since: uploaded with the next commit told so, and
     /// what a crash before it may lose.
     ordered: BTreeMap<ExtentId, Vec<u8>>,
-    /// Whether its last commit was told done at rest, Local or Uploaded, and nothing was written
-    /// or freed since, nor failed: what a fresh daemon's recovery finds as the live cell has it.
+    /// Whether its last commit was told uploaded, and nothing was written, freed or made a version
+    /// since, nor failed: what a fresh daemon finds in the bucket as the live cell has it.
     decided: bool,
-    /// Whether the cell itself is durable, which a fresh daemon drops if not: a restore's fork is
-    /// from its first flush on, a commit at rest, or its close (board 7420,
-    /// `local_cell::deferral`), its restore the VM manager's to make again; a cell made on its host
-    /// (a new one, a local fork) from its head's making on, which a commit at rest or a sync waits
-    /// for, a host lost before it losing the cell, as the Ordered level allows (doc-33 "Cells made
-    /// off the bucket path", board 16370).
+    /// Whether the bucket is known to have the cell: one made on its host (a new one, a fork) is
+    /// there from its head's making on, which a commit told uploaded or a sync waits for. Its
+    /// daemon ending before loses the cell, as the Ordered level allows (doc-33 "Cells made off the
+    /// bucket path", board 16370).
     durable: bool,
 }
 
 impl Opened {
-    /// Its last commit told done at rest, nothing since: what it committed ordered at rest with
-    /// it, its state decided, the cell durable.
+    /// Its last commit told uploaded, nothing since: what it committed ordered uploaded with it, its
+    /// state decided, the cell in the bucket.
     fn at_rest(&mut self) {
         self.blocks.append(&mut self.ordered);
         self.decided = true;
         self.durable = true;
     }
 
-    /// A cell `guest` opened, holding `blocks` the workload knows of, `durable` or not yet.
+    /// A cell `guest` opened, holding `blocks` the workload knows of, `durable` or not yet. What of
+    /// it is uploaded, only a commit from here on tells.
     fn opened(
         guest: Guest,
         cell: CellId,
         blocks: BTreeMap<ExtentId, Vec<u8>>,
         durable: bool,
     ) -> Self {
-        Self { guest, cell, blocks, ordered: BTreeMap::new(), decided: true, durable }
+        Self { guest, cell, blocks, ordered: BTreeMap::new(), decided: false, durable }
     }
 }
 
@@ -646,9 +666,9 @@ impl Opened {
 #[derive(Clone, Copy, Debug)]
 struct Closed {
     cell: CellId,
-    /// Whether it is durable ([`Opened::durable`]) as far as the workload knows: one made on its
-    /// host closed before a commit at rest may be lost with its host yet, as may a ForkCell's child
-    /// (a local fork, its protocol in the background).
+    /// Whether the bucket has it ([`Opened::durable`]) as far as the workload knows: one made on its
+    /// host closed before a commit told uploaded may go with its daemon yet, as may a ForkCell's
+    /// child (a local fork, its protocol in the background).
     durable: bool,
 }
 
@@ -779,11 +799,12 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
         }
         Step::Version => {
             let Some(opened) = pick_mut(&mut run.open) else { return Ok(()) };
-            let version = opened.guest.make_version().await.map_err(|errno| {
-                opened.decided = false;
-                format!("a version of cell {}: {errno:?}", opened.cell)
-            })?;
-            // Made once committed at rest: what the cell held at rest so far, and ordered.
+            // Made or not, the bucket has it with the next commit told uploaded.
+            opened.decided = false;
+            let made = opened.guest.make_version().await;
+            let version =
+                made.map_err(|errno| format!("a version of cell {}: {errno:?}", opened.cell))?;
+            // What the cell held so far, its ordered commits too.
             let mut held = opened.blocks.clone();
             held.extend(opened.ordered.clone());
             let made = (opened.cell, version, held);
@@ -815,7 +836,6 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             let restored = guest.open_forked(from.tenant, from, version, CAPACITY).await;
             let id = restored.map_err(|errno| format!("restoring {from}v{version}: {errno:?}"))?;
             let child = CellId { tenant: from.tenant, id };
-            // Its durability deferred until its first flush (board 7420).
             run.open.push(Opened::opened(guest, child, blocks, false));
             Ok(())
         }
@@ -830,8 +850,8 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             };
             let forked = daemon.fork_cell(forking).await;
             let child = forked.map_err(|status| format!("forking {from}v{version}: {status}"))?;
-            // A local fork: its protocol in the background, the child lost with its host until it
-            // created the child's head, which a fresh daemon's opening goes on from (board 17659).
+            // A local fork: its protocol in the background, the child gone with its daemon until the
+            // child's head is made.
             let cell = CellId { tenant: from.tenant, id: child.into_inner().cell };
             run.closed.push(Closed { cell, durable: false });
             Ok(())
@@ -851,9 +871,8 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             }
             let closed = run.closed.swap_remove(rng.gen_range(0..run.closed.len()));
             let Closed { cell, durable } = closed;
-            let guest = world.guest().await?;
-            match guest.open_cell(cell).await {
-                Ok(_) => {
+            match world.opening(cell).await? {
+                Ok(guest) => {
                     // What it holds the workload knows not, written before it closed: none read.
                     run.open.push(Opened::opened(guest, cell, BTreeMap::new(), durable));
                     Ok(())
@@ -889,6 +908,11 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
                 Ok(_) => Ok(()),
                 Err(status) => {
                     run.closed.push(closed);
+                    // Its to delete once it has it: the next time.
+                    if cladefs::cladefsd::control::errno(&status) == Some(Errno::ENOENT) {
+                        let taken = world.take(cell).await;
+                        taken.map_err(|errno| format!("taking {cell} to delete it: {errno:?}"))?;
+                    }
                     Err(format!("deleting {cell}: {status}"))
                 }
             }
@@ -965,7 +989,7 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
 
 /// Kills the host's process at a moment the seed draws, a fork or a restore under way as it dies
 /// now and then, and starts it again with its disk as the crash left it. Fresh simulated guests
-/// reopen the cells (board 14773's forks resumed by a start, 14755's adoptions by a recovery).
+/// reopen the cells, from the bucket.
 async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
     let mut rng = madsim::rand::thread_rng();
     let version = pick(&run.versions).map(|&(cell, version, _)| (cell, version));
@@ -1003,16 +1027,16 @@ async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
     }
     for opened in std::mem::take(&mut run.open) {
         let cell = opened.cell;
-        let guest = world.guest().await?;
-        match guest.open_cell(cell).await {
-            // What its last commits at rest left, which nothing since decides.
-            Ok(_) => {
+        match world.opening(cell).await? {
+            // What its last commits told uploaded left, which nothing since decides.
+            Ok(guest) => {
                 run.open.push(Opened { guest, decided: false, ordered: BTreeMap::new(), ..opened })
             }
-            // A restore's fork, or a cell made here, not durable yet, gone with the crash (board
-            // 7420, doc-33).
+            // One made here whose head had yet to be, gone with the daemon (doc-33).
             Err(errno) if !opened.durable => {
-                log::info!("reopen: cell {cell}, not durable yet, after the crash: {errno:?}");
+                log::info!(
+                    "reopen: cell {cell}, not in the bucket yet, after the crash: {errno:?}"
+                );
             }
             Err(errno) => {
                 log::info!("reopen: cell {cell} after the crash: {errno:?}");
@@ -1072,7 +1096,7 @@ async fn write(opened: &mut Opened, count: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Frees one of `opened`'s cell's own blocks, as the seed picks, and commits at rest.
+/// Frees one of `opened`'s cell's own blocks, as the seed picks, and commits it uploaded.
 async fn free(opened: &mut Opened) -> Result<(), String> {
     let cell = opened.cell.id;
     let own: Vec<ExtentId> =
@@ -1106,7 +1130,7 @@ async fn heal(world: &World, run: &mut Run) {
             // failure left undecided, whose outcome only a read would tell.
             match opened.guest.commit(Commit::Uploaded).await {
                 Ok(()) => {
-                    // Decided as before: but what it committed ordered is at rest now.
+                    // Decided as before: but what it committed ordered is uploaded now.
                     let decided = opened.decided;
                     opened.at_rest();
                     opened.decided = decided;
@@ -1235,11 +1259,10 @@ async fn shadowed(
     let disks = Disks {
         roots: vec![world.root.clone(), world.root.join("cache1")],
         part_cache: KEPT.shards(&world.root),
-        still_moving: false,
     };
     let compared = match served(shadow.id(), reopening::SHADOW_WITHIN).await {
         Ok(fresh) => {
-            let shadow = Shadow { node: shadow.clone(), daemon: fresh, before, token: HOST.into() };
+            let shadow = Shadow { node: shadow.clone(), ip, daemon: fresh, before };
             shadow.compared(&held, decided, &disks, &BTreeSet::new()).await
         }
         Err(err) => Err(format!("the shadow: {err}")),

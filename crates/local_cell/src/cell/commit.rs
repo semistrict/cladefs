@@ -13,27 +13,18 @@ const WASTE_TAKEN_BACK: u64 = 64 << 20;
 
 impl<D: Dir> LocalCell<D> {
     /// Commits what was written and freed since the last commit, and `root`, if given, as the
-    /// cell's root, durably: a barrier, after which the cell recovers at least this. It seals
-    /// the extents written before it.
+    /// cell's root: a barrier, which orders what came before it before what comes after, and seals
+    /// the extents written before it. The commit is in memory, as the cell is, and outlives its
+    /// daemon once its bucket has it, or its backup peer: a prefix of the commits does then.
     pub async fn commit(&self, root: Option<&[u8]>) -> Result<(), Error> {
-        self.commit_ordered(root).await?;
-        self.flush().await
-    }
-
-    /// cladefs: commits as [`LocalCell::commit`] does, but without waiting for durability: a
-    /// barrier, which orders what came before it before what comes after, and seals the extents
-    /// written before it. A crash keeps a prefix of the commits, which [`LocalCell::flush`] makes
-    /// durable in order: doc-4's `COMMIT` without `COMMIT_UPLOADED`.
-    pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<(), Error> {
         let committing = self.acquire_committing().await?;
         self.commit_locked(&committing, root, None).await
     }
 
-    /// Like [`LocalCell::commit_ordered`], atomically setting the cell's durable capacity to
-    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689). Only
-    /// commits calling this method alter capacity; unrelated root commits never consume a staged
-    /// headroom guard.
-    pub async fn commit_ordered_with_capacity(
+    /// Like [`LocalCell::commit`], atomically setting the cell's capacity to `capacity` in the same
+    /// commit as `root` (board 15661, hotbed review 429 #2689). Only commits calling this method
+    /// alter capacity; unrelated root commits never consume a staged headroom guard.
+    pub async fn commit_with_capacity(
         &self,
         root: Option<&[u8]>,
         capacity: u64,
@@ -64,12 +55,29 @@ impl<D: Dir> LocalCell<D> {
         self.commit_locked(&committing, None, None).await
     }
 
-    /// Writes `slices` at offset 0 of `extent` and immediately orders a commit setting `root`
+    /// Takes back what changed since the cell's last commit, as a crash of its guest does of a disk
+    /// that the guest finds again: the extents opened since go, and those freed are held again, which
+    /// the root of that commit names. For who gets the cell after a guest that went at any time.
+    pub async fn take_back_uncommitted(&self) -> Result<(), Error> {
+        if self.state()?.uncommitted.is_quiet() {
+            return Ok(());
+        }
+        let committing = self.committing.lock().await;
+        let open = self.between_writes(&committing).await?.uncommitted.open_extents();
+        host_fs::blocking_async(|| {
+            open.into_iter().try_for_each(|extent| self.free(extent))?;
+            self.writable()?.take_back_frees(self.cell);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Writes `slices` at offset 0 of `extent` and immediately makes a commit setting `root`
     /// (and optional `capacity`), holding `committing` and the write gate across both steps so no
     /// concurrent writer can interleave on `extent`.
     /// Returns any [`WriteBehind`] work so the caller can wake the guest before waiting for
     /// raw-segment write-back.
-    pub async fn write_and_commit_ordered_deferred(
+    pub async fn write_and_commit_deferred(
         &self,
         extent: ExtentId,
         slices: &[&[u8]],
@@ -202,57 +210,36 @@ impl<D: Dir> LocalCell<D> {
         out
     }
 
-    /// Flushes any requeued WAL backlog, acquires `committing`, re-verifies that no intervening
-    /// commit requeued the WAL, and checks framing/durable-sync backpressure while holding
-    /// `committing` so queued waiters cannot bypass backpressure limits
-    /// (board 15015, review 245, review 255 #1392, review 256 #1398/#1399).
+    /// Acquires `committing`, and checks the framings' backpressure holding it, so that no waiter
+    /// goes past it (board 15015, review 245, review 256 #1398/#1399).
     pub(super) async fn acquire_committing(&self) -> Result<AsyncMutexGuard<'_, ()>, Error> {
-        loop {
-            if self.durability.with(Mutex::lock).requeued() {
-                self.flush().await?;
-            }
-            let committing = self.committing.lock().await;
-            if self.durability.with(Mutex::lock).requeued() {
-                drop(committing);
-                continue;
-            }
-            if self.needs_framing_backpressure_check() {
-                host_fs::blocking_async(|| self.check_framing_backpressure()).await?;
-            }
-            return Ok(committing);
+        let committing = self.committing.lock().await;
+        if Self::framings_back_up(&self.lock()) {
+            host_fs::blocking_async(|| self.check_framing_backpressure()).await?;
         }
+        Ok(committing)
     }
 
-    /// Fast in-memory check for whether framing retry backpressure requires a blocking retry kick.
-    fn needs_framing_backpressure_check(&self) -> bool {
-        let state = self.lock();
-        state.framing.has_retry_backlog()
-            && state.segments.framings().len() >= MAX_PENDING_DURABLE_SEGMENTS
+    /// Whether the host refuses the framings for now, and so many wait that no commit is to add to
+    /// them: each holds a raw file open, and memory (review 255 #1392, review 256 #1397/#1399).
+    fn framings_back_up(state: &State<D::File>) -> bool {
+        state.framing.refused.is_some() && state.segments.framings().len() >= MAX_REFUSED_FRAMINGS
     }
 
-    /// Rejects new commits with the underlying transient OS error when framing or durable segment
-    /// syncing is backed up past `MAX_PENDING_DURABLE_SEGMENTS`, bounding queued raw/framed FDs
-    /// and memory (review 255 #1392, review 256 #1397/#1399).
+    /// Tries the framings again, and fails with what the host refuses them with, if they still back
+    /// up.
     fn check_framing_backpressure(&self) -> Result<(), Error> {
         let mut state = self.lock();
-        if state.framing.has_retry_backlog()
-            && state.segments.framings().len() >= MAX_PENDING_DURABLE_SEGMENTS
-        {
-            // Deferred error is already captured in `frame_requeued` / `sync_requeued` and
-            // surfaced below if still backed up.
-            let _ = self.kick_framing(&mut state);
-            if state.framing.has_retry_backlog()
-                && state.segments.framings().len() >= MAX_PENDING_DURABLE_SEGMENTS
-                && let Some(err) = state.framing.retry_error()
-            {
-                return Err(err);
-            }
+        // What it fails with is what the framings were refused with, read below.
+        let _ = self.kick_framing(&mut state);
+        match state.framing.retry_error() {
+            Some(err) if Self::framings_back_up(&state) => Err(err),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    /// Commits, as [`LocalCell::commit_ordered`] does, holding `committing`.
-    async fn commit_locked(
+    /// Commits, as [`LocalCell::commit`] does, holding `committing`.
+    pub(super) async fn commit_locked(
         &self,
         committing: &AsyncMutexGuard<'_, ()>,
         root: Option<&[u8]>,
@@ -268,8 +255,8 @@ impl<D: Dir> LocalCell<D> {
             None => state.space.capacity(),
         };
         // Refuse any commit (including an unrelated commit while `stage_capacity_growth` holds
-        // temporary in-memory headroom) that would durably persist extents exceeding the commit's
-        // durable capacity (hotbed review 432 #2702).
+        // temporary in-memory headroom) whose extents exceed the commit's
+        // own capacity (hotbed review 432 #2702).
         state.space.check_capacity(effective_capacity)?;
         // Transient host I/O/resource failures in `commit_in` leave `state` consistent and
         // retryable (board 15015, hotbed question 666); non-transient failures fail the cell.
@@ -329,8 +316,7 @@ impl<D: Dir> LocalCell<D> {
     /// sequence number minted, and the extents it has open stay open, its frees since its last
     /// commit for its next, which a relocation's commit neither seals nor makes (a seal would
     /// refuse its next write to them). Those of `relocating` the cell holds no more where they
-    /// were read, freed or relocated since, are passed over. Durable once it returns, as a commit
-    /// ([`LocalCell::commit`]) is. Returns the bytes it relocated: none, and no commit, if it
+    /// were read, freed or relocated since, are passed over. Returns the bytes it relocated: none, and no commit, if it
     /// relocated none.
     ///
     /// A relocation is optional (doc-27): it changes nothing of the guest's segments' life, and
@@ -355,16 +341,12 @@ impl<D: Dir> LocalCell<D> {
         let (relocated, failed) = {
             let committing = self.acquire_committing().await?;
             let mut state = self.between_writes(&committing).await?;
-            // Its commit's record on, the state runs ahead of the files, as a commit's does.
+            // Its changes are made one by one, as a commit's are.
             let relocated = crate::upload::blocking(|| {
                 state.failing(|state| self.relocate_in(state, relocating))
             });
             relocated.context("relocating the extent store's extents")?
         };
-        // Durable, as the uploader takes only what is.
-        if relocated.commit.is_some() {
-            self.flush().await?;
-        }
         match failed {
             Some(failed) => Err(failed.context(PartlyRelocated(relocated))),
             None => Ok(relocated),
@@ -423,10 +405,7 @@ impl<D: Dir> LocalCell<D> {
             next_sequence,
             relocated,
         )?;
-        let bucket_seg = state.segments.next_bucket_segment();
-        let records =
-            records.into_iter().map(|(seg, contents)| (seg, bucket_seg, contents)).collect();
-        self.queue_flush(state, epoch, records, Vec::new());
+        self.made(state, epoch, records);
         Ok((Relocated { bytes: relocated, commit: Some(epoch) }, failed))
     }
 
@@ -529,7 +508,7 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// Writes commit `epoch`, which sets `root`, if any, its open extents sealed: lets go of the
-    /// frees the uploader needs no more, records it in the open segment, and queues its flush.
+    /// frees the uploader needs no more, and records it in the open segment.
     fn write_commit(
         &self,
         state: &mut State<D::File>,
@@ -554,8 +533,7 @@ impl<D: Dir> LocalCell<D> {
             capacity = Some(target);
         }
         self.count_open(state);
-        // The open segment's footer records them, before the segment closes; cladefs: and its log,
-        // unless it closes with them (TASK-165.9).
+        // The open segment's footer records them, before the segment closes.
         let changed = (root, capacity);
         let records =
             state.segments.record(epoch, &changes, changed, &state.extents, state.next_sequence)?;
@@ -576,8 +554,7 @@ impl<D: Dir> LocalCell<D> {
 
     /// cladefs: what follows commit `epoch`, whose contents are `records`, by the segments it
     /// spans, in the state: the segments filled since the last commit closed and framed, which it
-    /// sealed in, the open segment closed if it is due, the segments it let go of, and what its
-    /// flush makes durable, queued. When `prepared` is `Some` (version cuts), closing uses that
+    /// sealed in, and the open segment closed if it is due. When `prepared` is `Some` (version cuts), closing uses that
     /// already-prepared successor infallibly; otherwise a transient OS error creating the next
     /// open segment defers rotation (`want_close`) rather than failing the commit or cell
     /// (board 15015, review 245).
@@ -591,31 +568,26 @@ impl<D: Dir> LocalCell<D> {
         // cladefs: with the rule off, the segments the last commit closed are framed only now, by a
         // commit that may never come (TASK-150.2).
         let mut closed = std::mem::take(&mut state.deferred);
-        let mut closed_bucket_segs: Vec<(SegmentId, u64)> = Vec::new();
         // cladefs: those filled since the last commit, in the order they filled, before the open
         // one, as the chain stamps them (TASK-92.41).
         for unframed in state.segments.close_full(epoch, state.next_sequence) {
-            closed_bucket_segs.push((unframed.number(), unframed.footer.segment));
             self.enqueue(state, &unframed);
             match rules().framings_end_themselves {
                 true => closed.push(unframed),
                 false => state.deferred.push(unframed),
             }
         }
-        // cladefs: framed together, made durable together once framed (TASK-310), whether or not
-        // the open segment's closing fails.
+        // cladefs: framed whether or not the open segment's closing fails.
         let due = match prepared {
             Some(prepared) => {
                 let unframed =
                     state.segments.close_with_prepared(prepared, epoch, state.next_sequence);
                 self.enqueue(state, &unframed);
-                closed_bucket_segs.push((unframed.number(), unframed.footer.segment));
                 closed.push(unframed);
                 Ok(())
             }
             None => match self.close_if_due(state, epoch) {
                 Ok(Some(unframed)) => {
-                    closed_bucket_segs.push((unframed.number(), unframed.footer.segment));
                     closed.push(unframed);
                     Ok(())
                 }
@@ -632,55 +604,21 @@ impl<D: Dir> LocalCell<D> {
                 Err(err) => Err(err),
             },
         };
-        let open_bucket_seg = state.segments.next_bucket_segment();
-        let records: Vec<(SegmentId, u64, Contents)> = records
-            .into_iter()
-            .map(|(seg, contents)| {
-                let bucket_seg = closed_bucket_segs
-                    .iter()
-                    .find(|&&(id, _)| id == seg)
-                    .map_or(open_bucket_seg, |&(_, bs)| bs);
-                (seg, bucket_seg, contents)
-            })
-            .collect();
         self.frame_behind(state, closed);
         due?;
-        let Unreferenced { doomed } = state.unreferenced.take();
-        self.queue_flush(state, epoch, records, doomed);
+        self.made(state, epoch, records);
         Ok(())
     }
 
-    /// cladefs: commit `epoch`, whose contents are `records`, by the segments it spans, is the
-    /// cell's from now on, its flush queued, which makes it durable, then removes `doomed`, the
-    /// files it makes unreferenced ([`LocalCell::committed`]).
-    fn queue_flush(
-        &self,
-        state: &mut State<D::File>,
-        epoch: u64,
-        records: Vec<(SegmentId, u64, Contents)>,
-        doomed: Vec<String>,
-    ) {
-        // What its flush syncs, after the closing, whose directories its flush must sync: the
-        // next segment's raw file's and log's entries durable before a commit made in it.
-        let mut syncs = Syncs::default();
-        state.own_files.take_syncs(&mut syncs);
-        let entries = state.segments.take_syncs(&mut syncs);
-        // The segments none of its extents' data is in any more, acknowledged in the bucket: their
-        // files go into the host's cache once it is durable (TASK-165.8).
-        let leaving = (state.segments.reap().into_iter())
-            .map(|(number, key)| (segment_path(number), key))
-            .collect();
+    /// Commit `epoch`, whose contents are `records`, by the segments it spans, is the cell's last
+    /// from now on: kept for the cell's backup peer, if it has one, and the files that the commit
+    /// leaves nothing in removed behind it.
+    fn made(&self, state: &mut State<D::File>, epoch: u64, records: Vec<(SegmentId, Contents)>) {
         state.epoch = epoch;
-        // cladefs: what it sealed, which its flush may hold in its log's records: its footprint's
-        // reserve covers it until then (doc-22, board 14868).
-        if let Some(footprint) = self.dir.footprint() {
-            footprint.unflushed(sealed_bytes(&records), true);
+        if let Some(capture) = &mut state.capture {
+            capture.committed(epoch, records);
         }
-        self.update_ephemeral_checkpoint_reserve(state);
-        // Queued while the state is locked, so that commits queue in their order.
-        let pending = Pending { syncs, records, doomed, leaving, entries };
-        self.durability.with(Mutex::lock).push(epoch, pending);
-        self.ordered.notify(usize::MAX);
+        self.tidy_behind(state);
     }
 
     /// Seals the extents open, as a commit does, each in one run, or a file of its own if large
@@ -691,8 +629,7 @@ impl<D: Dir> LocalCell<D> {
     /// leaves earlier extents cleanly writable and re-framable on retry (board 15015, review 245).
     fn seal_open(&self, state: &mut State<D::File>, span: &trace::Span) -> Result<(), Error> {
         let sealing = state.uncommitted.open_extents();
-        // cladefs: what sealing copied, which the commit's flush syncs: said once past 8 MiB, which
-        // the flush of cladefsd's turn writes at once (TASK-221).
+        // cladefs: what sealing copied: said once past 8 MiB (TASK-221).
         let (mut copies, mut copied, mut largest) = (0u64, 0u64, 0u64);
         let (mut sealed_new, mut sealed_new_bytes) = (0u64, 0u64);
         // cladefs: why it copies what it copies, with CLADEFS_SEAL_STATS set (TASK-92.41).
@@ -800,7 +737,7 @@ impl<D: Dir> LocalCell<D> {
                         state.segments.let_go(piece);
                     }
                     state.own_files.sealed_evicted(extent, size);
-                    state.unreferenced.doomed.push(raw_path);
+                    state.unreferenced.push(raw_path);
                 }
                 StagedOwn::InPlaceFromRaw { extent, raw_path, .. } => {
                     match in_place_framed.expect("in-place seal finalized in phase 2") {
@@ -809,7 +746,7 @@ impl<D: Dir> LocalCell<D> {
                             state.own_files.sealed_evicted(extent, size)
                         }
                     }
-                    state.unreferenced.doomed.push(raw_path);
+                    state.unreferenced.push(raw_path);
                 }
                 StagedOwn::FromPieces { extent, size, old_pieces, .. } => {
                     for piece in &old_pieces {
@@ -1240,23 +1177,20 @@ impl<D: Dir> LocalCell<D> {
         Ok(unframed)
     }
 
-    /// cladefs: `unframed`, a segment just closed, is a segment of the write-ahead log from now on,
-    /// until acknowledged (TASK-165.9), holding the bytes of its data framed, and of the extents
-    /// stored on their own its footer names.
+    /// cladefs: `unframed`, a segment just closed, waits for the bucket from now on, until it is
+    /// acknowledged (TASK-165.9), holding the bytes of its data framed, and of the extents stored on
+    /// their own its footer names. None of an ephemeral cell's does, which no bucket has.
     fn enqueue(&self, state: &mut State<D::File>, unframed: &Unframed<D::File>) {
         #[cfg(any(test, feature = "audit"))]
         state.closed(&unframed.footer);
+        if self.is_ephemeral() {
+            return;
+        }
         let own: u64 = unframed.footer.contents.own.iter().map(|(_, len)| len).sum();
         let bytes = unframed.len() + own;
         state.wal.push(unframed.number().number, unframed.footer.clone(), bytes);
-        if self.ephemeral.is_none() {
-            let cell_id = self.cell.id;
-            let segments = &state.segments;
-            state.wal.evict_excess_footers(|number| {
-                segments.is_framed_durable(SegmentId { cell: cell_id, number })
-            });
-        }
-        self.update_ephemeral_checkpoint_reserve(state);
+        let (cell, segments) = (self.cell.id, &state.segments);
+        state.wal.evict_excess_footers(|number| segments.is_framed(SegmentId { cell, number }));
     }
 
     /// Has the next commit close the open segment, whatever it holds: for its data to be uploaded
@@ -1268,26 +1202,14 @@ impl<D: Dir> LocalCell<D> {
 
     /// cladefs: closes the open segment now, between commits, once no write is in progress in it,
     /// if commits made since it opened, or forks: for its uploader to upload what the commits made
-    /// so far without waiting for the next. Writes wait for the closing alone: it is framed, and
-    /// made durable, by a framing that ends itself, as a commit's closing is
-    /// ([`LocalCell::frame_behind`]), waited for holding no lock, so that the cell serves its
-    /// writes, reads and commits meanwhile, which read the segment from its raw file (TASK-41.1).
-    /// Its framed file is durable when this returns; its raw file goes once the commits its footer
-    /// names are durable, as a commit's closing's does: so that opening the cell reads no segment
-    /// whose raw file is gone (TASK-92.16). Returns whether it closed.
+    /// so far without waiting for the next. Writes wait for the closing alone: it is framed by a
+    /// framing that ends itself, as a commit's closing is ([`LocalCell::frame_behind`]), waited for
+    /// holding no lock, so that the cell serves its writes, reads and commits meanwhile, which read
+    /// the segment from its raw file (TASK-41.1). Returns whether it closed.
     pub async fn close_now(&self) -> Result<bool, Error> {
         let Some(number) = self.close_between_commits(false).await? else { return Ok(false) };
-        let failure = self
-            .wait_for_framings(|state| {
-                let ended = !state.segments.is_framing(number);
-                ended.then(|| state.segments.framing_failure(number).map(str::to_owned))
-            })
-            .await
-            .context("closing the open segment: framing it")?;
-        match failure {
-            Some(error) => bail!("closing the open segment: framing it: {error}"),
-            None => Ok(true),
-        }
+        self.wait_framed_all(vec![number]).await.context("closing the open segment")?;
+        Ok(true)
     }
 
     /// Starts closing the open segment between commits for the uploader without waiting for
@@ -1313,9 +1235,8 @@ impl<D: Dir> LocalCell<D> {
         // (`LocalCell::commit_locked`), then let go of before any await.
         let waiting = {
             let state = self.state()?;
-            // Closing/closed, it changes nothing: its last segment closes when it is next opened
-            // (review 255 #1384).
-            if state.standing.is_closing() || !state.segments.has_commits(state.epoch) {
+            // Closed, it changes nothing (review 255 #1384).
+            if state.standing.is_closed() || !state.segments.has_commits(state.epoch) {
                 return Ok(None);
             }
             if unless_filling && state.segments.filling() {
@@ -1333,7 +1254,7 @@ impl<D: Dir> LocalCell<D> {
         self.idle.notify(usize::MAX);
         let mut state = Readable::rechecked(locked, self.cell)?;
         // cladefs: and closed while it waited, as before (TASK-83, review 255 #1384).
-        if state.standing.is_closing() {
+        if state.standing.is_closed() {
             return Ok(None);
         }
         let epoch = state.epoch;

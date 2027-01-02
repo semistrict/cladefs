@@ -630,11 +630,10 @@ enum RegionKind {
 
 /// Drops `cell` synchronously when another strong reference still exists (preserving exact
 /// `Arc::strong_count` immediately after `detach_disk`, board 15524), or if this was the final
-/// strong reference, marks it closing synchronously and closes it asynchronously on `runtime` so
-/// `OpenCell::drop` never blocks or panics on a non-async thread (board 15747).
+/// strong reference, lets it go asynchronously on `runtime` so `OpenCell::drop` never blocks or
+/// panics on a non-async thread (board 15747).
 fn release_cell_async(runtime: &tokio::runtime::Handle, cell: Arc<OpenCell>) {
     if let Some(owned) = Arc::into_inner(cell) {
-        owned.mark_closing();
         drop(runtime.spawn(owned.close()));
     }
 }
@@ -1111,6 +1110,10 @@ mod memory_handle {
 impl crate::embedded::ServedTo for Peer {
     fn gone(&self) -> bool {
         Peer::gone(self)
+    }
+
+    fn pid(&self) -> Option<libc::pid_t> {
+        (!self.is_self()).then_some(Peer::pid(self))
     }
 }
 

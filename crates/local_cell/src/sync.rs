@@ -84,7 +84,7 @@ pub fn wait_here<F: std::future::Future>(future: F) -> F::Output {
 }
 
 /// cladefs: a lock its takers await, holding no thread meanwhile (board 2944): for the cell's
-/// locks held across work others wait for, its commit's and its flush's. Taken by one at a time;
+/// locks held across work others wait for, its commit's. Taken by one at a time;
 /// its guard, dropped, lets the next take it. Shared beyond one cell, as the cells a base is
 /// attached to share it: a panic holding it aborts the extent daemon, as one holding a `SharedLock` does
 /// ([`crate::shared::Awaited`], board 1228).
@@ -195,10 +195,8 @@ pub struct Rules {
     pub close_waits_for_commits: bool,
     /// A write to an extent freed since it began is dropped as it finishes (TASK-79.1).
     pub drop_writes_to_freed_extents: bool,
-    /// Closing a cell waits for a flush in flight to finish.
-    pub close_waits_for_flushes: bool,
-    /// Closing a cell waits for every segment being framed, whatever closed it, a commit no
-    /// flush took or one that failed among them (TASK-41.1, TASK-79.99).
+    /// Closing a cell waits for every segment being framed, whatever closed it (TASK-41.1,
+    /// TASK-79.99).
     pub close_waits_for_framings: bool,
     /// A segment closed is framed at once, and its framing ends itself, whatever closed it: those
     /// filled between commits, which the commit after closes, wait for no commit after that, which
@@ -215,7 +213,6 @@ impl Rules {
         recheck_after_waiting: true,
         close_waits_for_commits: true,
         drop_writes_to_freed_extents: true,
-        close_waits_for_flushes: true,
         close_waits_for_framings: true,
         framings_end_themselves: true,
     };

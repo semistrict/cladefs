@@ -25,9 +25,10 @@ enum Broken {
     SameIncarnation,
     SourceTokenOfEphemeral,
     TargetTokenOfEphemeral,
+    SourceIncarnationOfPersistent,
 }
 
-const BROKEN: [Broken; 16] = [
+const BROKEN: [Broken; 17] = [
     Broken::Missing,
     Broken::NoCells,
     Broken::TwoCells,
@@ -44,6 +45,7 @@ const BROKEN: [Broken; 16] = [
     Broken::SameIncarnation,
     Broken::SourceTokenOfEphemeral,
     Broken::TargetTokenOfEphemeral,
+    Broken::SourceIncarnationOfPersistent,
 ];
 
 /// A number a sender may put anywhere: the edges as often as the rest.
@@ -62,16 +64,18 @@ fn rising() -> impl Strategy<Value = (u64, u64)> {
 }
 
 fn persistent() -> impl Strategy<Value = HandoverCell> {
-    (rising(), number(), number()).prop_map(|((source_token, target_token), committed, epoch)| {
-        HandoverCell {
+    (rising(), number(), number(), number()).prop_map(
+        |((source_token, target_token), committed, epoch, target_incarnation)| HandoverCell {
             source_token,
             target_token,
             committed,
             // Commits have a writer.
             writer_epoch: if committed == 0 { epoch } else { epoch.max(1) },
+            // Its target's may be left out.
+            target_incarnation,
             ..Default::default()
-        }
-    })
+        },
+    )
 }
 
 fn ephemeral() -> impl Strategy<Value = HandoverCell> {
@@ -157,6 +161,9 @@ fn broken(mut plan: CellHandover, broken: Broken) -> Option<CellHandover> {
         Broken::SameIncarnation => HandoverCell { target_incarnation: 7, ..ephemeral },
         Broken::SourceTokenOfEphemeral => HandoverCell { source_token: 1, ..ephemeral },
         Broken::TargetTokenOfEphemeral => HandoverCell { target_token: 1, ..ephemeral },
+        Broken::SourceIncarnationOfPersistent => {
+            HandoverCell { source_incarnation: 1, ..persistent }
+        }
     };
     plan.cells = vec![cell];
     Some(plan)
@@ -179,8 +186,9 @@ proptest! {
         prop_assert_eq!(decoded.committed, said.committed);
         prop_assert_eq!(decoded.writer_epoch, said.writer_epoch);
         let (tokens, incarnations) = match decoded.mode {
-            Mode::Persistent { source_token, target_token } => {
-                ((source_token, target_token), (0, 0))
+            Mode::Persistent { source_token, target_token, target_inc } => {
+                prop_assert_ne!(target_inc, Some(0));
+                ((source_token, target_token), (0, target_inc.unwrap_or(0)))
             }
             Mode::Ephemeral { source_inc, target_inc } => ((0, 0), (source_inc, target_inc)),
         };
@@ -200,33 +208,6 @@ fn plan(cell: CellId, mode: Mode) -> Plan {
     Plan { live, key, id, cell, mode, committed: 0, writer_epoch: 0 }
 }
 
-/// The directory that the head names is on a disk that couldn't be read, or was looked at: an
-/// abort says that the cell stays only in the second case, whatever a spent offer in another of
-/// its directories says. The move of an offer it didn't see may land yet.
-#[test]
-fn an_abort_says_nothing_of_a_directory_it_did_not_see() {
-    const HERE: u64 = 5;
-    let cell = CellId { tenant: 0, id: 9 };
-    let copy = |copy, state| CellCopy {
-        path: cladefs_core::copies::path(Path::new("/cells"), cell, copy),
-        state,
-    };
-    let ephemeral = Mode::Ephemeral { source_inc: HERE, target_inc: 6 };
-    let persistent = Mode::Persistent { source_token: 10, target_token: 12 };
-    for (mode, owner) in [(ephemeral, Some(HERE)), (persistent, None)] {
-        let p = plan(cell, mode);
-        let head = Head { copy: Some(70), ephemeral_owner: owner, token: 10, ..Head::default() };
-        for spent in [false, true] {
-            let left = copy(80, CopyState::Offered);
-            let blind = Looked { copies: vec![left.clone()], whole: false, spent };
-            assert_eq!(blind.left(&p, &head, HERE), None, "spent: {spent}");
-            let copies = vec![left, copy(70, CopyState::Cell)];
-            let seen = Looked { copies, whole: false, spent };
-            assert_eq!(seen.left(&p, &head, HERE), Some(false), "spent: {spent}");
-        }
-    }
-}
-
 /// The plan's target was given up, and another hand-over moved the cell to the same machine, by
 /// then another incarnation's host, which has its directory: an abort of the plan asked there
 /// says that the cell left its source.
@@ -238,62 +219,57 @@ fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
     let p = plan(cell, mode);
     let head = Head { copy: Some(70), ephemeral_owner: Some(HERE), ..Head::default() };
     let path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
-    let copies = vec![CellCopy { path, state: CopyState::Cell }];
-    let looked = Looked { copies, whole: true, spent: false };
-    assert_eq!(looked.left(&p, &head, HERE), Some(true));
+    let looked = Looked(vec![CellCopy { path, state: CopyState::Cell }]);
+    assert!(looked.left(&p, &head));
 }
 
 /// A persistent cell moved to its target and then shredded or reopened at a newer token, still
 /// in its directory on that target: a late abort asked of the target must say that it left its
-/// source (`Some(true)`), never mistaking the target's copy for the source's.
+/// source, never mistaking the target's copy for the source's.
 #[test]
 fn a_late_abort_on_a_persistent_target_says_the_cell_left_when_shredded_or_reopened() {
     const TARGET: u64 = 8;
     let cell = CellId { tenant: 0, id: 9 };
-    let mode = Mode::Persistent { source_token: 10, target_token: 12 };
+    let mode = Mode::Persistent { source_token: 10, target_token: 12, target_inc: None };
     let p = plan(cell, mode);
     let target_copy = p.copy_of(70 << 32);
     let path = cladefs_core::copies::path(Path::new("/cells"), cell, target_copy);
-    let copies = vec![CellCopy { path, state: CopyState::Cell }];
-    let looked = Looked { copies, whole: true, spent: false };
+    let looked = Looked(vec![CellCopy { path, state: CopyState::Cell }]);
 
     let shredded_at_target =
         Head { copy: Some(target_copy), token: 12, shredded: true, ..Head::default() };
-    assert_eq!(looked.left(&p, &shredded_at_target, TARGET), Some(true));
+    assert!(looked.left(&p, &shredded_at_target));
 
     let reopened_at_target = Head { copy: Some(target_copy), token: 15, ..Head::default() };
-    assert_eq!(looked.left(&p, &reopened_at_target, TARGET), Some(true));
+    assert!(looked.left(&p, &reopened_at_target));
 
     // Still on the source's own directory (not drawn for `p`), even at an intervening token:
     // asking the host that still holds that copy says it did not leave.
     let source_path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
-    let on_source = Looked {
-        copies: vec![CellCopy { path: source_path, state: CopyState::Cell }],
-        whole: true,
-        spent: false,
-    };
+    let on_source = Looked(vec![CellCopy { path: source_path, state: CopyState::Cell }]);
     let taken_on_source = Head { copy: Some(70), token: 11, ..Head::default() };
-    assert_eq!(on_source.left(&p, &taken_on_source, TARGET), Some(false));
+    assert!(!on_source.left(&p, &taken_on_source));
 
     let shredded_at_source = Head { copy: Some(70), token: 10, shredded: true, ..Head::default() };
-    assert_eq!(on_source.left(&p, &shredded_at_source, TARGET), Some(false));
+    assert!(!on_source.left(&p, &shredded_at_source));
 
     // Also on an ephemeral cell shredded while still owned by its source.
     let eph = plan(cell, Mode::Ephemeral { source_inc: 5, target_inc: TARGET });
     let eph_shredded_at_source =
         Head { copy: Some(70), ephemeral_owner: Some(5), shredded: true, ..Head::default() };
-    let elsewhere = Looked { copies: Vec::new(), whole: true, spent: false };
-    assert_eq!(elsewhere.left(&eph, &eph_shredded_at_source, TARGET), Some(false));
+    let elsewhere = Looked(Vec::new());
+    assert!(!elsewhere.left(&eph, &eph_shredded_at_source));
 }
 
 /// Even if an independently drawn source directory ID happens to collide with `Plan::copy_of`
 /// (1-in-2^32), definitive source ownership (`token < target_token` or `ephemeral_owner ==
-/// source_inc`) must never be overridden into `Some(true)` (`EEXIST`).
+/// source_inc`) must never be overridden into `EEXIST`.
 #[test]
 fn a_colliding_source_copy_tag_never_overrides_source_ownership() {
     const SOURCE: u64 = 5;
     let cell = CellId { tenant: 0, id: 9 };
-    let persistent = plan(cell, Mode::Persistent { source_token: 10, target_token: 12 });
+    let persistent =
+        plan(cell, Mode::Persistent { source_token: 10, target_token: 12, target_inc: None });
     let ephemeral = plan(cell, Mode::Ephemeral { source_inc: SOURCE, target_inc: 6 });
 
     for (p, owner) in [(&persistent, None), (&ephemeral, Some(SOURCE))] {
@@ -302,17 +278,10 @@ fn a_colliding_source_copy_tag_never_overrides_source_ownership() {
         let head =
             Head { copy: Some(colliding), ephemeral_owner: owner, token: 10, ..Head::default() };
 
-        // Unlisted disk on source: must stay `None` (`EIO`), never `Some(true)`.
-        let blind = Looked { copies: Vec::new(), whole: false, spent: false };
-        assert_eq!(blind.left(p, &head, SOURCE), None);
-
-        // Source directory visible with no standing offer: must be `Some(false)`.
+        // Asked where the directory is not, and where it is with no standing offer.
+        assert!(!Looked(Vec::new()).left(p, &head));
         let path = cladefs_core::copies::path(Path::new("/cells"), cell, colliding);
-        let seen = Looked {
-            copies: vec![CellCopy { path, state: CopyState::Cell }],
-            whole: false,
-            spent: false,
-        };
-        assert_eq!(seen.left(p, &head, SOURCE), Some(false));
+        let seen = Looked(vec![CellCopy { path, state: CopyState::Cell }]);
+        assert!(!seen.left(p, &head));
     }
 }

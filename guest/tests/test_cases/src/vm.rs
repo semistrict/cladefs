@@ -1039,6 +1039,18 @@ impl Firecracker {
             .with_context(|| format!("the memory backend's persist answered {answer}"))
     }
 
+    /// cladefs: that a snapshot to suspend the VM, paused, which has an ephemeral cell, is refused,
+    /// saying why and what to do instead, with no file of it written.
+    pub fn suspend_refused(&self, snapshot: &Path) -> anyhow::Result<()> {
+        let Err(refused) = self.persist_memory(snapshot) else {
+            anyhow::bail!("a VM with an ephemeral cell was suspended");
+        };
+        let said = format!("{refused:#}");
+        ensure!(said.contains("has an ephemeral cell") && said.contains("for_migration"), "{said}");
+        ensure!(!snapshot.try_exists()?, "a refused snapshot wrote {}", snapshot.display());
+        Ok(())
+    }
+
     /// cladefs: a snapshot of a VM that goes on with its own disks (`for_migration: true`, no
     /// `mem_file_path`), here or on another host: skips extent device versioning while persisting
     /// guest RAM through the `Mappings` memory backend into a memory cell version.

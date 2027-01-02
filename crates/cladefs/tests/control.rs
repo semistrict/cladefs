@@ -271,8 +271,8 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.sync(cell).unwrap();
     host_a.share(cell, v2.version, true).unwrap();
 
-    // Start cold with the closed directory. Raising the token on the original
-    // host alone can keep its cached taking, masking a writer open by ListVersions.
+    // On a host that never had the cell, as host A's next daemon is one: the one that has it may
+    // keep its taking, which would mask a writer opened by ListVersions.
     let home = host_a
         .runtime
         .block_on(cladefs_core::host_cell::bucket_at_async_on(
@@ -281,13 +281,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         ))
         .unwrap()
         .unwrap();
-    let restart = dir.path().join("restart");
-    let path = host_a.cell_path(cell);
-    let (name, tenant) = (path.file_name().unwrap(), path.parent().unwrap().file_name().unwrap());
-    let moved = restart.join("disk0/cells").join(tenant).join(name);
-    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-    std::fs::rename(&path, &moved).unwrap();
-    let mut host_a = Daemon::cold(&restart);
+    let mut host_a = Daemon::cold(&dir.path().join("host-a-again"));
     let epoch = |host: &Daemon| {
         host.runtime
             .block_on(bucket_cell::head::read(&*home, cell))
@@ -323,9 +317,8 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     }));
     assert_eq!(failure(live_fork), (Code::InvalidArgument, Errno::EINVAL));
 
-    // A higher placement on the cold host fences the old epoch. Listing must
-    // still work when it needs to recover that unfinished take.
-    host_a.place(cell, 11).unwrap();
+    // Taken there at a later placement, which fences the old epoch, it lists the same.
+    host_a.create(cell, Some(11)).unwrap();
     assert_eq!(host_a.list_versions(cell).unwrap(), local);
 
     // Keep an active writer open on host A while host B lists versions to prove host B takes no
@@ -548,8 +541,16 @@ fn upload_dispatch_and_framing_metrics_exported_per_host() {
     daemon.wait_closed(cell);
     daemon.sync(cell).unwrap();
 
-    let after = daemon.inner.metrics();
-    assert_eq!(parse_sample(&after, "cladefsd_upload_puts_in_flight"), 0.0);
+    // The cell's last checkpoint is made as it leaves memory, which the sync doesn't wait for.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let after = loop {
+        let page = daemon.inner.metrics();
+        if parse_sample(&page, "cladefsd_upload_puts_in_flight") == 0.0 {
+            break page;
+        }
+        assert!(std::time::Instant::now() < deadline, "an upload PUT is in flight still");
+        std::thread::yield_now();
+    };
     let put_count = parse_sample(&after, "cladefsd_upload_put_duration_seconds_count");
     assert!(put_count >= 1.0, "expected >= 1 completed upload PUT, got {put_count}");
     assert_eq!(

@@ -9,10 +9,10 @@
 //! not open, a take, a sync or a sweep that fails is a finding, and each cell the model can't
 //! decide ends in a milestone (`final_cell_*`) that says why.
 
-use super::cluster::{Cluster, STARTED_WITHIN, cells_marked, cells_on};
+use super::cluster::{Cluster, STARTED_WITHIN, boots_on, cells_on};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, STEP_RPC_TIMEOUT, verify_extents_on_guest, verify_live_reader};
-use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
+use super::model::{CellModel, Ending, Publicness, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::left_over_except;
@@ -61,51 +61,6 @@ pub async fn head_healed(cluster: &Cluster, cell: CellId) -> Option<Head> {
         }
         madsim::time::sleep(AGAIN_AFTER).await;
     }
-}
-
-/// What became of the makings that crashes cut short ([`cut_short_settled`]).
-pub struct CutShort {
-    /// Those whose directory is there still: a persistent cell's, whose maker may ask again.
-    pub kept: usize,
-    /// Those with neither directory nor head.
-    pub retired: usize,
-}
-
-/// Waits for `cluster`, healed, to settle each making that a crash cut short, but of the cells
-/// `told` to a caller: it leaves no head once its directory is gone, which alone said that the head
-/// is nobody's (board 19787). But for a persistent cell's whose marker the crash emptied, as that is
-/// all an attach's says of its cell too (board 19834).
-pub async fn cut_short_settled(cluster: &Cluster, told: &BTreeSet<CellId>) -> CutShort {
-    let mut settled = CutShort { kept: 0, retired: 0 };
-    let healing = madsim::time::Instant::now();
-    for ((h, cell), emptied) in cluster.state.cut_short() {
-        if told.contains(&cell) {
-            continue;
-        }
-        loop {
-            // Its directory first: it goes only after its head.
-            if cells_marked(cluster.host_node(h), "unmade").contains_key(&cell) {
-                settled.kept += 1;
-                break;
-            }
-            let head = head_healed(cluster, cell).await;
-            if head.as_ref().is_none_or(|head| head.deleted()) {
-                settled.retired += 1;
-                break;
-            }
-            // Board 19834: a marker emptied says not whether a persistent cell was made here.
-            let persistent = |head: &Head| head.ephemeral_owner.is_none();
-            if emptied && head.as_ref().is_some_and(persistent) {
-                break;
-            }
-            assert!(
-                healing.elapsed() < LEFT_WITHIN,
-                "host {h}, healed, cleared cell {cell}'s directory and left its head: {head:?}"
-            );
-            madsim::time::sleep(AGAIN_AFTER).await;
-        }
-    }
-    settled
 }
 
 /// The cells that `cluster`'s bucket, healed, has a head of, live or ended.
@@ -204,7 +159,7 @@ impl ExecCtx {
         }
 
         self.verify_nothing_left_over().await;
-        self.verify_cut_short_settled().await;
+        self.verify_untold_settled().await;
 
         self.cluster.stop_collecting();
         if self.schedule.verify_gc_quiet {
@@ -265,7 +220,7 @@ impl ExecCtx {
     }
 
     /// Ends some of the hosts as a rolling update ends pods, one after another: drained, and their
-    /// disks gone with them if they drained cleanly, new ones in their places. Before anything syncs
+    /// disks gone with them, new ones in their places. Before anything syncs
     /// the cells, or opens those that nobody opened since they moved: what the bucket lacks of them
     /// is the hosts' to upload.
     async fn evacuate(&mut self) {
@@ -286,21 +241,21 @@ impl ExecCtx {
             }
         }
         // Before any host's disk is wiped: each clears what failed makings left with no restart.
-        // Persistent cells whose source lost its disk have not been taken yet (taking happens in
+        // Persistent cells whose source's daemon ended have not been taken yet (taking happens in
         // `verify_surviving_cell`), so ONLY a genuinely still-pending offer (`staged.swaps >=
-        // head.swaps`, matching `copies::fate`'s `Fate::Wait`) may remain until taken. Preserve
+        // head.swaps`, matching `copies::fate`'s `Fate::Moving`) may remain until taken. Preserve
         // any host holding such a pending copy through evacuation so the final strict
         // `verify_nothing_left_over()` verifies cleanup on the running daemon without restart
         // (review #2118 #8485).
-        let lost_disk_cells: Vec<CellId> = self
+        let sourceless: Vec<CellId> = self
             .model
             .cells
             .iter()
-            .filter(|c| !c.deleted && !c.is_ephemeral() && c.disk_lost)
+            .filter(|c| !c.deleted && !c.is_ephemeral() && c.files_gone)
             .map(|c| CellId { tenant: c.tenant, id: c.cell })
             .collect();
         let mut pending_heads = BTreeMap::new();
-        for cell in lost_disk_cells {
+        for cell in sourceless {
             if let Some(head) = self.head_healed(cell).await
                 && !head.deleted()
             {
@@ -309,7 +264,7 @@ impl ExecCtx {
         }
         let hosts_with_pending_staged = self.verify_nothing_left_over_except(&pending_heads).await;
         for h in 1..=self.host_count() {
-            // An ephemeral cell goes with its host's disk, and would be read back no more.
+            // An ephemeral cell goes with its host's daemon, and would be read back no more.
             let mut cells = self.model.cells.iter().filter(|cell| !cell.deleted);
             let has_ephemeral = cells.any(|cell| cell.is_ephemeral() && cell.owner == h);
             if has_ephemeral
@@ -319,19 +274,20 @@ impl ExecCtx {
                 continue;
             }
             // One that can't upload all it has says so, healed or not: a cell's commits lost as it
-            // closed, or left in a Peer WAL that is.
+            // closed, or left in a Peer WAL that is. They go with it.
             let drained = self.drain_and_stop(h, DRAINED_WITHIN, true, false).await;
             self.observer().milestone(match drained {
                 Ok(()) => "final_host_evacuated",
-                Err(_) => "final_host_kept_its_disk",
+                Err(_) => "final_host_ended_undrained",
             });
             self.start_host(h).await;
             self.serving_healed(h).await;
         }
     }
 
-    /// Decommissions each host lost with its disk, as its operator must: that ends the heads of the
-    /// ephemeral cells lost with it, and of no other cell, each of which is read back after this.
+    /// Decommissions the boot ID of each daemon that ended, as its operator must: that ends the heads
+    /// of the ephemeral cells lost with it, and of no other cell, each of which is read back after
+    /// this.
     async fn decommission_lost_hosts(&mut self) {
         for incarnation in self.cluster.lost_ephemeral_incarnations.clone() {
             self.decommissioned.insert(incarnation);
@@ -363,9 +319,9 @@ impl ExecCtx {
                     return false;
                 }
                 Some(Place::Here(host)) => {
-                    self.model.cells[idx].moved_from_a_lost_disk();
+                    self.model.cells[idx].moved_from_a_lost_daemon();
                     self.note_ephemeral_moved(idx, host);
-                    self.observer().milestone("final_moved_from_a_lost_disk");
+                    self.observer().milestone("final_moved_from_a_lost_daemon");
                     return true;
                 }
                 _ => {}
@@ -393,8 +349,8 @@ impl ExecCtx {
         passed.expect("a pass of the collector, the bucket healed");
     }
 
-    /// No host keeps what a making or a hand-over that failed left on its disks: healed, each clears
-    /// it with no restart (board 19734).
+    /// No host keeps what a making or a hand-over that failed left on its disks, nor what the daemons
+    /// before its own did: healed, each clears it with no restart (board 19734).
     async fn verify_nothing_left_over(&mut self) {
         self.verify_nothing_left_over_except(&BTreeMap::new()).await;
     }
@@ -406,13 +362,23 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         let mut hosts_with_pending_staged = BTreeSet::new();
         for h in 1..=self.host_count() {
-            let node = Cluster::node_handle(self.cluster.host_node(h));
+            self.serving_healed(h).await;
+            let node = self.cluster.host_node(h);
             let host_boot_id = self.incarnation(h).unwrap_or(0);
+            loop {
+                let mut earlier = boots_on(node);
+                earlier.remove(&host_boot_id);
+                if earlier.is_empty() {
+                    break;
+                }
+                let waited = healing.elapsed();
+                assert!(waited < LEFT_WITHIN, "host {h}, healed, keeps the boots {earlier:x?}");
+                madsim::time::sleep(AGAIN_AFTER).await;
+            }
             let mut kept = false;
             loop {
-                let (left, had_exempted) = left_over_except(&node, pending_heads, host_boot_id)
-                    .await
-                    .unwrap_or_else(|err| panic!("host {h}: {err}"));
+                let daemon = self.cluster.state.daemon(h).expect("a healed host has its daemon");
+                let (left, had_exempted) = left_over_except(node, &daemon, pending_heads);
                 if left.is_empty() {
                     if kept && !self.cluster.config.peers {
                         self.observer().milestone("final_leftover_swept_without_peers");
@@ -423,8 +389,21 @@ impl ExecCtx {
                     break;
                 }
                 kept = true;
-                let waited = healing.elapsed();
-                assert!(waited < LEFT_WITHIN, "host {h}, healed, keeps {left:#?}");
+                if healing.elapsed() >= LEFT_WITHIN {
+                    let mut known = Vec::new();
+                    for (cell, dir, offered) in daemon.staged() {
+                        let head = self.head_healed(cell).await;
+                        let head = head.map(|head| (head.swaps, head.epoch, head.token, head.copy));
+                        let known_as = self.model.cells.iter().find(|known| known.cell == cell.id);
+                        let model = known_as.map(|c| (c.owner, c.token, c.files_gone, c.deleted));
+                        known.push(format!(
+                            "{}: offered at {offered:?}, its head's (swaps, epoch, token, copy) \
+                             {head:?}, the model's (owner, token, files gone, deleted) {model:?}",
+                            dir.display()
+                        ));
+                    }
+                    panic!("host {h}, healed, keeps {left:#?}, of its staged copies {known:#?}");
+                }
                 madsim::time::sleep(AGAIN_AFTER).await;
             }
         }
@@ -454,16 +433,24 @@ impl ExecCtx {
         }
     }
 
-    /// Each making that a crash cut short is settled ([`cut_short_settled`]).
-    async fn verify_cut_short_settled(&mut self) {
+    /// The bucket has a live head of no ephemeral cell of a daemon that ended, whoever was told of it:
+    /// what one was making as it ended went as its boot ID was decommissioned. A persistent cell's
+    /// stays, as one told made does.
+    async fn verify_untold_settled(&mut self) {
+        let up: BTreeSet<u64> =
+            (1..=self.host_count()).filter_map(|h| self.cluster.state.incarnation(h)).collect();
         let told = |cell: &super::model::CellModel| CellId { tenant: cell.tenant, id: cell.cell };
-        let told = self.model.cells.iter().map(told).collect();
-        let settled = cut_short_settled(&self.cluster, &told).await;
-        if settled.kept > 0 {
-            self.observer().milestone("cut_short_making_kept");
-        }
-        if settled.retired > 0 {
-            self.observer().milestone("cut_short_making_retired");
+        let told = self.model.cells.iter().filter(|cell| !cell.deleted).map(told).collect();
+        for cell in untold_headed(&self.cluster, &told).await {
+            let head = self.head_healed(cell).await;
+            match head.filter(|head| !head.deleted()).map(|head| head.ephemeral_owner) {
+                None => {}
+                Some(None) => self.observer().milestone("untold_cell_left"),
+                Some(Some(owner)) => assert!(
+                    up.contains(&owner),
+                    "cell {cell}'s head outlived the daemon {owner:x} that had it"
+                ),
+            }
         }
     }
 
@@ -697,13 +684,13 @@ impl ExecCtx {
         // The backup peer that kept its last commits is gone. Its owner is refused as well, whatever
         // its files hold: what a crash left of them may lack what was told.
         self.observer().milestone("final_wal_held");
-        if !cell.disk_lost
+        if !cell.files_gone
             && let Ok(guest) = self.take_healed(idx, cell.owner).await
         {
             return guest;
         }
         // Its owner's files go on from what they hold, all that was told if it was up since.
-        let holding = if cell.disk_lost { elsewhere } else { cell.owner };
+        let holding = if cell.files_gone { elsewhere } else { cell.owner };
         self.reopen_declared_lost(idx, holding).await
     }
 
@@ -777,11 +764,9 @@ impl ExecCtx {
                     assert!(!is_loss_error(said), "taking a cell, healed: {status}");
                     if status.code() == tonic::Code::FailedPrecondition
                         && let Some(peer) = self.dead_peer(idx).await
+                        && says_wal_held(&status, peer.incarnation)
                     {
-                        if says_wal_held(&status, peer.incarnation) {
-                            return Err(WalHeld);
-                        }
-                        self.observer().milestone("final_take_refused_beside_dead_backup");
+                        return Err(WalHeld);
                     }
                     format!("taking: {status}")
                 }
@@ -941,17 +926,6 @@ impl ExecCtx {
             return;
         }
         let named = self.versions_named(&cell).await;
-        let told = |id: &u64| cell.versions.iter().any(|version| version.id == *id);
-        let pruned = |version: &VersionSnapshot| {
-            version.maybe_pruned.is_some() && !version.maybe_dropped && !named.contains(&version.id)
-        };
-        // The making that dropped it left a version, which its manager never heard of.
-        if cell.late_keeps.contains_key(&cell.owner)
-            && cell.versions.iter().any(pruned)
-            && !named.iter().all(told)
-        {
-            self.observer().milestone("told_version_dropped_late");
-        }
         let there = cell.versions.iter().filter(|version| named.contains(&version.id));
         let hosts = 1..=self.host_count();
         for (version, host) in there.flat_map(|v| hosts.clone().map(move |host| (v, host))) {

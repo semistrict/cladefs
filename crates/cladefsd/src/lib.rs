@@ -35,9 +35,8 @@
 //!
 //! - **Threads and runtimes.** One `Arc<Daemon>` ([`Daemon`]) owns the daemon's registries and
 //!   one consolidated Tokio runtime (`cladefsd`, 4 worker threads, 32 blocking threads) shared by
-//!   VM socket I/O, control gRPC, peer gRPC, the memory governor, and background cell flushes
-//!   (commits made durable within 50 ms, 32 at most; TASK-92.49, board 10774). Blocking VM
-//!   requests run on the daemon's thread pool (`pool`), a connection's 8 at most, the rest waiting
+//!   VM socket I/O, control gRPC, peer gRPC, the memory governor, and the cells' background
+//!   work. Blocking VM requests run on the daemon's thread pool (`pool`), a connection's 8 at most, the rest waiting
 //!   their turn; a fault waiting for the pager holds neither a thread nor one of the 8 (TASK-92.20),
 //!   nor does an opening waiting for a cell or a restore's version (TASK-92.5). Two specialized
 //!   runtimes remain intentionally separate for latency isolation: `crate::cache`'s `cladefs pager`
@@ -46,7 +45,7 @@
 //! - **Files.** A cell keeps its own segments' and extents' files open, the most
 //!   `local_cell::Options::open_files` of each (64) but for those reads use: a fork, which writes
 //!   little, few; as many raw files of extents written large since its last commit at most, those
-//!   past them going to segments (board 12555); and its open segment's, and its commit log. The files of the segments a fork
+//!   past them going to segments (board 12555); and its open segment's. The files of the segments a fork
 //!   inherited are its cell's, which every fork of it shares, the most 64 open but for those in
 //!   use (`local_cell::Lineage`). A VM process's connection is two sockets here.
 //! - **Memory.** A fork holds what it changed over its base, and the segments it tracks: its base's
@@ -120,6 +119,7 @@ daemon_surfaces! {
 }
 
 mod boot;
+mod boot_dir;
 pub mod cells;
 mod copies;
 pub(crate) mod peer_wal;
@@ -186,7 +186,6 @@ mod storage;
 mod telemetry;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;
-mod unattended;
 pub mod wire;
 pub mod zpages;
 

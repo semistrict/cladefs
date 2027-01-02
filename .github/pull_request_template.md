@@ -26,5 +26,5 @@
 <!--
 Trailers (required in this PR description when applicable, because squash merges use the PR description as the commit message):
 Weakens-tests: <board task or why removing/loosening a check, or adding a new #[allow(...)] / rust-rules exemption, does not weaken coverage>
-Breaks-format: <hotbed question ID approving any edit/deletion of formats/ corpus or raised oldest bound>
+Breaks-format: question <uq_... ID of the D7 question approving any edit/deletion of formats/ corpus or raised oldest bound>
 -->

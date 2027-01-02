@@ -54,15 +54,15 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
 1. On its first durable commit, writer `W` picks a healthy peer `B1` of those `SetScopedPeers` named (preferring another `zone` when configured), opens a bidirectional gRPC stream (`PeerWalStream`), and CASes `<C>head.wal_peer = Some((E, B1, I1))` **before** acknowledging any commit relying on `B1` (`cas_before_ack`).
    With no peer to be had, commits wait for S3.
    On the stream's opening message (`PeerWalOpen`, for the cell and `E`), `B1` refuses if it is draining, if `E < promised_epoch[cell]`, or if an un-dropped replica of another epoch exists for `cell`, and raises `promised_epoch[cell] = max(..., E)` (`open_checks_epoch`) so a zombie writer from an older epoch can never overwrite or clobber a newer epoch's replica log.
-2. On guest `fsync`, `W` writes the commit to its cell directory without `fdatasync` and sends the encrypted `LogRecord` on `B1`'s stream.
+2. On guest `fsync`, `W` commits to the cell, in its memory and the cell's files, syncing nothing, and sends the encrypted `LogRecord` on `B1`'s stream.
    A record past the size a peer takes waits for S3 instead.
 3. `B1` verifies `self.incarnation == I1` (`check_incarnation`) and `E >= promised_epoch[cell]` (`enforce_promise`), writes via `O_DIRECT` (no `fdatasync`), and replies `Ack(commit)`.
 4. `W` replies to the guest as soon as `B1` ACKs `commit` **or** S3 `Uploaded` acknowledges `commit`.
-   A request other than a guest's that commits, a resize or a guest's version, is answered on the same condition (`OpenCell::make_wal_or_local`): `W`'s own disk is one failure domain.
+   A request other than a guest's that commits, a resize or a guest's version, is answered on the same condition (`OpenCell::reach_level`): what `W` has goes with `W`'s daemon.
 5. Background uploads continue.
    As S3 acknowledges segments, `W` sends `Trim(seg)` on the stream so `B1` unlinks them.
    A `Trim` the stream has no room for is sent later, before the next record that needs what it frees.
-6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have sent: a commit `W` recovered from its own disk, or one whose `fsync` gave up waiting.
+6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have sent: a commit whose `fsync` gave up waiting, or one that came with the cell from another host.
    A taker reads on from where S3's log ends, and refuses a gap.
    So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
    Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
@@ -124,29 +124,37 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
 2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving** `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
 3. `T` calls `PeerWalFenceAndRead(cell, new_epoch = E+1, expected_incarnation = I1)` on `B1`.
 4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds, reading each as `T` takes it.
-5. `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; skips the segments S3 has; refuses a gap, between S3's log and `B1`'s or within `B1`'s; and writes the rest to its cell directory.
-   Neither host holds more than a few records in memory, however far S3 is behind.
-   - The records go where their segments' logs are, without the logs' headers, which are written last, once `T` has every record and the extents they name are durable: in order, each made durable, its records with it, before the next.
-     A log without its header is none, so a takeover that a crash or `B1`'s loss cuts short leaves nothing that `T`'s next opening of the cell takes for the cell's.
-   - A log of the cell that `T` has already stays until `T` knows that `B1` has more: `T` reads all of `B1`'s once first, only checking it, and then refuses a `B1` that gives less when read again.
-   - Whatever ends a takeover, `T` removes what it wrote; what a crash leaves goes before the next reads `B1`.
+5. `T` opens the cell as S3 has it, and makes `B1`'s commits again in the open cell, as ordinary commits, in their order, each with the number and the tag (so the epoch) that `W` gave it, and the cell's next sequence number after it that `W`'s had.
+   Until it has them all, the cell is nobody's: no reader, no writer and no uploader has it.
+   `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; passes over the commits S3 has; and refuses a gap, between S3's log and `B1`'s or within `B1`'s, and a commit of another writer's than `W`.
+   Neither host holds more than a few records in memory, however far S3 is behind: what a commit wrote goes to the cell's files, as any commit's does.
+   - None of it waits for `T`'s disk to keep anything: `B1` keeps its replica until S3 has all of it.
+   - A commit that `B1` has only a part of was answered to nobody, and `T` drops it.
+     What its parts left open in the cell goes with an empty commit, `T`'s own first.
+   - A takeover that fails, or is dropped, closes the cell and removes what it wrote, and what a crash leaves goes before the next one opens the cell: `T`, or another host, takes it from the start.
+   - Files of the cell that `T`'s disk has from before go too: what the cell has past S3's end, `B1` alone says.
    - `B1` counts a segment's file on its disk until nobody reads it, so that one dropped or trimmed while a slow `T` reads it doesn't make room that isn't there.
    - A record that doesn't come for 30 s ends the takeover, which is refused as for a `B1` that is away; the takeover as a whole has no deadline.
 6. `T` **uploads the recovered tail to S3** in epoch `E+1` (`upload_before_clear`).
 7. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
    Until then its own commits wait for S3; after, the next one attaches a fresh backup.
 
-**A host whose own log is whole needs no `B1`** (`skip_peer_only_if_whole`).
-A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.
-But a host that closed the cell with every commit local knows that its log and S3 hold all there is, and remembers it in memory (`local_cell`'s `WholeLogs`); a hand-over's offer carries it to the target with the log (`whole_through`, the log's last commit).
-Such a host takes the cell without steps 1, 3 and 4, uploads the tail from its own disk, and clears `wal_peer` as in step 6, whether `B1` is there, lost or restarted.
-That holds only while no other directory's writer took the cell since (`whole_only_while_named`): the head names that directory still, and either its epoch is at most one past the one the log was whole at or `head.wal_peer` still names the same writer epoch this closed log ended at (so repeated orphan self-drain retries by `B1` never disown `W`'s complete local log).
-A log short of the commit it was whole through is not whole either.
-A target that restarted hears of it again when the hand-over is asked for again, and takes the source's word as long as `<C>head` names no backup peer attached since the offer (`said_while_same_peer`): whoever took the cell since then, the target's own upload included, answered for nothing by a peer of its own.
-A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
+**A cell that moves needs no `B1`.**
+A hand-over's target has every commit that `W` made, and the index that says which of them S3 lacks.
+So it takes the cell without steps 1, 3 and 4, uploads the tail, and clears `wal_peer` as in step 7, whether `B1` is there, lost or restarted.
+Until then the head names `B1` still, and a `T` that takes the cell after the target's crash reads the tail there.
+A cell that may move to `B1`'s own daemon is offered only once S3 has every commit (`move_to_backup_waits_cold_ack`): the cell and its replica would end with one crash.
+So is one whose plan names no target.
+The move itself then clears `wal_peer` (`move_clears_own_peer`), or a `T` after the target's crash would be refused for a `B1` that ended with the cell, though S3 has all of it.
 
 A take whose `B1` restarted with a fresh incarnation is refused with `WalRestarted`, as waiting for `B1` to come back can never recover the wiped NVMe replica.
 Any other refusal from `B1` (such as a local disk read error) is reported as `WalUnreadable`, and unattended drain keeps retrying transient errors.
+
+**A cell never moves onto its only backup** (`offer_for` in `cladefsd`'s `handover.rs`).
+A hand-over gives `T` all that S3 lacks, which `B1` has too, so that either may end.
+If `T` is `B1`'s own daemon, one end would take both, and with them commits that were answered for.
+`W` therefore uploads everything before it offers the cell, if the plan's `target_incarnation` is `B1`'s, or if the plan names no target and `T` may be `B1`.
+The move's write of `<C>head` then clears a `wal_peer` that names `T` itself, and keeps any other.
 
 ### 6. Orphan Self-Drain on `B1`
 
@@ -161,9 +169,9 @@ It knows its own replica there by the epoch and the incarnation alone, never by 
   `B1` keeps the replica (`sweep_checks_head`), leaves the head alone, and looks again.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
   Its take is conditional on the head still naming `(E, B1, I1)` at the observed `head.epoch`, so that it never fences a live replacement writer, and failed attempts retry with bounded exponential backoff under `B1`'s stable per-replica self-drain holder.
-  The head goes on naming `W`'s directory (`orphan_drain_keeps_home`): `B1` only uploads for the cell, and if it goes before it did, `W`'s host still has the cell and its log, to upload or to be told that `B1` is lost.
+  The head goes on naming `W`'s copy: `B1` only uploads for the cell, and has it for nobody.
 
 ## Formal Verification
 
-The protocol—takes, zombie writers, appends, the zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, closed cells opened again or moved with their logs, and operator loss declarations—is model-checked by [`spec_models::peer_wal`](../../crates/spec_models/src/peer_wal.rs) (`bazel test //crates/spec_models:peer_wal_spec_test`).
+The protocol—takes, zombie writers, appends, the zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, cells that move with commits S3 lacks, and operator loss declarations—is model-checked by [`spec_models::peer_wal`](../../crates/spec_models/src/peer_wal.rs) (`bazel test //crates/spec_models:peer_wal_spec_test`).
 Each rule named above has a spec mutation that removes it and must break an invariant.

@@ -29,7 +29,7 @@
 //! it before; the last lets its names go but keeps its totals, so that a cell closed stays
 //! counted, and one changed while closed, by another process, is counted anew at its next
 //! opening. A cell of the host's has one footprint however many times it is opened, by its
-//! directory's device and inode ([`of_host`]); its removal ([`crate::remove_cell_dir_on`]) forgets
+//! directory's device and inode ([`of_host`]); its removal ([`crate::clear_dir_on`]) forgets
 //! it. A directory in memory has one of its own.
 //!
 //! **Allotments.** A directory a tenant is granted is an [`Allotment`]: the footprints of the cells
@@ -62,9 +62,6 @@ pub struct Footprint {
     charging: Mutex<Charging>,
     /// Its files and directories by name, while its cell is open.
     opened: Mutex<Opened>,
-    /// Serializes [`crate::Metered`]'s `replace` together with its footprint reconciliation across
-    /// all openings sharing this footprint (review 470 #2974).
-    replacing: Mutex<()>,
 }
 
 /// A footprint's names, while any opening of its cell is alive.
@@ -81,9 +78,6 @@ struct Opened {
     files: HashMap<String, Arc<FileLen>>,
     /// Its directories, by path.
     dirs: BTreeSet<String>,
-    /// An in-flight `Dir::replace` temporary file counted alongside the old file until committed or
-    /// dropped (board 14993).
-    staged: Option<Arc<FileLen>>,
     /// Whether its cell directory went while it was open, which counted it closed.
     forgotten: bool,
 }
@@ -100,21 +94,10 @@ impl Footprint {
             charging: Mutex::new(Charging {
                 allotment: None,
                 reserve: Reserve::BUCKET,
-                unflushed: 0,
-                checkpoint: 0,
                 forgotten: false,
             }),
             opened: Mutex::default(),
-            replacing: Mutex::new(()),
         })
-    }
-
-    /// Runs `f` while holding this footprint's replacement lock so filesystem `replace` and
-    /// temporary-file footprint reconciliation stay ordered across concurrent openings (review
-    /// 470 #2974).
-    pub(crate) fn with_replace<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _replacing = self.replacing.lock().unwrap();
-        f()
     }
 
     /// The bytes its cell's files take, counted.
@@ -157,30 +140,6 @@ impl Footprint {
     pub fn set_reserve(&self, reserve: Reserve) {
         let mut charging = self.charging.lock().unwrap();
         charging.reserve = reserve;
-        self.counted(&charging, |_| {});
-    }
-
-    /// Counts `bytes` more sealed by commits whose flush is still to come, or fewer, if not
-    /// `more`, flushed: which their flush may hold in its log's records, its reserve's to cover
-    /// until then.
-    pub(crate) fn unflushed(&self, bytes: u64, more: bool) {
-        let mut charging = self.charging.lock().unwrap();
-        charging.unflushed = match more {
-            true => charging.unflushed.saturating_add(bytes),
-            false => charging.unflushed.saturating_sub(bytes),
-        };
-        self.counted(&charging, |_| {});
-    }
-
-    /// Sets the reserve held for an ephemeral cell's next local checkpoint rewrite (board 14993):
-    /// the transient `.new` copy written alongside the existing `local-checkpoint` file plus
-    /// entries and frees from uncovered segments.
-    pub(crate) fn set_checkpoint(&self, bytes: u64) {
-        let mut charging = self.charging.lock().unwrap();
-        if charging.checkpoint == bytes {
-            return;
-        }
-        charging.checkpoint = bytes;
         self.counted(&charging, |_| {});
     }
 
@@ -241,8 +200,7 @@ impl Footprint {
         };
         each(&change);
         let was = self.tally.reserve();
-        let counts = (self.tally.unframed(), self.tally.open(), charging.unflushed);
-        let now = charging.reserve.of_counts(counts).saturating_add(charging.checkpoint);
+        let now = charging.reserve.of(self.tally.unframed(), self.tally.open());
         if now != was {
             each(&|tally| tally.reserving(was, now));
         }
@@ -316,11 +274,8 @@ impl Footprint {
     /// What a write of `len` bytes growing its extent by `grows` is admitted as now: what its
     /// landing adds to it, on its counts as they are ([`Reserve::admitted_onto`]).
     pub fn admitted(&self, len: u64, grows: u64) -> u64 {
-        let (reserve, unflushed) = {
-            let charging = self.charging.lock().unwrap();
-            (charging.reserve, charging.unflushed)
-        };
-        reserve.admitted_onto((self.unframed(), self.open(), unflushed), len, grows)
+        let reserve = self.charging.lock().unwrap().reserve;
+        reserve.admitted_onto((self.unframed(), self.open()), len, grows)
     }
 
     /// Preview the same limits as admission without making a pledge. A concurrent writer
@@ -432,18 +387,11 @@ impl Footprint {
     /// finds in place of what was counted before; the files counted before, at names it may have
     /// changed, counted no more.
     pub(crate) fn taken<D: Dir>(&self, dir: &D) -> io::Result<()> {
-        // Serialize relisting with any in-flight `Metered::replace` so `taken()` never forgets
-        // staged replacement bytes while the temporary file has not yet been created or grown on
-        // disk (review 483 #3045). Lock order: `replacing` -> `opened` -> `charging`.
-        let _replacing = self.replacing.lock().unwrap();
         let mut opened = self.opened.lock().unwrap();
         if opened.takings == 0 {
             let found = dir.entries()?;
             for file in opened.files.values() {
                 file.forgotten();
-            }
-            if let Some(staged) = opened.staged.take() {
-                staged.forgotten();
             }
             let (files, dirs) = self.found(found);
             opened.files = files;
@@ -530,10 +478,7 @@ impl Footprint {
         if opened.openings == 0 {
             opened.files.clear();
             opened.dirs.clear();
-            // Closed, no flush or checkpoint of its is to come.
-            let mut charging = self.charging.lock().unwrap();
-            charging.unflushed = 0;
-            charging.checkpoint = 0;
+            let charging = self.charging.lock().unwrap();
             match opened.forgotten {
                 true => self.counted(&charging, |_| {}),
                 false => self.counted(&charging, |tally| tally.cell(false)),
@@ -547,14 +492,10 @@ impl Footprint {
         for file in std::mem::take(&mut opened.files).into_values() {
             file.forgotten();
         }
-        if let Some(staged) = opened.staged.take() {
-            staged.forgotten();
-        }
         opened.dirs.clear();
         let was_open = opened.openings > 0 && !opened.forgotten;
         opened.forgotten = true;
-        // Discharge every remaining count (bytes, unframed, open, open-cell reserve, unflushed,
-        // checkpoint, AND outstanding pledges across self, allotment, global total, and disk) in
+        // Discharge every remaining count (bytes, unframed, open, open-cell reserve, AND outstanding pledges across self, allotment, global total, and disk) in
         // ONE `charging` critical section before setting `charging.forgotten = true`. This prevents
         // both stranded disk pledges when `Pledge::drop` later sees `forgotten` (review 680 #4285,
         // board 15063) and concurrent `MeteredFile::grow` charges slipping in between discharge
@@ -567,8 +508,6 @@ impl Footprint {
         let bytes = self.tally.bytes();
         let open = self.tally.open();
         let pledged = self.tally.pledged();
-        charging.unflushed = 0;
-        charging.checkpoint = 0;
         self.counted(&charging, |tally| {
             if unframed > 0 {
                 tally.reframe(unframed, false);
@@ -646,69 +585,6 @@ impl Footprint {
         }
     }
 
-    /// Counts a replacement file of `len` bytes alongside the existing file at `path` before
-    /// `Dir::replace` runs, so both `take_peak` and live admission observe old + new on disk
-    /// together (board 14993).
-    pub(crate) fn stage_replace(self: &Arc<Self>, path: &str, len: u64) -> StagedReplace {
-        let unframed = unframed_path(path);
-        let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
-        let mut opened = self.opened.lock().unwrap();
-        if !opened.forgotten {
-            file.renamed(self, 1, unframed);
-            file.grow(self, len);
-            opened.staged = Some(file.clone());
-        }
-        StagedReplace { footprint: self.clone(), file: Some(file), len, unframed }
-    }
-
-    /// Commits a previously staged replacement at `path`, uncounting the old file and installing
-    /// the already-counted replacement under `path` (board 14993).
-    pub(crate) fn commit_replace(&self, path: &str, mut staged: StagedReplace) {
-        if let Some(file) = staged.file.take() {
-            let mut opened = self.opened.lock().unwrap();
-            opened.staged = None;
-            if !opened.forgotten {
-                if file.is_counted() {
-                    self.unname(&mut opened, path);
-                    let prev = opened.files.insert(path.to_owned(), file);
-                    debug_assert!(prev.is_none(), "{path} named twice");
-                } else {
-                    // `taken()` relisted while `dir.replace` ran and forgot `staged`; reconcile
-                    // `path` cleanly to the committed replacement length.
-                    drop(opened);
-                    self.replaced(path, staged.len);
-                }
-            }
-        }
-    }
-
-    /// The file at `path` replaced by one of `len` bytes.
-    pub(crate) fn replaced(&self, path: &str, len: u64) {
-        let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
-        let mut opened = self.opened.lock().unwrap();
-        self.unname(&mut opened, path);
-        self.name(&mut opened, path, &file);
-        drop(opened);
-        file.grow(self, len);
-    }
-
-    /// Ensures `path` is counted for at least `len` bytes without shrinking any larger charge
-    /// already tracked for it (used when a failed `replace` cannot inspect its temporary file;
-    /// board 5448, review 469 #2969).
-    pub(crate) fn at_least(&self, path: &str, len: u64) {
-        let mut opened = self.opened.lock().unwrap();
-        let file = match opened.files.get(path) {
-            Some(existing) => existing.clone(),
-            None => {
-                let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
-                self.name(&mut opened, path, &file);
-                file
-            }
-        };
-        drop(opened);
-        file.grow(self, len);
-    }
-
     /// The directory at `path` made.
     pub(crate) fn made_dir(&self, path: &str) {
         let mut opened = self.opened.lock().unwrap();
@@ -739,56 +615,22 @@ impl Footprint {
     }
 }
 
-/// A replacement file staged for `Dir::replace` while both old and new files exist on disk
-/// (board 14993). Dropping it without [`Footprint::commit_replace`] discharges its staged bytes.
-pub(crate) struct StagedReplace {
-    footprint: Arc<Footprint>,
-    file: Option<Arc<FileLen>>,
-    len: u64,
-    unframed: bool,
-}
-
-impl Drop for StagedReplace {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let mut opened = self.footprint.opened.lock().unwrap();
-            if opened.staged.as_ref().is_some_and(|staged| Arc::ptr_eq(staged, &file)) {
-                opened.staged = None;
-            }
-            if file.is_counted() {
-                file.renamed(&self.footprint, -1, self.unframed);
-            }
-        }
-    }
-}
-
-/// A footprint's allotment, its reserve's rule, and what its reserve counts beside its tally:
-/// which its counts change under.
+/// A footprint's allotment, and its reserve's rule, which its counts change under.
 struct Charging {
     allotment: Option<Arc<Allotment>>,
     reserve: Reserve,
-    /// The bytes the commits whose flush is still to come sealed, which that flush may hold in its
-    /// log's records ([`Footprint::unflushed`]).
-    unflushed: u64,
-    /// What an ephemeral cell's next local checkpoint rewrite may add transiently while both old
-    /// and new `local-checkpoint` files exist on disk ([`Footprint::set_checkpoint`], board 14993).
-    checkpoint: u64,
     /// Set by [`Footprint::forget`] under `charging` so concurrent [`Footprint::allot`] calls
     /// never attach a forgotten footprint back onto an allotment (board 16199).
     forgotten: bool,
 }
 
 /// What a cell's own work, never refused, may still add to its directory for what its guest wrote
-/// (doc-22): its reserve, of its unframed bytes, its extents open, and what its commits sealed
-/// whose flush is still to come, by how its cell frames and seals them. Before its raw file goes, a
-/// byte written raw may be written once more by the commit sealing its extent
-/// (`written::Kind::Copied`, a sparse extent whole, holes and all, so open extents count as far as
-/// they go), once into a log's record by that commit's flush (`Runs::Held`, only when a flush seals
-/// no more than [`crate::Options::held_most`], so never more than that of what is open or sealed
-/// and not flushed), and once framed: in a copy, in a cell kept in the bucket, its commit's copy
-/// framed so too, and the segment's raw bytes whole, dead or alive; in place, in an ephemeral cell
-/// (`Encryption::Sectors`, doc-25), which adds its tags and footers alone. An ephemeral cell's
-/// checkpoints, rewriting its local checkpoint whole, are no byte's: its headroom covers them.
+/// (doc-22): its reserve, of its unframed bytes and its extents open, by how its cell frames and
+/// seals them. Before its raw file goes, a byte written raw may be written once more by the commit
+/// sealing its extent (`written::Kind::Copied`, a sparse extent whole, holes and all, so open extents
+/// count as far as they go), and once framed: in a copy, in a cell kept in the bucket, its commit's
+/// copy framed so too, and the segment's raw bytes whole, dead or alive; in place, in an ephemeral
+/// cell (`Encryption::Sectors`, doc-25), which adds its tags and footers alone.
 /// `local_cell/tests/reserve.rs` holds both rules to what a cell's own work took at random points
 /// of random lives (TASK-539.7, board 14868).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -797,64 +639,45 @@ pub struct Reserve {
     framing: u64,
     /// Sixteenths of a byte for each byte of an extent open: the commit's copy, and its framing.
     sealing: u64,
-    /// The most of what is open a flush holds in its log's records.
-    held: u64,
 }
 
 impl Reserve {
     /// A cell kept in the bucket: framed in copies, its commits' copies too.
-    pub const BUCKET: Self = Self::bucket(256 << 10);
+    pub const BUCKET: Self = Self::bucket();
 
-    /// A cell kept in the bucket whose flushes hold `held_most` bytes in their records at most.
-    pub const fn bucket(held_most: u64) -> Self {
-        Self { framing: 16, sealing: 32, held: held_most }
+    /// A cell kept in the bucket.
+    pub const fn bucket() -> Self {
+        Self { framing: 16, sealing: 32 }
     }
 
-    /// An ephemeral cell whose flushes hold `held_most` bytes in their records at most: framed in
-    /// place, which writes no byte twice; its commits' copies alone.
-    pub const fn ephemeral(held_most: u64) -> Self {
-        Self { framing: 1, sealing: 16, held: held_most }
+    /// An ephemeral cell: framed in place, which writes no byte twice; its commits' copies alone.
+    pub const fn ephemeral() -> Self {
+        Self { framing: 1, sealing: 16 }
     }
 
     /// What a cell's own work may still add for `unframed` bytes and extents open as far as
-    /// `open`, no commit's flush to come.
+    /// `open`.
     pub const fn of(&self, unframed: u64, open: u64) -> u64 {
-        self.of_counts((unframed, open, 0))
-    }
-
-    /// What a cell's own work may still add for `unframed` bytes, extents open as far as `open`,
-    /// and `unflushed` bytes its commits sealed whose flush is still to come.
-    pub const fn of_counts(&self, (unframed, open, unflushed): (u64, u64, u64)) -> u64 {
-        let sixteenths =
-            self.framing.saturating_mul(unframed).saturating_add(self.sealing.saturating_mul(open));
-        let logged = open.saturating_add(unflushed);
-        let held = if logged < self.held { logged } else { self.held };
-        sixteenths.div_ceil(16).saturating_add(held)
+        let framing = self.framing.saturating_mul(unframed);
+        framing.saturating_add(self.sealing.saturating_mul(open)).div_ceil(16)
     }
 
     /// The most a write of `len` bytes growing its extent by `grows` is admitted as, onto any
-    /// cell: as onto one holding nothing unframed, open or unflushed
-    /// ([`Reserve::admitted_onto`]).
+    /// cell: as onto one holding nothing unframed or open ([`Reserve::admitted_onto`]).
     pub const fn admitted(&self, len: u64, grows: u64) -> u64 {
-        self.admitted_onto((0, 0, 0), len, grows)
+        self.admitted_onto((0, 0), len, grows)
     }
 
     /// What a write of `len` bytes growing its extent by `grows` is admitted as, onto a cell
-    /// counting `(unframed, open, unflushed)` ([`Reserve::of_counts`]): what it takes, and what it
-    /// adds to its cell's reserve as it lands. Its file grows by `len`, appended to a segment, or by
-    /// as much as its extent does, holes and all, in a raw file of its own: by the larger at most.
-    /// Counts read racing other writes' landings are older, smaller ones, which this is no less
-    /// for.
-    pub const fn admitted_onto(
-        &self,
-        (unframed, open, unflushed): (u64, u64, u64),
-        len: u64,
-        grows: u64,
-    ) -> u64 {
+    /// counting `(unframed, open)` ([`Reserve::of`]): what it takes, and what it adds to its cell's
+    /// reserve as it lands. Its file grows by `len`, appended to a segment, or by as much as its
+    /// extent does, holes and all, in a raw file of its own: by the larger at most. Counts read
+    /// racing other writes' landings are older, smaller ones, which this is no less for.
+    pub const fn admitted_onto(&self, (unframed, open): (u64, u64), len: u64, grows: u64) -> u64 {
         let landed = if len > grows { len } else { grows };
-        let before = self.of_counts((unframed, open, unflushed));
-        let after = (unframed.saturating_add(landed), open.saturating_add(grows), unflushed);
-        landed.saturating_add(self.of_counts(after).saturating_sub(before))
+        let before = self.of(unframed, open);
+        let after = self.of(unframed.saturating_add(landed), open.saturating_add(grows));
+        landed.saturating_add(after.saturating_sub(before))
     }
 }
 
@@ -1070,7 +893,7 @@ pub fn charged_on<G>(
     let canonical = host_fs::canonicalize(path)?;
     fail::fail_point!("footprint::sampled");
     let check = || {
-        if crate::host_dir_inode(path)? == Some(id) { Ok(()) } else { Err(missing()) }
+        if pin_dir(path)?.is_some_and(|now| now.id == id) { Ok(()) } else { Err(missing()) }
     };
     let entry =
         host.footprints.ledger.lock().unwrap().as_ref().and_then(|ledger| ledger.get(&id).cloned());
@@ -1114,30 +937,17 @@ pub fn charged_on<G>(
     Ok(charge)
 }
 
-/// Counts the footprint of each cell in `dir` on `host` not counted yet, at any depth: one listing
-/// of each. A cell directory is one holding its description, or what its deletion or making leaves
-/// of it.
+/// Counts the footprint of each cell directory in `dir`, a canonical path, on `host` not counted yet,
+/// at any depth: one listing of each. Those being made or removed count as well, as long as they take
+/// room.
 fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
-    for entry in host_fs::read_dir(dir)? {
-        let path = entry?.path();
-        if !host_fs::is_dir(&path)? {
-            continue;
-        }
-        let mut cell = false;
-        for name in [
-            crate::layout::DESCRIPTION,
-            crate::layout::LOCAL_PUNCH,
-            crate::host::DELETED,
-            crate::cell::UNMADE,
-        ] {
-            cell |= host_fs::exists(path.join(name))?;
-        }
-        if !cell {
-            count_cells_in_on(host, &path)?;
-            continue;
-        }
+    for (path, _) in host.cell_dirs_in(dir) {
         // The initial allotment scan already owns the tenant directory.
-        charged_on(host, &path, |_| Ok(()))?;
+        match charged_on(host, &path, |_| Ok(())) {
+            // Its maker has yet to make it, which counts it then; or the last of it just went.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            counted => _ = counted?,
+        }
     }
     Ok(())
 }
@@ -1296,7 +1106,7 @@ fn disk_full(disk: &HostDisk, extra: u64) -> Option<DiskFull> {
     // part-cache admissions cannot both observe stale counters.
     std::sync::atomic::fence(Ordering::SeqCst);
     let (allowance, cache) = (disk.effective_allowance(), disk.cache.get());
-    let committed = disk.cells.charged().saturating_add(disk.wal.get());
+    let committed = disk.taken();
     if committed.saturating_add(cache) > allowance {
         disk.wake_governor();
     }
@@ -1584,11 +1394,6 @@ impl FileLen {
         (state.names, state.open_names) = (0, 0);
     }
 
-    /// Whether this file is still actively counted under a name (not forgotten by `forget`/`taken`).
-    fn is_counted(&self) -> bool {
-        self.state.lock().unwrap().counted()
-    }
-
     /// It has `names` names more (or fewer), `open` of them under `open-*` if so: counted or
     /// uncounted, framed or unframed, as that leaves it.
     fn renamed(&self, footprint: &Footprint, names: isize, open: bool) {
@@ -1623,7 +1428,7 @@ fn dir_id(path: &Path) -> io::Result<DirId> {
 /// The footprint of the cell whose directory is at `path` (opened at `id`) on `host`, on `disk`:
 /// the one counted already, if it was opened on `host` before. Verifies under `ledger` that `path`
 /// still identifies `id` so a delayed opening whose directory was unlinked and replaced while
-/// `removing_on`/`removing_io_on` finished cleanup cannot register the dead `id` and double-charge
+/// its removal finished cleanup cannot register the dead `id` and double-charge
 /// the replacement directory by pathname (review 683 #4301).
 pub(crate) fn of_host_on(
     host: &crate::Host,
@@ -1643,7 +1448,7 @@ pub(crate) fn of_host_on(
     if let Some(existing) = footprints.get(&id) {
         // Reuse the ledger entry only if it matches this canonical path or still has live openings
         // (an open `DiskDir` holds a directory fd preventing POSIX inode reuse). If a closed
-        // directory was removed around `removing_on` and its `(dev, ino)` was reused at another
+        // directory was removed around its removal here and its `(dev, ino)` was reused at another
         // path (or it was renamed while closed), forget the stale entry so the new directory
         // starts clean and is allotted under its own path (board 16199).
         if existing.path() == Some(canonical.as_path()) || existing.has_openings() {
@@ -1654,14 +1459,12 @@ pub(crate) fn of_host_on(
         }
     }
     let footprint = Footprint::new(Some(canonical), Some(disk.clone()));
-    // An ephemeral cell, closed, counted before any opening says its rule, as a daemon starting
-    // counts the cells of a tenant's directory: as its description says it is, of the options'
-    // default flushes (board 14868). One with no description yet, being made, or unreadable,
-    // reserves as a bucket cell does, the most, until its opening says.
-    if let Ok(described) = crate::host::cell_file(path)
-        && described.ephemeral
-    {
-        footprint.set_reserve(Reserve::ephemeral(crate::Options::default().held_most));
+    // An ephemeral cell, closed, counted before any opening says its rule: as one is, of the options'
+    // default flushes (board 14868). What is no cell's yet, as a hand-over brings it, reserves as a
+    // bucket cell does, the most, until its opening says.
+    let recorded = footprint.path().and_then(|key| host.cell_dirs.get(key));
+    if recorded.is_some_and(|dir| dir.described.ephemeral) {
+        footprint.set_reserve(Reserve::ephemeral());
     }
     footprints.insert(id, footprint.clone());
     drop(ledger);
@@ -1672,20 +1475,27 @@ pub(crate) fn of_host_on(
 /// Pins a real (non-symlink) directory across removal so its `(dev, ino)` cannot be recycled by
 /// the OS kernel until after ledger cleanup completes (review 678 #4264/#4265, review 680
 /// #4287/#4292).
-struct PinnedDir {
+pub(crate) struct PinnedDir {
     id: DirId,
     #[cfg(all(unix, not(madsim)))]
     _fd: std::os::fd::OwnedFd,
+}
+
+impl PinnedDir {
+    /// Its device and inode, no other directory's until this is dropped.
+    pub(crate) fn id(&self) -> DirId {
+        self.id
+    }
 }
 
 /// Opens `path` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and reads its
 /// `(dev, ino)` via `fstat`. Returns `Ok(None)` if `path` does not exist or is not an actual
 /// directory (e.g., a symlink pointing to another cell; review 678 #4265). Holding the open fd
 /// across unlink and ledger removal guarantees the kernel cannot reuse `(dev, ino)` for a new
-/// directory (at the same or another path) before `forget_pinned_on` finishes, while still
+/// directory (at the same or another path) before `forget_pinned_id_on` finishes, while still
 /// catching any first opening that raced during removal (review 680 #4287, #4292).
 #[cfg(all(unix, not(madsim)))]
-fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
+pub(crate) fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -1725,7 +1535,7 @@ fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
 }
 
 #[cfg(any(not(unix), madsim))]
-fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
+pub(crate) fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use host_fs::MetadataExt as _;
     match host_fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => {
@@ -1735,19 +1545,6 @@ fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
-}
-
-/// Removes and forgets the footprint for `pinned` while `pinned` still holds the directory inode
-/// alive so no replacement directory can share `pinned.id` (review 680 #4287, #4292).
-fn forget_pinned_on(host: &crate::Host, pinned: Option<PinnedDir>) {
-    let Some(pinned) = pinned else {
-        return;
-    };
-    forget_pinned_id_on(host, pinned.id);
-    // Keep `_fd` open across `forget_pinned_id_on` so the inode cannot be reused before the
-    // ledger entry is removed; on `madsim` / non-Unix `PinnedDir` holds only `id` (board 16317).
-    #[cfg(all(unix, not(madsim)))]
-    drop(pinned._fd);
 }
 
 /// Removes and forgets the footprint for a directory whose `(dev, ino)` is pinned open by the
@@ -1762,37 +1559,4 @@ pub(crate) fn forget_pinned_id_on(host: &crate::Host, id: (u64, u64)) {
     if let Some(footprint) = footprint {
         footprint.forget();
     }
-}
-
-/// [`removing_on`] for `io::Result`-returning directory removals (such as
-/// [`crate::remove_dir_all_on`], board 16199).
-pub(crate) fn removing_io_on<T>(
-    host: &crate::Host,
-    path: &Path,
-    forgotten: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    let pinned = pin_dir(path)?;
-    let removed = forgotten();
-    if removed.is_ok() {
-        forget_pinned_on(host, pinned);
-    }
-    removed
-}
-
-/// Forgets the footprint of the cell whose directory is at `path` on `host`, if it was counted:
-/// removed. `forgotten` runs between, the cell directory removed by it if it is `Ok`. A directory
-/// that is not there (or is a symlink) was counted by none; one whose identity can't be read fails
-/// it, never left counted for good.
-pub(crate) fn removing_on<T>(
-    host: &crate::Host,
-    path: &Path,
-    forgotten: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let pinned = pin_dir(path)
-        .map_err(|err| anyhow::Error::new(err).context(format!("{}", path.display())))?;
-    let removed = forgotten();
-    if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {
-        forget_pinned_on(host, pinned);
-    }
-    removed
 }

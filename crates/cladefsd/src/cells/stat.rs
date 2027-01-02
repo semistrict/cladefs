@@ -17,9 +17,10 @@ pub(crate) enum Placing {
 }
 
 /// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`,
-/// synchronously fencing the bucket head before returning `Ok(())` when the cell is a closed
+/// synchronously fencing the bucket head before returning `Ok(())` when the cell is a
 /// live bucket-backed cell whose record carries a lower token (doc-33, boards 16432, 16433,
-/// review 859 findings 5027, 5028). When `require_fsync` is `Some(Fsync::Wal)`, verifies
+/// review 859 findings 5027, 5028). One in memory stays as it is there, for its VM to find it so.
+/// When `require_fsync` is `Some(Fsync::Wal)`, verifies
 /// atomically under the exclusive cell hold that the cell's bucket head is `Fsync::Wal`
 /// (returning `ENOTSUP` otherwise) before mutating local or bucket state. `ESTALE`, and nothing
 /// changed, if a later placement has the cell here (board 20470).
@@ -30,159 +31,118 @@ pub(crate) async fn place(
     placing: Placing,
 ) -> Result<bucket_cell::layout::Fsync, CellError> {
     // Which a hand-over's offer of the cell holds too.
-    let _held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
-    let host = daemon.host.clone();
-    crate::copies::refuse_offered(daemon, &path)?;
-    if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
-        return Err(Errno::EBUSY.into());
-    }
-    if !exists(&path).await? {
-        return Err(Errno::ENOENT.into());
-    }
-    let place_path = path.clone();
-    blocking(move || {
-        if unmade_on(&host, &place_path)?
-            || local_cell::deleting_host(&place_path)
-                .map_err(|err| stat_failed(&place_path, err))?
-        {
-            return Err(Errno::ENOENT);
+    let hold = Arc::new(hold_within(daemon, &path, CLOSE_WAIT).await?);
+    crate::copies::refuse_handed_over(daemon, &path)?;
+    if let Some(live) = hold.cell() {
+        if let Some(level) = place_in_memory(daemon, &hold, &live, token, placing).await? {
+            return Ok(level);
         }
-        Ok(())
-    })
-    .await?;
-    if is_ephemeral_dir(&path).await? {
+        close_held(daemon, &hold).await?;
+    }
+    unclaimed(daemon, &path).await?;
+    let failed = |err| error_of(format_args!("placing {}", path.display()), err);
+    let described = daemon.host.local().whole_cell_at(&path);
+    let described = described.map_err(|err| failed(cladefs_core::Error::new(err)))?;
+    if described.ephemeral {
         return Err(Errno::ENOTSUP.into());
     }
     let wal = Some(bucket_cell::layout::Fsync::Wal);
     let require_wal = matches!(placing, Placing::Copy { require_fsync } if require_fsync == wal);
+    // None for a cell at a version, which no placement fences.
+    let bucket = match described.version {
+        Some(_) => None,
+        None => {
+            let url = described.bucket.as_deref().ok_or(Errno::ENOTSUP)?;
+            let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url).await;
+            Some(bucket.map_err(|err| failed(cladefs_core::Error::new(err)))?)
+        }
+    };
     if require_wal {
-        let meta_path = path.clone();
-        let meta = blocking(move || {
-            Ok(local_cell::live_meta_host(&meta_path)
-                .map_err(cladefs_core::Error::new)
-                .map_err(|err| error_of(format_args!("placing {}", meta_path.display()), err)))
-        })
-        .await??;
-        if meta.version.is_some() {
-            return Err(Errno::ENOTSUP.into());
-        }
-        let bucket = match meta.bucket.as_deref() {
-            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)
-                .await
-                .map_err(|err| {
-                    error_of(
-                        format_args!("placing {}", path.display()),
-                        cladefs_core::Error::new(err),
-                    )
-                })?,
-            None => daemon_bucket_on(daemon).map_err(CellError::from)?,
-        };
-        let level =
-            local_cell::upload::read_head_level(&*bucket, meta.cell).await.map_err(|failure| {
-                let err = match cladefs_core::bucket::errno(&failure) {
-                    Some(errno) => {
-                        cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
-                    }
-                    None => cladefs_core::Error::from(failure),
-                };
-                error_of(format_args!("placing {}", path.display()), err)
-            })?;
-        if level != Some(bucket_cell::layout::Fsync::Wal) {
+        let bucket = bucket.as_ref().ok_or(Errno::ENOTSUP)?;
+        let level = local_cell::upload::read_head_level(&**bucket, described.cell).await;
+        let level = level.map_err(|failure| failed(cladefs_core::bucket::failed(failure)))?;
+        if level != wal {
             return Err(Errno::ENOTSUP.into());
         }
     }
-    let host = daemon.host.clone();
-    let place_path = path.clone();
-    let placing_on = Arc::clone(daemon);
-    let (meta, hint) = blocking(move || {
-        if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
-            return Err(Errno::EIO);
-        }
-        if placing != Placing::NewFork && token < placement_token_on(&placing_on, &place_path)? {
-            return Err(Errno::ESTALE);
-        }
-        Ok(local_cell::place_host_local_with_hint_on(host.local(), &place_path, token, false)
-            .map_err(cladefs_core::Error::new)
-            .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
-    })
-    .await??;
-    if meta.version.is_none() {
-        let bucket = match meta.bucket.as_deref() {
-            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)
-                .await
-                .map_err(|err| {
-                    error_of(
-                        format_args!("placing {}", path.display()),
-                        cladefs_core::Error::new(err),
-                    )
-                })?,
-            // Always resolve the daemon's default bucket for implicit-bucket cells (propagating
-            // misconfiguration errors rather than silently skipping bucket fencing; review 862
-            // finding 5063).
-            None => daemon_bucket_on(daemon).map_err(CellError::from)?,
-        };
-        let head = local_cell::upload::place_cell_on(
-            daemon.host.local(),
-            &*bucket,
-            meta.cell,
-            meta.bucket.as_deref(),
-            hint,
-            Some(cladefs_core::copies::at(&path)),
-            token,
-        )
-        .await
-        .map_err(|failure| {
-            let err = match cladefs_core::bucket::errno(&failure) {
-                Some(errno) => {
-                    cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
-                }
-                None => cladefs_core::Error::from(failure),
-            };
-            error_of(format_args!("placing {}", path.display()), err)
-        })?;
-        let effective = head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered);
-        if require_wal && effective != bucket_cell::layout::Fsync::Wal {
-            return Err(Errno::ENOTSUP.into());
-        }
-        return Ok(effective);
+    if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
+        return Err(Errno::EIO.into());
     }
-    Ok(bucket_cell::layout::Fsync::Ordered)
+    if placing != Placing::NewFork && token < placement_token_on(daemon, &path)? {
+        return Err(Errno::ESTALE.into());
+    }
+    let placed = host_fs::blocking_async(|| daemon.host.local().place(&path, token)).await;
+    let (placed, left) = placed.map_err(|err| failed(cladefs_core::Error::new(err)))?;
+    let Some(bucket) = bucket else { return Ok(bucket_cell::layout::Fsync::Ordered) };
+    let head = local_cell::upload::place_cell_on(
+        daemon.host.local(),
+        &*bucket,
+        placed.cell,
+        placed.bucket.as_deref(),
+        left,
+        Some(cladefs_core::copies::at(&path)),
+        token,
+    )
+    .await
+    .map_err(|failure| failed(cladefs_core::bucket::failed(failure)))?;
+    let effective = head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered);
+    if require_wal && effective != bucket_cell::layout::Fsync::Wal {
+        return Err(Errno::ENOTSUP.into());
+    }
+    Ok(effective)
 }
 
-/// Makes the cell at `path` on `daemon` a public base.
+/// [`place`] of `live`, the cell that `hold` holds, as it is in memory: the level of its `fsync`s;
+/// or none if it is of no use any more, another host having taken it, which the placement takes it
+/// back from.
+async fn place_in_memory(
+    daemon: &Arc<Daemon>,
+    hold: &Arc<Hold>,
+    live: &Arc<LiveCell>,
+    token: u64,
+    placing: Placing,
+) -> Result<Option<bucket_cell::layout::Fsync>, CellError> {
+    if live.is_ephemeral() {
+        return Err(Errno::ENOTSUP.into());
+    }
+    if !live.is_usable() {
+        return Ok(None);
+    }
+    let (level, wal) = (live.level(), bucket_cell::layout::Fsync::Wal);
+    if placing == (Placing::Copy { require_fsync: Some(wal) }) && level != wal {
+        return Err(Errno::ENOTSUP.into());
+    }
+    if token < placement_token_on(daemon, live.path())? {
+        return Err(Errno::ESTALE.into());
+    }
+    live.expect_its_vm();
+    let (held, placed) = (Arc::clone(hold), Arc::clone(live));
+    let placed = finished(daemon, "placing a cell", async move {
+        let done = placed.place(token).await;
+        drop(held);
+        done
+    });
+    match placed.await? {
+        Ok(()) => Ok(Some(level)),
+        Err(err) if err.errno() == Some(Errno::EROFS) => Ok(None),
+        Err(err) => Err(error_of(format_args!("placing {}", live.path().display()), err)),
+    }
+}
+
+/// Makes the cell at `path` on `daemon` a public base: `EBUSY` while a connection writes it.
 pub(crate) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
-    let here = Here::open(daemon, &path, held.into_hold()).await?;
-    let making = Arc::clone(here.held());
-    let daemon_bg = Arc::clone(daemon);
-    // Track the blocking worker in `cleanup_work` BEFORE handing off to the blocking pool so
-    // direct future cancellation cannot observe `cleanup_work.done()` while `make_public` still
-    // holds the path and mutates the cell, and hand off seamlessly to `release_held_behind`'s
-    // close-task token before dropping this one (board 15620, hotbed review 404 #2465).
-    let cleanup = daemon.cleanup_work.track();
-    let made = blocking(move || {
-        // Keep `Hold` alive across both `make_public` and asynchronous `OpenCell::close` even if
-        // the caller cancels mid-blocking call, and never drop the last `Arc<OpenCell>`
-        // synchronously on this blocking thread (board 15620, TASK-79.34).
-        struct ReleaseOnDrop {
-            daemon: Arc<Daemon>,
-            held: Option<Arc<HeldCell>>,
-            _cleanup: crate::drain::Doing,
-        }
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                // Hand `held` to `release_held_behind` (which acquires its own `cleanup_work`
-                // token when unwrapping the last reference) BEFORE `_cleanup` drops.
-                if let Some(held) = self.held.take() {
-                    drop(release_held_behind(&self.daemon, held));
-                }
-            }
-        }
-        let guard = ReleaseOnDrop { daemon: daemon_bg, held: Some(making), _cleanup: cleanup };
-        guard.held.as_ref().expect("held until drop").open_cell.make_public()
-    })
-    .await;
-    finish_here(here, made).await
+    let hold = Arc::new(hold_within(daemon, &path, CLOSE_WAIT).await?);
+    let open_cell = work_on(daemon, &path, &hold).await.map_err(|err| err.errno)?;
+    drop(hold);
+    // In a task of the daemon's, which has the cell held until it is made so, or not, whoever gave
+    // up on it (board 15620, hotbed review 404 #2465).
+    let making = async move {
+        let live = Arc::clone(open_cell.live());
+        let made = blocking(move || live.make_public()).await;
+        release(open_cell).await;
+        made
+    };
+    finished(daemon, "making a cell public", making).await.map_err(|err| err.errno)?
 }
 
 /// What the cell at `path` is, and holds.
@@ -205,7 +165,7 @@ pub(crate) struct CellState {
     pub durable: Option<local_cell::upload::InspectedDurability>,
     /// Whether this cell is a host-local ephemeral cell (doc-25).
     pub ephemeral: bool,
-    /// The fencing token of this host's placement of it, open or not ([`placement_token`]): none
+    /// The fencing token of this host's placement of it, open or not ([`placement_token_on`]): none
     /// for an ephemeral cell, which no bucket keeps.
     pub placement: Option<u64>,
     /// The bytes its files take of its host disk, and what it is charged there (doc-22).
@@ -226,7 +186,7 @@ pub(crate) struct Charged {
 
 impl Charged {
     /// `open_cell`'s.
-    pub fn of(open_cell: &OpenCell) -> Self {
+    pub fn of(open_cell: &LiveCell) -> Self {
         Self {
             bytes: open_cell.disk_bytes(),
             charged: open_cell.disk_charged(),
@@ -239,7 +199,7 @@ impl Charged {
 /// What `open_cell`, the cell at `path`, is, and holds; `open` if a connection has it open.
 pub(super) fn state_of(
     daemon: &Daemon,
-    open_cell: &OpenCell,
+    open_cell: &LiveCell,
     path: &Path,
     open: bool,
 ) -> Result<CellState, Errno> {
@@ -263,22 +223,11 @@ pub(super) fn state_of(
 }
 
 /// The fencing token of this host's placement of the bucket-backed cell at `path`, whether a
-/// connection has it open or not (board 13879): the one it was placed at, as its description
-/// says ([`place`]); or, never placed, the daemon's own, which its uploader takes it with
-/// ([`keeping`]).
+/// connection has it open or not (board 13879): the one it was placed at ([`place`]); or, never
+/// placed, the daemon's own, which its uploader takes it with ([`keeping`]).
 pub(super) fn placement_token_on(daemon: &Daemon, path: &Path) -> Result<u64, Errno> {
-    let placed = local_cell::upload::blocking(|| local_cell::host_token(path)).map_err(|err| {
-        log::warn!("cladefsd: reading the placement of {}: {err:#}", path.display());
-        cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
-    })?;
-    placed.map_or_else(|| daemon_token_on(daemon), Ok)
-}
-
-/// Asynchronous version of [`placement_token_on`] for callers on the Tokio runtime.
-pub(crate) async fn placement_token(daemon: &Arc<Daemon>, path: &Path) -> Result<u64, Errno> {
-    let daemon = Arc::clone(daemon);
-    let path = path.to_owned();
-    blocking(move || placement_token_on(&daemon, &path)).await
+    let described = daemon.host.local().cell_at(path).ok_or(Errno::ENOENT)?;
+    described.token.map_or_else(|| daemon_token_on(daemon), Ok)
 }
 
 /// The fencing token of `daemon`'s placement: `EINVAL` if it names none, logged.
@@ -289,47 +238,25 @@ pub(super) fn daemon_token_on(daemon: &Daemon) -> Result<u64, Errno> {
     })
 }
 
-/// Reads an open cell's metadata. If its owner let it go meanwhile, close it in a task of its
-/// own, like a connection's teardown does (board 10569).
-pub(crate) fn inspect<T>(
-    daemon: &Daemon,
-    cell: Arc<OpenCell>,
-    read: impl FnOnce(&OpenCell) -> T,
-) -> T {
-    let result = read(&cell);
-    if let Some(cell) = Arc::into_inner(cell) {
-        cell.mark_closing();
-        let cleanup = daemon.cleanup_work.track();
-        drop(daemon.spawn(async move {
-            let _cleanup = cleanup;
-            // Logged by the close itself, its reader answered already.
-            let _ = cell.close().await;
-        }));
-    }
-    result
+/// Whether a connection that isn't going has the cell `key` names open on `daemon`.
+fn is_open(daemon: &Daemon, key: &Path) -> bool {
+    daemon.table.writer(key).is_some_and(|writer| !writer.going())
 }
 
-/// The cells open on `daemon`, writers' and others', by their paths (TASK-50.5).
+/// The cells in memory on `daemon`, whoever has them, by their paths (TASK-50.5).
 pub(crate) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> {
-    let mut listed = Ok(Vec::new());
-    for (path, cell) in daemon.table.instances() {
-        // Even after an error, release every cell through inspect.
-        inspect(daemon, cell, |cell| {
-            if let Ok(cells) = &mut listed {
-                match state_of(daemon, cell, &path, true) {
-                    Ok(state) => cells.push((path, state)),
-                    Err(err) => listed = Err(err),
-                }
-            }
-        });
-    }
-    listed
+    (daemon.table.cells().into_iter())
+        .map(|(path, cell)| {
+            let state = state_of(daemon, &cell, &path, is_open(daemon, &path))?;
+            Ok((path, state))
+        })
+        .collect()
 }
 
 /// Decodes the persisted logical `BlockDevice` image size (in bytes) from `open_cell`'s committed
 /// `CLADEBLK` root if `open_cell` is a `Kind::Disk` or untyped (`None`) cell whose image
 /// has been initialized (board 15947, board 15963, review 534 #3424).
-pub(crate) fn persisted_disk_size(open_cell: &OpenCell) -> Result<Option<u64>, Errno> {
+pub(crate) fn persisted_disk_size(open_cell: &LiveCell) -> Result<Option<u64>, Errno> {
     if !matches!(open_cell.kind(), None | Some(Kind::Disk)) {
         return Ok(None);
     }
@@ -350,7 +277,7 @@ pub(crate) fn persisted_disk_size(open_cell: &OpenCell) -> Result<Option<u64>, E
 /// `flush_with_capacity` (which commits the `CLADEBLK` root and padded quota atomically together)
 /// can never leave this lookup observing an empty root paired with the padded quota (review 510
 /// #3238), and avoids spawning blocking work that outlives a cancelled `Hold` (review 510 #3239).
-pub(super) fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
+pub(super) fn logical_capacity_of(open_cell: &LiveCell) -> Result<u64, Errno> {
     let quota_cap = open_cell.info()?.capacity;
     if let Some(disk_size) = persisted_disk_size(open_cell)? {
         return Ok(disk_size);
@@ -385,50 +312,39 @@ fn inspected_capacity(inspected: &cladefs_core::InspectedCell) -> Result<u64, Er
     Ok(inspected.info.capacity)
 }
 
-/// Metadata reads borrow an existing writer or inspect the closed directory without
-/// taking the cell. The boolean distinguishes a live connection from a lingering instance.
-/// None means the closed cell needs a writer to finish a take.
+/// What `read` reads of the cell at `path` in memory, as it is there whoever has it; or what `closed`
+/// reads of it, not in memory, its directory inspected without a take of the cell: none if it needs
+/// a writer to finish a take. `read` is told whether a connection has the cell open.
 pub(super) async fn read_metadata<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
-    read: impl FnOnce(&OpenCell, bool) -> Result<T, Errno>,
+    read: impl FnOnce(&LiveCell, bool) -> Result<T, Errno>,
     closed: impl FnOnce(cladefs_core::InspectedCell) -> Result<T, Errno>,
 ) -> Result<Option<T>, Errno> {
-    if let Some(open_cell) = open_by_connection(daemon, path) {
-        return inspect(daemon, open_cell, |cell| read(cell, true)).map(Some);
-    }
-    if let Some(kept) = kept(daemon, &cell_dir_key(path)) {
-        let result = read(&kept.open_cell, false);
-        release_held(kept).await;
-        return result.map(Some);
-    }
-    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
-        cladefs_core::cell_table::Holding::Writer(writer) => {
-            let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            return inspect(daemon, open_cell, |cell| read(cell, true)).map(Some);
+    let key = cell_dir_key(path);
+    if let Some(live) = daemon.table.cell(&key) {
+        let open = is_open(daemon, &key);
+        if open || live.is_usable() {
+            return read(&live, open).map(Some);
         }
-        cladefs_core::cell_table::Holding::Held(hold) => {
-            close_kept_for_caller(daemon, hold).await?
+    }
+    let hold = match daemon.table.writer_or_hold_async(&key, CLOSE_WAIT).await? {
+        Holding::Writer(writer) => {
+            let open_cell = writer.cell().ok_or(Errno::EBUSY)?;
+            return read(open_cell, true).map(Some);
         }
+        Holding::Held(hold) => Arc::new(hold),
     };
-    // Reuse a lingering `OpenCell` whose connection just released it instead of double-opening
-    // the same directory, and close through `Here` + `finish_here` so cancellation never drops
-    // `OpenCell` synchronously (board 15620, board 2730, board 2922).
-    if let Some(open_cell) = held.instance() {
-        let here = Here::of(daemon, open_cell, Some(held));
-        let state = read(&here.held().open_cell, false);
-        return finish_here(here, state).await.map(Some);
+    if let Some(live) = hold.cell().filter(|live| live.is_usable()) {
+        return read(&live, false).map(Some);
     }
-    held.wait_closed_async(CLOSE_WAIT).await?;
-    if !exists(path).await?
-        || host_fs::blocking_async(|| {
-            local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))
-        })
-        .await?
-    {
+    // Of no use any more: what there is of the cell is what its bucket and its directory have.
+    close_held(daemon, &hold).await?;
+    unclaimed(daemon, path).await?;
+    if !is_cell(daemon, path) {
         return Err(Errno::ENOENT);
     }
-    inspect_closed(daemon, path, held).await?.map(closed).transpose()
+    inspect_closed(daemon, path, hold).await?.map(closed).transpose()
 }
 
 /// What the cell at `path` on `daemon` is, and holds.
@@ -470,24 +386,16 @@ pub(crate) fn open_count(daemon: &Daemon) -> usize {
     daemon.table.writers()
 }
 
-/// The cells open for connections on `daemon` whose commits upload now, and what their uploaders
-/// have left to do (`metrics`, TASK-91.3).
+/// The cells in memory on `daemon` whose commits upload now, and what their uploaders have left to
+/// do (`metrics`, TASK-91.3).
 pub(crate) fn upload_statuses(daemon: &Daemon) -> Vec<(CellId, local_cell::upload::UploadStatus)> {
-    (daemon.table.instances().into_iter())
-        .filter_map(|(_, cell)| {
-            inspect(daemon, cell, |cell| {
-                // An uploader that stopped on error has no live status to show.
-                Some((cell.cell(), cell.upload_status().ok()??))
-            })
-        })
+    (daemon.table.cells().into_iter())
+        // An uploader that stopped on error has no live status to show.
+        .filter_map(|(_, cell)| Some((cell.cell(), cell.upload_status().ok()??)))
         .collect()
 }
 
-/// cladefs: what each open cell on `daemon` takes of its host disk and is charged there.
+/// cladefs: what each cell in memory on `daemon` takes of its host disk and is charged there.
 pub(crate) fn disk_charges(daemon: &Daemon) -> Vec<(CellId, Charged)> {
-    (daemon.table.instances().into_iter())
-        .filter_map(|(_, cell)| {
-            inspect(daemon, cell, |cell| Some((cell.cell(), Charged::of(cell))))
-        })
-        .collect()
+    (daemon.table.cells().into_iter()).map(|(_, cell)| (cell.cell(), Charged::of(&cell))).collect()
 }

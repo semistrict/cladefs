@@ -5,25 +5,27 @@
 //! cladefs: which of a cell's directories on this host is the cell, and what becomes of the
 //! others (`spec_models::handover`).
 //!
-//! A hand-over leaves its source with the directory it gave, marked `offered`, and its target with
-//! the one it brought, marked `staged` ([`cell_dir::HandOver`]). The cell's head names the one
-//! directory that is the cell, and nothing else says so: not a marker, which only says that the
-//! head is to be asked, nor what this daemon did before it restarted. So nothing here recovers a
-//! hand-over that a crash cut short: a lookup asks the head ([`settle`]), and one sweep removes
-//! what the head names no more ([`sweep`]), whatever left it there.
+//! A hand-over leaves its source with the directory it offered, and its target with the one it brought,
+//! each known as such by its daemon ([`CopyState`]), whose cells none after it has. The cell's head
+//! names the one directory that is the cell, and nothing else says so: what the daemon knows says only
+//! that the head is to be asked. So nothing here finishes a hand-over that was cut short: a lookup asks
+//! the head ([`settle`]), and one sweep removes what the head names no more ([`sweep`]), whatever left
+//! it there.
+//!
+//! An offered cell stays in memory as it is, and is this host's until its head names another
+//! directory: its VM, back before that, has the offer withdrawn, and goes on ([`reclaim`]).
 
 use crate::Daemon;
-use crate::cells::{self, blocking};
-use crate::disks::{CellCopy, CopyState, DiskPool, Leftover};
+use crate::cells::{self, Hold};
+use crate::disks::{CellCopy, CopyState, DiskPool, HandOver};
 use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
 use bucket_cell::layout::Head;
 use bucket_cell::object_bucket::ObjectBucket;
-use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED, unmark_many_on, unmark_on};
 use cladefs_core::{CellId, Errno, copies};
 use futures::StreamExt as _;
-use std::path::Path;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,250 +53,175 @@ async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Er
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 
-async fn read_head_of(
-    bucket: &Arc<ObjectBucket>,
-    cell: CellId,
-) -> Result<Option<(cladefs_core::host_cell::BoundHead, Head)>, Errno> {
-    let read = bucket_cell::head::read(&**bucket, cell)
-        .await
-        .map_err(|err| failed("reading the head of", cell, err.into()))?;
-    let head = read.head().map_err(|err| failed("reading the head of", cell, err))?;
-    Ok(head.map(|head| {
-        (cladefs_core::host_cell::BoundHead::new(Arc::clone(bucket), cell, read), head)
-    }))
-}
-
-/// The head of `cell`, a live one, if the directory at `path` is the cell: the one it names,
-/// alongside its [`cladefs_core::host_cell::BoundHead`] so callers can reuse it only when the
-/// directory resolves to the same bucket instance and cell ID.
-pub(crate) async fn naming(
-    d: &Arc<Daemon>,
-    cell: CellId,
-    path: &Path,
-) -> Result<Option<(cladefs_core::host_cell::BoundHead, Head)>, Errno> {
-    let bucket = daemon_bucket_on(d)?;
-    let head = cladefs_core::caller::until_gone(read_head_of(&bucket, cell)).await;
-    let live = |head: &Head| !head.deleted() && !head.shredded && head.forking().is_none();
-    let here_id = d.boot_id();
-    let here = |head: &Head| {
-        head.copy == Some(copies::at(path))
-            && head.ephemeral_owner.is_none_or(|owner| owner == here_id)
-    };
-    Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|(_, head)| live(head) && here(head)))
+/// Whether the directory at `path`, on one of `d`'s disks, is `cell`, a live one, as its head says.
+pub(crate) async fn is_named(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<bool, Errno> {
+    let head = head_of(&*daemon_bucket_on(d)?, cell).await?;
+    let live = head.filter(|head| !head.deleted() && !head.shredded);
+    Ok(live.is_some_and(|head| head.copy == Some(copies::at(path))))
 }
 
 /// The directory of `cell` that its head names, if it is one of this daemon's: what a lookup asks
-/// for once a hand-over closed or brought one of them ([`crate::disks::Found::AskHead`]).
+/// for once a hand-over offered or brought one of them ([`crate::disks::Found::AskHead`]).
 pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathBuf>, Errno> {
     let pool = pool(d)?;
     let head = head_of(&*daemon_bucket_on(d)?, cell).await?;
     let Some(head) = head.filter(|head| !head.deleted()) else { return Ok(None) };
     let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-    let named = |copy: &CellCopy| {
-        Some(copies::at(&copy.path)) == head.copy
-            && head.ephemeral_owner.is_none_or(|owner| owner == here)
+    let named = |copy: &CellCopy| names(&head, copies::at(&copy.path), here);
+    let Some(CellCopy { path, state }) = pool.copies(cell).into_iter().find(named) else {
+        return Ok(None);
     };
-    let (copies, whole) = pool.look(cell);
-    match copies.into_iter().find(named) {
-        Some(CellCopy { path, state }) => {
-            if state == CopyState::Staged {
-                match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
-                    Ok(_hold) if pool.state(cell, &path) == Some(CopyState::Staged) => {
-                        unmark(d, pool, cell, &path, STAGED).await?;
-                    }
-                    // Left to the hand-over that brings it, which still has it.
-                    Ok(_) | Err(Errno::EBUSY) => {}
-                    Err(err) => return Err(err),
-                }
+    if matches!(state, CopyState::Staged(_)) {
+        match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
+            Ok(_hold) if pool.state(&path) == Some(state) => {
+                is_here_now(d, pool, cell, &path).await?;
             }
-            Ok(Some(path))
-        }
-        None => {
-            // It may be on a disk of this host's that is offline.
-            match whole || head.ephemeral_owner.is_some_and(|owner| owner != here) {
-                true => Ok(None),
-                false => Err(Errno::EIO),
-            }
+            // Left to the hand-over that brings it, which still has it.
+            Ok(_) | Err(Errno::EBUSY) => {}
+            Err(err) => return Err(err),
         }
     }
+    Ok(Some(path))
 }
 
-/// Takes `marker` out of the directory at `path`, held, which is the cell: here from now on, if a
-/// hand-over brought it. When clearing `OFFERED`, removes any leftover `STAGED` marker first so
-/// `CopyState::Cell` can never strand `STAGED` on disk (which blocks opens/uploads with `EBUSY`
-/// and hides the directory from `pool.unsettled()`).
-pub(crate) async fn unmark(
-    d: &Daemon,
+/// Whether `head`, a live one, names the directory of `copy` on host boot `here` as its cell.
+fn names(head: &Head, copy: u64, here: u64) -> bool {
+    head.copy == Some(copy) && head.ephemeral_owner.is_none_or(|owner| owner == here)
+}
+
+/// The directory at `path`, held, which a hand-over brought, is `cell` from now on: what it has that
+/// its bucket may lack goes there, if no VM opens the cell first ([`cells::go_on_uploading`]).
+pub(crate) async fn is_here_now(
+    d: &Arc<Daemon>,
     pool: &DiskPool,
     cell: CellId,
     path: &Path,
-    marker: &'static str,
 ) -> Result<(), Errno> {
-    let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    blocking(move || {
-        if marker == OFFERED {
-            unmark_many_on(&local, &dir, &[STAGED, OFFERED])
-        } else {
-            unmark_on(&local, &dir, marker)
-        }
-    })
-    .await?;
-    pool.set(cell, path, CopyState::Cell);
-    let counts = &crate::migration::COUNTS;
-    crate::migration::count(
-        if marker == STAGED { &counts.moved_here } else { &counts.taken_back },
-        1,
-    );
+    let uploads = !cells::never_uploads(d, path);
+    if uploads {
+        // Before the cell is found here, and uploaded.
+        host_fs::blocking_async(|| d.host.local().count_handing_over(path, cell)).await;
+    }
+    pool.set(path, CopyState::Cell);
+    if uploads {
+        cells::go_on_uploading(d, path, cells::GUEST_FIRST);
+    }
+    crate::migration::count(&crate::migration::COUNTS.moved_here, 1);
     Ok(())
 }
 
-/// Removes an obsolete `STAGED` marker from `path`, held, without altering its `DiskPool` state
-/// (for directories already proven to be the cell or `CopyState::Left` that still carry a stale
-/// `STAGED` file).
-pub(crate) async fn remove_stale_staged(d: &Daemon, path: &Path) -> Result<(), Errno> {
-    let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    blocking(move || unmark_on(&local, &dir, STAGED)).await
+/// Whether the directory at `path` is its cell here, as far as is known without a read of its head:
+/// no hand-over offered or brought it.
+pub(crate) fn is_the_cell(d: &Daemon, path: &Path) -> bool {
+    d.disk_pool().is_none_or(|pool| pool.state(path) == Some(CopyState::Cell))
 }
 
-/// Whether the cell directory at `path` is closed for a hand-over: only an opening for a guest
-/// takes it back ([`reclaim`]); whatever else would write it is refused.
-pub(crate) fn is_offered(d: &Daemon, path: &Path) -> bool {
-    let state = d.disk_pool().and_then(|pool| pool.state(DiskPool::cell_at(path)?, path));
-    state == Some(CopyState::Offered)
+/// The cell of the directory at `path`, and what a hand-over made of it, if one offered or brought it.
+fn handed_over(d: &Daemon, path: &Path) -> Option<(CellId, CopyState)> {
+    let cell = DiskPool::cell_at(path)?;
+    let state = d.disk_pool()?.state(path)?;
+    (state != CopyState::Cell).then_some((cell, state))
 }
 
-/// `EBUSY` if the cell directory at `path` is closed for a hand-over ([`is_offered`]).
-pub(crate) fn refuse_offered(d: &Daemon, path: &Path) -> Result<(), Errno> {
-    match is_offered(d, path) {
-        true => Err(Errno::EBUSY),
-        false => Ok(()),
-    }
+/// `EBUSY` if the cell whose directory is at `path` is offered to another host, whose VM's opening alone
+/// takes it back ([`reclaim`]), or if a hand-over that isn't done brought the directory.
+pub(crate) fn refuse_handed_over(d: &Daemon, path: &Path) -> Result<(), Errno> {
+    handed_over(d, path).map_or(Ok(()), |_| Err(Errno::EBUSY))
 }
 
-/// Has the cell at `path`, held, offered to no one, for a guest to open it: a hand-over of it that
-/// is still under way can't take it from here on. `ENOENT` if one took it already.
-pub(crate) async fn reclaim(d: &Arc<Daemon>, path: &Path) -> Result<(), Errno> {
-    let Some(cell) = DiskPool::cell_at(path).filter(|_| is_offered(d, path)) else { return Ok(()) };
-    match HandOver::of(path, OFFERED).await? {
-        Some(said) => take_back(d, cell, path, &said).await?.map_or(Err(Errno::ENOENT), Ok),
-        None => {
-            remove_stale_staged(d, path).await?;
-            pool(d)?.set(cell, path, CopyState::Cell);
-            Ok(())
-        }
-    }
+/// Has the cell at `path`, which `hold` holds, offered to no one, for a guest to open it: a hand-over
+/// of it that is still under way can't take it from here on. `ENOENT` if one took it already; `EBUSY`
+/// if one that isn't done brought the directory.
+pub(crate) async fn reclaim(d: &Arc<Daemon>, path: &Path, hold: &Arc<Hold>) -> Result<(), Errno> {
+    let Some((cell, state)) = handed_over(d, path) else { return Ok(()) };
+    let CopyState::Offered(over) = state else { return Err(Errno::EBUSY) };
+    take_back(d, cell, path, hold, &over).await?.ok_or(Errno::ENOENT)
 }
 
-/// Ends the offer that `said`, the marker of `cell`'s directory at `path`, held, says of: the head
-/// first, so that no move lands any more, the marker only then. None if the cell left.
+/// Ends the offer `over` of `cell`, whose directory is at `path` and which `hold` holds, so that no move
+/// by it lands any more: the cell goes on as it is in memory, if it is there. None if it left.
 pub(crate) async fn take_back(
     d: &Arc<Daemon>,
     cell: CellId,
     path: &Path,
-    said: &HandOver,
+    hold: &Arc<Hold>,
+    over: &HandOver,
 ) -> Result<Option<()>, Errno> {
-    // Never written so: an offer says of which record it was made.
-    let swaps = said.swaps.ok_or(Errno::EIO)?;
-    // A withdrawal asks nothing of the log.
-    let offer = Offer { copy: copies::at(path), swaps, epoch: 0, whole_through: None };
-    let withdrawn = withdraw(&*daemon_bucket_on(d)?, cell, &offer).await;
-    match withdrawn.map_err(|err| failed("withdrawing the offer of", cell, err))? {
-        Withdrawn::Kept(held) if held.head.swaps > swaps => {
-            unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some)
+    let pool = pool(d)?;
+    let in_memory = hold.cell().filter(|live| live.is_usable());
+    let goes_on = match &in_memory {
+        // Its writer, which alone writes the head, ends the offer, and writes on.
+        Some(live) if !live.is_ephemeral() => cells::offered_no_more(d, hold, live).await.is_ok(),
+        _ => false,
+    };
+    if !goes_on {
+        let offer = Offer { copy: copies::at(path), swaps: over.swaps };
+        let withdrawn = withdraw(&*daemon_bucket_on(d)?, cell, &offer).await;
+        match withdrawn.map_err(|err| failed("withdrawing the offer of", cell, err))? {
+            Withdrawn::Kept(_) => {}
+            Withdrawn::Left(_) => return Ok(None),
         }
-        Withdrawn::Kept(held) => {
-            log::warn!(
-                "cladefsd: offered marker in {} for cell {cell} has swaps {swaps} ahead of \
-                 head swaps {}; refusing to clear OFFERED unfenced",
-                path.display(),
-                held.head.swaps
-            );
-            Err(Errno::EIO)
+        match &in_memory {
+            Some(live) if live.is_ephemeral() => cells::offered_no_more(d, hold, live).await?,
+            // Its writer is done with, the cell this host's still: its next opening takes it anew.
+            _ => cells::reopens(d, path, hold).await?,
         }
-        Withdrawn::Left(_) => Ok(None),
     }
+    pool.set(path, CopyState::Cell);
+    crate::migration::count(&crate::migration::COUNTS.taken_back, 1);
+    Ok(Some(()))
 }
 
-/// What the markers of a directory say.
-#[derive(Clone, Debug, Default)]
-struct Said {
-    offered: Option<HandOver>,
-    staged: Option<HandOver>,
-}
-
-/// What becomes of a directory.
+/// What becomes of a directory that a hand-over offered or brought.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fate {
-    /// It is the cell.
+    /// It is the cell, and no move by the hand-over lands any more.
     Cell,
-    /// A move that names it may land yet.
-    Wait,
-    /// It is the cell no more, and kept.
-    Left,
-    /// It goes.
+    /// A move by the hand-over may land yet, to it or from it.
+    Moving,
+    /// It is not the cell, and never will be.
     Gone,
 }
 
-/// The incarnation of the host that got the cell from a directory that `said` it was offered: its
-/// head's, or if the cell ended since, the offer's target.
-fn winner(said: &Said, head: Option<&Head>) -> Option<u64> {
-    let offered = said.offered.as_ref()?;
-    match head.filter(|head| !head.deleted()) {
-        Some(head) => head.ephemeral_owner,
-        None => Some(offered.target).filter(|&target| target != 0),
-    }
-}
-
-/// What becomes of the directory of `copy` on host boot `here`, whose markers say `said`, by its
-/// cell's `head`, and whether the host of its [`winner`] was decommissioned
+/// What becomes of the directory of `copy` on host boot `here`, which is `state`, by its cell's `head`
 /// (`spec_models::handover`'s `sweepable`).
-fn fate(copy: u64, here: u64, said: &Said, head: Option<&Head>, winner_dead: bool) -> Fate {
-    let live = head.filter(|head| !head.deleted());
-    if live.is_some_and(|head| {
-        head.copy == Some(copy) && head.ephemeral_owner.is_none_or(|owner| owner == here)
-    }) {
-        return Fate::Cell;
+fn fate(copy: u64, here: u64, state: &CopyState, head: Option<&Head>) -> Fate {
+    let Some(head) = head.filter(|head| !head.deleted()) else { return Fate::Gone };
+    let named = names(head, copy, here);
+    // An offer is good for a move of the very record it was made of.
+    let stands = |over: &HandOver| head.swaps <= over.swaps;
+    match state {
+        CopyState::Cell => Fate::Cell,
+        CopyState::Offered(over) if named && stands(over) => Fate::Moving,
+        CopyState::Offered(_) | CopyState::Staged(_) if named => Fate::Cell,
+        CopyState::Staged(Some(over)) if stands(over) => Fate::Moving,
+        CopyState::Offered(_) | CopyState::Staged(_) => Fate::Gone,
     }
-    // None was sent while the target still copied it — unless it was an ephemeral move targeted at
-    // a prior boot ID of this host (`staged.target != 0 && staged.target != here`), which can never
-    // land on this boot.
-    if let (Some(staged), Some(head)) = (&said.staged, live)
-        && staged.swaps.is_some_and(|swaps| head.swaps <= swaps)
-        && (staged.target == 0 || staged.target == here)
-    {
-        return Fate::Wait;
-    }
-    // A persistent cell's old directory is for its hand-over's end (`FinishCellHandover`) or
-    // `DropCell`, but for one that never was the cell.
-    let was_the_cell = said.offered.is_some() || said.staged.is_none();
-    if live.is_some_and(|head| head.ephemeral_owner.is_none()) && was_the_cell {
-        return Fate::Left;
-    }
-    // The winner's disk is taken for lost: this may be all there is of the cell.
-    if said.offered.is_some() && winner_dead {
-        return Fate::Left;
-    }
-    Fate::Gone
 }
 
-/// Whether [`swept`] runs during live service or during final daemon drain (after `calls_work`
-/// and `peers_stopped` have completed, so no handover plan can outlive this host).
+/// Who has [`swept`] look at a cell's directories.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SweepMode {
-    Live,
+enum Sweeping {
+    /// The daemon as it serves: what is in use is left for later.
+    Serving,
+    /// A `DropCell`, which waits for what is in use.
+    Dropping,
+    /// The daemon's drain, once neither calls nor peers run, so that no hand-over outlives it.
     Draining,
 }
 
-/// Sees to the directories of `cell` that a hand-over closed or brought: removes what its head
-/// names no more, and no move will, but for what is kept. One in use is left for later.
+/// Sees to the directories of `cell` that a hand-over offered or brought: removes what its head
+/// names no more, and no move will. One in use is left for later.
 pub(crate) async fn sweep(d: &Arc<Daemon>, cell: CellId) -> Result<(), Errno> {
-    sweep_with(d, cell, SweepMode::Live).await
+    sweep_for(d, cell, Sweeping::Serving).await
 }
 
-async fn sweep_with(d: &Arc<Daemon>, cell: CellId, mode: SweepMode) -> Result<(), Errno> {
+async fn sweep_for(d: &Arc<Daemon>, cell: CellId, whom: Sweeping) -> Result<(), Errno> {
     let pool = pool(d)?;
-    for CellCopy { path, .. } in pool.copies(cell) {
-        swept(d, pool, cell, &path, mode).await?;
+    for CellCopy { path, state } in pool.copies(cell) {
+        if state != CopyState::Cell {
+            swept(d, pool, cell, &path, whom).await?;
+        }
     }
     Ok(())
 }
@@ -304,370 +231,160 @@ async fn swept(
     pool: &DiskPool,
     cell: CellId,
     path: &Path,
-    mode: SweepMode,
+    whom: Sweeping,
 ) -> Result<(), Errno> {
-    let marked = || matches!(pool.state(cell, path), Some(CopyState::Offered | CopyState::Staged));
-    if !marked() {
-        return Ok(());
-    }
     // Claimed before the head is read, so that what it says of the directory holds until it goes.
-    let _hold = match cells::hold_cell_alone_within(d, path, Duration::ZERO).await {
-        Ok(hold) if marked() => hold,
-        Ok(_) | Err(Errno::EBUSY) => return Ok(()),
-        Err(err) => return Err(err),
+    let hold = match whom {
+        Sweeping::Dropping => cells::hold_as_it_is(d, path, cells::CLOSE_WAIT).await?,
+        Sweeping::Serving | Sweeping::Draining => {
+            match cells::hold_as_it_is(d, path, Duration::ZERO).await {
+                Err(Errno::EBUSY) => return Ok(()),
+                held => held?,
+            }
+        }
     };
-    // Its description goes first of all ([`remove`]): one without has nothing to lose.
-    if !cells::exists(&path.join(local_cell::DESCRIPTION)).await? {
-        return remove(d, pool, cell, path).await;
-    }
-    let said = Said {
-        offered: HandOver::of(path, OFFERED).await?,
-        staged: HandOver::of(path, STAGED).await?,
+    let state = match pool.state(path) {
+        None | Some(CopyState::Cell) => return Ok(()),
+        Some(state) => state,
     };
     let bucket = daemon_bucket_on(d)?;
     let head = head_of(&bucket, cell).await?;
-    let head = head.as_ref();
-    // After the head: a host that got the cell later than its tombstone shows as decommissioned.
-    let dead = match winner(&said, head) {
-        Some(host) => {
-            let origin = head.and_then(Head::origin);
-            cladefs_core::caller::until_gone(bucket_cell::lifecycle::incarnation_decommissioned(
-                &*bucket, host, cell, origin,
-            ))
-            .await
-            .ok_or(Errno::ECONNABORTED)?
-            .map_err(|err| failed("looking for the tombstone of the host of", cell, err))?
+    match (fate(copies::at(path), d.boot_id(), &state, head.as_ref()), &state) {
+        (_, CopyState::Cell) => Ok(()),
+        (Fate::Cell, CopyState::Offered(over)) => {
+            take_back(d, cell, path, &hold, over).await.map(drop)
         }
-        None => false,
-    };
-    match fate(copies::at(path), d.boot_id(), &said, head, dead) {
-        Fate::Cell => match (&said.offered, head) {
-            (None, _) => unmark(d, pool, cell, path, STAGED).await,
-            // An `OFFERED` marker always records which `head.swaps` it was made of; one missing
-            // `swaps` or ahead of the monotonic head is corrupt and must not clear `OFFERED`
-            // without fencing.
-            (Some(offered), head)
-                if offered.swaps.is_none_or(|swaps| head.is_some_and(|h| h.swaps < swaps)) =>
-            {
-                log::warn!(
-                    "cladefsd: offered marker in {} for cell {cell} has invalid swaps {:?} \
-                     (head swaps {:?})",
-                    path.display(),
-                    offered.swaps,
-                    head.map(|h| h.swaps)
-                );
-                Err(Errno::EIO)
-            }
-            // Its offer ended, and the cell is here still: open to all again.
-            (Some(offered), Some(head)) if offered.swaps.is_some_and(|s| head.swaps > s) => {
-                unmark(d, pool, cell, path, OFFERED).await
-            }
-            // During final drain (after `calls_work` and `peers_stopped`), no handover plan can
-            // outlive this daemon: atomically withdraw the standing offer on `<C>head` so local
-            // commits upload before exit (or, if a target already landed the swap, let the next
-            // `unattended::settled` pass observe the moved head and settle this copy).
-            (Some(offered), Some(_)) if mode == SweepMode::Draining => {
-                if take_back(d, cell, path, offered).await?.is_none() {
-                    log::info!(
-                        "cladefsd: drain withdrawal of {} found cell {cell} already moved",
-                        path.display()
-                    );
-                }
-                Ok(())
-            }
-            _ => {
-                if said.staged.is_some() {
-                    remove_stale_staged(d, path).await?;
-                }
-                Ok(())
-            }
-        },
-        Fate::Wait if mode == SweepMode::Draining => {
-            fence_and_remove_staged(d, pool, cell, path, &bucket, &said, head).await
+        (Fate::Cell, CopyState::Staged(_)) => is_here_now(d, pool, cell, path).await,
+        (Fate::Moving, _) if whom != Sweeping::Draining => Ok(()),
+        // What of the cell its bucket lacks goes there before this daemon ends: if it moved first, the
+        // next pass of [`settle_all`] finds it so.
+        (Fate::Moving, CopyState::Offered(over)) => {
+            take_back(d, cell, path, &hold, over).await.map(drop)
         }
-        Fate::Wait => Ok(()),
-        Fate::Left => {
-            if said.staged.is_some() {
-                remove_stale_staged(d, path).await?;
+        (Fate::Moving, CopyState::Staged(over)) => {
+            match fenced(cell, &bucket, over.as_deref(), head.as_ref(), path).await? {
+                true => gone(d, cell, path, &hold).await,
+                false => {}
             }
-            if dead {
-                log::warn!(
-                    "cladefsd: keeping {}, a copy of cell {cell} as this host handed it over: the \
-                     host that got it was decommissioned",
-                    path.display()
-                );
-            }
-            pool.set(cell, path, CopyState::Left);
             Ok(())
         }
-        Fate::Gone => {
-            log::info!("cladefsd: removing {}, no longer cell {cell}", path.display());
-            remove(d, pool, cell, path).await
+        (Fate::Gone, _) => {
+            gone(d, cell, path, &hold).await;
+            Ok(())
         }
     }
 }
 
-/// Fences any delayed conditional `move_cell` targeting an unlanded `Fate::Wait` staged copy
-/// before removing it during final drain (`spec_models::handover` `sweep_waits_for_plan`).
+/// Has the directory at `path`, which `hold` holds and which is not `cell`, nor ever will be, gone, and
+/// what there is of it in memory.
+async fn gone(d: &Arc<Daemon>, cell: CellId, path: &Path, hold: &Arc<Hold>) {
+    log::info!("cladefsd: removing {}, no longer cell {cell}", path.display());
+    cells::remove_held(d, path, hold, None).await;
+}
+
+/// Has no move of `cell` land any more to the directory at `path`, which the hand-over `over` brought
+/// here, as the daemon drains: whether it has. Not if the head changed meanwhile, which may name the
+/// directory by now: the next pass of [`settle_all`] asks it again.
 ///
-/// Waiting for `calls_work` and `peers_stopped` only stops local RPCs; a delayed conditional PUT
-/// sent by a prior crashed daemon on this disk could still land against the unchanged `head.swaps`.
-/// Advancing `head.swaps` via `withdraw` on the current owner's copy atomically fences any such
-/// in-flight move (`Error::Stale`); if the head already moved before our fence landed, keep the
-/// directory so the next `unattended::settled` pass re-reads `<C>head`, unmarks `STAGED` if this
-/// copy now owns the cell, and uploads its commits.
-async fn fence_and_remove_staged(
-    d: &Arc<Daemon>,
-    pool: &DiskPool,
+/// Its own calls are done, and its peers' ([`Sweeping::Draining`]), but a write of the head that one of
+/// them sent may be under way still, and would leave the cell with a host that is gone. Writing the
+/// head for the source, whose cell it is, ends the offer that it goes by.
+async fn fenced(
     cell: CellId,
-    path: &Path,
     bucket: &ObjectBucket,
-    said: &Said,
+    over: Option<&HandOver>,
     head: Option<&Head>,
-) -> Result<(), Errno> {
-    let (Some(staged), Some(head)) = (&said.staged, head) else {
-        return Ok(());
-    };
-    let Some(staged_swaps) = staged.swaps else {
-        return Ok(());
-    };
-    if head.swaps < staged_swaps {
-        log::warn!(
-            "cladefsd: staged copy {} has swaps {staged_swaps} ahead of head swaps {} for cell \
-             {cell}; leaving staged",
-            path.display(),
-            head.swaps
-        );
-        return Err(Errno::EIO);
-    }
-    if let Some(source_copy) = head.copy {
-        let offer = Offer { copy: source_copy, swaps: staged_swaps, epoch: 0, whole_through: None };
-        match withdraw(bucket, cell, &offer)
-            .await
-            .map_err(|err| failed("fencing late move to staged copy of", cell, err))?
-        {
-            Withdrawn::Kept(held)
-                if held.head.swaps > staged_swaps && held.head.copy != Some(copies::at(path)) => {}
-            Withdrawn::Kept(_) | Withdrawn::Left(_) => {
-                log::info!(
-                    "cladefsd: drain fence of staged copy {} observed head change for cell {cell}; \
-                     deferring to next sweep",
-                    path.display()
-                );
-                return Ok(());
-            }
-        }
-    }
-    log::info!(
-        "cladefsd: removing fenced unlanded staged copy {} during drain of cell {cell}",
-        path.display()
-    );
-    remove(d, pool, cell, path).await
-}
-
-/// Whether the plan of the ID `plan` offered the cell in the directory `copy`, or something began to
-/// remove it since: it says of none then, and has nothing to lose.
-pub(crate) async fn given_by(copy: &CellCopy, plan: &[u8; 32]) -> Result<bool, Errno> {
-    let CellCopy { path, state } = copy;
-    if !matches!(state, CopyState::Offered | CopyState::Left) {
-        return Ok(false);
-    }
-    if !cells::exists(&path.join(local_cell::DESCRIPTION)).await? {
+    path: &Path,
+) -> Result<bool, Errno> {
+    let (Some(over), Some(source)) = (over, head.and_then(|head| head.copy)) else {
         return Ok(true);
+    };
+    let offer = Offer { copy: source, swaps: over.swaps };
+    let withdrawn = withdraw(bucket, cell, &offer).await;
+    match withdrawn.map_err(|err| failed("fencing a late move of", cell, err))? {
+        Withdrawn::Kept(held) => Ok(held.head.copy != Some(copies::at(path))),
+        Withdrawn::Left(_) => Ok(false),
     }
-    let said = HandOver::of(path, OFFERED).await?;
-    Ok(said.is_some_and(|said| said.plan == *plan))
 }
 
-/// Removes the directories that were `cell`'s here, and are kept until told otherwise, for `DropCell`:
-/// whether any was. Waits for whoever has one, unlike [`sweep`].
+/// Removes the directories that were `cell`'s here, or might have become so, for `DropCell`: whether
+/// any was. Waits for whoever has one, unlike [`sweep`].
 pub(crate) async fn remove_left(d: &Arc<Daemon>, cell: CellId) -> Result<bool, Errno> {
     let _taking = crate::migration::target::taking_cancelable(d, cell).await?;
-    sweep(d, cell).await?;
     let pool = pool(d)?;
-    let mut removed = false;
-    for CellCopy { path, state } in pool.copies(cell) {
-        if state == CopyState::Left {
-            let _hold = cells::hold_cell_alone(d, &path).await?;
-            remove(d, pool, cell, &path).await?;
-            removed = true;
-        }
-    }
-    Ok(removed)
+    let ended = crate::migration::handover::end_kept(d, cell).await;
+    let before = pool.copies(cell).len();
+    sweep_for(d, cell, Sweeping::Dropping).await?;
+    Ok(ended || pool.copies(cell).len() < before)
 }
 
-/// Prefix for directories moved out of the cell namespace before local-only removal so an
-/// interrupted cleanup (even an EIO on the final `rmdir`) can never leave an empty cell-named
-/// directory that `clear_empty_held` would misclassify as an unmade creation (review #2118 #8482).
-pub(crate) const REMOVING_PREFIX: &str = ".removing-";
-
-/// Removes the directory at `path`, held, which is not `cell`: renames it out of the cell
-/// namespace first, durably, so that any interruption (including EIO on the final `rmdir`) leaves
-/// only a `.removing-*` directory that sweeps strictly locally without touching the bucket head.
-pub(crate) async fn remove(
-    d: &Daemon,
-    pool: &DiskPool,
-    cell: CellId,
-    path: &Path,
-) -> Result<(), Errno> {
-    remove_local_only(d, Some(pool), cell, path).await
-}
-
-/// Shared durable local-only removal used by [`remove`] and by `clear_empty_held` for interrupted
-/// handover directories (review #2133 #8580/#8582/#8583): atomically renames `<CELL>.<COPY>` to
-/// `.removing-<CELL>.<COPY>`, retires path-keyed bookkeeping for the original path, syncs the
-/// parent directory BEFORE deleting contents, and queues `Leftover::LocalRemoval` on any
-/// post-rename failure.
-pub(crate) async fn remove_local_only(
-    d: &Daemon,
-    pool: Option<&DiskPool>,
-    cell: CellId,
-    path: &Path,
-) -> Result<(), Errno> {
-    cells::remove_upload_interval(d, path);
-    cladefs_core::host_cell::forget_directory_on(&d.host, path);
-    let removing = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        (Some(parent), Some(name)) => parent.join(format!("{REMOVING_PREFIX}{name}")),
-        _ => {
-            log::warn!("cladefsd: cannot form removing path for {}", path.display());
-            return Err(Errno::EINVAL);
-        }
-    };
-    let parent =
-        removing.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    // Step 1: atomically rename `<TENANT>/<CELL>.<COPY>` -> `<TENANT>/.removing-<CELL>.<COPY>`.
-    // If rename fails (e.g. EIO), `<CELL>.<COPY>` remains intact on disk with its markers and is
-    // retried on the next sweep; once renamed, it can never become `Leftover::Empty`.
-    match host_fs::aio::rename(path, &removing).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Already gone (or previously renamed): check explicitly whether `.removing-*` remains,
-            // preserving retry bookkeeping if the existence probe itself fails (review #2133 #8583).
-            match host_fs::aio::exists(&removing).await {
-                Ok(false) => {
-                    local_cell::forget_removed_dir_on(d.host.local(), path);
-                    if let Some(pool) = pool {
-                        pool.forget(cell, path);
-                        pool.cleaned(path);
-                    }
-                    return Ok(());
-                }
-                Ok(true) => {}
-                Err(err) => {
-                    log::warn!("cladefsd: probing {} during removal: {err:#}", removing.display());
-                    return Err(Errno::EIO);
-                }
-            }
-        }
-        Err(err) => {
-            log::warn!("cladefsd: renaming {} for removal: {err:#}", path.display());
-            return Err(Errno::EIO);
-        }
-    }
-    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `whole`, `deferral`) and any
-    // leftover entry for the original cell path now that it has left the cell namespace (review
-    // #2133 #8580, review #2137 #8618).
-    local_cell::forget_removed_dir_on(d.host.local(), path);
-    if let Some(pool) = pool {
-        pool.forget(cell, path);
-        pool.cleaned(path);
-    }
-    if let Err(err) = host_fs::aio::sync_dir(parent).await {
-        log::warn!("cladefsd: syncing parent after renaming {}: {err:#}", path.display());
-        if let Some(pool) = pool {
-            pool.leave(cell, &removing, Leftover::LocalRemoval);
-        }
-        return Err(Errno::EIO);
-    }
-    let (local, removing_for_fs) = (Arc::clone(d.host.local()), removing.clone());
-    let rm = host_fs::blocking_async(move || {
-        match local_cell::remove_dir_all_on(&local, &removing_for_fs) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        }
-    })
-    .await;
-    if let Err(err) = rm {
-        log::warn!("cladefsd: removing {}: {err:#}", removing.display());
-        if !matches!(host_fs::aio::exists(&removing).await, Ok(false))
-            && let Some(pool) = pool
-        {
-            pool.leave(cell, &removing, Leftover::LocalRemoval);
-        }
-        return Err(Errno::EIO);
-    }
-    if let Err(err) = host_fs::aio::sync_dir(parent).await {
-        log::warn!("cladefsd: syncing parent after removing {}: {err:#}", removing.display());
-        return Err(Errno::EIO);
-    }
-    Ok(())
-}
-
-/// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
-/// the one's before it, left unmade ([`cells::clean_unmade`]), the rest of a removal cut short
-/// ([`cells::finish_removal`]), undescribed leftovers ([`cells::clear_empty`]), and what hand-overs
-/// did ([`sweep`]).
-/// What fails is left as it is, for the next sweep of them all: unmade, it opens as no cell.
+/// Sees to every directory that this daemon is to have gone from its disks: goes on with each removal
+/// under way, of a cell deleted, moved away, or given up by its maker, whose files, or whose head in
+/// the bucket, failed to go before ([`cells::finish_removal`]); and sweeps what hand-overs left
+/// ([`sweep`]). What fails is left as it is, for the next sweep of them all: no cell is found there.
 pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
-    let Some(pool) = d.disk_pool() else { return };
-    pool.list_rest().await;
-    let mut cleaned = 0usize;
-    for (cell, path, left) in pool.leftovers() {
-        let cleared = match left {
-            Leftover::Making => clean(d, cell, &path).await,
-            Leftover::Removal => cells::finish_removal(d, cell, &path).await,
-            Leftover::LocalRemoval => cells::finish_local_removal(d, cell, &path).await,
-            Leftover::Empty => cells::clear_empty(d, cell, &path).await,
-        };
-        match cleared {
-            Ok(()) => {
-                pool.cleaned(&path);
-                cleaned += 1;
+    let removals = d.host.local().removals();
+    futures::stream::iter(removals)
+        .for_each_concurrent(SWEPT_AT_ONCE, |path| async move {
+            match cells::finish_removal(d, &path, Duration::ZERO).await {
+                Ok(()) => {
+                    log::info!("cladefsd: removed {}, which had failed to go", path.display())
+                }
+                // Whoever has it goes on with it.
+                Err(Errno::EBUSY) => {}
+                Err(err) => log::warn!("cladefsd: removing {}, for later: {err}", path.display()),
             }
-            Err(err) => {
-                log::warn!("cladefsd: cleaning up {}, for later: {err}", path.display());
-            }
-        }
-    }
-    if cleaned > 0 {
-        log::info!("cladefsd: cleaned up {cleaned} leftover cell directories");
-    }
+        })
+        .await;
     sweep_unsettled(d).await;
 }
 
-/// Sees to every directory that a hand-over closed or brought ([`sweep`]).
+/// Sees to every directory that a hand-over offered or brought ([`sweep`]).
 async fn sweep_unsettled(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
-    sweep_each(d, pool.unsettled()).await;
+    sweep_each(d, pool.unsettled(), Sweeping::Serving).await;
+}
+
+/// Sweeps, for a drain, the directories that a hand-over offered or brought. Once, while peers' calls
+/// may still end one; or, in the `last` pass, once nothing does, as no hand-over outlives this daemon,
+/// until each is settled that commits may go with: the offer of a cell in memory that is this host's
+/// still is withdrawn, so that the cell uploads what it has, and a copy brought here that never became
+/// the cell is fenced, and removed.
+pub(crate) async fn settle_all(d: &Arc<Daemon>, last: bool) {
+    /// How long after a look at what is left unsettled the last pass looks again.
+    const AGAIN: Duration = Duration::from_millis(50);
+    let Some(pool) = d.disk_pool() else { return };
+    if !last {
+        return sweep_unsettled(d).await;
+    }
+    let at_stake = |copy: &CellCopy| match copy.state {
+        // An ephemeral cell ends with this daemon, unless it moves yet.
+        CopyState::Offered(_) => {
+            cells::in_memory_at(d, &copy.path).is_some_and(|live| !live.is_ephemeral())
+        }
+        CopyState::Staged(Some(_)) => true,
+        CopyState::Staged(None) | CopyState::Cell => false,
+    };
+    loop {
+        let mut cells = pool.unsettled();
+        cells.retain(|cell| pool.copies(*cell).iter().any(at_stake));
+        if cells.is_empty() {
+            return;
+        }
+        sweep_each(d, cells, Sweeping::Draining).await;
+        tokio::time::sleep(AGAIN).await;
+    }
 }
 
 /// [`sweep`]s each of `cells`: what fails is left for the next sweep.
-pub(crate) async fn sweep_each(d: &Arc<Daemon>, cells: Vec<CellId>) {
-    sweep_each_with(d, cells, SweepMode::Live).await;
-}
-
-/// Final-drain sweep used by [`crate::unattended::finish`] once `calls_work` and `peers_stopped`
-/// have completed: withdraws standing offers on cells still owned here (so unuploaded commits
-/// upload before exit) and fences then removes unlanded staged copies (`Fate::Wait`).
-pub(crate) async fn sweep_each_draining(d: &Arc<Daemon>, cells: Vec<CellId>) {
-    sweep_each_with(d, cells, SweepMode::Draining).await;
-}
-
-async fn sweep_each_with(d: &Arc<Daemon>, cells: Vec<CellId>, mode: SweepMode) {
+async fn sweep_each(d: &Arc<Daemon>, cells: BTreeSet<CellId>, whom: Sweeping) {
     futures::stream::iter(cells)
         .for_each_concurrent(SWEPT_AT_ONCE, |cell| async move {
-            if let Err(err) = sweep_with(d, cell, mode).await {
+            if let Err(err) = sweep_for(d, cell, whom).await {
                 log::warn!("cladefsd: sweeping the directories of cell {cell}, for later: {err}");
             }
         })
         .await;
-}
-
-/// Cleans up the directory at `path` if a making of `cell` left it: not if it is whole by now.
-async fn clean(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), Errno> {
-    let _hold = cells::hold_cell_alone_within(d, path, Duration::ZERO).await?;
-    cells::clean_unmade(d, cell, path).await
 }
 
 #[cfg(test)]
@@ -677,75 +394,57 @@ mod tests {
 
     const COPY: u64 = 7;
     const OTHER: u64 = 8;
-
-    fn head(copy: u64, owner: Option<u64>, swaps: u64, deleted: bool) -> Head {
-        Head {
-            copy: Some(copy),
-            ephemeral_owner: owner,
-            swaps,
-            epoch: if deleted { Head::FINAL } else { 1 },
-            ..Head::default()
-        }
-    }
-
-    fn said(swaps: Option<u64>, target: u64) -> HandOver {
-        HandOver { plan: [1; 32], swaps, target, digest: [2; 32] }
-    }
+    const HERE: u64 = 3;
 
     fn edge() -> impl Strategy<Value = u64> {
         prop_oneof![Just(0), Just(1), Just(2), Just(u64::MAX - 1), Just(u64::MAX), any::<u64>()]
     }
 
-    proptest! {
-        /// A directory goes only if no head names it, nor ever will, and nobody may need it.
-        #[test]
-        fn a_directory_goes_only_once_nobody_needs_it(
-            named: bool, ephemeral: bool, same_boot: bool, dead: bool,
-            deleted in proptest::bool::weighted(0.2), gone in proptest::bool::weighted(0.2),
-            swaps in edge(),
-            offered in proptest::option::of(edge()),
-            staged in proptest::option::of(proptest::option::of(edge())),
-            unmoved: bool,
-        ) {
-            // The very record that the copy was offered from: its move may land yet.
-            let staged = if unmoved { staged.map(|at| at.map(|_| swaps)) } else { staged };
-            let copy = if named { COPY } else { OTHER };
-            let here = 3u64;
-            let owner = if same_boot { here } else { 5 };
-            let found = head(copy, ephemeral.then_some(owner), swaps, deleted);
-            let found = (!gone).then_some(&found);
-            let target = if ephemeral { owner } else { 0 };
-            let said = Said {
-                offered: offered.map(|swaps| said(Some(swaps), 5)),
-                staged: staged.map(|s| said(s, target)),
-            };
-            let live = !gone && !deleted;
-            let live_here = live && named && (!ephemeral || same_boot);
-            let fate = fate(COPY, here, &said, found, dead);
-            prop_assert_eq!(fate == Fate::Cell, live_here);
-            if fate == Fate::Gone {
-                prop_assert!(!live_here);
-                prop_assert!(!(dead && offered.is_some()));
-                // A move of its plan can't land any more (either swaps advanced or its target boot
-                // ID is gone).
-                let dead_target = ephemeral && !same_boot;
-                prop_assert!(
-                    !live
-                        || dead_target
-                        || staged.flatten().is_none_or(|staged| swaps > staged)
-                );
-                prop_assert!(!live || ephemeral || (offered.is_none() && staged.is_some()));
-            }
-        }
+    fn over(swaps: u64) -> Arc<HandOver> {
+        Arc::new(HandOver { plan: [1; 32], swaps, digest: [2; 32], index: None })
     }
 
-    #[test]
-    fn the_winner_is_whom_the_head_names_or_else_the_target() {
-        let offered = Said { offered: Some(said(Some(4), 5)), staged: None };
-        assert_eq!(winner(&offered, Some(&head(OTHER, Some(3), 5, false))), Some(3));
-        assert_eq!(winner(&offered, Some(&head(OTHER, None, 5, false))), None);
-        assert_eq!(winner(&offered, Some(&head(OTHER, Some(3), 5, true))), Some(5));
-        assert_eq!(winner(&offered, None), Some(5));
-        assert_eq!(winner(&Said::default(), None), None);
+    fn state() -> impl Strategy<Value = CopyState> {
+        prop_oneof![
+            edge().prop_map(|swaps| CopyState::Offered(over(swaps))),
+            edge().prop_map(|swaps| CopyState::Staged(Some(over(swaps)))),
+            Just(CopyState::Staged(None)),
+        ]
+    }
+
+    proptest! {
+        /// A directory goes only if the cell's head doesn't name it, nor ever will; and the source of
+        /// an offer that stands does nothing to it.
+        #[test]
+        fn a_directory_goes_only_once_it_is_not_the_cell(
+            named: bool, ephemeral: bool, same_boot: bool,
+            deleted in proptest::bool::weighted(0.2), gone in proptest::bool::weighted(0.2),
+            swaps in edge(), state in state(),
+            unmoved: bool,
+        ) {
+            // The very record that the offer was made of: its move may land yet.
+            let state = match state {
+                CopyState::Offered(_) if unmoved => CopyState::Offered(over(swaps)),
+                CopyState::Staged(Some(_)) if unmoved => CopyState::Staged(Some(over(swaps))),
+                state => state,
+            };
+            let head = Head {
+                copy: Some(if named { COPY } else { OTHER }),
+                ephemeral_owner: ephemeral.then_some(if same_boot { HERE } else { 5 }),
+                swaps,
+                epoch: if deleted { Head::FINAL } else { 1 },
+                ..Head::default()
+            };
+            let live = !gone && !deleted;
+            let is_the_cell = live && named && (!ephemeral || same_boot);
+            let may_land = live && match &state {
+                CopyState::Offered(over) => is_the_cell && swaps <= over.swaps,
+                CopyState::Staged(Some(over)) => !is_the_cell && swaps <= over.swaps,
+                CopyState::Staged(None) | CopyState::Cell => false,
+            };
+            let fate = fate(COPY, HERE, &state, (!gone).then_some(&head));
+            prop_assert_eq!(fate == Fate::Moving, may_land);
+            prop_assert_eq!(fate == Fate::Gone, !is_the_cell && !may_land);
+        }
     }
 }

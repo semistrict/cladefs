@@ -429,9 +429,6 @@ pub struct InfoBody {
 pub struct ForkedBody {
     pub version: u64,
     pub tenant: u64,
-    pub committed: u64,
-    pub flags: u32,
-    pub reserved: u32,
 }
 
 /// Wire layout of one extent ID in a [`FREE`] payload (little-endian, unaligned).
@@ -528,10 +525,9 @@ const _: () = {
 /// nor `COMMITTED`, and an [`OPEN`]'s reply says no commit.
 /// Version 17: [`FORK`] takes no path (`ForkCell` covers it; board 10612): only [`FORK_QUIESCENT`]
 /// and [`FORK_DROP`], and its reply carries no cell ID.
-/// Version 18: [`OPEN_EPHEMERAL`] for creating standalone ephemeral cells and reopening host-local
-/// ephemeral cells (rootfs at committed epoch, memory cells in place); [`OpenedBody`] carries
-/// `tenant` and `flags` ([`OPENED_EPHEMERAL`]); [`ForkedBody`] carries `committed` and `flags`
-/// ([`FORKED_EPHEMERAL`]) for local-only quiesced ephemeral snapshots.
+/// Version 18: [`OPEN_EPHEMERAL`] for creating standalone ephemeral cells, and for reopening one in
+/// place for a VM restored on its host (retired in Version 45); [`OpenedBody`] carries `tenant` and
+/// `flags` ([`OPENED_EPHEMERAL`]).
 /// Version 19: a [`STAGE_COUNTS`]'s `id` is its window's budget now, said again as it changes
 /// (board 10098).
 /// Version 20: [`STAGE_REMAP`] sends coalesced Anew remap entries in a single message (board
@@ -589,7 +585,10 @@ const _: () = {
 /// Version 44: [`OPEN_SQLITE`] | [`OPEN_READ_ONLY`] requires a non-zero `cell_version`
 /// (`codec::Opening::SqliteVersion`), unifying all read-only opens on immutable versions;
 /// unversioned live read-only opens removed.
-pub const VERSION: u64 = 44;
+/// Version 45: an ephemeral cell ends with its VM: [`OPEN_EPHEMERAL`] only makes one, with
+/// [`OPEN_CREATE`], a [`FORK`] of a VM that has one is refused (`ENOTSUP`), and [`ForkedBody`] is a
+/// version and its tenant alone.
+pub const VERSION: u64 = 45;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -656,8 +655,9 @@ pub const ACK: u32 = 12;
 /// Makes or drops a version of the cell: with [`FORK_QUIESCENT`], no payload, it makes a version
 /// of the cell, a VM snapshot's, which any number of hosts fork at once and none writes: `EBUSY`
 /// unless nothing is open ([`OpenCell::is_quiescent`](crate::OpenCell::is_quiescent)); the
-/// reply's [`ForkedBody`] carries the version's ID and the cell's tenant. cladefs: with
-/// [`FORK_DROP`], no payload, it drops the version [`DropVersionBody::version`], one this
+/// reply's [`ForkedBody`] carries the version's ID and the cell's tenant. cladefs: `ENOTSUP`,
+/// before anything else, if any cell of its VM, this one, another disk's or its memory's, is
+/// ephemeral, as no snapshot can hold one. With [`FORK_DROP`], no payload, it drops the version [`DropVersionBody::version`], one this
 /// connection made: what a VM snapshot that failed past making its versions made (TASK-575).
 /// Forking by path went in version 17 (`ForkCell` covers it; board 10612).
 pub const FORK: u32 = 13;
@@ -825,14 +825,11 @@ pub const OPEN_FORK: u32 = 1 << 1;
 /// if it is a SQLite cell (`EINVAL` otherwise, board 16904).
 pub const OPEN_SQLITE: u32 = 1 << 3;
 /// cladefs: with [`OPEN_CREATE`], the cell made is a memory cell, a VM's memory
-/// (TASK-456.2). With [`OPEN_EPHEMERAL`] alone, opens an existing ephemeral
-/// memory cell in place.
+/// (TASK-456.2).
 pub const OPEN_MEMORY: u32 = 1 << 4;
-/// cladefs: host-local ephemeral cell open (doc-25): with [`OPEN_CREATE`] and one of
-/// [`OPEN_SQLITE`], [`OPEN_MEMORY`], or [`OPEN_DISK`], creates a standalone ephemeral cell with
-/// zero bucket uploads; alone, reopens an existing ephemeral cell in place at `cell_version`
-/// (`committed`) for local VM restore (`EEXIST` on mismatch); with [`OPEN_MEMORY`], reopens an
-/// existing ephemeral memory cell in place.
+/// cladefs: with [`OPEN_CREATE`] and one of [`OPEN_SQLITE`], [`OPEN_MEMORY`], or [`OPEN_DISK`], the
+/// cell made is a standalone ephemeral one, which uploads nothing (doc-25). Refused without them:
+/// an ephemeral cell ends with its VM, so no snapshot names one to open again.
 pub const OPEN_EPHEMERAL: u32 = 1 << 5;
 /// cladefs: with [`OPEN_CREATE`], the cell made is a block-device disk cell (`Kind::Disk`,
 /// `VIRTIO_EXTENT_F_DISK` / `/dev/vextN`).
@@ -845,9 +842,6 @@ pub const OPEN_READ_ONLY: u32 = 1 << 7;
 pub const OPENED_EPHEMERAL: u32 = 1 << 0;
 /// The daemon serves a pinned snapshot with non-copying windows.
 pub const OPENED_SNAPSHOT: u32 = 1 << 1;
-/// cladefs: [`ForkedBody::flags`] bit indicating a host-local quiesced ephemeral snapshot
-/// (`committed` holds the latest commit number and `version` is 0).
-pub const FORKED_EPHEMERAL: u32 = 1 << 0;
 pub const FORK_QUIESCENT: u32 = 1 << 0;
 /// cladefs: a [`FORK`] that drops a version the connection made (TASK-575).
 pub const FORK_DROP: u32 = 1 << 1;

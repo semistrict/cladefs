@@ -42,14 +42,29 @@ pub fn forced(_name: &'static str) -> bool {
 /// Whether a test has the sites named `name` fire each time ([`force`]).
 #[cfg(any(test, feature = "testing"))]
 pub fn forced(name: &'static str) -> bool {
-    FORCED.with(|forced| forced.borrow().contains(name))
+    FORCED.with(|forced| {
+        let mut forced = forced.borrow_mut();
+        let Some(left) = forced.get_mut(name) else { return false };
+        *left -= 1;
+        if *left == 0 {
+            forced.remove(name);
+        }
+        true
+    })
 }
 
 /// Has the sites named `name` (`buggify!(p, name)`) fire each time on this thread, whatever its
 /// seed, until its next run begins ([`enable`]): for a test of what such a site does.
 #[cfg(any(test, feature = "testing"))]
 pub fn force(name: &'static str) {
-    FORCED.with(|forced| forced.borrow_mut().insert(name));
+    FORCED.with(|forced| forced.borrow_mut().insert(name, u64::MAX));
+}
+
+/// As [`force`], the next time alone. Not as the `fail` crate's failpoints fail, which are the
+/// process's: another test's simulation beside this one would take the failure.
+#[cfg(any(test, feature = "testing"))]
+pub fn force_once(name: &'static str) {
+    FORCED.with(|forced| forced.borrow_mut().insert(name, 1));
 }
 
 /// Whether the site at `file:line` fires, as [`buggify!`] says: never, built normally.
@@ -211,7 +226,7 @@ pub mod state_slot {
     pub const STATE_SLOTS: usize = 32;
     /// Daemon lifecycle / drain phase (`serving`, `draining`, `closing_connections`, ...).
     pub const DAEMON: usize = 0;
-    /// Unattended background upload / fencing phase.
+    /// Uploading the rest of a cell no VM has, to close it.
     pub const UNATTENDED_UPLOAD: usize = 1;
     /// Peer WAL replication / handoff / failover phase.
     pub const PEER_WAL: usize = 2;
@@ -548,9 +563,9 @@ impl Run {
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static RUN: std::cell::RefCell<Option<Run>> = const { std::cell::RefCell::new(None) };
-    /// The sites a test forced.
-    static FORCED: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
-        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// The sites a test forced, and how many more times each fires.
+    static FORCED: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Has this thread's simulation run of `seed` buggify, if the seed says so (four in five): its

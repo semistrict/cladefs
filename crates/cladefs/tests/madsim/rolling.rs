@@ -9,7 +9,7 @@
 //! it.
 
 use super::post_copy::{
-    abort_of, export_ram, host_incarnation, left, made_cell, offering, placing, receive_ram,
+    abort_of, arm, export_ram, host_incarnation, left, made_cell, offering, placing, receive_ram,
     received, rehoming, serving,
 };
 use super::sim::cluster::dirs_of;
@@ -20,6 +20,7 @@ use cladefs::cladefsd::control::proto::{
     CellHandover, CellKind, FsyncLevel, QuiesceCellHandoverRequest, QuiesceCellHandoverResponse,
     ReceiveCellHandoverRequest,
 };
+use cladefs::cladefsd::migration::TargetFault;
 use futures::future::join_all;
 use madsim::rand::Rng as _;
 use madsim::runtime::NodeHandle;
@@ -180,14 +181,12 @@ async fn moved(
     let starting = plans.iter().map(|plan| offering(manager, plan, from));
     let mut offered = join_all(starting).await;
     if madsim::rand::thread_rng().gen_bool(0.5) {
-        // Cut short persistent receives (which survive target crash-restart and retry), then
-        // restart the target and re-target ephemeral plans to its fresh per-boot ID.
+        // The target dies as it receives the disks, none moved yet: what it had of them is gone, and
+        // they are their source's still. A plan of a persistent one is good for the target started
+        // again; an ephemeral one's names the one before.
         let after = madsim::rand::thread_rng().gen_range(0..200_000);
-        let asking = disks
-            .iter()
-            .zip(&offered)
-            .filter(|(disk, _)| !disk.ephemeral)
-            .map(|(_, offered)| received(manager, offered, to));
+        arm(target, Some(TargetFault::BeforeMoves)).await;
+        let asking = offered.iter().map(|offered| received(manager, offered, to));
         let _ = madsim::time::timeout(Duration::from_micros(after), join_all(asking)).await;
         restart_host(target.id()).await;
         // Its old handle spawns on the incarnation that is gone.
@@ -248,7 +247,11 @@ async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
         guests = moved(&mut nodes, &manager, host, guests).await;
         let node = &nodes[usize::from(host) - 1];
         for &cell in &cells {
-            let left = dirs_of(node.id(), cladefs::CellId { tenant: 0, id: cell });
+            let mut left = dirs_of(node.id(), cladefs::CellId { tenant: 0, id: cell });
+            // What an earlier daemon of the host left goes with all of that one's, in the background.
+            let boot =
+                format!("boot-{}", base32_id::Short(daemon_on(node.id()).unwrap().boot_id()));
+            left.retain(|dir| dir.iter().any(|part| *part == *boot));
             assert_eq!(left, Vec::<PathBuf>::new(), "host {host} kept its copy of {cell}");
         }
         stopped(node, host).await;

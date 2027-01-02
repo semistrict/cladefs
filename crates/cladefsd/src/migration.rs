@@ -7,7 +7,6 @@
 
 use crate::Daemon;
 use crate::peers::proto::{MigrateFileRequest, Range};
-use cladefs_core::cell_dir::{OFFERED, STAGED};
 use cladefs_core::{CellId, Errno};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,8 +40,8 @@ pub mod fuzz_hooks {
         super::gaps(data, len)
     }
 
-    pub fn validate_file_request(staged: &Path, request: &MigrateFileRequest) -> Result<bool, ()> {
-        target::validate_file_request(staged, request).map(|dir| dir.is_some()).map_err(|_| ())
+    pub fn validate_file_request(staged: &Path, request: &MigrateFileRequest) -> Result<(), ()> {
+        target::validate_file_request(staged, request).map_err(|_| ())
     }
 
     pub fn check_site(site: &str) -> Result<(), String> {
@@ -57,11 +56,6 @@ pub mod fuzz_hooks {
 /// Chunk size for peer cell tail transfers (1 MiB).
 pub(super) const PIECE: usize = 1 << 20;
 
-/// The files at the root of a cell's directory that say what the directory is, no part of the cell:
-/// none is sent, nor taken from a peer. A cell whose making its source has not synced yet, still
-/// `unmade` there, is made here once its hand-over has synced it.
-const CONTROL: [&str; 4] = [local_cell::DELETED, local_cell::UNMADE, OFFERED, STAGED];
-
 /// Bounds the number of hole punches a peer can request in one piece.
 const HOLES_MOST: usize = 4096;
 
@@ -72,24 +66,22 @@ pub const IDLE: Duration = Duration::from_secs(300);
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
-    /// Interrupts the target right after its move landed, its directory marked `staged` still, and
-    /// holds off the hand-overs' sweeps while armed, so that restart tests cannot race them before
-    /// `restart_host` (board 19223).
+    /// Interrupts the target right after its move landed, which it knows nothing of yet, and holds off
+    /// the hand-overs' sweeps while armed, which would find out (board 19223).
     AfterAccept,
     /// Holds the target's moves, their cells staged, for as long as it is armed.
     BeforeMoves,
-    /// Holds a target that has just marked a copy staged, for as long as it is armed: it fails then,
-    /// as one whose disk failed the marker's sync.
-    MarkedStaged,
+    /// Holds a target that has just staged a copy, for as long as it is armed: it fails then, and gives
+    /// the copy up.
+    StagedWhole,
+    /// Interrupts the target right before its move: the copy it staged stays.
+    Unmoved,
     FileUnanswered,
     /// Flips a bit of the next piece with data that a persistent hand-over's target reads from its
     /// source, live or closed, once: as what carried it, or either host's memory, may.
     PieceDamaged,
     /// Has the target refuse the cell it is asked to move.
     Refuses(Errno),
-    /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
-    /// it is armed.
-    AbortLooked,
 }
 
 #[cfg(madsim)]
@@ -187,7 +179,7 @@ impl State {
 /// Process-wide counters of hand-overs exported on `/metrics`.
 #[derive(Default)]
 pub(super) struct Counts {
-    /// Cells this host closed and offered.
+    /// Cells this host offered to another.
     pub offered: AtomicU64,
     /// Offers this host took back, the cell its own still.
     pub taken_back: AtomicU64,
@@ -259,13 +251,10 @@ fn is_segment(relative: &str) -> bool {
         && !relative.rsplit('/').next().unwrap_or_default().starts_with("framing-")
 }
 
-async fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
-    Ok(list_cell(path, false).await?.1)
-}
-
-async fn list_cell(path: &Path, live: bool) -> std::io::Result<(Vec<String>, Vec<(String, u64)>)> {
+/// The files of the cell directory at `path`, and their lengths, in order; of a `live` cell, whose
+/// files go as they are listed, those that stay.
+async fn files(path: &Path, live: bool) -> std::io::Result<Vec<(String, u64)>> {
     use std::io::ErrorKind::NotFound;
-    let mut directories = Vec::new();
     let mut found = Vec::new();
     let mut pending = vec![String::new()];
     while let Some(dir) = pending.pop() {
@@ -276,24 +265,19 @@ async fn list_cell(path: &Path, live: bool) -> std::io::Result<(Vec<String>, Vec
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if CONTROL.contains(&relative.as_str()) {
-                continue;
-            }
             let metadata = match entry.metadata().await {
                 Err(e) if live && e.kind() == NotFound => continue,
                 result => result?,
             };
             if metadata.is_dir() {
-                directories.push(relative.clone());
                 pending.push(relative);
             } else {
                 found.push((relative, metadata.len()));
             }
         }
     }
-    directories.sort();
     found.sort();
-    Ok((directories, found))
+    Ok(found)
 }
 
 fn gaps(data: &[(u64, u64)], len: u64) -> Vec<Range> {

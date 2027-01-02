@@ -74,7 +74,7 @@ pub enum Request<'a> {
     Fault(Fault),
     /// [`FORK`] with [`FORK_QUIESCENT`]: a version of the cell, a VM snapshot's; with
     /// [`FORK_FROZEN`], refuses with `EPERM` unless the guest's filesystem is frozen on the
-    /// connection's stream (board 15014).
+    /// connection's stream (board 15014). `ENOTSUP` of a VM with an ephemeral cell.
     Version { require_frozen: bool },
     /// cladefs: [`FORK`] with [`FORK_DROP`]: drops the version `version`, one the connection made.
     DropVersion { version: u64 },
@@ -149,20 +149,12 @@ pub enum Opening {
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
     /// To write, created as a standalone host-local ephemeral cell with this many bytes of
-    /// capacity if it doesn't exist ([`OPEN_CREATE`] | [`OPEN_EPHEMERAL`]), or reopened if it
-    /// already exists as an ephemeral cell of the same kind.
+    /// capacity if it doesn't exist ([`OPEN_CREATE`] | [`OPEN_EPHEMERAL`]); if it does, opened if it
+    /// is an ephemeral cell of the same kind.
     CreateEphemeral(u64, Kind),
     /// To write, forked from the version `version` of the cell `cell` of `tenant`'s if it doesn't
     /// exist, of `capacity` bytes ([`OPEN_FORK`]): a VM restored from a snapshot.
     ForkOf { tenant: u64, cell: u64, version: u64, capacity: u64 },
-    /// To write, reopening an existing host-local ephemeral cell in place at its quiesced commit
-    /// `committed` ([`OPEN_EPHEMERAL`]): `ENOENT` if missing, `EINVAL` if not ephemeral, `EEXIST`
-    /// if the cell ID or latest commit number differs.
-    LocalEphemeral { tenant: u64, cell: u64, committed: u64, capacity: u64 },
-    /// To write, reopening an existing host-local ephemeral memory cell in place
-    /// ([`OPEN_EPHEMERAL`] | [`OPEN_MEMORY`]): `ENOENT` if missing, `EINVAL` if not an ephemeral
-    /// memory cell, `EEXIST` if `cell != 0` and the cell ID differs.
-    ExistingEphemeralMemory { tenant: u64, cell: u64, capacity: u64 },
 }
 
 /// Where a [`READ`]'s bytes go.
@@ -467,26 +459,6 @@ impl<'a> Request<'a> {
                             version: VERSION,
                         },
                     ),
-                    Opening::LocalEphemeral { tenant, cell, committed, capacity } => (
-                        OPEN_EPHEMERAL,
-                        OpenBody {
-                            capacity: *capacity,
-                            cell: *cell,
-                            cell_version: *committed,
-                            tenant: *tenant,
-                            version: VERSION,
-                        },
-                    ),
-                    Opening::ExistingEphemeralMemory { tenant, cell, capacity } => (
-                        OPEN_EPHEMERAL | OPEN_MEMORY,
-                        OpenBody {
-                            capacity: *capacity,
-                            cell: *cell,
-                            cell_version: 0,
-                            tenant: *tenant,
-                            version: VERSION,
-                        },
-                    ),
                 };
                 Encoded::with_body(OPEN, flags, &body).carrying(payload)
             }
@@ -748,16 +720,6 @@ impl<'a> Request<'a> {
                         Opening::CreateEphemeral(capacity, Kind::Disk)
                     }
                     OPEN_FORK => Opening::ForkOf { tenant, cell, version: cell_version, capacity },
-                    OPEN_EPHEMERAL => {
-                        Opening::LocalEphemeral { tenant, cell, committed: cell_version, capacity }
-                    }
-                    flags if flags == OPEN_EPHEMERAL | OPEN_MEMORY => {
-                        unused(&[cell_version])?;
-                        if cell == 0 && tenant != 0 {
-                            return Err(Errno::EINVAL);
-                        }
-                        Opening::ExistingEphemeralMemory { tenant, cell, capacity }
-                    }
                     // Two ways of opening at once.
                     _ => return Err(Errno::EINVAL),
                 };
@@ -1900,39 +1862,22 @@ impl Info {
     }
 }
 
-/// cladefs: a quiescent [`FORK`]'s reply: either a bucket-backed version (`!ephemeral`,
-/// `committed == 0`), or a quiesced host-local ephemeral cell checkpoint (`ephemeral`,
-/// `version == 0`, `committed` set).
+/// cladefs: a quiescent [`FORK`]'s reply: the version made, and its cell's tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Forked {
     pub version: u64,
     pub tenant: u64,
-    pub committed: u64,
-    pub ephemeral: bool,
 }
 
 impl Forked {
     pub fn to_body(self) -> ForkedBody {
-        ForkedBody {
-            version: self.version,
-            tenant: self.tenant,
-            committed: self.committed,
-            flags: if self.ephemeral { FORKED_EPHEMERAL } else { 0 },
-            reserved: 0,
-        }
+        ForkedBody { version: self.version, tenant: self.tenant }
     }
 
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(header: &Header) -> Result<Self, Errno> {
-        let ForkedBody { version, tenant, committed, flags, reserved } = header.decode_body()?;
-        if reserved != 0 || flags & !FORKED_EPHEMERAL != 0 {
-            return Err(Errno::EINVAL);
-        }
-        let ephemeral = flags & FORKED_EPHEMERAL != 0;
-        if (ephemeral && version != 0) || (!ephemeral && committed != 0) {
-            return Err(Errno::EINVAL);
-        }
-        Ok(Self { version, tenant, committed, ephemeral })
+        let ForkedBody { version, tenant } = header.decode_body()?;
+        Ok(Self { version, tenant })
     }
 }
 
@@ -2178,9 +2123,6 @@ mod tests {
             open(Opening::CreateEphemeral(a, Kind::Memory)),
             open(Opening::CreateEphemeral(a, Kind::Disk)),
             open(Opening::ForkOf { tenant: c, cell: b, version: d, capacity: a }),
-            open(Opening::LocalEphemeral { tenant: c, cell: b, committed: d, capacity: a }),
-            open(Opening::ExistingEphemeralMemory { tenant: 0, cell: 0, capacity: a }),
-            open(Opening::ExistingEphemeralMemory { tenant: c, cell: b.max(1), capacity: a }),
             read(d % (MAX_PAYLOAD + 1), ReadInto::Reply),
             read(d, ReadInto::Transfer { at: e }),
             write(Data::Inline(&fields.data[..])),
@@ -2473,7 +2415,7 @@ mod tests {
         let known = |kind: u32| -> u32 {
             match kind {
                 // Single flags valid on an otherwise empty OPEN body.
-                OPEN => OPEN_FORK | OPEN_SQLITE | OPEN_EPHEMERAL,
+                OPEN => OPEN_FORK | OPEN_SQLITE,
                 READ => 0b1,
                 WRITE => 0b11_1111,
                 COMMIT => 0b111,
@@ -2525,6 +2467,8 @@ mod tests {
         };
         refused(OPEN, OPEN_CREATE, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_EPHEMERAL, b"store\0abc");
+        // Retired with the reopening of an ephemeral memory cell (wire version 45).
+        refused(OPEN, OPEN_EPHEMERAL | OPEN_MEMORY, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
@@ -2852,12 +2796,9 @@ mod tests {
             });
             let header = Header::new(REPLY, 1).with_body(&info.to_body());
             prop_assert_eq!(Info::decode(&header), Ok(info));
-            let forked = Forked { version: a, tenant: b, committed: 0, ephemeral: false };
+            let forked = Forked { version: a, tenant: b };
             let header = Header::new(REPLY, 1).with_body(&forked.to_body());
             prop_assert_eq!(Forked::decode(&header), Ok(forked));
-            let forked_ephemeral = Forked { version: 0, tenant: b, committed: d, ephemeral: true };
-            let header = Header::new(REPLY, 1).with_body(&forked_ephemeral.to_body());
-            prop_assert_eq!(Forked::decode(&header), Ok(forked_ephemeral));
             let mapped: Vec<WindowMapping> = (mappings_of.into_iter())
                 .map(|([window_offset, len, cell, sequence, offset], zeros)| {
                     let (window_offset, len) = windowed(window_offset, len);
@@ -2935,38 +2876,10 @@ mod tests {
             StageAnewEntry { kind: STAGE_UNMAP, arena: 0, offset: 0, phys_offset: 0, len: 4096 };
         assert_eq!(Stage::decode(&empty_remap, bad_kind.as_bytes()).err(), Some(Errno::EINVAL));
 
-        let mut dirty_forked = Header::new(REPLY, 1).with_body(&ForkedBody {
-            version: 2,
-            tenant: 3,
-            committed: 0,
-            flags: 0,
-            reserved: 0,
-        });
+        let mut dirty_forked =
+            Header::new(REPLY, 1).with_body(&ForkedBody { version: 2, tenant: 3 });
         dirty_forked.body.0[size_of::<ForkedBody>()] = 1;
         assert_eq!(Forked::decode(&dirty_forked).err(), Some(Errno::EINVAL));
-        for bad_forked in [
-            ForkedBody { version: 2, tenant: 3, committed: 1, flags: 0, reserved: 0 },
-            ForkedBody {
-                version: 2,
-                tenant: 3,
-                committed: 1,
-                flags: FORKED_EPHEMERAL,
-                reserved: 0,
-            },
-            ForkedBody { version: 0, tenant: 3, committed: 1, flags: 1 << 1, reserved: 0 },
-            ForkedBody {
-                version: 0,
-                tenant: 3,
-                committed: 1,
-                flags: FORKED_EPHEMERAL,
-                reserved: 1,
-            },
-        ] {
-            assert_eq!(
-                Forked::decode(&Header::new(REPLY, 1).with_body(&bad_forked)).err(),
-                Some(Errno::EINVAL)
-            );
-        }
 
         let mapping = |flags: u64| {
             MappingWire {

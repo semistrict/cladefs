@@ -49,9 +49,9 @@ pub struct State {
     pub config: ConfigState,
     /// Where the window was in guest memory, if the device has one.
     pub window_addr: Option<u64>,
-    /// What cell state the snapshot holds: either a bucket-backed version (forked on restore on
-    /// any host) or a host-local ephemeral cell quiesced at its latest commit (reopened in place
-    /// on the same host).
+    /// What the snapshot holds of its cell: a version, which a restore forks on any host, or
+    /// version 0 of a cell moved whole. An ephemeral cell only in a state an older build wrote,
+    /// which is read and not restored ([`EphemeralCell`]).
     pub target: cladefs::CellSnapshot,
     /// The window's mappings.
     pub mappings: Vec<MappingState>,
@@ -286,21 +286,36 @@ impl<'de> Deserialize<'de> for State {
     }
 }
 
-/// What a snapshot of the device holds of its cell (TASK-39.1): either the version of its cell it
-/// was taken at (forked on restore) or a host-local ephemeral cell checkpoint (reopened in place),
-/// and the window's mappings then, which the restored VM's window maps again.
+/// What a snapshot of the device holds of its cell (TASK-39.1): the version of its cell it was
+/// taken at, forked on restore, or version 0 of a cell moved whole ([`SnapshotMode::Migration`]),
+/// opened as it is; and the window's mappings then, which the restored VM's window maps again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    pub target: cladefs::CellSnapshot,
+    pub version: cladefs::CellVersion,
     pub mappings: Vec<cladefs::WindowMapping>,
 }
 
-impl From<&State> for Snapshot {
-    fn from(state: &State) -> Self {
-        Self {
-            target: state.target,
-            mappings: state.mappings.iter().map(cladefs::WindowMapping::from).collect(),
-        }
+/// A saved state names an ephemeral cell, which older builds wrote of a VM suspended on its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the snapshot is of a VM with an ephemeral cell, {0}, which ended with that VM: {errno} (only \
+     a snapshot whose cells are all persistent is restored)",
+    errno = cladefs::Errno::ENOTSUP
+)]
+pub struct EphemeralCell(pub cladefs::CellId);
+
+impl TryFrom<&State> for Snapshot {
+    type Error = EphemeralCell;
+
+    fn try_from(state: &State) -> Result<Self, EphemeralCell> {
+        let version = match state.target {
+            cladefs::CellSnapshot::Version(version) => version,
+            cladefs::CellSnapshot::LocalEphemeral { tenant, cell, .. } => {
+                return Err(EphemeralCell(cladefs::CellId { tenant, id: cell }));
+            }
+        };
+        let mappings = state.mappings.iter().map(cladefs::WindowMapping::from).collect();
+        Ok(Self { version, mappings })
     }
 }
 
@@ -309,7 +324,8 @@ impl From<&State> for Snapshot {
 pub enum SnapshotMode {
     /// Normal forkable VM snapshot: requires the guest's filesystem to be frozen
     /// (`VIRTIO_EXTENT_T_FREEZE`), checks that no private DAX pages remain, and makes a new cell
-    /// version that restores fork from.
+    /// version that restores fork from. Refused of a VM with any ephemeral cell
+    /// ([`SnapshotError::EphemeralCell`]), which has no versions and ends with its VM.
     #[default]
     Versioned,
     /// Live-migration snapshot: skips the guest frozen check and makes no cell version
@@ -327,6 +343,12 @@ pub enum SnapshotError {
          snapshot, and thaw it after)"
     )]
     NotFrozen(String),
+    #[error(
+        "Extent device {0}: its VM has an ephemeral cell, a disk's or its memory's, which ends with \
+         the VM, so no snapshot can hold it: move the VM to another host (`for_migration`), or give \
+         it persistent cells alone to suspend it"
+    )]
+    EphemeralCell(String),
     #[error("Extent device {0}: its cell is currently released (reopen it first)")]
     Released(String),
     #[error(
@@ -422,6 +444,7 @@ mod tests {
         }
     }
 
+    /// As builds wrote it that suspended a VM with an ephemeral cell.
     fn ephemeral_state() -> State {
         State {
             target: cladefs::CellSnapshot::LocalEphemeral { tenant: 2, cell: 88, committed: 42 },
@@ -464,6 +487,24 @@ mod tests {
             assert_eq!(version, 3, "no types of version {version}");
             Some(format!("{}\n", State::fingerprint()))
         }
+    }
+
+    /// A snapshot that an older build took of a VM with an ephemeral cell is read, and refused to
+    /// whoever restores it, saying why.
+    #[test]
+    fn an_ephemeral_cells_state_is_read_and_not_restored() {
+        let mut refused = Vec::new();
+        for (case, bytes) in formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 3) {
+            let state = State::decode(&bytes).unwrap();
+            if let Err(err) = Snapshot::try_from(&state) {
+                refused.push((case, err));
+            }
+        }
+        let cell = cladefs::CellId { tenant: 2, id: 88 };
+        assert_eq!(refused, [("state-ephemeral".to_owned(), EphemeralCell(cell))]);
+        let said = EphemeralCell(cell).to_string();
+        assert!(said.contains(&cell.to_string()), "{said}");
+        assert!(said.contains(&cladefs::Errno::ENOTSUP.to_string()), "{said}");
     }
 
     #[test]

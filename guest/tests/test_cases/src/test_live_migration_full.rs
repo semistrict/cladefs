@@ -567,6 +567,8 @@ RUN apk add --no-cache e2fsprogs util-linux
             // ended -> hand-over of each cell.
             fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap1 = dir.join("hop1.state");
+            // It moves; it can't be suspended, and goes on whole from being refused that.
+            fc_a.suspend_refused(&snap1)?;
             let kept = fc_a.persist_memory_for_migration(&snap1)?;
             ensure!(kept.ephemeral && kept.cell == mem_cell.id, "hop 1 kept memory: {kept:?}");
             crate::dax_oracle::assert_handed_over(&node_a.sock, disk_cell, "hop1-cutover")?;

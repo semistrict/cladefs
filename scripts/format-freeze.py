@@ -17,8 +17,8 @@ version's), and raise a family's current version. It may not:
 - not-literal: declare any family with other than literals, which this can't read;
 - declared-twice: declare a family's name in two places, which this can't tell apart.
 
-Only a `Breaks-format: hotbed question N` line in the commit's message lets one through: the
-question in which the user agreed to that break.
+Only a `Breaks-format: question ID` line in the commit's message lets one through: the question, a
+D7 one (`uq_...`) or a hotbed one (`hotbed question N`), in which the user agreed to that break.
 
 scripts/hooks/commit-msg runs it on what is staged; CI on what each push or pull request brings,
 and on what a pull request's squash lands, its whole change with its title and description for
@@ -35,7 +35,7 @@ import sys
 
 from pylib import commit_gate, repo
 
-TRAILER = re.compile(r"^Breaks-format:\s*hotbed question \d+", re.MULTILINE)
+TRAILER = re.compile(r"^Breaks-format:\s*(?:hotbed question \d+|question uq_\w+)", re.MULTILINE)
 CORPUS = "formats/"
 CALL = re.compile(r"\bFormat::new\(")
 DECLARATION = re.compile(r'\bFormat::new\(\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*(\d+)\s*\)')
@@ -145,7 +145,7 @@ def main():
         refused="and names no agreement of the user's:",
         advice=("  A frozen format is read at every version from its oldest on (doc-28): add "
                 "a new version and keep reading the old. Only the user agrees to a break: a "
-                "'Breaks-format: hotbed question N' line naming where."))
+                "'Breaks-format: question uq_...' line naming where."))
 
 
 if __name__ == "__main__":

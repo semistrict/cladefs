@@ -7,8 +7,10 @@
 //! encrypted, and refused in the clear, or copied to another's key; a host's fetchers reading them
 //! under the keys of the cells it serves.
 
+mod on_a_peer;
+
 use super::*;
-use crate::{BucketData, Description, File, MemDir};
+use crate::{BucketData, Described, Description, MemDir};
 use bucket_cell::cell;
 use bucket_cell::fetch::{Fetcher, Limits, Memory, Priority};
 use bucket_cell::layout::{self, CellId, Head, Location, TEST_CELL, test_cell};
@@ -113,89 +115,45 @@ impl<K: Kms> World<K> {
     }
 }
 
-/// A deletion may disappear before acquiring the writer hold. Even without a
-/// checkpoint, another host must be able to recover every commit from the bucket.
-#[tokio::test(flavor = "multi_thread")]
-async fn cancelled_deletion_preserves_close_upload() {
-    let world = World::new();
-    for (cell, deleting) in [(test_cell(7), false), (test_cell(8), true)] {
-        let options = Options {
-            interval: Duration::from_secs(3600),
-            upload_closed: false,
-            checkpoint_every: 100,
-            checkpoint_min_on_close: 1,
-            ..Options::default()
-        };
-        let (open_cell, uploader) =
-            open_with(&world, &world.host(5), &made(cell), options).await.unwrap();
-        let extent = ExtentId::new(cell.id, 1);
-        let data = noise(1, 4096);
-        open_cell.write(extent, 0, &data).await.unwrap();
-        open_cell.commit(None).await.unwrap();
-        if deleting {
-            uploader.hurry_close()(CloseRequest::Delete);
-        }
-        uploader.close().await;
-        drop(open_cell);
-        let head = world.head(cell).await;
-        // Recovery walks past the last published state (doc-33). Its end alone
-        // cannot tell us whether the last segment made it to the bucket.
-        assert_eq!(head.checkpoint.is_some(), !deleting);
-        let next = world.host(6);
-        let (reopened, _remote) = open_on(&world, &next, &made(cell)).await.unwrap();
-        assert_eq!(read(&world, &next, &reopened, extent, data.len()).await, Ok(data));
-    }
+/// `cell`, a disk, as these tests' hosts keep it.
+fn described(cell: CellId) -> Described {
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell };
+    Described::kept(description, "memory:///encrypted", cell::Kind::Disk)
 }
 
-/// A cell directory, made, of `cell`, of a cell several of these tests' cells share: none
-/// is the cell (doc-20), so that each opens.
+/// A directory made of `cell`.
 fn made(cell: CellId) -> MemDir {
     let dir = MemDir::new();
-    let description = Description { block_size: 4096, capacity: 1 << 30, cell };
-    LocalCell::make(&dir, description, Some("memory:///encrypted"), None).unwrap();
+    LocalCell::make(&dir, described(cell).description()).unwrap();
     dir
 }
 
-/// The cell in `dir`, opened by `host`, made whole if it was unmade; checkpointed each segment.
+/// `cell`, in `dir`, opened by `host`, its head made if it has none; checkpointed each segment.
 async fn open_on<K: Kms>(
     world: &World<K>,
     host: &Host,
-    dir: &MemDir,
+    (cell, dir): (CellId, &MemDir),
 ) -> Result<(Arc<LocalCell<MemDir>>, Uploader<MemDir>), Failure> {
-    open_with(world, host, dir, Options { checkpoint_every: 1, ..Options::default() }).await
+    let options = Options { checkpoint_every: 1, ..Options::default() };
+    open_with(world, host, (cell, dir), options).await
 }
 
-/// The cell in `dir`, opened by `host` as [`open_on`] opens it, its uploader's options `options`
+/// `cell`, in `dir`, opened by `host` as [`open_on`] opens it, its uploader's options `options`
 /// but for its placement's token, `host`'s.
 async fn open_with<K: Kms>(
     world: &World<K>,
     host: &Host,
-    dir: &MemDir,
+    (cell, dir): (CellId, &MemDir),
     options: Options,
 ) -> Result<(Arc<LocalCell<MemDir>>, Uploader<MemDir>), Failure> {
-    let recovering = match LocalCell::recover(dir.clone()) {
-        Ok(recovering) => recovering,
-        // A new cell: its cell made, as its maker makes it, its KEK from the host's pool, refused
-        // as the KMS refuses it; but a fork's child's, which its fork made, and a version's.
-        Err(err) if err.is::<crate::Unmade>() => {
-            let recovering = LocalCell::recover_unmade(dir.clone())?;
-            let cell = recovering.cell();
-            if world.head_of(cell).await.is_none() {
-                let making =
-                    keys::make(&*world.bucket, &host.runtime.keys.kms, cell, rand::random());
-                making.await?;
-            }
-            recovering
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let recovering = LocalCell::recover(dir.clone(), described(cell))?;
+    // A new cell's, as its maker makes it, its KEK from the host's pool, refused as the KMS refuses it.
+    if world.head_of(cell).await.is_none() {
+        keys::make(&*world.bucket, &host.runtime.keys.kms, cell, rand::random()).await?;
+    }
     let options = Options { token: host.token, ..options };
     let holding = (rand::random(), options);
-    let opened =
-        open(recovering, crate::Options::default(), world.bucket.clone(), holding, &host.runtime)
-            .await?;
-    opened.0.made()?;
-    Ok(opened)
+    open(recovering, crate::Options::default(), world.bucket.clone(), holding, &host.runtime).await
 }
 
 /// Data that compresses not: from a xorshift generator seeded with `seed`.
@@ -211,7 +169,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Writes `data` to `extent`, commits and waits for its upload ([`recorded`]).
+/// Writes `data` to `extent`, commits and waits for its upload ([`released`]).
 async fn written(
     cell: &LocalCell<MemDir>,
     uploader: &Uploader<MemDir>,
@@ -220,15 +178,15 @@ async fn written(
 ) {
     cell.write(extent, 0, data).await.unwrap();
     cell.commit(None).await.unwrap();
-    recorded(cell, uploader).await;
+    released(cell, uploader).await;
 }
 
-/// Waits for the cell's commits uploaded, and their acknowledgement recorded, which a wait on
-/// their upload comes before (board 16616): the cell then holds their extents in the bucket.
-async fn recorded(cell: &LocalCell<MemDir>, uploader: &Uploader<MemDir>) {
+/// Waits for the cell's commits uploaded, and their segments let go of, which a wait on their
+/// upload comes before (board 16616): the cell then holds their extents in the bucket.
+async fn released(cell: &LocalCell<MemDir>, uploader: &Uploader<MemDir>) {
     let last = cell.last_commit().unwrap();
     uploader.uploaded(last).await.unwrap();
-    uploader.recorded(last).await.unwrap();
+    uploader.released(last).await.unwrap();
 }
 
 /// The data of `extent`, `len` bytes, as `cell` reads it: through `host`'s fetchers, if its data
@@ -310,21 +268,18 @@ fn files_of(dir: &MemDir, kind: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// TASK-411.5, AC #1, #2, #4: what an encrypted cell's guest writes is in no file of its directory,
-/// its open segment's raw file, its log and a large extent's raw file among them, written,
-/// committed, or framed; reads of the extents, open, sealed in the open segment or in a file of
-/// their own, and framed, give it back; its logs are headed `wal::LOG_MAGIC`. TASK-411.15:
-/// [`crate::on_disk`], holding no key, finds none of its framed files and logs in the clear; and
-/// copies of them made as cells wrote them in the clear before TASK-411.28, a framed file's
-/// encryption of kind 0 and a log headed `FXLOG\0\0\x02`, all so.
+/// its open segment's raw file and a large extent's raw file among them, written, committed, or framed;
+/// reads of the extents, open, sealed in the open segment or in a file of their own, and framed, give
+/// it back; and its framed files say that they are encrypted (TASK-411.15).
 #[tokio::test(flavor = "multi_thread")]
-async fn encrypted_cells_raw_files_and_logs_hold_no_plaintext() {
+async fn encrypted_cells_raw_files_hold_no_plaintext() {
     let world = World::new();
     let host = world.host(5);
     let cell = test_cell(7);
     let dir = made(cell);
     let quiet =
         Options { interval: Duration::from_secs(3600), upload_closed: false, ..Options::default() };
-    let (open_cell, uploader) = open_with(&world, &host, &dir, quiet).await.unwrap();
+    let (open_cell, uploader) = open_with(&world, &host, (CELL, &dir), quiet).await.unwrap();
     assert!(open_cell.keys().encrypts());
     let (small, large) = (ExtentId::new(cell.id, 1), ExtentId::new(cell.id, 2));
     let small_data = noise(1, 8 * 4096);
@@ -348,37 +303,14 @@ async fn encrypted_cells_raw_files_and_logs_hold_no_plaintext() {
     open_cell.commit(None).await.unwrap();
     open_cell.closed(usize::MAX).await.unwrap();
     check("framed");
-    let logs = files_of(&dir, "logs/");
-    assert!(!logs.is_empty());
-    for (path, log) in &logs {
-        assert_eq!(&log[..8], crate::wal::LOG_MAGIC, "{path}");
-    }
-    // TASK-411.15: and so a reader holding no key tells, by their trailers and headers.
-    let on_disk = crate::on_disk(&dir).unwrap().unwrap();
-    assert_eq!(on_disk.bucket.as_deref(), Some("memory:///encrypted"));
-    assert_eq!(on_disk.cell, cell);
-    assert_eq!(on_disk.clear, Vec::new(), "{on_disk:?}");
-    assert!(on_disk.read >= 3, "{on_disk:?}");
-    // Copies headed and encrypted as cells in the clear wrote them: found so.
-    let (log, mut header) = logs[0].clone();
-    header[..8].copy_from_slice(crate::CLEAR_LOG_MAGIC);
-    let framed = files_of(&dir, "segments/").into_iter().chain(files_of(&dir, "extents/"));
-    for (path, mut bytes) in framed.chain([(log, header)]) {
-        if !path.starts_with("logs/") {
-            let at = bytes.len() - extent_frame::TRAILER as usize;
-            // The trailer's encryption's kind, after the lengths of its data, parts and footer, and
-            // the footer's CRC.
-            bytes[at + 28] = 0;
-            assert!(extent_frame::in_the_clear(&bytes), "{path}");
+    for kind in ["segments/", "extents/"] {
+        let framed = files_of(&dir, kind);
+        assert!(!framed.is_empty(), "{kind}");
+        for (path, bytes) in framed {
+            assert!(!extent_frame::in_the_clear(&bytes), "{path}");
         }
-        dir.open(&path, false).unwrap().write_at(&bytes, 0).unwrap();
     }
-    let on_disk = crate::on_disk(&dir).unwrap().unwrap();
-    let clear: BTreeSet<&str> = on_disk.clear.iter().map(|file| file.what).collect();
-    let expected = BTreeSet::from(["a framed extent", "a framed segment", "a segment's log"]);
-    assert_eq!(clear, expected, "{on_disk:?}");
-    uploader.cut_short()();
-    assert_eq!(crate::on_disk(&MemDir::new()).unwrap(), None, "no cell");
+    uploader.cut_short();
 }
 
 /// TASK-421, TASK-400 in an encrypted cell: an encrypted cell's segment that compresses has its
@@ -401,9 +333,7 @@ async fn encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing() {
         let host = world.host(5);
         let cell = test_cell(7);
         let dir = MemDir::serial();
-        let description = Description { block_size: 4096, capacity: 1 << 30, cell };
-        let kind = cell::Kind::Disk;
-        LocalCell::make(&dir, description, Some("memory:///encrypted"), Some(kind)).unwrap();
+        LocalCell::make(&dir, described(cell).description()).unwrap();
         let held = crate::HeldParts::new();
         let interval = Duration::from_secs(3600);
         let options = Options {
@@ -412,7 +342,7 @@ async fn encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing() {
             held: Some(held.clone()),
             ..Options::default()
         };
-        let (open_cell, uploader) = open_with(&world, &host, &dir, options).await.unwrap();
+        let (open_cell, uploader) = open_with(&world, &host, (CELL, &dir), options).await.unwrap();
         assert!(open_cell.keys().encrypts());
         for sequence in 1..=7 {
             open_cell.write(ExtentId::new(cell.id, sequence), 0, &data(sequence)).await.unwrap();
@@ -434,7 +364,7 @@ async fn encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing() {
             assert!(buf == data, "{extent:?} read back");
             assert_eq!(clear_files(&dir, &data), Vec::<String>::new(), "{extent:?}");
         }
-        uploader.cut_short()();
+        uploader.cut_short();
     }
 }
 
@@ -479,7 +409,7 @@ async fn encrypted_cells_frame_in_place_writing_what_clear_cells_write() {
             upload_closed: false,
             ..Options::default()
         };
-        let (open_cell, uploader) = open_with(&world, &host, &dir, quiet).await.unwrap();
+        let (open_cell, uploader) = open_with(&world, &host, (CELL, &dir), quiet).await.unwrap();
         assert!(open_cell.keys().encrypts());
         let before = (crate::written(), crate::segments_framed_in_place());
         for sequence in 1..=10 {
@@ -525,7 +455,7 @@ async fn encrypted_cells_frame_in_place_writing_what_clear_cells_write() {
             open_cell.read(extent, 0, &mut buf).unwrap();
             assert!(buf == data, "{extent:?} read back");
         }
-        recorded(&open_cell, &uploader).await;
+        released(&open_cell, &uploader).await;
         {
             assert_eq!(clear_files(&dir, &all), Vec::<String>::new());
             assert_eq!(in_the_clear(world.objects().await, &all), Vec::<String>::new());
@@ -543,22 +473,16 @@ async fn encrypted_cells_frame_in_place_writing_what_clear_cells_write() {
                 assert!(fetched == data(sequence), "{extent:?} fetched");
             }
         }
-        uploader.cut_short()();
+        uploader.cut_short();
     }
 }
 
-/// TASK-411.23, the TASK-411.9 pattern: an encrypted cell crashed as a segment framed in place is
-/// being made durable, its framed file, the raw file's sectors and their tail, written under its
-/// own name (`layout::framing_path`) and linked, not synced: each crash closes the segment again
-/// from its raw file and log, in a copy, encrypted (its raw file's tail past its runs not read),
-/// reopened with its directory failing after each of the opening's operations in turn until one
-/// opens, no file holding its data in the clear at any point; it reads back. Crashed once its
-/// framing is durable, the cell reads the segment from its framed file, the object of its raw
-/// file's sectors, framed in place.
+/// TASK-411.23: an encrypted cell closed with a segment framed in place, its raw file the object of its
+/// own sectors, opens again with it, reopened with its directory failing after each of the opening's
+/// operations in turn until one opens, no file holding its data in the clear at any point; it reads
+/// back.
 #[tokio::test(flavor = "multi_thread")]
-async fn segments_framed_in_place_encrypted_recover_from_crashes() {
-    use std::sync::Mutex;
-    use std::sync::mpsc::channel;
+async fn segments_framed_in_place_encrypted_open_again() {
     let world = World::new();
     let host = world.host(5);
     let cell = test_cell(7);
@@ -567,78 +491,29 @@ async fn segments_framed_in_place_encrypted_recover_from_crashes() {
         Options { interval: Duration::from_secs(3600), upload_closed: false, ..Options::default() };
     let extent = ExtentId::new(cell.id, 1);
     let data = noise(1, (2 << 20) + 8 * 4096);
-    let (open_cell, remote) = open_with(&world, &host, &dir, quiet.clone()).await.unwrap();
+    let (open_cell, remote) = open_with(&world, &host, (CELL, &dir), quiet.clone()).await.unwrap();
     open_cell.write(extent, 0, &data).await.unwrap();
     open_cell.commit(None).await.unwrap();
-    open_cell.flush().await.unwrap();
-    let (framing, framed) = channel();
-    let framing = Mutex::new(framing);
-    let framing = fail::FailGuard::with_callback("segments::framing", move || {
-        let _ = framing.lock().unwrap().send(());
-    })
-    .unwrap();
-    let (holding, held) = channel();
-    let (go, gone) = channel::<()>();
-    let (holding, gone) = (Mutex::new(holding), Mutex::new(gone));
-    let durable = fail::FailGuard::with_callback("segments::making_durable", move || {
-        let _ = holding.lock().unwrap().send(());
-        let _ = gone.lock().unwrap().recv();
-    })
-    .unwrap();
     let before = crate::segments_framed_in_place();
-    open_cell.close_segment().unwrap();
-    open_cell.commit(None).await.unwrap();
-    framed.recv().unwrap();
-    held.recv().unwrap();
+    remote.cut_short();
+    open_cell.close().await.unwrap();
     assert_eq!(crate::segments_framed_in_place() - before, 1, "framed in place");
-    let torn = (0..4).map(|seed| dir.crash(seed)).collect::<Vec<_>>();
-    drop((framing, durable, go));
-    open_cell.wait_framed().await.unwrap();
-    let whole = dir.crash(0);
-    remote.cut_short()();
-    drop(open_cell);
+    drop((open_cell, remote));
 
-    for (seed, crashed) in torn.iter().enumerate() {
-        assert_eq!(clear_files(crashed, &data), Vec::<String>::new(), "seed {seed}");
-        let (open_cell, remote) =
-            open_with(&world, &host, &crashed.crash(0), quiet.clone()).await.unwrap();
-        assert_eq!(
-            read(&world, &host, &open_cell, extent, data.len()).await,
-            Ok(data.clone()),
-            "seed {seed}"
-        );
-        let segments: Vec<String> =
-            files_of(crashed, "segments/").into_iter().map(|(path, _)| path).collect();
-        assert!(segments.iter().all(|path| path.contains("framing")), "seed {seed}: {segments:?}");
-        remote.cut_short()();
-    }
-    let crashed = &torn[0];
-    let mut attempts = 0;
-    let (open_cell, remote) = loop {
-        let attempt = crashed.crash(0);
-        attempt.fail_after(Some(attempts));
-        let opened = open_with(&world, &host, &attempt, quiet.clone());
-        assert_eq!(clear_files(&attempt, &data), Vec::<String>::new(), "budget {attempts}");
-        match opened.await {
-            Ok(opened) if !attempt.has_failed() => break opened,
-            Ok((_, remote)) => remote.cut_short()(),
-            Err(_) => {}
-        }
-        attempts += 1;
-    };
-    assert!(attempts > 10, "the opening took {attempts} operations");
-    assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
-    remote.cut_short()();
-    drop(open_cell);
-
-    // Durable: read from its framed file, framed in place.
-    let segments = encryptions_of(&whole, "segments/");
+    let segments = encryptions_of(&dir, "segments/");
     let [(_, encryption)] = &segments[..] else { panic!("{segments:?}") };
     assert!(matches!(encryption, extent_frame::Encryption::Sectors { .. }), "{encryption:?}");
-    let (open_cell, remote) = open_with(&world, &host, &whole, quiet).await.unwrap();
-    assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
-    assert_eq!(clear_files(&whole, &data), Vec::<String>::new());
-    remote.cut_short()();
+    for attempts in 0.. {
+        dir.fail_after(Some(attempts));
+        let opened = open_with(&world, &host, (CELL, &dir), quiet.clone()).await;
+        dir.fail_after(None);
+        assert_eq!(clear_files(&dir, &data), Vec::<String>::new(), "budget {attempts}");
+        let Ok((open_cell, remote)) = opened else { continue };
+        assert!(attempts > 0, "the opening wrote nothing");
+        assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
+        remote.cut_short();
+        break;
+    }
 }
 
 /// A host of placement `token` as [`World::host`] makes one, but its KMS the one `url` names, as
@@ -677,7 +552,7 @@ async fn local_kms_encrypted_cells_open_through_aws_kms() {
     let extent = ExtentId::new(cell.id, 1);
     let dir = made(cell);
     let first = host_of_kms(&url, 5);
-    let (open_cell, remote) = open_on(&world, &first, &dir).await.unwrap();
+    let (open_cell, remote) = open_on(&world, &first, (CELL, &dir)).await.unwrap();
     let data = noise(1, 4 * 4096);
     written(&open_cell, &remote, extent, &data).await;
     assert_eq!(open_cell.keys().encrypting().1, KeyId { cell: cell.id, generation: 1 });
@@ -699,13 +574,13 @@ async fn local_kms_encrypted_cells_open_through_aws_kms() {
     }
 
     let second = host_of_kms(&url, 6);
-    let (open_cell, _remote) = open_on(&world, &second, &dir.crash(0)).await.unwrap();
+    let (open_cell, _remote) = open_on(&world, &second, (CELL, &made(CELL))).await.unwrap();
     assert_eq!(world.head(CELL).await.epoch, 2);
     assert_eq!(read(&world, &second, &open_cell, extent, 4 * 4096).await, Ok(data.clone()));
     drop((open_cell, _remote));
 
     emulator.disable(&key_id);
-    let refused = open_on(&world, &host_of_kms(&url, 7), &dir.crash(0)).await.map(drop);
+    let refused = open_on(&world, &host_of_kms(&url, 7), (CELL, &made(CELL))).await.map(drop);
     let refused = refused.unwrap_err();
     assert_eq!(
         refused,
@@ -713,12 +588,12 @@ async fn local_kms_encrypted_cells_open_through_aws_kms() {
     );
     emulator.enable(&key_id);
     let third = host_of_kms(&url, 8);
-    let (open_cell, _remote) = open_on(&world, &third, &dir.crash(0)).await.unwrap();
+    let (open_cell, _remote) = open_on(&world, &third, (CELL, &made(CELL))).await.unwrap();
     assert_eq!(read(&world, &third, &open_cell, extent, 4 * 4096).await, Ok(data));
     drop((open_cell, _remote));
 
     emulator.schedule_deletion(&key_id);
-    let refused = open_on(&world, &host_of_kms(&url, 9), &dir.crash(0)).await.map(drop);
+    let refused = open_on(&world, &host_of_kms(&url, 9), (CELL, &made(CELL))).await.map(drop);
     let refused = refused.unwrap_err();
     assert_eq!(
         refused,
@@ -745,7 +620,7 @@ async fn sealed_cells_open_through_openbao() {
     let world = World::with_kms(OpenBao::new(&url, Token::Value(bao.token("cladefs"))).unwrap());
 
     let dir = made(test_cell(7));
-    let (cell, remote) = open_on(&world, &world.host(5), &dir).await.unwrap();
+    let (cell, remote) = open_on(&world, &world.host(5), (CELL, &dir)).await.unwrap();
     let data = noise(1, 4 * 4096);
     written(&cell, &remote, ExtentId::new(7, 1), &data).await;
     assert_eq!(cell.keys().encrypting().1, KeyId { cell: 7, generation: 1 });
@@ -759,29 +634,29 @@ async fn sealed_cells_open_through_openbao() {
 
     world.kms.reset();
     let host = world.host(6);
-    let (cell, _remote) = open_on(&world, &host, &dir.crash(0)).await.unwrap();
+    let (cell, _remote) = open_on(&world, &host, (CELL, &made(CELL))).await.unwrap();
     assert_eq!(world.calls(), (0, 1));
     assert_eq!(read(&world, &host, &cell, ExtentId::new(7, 1), data.len()).await, Ok(data.clone()));
     drop(cell);
 
     bao.policy("cladefs", &DevServer::cladefs_policy("transit", "others-*"));
-    let refused = open_on(&world, &world.host(7), &dir.crash(0)).await.map(drop).unwrap_err();
+    let refused = open_on(&world, &world.host(7), (CELL, &made(CELL))).await.map(drop).unwrap_err();
     assert_eq!(refused.to_string(), "tenant 1: its KEK is revoked");
     bao.policy("cladefs", &policy);
     let host = world.host(8);
-    let (cell, _remote) = open_on(&world, &host, &dir.crash(0)).await.unwrap();
+    let (cell, _remote) = open_on(&world, &host, (CELL, &made(CELL))).await.unwrap();
     assert_eq!(read(&world, &host, &cell, ExtentId::new(7, 1), data.len()).await, Ok(data));
 
     // A tenant with no key in OpenBao: its cell opens not, refused (TASK-411.28).
     let keyless = CellId { tenant: OTHER, id: 9 };
-    let refused = open_on(&world, &host, &made(keyless)).await.map(drop).unwrap_err();
+    let refused = open_on(&world, &host, (keyless, &made(keyless))).await.map(drop).unwrap_err();
     assert_eq!(refused.to_string(), "tenant 2: no KEK in the KMS");
     assert_eq!(world.head_of(keyless).await, None);
 }
 
 /// Board 19224: during an upload backlog, `sector_in_place` frames newly
 /// closed local segments as uncompressed `Encryption::Sectors` so dead 1 MiB parts can be
-/// hole-punched locally. When S3 recovers (including after a crash/reboot), a single-segment
+/// hole-punched locally. When S3 recovers (including after the cell was closed and opened again), a single-segment
 /// upload group isolated by a `MakeVersion` cut MUST repack compressible `Encryption::Sectors`
 /// data into compressed `Encryption::Encrypted` rather than uploading it verbatim uncompressed,
 /// while genuinely incompressible `Encryption::Sectors` data stays `Encryption::Sectors`.
@@ -797,7 +672,7 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         checkpoint_every: 100,
         ..Options::default()
     };
-    let (open_cell, uploader) = open_with(&world, &host1, &dir, paused).await.unwrap();
+    let (open_cell, uploader) = open_with(&world, &host1, (CELL, &dir), paused).await.unwrap();
     assert!(open_cell.local_punch_enabled());
 
     // Create one untaken closed segment ending at a `MakeVersion` cut and invoke
@@ -810,7 +685,6 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .commit_version(bucket_cell::layout::NewVersion { id: 1, keep_last: None }, false)
         .await
         .unwrap();
-    open_cell.flush().await.unwrap();
     open_cell.wait_framed().await.unwrap();
     open_cell.punch_dead_local_segments().await.unwrap();
 
@@ -824,7 +698,6 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .commit_version(bucket_cell::layout::NewVersion { id: 2, keep_last: None }, false)
         .await
         .unwrap();
-    open_cell.flush().await.unwrap();
     open_cell.wait_framed().await.unwrap();
 
     // Segment 2: 256 KiB of incompressible noise ending at a third `MakeVersion` cut.
@@ -836,7 +709,6 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .commit_version(bucket_cell::layout::NewVersion { id: 3, keep_last: None }, false)
         .await
         .unwrap();
-    open_cell.flush().await.unwrap();
     open_cell.wait_framed().await.unwrap();
 
     // Both segments were framed locally as uncompressed `Encryption::Sectors` under backlog.
@@ -847,13 +719,13 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .count();
     assert!(local_sectors >= 2, "expected >= 2 local Encryption::Sectors segments: {local_segs:?}");
 
-    // Crash/reboot so recovery has no in-memory state from before the crash, then upload.
-    uploader.cut_short()();
-    drop(open_cell);
-    let crashed = dir.crash(0);
+    // Closed, and opened by another holder, which has nothing in memory of them but their index.
+    uploader.cut_short();
+    open_cell.close().await.unwrap();
+    drop((open_cell, uploader));
     let host2 = world.host(6);
-    let (reopened, uploader2) = open_on(&world, &host2, &crashed).await.unwrap();
-    recorded(&reopened, &uploader2).await;
+    let (reopened, uploader2) = open_on(&world, &host2, (CELL, &dir)).await.unwrap();
+    released(&reopened, &uploader2).await;
 
     let comp_loc = location(&reopened, ext_comp);
     let comp_obj = world.object(&comp_loc.key).await;
@@ -889,7 +761,7 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
     );
     assert_eq!(fetched(&world, &host2.memory, ext_noise, &noise_loc).await.unwrap(), noise_data);
 
-    uploader2.cut_short()();
+    uploader2.cut_short();
 }
 
 /// Board 19224: on a healthy (`local_punch_enabled`) cell with open upload slots, closing
@@ -907,7 +779,7 @@ async fn healthy_uploads_do_not_spuriously_disable_compression() {
         checkpoint_every: 100,
         ..Options::default()
     };
-    let (open_cell, uploader) = open_with(&world, &host, &dir, options).await.unwrap();
+    let (open_cell, uploader) = open_with(&world, &host, (cell, &dir), options).await.unwrap();
     assert!(open_cell.local_punch_enabled());
 
     let payload = vec![0x3Cu8; 256 << 10];
@@ -918,7 +790,6 @@ async fn healthy_uploads_do_not_spuriously_disable_compression() {
         open_cell.commit(None).await.unwrap();
         open_cell.close_segment().unwrap();
         open_cell.commit(None).await.unwrap();
-        open_cell.flush().await.unwrap();
         open_cell.wait_framed().await.unwrap();
         // Assert no local segment was framed uncompressed as `Encryption::Sectors`.
         let local_sectors: Vec<_> = encryptions_of(&dir, "segments/")
@@ -954,7 +825,7 @@ async fn healthy_uploads_do_not_spuriously_disable_compression() {
         }
         seqs.push(ext);
     }
-    recorded(&open_cell, &uploader).await;
+    released(&open_cell, &uploader).await;
 
     let mut total_s3 = 0usize;
     let mut seen_keys = std::collections::BTreeSet::new();
@@ -976,5 +847,5 @@ async fn healthy_uploads_do_not_spuriously_disable_compression() {
         total_s3 < (64 << 10),
         "4 x 256 KiB compressible segments must upload < 64 KiB total, got {total_s3}"
     );
-    uploader.cut_short()();
+    uploader.cut_short();
 }

@@ -13,7 +13,7 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, host_at, peer,
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync, to_commit};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Crash, Ending, PinnedReader, Publicness, VersionSnapshot,
+    BlockSpec, CellModel, ClusterModel, Ending, PinnedReader, Publicness, VersionSnapshot,
     is_loss_error, says_wal_held,
 };
 use super::observer::{
@@ -112,7 +112,7 @@ pub fn run_tape(input: &[u8], trace: &mut StateTrace) -> CoverageReport {
 
 /// Runs a [`Schedule`] under a fresh deterministic MadSim runtime with `bucket_cell::Rules::ALL`.
 pub fn run_schedule(schedule: &Schedule, trace: &mut StateTrace) -> CoverageReport {
-    run_schedule_with_rules(schedule, bucket_cell::Rules::ALL, trace, None)
+    run_schedule_with_rules(schedule, bucket_cell::Rules::ALL, trace)
 }
 
 /// Runs a [`Schedule`] with explicit `bucket_cell::Rules` (used by negative rule searches).
@@ -120,7 +120,6 @@ pub(super) fn run_schedule_with_rules(
     schedule: &Schedule,
     rules: bucket_cell::Rules,
     trace: &mut StateTrace,
-    witness: Option<super::rules::WalFollows>,
 ) -> CoverageReport {
     let _cleanup = ThreadStateCleanup;
     bucket_cell::set_rules(rules);
@@ -137,8 +136,7 @@ pub(super) fn run_schedule_with_rules(
     let rt = madsim::runtime::Runtime::with_seed_and_config(schedule.madsim_seed, cfg);
     let owned_schedule = schedule.clone();
     let owned_trace = std::mem::take(trace);
-    let (mut report, returned_trace) =
-        rt.block_on(execute_schedule(owned_schedule, owned_trace, witness));
+    let (mut report, returned_trace) = rt.block_on(execute_schedule(owned_schedule, owned_trace));
     *trace = returned_trace;
     drop(rt);
     report.record_buggify_sites(bucket_cell::buggify::site_counts());
@@ -163,8 +161,6 @@ pub(super) struct ExecCtx {
     pub(super) decommissioned: BTreeSet<u64>,
     /// The disks taken out: their hosts, and the directories they are mounted at.
     pub(super) disks_out: Vec<super::moves::DiskOut>,
-    /// How often each host lost its disk.
-    disk_losses: BTreeMap<u8, u64>,
     /// Whether every fault is healed, and what is left is to check.
     pub(super) healed: bool,
     pub(super) observer_trace: StateTrace,
@@ -274,8 +270,8 @@ impl ExecCtx {
     }
 
     /// Tells the model of the hosts whose process died unasked since the last step: by a crash cut
-    /// amid a system call, or as its boot failed. Each lost what it had not synced, as in
-    /// [`Op::CrashHost`] with its disk kept, and is started again at once.
+    /// amid a system call, or as its boot failed. Each is started again at once, its disk as the crash
+    /// left it, as in [`Op::CrashHost`] with its disk kept.
     pub(super) async fn note_unasked_crashes(&mut self) {
         let met = host_fs::faults::crash_cut_hits();
         for _ in self.crash_cuts_met..met {
@@ -339,7 +335,7 @@ impl ExecCtx {
         self.cluster.lost_ephemeral_incarnations.extend(lost.iter().copied());
         let mut lost = lost.into_iter();
         let first = lost.next().unwrap_or(0);
-        self.model.on_host_crash(host, Crash::PowerLost, first);
+        self.model.on_host_crash(host, first);
         for inc in lost {
             self.model.lost_incarnations.push((host, inc));
         }
@@ -351,7 +347,7 @@ impl ExecCtx {
     /// daemon died with it: asked, it may have done all of it, or nothing.
     ///
     /// The model hears first of every daemon started since: what answers is the daemon that is up,
-    /// which has of its cells what the crash before it left, not what the one before was told.
+    /// which has nothing of what the one before it was told.
     pub(super) async fn ask<T>(
         &mut self,
         call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
@@ -423,24 +419,6 @@ impl ExecCtx {
         bucket
     }
 
-    /// Tells the model of a Peer WAL of cell `idx` that the next host to take it recovers nothing of:
-    /// its head names none, the cell's commits uploaded or a take told to drop it landed whenever it
-    /// did, or it was declared lost.
-    pub(super) async fn note_peer_wal(&mut self, idx: usize) {
-        let cell = &self.model.cells[idx];
-        if !cell.logs.in_peer_wal() {
-            return;
-        }
-        let id = CellId { tenant: cell.tenant, id: cell.cell };
-        let bucket = self.bucket_beneath_faults().await;
-        let head = bucket_cell::head::get(&*bucket, id).await.expect("a bucket of no faults reads");
-        let Some(head) = head else { return };
-        let lost = bucket_cell::head::peer_lost(&*bucket, &head).await;
-        if head.wal_peer.is_none() || lost.expect("a bucket of no faults reads") {
-            self.model.cells[idx].logs.peer_wal_gone();
-        }
-    }
-
     /// Tells the model of a take of cell `idx` with `token`, told to drop its Peer WAL, that ended as
     /// `why` says: the WAL is as it was only if the take surely never got to it.
     async fn forced_take_failed(&mut self, idx: usize, token: u64, why: &NotTaken) {
@@ -464,8 +442,8 @@ impl ExecCtx {
     }
 
     /// Before an answer of `host`'s counts, to a call begun at its boot number `boots`: if it booted
-    /// since, the daemon that answered had what the crash before it left, and the crash is noted
-    /// first. One that died, and booted no more yet, had answered before: its answer holds.
+    /// since, the daemon that answered had nothing of what the one before it did, and the crash is
+    /// noted first. One that died, and booted no more yet, had answered before: its answer holds.
     async fn note_crash_before_answer(&mut self, host: u8, boots: u64) {
         if self.cluster.state.boots(host) != boots {
             self.note_unasked_crashes().await;
@@ -968,10 +946,9 @@ impl ExecCtx {
         })
     }
 
-    /// Takes cell `idx` on `host` with `token`. A host that has its directory still, as one started
-    /// again with its disk does, is told to place it instead: its local WAL stays, for its next
-    /// opening to go on from or refuse (`Wal::rebase`). A copy the cell left, which answers
-    /// `ESTALE`, is dropped and the cell made there again, as CreateCell's `ALREADY_EXISTS` asks.
+    /// Takes cell `idx` on `host` with `token`. A host that has it still, its daemon up since it had
+    /// it, is told to place it instead. A copy the cell left, which answers `ESTALE`, is dropped and
+    /// the cell made there again, as CreateCell's `ALREADY_EXISTS` asks.
     pub(super) async fn take_or_place(
         &mut self,
         idx: usize,
@@ -981,7 +958,6 @@ impl ExecCtx {
     ) -> Result<(), NotTaken> {
         let connected = self.connect_on_manager(host).await;
         let mut cli = connected.map_err(|_| NotTaken::before(None))?;
-        self.note_peer_wal(idx).await;
         let cell = &mut self.model.cells[idx];
         cell.takes_asked.insert(token);
         let (owner, left) = (cell.owner, host != cell.owner || cell.contested);
@@ -1047,7 +1023,6 @@ impl ExecCtx {
         let mut cli = connected.map_err(|_| NotTaken::before(None))?;
         self.model.cells[idx].takes_asked.insert(token);
         self.drop_copy(&mut cli, idx, host).await.map_err(NotTaken::before)?;
-        self.note_peer_wal(idx).await;
         let taking = taking(&self.model.cells[idx], token, force_drop_wal);
         self.ask(cli.create_cell(taking)).await.map_err(NotTaken::taking)?;
         self.model.cells[idx].on_left_copy = false;
@@ -1242,6 +1217,7 @@ impl ExecCtx {
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
+            self.model.cells[idx].at_rest = false;
             let req = ResizeCellRequest {
                 tenant: self.model.cells[idx].tenant,
                 cell: self.model.cells[idx].cell,
@@ -1315,12 +1291,6 @@ impl ExecCtx {
                     if self.model.cells[idx].promote_all_to_cold() {
                         self.observer().milestone("settled_by_a_sync");
                     }
-                    if self.rebooted.contains(&h) {
-                        self.observer().milestone("synced_since_a_reboot");
-                    }
-                    if !self.model.cells[idx].settled.is_empty() {
-                        self.observer().milestone("synced_beside_a_left_log");
-                    }
                     Outcome::Done
                 }
                 Err(Some(st)) => {
@@ -1386,9 +1356,6 @@ impl ExecCtx {
                         self.observer().milestone("settled_by_a_version");
                     }
                     self.observer().milestone("version_made");
-                    if self.rebooted.contains(&h) {
-                        self.observer().milestone("version_made_since_a_reboot");
-                    }
                     Outcome::Done
                 }
                 Err(Some(st)) => {
@@ -2315,9 +2282,7 @@ impl ExecCtx {
                 return Outcome::GaveUp;
             };
             if fault_free && self.model.cells[idx].head_durable {
-                if self.model.cells[idx].settle(settled_present, settled_absent) {
-                    self.observer().milestone("left_log_went_on");
-                }
+                self.model.cells[idx].settle(settled_present, settled_absent);
             }
             self.leave_open_if(had_open, cell_id, owner, g).await;
             Outcome::Done
@@ -2356,8 +2321,7 @@ impl ExecCtx {
     }
 
     /// Drains host `h`, `within` its bound, and stops it. One that drained cleanly has every commit
-    /// it answered for in the bucket, and its disk may go with it, which it does if `lose_disk`:
-    /// one that says it didn't keeps its disk, as its operator is told to.
+    /// it answered for in the bucket. Its disk goes with it if `lose_disk`.
     pub(super) async fn drain_and_stop(
         &mut self,
         h: u8,
@@ -2367,34 +2331,26 @@ impl ExecCtx {
     ) -> Result<(), String> {
         self.forget_guests_on_host(h);
         let drained = self.cluster.drain_host(h, within).await;
-        let crash = match &drained {
-            Ok(()) => {
-                if self.model.on_host_drained(h) {
-                    self.observer().milestone("unopened_cell_host_drained");
-                }
-                self.note_moving_drained(h).await;
-                if lose_disk { Crash::DiskLost } else { Crash::Stopped }
+        if drained.is_ok() {
+            if self.model.on_host_drained(h) {
+                self.observer().milestone("unopened_cell_host_drained");
             }
-            Err(_) => Crash::PowerLost,
-        };
-        if crash == Crash::DiskLost {
-            self.observer().milestone("host_drained_disk_lost");
+            self.note_moving_drained(h).await;
+            if lose_disk {
+                self.observer().milestone("host_drained_disk_lost");
+            }
         }
-        self.host_goes(h, crash, restart_now).await;
+        self.host_goes(h, lose_disk, restart_now).await;
         drained
     }
 
-    /// Kills host `h`, which loses what `crash` says.
-    async fn host_goes(&mut self, h: u8, crash: Crash, restart_now: bool) {
+    /// Kills host `h`, whose disk goes with it if `lose_disk`.
+    async fn host_goes(&mut self, h: u8, lose_disk: bool, restart_now: bool) {
         self.note_incarnations();
-        let lose_disk = crash == Crash::DiskLost;
         let eph_inc = self.incarnation(h).unwrap_or(0);
         self.forget_guests_on_host(h);
         self.cluster.crash_host(h, lose_disk, restart_now).await;
-        self.model.on_host_crash(h, crash, eph_inc);
-        if lose_disk {
-            *self.disk_losses.entry(h).or_default() += 1;
-        }
+        self.model.on_host_crash(h, eph_inc);
         let its = self.incarnations.iter().filter(|(_, host)| **host == h);
         self.cluster.lost_ephemeral_incarnations.extend(its.map(|(inc, _)| *inc));
         if restart_now {
@@ -2921,10 +2877,6 @@ impl ExecCtx {
         })
     }
 
-    pub(super) fn disk_losses(&self, host: u8) -> u64 {
-        self.disk_losses.get(&host).copied().unwrap_or(0)
-    }
-
     pub(super) fn op_crash_host(
         &mut self,
         host: u8,
@@ -2942,8 +2894,7 @@ impl ExecCtx {
             {
                 return Outcome::Skipped;
             }
-            let crash = if lose_disk { Crash::DiskLost } else { Crash::PowerLost };
-            self.host_goes(h, crash, restart_now).await;
+            self.host_goes(h, lose_disk, restart_now).await;
             self.observer().milestone(match lose_disk {
                 true => "host_crashed_disk_lost",
                 false => "host_crashed",
@@ -3419,7 +3370,6 @@ pub(super) fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> Crea
 async fn execute_schedule(
     schedule: Schedule,
     mut trace: StateTrace,
-    mut witness: Option<super::rules::WalFollows>,
 ) -> (CoverageReport, StateTrace) {
     if steps_told() {
         eprintln!("schedule of seed {}: {:?}", schedule.madsim_seed, schedule.config);
@@ -3445,7 +3395,6 @@ async fn execute_schedule(
                 incarnations: BTreeMap::new(),
                 decommissioned: BTreeSet::new(),
                 disks_out: Vec::new(),
-                disk_losses: BTreeMap::new(),
                 healed: false,
                 observer_trace: trace,
                 observer_last: last,
@@ -3473,11 +3422,7 @@ async fn execute_schedule(
 
             for (step_idx, op) in ops.into_iter().enumerate() {
                 ctx.observer_trace.set_step(step_idx);
-                if let Some(proof) = &mut witness {
-                    proof.step(&mut ctx, op).await;
-                } else {
-                    ctx.step(op).await;
-                }
+                ctx.step(op).await;
             }
             ctx.observer_trace.set_step(ctx.schedule.ops.len());
 

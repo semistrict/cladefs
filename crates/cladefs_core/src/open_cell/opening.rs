@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Opening, creating, taking, placing, and deleting [`OpenCell`]s through [`Opening`].
+//! Opening, creating, taking, placing, and deleting cells through [`Opening`]: bringing one into
+//! memory ([`LiveCell`]), and giving a user of it its view of it ([`OpenCell`], [`Opening::attach`]).
 
-use super::{Arenas, CellHolding, ExtentInfo, OpenCell, VersionInfo, Whose};
+use super::{Arenas, CellHolding, ExtentInfo, Held, LiveCell, OpenCell, Parts, VersionInfo, Whose};
 use crate::cell_dir;
 use crate::error::{Errno, Error, Result};
-use crate::halt::{CellRwLock, Halt};
 use crate::host_cell::{self, CellOf};
 use crate::pages::Arena;
 use crate::window_slot::WindowSlot;
@@ -17,39 +17,6 @@ use bucket_cell::trace;
 use local_cell::{HostDir, LocalCell};
 use std::path::Path;
 use std::sync::Arc;
-
-/// The markers of a cell directory that nothing opens for its writes: closed for a hand-over, its
-/// cell offered to a target (whoever opens it withdraws the offer first), brought by one that isn't
-/// done, or left half promoted by a build before (boards 11369, 14722, 14975).
-const OPENED: &[&str] = &[cell_dir::OFFERED, cell_dir::STAGED, local_cell::PROMOTING_MARKER];
-
-/// Those of [`OPENED`] of one that nothing reads either.
-const READ: &[&str] = &[cell_dir::STAGED, local_cell::PROMOTING_MARKER];
-
-/// Whether the cell directory at `path` is of a cell that a build before left half promoted: it neither
-/// opens nor moves, as its target couldn't open it either.
-pub async fn half_promoted(path: &Path) -> Result<bool, Error> {
-    marked(path, &[local_cell::PROMOTING_MARKER]).await
-}
-
-/// Whether the cell directory at `path` has one of `markers`: a `stat` that fails is its error, as
-/// a directory opened that shouldn't be is a cell with two owners.
-async fn marked(path: &Path, markers: &[&str]) -> Result<bool, Error> {
-    for marker in markers {
-        if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
-            if *marker == local_cell::PROMOTING_MARKER {
-                log::warn!(
-                    "cladefs: neither opening nor moving {}: a build before left it half \
-                     promoted; its cell is in the bucket once its head says it is persistent, and \
-                     this copy is to be dropped; else only deleting the cell is left",
-                    path.display()
-                );
-            }
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
 
 /// Where an opening may place data. Only default-tenant and published
 /// cells may use the default arena for their own pages.
@@ -193,14 +160,7 @@ impl Opening {
         let span = trace::Span::start("store.inspect");
         span.set_with(trace::STORE, || path.display().to_string());
         let inspected = async {
-            let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            // Reading a persistent cell writes nothing to its directory, offered to a target or not.
-            let inspected = if ephemeral { OPENED } else { READ };
-            let busy = marked(path, inspected).await?;
-            if busy {
-                return Err(Errno::EBUSY.into());
-            }
-            if ephemeral {
+            if host_cell::is_ephemeral(&self.host, path) {
                 return self.inspect_opened(path, &span).await.map(Some);
             }
             let keeping = self.keeping.clone();
@@ -255,7 +215,7 @@ impl Opening {
     /// bucket keeps, an ephemeral one, or one its bucket has no head of yet, made here: what it
     /// is, read of the open cell, which closes after.
     async fn inspect_opened(self, path: &Path, span: &trace::Span) -> Result<InspectedCell, Error> {
-        let open_cell = self.open(path).await?;
+        let open_cell = self.open_live(path).await?;
         let res = (|| -> Result<InspectedCell, Error> {
             Ok(InspectedCell {
                 cell: open_cell.cell(),
@@ -288,36 +248,31 @@ impl Opening {
         Ok(cell)
     }
 
-    /// Opens the cell directory at `path`, as of its last commit, as this [`Opening`] configures:
-    /// its uploader takes its cell's head, with the token its placement names or `keeping`'s, and
-    /// recovers it, the open cell's write-ahead log put after its end (TASK-165.9); a log another
-    /// writer's commits moved past refuses (`ESTALE`) until `cladefsctl take` drops it. A tenant's
-    /// (TASK-43): the pages of its own extents, and of those it inherited from other cells but
-    /// public ones ([`OpenCell::make_public`]), are of `arena`, which it holds, and what reads
-    /// into the extent cache for it, until they are gone (TASK-79.36); or of the default arena,
-    /// without one. Those of public cells' extents, which every tenant's forks of them share, are
-    /// of the default arena.
-    ///
-    /// cladefs: in a span of its own, `store.open` (`bucket_cell::trace`, TASK-258).
+    /// Opens the cell directory at `path`, as of its last commit, for one user of it
+    /// ([`Opening::open_live`], [`Opening::attach`]).
     pub async fn open(self, path: impl AsRef<Path>) -> Result<OpenCell, Error> {
+        let live = self.open_live(path).await?;
+        self.attach_made(live).await
+    }
+
+    /// Opens the cell directory at `path`, as of its last commit, into memory: its uploader takes its
+    /// cell's head, with the token its placement names or `keeping`'s, and recovers it, with what
+    /// the cell's last opening here left that its bucket lacks (TASK-165.9), unless another writer
+    /// has committed since.
+    ///
+    /// In a span of its own, `store.open` (`bucket_cell::trace`, TASK-258).
+    pub async fn open_live(&self, path: impl AsRef<Path>) -> Result<Arc<LiveCell>, Error> {
         let path = path.as_ref();
         let span = trace::Span::start("store.open");
         span.set_with(trace::STORE, || path.display().to_string());
         let opened = async {
             // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3).
-            let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            let busy = marked(path, OPENED).await?;
-            if busy {
-                return Err(Errno::EBUSY.into());
-            }
-            let cell = match ephemeral {
+            let live = match host_cell::is_ephemeral(&self.host, path) {
                 true => {
                     let (local, bucket, keys, forked) =
                         host_cell::open_ephemeral_on(&self.host, path, &self.keeping).await?;
-                    let assembling = OpenCell::assemble(path, (local, bucket, None), forked, self);
-                    let mut opened = assembling.await?;
-                    opened.keys = Some(keys);
-                    opened
+                    let parts = Parts { local, bucket, uploader: None, keys: Some(keys), forked };
+                    LiveCell::opened(self.host.clone(), path, parts).await?
                 }
                 false => {
                     let opened = host_cell::open_with_bound_head_on(
@@ -327,15 +282,122 @@ impl Opening {
                         self.initial_head.clone(),
                     )
                     .await?;
-                    OpenCell::new(path, opened, self).await?
+                    self.live(path, opened).await?
                 }
             };
-            span.set_cell(cell.cell());
-            Ok(cell)
+            span.set_cell(live.cell());
+            Ok(live)
         };
         // Boxed (board 16379): an opening is a large future, which every caller's wrapper would
         // hold inline, copied frame by frame onto the stack of what polls it.
         Box::pin(span.run_async(opened)).await
+    }
+
+    /// The cell `opened` at `path`, in memory.
+    pub async fn live(
+        &self,
+        path: &Path,
+        opened: host_cell::Opened,
+    ) -> Result<Arc<LiveCell>, Error> {
+        let host_cell::Opened { local, bucket, uploader } = opened;
+        let forked = uploader.forked_from();
+        let parts = Parts { local, bucket, uploader: Some(uploader), keys: None, forked };
+        LiveCell::opened(self.host.clone(), path, parts).await
+    }
+
+    /// Gives a user of its own `live`, a cell in memory, as this [`Opening`] says: a guest, or host
+    /// work ([`Opening::guest`]), which reads it through the extent cache, or around it. Any number
+    /// of users one after another, or at once if they change nothing that others do.
+    ///
+    /// A tenant's (TASK-43): the pages of its own extents, and of those it inherited from other
+    /// cells but public ones ([`LiveCell::make_public`]), are of this opening's arena, which it
+    /// holds, and what reads into the extent cache for it, until they are gone (TASK-79.36); or of
+    /// the default arena, without one. Those of public cells' extents, which every tenant's forks of
+    /// them share, are of the default arena.
+    pub async fn attach(&self, live: &Arc<LiveCell>) -> Result<OpenCell, Error> {
+        self.attached(live, None).await
+    }
+
+    /// [`Opening::attach`], for a user that holds the cell by `held`, which goes with what it is
+    /// given, or at once if it fails.
+    pub async fn attach_holding(
+        &self,
+        live: &Arc<LiveCell>,
+        held: Held,
+    ) -> Result<OpenCell, Error> {
+        self.attached(live, Some(held)).await
+    }
+
+    async fn attached(&self, live: &Arc<LiveCell>, held: Option<Held>) -> Result<OpenCell, Error> {
+        // An opening failing once its uploader started, a fork's making perhaps begun (hotbed
+        // review 701 #4352).
+        fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
+        live.check_live()?;
+        if live.is_offered() {
+            return Err(Errno::EBUSY.into());
+        }
+        let host = &self.host;
+        host.cache().relieve_pressure();
+        let (cell, public) = (live.cell(), live.public().clone());
+        if matches!(self.arena, ArenaChoice::PublicOnly)
+            && cell.tenant != host_cell::DEFAULT_TENANT
+            && !public.contains(&cell.id)
+        {
+            return Err(Errno::EACCES.into());
+        }
+        let forked = live.forked.clone().filter(|_| self.guest);
+        let origin = forked.as_ref().map(|forked| forked.origin);
+        let bucket = &live.bucket;
+        let fetcher = host_fs::blocking_async(|| {
+            crate::bucket::HostFetcher::new_for_origin_on(
+                host,
+                bucket.clone(),
+                self.keeping.cache.clone(),
+                origin,
+                Some(cell.id),
+            )
+        })
+        .await?;
+        let arenas = Arenas { host: host.clone(), own: self.arena.clone(), public };
+        let local = &live.local;
+        // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).
+        let hydration = origin
+            .filter(|_| fetcher.keeps_parts())
+            .map(|origin| host.hydrator().open_fork(origin, local, &fetcher));
+        // cladefs: a guest's boot of a fork of a version, whose reads its version's evidence
+        // predicts, fetched ahead, and records (TASK-702.2, TASK-702.3).
+        let evidence = forked.map(|forked| {
+            let (local, arenas) = (local.clone(), arenas.clone());
+            let reading = crate::evidence::Reading { local, arenas, fetcher: fetcher.clone() };
+            let how = match self.around_cache {
+                true => crate::evidence::Ahead::Fetched,
+                false => crate::evidence::Ahead::PagedIn,
+            };
+            crate::evidence::Evidence::opened_on(host, forked, cell, bucket.clone(), reading, how)
+        });
+        Ok(OpenCell {
+            live: live.clone(),
+            window: WindowSlot::open(),
+            arenas,
+            evidence,
+            hydration,
+            window_freed: Default::default(),
+            fetcher,
+            held,
+        })
+    }
+
+    /// [`Opening::attach`]es `live`, just brought into memory for this user alone: closed again if
+    /// that fails.
+    async fn attach_made(self, live: Arc<LiveCell>) -> Result<OpenCell, Error> {
+        match self.attach(&live).await {
+            Ok(opened) => Ok(opened),
+            Err(err) => {
+                // Logged by the close itself; why it closes is its caller's to hear.
+                let _ = live.close().await;
+                Err(err)
+            }
+        }
     }
 
     /// Creates a new disk cell directory at `path`, of `capacity` bytes and the cell `of` says,
@@ -350,8 +412,7 @@ impl Opening {
     }
 
     /// Creates a new cell directory at `path`, of `capacity` bytes, the cell `of` says, and `kind`
-    /// (TASK-364), opened as this [`Opening`] configures, in a span of its own (`store.create`,
-    /// `bucket_cell::trace`, TASK-258).
+    /// (TASK-364), opened as this [`Opening`] configures.
     pub async fn create_kind(
         self,
         path: impl AsRef<Path>,
@@ -359,6 +420,20 @@ impl Opening {
         of: CellOf,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
+        let live = self.create_live(path, capacity, of, kind).await?;
+        self.attach_made(live).await
+    }
+
+    /// Creates a new cell directory at `path`, of `capacity` bytes, the cell `of` says, and `kind`,
+    /// and brings the cell into memory, in a span of its own (`store.create`,
+    /// `bucket_cell::trace`, TASK-258).
+    pub async fn create_live(
+        &self,
+        path: impl AsRef<Path>,
+        capacity: u64,
+        of: CellOf,
+        kind: Kind,
+    ) -> Result<Arc<LiveCell>, Error> {
         self.arena.check_creation(of)?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
@@ -366,15 +441,14 @@ impl Opening {
             let opened =
                 host_cell::create_on(&self.host, path, capacity, of, kind, keeping).await?;
             span.set_cell(opened.local.description().cell);
-            OpenCell::new(path, opened, self).await
+            self.live(path, opened).await
         });
         // Boxed, as an opening is (board 16379).
         Box::pin(creating).await
     }
 
-    /// Creates a new standalone (parentless) host-local ephemeral cell directory at `path`, of
-    /// `capacity` bytes, the new cell `of` says, and `kind`, opened as this [`Opening`] configures:
-    /// never uploaded, no bucket reference, no versions.
+    /// Creates a new standalone (parentless) ephemeral cell ([`Opening::create_ephemeral_live`]),
+    /// opened as this [`Opening`] configures.
     pub async fn create_ephemeral_kind(
         self,
         path: impl AsRef<Path>,
@@ -382,6 +456,20 @@ impl Opening {
         of: CellOf,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
+        let live = self.create_ephemeral_live(path, capacity, of, kind).await?;
+        self.attach_made(live).await
+    }
+
+    /// Creates a new standalone (parentless) host-local ephemeral cell directory at `path`, of
+    /// `capacity` bytes, the new cell `of` says, and `kind`, and brings the cell into memory: never
+    /// uploaded, no bucket reference, no versions.
+    pub async fn create_ephemeral_live(
+        &self,
+        path: impl AsRef<Path>,
+        capacity: u64,
+        of: CellOf,
+        kind: Kind,
+    ) -> Result<Arc<LiveCell>, Error> {
         self.arena.check_creation(of)?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
@@ -389,20 +477,27 @@ impl Opening {
                 host_cell::create_ephemeral_on(&self.host, path, capacity, of, kind, &self.keeping)
                     .await?;
             span.set_cell(local.description().cell);
-            let mut opened = OpenCell::assemble(path, (local, bucket, None), None, self).await?;
-            opened.keys = Some(keys);
-            Ok(opened)
+            self.ephemeral_live(path, local, bucket, keys).await
         });
         // Boxed, as an opening is (board 16379).
         Box::pin(creating).await
     }
 
-    /// Takes `cell` into the cell directory at `path`, of `capacity` bytes until a commit of the
-    /// cell's sets one, placed at `token`'s placement if given (doc-14, Opening an open cell): a
-    /// new one if nothing is at `path`, which recovers the cell as the bucket holds it; or the one
-    /// there, opened, its write-ahead log dropped if another writer's commits moved the cell past
-    /// it (`ESTALE` opening it otherwise), the commits it held, never acknowledged, lost (doc-7,
-    /// Recovery on the same host; TASK-165.9).
+    /// The standalone ephemeral cell `local` at `path`, made and opened by
+    /// `host_cell::create_ephemeral_on` or `host_cell::create_ephemeral_unmade_on`, in memory.
+    pub async fn ephemeral_live(
+        &self,
+        path: &Path,
+        local: Arc<LocalCell<HostDir>>,
+        bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
+        keys: bucket_cell::keys::RingHold,
+    ) -> Result<Arc<LiveCell>, Error> {
+        let parts = Parts { local, bucket, uploader: None, keys: Some(keys), forked: None };
+        LiveCell::opened(self.host.clone(), path, parts).await
+    }
+
+    /// Takes `cell` into the cell directory at `path` ([`Opening::take_live`]), opened as this
+    /// [`Opening`] configures.
     pub async fn take(
         self,
         path: impl AsRef<Path>,
@@ -410,49 +505,60 @@ impl Opening {
         cell: CellId,
         token: Option<u64>,
     ) -> Result<OpenCell, Error> {
-        self.take_with_head(path, capacity, cell, token, None).await
+        let live = self.take_live(path, capacity, cell, token, None).await?;
+        self.attach_made(live).await
     }
 
-    /// Like [`Opening::take`], forwarding an already-fetched [`bucket_cell::head::Read`] when
-    /// opening an existing cell directory (board 15702).
-    pub async fn take_with_head(
-        self,
+    /// Takes `cell` into the cell directory at `path`, of `capacity` bytes until a commit of the
+    /// cell's sets one, placed at `token`'s placement if given (doc-14, Opening an open cell), and
+    /// into memory: a new one if nothing is at `path`, which recovers the cell as the bucket holds
+    /// it; or the one there, opened ([`Opening::open_live`]). Its head as `initial_head` already read
+    /// it, if given, as the directory is opened (board 15702).
+    pub async fn take_live(
+        &self,
         path: impl AsRef<Path>,
         capacity: u64,
         cell: CellId,
         token: Option<u64>,
         initial_head: Option<bucket_cell::head::Read>,
-    ) -> Result<OpenCell, Error> {
+    ) -> Result<Arc<LiveCell>, Error> {
         self.arena.check_creation(CellOf::Taken(cell))?;
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
-        let existing = if !host_fs::aio::exists(path).await.map_err(Error::new)? {
-            None
-        } else if marked(path, OPENED).await? {
-            return Err(Errno::EBUSY.into());
-        } else {
-            Some(
-                host_fs::blocking_async(|| local_cell::host_cell(path))
-                    .await
-                    .map_err(Error::new)?,
-            )
-        };
-        let opened = if existing.is_none() {
-            let kept = self.keeping.clone();
-            let of = CellOf::Taken(cell);
-            OpenCell::made_placed_on(&self.host, path, (capacity, of, token), None, kept).await?
-        } else if existing != Some(cell) {
-            let refused = format!("{} holds another cell than {cell}", path.display());
-            return Err(Error::new(anyhow::Error::new(Errno::EEXIST).context(refused)));
-        } else {
-            if let Some(token) = token {
-                host_fs::blocking_async(|| OpenCell::place_on(&self.host, path, token)).await?;
+        let opened = match self.host.local().cell_at(path) {
+            None => {
+                let (made, kept) = ((capacity, CellOf::Taken(cell), token), self.keeping.clone());
+                OpenCell::made_placed_on(&self.host, path, made, None, kept).await?
             }
-            host_cell::take_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
-                .await?
+            Some(there) if there.cell != cell => {
+                let refused = format!("{} holds another cell than {cell}", path.display());
+                return Err(Error::new(anyhow::Error::new(Errno::EEXIST).context(refused)));
+            }
+            Some(_) => {
+                if let Some(token) = token {
+                    OpenCell::placed_on(&self.host, path, token).await?;
+                }
+                host_cell::open_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
+                    .await?
+            }
         };
-        OpenCell::new(path, opened, self).await
+        self.live(path, opened).await
+    }
+
+    /// Makes a new cell directory at `path`, of `capacity` bytes, the cell `of` says, and `kind`, or,
+    /// if none is given, the kind the bucket says the cell is of, placed at `token` if given, and
+    /// brings the cell into memory as made (board 16873).
+    pub async fn create_placed_live(
+        &self,
+        path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Option<Kind>,
+    ) -> Result<Arc<LiveCell>, Error> {
+        let path = path.as_ref();
+        let (kept, made) = (self.keeping.clone(), (capacity, of, token));
+        let opened = OpenCell::made_placed_on(&self.host, path, made, kind, kept).await?;
+        self.live(path, opened).await
     }
 
     /// cladefs: a new cell directory at `path`, of `capacity` bytes and `of`, kept in the bucket
@@ -469,84 +575,38 @@ impl Opening {
         self.arena.check_creation(of)?;
         let path = path.as_ref();
         let kept = (Kind::Disk, Some(url), self.keeping.clone());
-        let opened =
+        let (opened, making) =
             host_cell::create_unmade_on(&self.host, path, capacity, of, kept.0, kept.1, kept.2)
                 .await?;
-        host_fs::blocking_async(|| opened.made()).await.map_err(Error::new)?;
-        OpenCell::new(path, opened, self).await
-    }
-}
-
-impl OpenCell {
-    /// cladefs: a new cell directory at `path`, of `capacity` bytes and `(of, kind)` (TASK-364),
-    /// opened as `opening` says ([`Opening::create_kind`]).
-    pub async fn create_kind_with(
-        path: impl AsRef<Path>,
-        capacity: u64,
-        (of, kind): (CellOf, Kind),
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        opening.create_kind(path, capacity, of, kind).await
+        making.made();
+        let live = self.live(path, opened).await?;
+        self.attach_made(live).await
     }
 
-    /// cladefs: a new standalone (parentless) host-local ephemeral disk cell directory at `path`,
-    /// of `capacity` bytes and `tenant`, opened as `opening` says.
-    pub async fn create_ephemeral_with(
-        path: impl AsRef<Path>,
-        capacity: u64,
-        tenant: u64,
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        opening.create_ephemeral_kind(path, capacity, CellOf::New(tenant), Kind::Disk).await
+    /// The cell `opened` at `path`, opened as this [`Opening`] configures: for what opens a cell's
+    /// directory by itself, without a daemon.
+    pub async fn opened(self, path: &Path, opened: host_cell::Opened) -> Result<OpenCell, Error> {
+        let live = self.live(path, opened).await?;
+        self.attach_made(live).await
     }
 
-    /// cladefs: a new standalone (parentless) host-local ephemeral cell directory at `path`, of
-    /// `capacity` bytes, the new cell `of` says, and `kind`, opened as `opening` says.
-    pub async fn create_ephemeral_kind_with(
-        path: impl AsRef<Path>,
-        capacity: u64,
-        (of, kind): (CellOf, Kind),
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        opening.create_ephemeral_kind(path, capacity, of, kind).await
-    }
-
-    /// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`, the
-    /// new cell `of` says, closes it cleanly, and returns its cell ID.
-    pub async fn create_ephemeral_closed_on(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-        capacity: u64,
-        of: CellOf,
-        kind: Kind,
-        keeping: &local_cell::upload::Options,
-    ) -> Result<CellId, Error> {
-        let path = path.as_ref();
-        let (local, bucket, keys) =
-            host_cell::create_ephemeral_on(host, path, capacity, of, kind, keeping).await?;
-        let cell = local.description().cell;
-        local.close().await.map_err(Error::new)?;
-        drop((local, bucket, keys));
-        Ok(cell)
-    }
-
-    /// cladefs: assembles an unmade standalone ephemeral cell opened by
-    /// `host_cell::create_ephemeral_unmade_on` into an [`OpenCell`].
-    pub async fn from_ephemeral_parts(
+    /// The ephemeral cell of [`Opening::ephemeral_live`], opened as this [`Opening`] configures.
+    pub async fn opened_ephemeral(
+        self,
         path: &Path,
         local: Arc<LocalCell<HostDir>>,
         bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
         keys: bucket_cell::keys::RingHold,
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        let mut opened = Self::assemble(path, (local, bucket, None), None, opening).await?;
-        opened.keys = Some(keys);
-        Ok(opened)
+    ) -> Result<OpenCell, Error> {
+        let live = self.ephemeral_live(path, local, bucket, keys).await?;
+        self.attach_made(live).await
     }
+}
 
+impl OpenCell {
     /// cladefs: `make`'s making of a new cell directory at `path`, in a span of its own,
     /// `store.create` (`bucket_cell::trace`, TASK-258), which it names the cell in once it knows
-    /// it: an open cell made, opened, or made closed ([`OpenCell::create_placed_on`]).
+    /// it: a cell made, or taken.
     async fn creating<T>(
         path: &Path,
         make: impl AsyncFnOnce(&trace::Span) -> Result<T, Error>,
@@ -563,226 +623,9 @@ impl OpenCell {
         Opening::here(crate::ArenaChoice::PublicOnly)?.open(path).await
     }
 
-    /// cladefs: the cell directory at `path`, as of its last commit, opened as `opening` says
-    /// ([`Opening::open`]).
-    pub async fn open_with(path: impl AsRef<Path>, opening: Opening) -> Result<Self, Error> {
-        opening.open(path).await
-    }
-
-    /// The open cell `opened` at `path`, opened as `opening` says, of whose cell and those it was
-    /// forked from the cells `public` are public ([`cell_dir::public_cells`]).
-    pub async fn new(
-        path: &Path,
-        opened: host_cell::Opened,
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        let host_cell::Opened { local, bucket, uploader, .. } = opened;
-        let forked = uploader.forked_from();
-        Self::assemble(path, (local, bucket, Some(uploader)), forked, opening).await
-    }
-
-    /// cladefs: the cell `local` at `path`, its cell's extents read in `bucket`, with its uploader
-    /// if it has one (an ephemeral cell's has none, doc-25), a fork of the version `forked` says,
-    /// if any, opened as `opening` says: as [`OpenCell::new`] has it.
-    async fn assemble(
-        path: &Path,
-        (local, bucket, uploader): (
-            Arc<LocalCell<HostDir>>,
-            Arc<bucket_cell::object_bucket::ObjectBucket>,
-            Option<local_cell::upload::Uploader<HostDir>>,
-        ),
-        forked: Option<local_cell::upload::Forked>,
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        let origin = forked.as_ref().filter(|_| opening.guest).map(|f| f.origin);
-        let forked_origin = forked
-            .as_ref()
-            .map(|f| f.origin)
-            .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
-        // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
-        let made: Result<_, Error> = async {
-            // An opening failing once its uploader started, a fork's making perhaps begun (hotbed
-            // review 701 #4352).
-            fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
-            opening.host.cache().relieve_pressure();
-            let public = cell_dir::public_cells_async(path).await?;
-            let cell = local.description().cell;
-            if matches!(opening.arena, ArenaChoice::PublicOnly)
-                && cell.tenant != host_cell::DEFAULT_TENANT
-                && !public.contains(&cell.id)
-            {
-                return Err(Errno::EACCES.into());
-            }
-            let forked_from = Arc::new(cell_dir::ancestry_async(path).await?);
-            let cache = opening.keeping.cache.clone();
-            let fetcher = host_fs::blocking_async(|| {
-                crate::bucket::HostFetcher::new_for_origin_on(
-                    &opening.host,
-                    bucket.clone(),
-                    cache,
-                    origin,
-                    Some(local.description().cell.id),
-                )
-            })
-            .await?;
-            Ok((public, forked_from, fetcher))
-        }
-        .await;
-        let (public, forked_from, fetcher) = match made {
-            Ok(made) => made,
-            Err(err) => {
-                // Close uploader before closing `local` so `LocalCell` is never dropped unclosed
-                // on an async worker thread (doc-24, TASK-685.3, MADSIM_TEST_SEED=636).
-                local.closing();
-                if let Some(uploader) = uploader {
-                    // Boxed (board 16379): a close is a large future, held inline in every
-                    // opening's otherwise.
-                    Box::pin(uploader.close()).await;
-                }
-                if let Err(close_err) = local.close().await {
-                    log::error!(
-                        "cladefs: closing an extent store after assemble failure: {close_err:#}"
-                    );
-                }
-                drop(bucket);
-                return Err(err);
-            }
-        };
-        let Opening { host, arena, guest, around_cache, keeping: _, initial_head: _ } = opening;
-        let arenas = Arenas { host: host.clone(), own: arena, public: Arc::new(public) };
-        let cell = local.description().cell;
-        // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).
-        let hydration = origin
-            .filter(|_| fetcher.keeps_parts())
-            .map(|origin| host.hydrator().open_fork(origin, &local, &fetcher));
-        // cladefs: a guest's boot of a fork of a version, whose reads its version's evidence
-        // predicts, fetched ahead, and records (TASK-702.2, TASK-702.3).
-        let evidence = (forked.filter(|_| guest)).map(|forked| {
-            let (local, bucket, fetcher) = (local.clone(), bucket.clone(), fetcher.clone());
-            let reading = crate::evidence::Reading { local, arenas: arenas.clone(), fetcher };
-            let how = match around_cache {
-                true => crate::evidence::Ahead::Fetched,
-                false => crate::evidence::Ahead::PagedIn,
-            };
-            crate::evidence::Evidence::opened_on(&host, forked, cell, bucket, reading, how)
-        });
-        let halt = if uploader.is_none() {
-            Halt::new_ephemeral_on(&host, path, cell)
-        } else {
-            Halt::new_on(&host, path, cell)
-        };
-        // Close the TOCTOU window between `host_cell::open_on` / `open_ephemeral_on` and
-        // registering `halt` in `host.halts` (board 15153, review 288 finding 1648): paired with
-        // `bucket::forget_on` / `on_kms_revoked_on`, which publish refusal + revoke rings and run
-        // a `SeqCst` fence BEFORE scanning `host.halts`.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
-            local.closing();
-            drop(hydration);
-            if let Some(evidence) = evidence {
-                evidence.close().await;
-            }
-            if let Some(uploader) = uploader {
-                Box::pin(uploader.close()).await;
-            }
-            if let Err(close_err) = local.close().await {
-                log::error!("cladefs: closing a revoked/forgotten extent store: {close_err:#}");
-            }
-            drop(bucket);
-            return Err(Errno::EACCES.into());
-        }
-        Ok(Self {
-            host,
-            evidence,
-            hydration,
-            forked_origin,
-            arenas,
-            forked_from,
-            local,
-            bucket,
-            path: path.to_owned(),
-            window: WindowSlot::open(),
-            uploader,
-            keys: None,
-            opening: CellRwLock::new("opening", ()),
-            versions_ops: CellRwLock::new("versions_ops", ()),
-            flush_turns: Default::default(),
-            window_freed: Default::default(),
-            halt,
-            fetcher,
-            last_commits: Default::default(),
-            closed: false,
-            incarnation: node_local::Incarnation::now(),
-            #[cfg(test)]
-            before_made_version: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            drop_reached_uploader: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            before_drop_uploader: std::sync::Mutex::new(None),
-            on_close: Default::default(),
-        })
-    }
-
-    /// cladefs: takes `cell` into the cell directory at `path`, of `capacity` bytes, placed at
-    /// `token`'s placement if given, and returns it, opened as `opening` says ([`Opening::take`]).
-    pub async fn take_with(
-        path: impl AsRef<Path>,
-        (capacity, cell, token): (u64, CellId, Option<u64>),
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        opening.take(path, capacity, cell, token).await
-    }
-
-    /// Like [`OpenCell::take_with`], forwarding an already-fetched [`bucket_cell::head::Read`]
-    /// (board 15702).
-    pub async fn take_with_head(
-        path: impl AsRef<Path>,
-        (capacity, cell, token): (u64, CellId, Option<u64>),
-        opening: Opening,
-        initial_head: Option<bucket_cell::head::Read>,
-    ) -> Result<Self, Error> {
-        opening.take_with_head(path, capacity, cell, token, initial_head).await
-    }
-
-    /// cladefs: makes a new cell directory at `path` on `host`, placed at `token` if given, closes
-    /// it, and returns its cell.
-    pub async fn create_placed_on(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        kind: Kind,
-        keeping: local_cell::upload::Options,
-    ) -> Result<CellId, Error> {
-        let opened =
-            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
-                .await?;
-        let cell = opened.local.description().cell;
-        opened.close().await;
-        Ok(cell)
-    }
-
-    /// cladefs: makes a new cell directory at `path` on `host` as [`OpenCell::create_placed_on`]
-    /// does, and returns its cell and its close, the cell marked closing already, so that its next
-    /// opening waits for it: a cell made here closes once its head is created and what it holds is
-    /// uploaded (board 16305), which its maker need not wait for.
-    pub async fn create_placed_closing_on(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        kind: Kind,
-        keeping: local_cell::upload::Options,
-    ) -> Result<(CellId, futures::future::BoxFuture<'static, ()>), Error> {
-        let keeping = local_cell::upload::Options { create_closed: true, ..keeping };
-        let opened =
-            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
-                .await?;
-        let cell = opened.local.description().cell;
-        Ok((cell, opened.closing()))
-    }
-
-    /// cladefs: makes a new cell directory at `path` on `host` as [`OpenCell::create_placed_on`]
-    /// does, and returns it opened, as made: what [`Opening::take`] opens. When `expected_kind` is
-    /// `None` and `of` is [`CellOf::Taken`], recovers the cell's stored kind from its bucket head.
+    /// Makes a new cell directory at `path` on `host`, placed at `token` if given, and returns it
+    /// opened, as made: what [`Opening::take_live`] opens. When `expected_kind` is `None` and `of` is
+    /// [`CellOf::Taken`], recovers the cell's stored kind from its bucket head.
     async fn made_placed_on(
         host: &crate::Host,
         path: &Path,
@@ -792,8 +635,8 @@ impl OpenCell {
     ) -> Result<host_cell::Opened, Error> {
         let keeping =
             local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
-        let opened = Self::creating(path, async |span| {
-            let opened = host_cell::create_unmade_with_kind_on(
+        let (opened, making) = Self::creating(path, async |span| {
+            let made = host_cell::create_unmade_with_kind_on(
                 host,
                 path,
                 capacity,
@@ -803,65 +646,35 @@ impl OpenCell {
                 keeping,
             )
             .await?;
-            span.set_cell(opened.local.description().cell);
-            Ok(opened)
+            span.set_cell(made.1.described().cell);
+            Ok(made)
         })
         .await?;
-        // cladefs: placed, then made whole, and removed if either fails: made first, a placement
-        // failing left a store no placement had placed, which every making after refused
-        // (`EEXIST`, board 5668); and the making's last step failing may leave the store looking
-        // made.
-        let expected_cell = opened.local.description().cell;
-        let expected_inode = opened.created_dir_inode;
-        let bucket = Arc::clone(&opened.bucket);
-        let owned_head = opened
-            .owned_bucket_child
-            .then_some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: opened.holder });
-        let retire_token = token.unwrap_or(opened.token);
-        let placed = host_fs::blocking_async(|| {
-            if let Some(token) = token {
-                opened.place(host, token).map_err(Error::new)?;
-            }
-            opened.made().map_err(Error::new)
-        })
-        .await;
-        if let Err(err) = placed {
+        // cladefs: placed, then made whole, and given up if it can't be placed: made first, a
+        // placement failing left a cell no placement had placed, which every making after refused
+        // (`EEXIST`, board 5668).
+        if let Some(token) = token
+            && let Err(err) = opened.place(host, token)
+        {
             opened.close().await;
-            host_cell::retire_and_discard_created_on(
-                host,
-                path,
-                Some(&bucket),
-                Some(expected_cell),
-                retire_token,
-                expected_inode,
-                owned_head,
-            )
-            .await;
-            return Err(err);
+            drop(making);
+            host_cell::clear_given_up_on(host, path).await;
+            return Err(Error::new(err));
         }
+        making.made();
         Ok(opened)
     }
 
-    /// cladefs: makes a new cell directory at `path` as [`OpenCell::create_placed_on`] does, and
-    /// returns the live [`OpenCell`] without closing and reopening from the bucket (board 16873).
-    pub async fn create_placed_open_on(
-        path: impl AsRef<Path>,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        kind: Kind,
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        opening.arena.check_creation(of)?;
-        let path = path.as_ref();
-        let kept = opening.keeping.clone();
-        let made = (capacity, of, token);
-        let opened = Self::made_placed_on(&opening.host, path, made, Some(kind), kept).await?;
-        Self::new(path, opened, opening).await
-    }
-
-    /// cladefs: places the cell directory at `path` on `host` at the placement whose fencing token
-    /// is `token`.
-    pub fn place_on(host: &crate::Host, path: impl AsRef<Path>, token: u64) -> Result<(), Error> {
-        local_cell::place_host_on(host.local(), path.as_ref(), token, false).map_err(Error::new)
+    /// cladefs: places the cell in the directory at `path` on `host`, which nothing has open, at the
+    /// placement whose fencing token is `token` (`local_cell::Host::place`), once no cell of it is
+    /// closing.
+    async fn placed_on(
+        host: &crate::Host,
+        path: &Path,
+        token: u64,
+    ) -> Result<(local_cell::Described, Option<(bucket_cell::head::Held, bool)>), Error> {
+        local_cell::closed_on(host.local(), path).await.map_err(Error::new)?;
+        host.local().place(path, token).map_err(Error::new)
     }
 
     /// cladefs: places the cell directory at `path` on `host` at `token` and synchronously ensures
@@ -874,80 +687,20 @@ impl OpenCell {
         bucket: &Arc<bucket_cell::object_bucket::ObjectBucket>,
     ) -> Result<(), Error> {
         let path = path.as_ref();
-        let (meta, hint) = host_fs::blocking_async(|| {
-            local_cell::place_host_local_with_hint_on(host.local(), path, token, false)
-        })
-        .await
-        .map_err(Error::new)?;
-        if meta.version.is_none() {
+        let (cell, hint) = Self::placed_on(host, path, token).await?;
+        if cell.version.is_none() {
             local_cell::upload::place_cell_on(
                 host.local(),
                 &**bucket,
-                meta.cell,
-                meta.bucket.as_deref(),
+                cell.cell,
+                cell.bucket.as_deref(),
                 hint,
                 Some(crate::copies::at(path)),
                 token,
             )
             .await
-            .map_err(|failure| match crate::bucket::errno(&failure) {
-                Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
-                None => Error::from(failure),
-            })?;
+            .map_err(crate::bucket::failed)?;
         }
         Ok(())
-    }
-
-    /// cladefs: places the cell directory at `path` at the placement
-    /// whose fencing token, its boot ID, is `token` (TASK-39.7).
-    #[cfg(not(madsim))]
-    pub fn place(path: impl AsRef<Path>, token: u64) -> Result<(), Error> {
-        Self::place_on(crate::Host::process(), path, token)
-    }
-
-    /// cladefs: deletes the cell directory at `path` on `host`.
-    pub async fn delete_on(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
-    ) -> Result<(), Error> {
-        host_cell::delete_on(host, path.as_ref(), bucket, || crate::bucket::host_token_on(host))
-            .await
-    }
-
-    /// cladefs: deletes the cell directory at `path` on `host`, returning [`host_cell::DeleteOutcome`]
-    /// so callers can distinguish local removal of an unmarked directory from a bucket-side
-    /// `ENOENT` that left the local directory intact (hotbed review 405 #2474).
-    pub async fn delete_on_outcome(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
-    ) -> Result<host_cell::DeleteOutcome, Error> {
-        let target = match bucket {
-            Some(bucket) => host_cell::DeleteTarget::Bucket(Some(bucket)),
-            None => host_cell::DeleteTarget::LocalOnly,
-        };
-        host_cell::delete_on_target(host, path.as_ref(), target, || {
-            crate::bucket::host_token_on(host)
-        })
-        .await
-    }
-
-    /// cladefs: deletes the cell directory at `path`, which nothing has open.
-    #[cfg(not(madsim))]
-    pub async fn delete(
-        path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
-    ) -> Result<(), Error> {
-        Self::delete_on(crate::Host::process(), path, bucket).await
-    }
-
-    /// cladefs: the bucket the description of the cell directory at `path` names on `host`.
-    #[cfg(not(madsim))]
-    pub fn bucket_at_on(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-    ) -> Result<Option<Arc<bucket_cell::object_bucket::ObjectBucket>>, Error> {
-        host_cell::bucket_at_on(host, path.as_ref()).map_err(Error::new)
     }
 }

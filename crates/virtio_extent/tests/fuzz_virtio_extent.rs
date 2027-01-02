@@ -256,7 +256,7 @@ fn fuzz_snapshot_extent_state() {
 
             let _ = state.encode_bounded(MAX_STATE_BYTES);
             let _ = state.encode_bounded(reencoded.len().saturating_sub(1) as u64);
-            let _ = Snapshot::from(&state);
+            let _ = Snapshot::try_from(&state);
 
             let cfg = Config::from(&state.config);
             let _ = cfg.validate();

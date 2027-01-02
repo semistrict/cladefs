@@ -14,11 +14,9 @@ pub(super) enum Phase {
     Unopened,
     /// cladefs: an [`OPEN`] in progress, the only one ([`Opening`]).
     Opening,
-    /// It writes its cell, which it holds in the daemon's table (`cells::table`) until it is
-    /// dropped, after its cell and window ([`Connection`]'s drop). Shared only with what makes
-    /// the cell's last commits durable as the connection goes ([`finish_connection`]), which holds
-    /// the connection.
-    Writing(Arc<cells::Hold>),
+    /// It writes its cell, which it holds in the daemon's table (`cells::Table`), with its view of
+    /// it, until it is dropped, after its window ([`Connection`]'s drop).
+    Writing { _hold: Arc<cells::Hold> },
     /// It reads a pure in-memory bucket snapshot (`read_only_cell`, board 16957), holding no local
     /// directory or write hold.
     Reading,
@@ -32,7 +30,7 @@ pub(super) struct Opening<'a>(&'a Connection);
 impl Opening<'_> {
     /// The connection has `open_cell`, at `path`, from now on, writing it under `hold`
     /// ([`Phase::Writing`]). Checked without the phase's lock, which a panic would poison.
-    pub(super) fn opened(&self, path: &Path, open_cell: Arc<OpenCell>, hold: cells::Hold) {
+    pub(super) fn opened(&self, path: &Path, open_cell: Arc<OpenCell>, hold: Arc<cells::Hold>) {
         // cladefs: its guest's reads traced from now, if the daemon traces them (TASK-702.1).
         if let Some(trace) = crate::reads::Trace::opened(self.0.daemon(), open_cell.cell().id) {
             drop(self.0.reads.set(trace));
@@ -41,7 +39,7 @@ impl Opening<'_> {
         drop(self.0.named.set(key.to_string_lossy().into()));
         self.0.report.opened(key, open_cell.cell());
         assert!(self.0.open_cell.set(open_cell).is_ok(), "a connection opened a second cell");
-        let opened = Phase::Writing(Arc::new(hold));
+        let opened = Phase::Writing { _hold: hold };
         let was = std::mem::replace(&mut *self.0.phase.with(Mutex::lock), opened);
         assert!(matches!(was, Phase::Opening), "a connection opened a cell not opening one");
     }
@@ -93,16 +91,20 @@ struct Target {
     how: codec::Opening,
     /// The ID minted for it, if it is a new one's.
     named_cell: Option<cladefs_core::CellId>,
-    /// Its ID, where the daemon keeps cells of its own.
-    drainer_cell: Option<cladefs_core::CellId>,
     read_only: bool,
 }
 
 impl Target {
     /// The new cell `cell`, just minted, to be made at `path` as `how` says.
     fn minted(path: PathBuf, how: codec::Opening, cell: cladefs_core::CellId) -> Self {
-        Self { path, how, named_cell: Some(cell), drainer_cell: Some(cell), read_only: false }
+        Self { path, how, named_cell: Some(cell), read_only: false }
     }
+}
+
+/// Grows `open_cell`, a fork just made, to the `capacity` asked for, if it has less.
+async fn sized(open_cell: &Arc<OpenCell>, capacity: u64) -> Result<(), Errno> {
+    let forked = open_cell.info()?.capacity;
+    cells::ensure_capacity(open_cell, capacity, forked).await
 }
 
 impl Connection {
@@ -124,7 +126,7 @@ impl Connection {
                 *phase = Phase::Opening;
                 Ok(Opening(self))
             }
-            Phase::Opening | Phase::Writing(_) | Phase::Reading => Err(Errno::EBUSY),
+            Phase::Opening | Phase::Writing { .. } | Phase::Reading => Err(Errno::EBUSY),
         }
     }
 
@@ -333,7 +335,7 @@ impl Connection {
             }
             if req_cell.id != 0 {
                 let path = cells::managed_cell_dir(self.daemon(), req_cell).await?;
-                Target { path, how, named_cell: None, drainer_cell: Some(req_cell), read_only }
+                Target { path, how, named_cell: None, read_only }
             } else {
                 let daemon = self.daemon();
                 let disk = pool.pick_disk()?;
@@ -341,9 +343,7 @@ impl Connection {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
                     | codec::Opening::SqliteVersion(_)
-                    | codec::Opening::DiskVersion(_)
-                    | codec::Opening::LocalEphemeral { .. }
-                    | codec::Opening::ExistingEphemeralMemory { .. } => {
+                    | codec::Opening::DiskVersion(_) => {
                         return Err(Errno::EINVAL);
                     }
                     codec::Opening::Create(_, _) | codec::Opening::CreateEphemeral(_, _) => {
@@ -355,7 +355,7 @@ impl Connection {
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
-                        // directly in its directory under `defer_durability_on` (board 7420).
+                        // directly in its directory.
                         // `0/0` on the default tenant's socket: of the version's tenant.
                         let child_tenant = match req_cell.tenant {
                             0 => tenant,
@@ -384,7 +384,7 @@ impl Connection {
                 .await?;
             }
             let path = path.to_owned();
-            Target { path, how, named_cell: None, drainer_cell: None, read_only: false }
+            Target { path, how, named_cell: None, read_only: false }
         };
         self.open_target(&opening, target, build).await
     }
@@ -410,52 +410,15 @@ impl Connection {
         target: Target,
         build: &str,
     ) -> Result<(cladefs_core::CellId, bool, u64), Errno> {
-        let Target { path: resolved, how, named_cell, drainer_cell, read_only } = target;
+        let Target { path: resolved, how, named_cell, read_only } = target;
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
-        let (hold, kept) =
-            cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
-                .await?;
+        let key = cell_dir_key(&resolved);
+        let hold = Arc::new(cells::hold_to_write(self.daemon(), &key, writer).await?);
         // cladefs: nor one of another tenant's cells (TASK-364).
-        let scope = match self.scope(&resolved, &hold, named_cell, read_only) {
-            Ok(scope) => scope,
-            Err(err) => {
-                cells::close_kept(self.daemon(), kept).await;
-                return Err(err);
-            }
-        };
-        let adopted = if let Some(kept) = kept {
-            let adopt_tenant = drainer_cell
-                .map(|c| c.tenant)
-                .or_else(|| self.tenant.granted())
-                .unwrap_or(cladefs_core::host_cell::DEFAULT_TENANT);
-            if matches!(how, codec::Opening::Existing) && !read_only {
-                match kept.try_adopt(adopt_tenant, Some(self.arena())) {
-                    Ok(open_cell) => {
-                        if let Err(err) = hold.open(&open_cell) {
-                            cladefs_core::open_cell::release(open_cell).await;
-                            return Err(err);
-                        }
-                        Some(open_cell)
-                    }
-                    Err(kept) => {
-                        cells::close_kept(self.daemon(), Some(kept)).await;
-                        None
-                    }
-                }
-            } else {
-                cells::close_kept(self.daemon(), Some(kept)).await;
-                None
-            }
-        } else {
-            None
-        };
+        let scope = self.scope(&resolved, &hold, named_cell, read_only)?;
         // cladefs: a cell it makes, within its disk and its tenant's limits, as its making admits
         // it (doc-22).
-        // Closed before its hold lets its path go, if it fails here.
-        let open_cell = match adopted {
-            Some(open_cell) => open_cell,
-            None => self.open_held(scope, &how).await?,
-        };
+        let open_cell = self.open_held(scope, &how).await?;
         let capacity = match open_cell.info() {
             Ok(info) => info.capacity,
             Err(err) => {
@@ -463,17 +426,8 @@ impl Connection {
                 return Err(err);
             }
         };
-        let flushed = open_cell.clone();
-        let flushing_daemon = Arc::clone(self.daemon());
-        self.start_behind(move |stopped| flush_behind(flushing_daemon, flushed, stopped));
         let cell = open_cell.cell();
         let ephemeral = open_cell.is_ephemeral();
-        // cladefs: should its VM process go, and a writer wait for its cell to close, the cell's
-        // uploader stops at once rather than upload what it holds first (TASK-216).
-        hold.when_wanted(open_cell.hurry_close());
-        if !read_only {
-            open_cell.answers_for_commits();
-        }
         self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);
         // Recorded once per connection when OPEN succeeds; `Opening` ensures OPEN succeeds at most once.
@@ -481,8 +435,7 @@ impl Connection {
         Ok((cell, ephemeral, capacity))
     }
 
-    /// Opens the cell at `path`, which `hold` holds, as [`Connection::open`] does: the cell
-    /// open there from now on.
+    /// Opens the cell at `path`, which `hold` holds, as [`Connection::open`] does.
     ///
     /// Its future boxed, made in a frame of its own (board 16360), as [`cells::open_cell_at`]'s
     /// is: it holds an opening's, which inline would grow [`Connection::open`]'s, and
@@ -509,11 +462,10 @@ impl Connection {
         // restore forked, holds the version's state, or is refused, as it is (TASK-194).
         let mut there = None;
         if let codec::Opening::ForkOf { tenant, cell, version, capacity } = *how
-            && cells::exists(path).await?
-            && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?
+            && cells::is_cell(daemon, path)
         {
             let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
-            let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
+            let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
             if let Err(err) = cells::at_version(
                 daemon,
                 (cladefs_core::CellId { tenant, id: cell }, version),
@@ -532,20 +484,11 @@ impl Connection {
         }
         let open_cell = match (there, how) {
             (Some(open_cell), _) => open_cell,
-            // cladefs: or where a cell's making was left unmade, its host crashing, which is no
-            // cell: retire any published bucket child and remove it first (TASK-79.84, review 425
-            // #2631).
             (None, &codec::Opening::ForkOf { .. }) if read_only => {
                 return Err(Errno::EROFS);
             }
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
-                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
-                // cladefs: a restore's fork, made and opened syncing nothing: durable by its first
-                // flush or its close, before any commit of its VM is (board 7420, the user's
-                // call). A host crash before leaves it unmade, as if the restore never was.
-                // cladefs: a crash of the daemon's too, its VM processes going with it.
-                let deferring = local_cell::defer_durability_on(daemon.host.local(), path);
                 cells::fork_version(
                     daemon,
                     forked,
@@ -553,41 +496,27 @@ impl Connection {
                     (path, self.tenant.granted(), named_cell),
                 )
                 .await?;
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
+                let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
                 // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
                 // question 631), including initialized `Kind::Disk` `BlockDevice` resize when
                 // explicitly growing past the source cell's capacity (review 417 #2589, review 421
-                // #2618). If resizing fails, release the cell and perform ownership-aware bucket +
-                // local deletion (review 417 #2590, review 421 #2620).
-                if capacity > 0 {
+                // #2618). If resizing fails, there is no cell from then on: its directory goes, and
+                // its head in the bucket unless another writer has it (review 417 #2590, review 421
+                // #2620).
+                if capacity > 0
+                    && let Err(err) = sized(&open_cell, capacity).await
+                {
                     let expected_head = open_cell
                         .holder()
                         .map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
                         .unwrap_or(bucket_cell::lifecycle::UnmadeHead::Untaken);
-                    let source_capacity = match open_cell.info() {
-                        Ok(info) => info.capacity,
-                        Err(err) => {
-                            // Abandon deferral BEFORE releasing `open_cell` so neither
-                            // `LocalCell::close` nor `Drop for Deferring` settles/unlinks
-                            // `UNMADE` (carrying `owned-holder:<holder>`); cleanup retires via
-                            // holder-bound `delete_unmade_child` without writing `store.deleted`
-                            // (review 446 #2817).
-                            deferring.abandon();
-                            cladefs_core::open_cell::release(open_cell).await;
-                            cells::delete_held_bucket_cell(daemon, path, expected_head).await;
-                            return Err(err);
-                        }
-                    };
-                    if let Err(err) =
-                        cells::ensure_capacity(&open_cell, capacity, source_capacity).await
-                    {
-                        deferring.abandon();
-                        cladefs_core::open_cell::release(open_cell).await;
-                        cells::delete_held_bucket_cell(daemon, path, expected_head).await;
-                        return Err(err);
-                    }
+                    // Before the cell closes, so that it goes though this call is cut short.
+                    daemon.host.local().begin_removal(path, Some(expected_head));
+                    open_cell.give_up();
+                    cladefs_core::open_cell::release(open_cell).await;
+                    cells::remove_held(daemon, path, hold, Some(expected_head)).await;
+                    return Err(err);
                 }
-                deferring.opened();
                 open_cell
             }
             (None, codec::Opening::Create(capacity, kind)) => {
@@ -599,7 +528,7 @@ impl Connection {
                     of: named_cell.map_or(CellOf::New(self.tenant.id), CellOf::Minted),
                     ephemeral: false,
                 });
-                let open_cell = Arc::new(open_cell_at(daemon, path, new, arena).await?);
+                let open_cell = open_cell_at(daemon, path, hold, new, arena).await?;
                 // A cell there already is of the kind asked for, or refused, as `CreateEphemeral`'s
                 // is, rather than opened as if made (board 14797): one of no kind, made before
                 // cells had kinds, is any. An ephemeral cell there is opened so, as made by a fork.
@@ -613,85 +542,21 @@ impl Connection {
                 return Err(Errno::EROFS);
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
-                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let new = cells::New {
                     capacity: *capacity,
                     kind: *kind,
                     of: named_cell.map_or(CellOf::New(self.tenant.id), CellOf::Minted),
                     ephemeral: true,
                 };
-                let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), arena).await?);
+                let open_cell = open_cell_at(daemon, path, hold, Some(new), arena).await?;
                 if !open_cell.is_ephemeral() || open_cell.kind() != Some(*kind) {
                     cladefs_core::open_cell::release(open_cell).await;
                     return Err(Errno::EINVAL);
                 }
                 open_cell
             }
-            (None, &codec::Opening::LocalEphemeral { tenant, cell, committed, capacity: _ }) => {
-                let exists = cells::exists(path).await?
-                    && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?;
-                if !exists {
-                    return Err(Errno::ENOENT);
-                }
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
-                let expected = cladefs_core::CellId { tenant, id: cell };
-                let checked = (|| -> Result<(), Errno> {
-                    if !open_cell.is_ephemeral() {
-                        return Err(Errno::EINVAL);
-                    }
-                    if open_cell.cell() != expected {
-                        log::warn!(
-                            "cladefsd: refusing local ephemeral restore of {expected} into {}: \
-                             holds cell {}",
-                            path.display(),
-                            open_cell.cell()
-                        );
-                        return Err(Errno::EEXIST);
-                    }
-                    let actual = open_cell.committed()?;
-                    if actual != committed {
-                        log::warn!(
-                            "cladefsd: refusing local ephemeral restore of {expected} at commit \
-                             {committed} into {}: cell is at commit {actual}",
-                            path.display(),
-                        );
-                        return Err(Errno::EEXIST);
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = checked {
-                    cladefs_core::open_cell::release(open_cell).await;
-                    return Err(err);
-                }
-                open_cell
-            }
-            (None, &codec::Opening::ExistingEphemeralMemory { tenant, cell, capacity: _ }) => {
-                let exists = cells::exists(path).await?
-                    && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?;
-                if !exists {
-                    return Err(Errno::ENOENT);
-                }
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
-                let checked = (|| -> Result<(), Errno> {
-                    if !open_cell.is_ephemeral()
-                        || open_cell.kind() != Some(bucket_cell::cell::Kind::Memory)
-                    {
-                        return Err(Errno::EINVAL);
-                    }
-                    if cell != 0 && open_cell.cell() != (cladefs_core::CellId { tenant, id: cell })
-                    {
-                        return Err(Errno::EEXIST);
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = checked {
-                    cladefs_core::open_cell::release(open_cell).await;
-                    return Err(err);
-                }
-                open_cell
-            }
             (None, codec::Opening::Existing) => {
-                Arc::new(open_cell_at(daemon, path, None, arena).await?)
+                open_cell_at(daemon, path, hold, None, arena).await?
             }
             (None, codec::Opening::SqliteVersion(_) | codec::Opening::DiskVersion(_)) => {
                 return Err(Errno::EINVAL);
@@ -699,7 +564,7 @@ impl Connection {
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would
             // read as a database (board 16904).
             (None, codec::Opening::ExistingSqlite) => {
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
+                let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
                 let kind = open_cell.kind();
                 if kind != Some(bucket_cell::cell::Kind::Sqlite) {
                     log::warn!(
@@ -713,9 +578,8 @@ impl Connection {
             }
         };
         // A VM process opens no cell to write that its writer may not write
-        // ([`crate::CellAccess::may_write`]): checked before publishing via `hold.open`, and every
-        // refused open closes through `release().await` (TASK-43, TASK-79.17, board 5386).
-        if let Err(err) = open_cell.access().may_write().and_then(|()| hold.open(&open_cell)) {
+        // ([`crate::CellAccess::may_write`], TASK-43, TASK-79.17, board 5386).
+        if let Err(err) = open_cell.access().may_write() {
             cladefs_core::open_cell::release(open_cell).await;
             return Err(err);
         }

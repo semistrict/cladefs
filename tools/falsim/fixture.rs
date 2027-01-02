@@ -24,7 +24,6 @@ const TRIGGER_PROBES: &[&str] = &[
     "fdisk_commit",
     "fdisk_reclaim_ran",
     "fdisk_discard",
-    "wal_recover",
     "bucket_head_fenced",
     "upload_fail_fenced",
     "peer_wal.peer_attached",
@@ -72,7 +71,6 @@ pub fn check(cov: &Coverage, required: &[&str]) -> Result<()> {
         "stream_auth_ok",
         "upload_fail_fenced",
         "upload_fail_other",
-        "wal_recover",
     ];
     ensure!(cov.probes.iter().any(|p| DAEMON.contains(&p.as_str())), "no cladefsd probe reached");
     ensure!(cov.buggify_sites > 0, "no BUGGIFY sites reached");

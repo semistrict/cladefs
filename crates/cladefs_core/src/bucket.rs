@@ -361,8 +361,7 @@ pub fn sweep_storage(
 /// The errno of `failure`, as doc-4 and doc-7 have them: a cell this writer lost, to another
 /// writer or deleted, or one nothing writes, is one the open cell takes no more commits for
 /// (`EROFS`); one a later placement holds, which a placement cut off takes back no more, or one
-/// another writer moved on from this host's write-ahead log, which the open cell opens no more
-/// until `cladefsctl take` drops it, `ESTALE`; a cell, or a version, gone, `ENOENT`; a fork's
+/// another writer moved on from what this host kept of it, `ESTALE`; a cell, or a version, gone, `ENOENT`; a fork's
 /// child's ID taken, `EEXIST`; a cell of a newer format, `ENOTSUP`. cladefs: a cell
 /// gone, `ENOENT`; a cell's name taken, `EEXIST`, or no cell's, `EINVAL` (TASK-364); a fork of
 /// another tenant's version not shared, `EACCES`, and sharing what is no version, `EINVAL`
@@ -423,6 +422,14 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         | Error::Left(_)
         | Error::NoKey(_)
         | Error::Raced => None,
+    }
+}
+
+/// The error of an uploader's `failure`, its errno the one [`errno`] says, if any.
+pub fn failed(failure: Failure) -> crate::Error {
+    match errno(&failure) {
+        Some(errno) => crate::Error::new(anyhow::Error::from(failure).context(errno)),
+        None => crate::Error::from(failure),
     }
 }
 
@@ -1398,8 +1405,7 @@ pub fn set_default_upload_memory_on(host: &crate::Host, bytes: u64) {
 
 /// cladefs: has the host's uploads hold at most `bytes` of the objects they upload at once
 /// (TASK-317): cladefsd's `[bucket].upload_memory`. However far behind the bucket its open cells
-/// fall, what waits for it is on the host's disk, their write-ahead logs, and what of it is in
-/// memory is what this lets upload at once. Before any open cell opens; no less than the largest
+/// fall, what waits for it is on the host's disk, and what of it is in memory is what this lets upload at once. Before any open cell opens; no less than the largest
 /// object an open cell uploads, an extent's of 64 MiB, which goes alone.
 #[cfg(not(madsim))]
 pub fn set_upload_memory(bytes: u64) -> Result<(), String> {
@@ -2151,7 +2157,7 @@ mod tests {
         // waiting, writing to the host's disk, and takes the segment framed, the waiting commit
         // last, to upload. Only from then on does nothing write to the disk, the uploads refused,
         // never acknowledged: lost sooner, the disk would go as the uploader writes to it, which
-        // runs on, forgotten (TASK-165.9: the write-ahead log's segments, before a marker).
+        // runs on, forgotten.
         let last = lost.committed().unwrap();
         let segments =
             dir.path().join("lost").join(format!("segments/{}", base32_id::Padded(cell.id)));

@@ -226,20 +226,22 @@ type CladefsdClient interface {
 	// Drop a live grant or disposable staging before quiescence. No head changes.
 	CancelCellPreCopy(ctx context.Context, in *CancelCellPreCopyRequest, opts ...grpc.CallOption) (*CancelCellPreCopyResponse, error)
 	PreCopyCellHandover(ctx context.Context, in *PreCopyCellHandoverRequest, opts ...grpc.CallOption) (*PreCopyCellHandoverResponse, error)
-	// With the guest paused, make its last commit local and skip the upload
-	// wait on release. Release and reopen even when cancelling the move.
+	// With the guest paused, name its last commit and its writer, for the move's plan.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
-	// an offer is good for one move, until the cell is next opened here or anything else writes its
-	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
+	// isn't written, unless the destination may be the backup peer that has what the bucket lacks of
+	// a WAL cell (HandoverCell.target_incarnation): that is uploaded first, as one host would have all
+	// of it otherwise. The cell stays in the source's memory as it is: a VM that comes back to it here
+	// ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
+	// none of a cell that is open (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
-	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// On the destination, pull the cell whole, then move it with one write of its head.
 	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
 	// it has, end the move with FinishCellHandover on the source.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// On the source, once the destination received the cell: removes the copy that the plan moved it
-	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+	// from, which is of no more use, and which the source removes by itself later otherwise. Succeeds
 	// once that copy is gone for good, and again when retried. However late, it removes no other copy
 	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
 	// host, so that success says only that the host asked has no copy that this plan left, not where
@@ -248,9 +250,7 @@ type CladefsdClient interface {
 	// Peer WAL backup had are in that copy alone, and go with it.
 	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
 	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
-	// cell itself, as the destination does; or if the host that got an ephemeral cell was
-	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
-	// as of a disk (EIO): ask again.
+	// cell itself, as the destination does. Any other failure, as of a disk (EIO): ask again.
 	FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error)
 	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
 	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
@@ -278,8 +278,9 @@ type CladefsdClient interface {
 	ResizeCell(ctx context.Context, in *ResizeCellRequest, opts ...grpc.CallOption) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
-	// changed, if this host has the cell by a later placement.
+	// so that a placement cut off takes no branch back from the one after it. A cell in the daemon's
+	// memory stays there as it is, with the commits its bucket lacks. ESTALE, and nothing changed, if
+	// this host has the cell by a later placement.
 	PlaceCell(ctx context.Context, in *PlaceCellRequest, opts ...grpc.CallOption) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -305,15 +306,15 @@ type CladefsdClient interface {
 	// Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
 	// as before a clean stop.
 	SyncCell(ctx context.Context, in *SyncCellRequest, opts ...grpc.CallOption) (*SyncCellResponse, error)
-	// What a cell is, and holds. Of a cell a VM process has open, as it has it, at no cost however
-	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
-	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
+	// What a cell is, and holds. Of a cell in the daemon's memory, as it is there, at no cost however
+	// many extents it holds; of another, as its directory and its branch's head say, which the daemon
+	// doesn't take: time, and memory till then, as its extents (TASK-454).
 	StatCell(ctx context.Context, in *StatCellRequest, opts ...grpc.CallOption) (*StatCellResponse, error)
 	// Reports the local disk governor's charge without opening the cell, recovering its
 	// log or contacting the bucket. A directory not yet counted is inventoried once.
 	GetCellDiskUsage(ctx context.Context, in *GetCellDiskUsageRequest, opts ...grpc.CallOption) (*GetCellDiskUsageResponse, error)
-	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
-	// work, with what StatCell says of each (TASK-50.5).
+	// Lists the cells in the daemon's memory: those VM processes write, those it works on itself, and
+	// those with commits left to upload, with what StatCell says of each (TASK-50.5).
 	ListCells(ctx context.Context, in *ListCellsRequest, opts ...grpc.CallOption) (*ListCellsResponse, error)
 	// What the daemon did since it started: counters, which only grow.
 	GetCounters(ctx context.Context, in *GetCountersRequest, opts ...grpc.CallOption) (*GetCountersResponse, error)
@@ -1168,20 +1169,22 @@ type CladefsdServer interface {
 	// Drop a live grant or disposable staging before quiescence. No head changes.
 	CancelCellPreCopy(context.Context, *CancelCellPreCopyRequest) (*CancelCellPreCopyResponse, error)
 	PreCopyCellHandover(context.Context, *PreCopyCellHandoverRequest) (*PreCopyCellHandoverResponse, error)
-	// With the guest paused, make its last commit local and skip the upload
-	// wait on release. Release and reopen even when cancelling the move.
+	// With the guest paused, name its last commit and its writer, for the move's plan.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
-	// an offer is good for one move, until the cell is next opened here or anything else writes its
-	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
+	// isn't written, unless the destination may be the backup peer that has what the bucket lacks of
+	// a WAL cell (HandoverCell.target_incarnation): that is uploaded first, as one host would have all
+	// of it otherwise. The cell stays in the source's memory as it is: a VM that comes back to it here
+	// ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
+	// none of a cell that is open (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
-	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// On the destination, pull the cell whole, then move it with one write of its head.
 	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
 	// it has, end the move with FinishCellHandover on the source.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// On the source, once the destination received the cell: removes the copy that the plan moved it
-	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+	// from, which is of no more use, and which the source removes by itself later otherwise. Succeeds
 	// once that copy is gone for good, and again when retried. However late, it removes no other copy
 	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
 	// host, so that success says only that the host asked has no copy that this plan left, not where
@@ -1190,9 +1193,7 @@ type CladefsdServer interface {
 	// Peer WAL backup had are in that copy alone, and go with it.
 	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
 	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
-	// cell itself, as the destination does; or if the host that got an ephemeral cell was
-	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
-	// as of a disk (EIO): ask again.
+	// cell itself, as the destination does. Any other failure, as of a disk (EIO): ask again.
 	FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error)
 	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
 	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
@@ -1220,8 +1221,9 @@ type CladefsdServer interface {
 	ResizeCell(context.Context, *ResizeCellRequest) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
-	// changed, if this host has the cell by a later placement.
+	// so that a placement cut off takes no branch back from the one after it. A cell in the daemon's
+	// memory stays there as it is, with the commits its bucket lacks. ESTALE, and nothing changed, if
+	// this host has the cell by a later placement.
 	PlaceCell(context.Context, *PlaceCellRequest) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -1247,15 +1249,15 @@ type CladefsdServer interface {
 	// Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
 	// as before a clean stop.
 	SyncCell(context.Context, *SyncCellRequest) (*SyncCellResponse, error)
-	// What a cell is, and holds. Of a cell a VM process has open, as it has it, at no cost however
-	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
-	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
+	// What a cell is, and holds. Of a cell in the daemon's memory, as it is there, at no cost however
+	// many extents it holds; of another, as its directory and its branch's head say, which the daemon
+	// doesn't take: time, and memory till then, as its extents (TASK-454).
 	StatCell(context.Context, *StatCellRequest) (*StatCellResponse, error)
 	// Reports the local disk governor's charge without opening the cell, recovering its
 	// log or contacting the bucket. A directory not yet counted is inventoried once.
 	GetCellDiskUsage(context.Context, *GetCellDiskUsageRequest) (*GetCellDiskUsageResponse, error)
-	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
-	// work, with what StatCell says of each (TASK-50.5).
+	// Lists the cells in the daemon's memory: those VM processes write, those it works on itself, and
+	// those with commits left to upload, with what StatCell says of each (TASK-50.5).
 	ListCells(context.Context, *ListCellsRequest) (*ListCellsResponse, error)
 	// What the daemon did since it started: counters, which only grow.
 	GetCounters(context.Context, *GetCountersRequest) (*GetCountersResponse, error)

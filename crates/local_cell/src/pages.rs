@@ -15,7 +15,7 @@
 //!   readers' own caches hold (the extent cache), so that nothing is held twice here either.
 //! - **Write-back** goes in the file's order, contiguous dirty pages one write of up to [`CHUNK`],
 //!   from memory aligned to blocks, as iomap's ioends coalesce. One write-back of a file at a time
-//!   (`I_SYNC`): a sync, the flusher and a writer writing back take turns, each waiting for the
+//!   (`I_SYNC`): the flusher and a writer writing back take turns, each waiting for the
 //!   last to end, which carries what it covers ([`Shared::writeback`]). A page written while its
 //!   write-back is in flight is dirty again, and written again after: writers never wait on
 //!   write-back (no stable pages). The flusher ([`PageCache`]'s thread) writes back first what a
@@ -32,13 +32,9 @@
 //!   are left out of what other files' writers wait on ([`PageCache::throttle_for`]), and the writers
 //!   held at the bound of it, or of any file of its disk, get its failure, never another disk's
 //!   (board 8553): so that what is stuck grows past the bound by a bound's worth a disk at most.
-//! - **A sync** ([`Cached::sync`]) writes back what was dirty as it began, waits for every write of
-//!   the file in flight, the flusher's too, then syncs the file: what it covers is a snapshot, so
-//!   that a writer going on never keeps it from ending (`PAGECACHE_TAG_TOWRITE`). cladefs: a
-//!   write-back that failed leaves its pages dirty, which the sync after it writes back again: the
-//!   sync fails only if that does (TASK-539.12). Linux's reports it once, errseq's, as it drops the
-//!   pages it failed to write; before TASK-539.12 this did too ([`Pages::failed`]), which failed a
-//!   cell's flush, and the cell, for a moment of a full disk long gone.
+//! - **A write-back that failed** leaves its pages dirty, which the next one writes again
+//!   (TASK-539.12), where Linux's drops them. Nothing syncs a file: a cell's state is in memory
+//!   alone, and what its files hold is read by nobody once the process is gone.
 //! - **Eviction** takes clean pages alone, of the files used least recently first
 //!   ([`PageCache::evict_to`]), never writing any: what is dirty is the flusher's to write.
 //! - **Files are ordered by their keys as they were once** ([`PageCache::files_by`]): when they
@@ -51,8 +47,8 @@
 //!   than wait for good.
 //! - **A file removed** keeps its pages while it is open, as an unlinked inode does, and drops
 //!   them with its last opening, the dirty ones unwritten (`truncate_inode_pages` at the last
-//!   `iput`): a segment's raw file, framed and gone, never reaches the disk but what its syncs
-//!   and the flusher took.
+//!   `iput`): a segment's raw file, framed and gone, never reaches the disk but what
+//!   write-backs took.
 //!
 //! Every directory a cell opens holds its data files in one ([`crate::CachedDir`]): the host's
 //! ([`crate::HostDir`]) in the process's ([`shared`]), and one in memory ([`crate::MemDir`]) in a
@@ -246,7 +242,7 @@ pub struct PageCache {
     /// cladefs: [`Usage::stalls`] and [`Usage::stalled_ns`].
     stalls: AtomicU64,
     stalled_ns: AtomicU64,
-    /// Each write's number, in order: what a sync covers, the writes before it.
+    /// Each write's number, in order: by which a write-back tells a page written since it began.
     writes: AtomicU64,
     /// Each use's number, which says which files were used least recently.
     uses: AtomicU64,
@@ -585,8 +581,8 @@ impl PageCache {
 
     /// Writes back every dirty page of every file, waiting for every write-back in flight: what
     /// a reader of the files behind the cells' backs needs first, as a test damaging one. A file
-    /// failing leaves the others written; the first failure is returned, and each file's next sync
-    /// writes it back again.
+    /// failing leaves the others written; the first failure is returned, and each file's next
+    /// write-back writes it again.
     pub fn write_back_all(&self) -> io::Result<()> {
         let mut failed = Ok(());
         for file in self.files().iter().filter_map(Weak::upgrade) {
@@ -702,8 +698,8 @@ impl PageCache {
     }
 
     /// Writes back, on the caller's thread, the files dirty the longest, a few chunks of each in
-    /// turn, until no more than `dirty` bytes are dirty: a file whose write-back fails, which its
-    /// next sync reports, is passed over, as the flusher passes it over (board 8553).
+    /// turn, until no more than `dirty` bytes are dirty: a file whose write-back fails is
+    /// passed over, as the flusher passes it over (board 8553).
     fn write_back_to(&self, dirty: u64) {
         for file in self.dirty_files_by_age() {
             if self.dirty.load(Ordering::Relaxed) <= dirty {
@@ -1075,10 +1071,8 @@ trait Paged: Send + Sync {
 struct Page {
     /// cladefs: a frame of its cache's (TASK-433.9).
     bytes: Frame,
-    /// The number of the oldest write it holds that no write-back took yet, if it is dirty: what
-    /// a sync goes by, so that a page written before a sync and again after it began is written
-    /// back for it, as it is now.
-    dirty: Option<u64>,
+    /// Whether it holds a write that no write-back took yet.
+    dirty: bool,
     /// The number of the last write to it.
     last: u64,
     /// Whether a write-back of it is in flight.
@@ -1091,7 +1085,7 @@ thread_local! { static WRITE_BACK_VISITS: std::cell::Cell<usize> = const { std::
 /// A file's pages, and what the cache knows of the file.
 struct Pages {
     dirty_pages: u64,
-    /// Conservative lower bound on the smallest page index with `dirty.is_some()` (`u64::MAX` when
+    /// Conservative lower bound on the smallest page index that is dirty (`u64::MAX` when
     /// `dirty_pages == 0`, board 15436).
     first_dirty: u64,
     pages: BTreeMap<u64, Page>,
@@ -1100,8 +1094,6 @@ struct Pages {
     /// When the oldest of its dirty pages was dirtied, and the cache's logical write sequence at
     /// that moment (for deterministic ordering in `dirty_files_by_age`; board 14753).
     dirtied: Option<(Instant, u64)>,
-    /// A write-back that failed, which the next sync reports, once.
-    failed: Option<io::Error>,
     /// Whether its write-back is failing: the last failure, until a write-back succeeds. Its
     /// dirty pages are then counted stuck too ([`PageCache::stuck`]).
     failing: Option<io::Error>,
@@ -1236,7 +1228,6 @@ impl<F: File> Cached<F> {
                 pages: BTreeMap::new(),
                 size,
                 dirtied: None,
-                failed: None,
                 failing: None,
             }),
             backing: RwLock::new(()),
@@ -1267,7 +1258,7 @@ impl<F: File> Cached<F> {
     /// Writes back every dirty page: before the file is given to the host
     /// ([`crate::CachedDir`]'s `give`), which reads it around the cache.
     pub(crate) fn write_back_whole(&self) -> io::Result<()> {
-        self.shared.flush(0..u64::MAX, None)
+        self.shared.flush(0..u64::MAX)
     }
 
     /// Drops every page, the dirty ones unwritten: the file is the host's now
@@ -1436,7 +1427,7 @@ impl<F: File> Shared<F> {
         for index in doomed {
             let page = pages.pages.remove(&index).unwrap();
             self.cache.held.fetch_sub(PAGE, Ordering::Relaxed);
-            if page.dirty.is_some() {
+            if page.dirty {
                 pages.dirty_pages -= 1;
                 dropped_dirty += 1;
             }
@@ -1456,9 +1447,8 @@ impl<F: File> Shared<F> {
         self.cache.drained();
     }
 
-    /// Returns whether any page in `range` is dirty (and covered by `through`) or currently being
-    /// written back, without taking the exclusive [`Shared::writeback`] lock (board 15436).
-    fn has_pending_in_range(&self, range: &Range<u64>, through: Option<u64>) -> bool {
+    /// Returns whether any page in `range` is dirty or currently being written back, without taking the exclusive [`Shared::writeback`] lock (board 15436).
+    fn has_pending_in_range(&self, range: &Range<u64>) -> bool {
         let pages = self.read_pages();
         if pages.dirty_pages == 0 {
             return false;
@@ -1468,17 +1458,14 @@ impl<F: File> Shared<F> {
         if first >= last {
             return false;
         }
-        pages.pages.range(first..last).any(|(_, page)| {
-            page.writing || page.dirty.is_some_and(|dirty| through.is_none_or(|t| dirty <= t))
-        })
+        pages.pages.range(first..last).any(|(_, page)| page.writing || page.dirty)
     }
 
-    /// Writes back the dirty pages in `range`, those dirtied by writes numbered `through` or
-    /// before if given; or, if `most` is given, up to `most` bytes of them. It waits for the
-    /// write-back in flight first, if any. Pages are written in the file's order, contiguous dirty
-    /// ones at once, up to [`CHUNK`] a write.
-    fn flush(&self, range: Range<u64>, through: Option<u64>) -> io::Result<()> {
-        let flushed = self.write_runs(range, through, None);
+    /// Writes back the dirty pages in `range`, waiting for the write-back in flight first, if any.
+    /// Pages are written in the file's order, contiguous dirty ones at once, up to [`CHUNK`] a
+    /// write.
+    fn flush(&self, range: Range<u64>) -> io::Result<()> {
+        let flushed = self.write_runs(range, None);
         // Clean pages just written back stay capped at `most` (board 6001).
         let most = self.cache.most();
         if self.cache.bytes() > most {
@@ -1487,29 +1474,22 @@ impl<F: File> Shared<F> {
         flushed
     }
 
-    fn write_runs(
-        &self,
-        range: Range<u64>,
-        through: Option<u64>,
-        most: Option<u64>,
-    ) -> io::Result<()> {
-        if !self.has_pending_in_range(&range, through) {
+    /// As [`Shared::flush`] writes back, up to `most` bytes of them if given.
+    fn write_runs(&self, range: Range<u64>, most: Option<u64>) -> io::Result<()> {
+        if !self.has_pending_in_range(&range) {
             return Ok(());
         }
         let exclusive = self.writeback();
-        self.write_locked_runs(range, through, most, &exclusive)
+        self.write_locked_runs(range, most, &exclusive)
     }
 
     fn write_locked_runs(
         &self,
         range: Range<u64>,
-        through: Option<u64>,
         mut most: Option<u64>,
         _exclusive: &RwLockWriteGuard<'_, ()>,
     ) -> io::Result<()> {
         let (mut first, last) = (range.start / PAGE, range.end.div_ceil(PAGE));
-        let covers =
-            |page: &Page| page.dirty.is_some_and(|dirty| through.is_none_or(|t| dirty <= t));
         let mut pages = self.lock();
         loop {
             if most.is_some_and(|most| most == 0) || pages.dirty_pages == 0 {
@@ -1519,15 +1499,15 @@ impl<F: File> Shared<F> {
             if scan_start >= last {
                 break;
             }
-            let at_floor = through.is_none() && first <= pages.first_dirty;
-            // The first run of pages it covers not in flight, contiguous, up to a chunk.
+            let at_floor = first <= pages.first_dirty;
+            // The first run of dirty pages not in flight, contiguous, up to a chunk.
             let mut run: Vec<u64> = Vec::new();
             for (&index, page) in pages.pages.range(scan_start..last) {
                 #[cfg(test)]
                 WRITE_BACK_VISITS.set(WRITE_BACK_VISITS.get() + 1);
                 let fits = run.last().is_none_or(|&before| index == before + 1)
                     && (run.len() as u64) * PAGE < CHUNK;
-                match (covers(page), run.is_empty()) {
+                match (page.dirty, run.is_empty()) {
                     (true, true) => run.push(index),
                     (true, false) if fits => run.push(index),
                     (_, true) => {}
@@ -1580,13 +1560,11 @@ impl<F: File> Shared<F> {
                     }
                     let last = written[wi].1;
                     wi += 1;
+                    // One written again while it was written back stays dirty: what it holds since
+                    // is the next write-back's.
                     if page.last == last {
-                        page.dirty = None;
+                        page.dirty = false;
                         cleaned += 1;
-                    } else {
-                        // Written again while it was written back: what it holds since is the next
-                        // write-back's.
-                        page.dirty = Some(last + 1);
                     }
                 }
                 pages.dirty_pages -= cleaned;
@@ -1604,11 +1582,7 @@ impl<F: File> Shared<F> {
             }
             self.note_failing(&mut pages, wrote.as_ref().err());
             self.cache.drained();
-            if let Err(err) = wrote {
-                let kept = copied(&err);
-                pages.failed.get_or_insert(kept);
-                return Err(err);
-            }
+            wrote?;
             if let Some(most) = &mut most {
                 *most = most.saturating_sub(len);
             }
@@ -1629,7 +1603,7 @@ fn copied(err: &io::Error) -> io::Error {
 
 /// A write-back in flight, of a run of a file's pages, by their indexes with the numbers of their
 /// last writes: ended ([`InFlight::end`]) as its write returns, or, if a panic unwinds it, by its
-/// drop, its pages left dirty, and in flight no more, and the failure kept for the next sync.
+/// drop, its pages left dirty, and in flight no more.
 struct InFlight<'a, 'r, F: File> {
     shared: &'a Shared<F>,
     run: &'r [(u64, u64)],
@@ -1659,12 +1633,9 @@ impl<'a, F: File> InFlight<'a, '_, F> {
 
 impl<F: File> Drop for InFlight<'_, '_, F> {
     fn drop(&mut self) {
-        if self.ended {
-            return;
+        if !self.ended {
+            drop(self.unmark());
         }
-        let mut pages = self.unmark();
-        let interrupted = io::Error::new(io::ErrorKind::Interrupted, "a write-back panicked");
-        pages.failed.get_or_insert(interrupted);
     }
 }
 
@@ -1682,7 +1653,7 @@ impl<F: File> Shared<F> {
             && !std::thread::panicking()
             && !self.incarnation.is_gone()
             && self.dirtied().is_some()
-            && let Err(err) = crate::upload::blocking(|| self.flush(0..u64::MAX, None))
+            && let Err(err) = crate::upload::blocking(|| self.flush(0..u64::MAX))
         {
             log::warn!("extent store: writing back a file closed: {err}");
         }
@@ -1694,7 +1665,7 @@ impl<F: File> Shared<F> {
 impl<F: File> Drop for Shared<F> {
     fn drop(&mut self) {
         let pages = self.pages.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dirty = pages.pages.values().filter(|page| page.dirty.is_some()).count() as u64;
+        let dirty = pages.pages.values().filter(|page| page.dirty).count() as u64;
         let failing = pages.failing.is_some();
         let removed = std::mem::take(&mut pages.pages);
         self.cache.held.fetch_sub(removed.len() as u64 * PAGE, Ordering::Relaxed);
@@ -1743,7 +1714,7 @@ impl<F: File> Paged for Shared<F> {
     }
 
     fn write_back(&self, most: u64) -> io::Result<()> {
-        let wrote = self.write_runs(0..u64::MAX, None, Some(most));
+        let wrote = self.write_runs(0..u64::MAX, Some(most));
         let limit = self.cache.most();
         if self.cache.bytes() > limit {
             self.cache.evict_to(limit);
@@ -1752,11 +1723,11 @@ impl<F: File> Paged for Shared<F> {
     }
 
     fn write_range(&self, range: Range<u64>) -> io::Result<()> {
-        self.flush(range, None)
+        self.flush(range)
     }
 
     fn write_back_all(&self) -> io::Result<()> {
-        self.flush(0..u64::MAX, None)
+        self.flush(0..u64::MAX)
     }
 
     fn evict_clean(&self) {
@@ -1773,7 +1744,7 @@ impl<F: File> Paged for Shared<F> {
         let clean: Vec<u64> = pages
             .pages
             .iter()
-            .filter_map(|(&index, page)| (page.dirty.is_none() && !page.writing).then_some(index))
+            .filter_map(|(&index, page)| (!page.dirty && !page.writing).then_some(index))
             .collect();
         if clean.is_empty() {
             return;
@@ -1918,12 +1889,12 @@ impl<F: File> File for Cached<F> {
                     }
                     std::collections::btree_map::Entry::Vacant(vacant) => {
                         staged.bytes -= PAGE;
-                        vacant.insert(Page { bytes: frame, dirty: None, last: 0, writing: false })
+                        vacant.insert(Page { bytes: frame, dirty: false, last: 0, writing: false })
                     }
                 };
-                if page.dirty.is_none() {
+                if !page.dirty {
                     dirtied += 1;
-                    page.dirty = Some(number);
+                    page.dirty = true;
                 }
                 page.last = number;
             }
@@ -2014,12 +1985,12 @@ impl<F: File> File for Cached<F> {
                         bytes
                     };
                     added += 1;
-                    vacant.insert(Page { bytes, dirty: None, last: 0, writing: false })
+                    vacant.insert(Page { bytes, dirty: false, last: 0, writing: false })
                 }
             };
-            if page.dirty.is_none() {
+            if !page.dirty {
                 dirtied += 1;
-                page.dirty = Some(number);
+                page.dirty = true;
             }
             page.last = number;
             at += take as u64;
@@ -2050,7 +2021,7 @@ impl<F: File> File for Cached<F> {
     /// The pages in the range written back, and the file told to write them back too, as one
     /// with a cache of its own does.
     fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.shared.flush(offset..offset + len, None)?;
+        self.shared.flush(offset..offset + len)?;
         self.shared.file.write_back(offset, len)
     }
 
@@ -2060,8 +2031,7 @@ impl<F: File> File for Cached<F> {
     /// it written, or in flight, rather than write it all itself then (TASK-433.8). Until then
     /// this woke the flusher alone, which wrote nothing under [`Options::background`]: the writer
     /// then wrote back every range it waited for, a MiB at a time, cell-bench `burst`'s writes
-    /// 2.3x slower and its commit 5x on the test host against the host's page cache. A failure is
-    /// the file's next sync's. With no flusher, nothing: its writers write back as they go.
+    /// 2.3x slower and its commit 5x on the test host against the host's page cache. With no flusher, nothing: its writers write back as they go.
     fn write_behind(&self, offset: u64, len: u64) -> io::Result<()> {
         if let Some(flusher) = &self.shared.flusher {
             let paged: Arc<dyn Paged> = self.shared.clone();
@@ -2076,16 +2046,6 @@ impl<F: File> File for Cached<F> {
         Ok(size.max(self.shared.file.size()?))
     }
 
-    fn sync(&self) -> io::Result<()> {
-        let shared = &*self.shared;
-        // What was written before it, a snapshot: writes after it are the next sync's.
-        let through = shared.cache.writes.load(Ordering::Relaxed);
-        shared.flush(0..u64::MAX, Some(through))?;
-        // Written back whole since: what failed before is on the file now.
-        shared.lock().failed = None;
-        shared.file.sync()
-    }
-
     /// cladefs: its pages in the range written back first, then let go, clean, so that none hides
     /// the hole (TASK-698.2).
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
@@ -2094,11 +2054,11 @@ impl<F: File> File for Cached<F> {
         let blocks = offset / PAGE..range.end.div_ceil(PAGE);
         let exclusive = shared.writeback();
         loop {
-            shared.write_locked_runs(range.clone(), None, None, &exclusive)?;
+            shared.write_locked_runs(range.clone(), None, &exclusive)?;
             let mut pages = shared.lock();
             // If a write landed during write-back, write it back before giving the blocks back.
             // Keep the pages locked across the punch so a partial write sees the hole's zeros.
-            if pages.pages.range(blocks.clone()).any(|(_, page)| page.dirty.is_some()) {
+            if pages.pages.range(blocks.clone()).any(|(_, page)| page.dirty) {
                 continue;
             }
             shared.file.punch(offset, len)?;
@@ -2118,7 +2078,7 @@ impl<F: File> File for Cached<F> {
 
     /// cladefs: its pages written back first, which the file takes once they are.
     fn allocated(&self) -> io::Result<u64> {
-        self.shared.flush(0..u64::MAX, None)?;
+        self.shared.flush(0..u64::MAX)?;
         self.shared.file.allocated()
     }
 }
@@ -2169,10 +2129,6 @@ mod tests {
                 fn size(&self) -> io::Result<u64> {
                     self.file.size()
                 }
-
-                fn sync(&self) -> io::Result<()> {
-                    self.file.sync()
-                }
             }
 
             for partial in [false, true] {
@@ -2204,7 +2160,7 @@ mod tests {
                         resume.send(()).unwrap();
                         reader.join().unwrap();
 
-                        file.sync().unwrap();
+                        file.write_back_whole().unwrap();
                         let mut expected = [2; PAGE as usize];
                         if partial {
                             expected[100..110].fill(3);
@@ -2219,28 +2175,10 @@ mod tests {
         }
     }
 
-    /// Pages dirtied go unwritten past a crash before a sync, as the host's page cache's did; a
-    /// crash after the sync keeps them.
+    /// Writes from many threads, written back as they go, each read back as written, the file
+    /// holding all of it once written back: writers going on while write-backs are in flight.
     #[test]
-    fn writes_unsynced_are_lost_in_a_crash() {
-        let dir = MemDisk::new();
-        let cache = cache(Options { expire: Duration::from_secs(3600), ..Options::default() });
-        let file = Cached::new(dir.create("f", true).unwrap(), &cache).unwrap();
-        dir.sync_dir("").unwrap();
-        file.write_at(&pattern(5, PAGE as usize), 0).unwrap();
-        file.sync().unwrap();
-        file.write_at(&pattern(6, PAGE as usize), PAGE).unwrap();
-        let crashed = dir.crash(1);
-        let mut read = vec![0; 2 * PAGE as usize];
-        crashed.open("f", true).unwrap().read_at(&mut read, 0).unwrap();
-        assert_eq!(&read[..PAGE as usize], &pattern(5, PAGE as usize)[..]);
-        assert_eq!(&read[PAGE as usize..], &vec![0; PAGE as usize][..]);
-    }
-
-    /// Writes from many threads, synced as they go, each read back as written, the file holding
-    /// all of it once synced: writers going on while write-backs are in flight.
-    #[test]
-    fn concurrent_writes_and_syncs_keep_every_write() {
+    fn concurrent_writes_and_write_backs_keep_every_write() {
         let dir = MemDisk::new();
         let cache = cache(Options { background: 4 * PAGE, hard: 16 * PAGE, ..Options::default() });
         let file = Cached::new(dir.create("f", true).unwrap(), &cache).unwrap();
@@ -2253,13 +2191,13 @@ mod tests {
                         let data = pattern((thread * 7 + round) as u8, PAGE as usize);
                         file.write_at(&data, at).unwrap();
                         if round % 10 == 0 {
-                            file.sync().unwrap();
+                            file.write_back_whole().unwrap();
                         }
                     }
                 });
             }
         });
-        file.sync().unwrap();
+        file.write_back_whole().unwrap();
         for thread in 0..4u64 {
             for round in 0..50u64 {
                 let at = (thread * 50 + round) * PAGE;

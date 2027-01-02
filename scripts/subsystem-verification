@@ -78,8 +78,6 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   lib.rs
 
 crate cladefs_core production
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_framing_that_fails_at_the_close_loses_nothing
-  open_cell/last_commits.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   bucket.rs bucket/lifecycle.rs bucket/peer_wal.rs bucket/peers.rs bucket/write_budgets.rs
   cache.rs
@@ -89,7 +87,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   extent_requests/backend.rs extent_requests/buffers.rs extent_requests/guest.rs
   extent_requests/interpret.rs extent_requests/mod.rs extent_requests/protocol.rs faults.rs
   halt.rs heap.rs hearing.rs host.rs host_cell.rs hydrate.rs lib.rs memory.rs open_cell.rs
-  open_cell/forks.rs open_cell/versions.rs open_cell/window.rs
+  open_cell/commits.rs open_cell/forks.rs open_cell/live.rs open_cell/offering.rs open_cell/versions.rs
+  open_cell/window.rs
   open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
   shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
@@ -136,8 +135,8 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 crate cladefs_model harness
 e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs structured_replay_keeps_the_complete_workload
   config.rs corpus.rs lib.rs ops.rs seed_gen.rs tape.rs
-e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs an_old_log_can_return_until_a_later_owner_uploads_a_change
-  logs.rs model.rs
+e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs an_earlier_owner_brings_back_nothing_once_a_later_one_synced
+  model.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs sim_corpus_reaches_all_modes_and_buggify_sites
   coverage_guards.rs observer.rs
 
@@ -184,23 +183,25 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend/handler/verify.rs memory_backend/handler/vq_decode.rs
   memory_backend/handler/vq_worker.rs memory_backend/pagemap.rs memory_backend/peer.rs
   memory_backend/uffd.rs memory_backend/window.rs peer_cred.rs server.rs server/stream.rs
-  server/block_image.rs server/connection.rs server/flush.rs server/listen.rs server/open.rs
+  server/block_image.rs server/connection.rs server/listen.rs server/open.rs
   server/stream/disk_linux.rs server/stream/disk_macos.rs server/tenant.rs server/transfer.rs
   server/vm_process.rs in_flight.rs refused.rs wire.rs wire/memory.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_host_drains_once_its_vms_have_moved
-  migration/handover.rs migration/handover/pre_copy.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs a_booting_daemon_sweeps_what_hand_overs_left
+  migration/handover.rs migration/handover/described.rs migration/handover/pre_copy.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs staged_cells_wait_for_their_offer_and_no_longer
   copies.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_boot_takes_no_cell_back
-  unattended.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_disk_back_within_a_drain_holds_it_up_no_longer
+  cells/live.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/host_lease.rs online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_close
   host_lease.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/tests.rs a_plan_decodes_to_what_it_says_or_is_refused
   migration/handover/tests.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/index.rs indexes_come_as_they_were_sent
+  migration/handover/index.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
   memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
@@ -228,7 +229,8 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/cgroup.rs the_comm
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/swap.rs only_zram_passes_for_zram
   governor/swap.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
-  boot.rs control/cells.rs control/disks_stats.rs control/exports.rs control/migration.rs
+  boot.rs boot_dir.rs control/cells.rs control/disks_stats.rs control/exports.rs
+  control/migration.rs
   control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
   daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs gates.rs governor.rs grants.rs grpc.rs guest.rs held.rs
@@ -343,21 +345,23 @@ hostile //crates/libmachine_firecracker:libmachine_firecracker_test libmachine_f
   backend.rs hvf.rs main.rs
 
 crate local_cell production
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_cell_that_lost_commits_is_not_moved
   by_dir.rs lost.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_guest_needs_no_lost_backup_peer
-  whole.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_move_waits_for_no_upload
+  cell/index.rs upload/offering.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  cached.rs cell.rs cell/commit.rs cell/ephemeral.rs cell/flush.rs cell/framer.rs
-  cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs
-  framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
-  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs
+  cached.rs cell.rs cell/commit.rs cell/capture.rs cell/ephemeral.rs cell/framer.rs
+  cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs cell_dirs.rs cell_dirs/shuttle_tests.rs
+  dir.rs extents.rs footprint.rs
+  framed.rs frames.rs framing.rs held.rs host.rs kept.rs layout.rs lib.rs
+  mem.rs metered.rs pages.rs pool.rs queue.rs
   raw.rs relocations.rs seals.rs segments.rs shared.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs unuploaded.rs upload.rs upload/ages.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
-  uploads.rs wal.rs written.rs
+  uploads.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer
-  peer_wal/mod.rs peer_wal/outbox.rs peer_wal/recovery.rs peer_wal/replicator.rs
+  cell/takeover.rs peer_wal/mod.rs peer_wal/outbox.rs peer_wal/record.rs peer_wal/recovery.rs
+  peer_wal/replicator.rs upload/encrypted/on_a_peer.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs

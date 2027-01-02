@@ -27,7 +27,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 /// Worker threads for the daemon's consolidated async runtime (`cladefsd`), replacing the separate
 /// `IO` (2), `control` (2), `peers` (2), and `memory governor` (1) runtimes.
@@ -143,10 +143,12 @@ pub struct Daemon {
     pub(super) peers_work: drain::Work,
     /// Active peer gRPC transport server awaiting HTTP/2 response flush during drain (review 463 #2954).
     pub(super) peer_transport: drain::Work,
-    /// Detached cell teardown/discard/sync tasks handed off when an RPC caller disconnects or a
-    /// kept cell is evicted, awaited during drain before reporting shutdown complete (board 14867,
-    /// hotbed review 264 #1447).
+    /// Detached cell teardown/discard/sync tasks handed off when an RPC caller disconnects, awaited
+    /// during drain before reporting shutdown complete (board 14867, hotbed review 264 #1447).
     pub(super) cleanup_work: drain::Work,
+    /// Cells in memory that go once they are uploaded and nobody has them (`cells::live`), which a
+    /// drain waits for once nobody does.
+    pub(super) closing_work: drain::Work,
     /// cladefs: cells open in the daemon's process (`embedded`), counted for drain as connections
     /// are: a drain waits for their holders to let them go, and refuses more (board 13909).
     pub(super) embedded_work: drain::Work,
@@ -188,8 +190,6 @@ pub struct Daemon {
     pub(super) default_tenant_memory: OnceLock<Arc<server::Memory>>,
     /// The resolved directories of its `[[disks]]`, if it has any.
     pub(super) roots: OnceLock<Result<Option<Arc<[PathBuf]>>, String>>,
-    /// Concurrency semaphore for background cell flushes (`server::FLUSHES`).
-    pub(super) flush_turns: Semaphore,
     /// Connected VM processes tracked for quarantine and watchdog.
     pub(super) vm_peers: Mutex<Vec<Arc<server::Peer>>>,
     /// Per-thread active quarantine waiters for [`server::Parking::counting`] (board 11703).
@@ -245,10 +245,6 @@ pub struct Daemon {
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
-    /// cladefs: how far its boot is, which a drain waits for if its disks have cells.
-    pub(crate) boot: crate::boot::Boot,
-    /// cladefs: its task uploading the cells nobody has open.
-    pub(crate) unattended: crate::unattended::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
@@ -304,6 +300,7 @@ const _: () = {
             peers_work,
             peer_transport,
             cleanup_work,
+            closing_work,
             embedded_work,
             #[cfg(not(madsim))]
             runtime,
@@ -322,7 +319,6 @@ const _: () = {
             connected,
             default_tenant_memory,
             roots,
-            flush_turns,
             vm_peers,
             parking,
             watching_vm_peers,
@@ -347,8 +343,6 @@ const _: () = {
             peer_address,
             migration_idle,
             migrations,
-            boot,
-            unattended,
             exports,
             #[cfg(not(madsim))]
             fuse,
@@ -378,6 +372,7 @@ const _: () = {
         assert_send_sync(peers_work);
         assert_send_sync(peer_transport);
         assert_send_sync(cleanup_work);
+        assert_send_sync(closing_work);
         assert_send_sync(embedded_work);
         #[cfg(not(madsim))]
         assert_send_sync(runtime);
@@ -396,7 +391,6 @@ const _: () = {
         assert_send_sync(connected);
         assert_send_sync(default_tenant_memory);
         assert_send_sync(roots);
-        assert_send_sync(flush_turns);
         assert_send_sync(vm_peers);
         assert_send_sync(parking);
         assert_send_sync(watching_vm_peers);
@@ -421,8 +415,6 @@ const _: () = {
         assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
-        assert_send_sync(boot);
-        assert_send_sync(unattended);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
         assert_send_sync(fuse);
@@ -464,6 +456,7 @@ impl Daemon {
             peers_work: drain::Work::new(),
             peer_transport: drain::Work::new(),
             cleanup_work: drain::Work::new(),
+            closing_work: drain::Work::new(),
             embedded_work: drain::Work::new(),
             #[cfg(not(madsim))]
             runtime: OnceLock::new(),
@@ -482,7 +475,6 @@ impl Daemon {
             connected: Mutex::new(0),
             default_tenant_memory: OnceLock::new(),
             roots: OnceLock::new(),
-            flush_turns: Semaphore::new(server::FLUSHES),
             vm_peers: Mutex::new(Vec::new()),
             parking: Mutex::new(Vec::new()),
             watching_vm_peers: Once::new(),
@@ -507,8 +499,6 @@ impl Daemon {
             peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
-            boot: crate::boot::Boot::new(),
-            unattended: crate::unattended::State::new(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
             fuse: crate::fuse::State::default(),
@@ -765,7 +755,7 @@ impl Daemon {
     /// Returns the daemon-owned host directory for `cell` in this daemon's [`super::disks::DiskPool`],
     /// if configured and known (for white-box tests inspecting encryption at rest or footprint).
     pub fn cell_path(&self, cell: cladefs_core::CellId) -> Option<PathBuf> {
-        let found = self.disk_pool.get()?.find_sync(cell);
+        let found = self.disk_pool.get()?.find_unasked(cell);
         found.unwrap_or_else(|errno| panic!("finding cell {cell}'s directory: {errno}"))
     }
 
@@ -828,12 +818,6 @@ impl Daemon {
         config: cladefs_config::Config,
     ) -> anyhow::Result<()> {
         crate::boot::boot_embedded(self, config).await
-    }
-
-    /// cladefs: says that this daemon is about to boot from `config`, before a signal may have it
-    /// drain: a drain that comes before the boot began waits for it as for one under way.
-    pub fn about_to_boot(&self, config: &cladefs_config::Config) {
-        self.boot.told(config);
     }
 
     /// As [`Daemon::boot_embedded`], additionally applying per-daemon `(NAME, VALUE)` overrides
@@ -1174,6 +1158,21 @@ impl Daemon {
         version: u64,
     ) -> Result<Arc<cladefs_core::read_only::VersionReader>, cladefs_core::Errno> {
         crate::cells::pin_version(self, (cell, version)).await.map_err(|err| err.errno)
+    }
+
+    /// The directories on its disks that hand-overs brought, which aren't known to be their cells yet:
+    /// each with its cell, and, once it is whole, the writes of the cell's head that its offer was made
+    /// after.
+    #[cfg(madsim)]
+    pub fn staged(&self) -> Vec<(cladefs_core::CellId, PathBuf, Option<u64>)> {
+        self.disk_pool().map_or_else(Vec::new, |pool| pool.staged())
+    }
+
+    /// Its cell directories, each with how far it is.
+    #[cfg(madsim)]
+    pub fn cell_dirs(&self) -> Vec<(PathBuf, local_cell::Stage)> {
+        let dirs = self.host.local().cell_dirs_in(std::path::Path::new("/"));
+        dirs.into_iter().map(|(path, dir)| (path, dir.stage)).collect()
     }
 
     /// Injects `bucket` as this daemon's bucket before any cell opens (tests and `madsim`).

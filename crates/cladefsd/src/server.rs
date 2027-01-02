@@ -28,7 +28,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 
 mod block_image;
 mod connection;
-mod flush;
 mod listen;
 mod open;
 mod tenant;
@@ -36,7 +35,6 @@ mod transfer;
 mod vm_process;
 
 pub(crate) use connection::*;
-pub(crate) use flush::*;
 pub(crate) use listen::*;
 #[cfg(not(madsim))]
 pub use listen::{serve, serve_tenant};
@@ -69,10 +67,6 @@ pub(crate) mod stream;
 /// KVM's asynchronous page faults' workers, 64 a vCPU queued at most; resolving 64 at once, each a
 /// part from object storage in 30 to 100 ms, pages in hundreds of MiB a second for it.
 pub(super) const PAGE_INS: usize = 64;
-
-/// Target interval between the starts of background flushes. The Local lag
-/// measured for doc-12 includes the time it takes to sync each batch.
-pub(crate) const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl Tenant {
     /// A new tenant on `daemon`, granted, of the ID `id` in the bucket (TASK-364), whose cells are
@@ -138,7 +132,7 @@ use scope::{AuthorizedCell, TenantScope};
 // The fields needed by opening are visible to the server, but only these
 // grant checks can issue a capability.
 mod scope {
-    use super::{Connection, Errno, Path, cells};
+    use super::{Arc, Connection, Errno, Path, cells};
 
     /// A name checked against this socket's grant, including its access mode.
     pub(super) struct AuthorizedCell {
@@ -152,7 +146,7 @@ mod scope {
         pub(super) path: &'a Path,
         pub(super) named_cell: Option<cladefs_core::CellId>,
         pub(super) read_only: bool,
-        pub(super) hold: &'a cells::Hold,
+        pub(super) hold: &'a Arc<cells::Hold>,
         _checked: (),
     }
 
@@ -180,7 +174,7 @@ mod scope {
         pub(super) fn scope<'a>(
             &self,
             path: &'a Path,
-            hold: &'a cells::Hold,
+            hold: &'a Arc<cells::Hold>,
             named_cell: Option<cladefs_core::CellId>,
             read_only: bool,
         ) -> Result<TenantScope<'a>, Errno> {
@@ -227,6 +221,10 @@ impl cells::CellWriter for Connection {
         Box::pin(Connection::resize(self, capacity))
     }
 
+    fn vm_process(&self) -> std::io::Result<Option<libc::pid_t>> {
+        self.peer.process.as_ref().map_or(Ok(None), VmProcess::pid)
+    }
+
     fn connection(self: Arc<Self>) -> Option<Arc<Connection>> {
         Some(self)
     }
@@ -264,9 +262,6 @@ pub(super) fn key_in_dir(key: &Path, dir: &Path) -> bool {
 
 /// How long a shrink waits for the guest's answer.
 const SHRINK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// What works behind a connection's cell, a task, and what stops it, dropped.
-type Behind = (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>);
 
 /// Outcome of asking the VM process for dirty DAX disk pages (`DISK_DIRTY_ACK`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,9 +306,6 @@ pub(super) struct Connection {
     /// holding one aborts the daemon (`local_cell::shared`, TASK-149.24).
     phase: SharedLock<Mutex<Phase>>,
     window: SharedLock<Mutex<Option<DaxWindow>>>,
-    /// What works behind the cell, a task, and what stops it, dropped: making a writer's commits
-    /// durable behind them.
-    behind: SharedLock<Mutex<Option<Behind>>>,
     /// The shrink the guest was asked to take, and where its answer goes ([`RESIZED`]).
     shrinking: Shrinking,
     /// cladefs: guest stream `PRIVATE` requests waiting for the VM process's [`PRIVATE_ACK`]
@@ -456,6 +448,26 @@ impl Connection {
         self.open_cell.get()
     }
 
+    /// An ephemeral cell of its VM's, if it has any: its own, `open_cell`, or another that its VM
+    /// process has open, a disk's or its memory's, which the VMM, asking device by device, doesn't
+    /// know of.
+    fn ephemeral_cell_of_vm(
+        &self,
+        open_cell: &OpenCell,
+    ) -> Result<Option<cladefs_core::CellId>, Errno> {
+        if open_cell.is_ephemeral() {
+            return Ok(Some(open_cell.cell()));
+        }
+        let found = cells::CellWriter::vm_process(self).and_then(|pid| match pid {
+            Some(pid) => cells::ephemeral_cell_of(self.daemon(), pid),
+            None => Ok(None),
+        });
+        found.map_err(|err| {
+            log::warn!("cladefsd: finding the cells of cell {}'s VM: {err}", open_cell.cell());
+            Errno::EIO
+        })
+    }
+
     pub(super) fn has_block_image(&self) -> bool {
         matches!(
             *self.block_image.lock().unwrap_or_else(PoisonError::into_inner),
@@ -552,12 +564,9 @@ impl Connection {
         true
     }
 
-    /// Its hold of its cell, if it writes it.
-    fn hold(&self) -> Option<Arc<cells::Hold>> {
-        match &*self.phase.with(Mutex::lock) {
-            Phase::Writing(hold) => Some(hold.clone()),
-            Phase::Unopened | Phase::Opening | Phase::Reading => None,
-        }
+    /// Whether it writes its cell.
+    fn writes(&self) -> bool {
+        matches!(*self.phase.with(Mutex::lock), Phase::Writing { .. })
     }
 
     // A version's arena belongs to the reader. The connection's original
@@ -690,7 +699,7 @@ impl Connection {
                         if !open_cell.is_quiescent()? {
                             return Err(Errno::EBUSY);
                         }
-                        open_cell.flush_commits().await?;
+                        open_cell.committed()?;
                     }
                     if self.frozen.load(Ordering::Acquire) {
                         reply.flags |= MAPPINGS_FROZEN;
@@ -711,10 +720,9 @@ impl Connection {
                         return Err(Errno::EBUSY);
                     }
                     // Its VM, paused, is about to be snapshotted to go elsewhere, or to let its cells
-                    // go to: what it was answered for is local before it does, or it is told now,
-                    // while its memory is whole and it can go on here (board 19668).
+                    // go to: a cell that failed, with what its VM was answered for, says so now.
                     if !self.is_read_only() {
-                        open_cell.flush_commits().await?;
+                        open_cell.committed()?;
                     }
                 }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
@@ -747,12 +755,22 @@ impl Connection {
             }
             Request::Root => open_cell.root().map(|root| *payload = root),
             Request::Version { require_frozen } => {
+                // First, before anything of the VM is changed, or its guest's filesystem asked to
+                // be frozen: no snapshot can hold an ephemeral cell, which ends with its VM.
+                if let Some(ephemeral) = self.ephemeral_cell_of_vm(open_cell)? {
+                    log::warn!(
+                        "cladefsd: a snapshot of the VM of cell {} refused: its cell {ephemeral} \
+                         is ephemeral, which ends with the VM: it can be moved, not suspended",
+                        open_cell.cell()
+                    );
+                    return Err(Errno::ENOTSUP);
+                }
                 if *require_frozen && !self.frozen.load(Ordering::Acquire) {
                     return Err(Errno::EPERM);
                 }
                 // For an F_DISK device, flush any dirty disk pages and pending discards into the
                 // cell's `BlockDevice` (and seal any uncommitted dying frees left by
-                // `BlockDevice::flush`) before creating a consistent cell version/checkpoint.
+                // `BlockDevice::flush`) before creating a consistent cell version.
                 // Read-only disks never accept mutations, so skip flushing them.
                 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                 let _disk_guard = if self.is_disk() && !self.is_read_only() {
@@ -769,26 +787,10 @@ impl Connection {
                     image.drain().await?;
                     open_cell.commit_image_frees().await?;
                 }
-                // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
-                // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window
-                // holds private pages, whose bytes no extent holds (TASK-203). Each refusal says
-                // why here, as the VMM's error can't (TASK-92.14).
+                // A VM snapshot's: a version of its cell (doc-20), refused while the window holds
+                // private pages, whose bytes no extent holds (TASK-203). Each refusal says why
+                // here, as the VMM's error can't (TASK-92.14).
                 // Boxed, as a cell's opening is (`serve_message`, TASK-707).
-                let cell = open_cell.cell();
-                if open_cell.is_ephemeral() {
-                    let committed =
-                        Box::pin(open_cell.quiesce_ephemeral()).await.map_err(|err| {
-                            if err.errno() == Some(Errno::EBUSY) {
-                                log::warn!("cladefsd: an ephemeral snapshot refused: {err:#}");
-                            }
-                            cells::errno_of(format_args!("quiescing ephemeral cell"), err)
-                        })?;
-                    reply.set_body(
-                        &Forked { version: 0, tenant: cell.tenant, committed, ephemeral: true }
-                            .to_body(),
-                    );
-                    return Ok(());
-                }
                 let version = Box::pin(open_cell.make_version(None)).await.map_err(|err| {
                     if err.errno() == Some(Errno::EBUSY) {
                         log::warn!("cladefsd: a version refused: {err:#}");
@@ -796,10 +798,7 @@ impl Connection {
                     cells::errno_of(format_args!("making a version"), err)
                 })?;
                 self.versions_made.with(Mutex::lock).insert(version);
-                reply.set_body(
-                    &Forked { version, tenant: cell.tenant, committed: 0, ephemeral: false }
-                        .to_body(),
-                );
+                reply.set_body(&Forked { version, tenant: open_cell.cell().tenant }.to_body());
                 Ok(())
             }
             // cladefs: a version it made, which a VM snapshot failing past it names nowhere
@@ -839,7 +838,7 @@ impl Connection {
                     });
                     // cladefs: a writer's copies on write (backlog doc-13), in its VM process
                     // (doc-26).
-                    if !*copying || self.hold().is_none() {
+                    if !*copying || !self.writes() {
                         return Err(Errno::EINVAL);
                     }
                     open_cell.prepare_copying_dax_window(*size, stage).map_err(|err| {
@@ -1522,7 +1521,6 @@ mod malformed_ack_tests {
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
             window: SharedLock::new("connection window", Mutex::new(None)),
-            behind: SharedLock::new("connection behind", Mutex::new(None)),
             shrinking: Shrinking::new(),
             privates: Waiters::new("connection privates"),
             resized_acks: Waiters::new("connection resized_acks"),
@@ -1615,19 +1613,18 @@ mod malformed_ack_tests {
         recv_task.await.unwrap();
     }
 
-    /// Board 20292: if a connection's task panics during `finish_connection` (for example in
-    /// `flush_commits`), `daemon.connections_work` stays held by `Connection::alive` until the
-    /// teardown task finishes closing the cell, so `drain_daemon` waits for the close and reports
-    /// the cell's lost commits instead of returning `Ok(())` early.
+    /// Board 20292: `daemon.connections_work` stays held by `Connection::alive` until the teardown
+    /// task has closed the cell, so that `drain_daemon` waits for the close and reports the commits
+    /// it lost, instead of returning `Ok(())` early.
     #[tokio::test(flavor = "multi_thread")]
-    async fn drain_waits_for_cell_close_when_finish_connection_panics() {
+    async fn a_drain_waits_for_a_close_that_loses_commits() {
         let _scenario = fail::FailScenario::setup();
         crate::tests::host();
         let daemon = Daemon::new();
         let tenant = default_tenant_on(&daemon).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
-        let path = root.join("ephemeral-panic-drain");
+        let path = root.join("ephemeral-drain");
 
         let stream = connect_in_memory(Arc::clone(&tenant)).unwrap();
         let client_path = path.clone();
@@ -1644,9 +1641,9 @@ mod malformed_ack_tests {
         .await
         .unwrap();
 
-        fail::cfg("cell::flushing", "panic").unwrap();
+        fail::cfg("cell::indexing", "return").unwrap();
         let result = crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(30)).await;
-        fail::remove("cell::flushing");
+        fail::remove("cell::indexing");
         drop(client);
         let left = result.expect_err("drain must wait for cell close and report lost commits");
         assert!(

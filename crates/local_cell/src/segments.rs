@@ -5,28 +5,27 @@
 //! A cell's segments (see the crate's docs): those it tracks, each where it is in its life
 //! ([`Phase`]), with the bytes of extents' data it holds; the open segment's closing, its footer
 //! of what the commits since it opened changed, each footer following the one before; cladefs: a
-//! closed segment's data framed, with its footer, off the commit that closed it, its log of the
-//! commits in it going with its raw data (TASK-165.9).
+//! closed segment's data framed, with its footer, off the commit that closed it (TASK-165.9).
+//!
+//! Its files only hold the data that the cell's memory points to: nothing is synced, and nothing
+//! reads them but the cell that wrote them.
 
 use crate::cell::{Options, Usage};
 use crate::dir::{Dir, File};
-use crate::durability::Syncs;
 use crate::extents::Extents;
 use crate::framed::{Files, Framed, Source, read_parts};
 use crate::framing::{self, Look, Looked, Seen};
 use crate::held::Hold;
 use crate::layout::{
-    Change, Data, EXTENTS, LOGS, OPEN_SEGMENTS, Piece, SEGMENTS, SPARE, SegmentId, cell_dir,
-    extent_path, framing_path, held_frees, log_path, open_segment_path, parse_number, segment_path,
-    spare_path,
+    Change, Data, Piece, SegmentId, framing_path, held_frees, open_segment_path, segment_path,
 };
+use crate::peer_wal::record::new_salt;
 use crate::raw::{RawEncryption, RawFile};
-use crate::timings::{self, Timing, durable, framing as framing_phase};
-use crate::wal::{LogHeader, log_header_as, new_salt};
+use crate::timings::{self, Timing, framing as framing_phase};
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use bucket_cell::keys::Ring;
 use extent_device::ExtentId;
-use extent_frame::segment::{Chain, Contents, Continued, Footer, NewVersion, epoch_of};
+use extent_frame::segment::{Chain, Contents, Continued, Footer, NewVersion, epoch_of, tag};
 use extent_frame::{Keys as _, PART};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -68,135 +67,62 @@ impl Unsectored {
 
 /// cladefs: how many full segments filled between commits (`Phase::Full`) keep their raw file
 /// handles open for fast look-ahead before older full segments close their handles and reopen on
-/// demand; full segments drop their log handles immediately (`Segments::log_file` reopens on
-/// demand). Counted in `cladefsd::CELL_OPEN_FILES_BESIDE` (board 12887).
+/// demand. Counted in `cladefsd::CELL_OPEN_FILES_BESIDE` (board 12887).
 const FULL_OPEN_LIMIT: usize = 2;
 
 /// A successor open segment prepared on disk by [`Segments::prepare_next`] before committing state
 /// mutations (board 15015, review 245).
 pub(crate) struct PreparedOpen<F> {
     next: SegmentId,
-    salt: u64,
     phase: Phase<F>,
-    encryption: Arc<RawEncryption>,
 }
 
 /// Where a segment the cell tracks is in its life.
 enum Phase<F> {
-    /// Taking writes, in its raw file; cladefs: its commits recorded in its log, created lazily on
-    /// first flush (TASK-165.9, board 11709).
+    /// Taking writes, in its raw file.
     Open { raw: Arc<RawFile<F>> },
     /// cladefs: filled between commits, taking no more writes, which go to the next: the next
     /// commit seals in place what is one run in it, and closes it, its footer naming those runs as
     /// the commit's, which the segments after it go on with, after what the commits before made in
     /// it, as `window` folds them (TASK-92.41). At most [`FULL_OPEN_LIMIT`] full segments keep
-    /// `raw` open (none keep `log` open); excess full segments reopen on demand (board 12887).
+    /// `raw` open; excess full segments reopen on demand (board 12887).
     Full { raw: Option<Arc<RawFile<F>>>, encryption: Arc<RawEncryption>, window: Window },
     /// cladefs: closed by commit `last`, its data being framed off the commit, on a thread of its
     /// own, which ends the framing itself ([`Segments::framed`], TASK-153.8): read from its raw
-    /// file (held strongly until the raw file retires so dirty `PageCache` pages from `hold = true`
-    /// commits cannot be silently discarded by `Shared::closed` if a transient `ENOSPC` hits while
-    /// framing out-of-place, board 16815; bounded by pending durable segments) until then; its
-    /// commits' records still appended to its log by the flushes that make them durable, which wait
-    /// for no framing (TASK-165.9). cladefs: its framed file `written`, whole, once the framing
-    /// wrote it, being made durable then, which the uploader waits for no more (TASK-384): the
-    /// bucket's object is what makes its commits durable, its raw file and log holding them here
-    /// until it is.
-    Framing {
-        raw: Option<Arc<RawFile<F>>>,
-        encryption: Arc<RawEncryption>,
-        last: u64,
-        written: Option<Arc<Framed<F>>>,
-    },
+    /// file until then, held strongly so that none of its pages not written back yet are lost with
+    /// its last handle (board 16815).
+    Framing { raw: Option<Arc<RawFile<F>>>, encryption: Arc<RawEncryption>, last: u64 },
     /// cladefs: its framing failed, which failed the cell: read from its raw file (held strongly
     /// if open, else reopened on demand).
     Failed { raw: Option<Arc<RawFile<F>>>, encryption: Arc<RawEncryption>, error: String },
-    /// Closed, a segment of the write-ahead log until acknowledged in the bucket (or covered by
-    /// an ephemeral cell's local checkpoint). Its framed file, if open, is among those kept open
-    /// (`Segments::files`).
+    /// Closed, and framed: for the uploader until acknowledged in the bucket; an ephemeral cell's,
+    /// which the bucket has none of, its own for good. Its framed file, if open, is among those
+    /// kept open (`Segments::files`).
     Closed,
 }
 
-/// cladefs: a segment's log, and the salt of its records, its header's (`wal::log_header`);
-/// cladefs: and what MACs them, its raw file's encryption (TASK-411.5).
-pub(crate) struct Log<F> {
+/// What a commit's record for a backup peer is made from, of a segment the commit sealed extents
+/// in ([`Segments::recording`]): its raw file, as stored, which holds the runs sealed; the salt of
+/// the segment's records; and the encryption that MACs them, the raw file's.
+pub(crate) struct Recording<F> {
     pub file: Arc<F>,
     pub salt: u64,
     pub encryption: Arc<RawEncryption>,
 }
 
-impl<F> Clone for Log<F> {
-    fn clone(&self) -> Self {
-        Self { file: self.file.clone(), salt: self.salt, encryption: self.encryption.clone() }
-    }
-}
-
-/// cladefs: lifecycle of a segment's lazily-created log file handle (board 11709, board 12887).
-enum LogState<F> {
-    /// Log file has not yet been created on disk (created lazily on first flush).
-    Uncreated,
-    /// Log file exists on disk and its handle is kept open (only while `Phase::Open`).
-    Open(Arc<F>),
-    /// Log file exists on disk, but its handle was dropped when the segment filled or closed to
-    /// bound open FDs (board 12887); reopen off `LocalCell::state` lock on demand.
-    Closed,
-}
-
-/// cladefs: a segment's log metadata and lazily-created file (board 11709, board 1770,
-/// board 12887). Created off `LocalCell::state` lock by the first flush that appends records to
-/// this segment, reusing a spare log when one is available, its open handle dropped on fill/close,
-/// and cleared only when [`Segments::raw`] retires the segment's raw file and log.
-struct LogSlot<F> {
-    salt: u64,
+/// The raw file of a segment framed, for the records of the commits in it that the cell's backup
+/// peer is yet to get ([`Segments::recording`]).
+struct Raw<F> {
+    /// The last commit the segment's footer names.
+    last: u64,
     encryption: Arc<RawEncryption>,
-    state: LogState<F>,
-    entry_synced: bool,
-}
-
-impl<F> LogSlot<F> {
-    /// Drops the cached open log handle once the segment leaves `Phase::Open` (board 12887),
-    /// remembering whether the log file already exists on disk.
-    fn drop_handle(&mut self) {
-        if matches!(self.state, LogState::Open(_)) {
-            self.state = LogState::Closed;
-        }
-    }
-}
-
-/// cladefs: what a flush needs to obtain a segment's log off the cell's state lock
-/// ([`Segments::take_log_init`], board 11709, board 12887).
-pub(crate) enum LogInit<F> {
-    /// Already created and open for this segment.
-    Existing(Log<F>),
-    /// Already created on disk, handle dropped to bound FDs (board 12887): reopen off lock.
-    Reopen { salt: u64, encryption: Arc<RawEncryption> },
-    /// Not yet created: create (or recycle `spare`), write and sync its salted header, then install.
-    Create { salt: u64, encryption: Arc<RawEncryption>, spare: Option<SegmentId> },
-    /// Not tracked with a live log slot: open from disk if still present.
-    Missing,
-}
-
-/// Upper bound on bytes that one segment [`Window`] can add to an ephemeral cell's next
-/// `local-checkpoint` rewrite (board 14993, review 484 #3060).
-fn window_checkpoint_growth(window: &Window) -> u64 {
-    let extents = (window.sealed.len() as u64)
-        .saturating_add(window.continued.as_ref().map_or(0, |c| c.extents.len() as u64));
-    let frees = window.frees.len() as u64;
-    let root = window.root.as_ref().map_or(0, |r| r.len() as u64);
-    if extents == 0 && frees == 0 && root == 0 {
-        return 0;
-    }
-    crate::wal::CHECKPOINT_SEGMENT_BOUND
-        .saturating_add(extents.saturating_mul(crate::wal::CHECKPOINT_ENTRY_BOUND))
-        .saturating_add(frees.saturating_mul(crate::wal::CHECKPOINT_FREE_BOUND))
-        .saturating_add(root)
+    /// Open still, if its pages may not be written back, as its file is to go with them.
+    file: Option<Arc<RawFile<F>>>,
 }
 
 /// A segment the cell tracks.
 struct Segment<F> {
     phase: Phase<F>,
-    /// cladefs: its log metadata and lazily-created file, kept until [`Segments::raw`] retires it.
-    log: Option<LogSlot<F>>,
     /// The bytes of its data.
     len: u64,
     /// The bytes its file takes.
@@ -220,11 +146,12 @@ struct Segment<F> {
     ahead: Option<Ahead>,
     /// cladefs: its key in the bucket, once its uploader's writer acknowledged it there: it leaves
     /// the cell for the host's cache of objects once no extent's data is in it here (TASK-165.8),
-    /// if the object there is its framed file, not stamped anew after a takeover (TASK-165.9).
+    /// if the object there is its framed file, not stamped anew after a takeover (TASK-165.9). An
+    /// ephemeral cell's, none, once framed: nothing else waits for it.
     acknowledged: Option<Option<String>>,
     /// Whether this bucket-backed segment was framed as `Encryption::Sectors` without running
-    /// compression sampling (`sector_in_place` backlog mode, or recovered from disk as
-    /// `Encryption::Sectors` on a bucket-backed cell; board 19224), so `upload::gather` must check
+    /// compression sampling (`sector_in_place` backlog mode, or brought so by a hand-over to a
+    /// bucket-backed cell; board 19224), so `upload::gather` must check
     /// compressibility before uploading it verbatim via the dense fast path.
     unchecked_sectors: bool,
 }
@@ -236,7 +163,6 @@ impl<F> Segment<F> {
         let ahead = Some(Ahead::default());
         Self {
             phase,
-            log: None,
             len,
             size,
             live,
@@ -248,26 +174,6 @@ impl<F> Segment<F> {
             ahead,
             acknowledged: None,
             unchecked_sectors: false,
-        }
-    }
-
-    /// cladefs: a new segment, open, holding nothing yet, with its log metadata ready for lazy
-    /// creation on first flush (board 11709): looked at ahead for its framing, for ephemeral cells
-    /// too since board 6905 frames ephemeral segments in place (`framing::see_raw`, board 11365).
-    fn new_in(
-        phase: Phase<F>,
-        _ephemeral: bool,
-        salt: u64,
-        encryption: Arc<RawEncryption>,
-    ) -> Self {
-        Self {
-            log: Some(LogSlot {
-                salt,
-                encryption,
-                state: LogState::Uncreated,
-                entry_synced: false,
-            }),
-            ..Self::new(phase, 0)
         }
     }
 
@@ -292,8 +198,7 @@ impl<F> Segment<F> {
     }
 
     /// Whether reaping lets it go: no extent's data is in it, nor write in progress, and it is
-    /// closed and acknowledged in the bucket (or covered by an ephemeral cell's local checkpoint):
-    /// the write-ahead log holds the rest (TASK-165.9, board 6905).
+    /// closed and acknowledged in the bucket, or an ephemeral cell's (TASK-165.9, board 6905).
     fn is_empty(&self) -> bool {
         matches!(self.phase, Phase::Closed)
             && self.acknowledged.is_some()
@@ -349,9 +254,6 @@ pub(crate) struct Segments<F> {
     /// separately so eviction in [`Segments::fill`] is O(1) rather than scanning every prior
     /// evicted full segment (review 949 #5463).
     full_open: BTreeSet<SegmentId>,
-    /// Incremental sum of `window_checkpoint_growth` over all windows in `full` so
-    /// [`Segments::pending_checkpoint_growth`] is O(1) (board 14993, review 484 #3060).
-    full_checkpoint_growth: u64,
     /// When it opened.
     opened: ClockInstant,
     /// When data was last written to the open segment (hotbed question 534).
@@ -368,36 +270,16 @@ pub(crate) struct Segments<F> {
     /// and its floor of the cell's next sequence number. Without one, the footers are of epoch 0,
     /// numbered on from the segment open as the cell was opened, one for each segment closed.
     chain: Chain,
+    /// The epoch of the writer that made the commits recorded, which their tags name: the chain's,
+    /// but while the commits of a writer lost are made again here ([`Segments::commits_of`]).
+    made_by: u64,
     /// The closed segments' framed files kept open.
     files: Files<SegmentId, F>,
-    /// Whether the open segment was written since the last commit, which syncs it.
-    written: bool,
-    /// cladefs: the raw files of the segments closed since the last commit, written since the one
-    /// before, which the next commit's flush syncs (TASK-165.9); and those filled since, which the
-    /// commit closing them seals extents in (TASK-92.41). Synced by path with a `Weak` handle so
-    /// closing many filled segments never holds unbounded raw FDs (board 12887).
-    closed_unsynced: Vec<(String, std::sync::Weak<F>)>,
-    /// Whether a segment closed since the last commit, which syncs the directory of open segments,
-    /// the next's raw file's entry. cladefs: its framed file's, its framing makes durable
-    /// (`make_durable`, TASK-310); its log's, the flush creating it syncs (board 11709).
-    closed_since: bool,
     /// cladefs: the segments whose framings are running, each of which ends itself (TASK-153.8).
     framing: BTreeSet<SegmentId>,
-    /// cladefs: the segments opened whose raw files' entries no sync has made durable since
-    /// ([`Segments::unsynced_entries`], TASK-310, board 11709).
-    unsynced_entries: BTreeSet<SegmentId>,
-    /// cladefs: the segments framed whose raw files and logs are still there, each with the last
-    /// commit its footer names: they go once that commit is durable, so that an opening finding it
-    /// not durable closes the segment again from them (`wal::recover`, TASK-92.16, TASK-165.9).
-    raw: Vec<(u64, SegmentId)>,
-    /// cladefs: open raw handles retained for framed-but-unflushed segments in `raw`, bounded to
-    /// [`FULL_OPEN_LIMIT`] by off-lock writeback/eviction in `make_written_durable` and tracked in
-    /// a map so lookup, eviction, and retirement stay O(log k) (board 16815, review 949 #5463).
-    raw_open: BTreeMap<SegmentId, Arc<RawFile<F>>>,
-    /// cladefs: the spare logs, by the segments they were the logs of ([`spare_path`]), which the
-    /// next segments' logs are, rather than files made anew (TASK-301).
-    spares: Vec<SegmentId>,
-    /// cladefs: what the salts of the logs this opening of the cell makes are of ([`new_salt`]).
+    /// The segments framed whose raw files are still there ([`Segments::retire`]).
+    raw: BTreeMap<SegmentId, Raw<F>>,
+    /// cladefs: what the salts of the records of this opening's segments are of ([`new_salt`]).
     lifetime: u64,
     /// cladefs: the cell's keys, which its segments are framed and read under (TASK-411.3).
     keys: Arc<Ring>,
@@ -406,7 +288,7 @@ pub(crate) struct Segments<F> {
     seeing: Vec<(SegmentId, u64)>,
     /// cladefs: whether its cell is ephemeral (doc-25, TASK-698.2, board 6905): segments closed
     /// frame in place as `Encryption::Sectors` without compression and are read sector-by-sector
-    /// so freed runs can be punched in place once covered by a local checkpoint.
+    /// so freed runs can be punched in place.
     ephemeral: bool,
     /// When `true` on a bucket-backed cell (board 17310), newly closed
     /// segments frame in place as `Encryption::Sectors` so dead 4 KiB sectors can be punched out
@@ -416,27 +298,23 @@ pub(crate) struct Segments<F> {
     /// via `local-punch`, requiring sector-by-sector `Source::Raw` reads for surviving sibling
     /// extents (board 17310).
     punched: BTreeSet<SegmentId>,
-    /// cladefs: the runs of acknowledged ephemeral segments let go of, to give back
-    /// ([`Segments::take_punches`]).
+    /// cladefs: the runs of an ephemeral cell's segments let go of, to give back now
+    /// ([`Segments::take_punches`]), and those to give back once their segments are framed.
     punches: Vec<(SegmentId, u64, u64)>,
+    punches_unframed: BTreeMap<SegmentId, Vec<(u64, u64)>>,
 }
 
-/// cladefs: how many spare logs a cell keeps ([`Segments::spare`]).
-const SPARES: usize = 2;
-
 /// cladefs: a segment the cell let go of, no extent being in it any more, acknowledged in the
-/// bucket (or covered by an ephemeral cell's local checkpoint), with its key there if its file is
-/// the object there, which goes into the host's cache (TASK-165.8).
+/// bucket, or an ephemeral cell's, with its key there if its file is the object there, which goes
+/// into the host's cache (TASK-165.8).
 pub(crate) type Reaped = (SegmentId, Option<String>);
 
 impl<F: File> Segments<F> {
-    /// The segments of `cell`, opened as of commit `epoch`: those of its write-ahead log (and, for
-    /// ephemeral cells, acknowledged segments covered by its local checkpoint), `tracked`, each
-    /// with the bytes of extents' data it holds and whether it is already acknowledged, whose
-    /// files must be there; and another, open, `next`, past them, whose raw file and log are made,
-    /// their entries durable. Its footer, and those after it, `chain` stamps. At most `open_files`
-    /// of their files stay open between reads. cladefs: framed and read under `keys`, the cell's
-    /// (TASK-411.3, board 6905).
+    /// The segments of `cell`, opened as of commit `epoch`: those a hand-over brought, `tracked`,
+    /// each with the bytes of extents' data it holds and whether it is already acknowledged, as an
+    /// ephemeral cell's are, whose files must be there; and another, open, `next`, past them. Its
+    /// footer, and those after it, `chain` stamps. At most `open_files` of their files stay open
+    /// between reads. cladefs: framed and read under `keys`, the cell's (TASK-411.3, board 6905).
     pub fn open<D: Dir<File = F>>(
         dir: &D,
         (cell, tracked): (u64, BTreeMap<SegmentId, (u64, bool)>),
@@ -483,10 +361,6 @@ impl<F: File> Segments<F> {
         ephemeral: bool,
     ) -> Result<Self, Error> {
         let open = SegmentId { cell, number: next };
-        let logs = dir.list(&cell_dir(LOGS, cell))?;
-        let spared =
-            logs.iter().filter_map(|name| name.strip_prefix(SPARE)).filter_map(parse_number);
-        let spares: Vec<_> = spared.map(|number| SegmentId { cell, number }).collect();
         let lifetime = {
             let mut bytes = [0; 24];
             for (at, word) in [cell, epoch, next].into_iter().enumerate() {
@@ -497,24 +371,9 @@ impl<F: File> Segments<F> {
                 &rapidhash::v1::DEFAULT_RAPID_SECRETS,
             )
         };
-        let salt = new_salt(lifetime, open);
         let (dek, key) = keys.try_encrypting()?;
-        let (phase, encryption) = create_open(dir, open, (&dek, key))?;
-        // Make all prior directory removals/renames in `segments/`, `open-segments/`, and `logs/`
-        // durable alongside the new open segment before this opening can write or commit (board
-        // 19208): `wal::recover` derives `next` from the filenames visible in those directories,
-        // so after earlier unsynced unlinks (`leave_async`, `remove_leaving`, `remove_raw`,
-        // `wal::recover`) empty them in memory, `next` can reuse a previous segment number.
-        // Without syncing `SEGMENTS` and `LOGS` here, a power loss can resurrect an older
-        // acknowledged `segments/<cell>/<n>` or `logs/<cell>/<n>` beside this opening's files for
-        // the same number, causing `wal::recover` to discard durable commits.
-        let mut syncs = Syncs::<F>::default();
-        for kind in [SEGMENTS, OPEN_SEGMENTS, LOGS] {
-            syncs.dir(cell_dir(kind, cell));
-        }
-        syncs.sync_dirs(dir)?;
-        dir.barrier()?;
-        segments.insert(open, Segment::new_in(phase, ephemeral, salt, encryption));
+        let phase = create_open(dir, open, (&dek, key))?;
+        segments.insert(open, Segment::new(phase, 0));
         // cladefs: a kept one no extent is in, reaping lets go of (TASK-698.2).
         let empty = segments.iter().filter(|(_, segment)| segment.is_empty());
         let empty = empty.map(|(&number, _)| number).collect();
@@ -525,22 +384,16 @@ impl<F: File> Segments<F> {
             committed_len: 0,
             full: Vec::new(),
             full_open: BTreeSet::new(),
-            full_checkpoint_growth: 0,
             opened: ClockInstant::now(),
             last_written: None,
             close_wanted: false,
             cutting: Vec::new(),
             window: Window::starting(cell, epoch + 1),
             chain,
+            made_by: chain.epoch(),
             files: Files::new(open_files),
-            written: false,
-            closed_unsynced: Vec::new(),
-            closed_since: false,
             framing: BTreeSet::new(),
-            unsynced_entries: BTreeSet::new(),
-            raw: Vec::new(),
-            raw_open: BTreeMap::new(),
-            spares,
+            raw: BTreeMap::new(),
             lifetime,
             keys,
             seeing: Vec::new(),
@@ -548,12 +401,13 @@ impl<F: File> Segments<F> {
             sector_in_place: ephemeral,
             punched: BTreeSet::new(),
             punches: Vec::new(),
+            punches_unframed: BTreeMap::new(),
         })
     }
 
     /// Whether segment `number` was framed as `Encryption::Sectors` without compression sampling
-    /// (`sector_in_place` backlog framing or crash-recovered `Encryption::Sectors` segment on
-    /// a bucket-backed cell; board 19224).
+    /// (`sector_in_place` backlog framing, or brought so by a hand-over to a bucket-backed cell;
+    /// board 19224).
     pub fn is_unchecked_sectors(&self, number: SegmentId) -> bool {
         self.tracked.get(&number).is_some_and(|s| s.unchecked_sectors)
     }
@@ -622,7 +476,6 @@ impl<F: File> Segments<F> {
     /// A write of `len` bytes at `at` in segment `number` is done, and the segment holds what it
     /// wrote, extents' data: returns whether none is in progress in it any more.
     pub fn held(&mut self, number: SegmentId, (at, len): (u64, u64)) -> bool {
-        self.written |= number == self.open;
         self.ended(number, (at, len), len)
     }
 
@@ -641,32 +494,40 @@ impl<F: File> Segments<F> {
         idle
     }
 
-    /// The data of `piece` is in its segment no more: freed, or moved. cladefs: of an acknowledged
-    /// ephemeral segment, nothing reads it any more, and it is given back
-    /// ([`Segments::take_punches`], TASK-698.2, board 6905).
+    /// The data of `piece` is in its segment no more: freed, or moved. cladefs: of an ephemeral
+    /// cell's, nothing reads it any more, and it is given back ([`Segments::take_punches`],
+    /// TASK-698.2, board 6905).
     pub fn let_go(&mut self, piece: &Piece) {
-        let punch = self.ephemeral;
-        let acked = self.change(piece.segment, |segment| {
-            segment.live -= piece.len;
-            punch && segment.acknowledged.is_some()
-        });
-        if acked {
-            self.punches.push((piece.segment, piece.offset, piece.len));
+        self.change(piece.segment, |segment| segment.live -= piece.len);
+        if self.ephemeral {
+            match self.is_framed(piece.segment) {
+                true => self.punches.push((piece.segment, piece.offset, piece.len)),
+                false => {
+                    let waiting = self.punches_unframed.entry(piece.segment).or_default();
+                    waiting.push((piece.offset, piece.len));
+                }
+            }
         }
     }
 
-    /// cladefs: the runs of kept segments let go of since this was last asked, to give back
-    /// (doc-25, TASK-698.2).
+    /// cladefs: the runs let go of, of the segments framed, to give back (doc-25, TASK-698.2):
+    /// those of segments not framed yet wait for that, and those of segments gone went with them.
     pub fn take_punches(&mut self) -> Vec<(SegmentId, u64, u64)> {
-        std::mem::take(&mut self.punches)
+        let mut punches = std::mem::take(&mut self.punches);
+        punches.retain(|(segment, ..)| self.tracked.contains_key(segment));
+        punches
     }
 
-    /// Re-queues punch runs that were deferred because an in-flight read pinned their segment
-    /// (board 15828, review 460 #2930) or failed to punch/sync, so the next flush or checkpoint
-    /// retries them.
+    /// Whether there is something to give back ([`Segments::take_punches`]), or a segment to let go
+    /// of ([`Segments::reap`]).
+    pub fn has_waste(&self) -> bool {
+        !self.punches.is_empty() || !self.empty.is_empty()
+    }
+
+    /// Queues `punches` again, deferred because an in-flight read pinned their segment (board
+    /// 15828, review 460 #2930), or refused by the disk.
     pub fn requeue_punches(&mut self, punches: impl IntoIterator<Item = (SegmentId, u64, u64)>) {
-        self.punches
-            .extend(punches.into_iter().filter(|(seg, _, _)| self.tracked.contains_key(seg)));
+        self.punches.extend(punches);
     }
 
     /// Appends `len` bytes of an extent's data, sealed in one run, to the open segment, which
@@ -675,7 +536,6 @@ impl<F: File> Segments<F> {
     /// ([`Unsectored`], TASK-411.8).
     pub fn append(&mut self, len: u64) -> Result<(Arc<RawFile<F>>, u64), Unsectored> {
         Unsectored::check(self.tracked[&self.open].len, len)?;
-        self.written = true;
         if len > 0 {
             self.last_written = Some(ClockInstant::now());
         }
@@ -703,7 +563,7 @@ impl<F: File> Segments<F> {
     /// open, ended at `end` in it (TASK-221): what was written since the writing back last began,
     /// to begin writing back, if [`WRITE_BEHIND`] bytes or more; and what was begun more than
     /// [`WRITTEN_BEHIND_MOST`] bytes before `end`, to wait for. Writes end out of order: what one
-    /// of those before it hasn't written yet, the sync of the flush after writes.
+    /// of those before it hasn't written yet, its framing writes back.
     pub fn write_behind(&mut self, number: SegmentId, end: u64) -> Option<Behind<F>> {
         let segment = self.tracked.get_mut(&number)?;
         let Phase::Open { raw, .. } = &segment.phase else { return None };
@@ -871,120 +731,35 @@ impl<F: File> Segments<F> {
         number == self.open || self.full.contains(&number)
     }
 
-    /// cladefs: what a flush needs to obtain `number`'s log off the cell's state lock: its already
-    /// created log, a reopen handle when closed to bound FDs, or its salt, encryption and an
-    /// optional spare to create it from (board 11709, board 12887).
-    pub fn take_log_init(&mut self, number: SegmentId) -> LogInit<F> {
-        let Some(slot) = self.tracked.get(&number).and_then(|segment| segment.log.as_ref()) else {
-            return LogInit::Missing;
-        };
-        match &slot.state {
-            LogState::Open(file) => LogInit::Existing(Log {
-                file: Arc::clone(file),
-                salt: slot.salt,
-                encryption: Arc::clone(&slot.encryption),
-            }),
-            LogState::Closed => {
-                LogInit::Reopen { salt: slot.salt, encryption: Arc::clone(&slot.encryption) }
-            }
-            LogState::Uncreated => {
-                let salt = slot.salt;
-                let encryption = Arc::clone(&slot.encryption);
-                let spare = self.spares.pop();
-                LogInit::Create { salt, encryption, spare }
-            }
-        }
-    }
-
-    /// cladefs: installs the lazily-created log `file` for `number`, whose `logs/` directory entry
-    /// is synced by the creating flush before [`Segments::log_entries_synced`] marks it durable.
-    /// Keeps the open handle only while `number` is still [`Phase::Open`] (board 12887).
-    pub fn install_log(&mut self, number: SegmentId, file: Arc<F>) {
-        if let Some(segment) = self.tracked.get_mut(&number)
-            && let Some(slot) = segment.log.as_mut()
-        {
-            slot.state = if matches!(segment.phase, Phase::Open { .. }) {
-                LogState::Open(file)
-            } else {
-                LogState::Closed
-            };
-            slot.entry_synced = false;
-        }
-    }
-
-    /// cladefs: marks the `logs/` directory entries of `segments` durable after `sync_dir(LOGS)`
-    /// and `dir.barrier()` completed (board 11709).
-    pub fn log_entries_synced(&mut self, segments: &[SegmentId]) {
-        for number in segments {
-            if let Some(slot) =
-                self.tracked.get_mut(number).and_then(|segment| segment.log.as_mut())
-            {
-                slot.entry_synced = true;
-            }
-        }
-    }
-
-    /// cladefs: whether `number` has a log file whose `logs/` directory entry is already durable
-    /// on disk (`wal::recover` requires durable logs on both sides of a multi-segment framing batch
-    /// to avoid skipping a lost earlier framed segment; board 11709).
-    pub fn has_durable_log(&self, number: SegmentId) -> bool {
-        self.tracked
-            .get(&number)
-            .and_then(|segment| segment.log.as_ref())
-            .is_some_and(|slot| !matches!(slot.state, LogState::Uncreated) && slot.entry_synced)
-    }
-
-    /// cladefs: the log of segment `number`'s commits, open or closed since, which a flush appends
-    /// their records to: there until its raw file goes, once it is framed and they are durable
-    /// ([`Segments::raw`]).
-    pub fn log_file<D: Dir<File = F>>(&self, dir: &D, number: SegmentId) -> Result<Log<F>, Error> {
-        if let Some(slot) = self.tracked.get(&number).and_then(|segment| segment.log.as_ref()) {
-            match &slot.state {
-                LogState::Open(file) => {
-                    return Ok(Log {
-                        file: Arc::clone(file),
-                        salt: slot.salt,
-                        encryption: Arc::clone(&slot.encryption),
-                    });
-                }
-                LogState::Closed => {
-                    let file = dir.open(&log_path(number), false)?;
-                    return Ok(Log {
-                        file: Arc::new(file),
-                        salt: slot.salt,
-                        encryption: Arc::clone(&slot.encryption),
-                    });
-                }
-                LogState::Uncreated => {}
-            }
-        }
-        let file = dir.open(&log_path(number), false)?;
-        let mut header = [0; crate::wal::LOG_HEADER];
-        file.read_at(&mut header, 0)?;
-        let header = LogHeader::of(&header, number)
-            .ok_or_else(|| anyhow!("{number:?}'s log has no header of its own"))?;
-        let encryption = header.encryption(number, &self.keys)?;
-        Ok(Log { file: Arc::new(file), salt: header.salt, encryption })
-    }
-
-    /// cladefs: segment `number`'s raw file, as stored, whose data a commit's record checks
-    /// (`wal::LogRecord`): there until it goes, once the segment is framed and its commits durable.
-    /// cladefs: encrypted, as its records hold its runs (TASK-411.5).
-    pub fn raw_file<D: Dir<File = F>>(&self, dir: &D, number: SegmentId) -> Result<Arc<F>, Error> {
-        match self.tracked.get(&number).map(|segment| &segment.phase) {
+    /// What the records of the commits in segment `number`, for a backup peer, are made from: its
+    /// raw file, there until they are ([`Segments::retire`]).
+    pub fn recording<D: Dir<File = F>>(
+        &self,
+        dir: &D,
+        number: SegmentId,
+    ) -> Result<Recording<F>, Error> {
+        let (raw, encryption) = match self.tracked.get(&number).map(|segment| &segment.phase) {
+            Some(Phase::Open { raw }) => (Some(raw), raw.encryption()),
             Some(
-                Phase::Open { raw, .. }
-                | Phase::Full { raw: Some(raw), .. }
-                | Phase::Framing { raw: Some(raw), .. }
-                | Phase::Failed { raw: Some(raw), .. },
-            ) => Ok(raw.file().clone()),
-            _ => {
-                if let Some(raw) = self.raw_open.get(&number) {
-                    return Ok(raw.file().clone());
-                }
-                Ok(Arc::new(dir.open(&open_segment_path(number), false)?))
+                Phase::Full { raw, encryption, .. }
+                | Phase::Framing { raw, encryption, .. }
+                | Phase::Failed { raw, encryption, .. },
+            ) => (raw.as_ref(), encryption),
+            Some(Phase::Closed) | None => {
+                let raw = self.raw.get(&number);
+                let raw = raw.ok_or_else(|| anyhow!("{number:?}'s raw file went"))?;
+                (raw.file.as_ref(), &raw.encryption)
             }
-        }
+        };
+        let file = match raw {
+            Some(raw) => raw.file().clone(),
+            None => {
+                let path = open_segment_path(number);
+                Arc::new(dir.open(&path, true).with_context(|| format!("opening {path}"))?)
+            }
+        };
+        let salt = new_salt(self.lifetime, number);
+        Ok(Recording { file, salt, encryption: encryption.clone() })
     }
 
     /// cladefs: the bytes of segment `number`'s data.
@@ -992,26 +767,13 @@ impl<F: File> Segments<F> {
         self.tracked.get(&number).map_or(0, |segment| segment.len)
     }
 
-    /// cladefs: the next bucket segment number this cell's chain will stamp on its open segment
-    /// when it closes, used by fast WAL large-extent pre-upload (doc-29).
-    pub fn next_bucket_segment(&self) -> u64 {
-        self.chain.next_segment()
-    }
-
     /// cladefs: the bytes of the extents the open segment's commits sealed, in its data and in
-    /// files of their own: what of the write-ahead log it holds, which closing it uploads, and not
+    /// files of their own: what closing it uploads, and not
     /// the writes no commit sealed yet, which no upload takes (TASK-165.9); and the first full
     /// one's (TASK-92.41).
     pub fn open_bytes(&self) -> u64 {
         self.window.sealed_bytes
             + self.full.first().map_or(0, |&first| self.full_window(first).sealed_bytes)
-    }
-
-    /// Upper bound on bytes that commits folded into the currently open and full (not yet
-    /// enqueued) segments can add to an ephemeral cell's next `local-checkpoint` rewrite
-    /// (board 14993, review 484 #3060).
-    pub fn pending_checkpoint_growth(&self) -> u64 {
-        self.full_checkpoint_growth.saturating_add(window_checkpoint_growth(&self.window))
     }
 
     /// Records commit `epoch`, which changed `changes`, and set its root and the cell's
@@ -1021,8 +783,7 @@ impl<F: File> Segments<F> {
     /// ([`Window`]), with the forks it makes ([`Segments::close_for_fork`]). cladefs: and those it
     /// sealed in one run of a segment filled since the last commit, the runs it goes on with, into
     /// that one's, its continuation ([`Continued`], TASK-92.41). Returns the record of each, by its
-    /// segment, in the order of the segments, the open one's last: what each segment's log holds
-    /// of the commit.
+    /// segment, in the order of the segments, the open one's last.
     pub fn record(
         &mut self,
         epoch: u64,
@@ -1031,7 +792,7 @@ impl<F: File> Segments<F> {
         extents: &Extents,
         next_sequence: u64,
     ) -> Result<Vec<(SegmentId, Contents)>, Error> {
-        let commit = self.chain.tag(epoch);
+        let commit = tag(self.made_by, epoch);
         let (mut contents, mut runs) = commit_contents((self.open, &self.full), changes, extents)?;
         let mut records = Vec::with_capacity(self.full.len() + 1);
         for &number in &self.full {
@@ -1042,11 +803,7 @@ impl<F: File> Segments<F> {
             else {
                 unreachable!("{number:?}, filled since the last commit, is full")
             };
-            let before = window_checkpoint_growth(window);
             window.fold(&record);
-            let after = window_checkpoint_growth(window);
-            self.full_checkpoint_growth =
-                self.full_checkpoint_growth.saturating_sub(before).saturating_add(after);
             records.push((number, record));
         }
         contents.commits = vec![commit];
@@ -1058,6 +815,13 @@ impl<F: File> Segments<F> {
         self.committed_len = self.tracked[&self.open].len;
         records.push((self.open, contents));
         Ok(records)
+    }
+
+    /// The commits recorded from now on are those the writer of epoch `writer` made, and their tags
+    /// say so; without one, the chain's writer's. A commit made again keeps its tag, by which a
+    /// host holding it otherwise, or the bucket, knows it for the one it has.
+    pub fn commits_of(&mut self, writer: Option<u64>) {
+        self.made_by = writer.unwrap_or(self.chain.epoch());
     }
 
     /// cladefs: records commit `epoch`, a relocation's, which moved `changes`, `moved` bytes of
@@ -1074,7 +838,7 @@ impl<F: File> Segments<F> {
         moved: u64,
     ) -> Result<Vec<(SegmentId, Contents)>, Error> {
         ensure!(self.full.is_empty(), "a relocation's commit after a segment filled");
-        let commit = self.chain.tag(epoch);
+        let commit = tag(self.made_by, epoch);
         let (mut contents, runs) = commit_contents((self.open, &self.full), changes, extents)?;
         ensure!(runs.is_empty(), "a relocation's commit going on with a segment filled");
         contents.commits = vec![commit];
@@ -1097,7 +861,7 @@ impl<F: File> Segments<F> {
         next_sequence: u64,
     ) -> Result<Vec<(SegmentId, Contents)>, Error> {
         ensure!(self.full.is_empty(), "a version's commit after a segment filled");
-        let commit = self.chain.tag(epoch);
+        let commit = tag(self.made_by, epoch);
         let (mut contents, runs) = commit_contents((self.open, &self.full), &[], extents)?;
         ensure!(runs.is_empty(), "a version's commit going on with a segment filled");
         contents.commits = vec![commit];
@@ -1125,10 +889,8 @@ impl<F: File> Segments<F> {
         let number = self.open;
         debug_assert!(self.full.is_empty(), "{number:?} closes before those filled before it");
         let next = SegmentId { number: number.number + 1, ..number };
-        let salt = new_salt(self.lifetime, next);
         let (dek, key) = self.keys.try_encrypting()?;
-        let (phase, encryption) = create_open(dir, next, (&dek, key))?;
-        Ok(PreparedOpen { next, salt, phase, encryption })
+        Ok(PreparedOpen { next, phase: create_open(dir, next, (&dek, key))? })
     }
 
     /// Infallibly closes the open segment using a successor already prepared by
@@ -1141,19 +903,12 @@ impl<F: File> Segments<F> {
     ) -> Unframed<F> {
         let number = self.open;
         debug_assert!(self.full.is_empty(), "{number:?} closes before those filled before it");
-        let PreparedOpen { next, salt, phase, encryption } = prepared;
+        let PreparedOpen { next, phase } = prepared;
         debug_assert_eq!(next, SegmentId { number: number.number + 1, ..number });
         let window = std::mem::replace(&mut self.window, Window::starting(number.cell, epoch + 1));
-        // What was written to it since the last commit, the next flush syncs, before it appends
-        // the records of the commits in it to its log (TASK-165.9): little, written back as it
-        // was written (`write_behind`), where the sync wrote it all at once beside the framing,
-        // which writes it too, up to 0.8 s under pgbench (GCE r737); and waiting for the framing
-        // instead waited for a whole segment's writing, up to 0.55 s (r955, TASK-221).
-        let written = std::mem::take(&mut self.written);
-        let last = Some(epoch);
-        let unframed = self.seal_off(number, (window, last), epoch, next_sequence, written);
-        self.tracked.insert(next, Segment::new_in(phase, self.ephemeral, salt, encryption));
-        self.unsynced_entries.insert(next);
+        let last = window.last.or_else(|| Some(tag(self.made_by, epoch)));
+        let unframed = self.seal_off(number, (window, last), epoch, next_sequence);
+        self.tracked.insert(next, Segment::new(phase, 0));
         self.open = next;
         self.committed_len = 0;
         self.opened = ClockInstant::now();
@@ -1183,13 +938,8 @@ impl<F: File> Segments<F> {
     pub fn close_first_full(&mut self, epoch: u64, next_sequence: u64) -> Unframed<F> {
         let number = self.full.remove(0);
         let window = self.take_full(number);
-        self.full_checkpoint_growth =
-            self.full_checkpoint_growth.saturating_sub(window_checkpoint_growth(&window));
-        if self.full.is_empty() {
-            self.full_checkpoint_growth = 0;
-        }
         let last = window.last;
-        self.seal_off(number, (window, last), epoch, next_sequence, true)
+        self.seal_off(number, (window, last), epoch, next_sequence)
     }
 
     /// cladefs: closes the segments filled since the last commit, commit `epoch`, which sealed in
@@ -1198,7 +948,6 @@ impl<F: File> Segments<F> {
     /// what the commits before made in them (TASK-92.41).
     pub fn close_full(&mut self, epoch: u64, next_sequence: u64) -> Vec<Unframed<F>> {
         let full = std::mem::take(&mut self.full);
-        self.full_checkpoint_growth = 0;
         if !full.is_empty() {
             SPANNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1206,7 +955,7 @@ impl<F: File> Segments<F> {
         (windows.into_iter())
             .map(|(number, window)| {
                 let last = window.last;
-                self.seal_off(number, (window, last), epoch, next_sequence, true)
+                self.seal_off(number, (window, last), epoch, next_sequence)
             })
             .collect()
     }
@@ -1223,9 +972,8 @@ impl<F: File> Segments<F> {
 
     /// cladefs: segment `number`, open or full, closes after commit `epoch`, the last whose data is
     /// in it ([`Phase::Framing`]): its footer, of what `window` folds, naming `last`, its last
-    /// commit, if any, stamped by the chain, the cell's next sequence number `next_sequence`; its
-    /// raw file synced by the next flush, if `written` since the last commit. Its data, unless no
-    /// extent's is in it, nor write in progress, which is framed then as none, its footer alone: a
+    /// commit, if any, stamped by the chain, the cell's next sequence number `next_sequence`. Its
+    /// data, unless no extent's is in it, nor write in progress, which is framed then as none, its footer alone: a
     /// segment filled whose extents a commit copied out, or freed.
     fn seal_off(
         &mut self,
@@ -1233,9 +981,8 @@ impl<F: File> Segments<F> {
         (window, last): (Window, Option<u64>),
         epoch: u64,
         next_sequence: u64,
-        written: bool,
     ) -> Unframed<F> {
-        let commits = last.map(|last| vec![self.chain.tag(last)]).unwrap_or_default();
+        let commits = last.map(|last| vec![last]).unwrap_or_default();
         let footer = self.chain.close(window.contents(commits, next_sequence));
         let segment = self.tracked.get_mut(&number).unwrap();
         let (raw, encryption) = match &segment.phase {
@@ -1246,16 +993,8 @@ impl<F: File> Segments<F> {
             }
             _ => unreachable!("{number:?}, closing, is open or full"),
         };
-        if let Some(slot) = segment.log.as_mut() {
-            slot.drop_handle();
-        }
-        let weak_file = raw.as_ref().map(|r| Arc::downgrade(r.file())).unwrap_or_default();
-        segment.phase = Phase::Framing {
-            raw: raw.clone(),
-            encryption: encryption.clone(),
-            last: epoch,
-            written: None,
-        };
+        segment.phase =
+            Phase::Framing { raw: raw.clone(), encryption: encryption.clone(), last: epoch };
         segment.unchecked_sectors = !self.ephemeral && self.sector_in_place;
         debug_assert!(
             segment.live > 0 || footer.contents.runs().next().is_none(),
@@ -1264,10 +1003,6 @@ impl<F: File> Segments<F> {
         let len = if segment.live > 0 || segment.writers > 0 { segment.len } else { 0 };
         // Written to in place, its framing would change what the frame says of it.
         let quiet = segment.writers == 0;
-        if written {
-            self.closed_unsynced.push((open_segment_path(number), weak_file));
-        }
-        self.closed_since = true;
         Unframed {
             number,
             raw,
@@ -1330,83 +1065,70 @@ impl<F: File> Segments<F> {
         }
         let number = self.open;
         let next = SegmentId { number: number.number + 1, ..number };
-        let salt = new_salt(self.lifetime, next);
         let (dek, key) = self.keys.try_encrypting()?;
-        let (phase, encryption) = create_open(dir, next, (&dek, key))?;
+        let phase = create_open(dir, next, (&dek, key))?;
         let window = std::mem::replace(&mut self.window, Window::starting(number.cell, epoch + 1));
-        let added_growth = window_checkpoint_growth(&window);
         let segment = self.tracked.get_mut(&number).unwrap();
         let Phase::Open { raw, .. } = &segment.phase else {
             unreachable!("the open segment is open")
         };
         let full_encryption = raw.encryption().clone();
         segment.phase = Phase::Full { raw: Some(raw.clone()), encryption: full_encryption, window };
-        if let Some(slot) = segment.log.as_mut() {
-            slot.drop_handle();
-        }
         self.full.push(number);
         self.full_open.insert(number);
-        self.full_checkpoint_growth = self.full_checkpoint_growth.saturating_add(added_growth);
-        self.tracked.insert(next, Segment::new_in(phase, self.ephemeral, salt, encryption));
-        self.unsynced_entries.insert(next);
+        self.tracked.insert(next, Segment::new(phase, 0));
         self.open = next;
         self.committed_len = 0;
         self.opened = ClockInstant::now();
         self.last_written = None;
-        // What is in it, the commit closing it syncs (`seal_off`); the next's entry with those of
-        // segments closed.
-        self.written = false;
-        self.closed_since = true;
         Ok(())
     }
 
-    /// cladefs: segment `number`, closed and being framed, is in `framed` from now on, durable, its
-    /// raw file no more, which goes once the commits its footer names are ([`Segments::raw`]).
-    pub fn framed(&mut self, number: SegmentId, framed: Arc<Framed<F>>) {
-        let mut closed = 0;
-        let mut raw_handle = None;
-        self.change(number, |segment| {
-            let Phase::Framing { raw, last, .. } =
+    /// cladefs: segment `number`, closed and being framed, is in `framed` from now on, and read
+    /// there: its raw file goes ([`Segments::retire`]), or stays, written back, if `raw_stays`.
+    pub fn framed(&mut self, number: SegmentId, framed: Arc<Framed<F>>, raw_stays: bool) {
+        let ephemeral = self.ephemeral;
+        let raw = self.change(number, |segment| {
+            let Phase::Framing { raw, encryption, last } =
                 std::mem::replace(&mut segment.phase, Phase::Closed)
             else {
                 unreachable!("{number:?}, framed, was being framed")
             };
             segment.size = framed.size();
-            closed = last;
-            raw_handle = raw;
+            if ephemeral {
+                segment.acknowledged = Some(None);
+            }
+            Raw { last, encryption, file: raw.filter(|_| !raw_stays) }
         });
         self.files.insert(number, framed);
-        self.raw.push((closed, number));
-        if let Some(raw) = raw_handle {
-            self.raw_open.insert(number, raw);
-        }
+        self.raw.insert(number, raw);
         self.framing.remove(&number);
+        let waited = self.punches_unframed.remove(&number).unwrap_or_default();
+        self.punches.extend(waited.into_iter().map(|(offset, len)| (number, offset, len)));
     }
 
-    /// cladefs: segment `number`, being framed, has its framed file `framed` written, whole, being
-    /// made durable from now on, which the uploader takes it without waiting for (TASK-384): read
-    /// from its raw file still, as its framed file is not yet named its own.
-    pub fn written(&mut self, number: SegmentId, framed: Arc<Framed<F>>) {
-        let segment = self.tracked.get_mut(&number).expect("a segment being framed is tracked");
-        let Phase::Framing { written, .. } = &mut segment.phase else {
-            unreachable!("{number:?}, written, was being framed")
+    /// Whether segment `number`'s raw file, once it is framed, stays for records of commits past
+    /// `recorded` ([`Segments::retire`]).
+    pub fn raw_stays(&self, number: SegmentId, recorded: Option<u64>) -> bool {
+        let Some(Phase::Framing { last, .. }) = self.tracked.get(&number).map(|of| &of.phase)
+        else {
+            return false;
         };
-        *written = Some(framed);
+        recorded.is_some_and(|recorded| *last > recorded)
     }
 
-    /// cladefs: whether segment `number`'s framing is writing its framed file still: the uploader
-    /// takes it once it wrote it, not waiting for it to be made durable (TASK-384).
-    pub fn is_writing(&self, number: SegmentId) -> bool {
-        matches!(
-            self.tracked.get(&number),
-            Some(Segment { phase: Phase::Framing { written: None, .. }, .. })
-        )
+    /// The segments framed whose raw files go now, with those open, to be closed once removed, so
+    /// that none of their pages is written back: of no commit past `recorded`, the last a record
+    /// was made of, or any, if none is made.
+    pub fn retire(&mut self, recorded: Option<u64>) -> Vec<(SegmentId, Option<Arc<RawFile<F>>>)> {
+        let goes = |raw: &Raw<F>| recorded.is_none_or(|recorded| raw.last <= recorded);
+        let gone = self.raw.extract_if(.., |_, raw| goes(raw));
+        gone.map(|(number, raw)| (number, raw.file)).collect()
     }
 
-    /// cladefs: segment `number`'s framed file, which the uploader uploads: one written, being made
-    /// durable (TASK-384), or a closed one's (including `local-punch` sector-framed segments
-    /// whose `source()` intentionally returns `Source::Raw` for sector-by-sector reads; board
-    /// 17310).
+    /// cladefs: segment `number`'s framed file, which the uploader uploads (`local-punch`
+    /// sector-framed segments' too, whose `source()` intentionally returns `Source::Raw` for
+    /// sector-by-sector reads; board 17310).
     pub fn framed_file<D: Dir<File = F>>(
         &mut self,
         dir: &D,
@@ -1414,7 +1136,6 @@ impl<F: File> Segments<F> {
     ) -> Result<Arc<Framed<F>>, Error> {
         let segment = self.tracked.get(&number).ok_or_else(|| anyhow!("no segment {number:?}"))?;
         match &segment.phase {
-            Phase::Framing { written: Some(framed), .. } => Ok(framed.clone()),
             Phase::Closed => {
                 if let Some(framed) = self.files.get(number) {
                     return Ok(framed);
@@ -1453,33 +1174,6 @@ impl<F: File> Segments<F> {
         self.framing.insert(number);
     }
 
-    /// cladefs: those of `framed`, segments being made durable, whose raw files' and logs' entries
-    /// no sync has made durable yet, which the making syncs first, before their framed files'
-    /// entries ([`make_durable`]): theirs alone, as a segment opened after them, the next's, needs
-    /// none of its own durable for theirs (TASK-369); and the flush syncing the directories after a
-    /// segment opened marks its entries durable ([`Segments::take_syncs`]), so that each is synced
-    /// once, mostly by that flush, long before its segment closes. An opening reads a framed file
-    /// whose raw file and log are gone unchecked, whole, and one whose raw file or log is gone as
-    /// durable, as those go once it is (`wal::recover`); one whose entries were never durable, a
-    /// crash may keep the framed file's entry and lose those, the framed file torn, read as whole,
-    /// or following one lost (TASK-310's crash rounds). The flush after a segment closes syncs the
-    /// next one's entries, a commit made in it durable then; nothing waits for that flush to frame
-    /// a segment. Each framing synced the directory of raw files after its framed file, making the
-    /// raw files' entries of the segments opened since durable before the next framing made theirs;
-    /// then each synced them first if none had, on a disk VMs share 0.7-3.8 s, the slowest part of
-    /// a framing left.
-    pub fn unsynced_entries(
-        &self,
-        framed: impl IntoIterator<Item = SegmentId>,
-    ) -> BTreeSet<SegmentId> {
-        framed.into_iter().filter(|number| self.unsynced_entries.contains(number)).collect()
-    }
-
-    /// cladefs: the entries of `synced`, segments opened, are durable now.
-    pub fn entries_synced(&mut self, synced: &BTreeSet<SegmentId>) {
-        self.unsynced_entries.retain(|number| !synced.contains(number));
-    }
-
     /// cladefs: where segment `number` stands for a commit sealing the extents in it, for why it
     /// copies them ([`crate::seals`], TASK-92.41).
     pub fn standing(&self, number: SegmentId) -> crate::seals::Standing {
@@ -1497,9 +1191,8 @@ impl<F: File> Segments<F> {
         matches!(self.tracked.get(&number), Some(Segment { phase: Phase::Framing { .. }, .. }))
     }
 
-    /// Whether segment `number` has already been framed and made durable on disk (`Phase::Closed`),
-    /// so its commits no longer need their raw segment or per-segment log synced.
-    pub fn is_framed_durable(&self, number: SegmentId) -> bool {
+    /// Whether segment `number` is framed, read from its framed file.
+    pub fn is_framed(&self, number: SegmentId) -> bool {
         matches!(self.tracked.get(&number), Some(Segment { phase: Phase::Closed, .. }))
     }
 
@@ -1514,96 +1207,6 @@ impl<F: File> Segments<F> {
     /// cladefs: the segments whose framings are running.
     pub fn framings(&self) -> &BTreeSet<SegmentId> {
         &self.framing
-    }
-
-    /// cladefs: the paths of the raw files, and logs, of the segments framed whose footers name no
-    /// commit past `durable`, the last durable, which may go: an opening reads their framed files
-    /// (TASK-153.8, TASK-165.9).
-    pub fn raw(&mut self, durable: u64) -> Vec<(SegmentId, Option<Arc<RawFile<F>>>)> {
-        let (going, staying) = std::mem::take(&mut self.raw)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(last, _)| *last <= durable);
-        self.raw = staying;
-        let mut retired = Vec::with_capacity(going.len());
-        for (_, number) in going {
-            if let Some(segment) = self.tracked.get_mut(&number) {
-                segment.log = None;
-            }
-            let handle = self.raw_open.remove(&number);
-            retired.push((number, handle));
-        }
-        retired
-    }
-
-    /// cladefs: oldest framed-but-unflushed raw handles past [`FULL_OPEN_LIMIT`] to write back
-    /// off-lock and release via [`Self::release_raw_handle`], bounding open raw descriptors even
-    /// when framing outpaces `flush()` (board 16815, review 947 #5454, review 949 #5463).
-    pub fn excess_raw_handles(&self) -> Vec<(SegmentId, Arc<RawFile<F>>)> {
-        let excess = self.raw_open.len().saturating_sub(FULL_OPEN_LIMIT);
-        if excess == 0 {
-            return Vec::new();
-        }
-        self.raw_open
-            .iter()
-            .filter(|(number, _)| self.tracked.get(number).is_none_or(|s| s.writers == 0))
-            .take(excess)
-            .map(|(&number, handle)| (number, Arc::clone(handle)))
-            .collect()
-    }
-
-    /// cladefs: drops the cached raw handle for framed segment `number` after its dirty pages
-    /// were written back cleanly (`Self::excess_raw_handles`, review 947 #5454, review 949 #5463).
-    pub fn release_raw_handle(&mut self, number: SegmentId) {
-        if self.tracked.get(&number).is_none_or(|s| s.writers == 0) {
-            self.raw_open.remove(&number);
-        }
-    }
-
-    /// cladefs: inline version of raw-handle eviction for the synchronous caller-thread framing
-    /// fallback (`make_written_durable_here`, review 947 #5454, review 949 #5463).
-    pub fn evict_excess_raw_inline(&mut self) {
-        let excess = self.raw_open.len().saturating_sub(FULL_OPEN_LIMIT);
-        if excess == 0 {
-            return;
-        }
-        let candidates: Vec<SegmentId> = self
-            .raw_open
-            .keys()
-            .copied()
-            .filter(|id| self.tracked.get(id).is_none_or(|s| s.writers == 0))
-            .take(excess)
-            .collect();
-        for number in candidates {
-            if let Some(handle) = self.raw_open.get(&number) {
-                match handle.file().write_back(0, u64::MAX) {
-                    Ok(()) => {
-                        self.raw_open.remove(&number);
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "extent store: keeping framed segment {number:?} raw handle open \
-                             after write-back error: {err}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// cladefs: whether `segment` still has a live log slot: open, full, being framed, failed, or
-    /// framed whose raw file and log have not yet retired via [`Segments::raw`].
-    pub fn has_log(&self, segment: SegmentId) -> bool {
-        self.tracked.get(&segment).is_some_and(|segment| segment.log.is_some())
-    }
-
-    /// cladefs: whether the cell keeps another spare log ([`SPARES`]).
-    pub fn wants_spare(&self) -> bool {
-        self.spares.len() < SPARES
-    }
-
-    /// cladefs: the log of `segment`, gone, is a spare now, at [`spare_path`].
-    pub fn spare(&mut self, segment: SegmentId) {
-        self.spares.push(segment);
     }
 
     /// The file of segment `number`, opened in `dir` if it isn't: the raw file of the open segment,
@@ -1671,59 +1274,8 @@ impl<F: File> Segments<F> {
         Some(self.files.get(number).map(|framed| framed.file.clone()))
     }
 
-    /// cladefs: the underlying file of closed segment `number`, if it is tracked and closed: what
-    /// an ephemeral cell punches freed runs out of (board 6905). Failing if it can't be opened,
-    /// never taken for one there is none of (board 6908).
-    pub fn closed_file<D: Dir<File = F>>(
-        &mut self,
-        dir: &D,
-        number: SegmentId,
-    ) -> Result<Option<Arc<F>>, Error> {
-        if !matches!(self.tracked.get(&number).map(|s| &s.phase), Some(Phase::Closed)) {
-            return Ok(None);
-        }
-        if let Some(framed) = self.files.get(number) {
-            return Ok(Some(framed.file.clone()));
-        }
-        let path = segment_path(number);
-        let keys = self.keys.of(number.cell);
-        let file = dir.open(&path, true).with_context(|| format!("opening {path}"))?;
-        let framed =
-            Arc::new(Framed::open(file, &path, &keys, crate::framed::unpacked_for(dir.host()))?);
-        Ok(Some(self.files.insert(number, framed).file.clone()))
-    }
-
-    /// Adds to `syncs` what the next commit's flush syncs of the segments': the open segment's
-    /// file, if it was written since the last commit, keeping its pages in the host's page cache,
-    /// as they go with it once it is framed and removed (TASK-92.23); and if one closed since, the
-    /// directories of open segments and of their logs. cladefs: not that of framed ones, whose
-    /// framings make their entries durable (`make_durable`): the commit needs none of them, and
-    /// each directory's sync was a journal commit of the host's file system's and a flush of its
-    /// disk's cache more for the commits' durability to wait for (TASK-310). Returns the segments
-    /// whose entries those directories' syncs make durable, the flush to mark them so once it
-    /// synced ([`Segments::entries_synced`]): a making of segments framed durable synced them
-    /// again, a journal commit more, before which a disk VMs share kept flushes' syncs waiting
-    /// seconds (TASK-369).
-    pub fn take_syncs(&mut self, syncs: &mut Syncs<F>) -> BTreeSet<SegmentId> {
-        if std::mem::take(&mut self.written) {
-            let Phase::Open { raw, .. } = &self.tracked[&self.open].phase else {
-                unreachable!("the open segment is open")
-            };
-            syncs.cached(raw.file().clone());
-        }
-        for (path, open) in self.closed_unsynced.drain(..) {
-            syncs.cached_path(path, open);
-        }
-        if !std::mem::take(&mut self.closed_since) || self.unsynced_entries.is_empty() {
-            return BTreeSet::new();
-        }
-        syncs.dir(cell_dir(OPEN_SEGMENTS, self.open.cell));
-        self.unsynced_entries.clone()
-    }
-
     /// Lets go of the segments no extent's data is in any more, closed and acknowledged in the
-    /// bucket (or covered by an ephemeral cell's local checkpoint), which no write is in progress
-    /// in, and returns them.
+    /// bucket, or an ephemeral cell's, which no write is in progress in, and returns them.
     pub fn reap(&mut self) -> Vec<Reaped> {
         let dead: Vec<SegmentId> = self.empty.iter().copied().collect();
         let mut reaped = Vec::with_capacity(dead.len());
@@ -1842,31 +1394,19 @@ impl<F: File> Unframed<F> {
         self.len
     }
 
-    /// Frames it in its framed file in `dir`, and returns that, written, not yet durable, under a
-    /// name of its own until it is ([`framing_path`]): what [`make_durable`] makes durable, with
-    /// its entry, together with others framed meanwhile, syncing nothing itself (TASK-310). Its raw
-    /// file may go once it is, and the commits its footer names are too. cladefs: the files of the
-    /// extents stored on their own its footer names are durable first, so that a framed file a
-    /// crash leaves whole names none torn (TASK-165.9). `ahead`, what looks ahead at its parts
-    /// took, by part, as it filled ([`Segments::take_seen`], TASK-400).
+    /// Frames it in its framed file in `dir`, under a name of its own until it is whole
+    /// ([`framing_path`]), and returns that, written back, so that its handle may go (TASK-401);
+    /// and its raw file too, if `raw_stays` for the records of the commits in it
+    /// ([`Segments::recording`]). `ahead`, what looks ahead at its parts took, by part, as it
+    /// filled ([`Segments::take_seen`], TASK-400).
     pub fn frame_as<D: Dir<File = F>>(
         &self,
         dir: &D,
         ahead: Vec<Option<Looked>>,
-        bucket_format: u32,
+        (bucket_format, raw_stays): (u32, bool),
     ) -> Result<Arc<Framed<F>>, Error> {
         // cladefs: timed, phase by phase (TASK-165.9), with its waits to run (TASK-336).
         let mut timing = Timing::since(Instant::now());
-        // The extents stored on their own it names, durable before it is, as a flush syncs them,
-        // several at once: synced by path so a segment naming many large extents never holds
-        // unbounded open FDs at once (board 12887).
-        let mut own = Syncs::default();
-        for extent in self.footer.own_extents() {
-            own.own_file(extent_path(extent), std::sync::Weak::new());
-            own.dir(cell_dir(EXTENTS, self.number.cell));
-        }
-        own.sync(dir)?;
-        timing.took(framing_phase::OWN);
         let footer = bucket_cell::layout::encode_segment_footer_as(&self.footer, bucket_format);
         let (path, raw_path) = (framing_path(self.number), open_segment_path(self.number));
         let raw_file = match &self.raw {
@@ -1888,114 +1428,29 @@ impl<F: File> Unframed<F> {
                     return Err(err);
                 }
             };
+        if raw_stays && !Arc::ptr_eq(&framed.file, raw_file.file()) {
+            write_back_by_pieces(&**raw_file.file())?;
+        }
+        write_back_by_pieces(&*framed.file)?;
+        // Its size checked, as an unaligned direct write whose `set_len` failed pads it (review 257
+        // #1404).
+        let (actual, expected) = (framed.file.size()?, framed.size());
+        ensure!(
+            actual == expected,
+            "framed segment {:?} is {actual} bytes, not {expected}",
+            self.number
+        );
+        let named = segment_path(self.number);
+        dir.rename(&path, &named).with_context(|| format!("renaming {path} {named}"))?;
+        timing.took(framing_phase::BACK);
         timings::framed(self.number, how, timing.end());
         Ok(framed)
     }
 }
 
-/// cladefs: makes `framed`, segments of `cell` framed since the last such call, whose framings
-/// wrote them, the oldest written at `since`, durable together: each framed file synced, several
-/// at once, then renamed its segment's ([`framing_path`]), and the directory of framed files, their
-/// entries, synced once for them all (TASK-310); first, if `entries`, the directories of raw files
-/// and logs, for the segments opened since they were last synced ([`Segments::unsynced_entries`]),
-/// so that no framed file's entry is durable before its raw file's and log's. Each framing synced
-/// its own file, then the directories of framed and of raw files, one after another: three syncs,
-/// each a journal commit of the host's file system and a flush of its disk's cache, whose queue a
-/// disk VMs share keeps full, 2-4 s each with eight VMs writing at once, the framings after it
-/// waiting (TASK-92.41's A/B on the test host). The segments' framings end once it returns: what
-/// waits for their framed files to be durable waits for that (the uploader, a closing between
-/// commits, a cell's closing), and their raw files and logs go no sooner, as before. A crash
-/// meanwhile may keep any of the framed files whole, each torn or not as the others are, under its
-/// own name or its segment's: an opening removes the first, and reads one whole only while those
-/// before it are whole too, checking each whose raw file is still there, and closes again from its
-/// raw file and log any after the first that isn't (`wal::recover`).
-pub(crate) fn make_durable<D: Dir>(
-    dir: &D,
-    cell: u64,
-    (framed, entries, logged): (&[(SegmentId, Arc<Framed<D::File>>)], bool, &[bool]),
-    since: Instant,
-) -> Result<(), Error> {
-    debug_assert_eq!(framed.len(), logged.len());
-    // Where the segments are framed, written, not yet durable: their framings still running.
-    fail::fail_point!("segments::making_durable");
-    let mut timing = Timing::since(since);
-    timing.took(durable::WAIT);
-    if entries {
-        let mut opened = Syncs::default();
-        opened.dir(cell_dir(OPEN_SEGMENTS, cell));
-        opened.sync_dirs(dir)?;
-    }
-    timing.took(durable::ENTRIES);
-    // cladefs: each written back a piece at a time, waiting for each, then synced: so that its
-    // sync, and the syncs of the daemon's turns, which the host's journal makes wait for what was
-    // begun before them, find little of it to write at once, as a framed segment's 32 MiB synced
-    // at once kept them waiting up to a second (GCE r728, TASK-165.9). Its framing waited for
-    // each piece itself, 1.0-2.7 s a framing behind a disk VMs share (TASK-401), and the uploader
-    // waited for the framing: it reads the framed file through the host's page cache now, which
-    // holds what the framing wrote ([`crate::read_object`]).
-    let mut syncs = Syncs::default();
-    for (_, framed) in framed {
-        write_back_by_pieces(&*framed.file)?;
-        syncs.file(framed.file.clone());
-    }
-    syncs.dir(cell_dir(SEGMENTS, cell));
-    syncs.sync_files(dir)?;
-    // Verify each framed inode's physical size matches its logical framed length before renaming
-    // it durable so a retried sync after an unaligned direct-write `set_len` failure can never
-    // publish a padded/malformed frame (review 257 #1404).
-    for (number, framed) in framed {
-        let actual = framed.file.size()?;
-        let expected = framed.size();
-        if actual != expected {
-            return Err(Error::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "framed segment {number:?} size mismatch before publish: \
-                     actual {actual} != expected {expected}"
-                ),
-            )));
-        }
-    }
-    timing.took(durable::FILES);
-    for (i, &(number, _)) in framed.iter().enumerate() {
-        let (from, to) = (framing_path(number), segment_path(number));
-        rename_framed(dir, &from, &to)?;
-        // cladefs: wal::recover detects a missing earlier framed segment via `raw && own` (a
-        // durable log file). When either adjacent segment in a multi-segment batch has no durable
-        // log yet (lazy log creation, board 11709), flush `SEGMENTS` between renames so the later
-        // framed segment can never survive a crash without the earlier one.
-        if i + 1 < framed.len() && (!logged[i] || !logged[i + 1]) {
-            syncs.sync_dirs(dir)?;
-            dir.barrier()?;
-        }
-    }
-    syncs.sync_dirs(dir)?;
-    dir.barrier()?;
-    timing.took(durable::DIRS);
-    timings::made_durable(cell, framed.len(), timing.end());
-    Ok(())
-}
-
-/// Renames a framed segment `from` -> `to`, tolerating `ENOENT` when `to` is already in place
-/// from an earlier `make_durable` attempt whose `sync_dirs` / `barrier` failed transiently
-/// (board 15015, review 245).
-fn rename_framed<D: Dir>(dir: &D, from: &str, to: &str) -> Result<(), Error> {
-    match dir.rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => match dir.open(to, true) {
-            Ok(_) => Ok(()),
-            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
-                Err(Error::new(err).context(format!("renaming {from} {to}")))
-            }
-            Err(open_err) => Err(Error::new(open_err).context(format!("checking renamed {to}"))),
-        },
-        Err(err) => Err(Error::new(err).context(format!("renaming {from} {to}"))),
-    }
-}
-
 /// cladefs: writes `file`, a framed file, back to the host's disk a piece of [`WRITTEN_BACK`] bytes
-/// at a time, waiting for each ([`make_durable`]): what of it is written back already, an in-place
-/// framing's raw data, the guest's writes wrote back, it waits for no more.
+/// at a time, waiting for each: what of it is written back already, an in-place framing's raw data,
+/// the guest's writes wrote back, it waits for no more.
 fn write_back_by_pieces<F: File>(file: &F) -> io::Result<()> {
     let size = file.size()?;
     for at in (0..size).step_by(WRITTEN_BACK as usize) {
@@ -2005,8 +1460,8 @@ fn write_back_by_pieces<F: File>(file: &F) -> io::Result<()> {
 }
 
 /// cladefs: the bytes written to the open segment since the last commit from which the guest is
-/// filling it ([`Segments::filling`]): more than the flush of a daemon's turn writes at once
-/// ([`WRITTEN_BEHIND_MOST`]), a bulk write's, not a journal's or a database's between its commits.
+/// filling it ([`Segments::filling`]): a bulk write's, not a journal's or a database's between its
+/// commits.
 pub(crate) const FILLING: u64 = 8 << 20;
 
 /// cladefs: total bytes already in the open segment from which active writes across frequent
@@ -2024,12 +1479,9 @@ pub(crate) const FILLING_ACTIVE: Duration = Duration::from_secs(2);
 pub(crate) const WRITE_BEHIND: u64 = 1 << 20;
 
 /// cladefs: the most bytes of the open segment's raw file whose writing back began that its writes
-/// go on past, not waiting for it ([`Segments::write_behind`]): what the sync of a daemon's turn
-/// writes of what its guest wrote, at most, but for the writes in progress then. A guest's burst
-/// outran the host's disk, up to 300 MB a second under pgbench against some 200, and its writing
-/// back, begun but not waited for, filled the disk's queue as waiting in the host's page cache did:
-/// the syncs of the turns after waited behind it, up to 0.6 s (GCE r956, TASK-221). Waiting, its
-/// writes go on as fast as the disk takes them.
+/// go on past, not waiting for it ([`Segments::write_behind`]): a guest's burst outruns the host's
+/// disk, and its pages not yet written back are the daemon's memory. Waiting, its writes go on as
+/// fast as the disk takes them (TASK-221).
 pub(crate) const WRITTEN_BEHIND_MOST: u64 = 8 << 20;
 
 /// cladefs: what of the open segment's raw file to write back, a write to it done
@@ -2040,9 +1492,8 @@ pub(crate) struct Behind<F> {
     pub wait: Option<(u64, u64)>,
 }
 
-/// cladefs: the bytes of a framed file [`make_durable`] writes back at a time, waiting for each,
-/// before it syncs it ([`File::write_back`]): what a sync behind it, a daemon's turn's, waits for
-/// at most, as the host's disk writes them.
+/// cladefs: the bytes of a framed file written back at a time, waiting for each
+/// ([`File::write_back`]): what the disk's other writers wait behind at most.
 pub(crate) const WRITTEN_BACK: u64 = 1 << 20;
 
 /// cladefs: what a segment's looks ahead at its parts took as it filled, for its framing, which
@@ -2086,7 +1537,7 @@ impl Ahead {
         if self.looked.len() <= part {
             self.looked.resize_with(part + 1, || None);
         }
-        self.look = self.look.plus(seen.look);
+        self.look = seen.look.map_or(self.look, |look| self.look.plus(look));
         let held = match self.look.saves_little() {
             true => {
                 self.looked.iter_mut().flatten().for_each(|looked| looked.held = None);
@@ -2134,7 +1585,7 @@ fn frame_segment<D: Dir>(
     (raw_path, raw): (&str, &Arc<RawFile<D::File>>),
     (len, quiet, ephemeral, ahead): (u64, bool, bool, Vec<Option<Looked>>),
     (footer, encrypting): (&[u8], bucket_cell::layout::EncryptionKey<'_>),
-    timing: &mut Timing<4>,
+    timing: &mut Timing<{ timings::FRAMING_PHASES.len() }>,
 ) -> Result<(Arc<Framed<D::File>>, How), Error> {
     let started = Instant::now();
     // cladefs: in place, whole sectors of its raw file, its object their sectors under the raw
@@ -2233,7 +1684,8 @@ fn frame_segment<D: Dir>(
     // compressing no more of them: compressing every part to tell was most of what framings took
     // with eight VMs framing at once, up to 0.9 s each; else by them all (TASK-310). The parts
     // packed ahead, held, held no more either way.
-    let look = read_parts.iter().fold(Look::default(), |look, part| look.plus(part.seen.look));
+    let looks = read_parts.iter().filter_map(|part| part.seen.look);
+    let look = looks.fold(Look::default(), Look::plus);
     let sampled = in_place_maybe && look.saves_little();
     if !sampled {
         framing::fill(&**raw, len, &mut read_parts)?;
@@ -2285,8 +1737,6 @@ fn frame_segment<D: Dir>(
             // framing ends, which its cell says ([`LocalCell::framing`](crate::LocalCell::framing),
             // TASK-189).
             fail::fail_point!("segments::framing");
-            // cladefs: written, its writing back left to the making durable after, which writes
-            // it back a piece at a time before it syncs it ([`make_durable`], TASK-401).
             // When an in-place framing fell back because `Dir::link` is unsupported, `tail` is an
             // `Encryption::Sectors` tail covering the raw XTS sectors `0..len` (not `packed`), so
             // copy the raw sectors into the fresh file before writing `tail` (board 14726,
@@ -2351,14 +1801,6 @@ fn write_framed<F: File>(file: &F, bytes: &[u8], offset: u64) -> io::Result<()> 
     Ok(())
 }
 
-/// cladefs: frames a segment's data, `raw`, its raw file at `raw_path`, its parts stored raw, in
-/// place ([`frame_segment`]), the file as it stores them, encrypted or not: `tail` appended at
-/// `end`, the end of its data, in the clear as any object's tail is (TASK-411.23), which the making
-/// durable after writes back (TASK-401: written back here, a tail of a few KiB waited 1.5 s behind
-/// the disk's queue); and the file linked at `path`, its framed file's. Its raw path goes once the
-/// commits its footer names are durable, as a raw file does ([`Segments::raw`]): an opening finding
-/// the framed file torn closes the segment again from its raw file and log, as one framed in a
-/// copy. None if `dir` links no files.
 /// Creates a framing file at `path`, removing any partial leftover from an earlier transient
 /// failure whose cleanup unlink failed so retries never hit `EEXIST` (board 15015, review 245).
 fn create_fresh_framing<D: Dir>(dir: &D, path: &str) -> io::Result<D::File> {
@@ -2385,6 +1827,10 @@ fn link_fresh_framing<D: Dir>(dir: &D, raw_path: &str, path: &str) -> io::Result
     }
 }
 
+/// cladefs: frames a segment's data, `raw`, its raw file at `raw_path`, its parts stored raw, in
+/// place ([`frame_segment`]), the file as it stores them, encrypted or not: `tail` appended at
+/// `end`, the end of its data, in the clear as any object's tail is (TASK-411.23); and the file
+/// linked at `path`, its framed file's. None if `dir` links no files.
 fn frame_in_place<D: Dir>(
     dir: &D,
     (raw_path, raw): (&str, &Arc<D::File>),
@@ -2398,7 +1844,6 @@ fn frame_in_place<D: Dir>(
         Err(err) if err.kind() == io::ErrorKind::Unsupported => return Ok(None),
         Err(err) => return Err(Error::new(err).context(format!("linking {raw_path} at {path}"))),
     }
-    // As a framed file in its directory, not yet synced.
     fail::fail_point!("segments::framing");
     IN_PLACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Some(raw.clone()))
@@ -2470,13 +1915,12 @@ type Run = (ExtentId, u64, u64);
 
 /// What the commits since a segment opened made, as its footer says: their contents
 /// ([`commit_contents`]) folded, each over those before, so that applying it to the cell's state
-/// as of any of those commits gives its state as of the last. cladefs: one fold, of the commits as
-/// they are made and of the records of a segment's log of them alike (TASK-165.9).
+/// as of any of those commits gives its state as of the last.
 #[derive(Default)]
 struct Window {
     /// Its first commit's epoch.
     first: u64,
-    /// cladefs: its last commit's, if it has one: the commit its footer names (TASK-92.41).
+    /// cladefs: its last commit's tag, if it has one: the commit its footer names (TASK-92.41).
     last: Option<u64>,
     /// The cell whose extents are stored on their own.
     cell: u64,
@@ -2508,20 +1952,9 @@ impl Window {
     /// they sealed, and are the footer's; what it seals is no free of the footer's, though freed
     /// before, as readers apply its frees after its extents (TASK-79.1).
     fn fold(&mut self, commit: &Contents) {
-        self.try_fold(commit).expect("live segment window fold invariants")
-    }
-
-    /// Fallible [`Window::fold`] for untrusted WAL recovery records: checks cumulative byte sums
-    /// against `u64` overflow and refuses multiple continued commits in one segment (review 388
-    /// #2344).
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn try_fold(&mut self, commit: &Contents) -> Result<(), Error> {
         for extent in &commit.frees {
             if let Some((_, len)) = self.sealed.remove(extent) {
-                self.sealed_bytes = self
-                    .sealed_bytes
-                    .checked_sub(len)
-                    .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes underflow"))?;
+                self.sealed_bytes -= len;
             }
             self.frees.insert(*extent);
         }
@@ -2531,18 +1964,12 @@ impl Window {
             .map(|&(sequence, len)| (ExtentId::new(self.cell, sequence), (None, len)));
         let runs =
             commit.extents.iter().map(|&(extent, offset, len)| (extent, (Some(offset), len)));
-        for (extent, sealed) in runs.chain(own).collect::<Vec<_>>() {
+        for (extent, sealed) in runs.chain(own) {
             self.frees.remove(&extent);
-            if let Some((_, prev)) = self.sealed.insert(extent, sealed) {
-                self.sealed_bytes = self
-                    .sealed_bytes
-                    .checked_sub(prev)
-                    .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes underflow"))?;
+            if let Some((_, before)) = self.sealed.insert(extent, sealed) {
+                self.sealed_bytes -= before;
             }
-            self.sealed_bytes = self
-                .sealed_bytes
-                .checked_add(sealed.1)
-                .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes overflow"))?;
+            self.sealed_bytes += sealed.1;
         }
         if commit.root.is_some() {
             self.root.clone_from(&commit.root);
@@ -2552,13 +1979,12 @@ impl Window {
         }
         self.versions.extend_from_slice(&commit.versions);
         if let Some(&last) = commit.commits.last() {
-            self.last = Some(epoch_of(last));
+            self.last = Some(last);
         }
         if let Some(continued) = &commit.continued {
-            ensure!(self.continued.is_none(), "a segment goes on with two commits");
+            debug_assert!(self.continued.is_none(), "a segment goes on with two commits");
             self.continued = Some(continued.clone());
         }
-        Ok(())
     }
 
     /// The footer's contents, of `commits`, naming `next_sequence`.
@@ -2584,102 +2010,12 @@ impl Window {
     }
 }
 
-/// cladefs: the contents of a segment of `cell`'s whose commits' contents are `commits`, in order,
-/// as its footer names them: their last commit, and the largest next sequence number they name
-/// (TASK-165.9). The one fold of a segment's commits ([`Window`]), of a log of them as of the
-/// commits as they are made. Fails if cumulative lengths overflow `u64`, multiple records continue
-/// commits, or the folded contents fail [`Contents::validate`] (review 388 #2344).
-pub(crate) fn fold(cell: u64, commits: &[Contents]) -> Result<Contents, Error> {
-    let mut window = Window::starting(cell, 0);
-    for commit in commits {
-        window.try_fold(commit)?;
-    }
-    // cladefs: the last a commit's record names: a segment's last record may go on with a commit,
-    // naming none (TASK-92.41).
-    let last = commits.iter().rev().find(|commit| !commit.commits.is_empty());
-    let last = last.map_or(Vec::new(), |last| last.commits.clone());
-    let next_sequence = commits.iter().map(|commit| commit.next_sequence).max().unwrap_or(0);
-    let contents = window.contents(last, next_sequence);
-    contents.validate().context("folded segment contents")?;
-    Ok(contents)
-}
-
-/// cladefs: writes the header of `segment`'s log, its records salted `salt`, to `log`, and syncs it
-/// (`wal::log_header_as`), MACed by `encryption`, tagged with cell-directory version `format`.
-fn write_header<F: File>(
-    log: &F,
-    salt: u64,
-    segment: SegmentId,
-    encryption: &RawEncryption,
-    format: u32,
-) -> io::Result<()> {
-    let header = log_header_as(salt, segment, encryption, format);
-    log.write_at(&header, 0)?;
-    crate::written::wrote(crate::written::Kind::Log, header.len());
-    log.sync()
-}
-
-/// cladefs: creates (or recycles `spare` into) `segment`'s log file in `dir`, writing and syncing
-/// its salted header before renaming any spare so a crash never leaves a previous segment's header
-/// under `segment`'s name (TASK-301, TASK-310 crash round 270, board 11709). Called off
-/// `LocalCell::state` lock by the first flush appending records to `segment` (board 1770).
-pub(crate) fn create_log_file<D: Dir>(
-    dir: &D,
-    segment: SegmentId,
-    salt: u64,
-    encryption: &RawEncryption,
-    spare: Option<SegmentId>,
-) -> Result<Arc<D::File>, Error> {
-    let path = log_path(segment);
-    let format = crate::layout::format_for_dir(dir)?;
-    let headed = |log: D::File| -> io::Result<D::File> {
-        write_header(&log, salt, segment, encryption, format)?;
-        Ok(log)
-    };
-    let create_fresh = || -> io::Result<D::File> {
-        let log = match dir.create(&path, false) {
-            Ok(log) => log,
-            // An earlier attempt created the file before `write_header` failed transiently
-            // (board 15015): open and overwrite its header rather than failing with EEXIST.
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => dir.open(&path, false)?,
-            Err(err) => return Err(err),
-        };
-        if let Err(err) = write_header(&log, salt, segment, encryption, format) {
-            // Remove the unheaded file so a retry starts cleanly; ignore remove failure since the
-            // AlreadyExists arm above handles a leftover file.
-            let _ = dir.remove(&path);
-            return Err(err);
-        }
-        Ok(log)
-    };
-    let reused = spare.map(|spare| {
-        let spare = spare_path(spare);
-        let log = headed(dir.open(&spare, false)?)?;
-        dir.rename(&spare, &path)?;
-        Ok::<_, io::Error>(log)
-    });
-    let log = match reused {
-        Some(Ok(log)) => log,
-        Some(Err(error)) => {
-            log::warn!("extent store: reusing a spare log for {segment:?}: {error}");
-            create_fresh()?
-        }
-        None => create_fresh()?,
-    };
-    Ok(Arc::new(log))
-}
-
-/// cladefs: the phase and encryption of a new open segment, `segment`, creating only its raw file
-/// in `dir` with zero `fsync`s under `LocalCell::state` lock (board 11709, board 1770). Its log
-/// file is created lazily off the state lock on the first flush recording commits in it
-/// ([`create_log_file`]).
+/// cladefs: the phase of a new open segment, `segment`, its raw file made in `dir`.
 fn create_open<D: Dir>(
     dir: &D,
     segment: SegmentId,
     encrypting: bucket_cell::layout::EncryptionKey<'_>,
-) -> Result<(Phase<D::File>, Arc<RawEncryption>), Error> {
-    // cladefs: encrypted, as every cell is, under its cell's newest DEK (TASK-411.5).
-    let encryption = new_encryption(encrypting);
+) -> Result<Phase<D::File>, Error> {
     let path = open_segment_path(segment);
     let file = match dir.create(&path, true) {
         Ok(file) => file,
@@ -2691,14 +2027,10 @@ fn create_open<D: Dir>(
         }
         Err(err) => return Err(err.into()),
     };
-    let raw = Arc::new(RawFile::new(file, encryption.clone()));
-    Ok((Phase::Open { raw }, encryption))
-}
-
-/// cladefs: the encryption of a new segment's raw file and log, under `encrypting`'s DEK, its
-/// cell's newest, from a salt of their own (TASK-411.5).
-fn new_encryption((dek, key): bucket_cell::layout::EncryptionKey<'_>) -> Arc<RawEncryption> {
-    Arc::new(RawEncryption::new(dek, key))
+    // cladefs: encrypted, as every cell is, under its cell's newest DEK, from a salt of its own
+    // (TASK-411.5).
+    let (dek, key) = encrypting;
+    Ok(Phase::Open { raw: Arc::new(RawFile::new(file, Arc::new(RawEncryption::new(dek, key)))) })
 }
 
 /// The cell's epoch of the last commit of the segment whose footer is `footer`. cladefs: the one it
@@ -2710,8 +2042,7 @@ pub(crate) fn footer_last(footer: &Footer) -> u64 {
     continued.or(contents.commits.last().copied()).map_or(0, epoch_of)
 }
 
-/// The footer of a closed segment, `bytes`: none if the segment closed with none, as one whose
-/// footer named commits not durable, which opening its cell closes again.
+/// The footer of a closed segment, `bytes`: none if the segment closed with none.
 pub(crate) fn segment_footer(bytes: &[u8]) -> Result<Option<Footer>, Error> {
     if bytes.is_empty() {
         return Ok(None);

@@ -205,6 +205,16 @@ async fn online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_
         .await
         .unwrap();
 
+    // Closed by its daemon, not merely uploaded: a cell in memory writes its head as it goes, in the
+    // format of that moment.
+    madsim::time::timeout(Duration::from_secs(30), async {
+        let in_memory = || daemon_on(host.id()).unwrap().held().cells;
+        while in_memory().keys().any(|cell| [closed, parent].contains(cell)) {
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("cells uploaded, which nobody has, never closed");
     assert_eq!(world.decode_head(closed).await.unwrap().format, 46);
     assert_eq!(world.decode_head(parent).await.unwrap().format, 46);
 
@@ -867,16 +877,5 @@ async fn taking_a_cell_a_killed_storage_sweep_took_heals_it() {
     });
     taking.await.unwrap();
     swept.write_on(2).await;
-    swept.assert_whole().await;
-}
-
-/// What a killed sweep left of a closed cell, the host that has its directory puts right as it
-/// starts again.
-#[madsim::test]
-async fn restarting_the_host_of_a_cell_a_killed_storage_sweep_took_heals_it() {
-    let swept = SweptWorld::after(Sweep::Killed).await;
-    restart_host(swept.world.node(1).id()).await;
-    swept.world.wait_storage(CURRENT_STORAGE).await;
-    madsim::time::sleep(Duration::from_secs(600)).await;
     swept.assert_whole().await;
 }

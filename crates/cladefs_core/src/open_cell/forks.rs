@@ -6,7 +6,7 @@
 
 use super::*;
 
-impl OpenCell {
+impl LiveCell {
     /// cladefs: forks the open cell, as of its last commit, made uploaded first, and returns the
     /// fork's cell: a new cell of `cell`, its ID the bucket's to give (`bucket_cell::objectid`,
     /// TASK-364), holding what it holds, whose open cell is a new directory at `path`, which
@@ -48,8 +48,8 @@ impl OpenCell {
             cell,
             owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
         };
-        let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
-            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
+        let inherited = |to: &HostDir| -> anyhow::Result<()> {
+            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, to)?)
         };
         let forking = host_cell::fork_ephemeral_on(
             &self.host,
@@ -75,7 +75,7 @@ impl OpenCell {
         Ok(host_cell::new_cell(uploader.bucket(), tenant).await.map_err(upload_errno)?)
     }
 
-    /// cladefs: forks the open cell as [`OpenCell::fork`] does, to `cell`, whatever its ID: so the
+    /// cladefs: forks the open cell as [`LiveCell::fork`] does, to `cell`, whatever its ID: so the
     /// tests make a fork whose child's ID another cell took, which IDs given out by the bucket
     /// never are, to show a fork refuses it (`EEXIST`) and harms no other cell (TASK-79.82).
     pub async fn fork_to(&self, path: impl AsRef<Path>, cell: CellId) -> Result<(), Error> {
@@ -88,7 +88,7 @@ impl OpenCell {
 
     /// cladefs: forks the open cell into a pre-allocated `cell` after checking cross-tenant fork
     /// permission ([`host_cell::may_fork_into`]), so daemon restore forks can place directly at
-    /// `<disk>/cells/<TENANT>/<CELL>` without losing deferred durability (board 7420).
+    /// `<disk>/cells/<TENANT>/<CELL>`.
     pub async fn fork_into(&self, path: impl AsRef<Path>, cell: CellId) -> Result<(), Error> {
         let forking = async {
             let admitted = self.admit(Changing::Cell)?;
@@ -136,8 +136,8 @@ impl OpenCell {
         };
         // cladefs: what is attached to it stays attached to the fork, a restored VM's too; and what
         // is public of it, and what it was forked from.
-        let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
-            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
+        let inherited = |to: &HostDir| -> anyhow::Result<()> {
+            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, to)?)
         };
         host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
         host_cell::fork_on(&self.host, admitted.local(), uploader, path, child, inherited).await

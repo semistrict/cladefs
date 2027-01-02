@@ -147,20 +147,22 @@ service Cladefsd {
   // Drop a live grant or disposable staging before quiescence. No head changes.
   rpc CancelCellPreCopy(CancelCellPreCopyRequest) returns (CancelCellPreCopyResponse);
   rpc PreCopyCellHandover(PreCopyCellHandoverRequest) returns (PreCopyCellHandoverResponse);
-  // With the guest paused, make its last commit local and skip the upload
-  // wait on release. Release and reopen even when cancelling the move.
+  // With the guest paused, name its last commit and its writer, for the move's plan.
   rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
-  // Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
-  // an offer is good for one move, until the cell is next opened here or anything else writes its
-  // head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+  // Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
+  // isn't written, unless the destination may be the backup peer that has what the bucket lacks of
+  // a WAL cell (HandoverCell.target_incarnation): that is uploaded first, as one host would have all
+  // of it otherwise. The cell stays in the source's memory as it is: a VM that comes back to it here
+  // ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
+  // none of a cell that is open (EBUSY).
   rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
-  // On the destination, pull the cell whole and sync it, then move it with one write of its head.
+  // On the destination, pull the cell whole, then move it with one write of its head.
   // Retry the same request after an error, a restart or a lost reply; or abort on the source,
   // which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
   // it has, end the move with FinishCellHandover on the source.
   rpc ReceiveCellHandover(ReceiveCellHandoverRequest) returns (ReceiveCellHandoverResponse);
   // On the source, once the destination received the cell: removes the copy that the plan moved it
-  // from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+  // from, which is of no more use, and which the source removes by itself later otherwise. Succeeds
   // once that copy is gone for good, and again when retried. However late, it removes no other copy
   // of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
   // host, so that success says only that the host asked has no copy that this plan left, not where
@@ -169,9 +171,7 @@ service Cladefsd {
   // Peer WAL backup had are in that copy alone, and go with it.
   // FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
   // use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
-  // cell itself, as the destination does; or if the host that got an ephemeral cell was
-  // decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
-  // as of a disk (EIO): ask again.
+  // cell itself, as the destination does. Any other failure, as of a disk (EIO): ask again.
   rpc FinishCellHandover(FinishCellHandoverRequest) returns (FinishCellHandoverResponse);
   // Cancel a move that hasn't happened: end one that has with FinishCellHandover.
   // Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
@@ -199,8 +199,9 @@ service Cladefsd {
   rpc ResizeCell(ResizeCellRequest) returns (ResizeCellResponse);
   // Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
   // its branch in object storage with that token from then on, which a later placement's exceeds,
-  // so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
-  // changed, if this host has the cell by a later placement.
+  // so that a placement cut off takes no branch back from the one after it. A cell in the daemon's
+  // memory stays there as it is, with the commits its bucket lacks. ESTALE, and nothing changed, if
+  // this host has the cell by a later placement.
   rpc PlaceCell(PlaceCellRequest) returns (PlaceCellResponse);
   // Makes a cell a public base, and the branches it inherited from: their pages are cached once,
   // in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -226,15 +227,15 @@ service Cladefsd {
   // Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
   // as before a clean stop.
   rpc SyncCell(SyncCellRequest) returns (SyncCellResponse);
-  // What a cell is, and holds. Of a cell a VM process has open, as it has it, at no cost however
-  // many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
-  // branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
+  // What a cell is, and holds. Of a cell in the daemon's memory, as it is there, at no cost however
+  // many extents it holds; of another, as its directory and its branch's head say, which the daemon
+  // doesn't take: time, and memory till then, as its extents (TASK-454).
   rpc StatCell(StatCellRequest) returns (StatCellResponse);
   // Reports the local disk governor's charge without opening the cell, recovering its
   // log or contacting the bucket. A directory not yet counted is inventoried once.
   rpc GetCellDiskUsage(GetCellDiskUsageRequest) returns (GetCellDiskUsageResponse);
-  // Lists the cells the daemon serves: those VM processes write, and those it has open for its own
-  // work, with what StatCell says of each (TASK-50.5).
+  // Lists the cells in the daemon's memory: those VM processes write, those it works on itself, and
+  // those with commits left to upload, with what StatCell says of each (TASK-50.5).
   rpc ListCells(ListCellsRequest) returns (ListCellsResponse);
   // What the daemon did since it started: counters, which only grow.
   rpc GetCounters(GetCountersRequest) returns (GetCountersResponse);
@@ -1114,8 +1115,8 @@ message StatCellResponse {
   uint64 inherited = 8;
   // The commit number of its latest commit.
   uint64 committed = 9;
-  // Whether its commits upload to the daemon's bucket now: while a VM process has it open, as
-  // writer. If not, the fields below are zero (TASK-50.5).
+  // Whether its commits upload to the daemon's bucket now: while it is in the daemon's memory,
+  // unless it is an ephemeral one. If not, the fields below are zero (TASK-50.5).
   bool uploading = 10;
   // The fencing token of its writer's taking of its branch's head: this host's placement's.
   uint64 taken_token = 11;
@@ -1722,7 +1723,9 @@ message HandoverCell {
   // QuiesceCellHandover.
   // Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
   uint64 source_incarnation = 7;
-  // Destination host incarnation (GetStats) for an ephemeral cell hand-over.
+  // Destination host's boot_id (GetStats). An ephemeral cell's hand-over needs it. A persistent
+  // cell's should have it: the destination refuses a plan that names another host (ESTALE), and
+  // StartCellHandover waits for uploads if this is the cell's backup peer, or zero.
   uint64 target_incarnation = 8;
 }
 
@@ -1760,17 +1763,14 @@ message StartCellHandoverRequest {
   reserved 2;
   reserved "transfer";
 }
-// A cell as its source closed it, for one move of it. Any write of the cell's head since
-// ends it: its move, an abort, or the cell's next opening at the source.
+// A cell as its source offers it, for one move of it. Any write of the cell's head since
+// ends it: its move, an abort, or its VM's coming back to the source.
 message CellOffer {
   uint64 copy = 1; // the source's directory of the cell
   uint64 swaps = 2; // the writes of the cell's head so far
-  // The last commit of the cell's log, if the source knows that the directory and the bucket hold
-  // every commit answered for: absent, the cell's backup peer may be alone in having some, and the
-  // target opens the cell only with that peer.
+  // Never set since 2027-01: the source sends the cell's index with its files.
   optional uint64 whole_through = 3;
-  // The epoch of the cell's last writer: with a backup peer of a later one, whole_through no longer
-  // holds. 0 from a build before it.
+  // Never set since 2027-01, as whole_through.
   uint64 epoch = 4;
 }
 message StartCellHandoverResponse {

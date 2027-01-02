@@ -415,7 +415,6 @@ pub struct LocalStats {
     pub copied_bytes: u64,
     pub framed_bytes: u64,
     pub own_bytes: u64,
-    pub log_bytes: u64,
     pub relocated_bytes: u64,
     pub total_written_bytes: u64,
     pub write_calls: u64,
@@ -446,16 +445,14 @@ impl LocalStats {
         let copied_bytes = w_after.copied.saturating_sub(w_before.copied);
         let framed_bytes = w_after.framed.saturating_sub(w_before.framed);
         let own_bytes = w_after.own.saturating_sub(w_before.own);
-        let log_bytes = w_after.log.saturating_sub(w_before.log);
         let relocated_bytes = w_after.relocated.saturating_sub(w_before.relocated);
         let total_written_bytes =
-            raw_bytes + copied_bytes + framed_bytes + own_bytes + log_bytes + relocated_bytes;
+            raw_bytes + copied_bytes + framed_bytes + own_bytes + relocated_bytes;
         Self {
             raw_bytes,
             copied_bytes,
             framed_bytes,
             own_bytes,
-            log_bytes,
             relocated_bytes,
             total_written_bytes,
             write_calls: w_after.writes.saturating_sub(w_before.writes),
@@ -773,13 +770,12 @@ pub fn print_detail(r: &WorkloadReport) {
         r.block_device.sparse_chunks,
     );
     println!(
-        "  local:    written={} (raw={} copied={} framed={} own={} log={} reloc={})  writes={}  framings(in_place={} copy={})  relocs={}  inline_cleanup(rounds={} del={})  peak_disk(alloc={} logical={})  lag_wait={:.1}ms",
+        "  local:    written={} (raw={} copied={} framed={} own={} reloc={})  writes={}  framings(in_place={} copy={})  relocs={}  inline_cleanup(rounds={} del={})  peak_disk(alloc={} logical={})  lag_wait={:.1}ms",
         fmt_bytes(r.local.total_written_bytes),
         fmt_bytes(r.local.raw_bytes),
         fmt_bytes(r.local.copied_bytes),
         fmt_bytes(r.local.framed_bytes),
         fmt_bytes(r.local.own_bytes),
-        fmt_bytes(r.local.log_bytes),
         fmt_bytes(r.local.relocated_bytes),
         r.local.write_calls,
         r.local.framings_in_place,

@@ -291,8 +291,8 @@ impl<D: Dir> LocalCell<D> {
 
     /// The raw file of `extent`, not open, made for its writes until it is sealed. cladefs: one
     /// left at its path holds nothing the extent does, as no open extent's writes go to it: a
-    /// free's, of the extent while it was open, which the next commit's flush removes. It makes
-    /// way, so that the extent may be written anew before that flush (TASK-79.5). cladefs:
+    /// free's, of the extent while it was open, which the cell's tidying removes. It makes
+    /// way, so that the extent may be written anew before that (TASK-79.5). cladefs:
     /// encrypted under its cell's newest DEK, from a salt of its own kept in memory alone, as the
     /// file never outlives the process: an opening removes those left (TASK-411.5).
     fn create_raw(&self, extent: ExtentId, opening: u64) -> Result<RawFile<D::File>, Error> {
@@ -511,6 +511,23 @@ impl<D: Dir> LocalCell<D> {
         piece: usize,
         mut fill: impl FnMut(u64, &mut [u8]),
     ) -> Result<(), Error> {
+        let fill = |at: u64, buf: &mut [u8]| {
+            fill(at, buf);
+            Ok(())
+        };
+        self.try_write_with(extent, offset, len, piece, fill).await
+    }
+
+    /// Writes as [`LocalCell::write_with`] does, but that `fill` may fail, and the write with it,
+    /// which then leaves nothing.
+    pub(super) async fn try_write_with(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+        piece: usize,
+        mut fill: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let write = self.begin_write(extent, offset, len).await?;
         let piece = (piece as u64 / SECTOR).max(1) * SECTOR;
         host_fs::blocking_async(|| -> Result<(), Error> {
@@ -519,7 +536,7 @@ impl<D: Dir> LocalCell<D> {
                 let mut at = 0;
                 while at < len {
                     let buf = &mut scratch[..(len - at).min(piece) as usize];
-                    fill(at, buf);
+                    fill(at, buf)?;
                     write.write_in_place(buf, at)?;
                     at += buf.len() as u64;
                 }

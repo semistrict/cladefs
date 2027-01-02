@@ -68,9 +68,7 @@ They stay as they are: weakening them would trade a model-free argument for noth
 | `cladefsd::server::Connection::closing` (Release once the connection ends, Acquire in `going`) | only the bool. `going` is a hint the writer path polls. |
 | `cladefsd::server::vm_process::Peer::let_go` (swap AcqRel, loads Acquire) | swapped once, to shut the socket down once; read by `gone` after the connection ended. Only the bool. |
 | `cladefsd::server::tenant::Counted` connections (fetch_add/sub AcqRel) | a limit counter: only itself |
-| `cladefs_core::OpenCell::flush_turns` (fetch_add Release, load Acquire) | a count of turns, read as a number |
 | `cladefs_core::dax::uffd::rules::Lift::asked` (fetch_add AcqRel, load Acquire) | the eventfd write that follows the ask, and the read that precedes the load, carry happens-before through the kernel, so the load sees the ask by coherence |
-| `local_cell::durability::Helpers` (`update` AcqRel, fetch_sub AcqRel) | a semaphore count of helper threads: only itself |
 | `bucket_cell::object_bucket`'s `honoured` (Release, Acquire) | only the bool: the bucket honours conditional writes. The probe runs under `probe_gate`. |
 | `bucket_cell::host_disk::HostDisk::pressure` (swap AcqRel, load Acquire) | only the bool. Uploaders are told through `urged`'s lock. |
 | `bucket_cell::trace::ENABLED` (Release store, Relaxed load) | the Release pairs with no Acquire. `TRACER` is a `OnceLock` with its own ordering, and a span that sees `enabled()` before `TRACER` is set makes none. |

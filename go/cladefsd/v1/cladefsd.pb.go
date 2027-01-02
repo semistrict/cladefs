@@ -4256,8 +4256,8 @@ type StatCellResponse struct {
 	Inherited uint64 `protobuf:"varint,8,opt,name=inherited,proto3" json:"inherited,omitempty"`
 	// The commit number of its latest commit.
 	Committed uint64 `protobuf:"varint,9,opt,name=committed,proto3" json:"committed,omitempty"`
-	// Whether its commits upload to the daemon's bucket now: while a VM process has it open, as
-	// writer. If not, the fields below are zero (TASK-50.5).
+	// Whether its commits upload to the daemon's bucket now: while it is in the daemon's memory,
+	// unless it is an ephemeral one. If not, the fields below are zero (TASK-50.5).
 	Uploading bool `protobuf:"varint,10,opt,name=uploading,proto3" json:"uploading,omitempty"`
 	// The fencing token of its writer's taking of its branch's head: this host's placement's.
 	TakenToken uint64 `protobuf:"varint,11,opt,name=taken_token,json=takenToken,proto3" json:"taken_token,omitempty"`
@@ -7914,7 +7914,9 @@ type HandoverCell struct {
 	// QuiesceCellHandover.
 	// Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
 	SourceIncarnation uint64 `protobuf:"varint,7,opt,name=source_incarnation,json=sourceIncarnation,proto3" json:"source_incarnation,omitempty"`
-	// Destination host incarnation (GetStats) for an ephemeral cell hand-over.
+	// Destination host's boot_id (GetStats). An ephemeral cell's hand-over needs it. A persistent
+	// cell's should have it: the destination refuses a plan that names another host (ESTALE), and
+	// StartCellHandover waits for uploads if this is the cell's backup peer, or zero.
 	TargetIncarnation uint64 `protobuf:"varint,8,opt,name=target_incarnation,json=targetIncarnation,proto3" json:"target_incarnation,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -8451,18 +8453,15 @@ func (x *StartCellHandoverRequest) GetPlan() *CellHandover {
 	return nil
 }
 
-// A cell as its source closed it, for one move of it. Any write of the cell's head since
-// ends it: its move, an abort, or the cell's next opening at the source.
+// A cell as its source offers it, for one move of it. Any write of the cell's head since
+// ends it: its move, an abort, or its VM's coming back to the source.
 type CellOffer struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Copy  uint64                 `protobuf:"varint,1,opt,name=copy,proto3" json:"copy,omitempty"`   // the source's directory of the cell
 	Swaps uint64                 `protobuf:"varint,2,opt,name=swaps,proto3" json:"swaps,omitempty"` // the writes of the cell's head so far
-	// The last commit of the cell's log, if the source knows that the directory and the bucket hold
-	// every commit answered for: absent, the cell's backup peer may be alone in having some, and the
-	// target opens the cell only with that peer.
+	// Never set since 2027-01: the source sends the cell's index with its files.
 	WholeThrough *uint64 `protobuf:"varint,3,opt,name=whole_through,json=wholeThrough,proto3,oneof" json:"whole_through,omitempty"`
-	// The epoch of the cell's last writer: with a backup peer of a later one, whole_through no longer
-	// holds. 0 from a build before it.
+	// Never set since 2027-01, as whole_through.
 	Epoch         uint64 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

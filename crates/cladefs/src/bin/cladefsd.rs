@@ -111,9 +111,7 @@ fn main() -> anyhow::Result<()> {
     let daemon = libcladefs::Daemon::new()?;
     let drain = cladefs::cladefsd::drain::bound_from(cfg.daemon.drain_secs);
     let otlp = cfg.telemetry.otlp;
-    // cladefs: told of its disks before a signal can have it drain, one that came already too.
     let config = libcladefs::Config::from_config(cfg);
-    daemon.about_to_boot(&config);
     let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     drain_on_signals(signals, daemon.clone(), drain, stopping.clone())
         .context("handling SIGTERM, SIGINT and SIGHUP")?;

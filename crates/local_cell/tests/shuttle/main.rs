@@ -8,31 +8,26 @@
 //! (TASK-44.4).
 //!
 //! The writer writes extents (some in segments, some large enough for files of their own), frees
-//! some, and commits, ordered or durably, recording what the cell holds as of each commit. The
-//! closer closes the open segment between commits, as cladefs's uploader has the cell do. The
-//! uploader, as cladefs's does, closes it too and takes each segment closed once its commits are
-//! durable; it reads what each of the segment's commits wrote and the extents its footer names
-//! (from the cell, or kept for it if freed since), and releases its commits. Their history is
-//! checked:
+//! some, and commits, recording what the cell holds as of each commit. The closer closes the open
+//! segment between commits, as cladefs's uploader has the cell do. The uploader, as cladefs's does,
+//! closes it too and takes each segment closed; it reads what each of the segment's commits wrote and
+//! the extents its footer names (from the cell, or kept for it if freed since), and releases its
+//! commits. Their history is checked:
 //!
 //! - every extent a commit wrote reads, for the uploader, as the writer wrote it, though freed
 //!   since, until the uploader releases the commit;
 //! - every extent a closed segment's footer names, the segment holds as the writer wrote it as of
 //!   the segment's last commit, or its file of its own does, and it reads so for the uploader;
 //! - once all is done, the cell holds what the writer's last commit left;
-//! - the cell, crashed and reopened, holds at least every commit the uploader took: it only
-//!   takes the segments of durable ones.
+//! - the cell, closed and opened again, holds that still, of its directory and the uploader's bucket.
 //!
-//! Commits are made durable by a flusher, too, while an uploader begins, as of the latest commit,
-//! and while the cell closes: the uploader takes only the segments of commits a flush made durable,
-//! and the cell, closed, holds its last commit durably. A free races a write in flight, too, which
-//! is dropped, whenever it finishes; and writes fill segments between commits, which go to the next
-//! as each is full. And the cell fails, and closes, while a commit waits for a write in progress,
-//! which fails then. And the guest's requests are served while a commit's flush writes its
-//! checkpoint, stalling (TASK-92.56).
+//! A free races a write in flight, too, which is dropped, whenever it finishes; and writes fill
+//! segments between commits, which go to the next as each is full. And the cell fails, and closes,
+//! while a commit waits for a write in progress, which fails then. And the guest's requests are served,
+//! and the cell closes, while a segment's framing stalls.
 //!
-//! So are the crash tests' rounds, the cell framing segments and syncing flushes on threads of its
-//! own while their workloads go on, crashing as those interleave, on schedules seeded by the rounds
+//! So are the crash tests' closing rounds, the cell framing segments on threads of its own while their
+//! workloads go on, their disks failing as those interleave, on schedules seeded by the rounds
 //! (crash.rs).
 //!
 //! Each rule the cell relies on for these ([`Rules`]) is turned off by a test that expects a
@@ -41,11 +36,12 @@
 
 #![cfg(feature = "shuttle")]
 
+use anyhow::Error;
 use base32_id::Padded;
 use extent_device::ExtentId;
 use extent_frame::segment::{Chain, Footer, NewVersion};
 use local_cell::{
-    BucketData, Description, Dir, LocalCell, MemDir, Opening, Options, Rules, set_rules,
+    BucketData, Description, LocalCell, LostCommits, MemDir, Opening, Options, Rules, set_rules,
 };
 use shuttle::future::block_on;
 use shuttle::scheduler::{PctScheduler, RandomScheduler, ReplayScheduler};
@@ -59,10 +55,14 @@ use std::sync::Arc;
 mod crash;
 mod stalling;
 
-use stalling::{Op, Stalling};
+use stalling::Stalling;
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
+
+/// The tests' cells.
+const DESCRIPTION: Description =
+    Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
 /// Small segments, so that commits and the closer close several, and an extent of four blocks in
 /// a file of its own.
 const OPTIONS: Options = Options {
@@ -71,8 +71,6 @@ const OPTIONS: Options = Options {
     segment_age: std::time::Duration::from_secs(3600),
     large_extent: 4 * BLOCK as u64,
     open_files: 2,
-    // cladefs: flushes of either kind, holding their runs or checking them (TASK-301).
-    held_most: 8 << 10,
 };
 /// The chain of a writer of the cell in object storage, whose segments the cell closes.
 const WRITER: Chain = Chain::new(CELL, 0, 0, 0);
@@ -95,30 +93,29 @@ fn pattern(seed: u8, len: usize) -> Vec<u8> {
 /// What the cell holds as of a commit: each extent's data.
 type Holds = BTreeMap<ExtentId, Vec<u8>>;
 
-/// The writer's steps: extents written (sequence, blocks), freed, commits, and a version's, which
-/// commits durably.
+/// The writer's steps: extents written (sequence, blocks), freed, commits, and a version's.
 #[derive(Clone, Copy)]
 enum Step {
     Write(u64, usize),
     Free(u64),
-    Commit { durable: bool },
+    Commit,
     Version,
 }
 
 const STEPS: &[Step] = &[
     Step::Write(1, 1),
     Step::Write(2, 4),
-    Step::Commit { durable: false },
+    Step::Commit,
     Step::Write(3, 2),
     Step::Free(1),
-    Step::Commit { durable: true },
+    Step::Commit,
     Step::Free(2),
     Step::Write(4, 1),
     Step::Version,
-    Step::Commit { durable: false },
+    Step::Commit,
     Step::Free(3),
     Step::Write(5, 1),
-    Step::Commit { durable: true },
+    Step::Commit,
 ];
 
 /// One run: the writer, the closer and the uploader, then the checks. cladefs: the uploader
@@ -127,8 +124,7 @@ const STEPS: &[Step] = &[
 fn run() {
     let steps = STEPS;
     let dir = MemDir::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
     // What the cell holds as of each commit, by epoch, the writer's record.
     let history = Arc::new(Mutex::new(vec![Holds::new()]));
     let written = Arc::new(AtomicBool::new(false));
@@ -152,15 +148,14 @@ fn run() {
                             cell.free(extent(sequence)).unwrap();
                             holds.remove(&extent(sequence));
                         }
-                        Step::Commit { .. } | Step::Version => {
+                        Step::Commit | Step::Version => {
                             match *step {
                                 Step::Version => {
                                     let cut = NewVersion { id: 0xa, keep_last: None };
                                     *forked.lock().unwrap() =
                                         Some(cell.commit_version(cut, false).await.unwrap());
                                 }
-                                Step::Commit { durable: true } => cell.commit(None).await.unwrap(),
-                                _ => cell.commit_ordered(None).await.unwrap(),
+                                _ => cell.commit(None).await.unwrap(),
                             }
                             let mut history = history.lock().unwrap();
                             assert_eq!(cell.last_commit().unwrap(), history.len() as u64);
@@ -192,20 +187,11 @@ fn run() {
         })
     };
 
-    // The last commit the uploader took, which the cell must recover at least; and what it
-    // uploaded, which the cell reads in the bucket once acknowledged there.
-    let taken = Arc::new(Mutex::new(0));
+    // What the uploader uploaded, which the cell reads in the bucket once acknowledged there.
     let bucket = Bucket::default();
     let uploader = {
-        let (cell, dir, history, written, taken, forked, bucket) = (
-            cell.clone(),
-            dir.clone(),
-            history.clone(),
-            written.clone(),
-            taken.clone(),
-            forked.clone(),
-            bucket.clone(),
-        );
+        let (cell, history, written, forked, bucket) =
+            (cell.clone(), history.clone(), written.clone(), forked.clone(), bucket.clone());
         thread::spawn(move || {
             block_on(async move {
                 // What the cell held as of commit `epoch`, which the writer records once the commit
@@ -220,8 +206,8 @@ fn run() {
                     // Whether the writer was done before this round: then it takes everything.
                     let done = written.load(Ordering::SeqCst);
                     // As cladefs's uploader does (upload.rs): closes the open segment between
-                    // commits, and takes the segments closed whose commits are durable, reading
-                    // them and their extents' own files.
+                    // commits, and takes the segments closed, reading them and their extents' own
+                    // files.
                     cell.close_now().await.unwrap();
                     // Taking them opens their extents' own files, which the cell keeps for it
                     // though their extents are freed.
@@ -231,22 +217,6 @@ fn run() {
                         .unwrap_or_else(|error| panic!("taking the closed segments: {error:#}"));
                     for closed in segments {
                         let last = closed.last();
-                        // Each commit it holds, after those of the segments taken before: what the
-                        // commit wrote reads, for the uploader, as it was written, though freed
-                        // since; and the host crashing now, the cell recovers at least the commit.
-                        let after = *taken.lock().unwrap();
-                        for epoch in after + 1..=last {
-                            for seed in [epoch, epoch + 100] {
-                                let crashed = bucket.reopen(dir.crash(seed));
-                                let recovered = crashed.last_commit().unwrap();
-                                assert!(
-                                    recovered >= epoch,
-                                    "uploaded commit {epoch} before durable: a crash recovered \
-                                 {recovered}, seed {seed}"
-                                );
-                            }
-                            *taken.lock().unwrap() = epoch;
-                        }
                         let holds = held(last);
                         let data = extent_frame::data(
                             &closed.bytes().unwrap(),
@@ -332,12 +302,15 @@ fn run() {
     let held: Vec<_> = cell.extents().unwrap().into_iter().map(|(extent, _)| extent).collect();
     assert_eq!(held, holds.keys().copied().collect::<Vec<_>>());
 
-    // Crashed, at any of these versions, the cell recovers at least what the uploader took.
-    let taken = *taken.lock().unwrap();
-    for seed in 0..4 {
-        let crashed = bucket.reopen(dir.crash(seed));
-        let epoch = crashed.last_commit().unwrap();
-        assert!(epoch >= taken, "crash {seed}: recovered commit {epoch}, uploaded {taken}");
+    // Closed and opened again, it does still.
+    block_on(cell.close()).expect("a cell that failed nothing closes whole");
+    drop(Arc::into_inner(cell).expect("the run's threads are done"));
+    let cell = bucket.reopen(dir);
+    assert_eq!(cell.last_commit().unwrap() as usize, history.lock().unwrap().len() - 1);
+    for (extent, data) in &holds {
+        let mut read = vec![0; data.len()];
+        bucket.read(&mut read, |read| cell.read(*extent, 0, read)).unwrap();
+        assert!(&read == data, "{extent:?} reads other data than was written, opened again");
     }
 
     // Its open segment closed, its footer names where the extents its commits touched are.
@@ -347,7 +320,7 @@ fn run() {
 
 /// cladefs: what the uploader uploaded, as far as the cell's reads need it once their data is in
 /// the bucket: each object's data, unframed, by its key (TASK-165.8); and the footers the uploader
-/// acknowledged, in order, the cell's history there, which a crash's cell opens as of
+/// acknowledged, in order, the cell's history there, which a cell opened again opens with
 /// (TASK-165.9).
 #[derive(Clone, Default)]
 struct Bucket(Arc<Mutex<BTreeMap<String, Vec<u8>>>>, Arc<Mutex<Vec<(Footer, u64)>>>);
@@ -377,7 +350,7 @@ impl Bucket {
         let keys = bucket_cell::testing::ring([CELL]);
         let opening =
             Opening { state, layer: None, taken: Some(taken), cache: None, keys, held: None };
-        LocalCell::recover(dir).unwrap().open(OPTIONS, opening).unwrap()
+        LocalCell::recover(dir, DESCRIPTION).unwrap().open(OPTIONS, opening).unwrap()
     }
 
     /// `read`, a read of an extent from its start into `buf`; or, its data being in the bucket,
@@ -416,8 +389,7 @@ fn bucket_key<F>(closed: &local_cell::Closed<F>) -> String {
 /// closed after hold what their commits sealed, in them.
 fn racing() {
     block_on(async {
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(MemDir::new(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(MemDir::new(), DESCRIPTION, OPTIONS).unwrap());
         // Extents of one block, in segments, and of four, in a file of its own.
         const WRITES: [(u64, usize); 3] = [(1, 1), (2, 4), (3, 1)];
         let writer = {
@@ -440,7 +412,7 @@ fn racing() {
             thread::spawn(move || {
                 block_on(async move {
                     for _ in 0..2 {
-                        cell.commit_ordered(None).await.expect("a write raced a commit");
+                        cell.commit(None).await.expect("a write raced a commit");
                     }
                 })
             })
@@ -485,13 +457,12 @@ const ROLLING: Options = Options { max_extent: 4 * BLOCK as u64, ..OPTIONS };
 /// writer writes extents of two blocks, in segments, while a committer commits and the closer
 /// closes the open segment between commits. The open segment, full, waits for the next commit, or
 /// the closer's, holding commits' data, and writes go to the next, while commits seal what was
-/// written, where it is (TASK-92.41). Each extent reads as written, and the cell, crashed, opens
+/// written, where it is (TASK-92.41). Each extent reads as written, and the cell, closed, opens
 /// again holding what its last commit did.
 fn rolling_over() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, ROLLING).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, ROLLING).unwrap());
         const EXTENTS: u64 = 6;
         let writer = {
             let cell = cell.clone();
@@ -511,7 +482,7 @@ fn rolling_over() {
             thread::spawn(move || {
                 block_on(async move {
                     for _ in 0..2 {
-                        cell.commit_ordered(None)
+                        cell.commit(None)
                             .await
                             .expect("a commit of writes filling segments failed");
                     }
@@ -544,7 +515,8 @@ fn rolling_over() {
             }
         };
         check(&cell);
-        check(&LocalCell::open(dir.crash(0), ROLLING).unwrap());
+        cell.close().await.expect("a cell of writes filling segments closes whole");
+        check(&LocalCell::open(dir, DESCRIPTION, ROLLING).unwrap());
     })
 }
 
@@ -556,8 +528,7 @@ fn rolling_over() {
 fn freeing_during_a_write() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         let begun = Arc::new(AtomicBool::new(false));
         let writer = {
             let (cell, begun) = (cell.clone(), begun.clone());
@@ -604,78 +575,23 @@ fn freeing_during_a_write() {
         };
         check(&cell);
         cell.commit(None).await.expect("a write to a freed extent landed: the commit failed");
-        drop(Arc::into_inner(cell).unwrap());
+        cell.close().await.expect("a write to a freed extent landed: the cell doesn't close whole");
         check(
-            &LocalCell::open(dir, OPTIONS)
+            &LocalCell::open(dir, DESCRIPTION, OPTIONS)
                 .expect("a write to a freed extent landed: no cell opens"),
         );
     })
 }
 
-/// One run of an uploader beginning while commits are made durable: a writer orders commits, a
-/// flusher makes them durable, and the uploader begins, as cladefs's does, as of the cell's latest
-/// commit, closes the open segment between commits, and takes the segments closed. A crash
-/// recovers at least the last commit of each segment it took: it takes only those of commits a
-/// flush made durable, not those of commits a flush took and has yet to sync.
-fn uploading_during_flushes() {
-    let dir = MemDir::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
-    let writer = {
-        let cell = cell.clone();
-        thread::spawn(move || {
-            block_on(async move {
-                for sequence in 1..=3 {
-                    cell.write(extent(sequence), 0, &pattern(sequence as u8, BLOCK)).await.unwrap();
-                    cell.commit_ordered(None).await.unwrap();
-                }
-            })
-        })
-    };
-    let flusher = {
-        let cell = cell.clone();
-        thread::spawn(move || {
-            block_on(async move {
-                for _ in 0..3 {
-                    cell.flush().await.unwrap();
-                    thread::yield_now();
-                }
-            })
-        })
-    };
-    let uploader = {
-        let cell = cell.clone();
-        thread::spawn(move || {
-            block_on(async move {
-                cell.close_now().await.unwrap();
-                for closed in cell.closed(usize::MAX).await.unwrap() {
-                    let crashed = LocalCell::open(dir.crash(closed.last()), OPTIONS).unwrap();
-                    let epoch = crashed.last_commit().unwrap();
-                    assert!(
-                        epoch >= closed.last(),
-                        "uploaded a segment of commit {} before durable: a crash recovered {epoch}",
-                        closed.last()
-                    );
-                }
-            })
-        })
-    };
-    for thread in [writer, flusher, uploader] {
-        thread.join().unwrap();
-    }
-}
-
 /// One run of the cell failing while a commit waits for a write in progress (TASK-83): a writer
 /// begins a write, which it finishes once the cell failed; a committer commits, which waits for
-/// it; and a flush fails the cell meanwhile. The commit fails then, as all after a failure do:
-/// the cell's state may differ from its files.
+/// it; and the framing of the segment that a closing between commits closed fails the cell meanwhile.
+/// The commit fails then, as all after a failure do: the cell's state may differ from its files.
 fn failing_during_a_commit() {
     block_on(async {
-        let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
-        cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
+        let (dir, cell) = framing_stalls().await;
+        let closing = spawn_closing(&cell);
+        dir.wait_until_stalled();
         let (begun, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let writer = {
             let (cell, begun, failed) = (cell.clone(), begun.clone(), failed.clone());
@@ -698,35 +614,24 @@ fn failing_during_a_commit() {
                     while !begun.load(Ordering::SeqCst) {
                         thread::yield_now();
                     }
-                    cell.commit_ordered(None).await
+                    cell.commit(None).await
                 })
             })
         };
-        let flusher = {
-            let cell = cell.clone();
-            thread::spawn(move || {
-                block_on(async move {
-                    // Once the commit waits for the write.
-                    while !cell.holding_writes() {
-                        thread::yield_now();
-                    }
-                    dir.fail_after(Some(0));
-                    let flushed = cell.flush().await;
-                    dir.fail_after(None);
-                    failed.store(true, Ordering::SeqCst);
-                    flushed
-                })
-            })
-        };
+        // Once the commit waits for the write.
+        while !cell.holding_writes() {
+            thread::yield_now();
+        }
+        dir.let_go(Err(std::io::Error::other("the disk failed")));
+        cell.wait_framed().await.expect_err("a framing failed");
+        failed.store(true, Ordering::SeqCst);
         writer.join().unwrap();
-        assert!(flusher.join().unwrap().is_err(), "a flush failing succeeded");
-        let committed = committer.join().unwrap().map_err(|error| error.to_string());
-        // Saying why: the flush's failure (board 562), at its first step, appending the records,
-        // which go before the data in a directory that does one thing at a time (board 1700).
-        let failed = "the extent store failed: committing the extent store: appending commits' \
-                      records: the file system crashed";
+        closing.join().unwrap().expect_err("a framing failed");
+        let committed = committer.join().unwrap().map_err(|error| format!("{error:#}"));
+        // Saying why: the framing's failure (board 562).
+        let why = ["the extent store failed", "the disk failed"];
         assert!(
-            committed == Err(failed.to_owned()),
+            committed.as_ref().is_err_and(|error| why.iter().all(|why| error.contains(why))),
             "a commit went on over a cell that failed: {committed:?}"
         );
     })
@@ -735,12 +640,11 @@ fn failing_during_a_commit() {
 /// One run of the cell closing while a commit waits for a write in progress (TASK-83): a writer
 /// begins a write, which it finishes once the cell begins closing; a committer commits, which waits
 /// for it; and the cell closes meanwhile. The closing waits for the commit, which goes on whole
-/// (review 255 #1384): it succeeds, and the cell, closed, holds it durably, as a crash finds.
+/// (review 255 #1384): it succeeds, and the cell, opened again, holds it.
 fn closing_during_a_commit() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         let (begun, closing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let writer = {
             let (cell, begun, closing) = (cell.clone(), begun.clone(), closing.clone());
@@ -763,7 +667,7 @@ fn closing_during_a_commit() {
                     while !begun.load(Ordering::SeqCst) {
                         thread::yield_now();
                     }
-                    cell.commit_ordered(None).await
+                    cell.commit(None).await
                 })
             })
         };
@@ -783,43 +687,8 @@ fn closing_during_a_commit() {
         closer.join().unwrap();
         let committed = committer.join().unwrap().map_err(|error| error.to_string());
         assert!(committed == Ok(()), "a closing cut a commit short: {committed:?}");
-        let epoch = LocalCell::open(dir.crash(0), OPTIONS).unwrap().last_commit().unwrap();
-        assert!(epoch == 1, "a crash after the cell closed recovered commit {epoch} of 1");
-    })
-}
-
-/// One run of the cell closing while a flush makes its commits durable: once closed, it holds
-/// its last commit durably, as a later opening of it, or a crash, finds.
-fn closing_during_a_flush() {
-    block_on(async {
-        let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
-        for sequence in 1..=2 {
-            cell.write(extent(sequence), 0, &pattern(sequence as u8, BLOCK)).await.unwrap();
-            cell.commit_ordered(None).await.unwrap();
-        }
-        let flusher = {
-            let cell = cell.clone();
-            thread::spawn(move || block_on(async move { cell.flush().await.unwrap() }))
-        };
-        let closer = {
-            let cell = cell.clone();
-            thread::spawn(move || {
-                block_on(async move {
-                    cell.close().await.unwrap();
-                    let epoch =
-                        LocalCell::open(dir.crash(0), OPTIONS).unwrap().last_commit().unwrap();
-                    assert!(
-                        epoch == 2,
-                        "a crash after the cell closed recovered commit {epoch} of 2"
-                    );
-                })
-            })
-        };
-        for thread in [flusher, closer] {
-            thread.join().unwrap();
-        }
+        let epoch = LocalCell::open(dir, DESCRIPTION, OPTIONS).unwrap().last_commit().unwrap();
+        assert!(epoch == 1, "the cell closed at commit {epoch} of 1");
     })
 }
 
@@ -828,25 +697,28 @@ fn closing_during_a_flush() {
 /// between commits stalls framing it, as on a slow disk (TASK-41.1).
 async fn framing_stalls() -> (Stalling, Arc<LocalCell<Stalling>>) {
     let dir = Stalling::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
     cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
     cell.commit(None).await.unwrap();
-    dir.arm(Op::Create, &format!("segments/{}/framing-{}", Padded(CELL.id), Padded(0)));
+    dir.arm(&format!("segments/{}/framing-{}", Padded(CELL.id), Padded(0)));
     (dir, cell)
 }
 
 /// A closing between commits of a cell [`framing_stalls`] made, on a thread of its own, which
-/// must close its segment.
-fn spawn_closing(cell: &Arc<LocalCell<Stalling>>) -> thread::JoinHandle<()> {
+/// must close its segment, if the cell doesn't fail.
+fn spawn_closing(cell: &Arc<LocalCell<Stalling>>) -> thread::JoinHandle<Result<(), Error>> {
     let cell = cell.clone();
     thread::spawn(move || {
         block_on(async move {
-            let closed = cell.close_now().await;
-            let closed = closed.expect("a closing between commits raced the cell's closing");
-            assert!(closed, "a closing between commits closed nothing");
+            assert!(cell.close_now().await?, "a closing between commits closed nothing");
+            Ok(())
         })
     })
+}
+
+/// Waits for `closing`, whose cell fails nothing.
+fn closed(closing: thread::JoinHandle<Result<(), Error>>) {
+    closing.join().unwrap().expect("a closing between commits raced the cell's closing");
 }
 
 /// Reads extent 1 of a cell [`framing_stalls`] made, through `cell`, which must be as written.
@@ -867,18 +739,19 @@ fn serving_during_a_framing() {
         dir.wait_until_stalled();
         cell.write(extent(2), 0, &pattern(2, BLOCK)).await.unwrap();
         check_framed(&cell, "a read while a closing between commits frames");
-        cell.commit_ordered(None).await.unwrap();
+        cell.commit(None).await.unwrap();
         dir.let_go(Ok(()));
-        closing.join().unwrap();
-        cell.flush().await.unwrap();
+        closed(closing);
+        cell.wait_framed().await.unwrap();
         check_framed(&cell, "a read once a closing between commits framed");
     })
 }
 
 /// One run of the cell closing while a closing between commits frames the segment, which stalls
-/// (TASK-41.1): the cell's closing waits for it, so that another opening of the cell then
-/// finds the segment framed, rather than framing it again meanwhile from its raw file.
-fn closing_during_a_framing() {
+/// (TASK-41.1): the cell's closing waits for it, so that another opening of the cell then finds the
+/// segment framed, and nothing of the cell before goes on in its directory; `whole`, or discarded,
+/// which waits for it as well, and then an opening finds nothing.
+fn closing_during_a_framing_as(whole: bool) {
     block_on(async {
         let (dir, cell) = framing_stalls().await;
         let closing = spawn_closing(&cell);
@@ -887,65 +760,82 @@ fn closing_during_a_framing() {
             let (cell, dir) = (cell.clone(), dir.clone());
             thread::spawn(move || {
                 block_on(async move {
-                    cell.close().await.unwrap();
-                    let reopened = LocalCell::open(dir, OPTIONS);
+                    match whole {
+                        true => cell.close().await.unwrap(),
+                        false => cell.discard().await,
+                    }
+                    let reopened = LocalCell::open(dir.clone(), DESCRIPTION, OPTIONS);
                     let reopened =
                         reopened.expect("a closing between commits raced the cell's closing");
+                    if whole {
+                        check_framed(&reopened, "a closing between commits raced the closing");
+                        return;
+                    }
+                    assert_eq!(reopened.last_commit().unwrap(), 0);
+                    // The same segment, framed anew, by it alone.
+                    reopened.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
+                    reopened.commit(None).await.unwrap();
+                    let framed = async {
+                        reopened.close_now().await?;
+                        reopened.wait_framed().await
+                    };
+                    framed.await.unwrap_or_else(|error| {
+                        panic!("a closing between commits raced the cell's closing: {error:#}")
+                    });
                     check_framed(&reopened, "a closing between commits raced the cell's closing");
                 })
             })
         };
         dir.let_go(Ok(()));
-        closing.join().unwrap();
+        closed(closing);
         reopening.join().unwrap();
     })
 }
 
+fn closing_during_a_framing() {
+    closing_during_a_framing_as(true);
+}
+
+fn discarding_during_a_framing() {
+    closing_during_a_framing_as(false);
+}
+
 /// One run of the framing of the segment a commit closed, which stalls, failing, while those of
-/// the segments later commits closed wait behind it (TASK-79.99): the cell's closing waits for
-/// each, so that another opening of the cell frames their segments again from their raw
-/// files only once nothing else frames them. Framings are one queue (TASK-165.9): those after the
-/// failed one fail with it, framing nothing. A flush waits for no framing: the commits it made
-/// durable while the first stalled, their records in the logs of the segments they were made in,
-/// the opening recovers; the commit after, which no flush took before the cell failed, not.
+/// the segments later commits closed wait behind it (TASK-79.99): framings are one queue
+/// (TASK-165.9), and those after the failed one fail with it, framing nothing. The cell closes saying
+/// that its commits are lost, once each has ended, so that another opening of its directory, which
+/// finds nothing there, writes segments of the same numbers that nothing else frames.
 fn closing_after_a_failed_framing() {
     block_on(async {
         let (dir, cell) = framing_stalls().await;
         // Each commit fills the open segment, and closes it: the first, whose framing stalls.
-        cell.write(extent(2), 0, &pattern(2, 2 * BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
-        cell.write(extent(3), 0, &pattern(3, 3 * BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
-        cell.flush().await.unwrap();
-        cell.write(extent(4), 0, &pattern(4, 3 * BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
+        for (sequence, blocks) in [(2, 2), (3, 3), (4, 3)] {
+            cell.write(extent(sequence), 0, &pattern(sequence as u8, blocks * BLOCK))
+                .await
+                .unwrap();
+            cell.commit(None).await.unwrap();
+        }
         dir.wait_until_stalled();
         dir.let_go(Err(std::io::Error::other("the disk failed")));
         // The framings end, failing, and the cell with them.
         let error = cell.closed(usize::MAX).await.map(|_| ()).expect_err("a framing failed");
         drop(error);
-        cell.close()
-            .await
-            .expect_err("a cell whose framing failed closed with its commits durable");
+        let error = cell.close().await.expect_err("a cell whose framing failed closed whole");
+        let lost = error.downcast_ref::<LostCommits>().expect("it says what it lost");
+        assert_eq!((lost.committed, lost.kept), (4, 0));
         let failure = "a framing raced the cell's closing after a failed framing";
-        let reopened = LocalCell::open(dir.clone(), OPTIONS);
+        let reopened = LocalCell::open(dir.clone(), DESCRIPTION, OPTIONS);
         let reopened = reopened.unwrap_or_else(|error| panic!("{failure}: {error:#}"));
-        // What was durable: the commits the flush took, extents 1 to 3's.
-        assert_eq!(
-            reopened.last_commit().unwrap(),
-            3,
-            "{failure}: other commits than durable recovered"
-        );
-        check_framed(&reopened, failure);
-        // Writing on, it closes segments of its own, numbered past those it found, framed where no
-        // framing of the cell before frames them still, making files of their numbers.
-        for sequence in 5..8 {
+        assert_eq!(reopened.last_commit().unwrap(), 0, "{failure}: what was lost is back");
+        for sequence in 1..4 {
             let written =
                 reopened.write(extent(sequence), 0, &pattern(sequence as u8, 3 * BLOCK)).await;
             written.unwrap_or_else(|error| panic!("{failure}: {error:#}"));
             let committed = reopened.commit(None).await;
             committed.unwrap_or_else(|error| panic!("{failure}: {error:#}"));
         }
+        let framed = reopened.wait_framed().await;
+        framed.unwrap_or_else(|error| panic!("{failure}: {error:#}"));
     })
 }
 
@@ -955,15 +845,14 @@ fn closing_after_a_failed_framing() {
 /// holds where it is, closes it, and its framing stalls, as on a slow disk (TASK-79.2, TASK-92.41).
 async fn framing_at_a_commit_stalls() -> (Stalling, Arc<LocalCell<Stalling>>) {
     let dir = Stalling::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, ROLLING).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, ROLLING).unwrap());
     cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
     cell.commit(None).await.unwrap();
     // Six blocks more: the seven it holds at most.
     for sequence in 2..5 {
         cell.write(extent(sequence), 0, &pattern(sequence as u8, 2 * BLOCK)).await.unwrap();
     }
-    dir.arm(Op::Create, &format!("segments/{}/framing-{}", Padded(CELL.id), Padded(0)));
+    dir.arm(&format!("segments/{}/framing-{}", Padded(CELL.id), Padded(0)));
     (dir, cell)
 }
 
@@ -982,20 +871,24 @@ fn check_rolled(cell: &LocalCell<Stalling>, last: u64, failure: &str) {
 /// One run of a write finding no room in the open segment, which holds a commit's data, and
 /// filling it, and a commit after, which seals in it what is one run there and closes it
 /// (TASK-79.2, TASK-92.41): the segment's framing stalls, but the commit waits not for it, nor do
-/// the reads after; the flush after makes the commit durable. Shuttle, whose waits that can't end
-/// are deadlocks it reports, finds so.
+/// the reads after. Shuttle, whose waits that can't end are deadlocks it reports, finds so. Closed,
+/// the cell opens again holding it all.
 fn serving_during_a_framing_at_a_commit() {
     block_on(async {
         let (dir, cell) = framing_at_a_commit_stalls().await;
         cell.write(extent(5), 0, &pattern(5, 2 * BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
+        cell.commit(None).await.unwrap();
         dir.wait_until_stalled();
         check_rolled(&cell, 5, "a read while a commit's closing of a segment filled frames");
         dir.let_go(Ok(()));
-        cell.flush().await.unwrap();
+        cell.wait_framed().await.unwrap();
         check_rolled(&cell, 5, "a read once a commit's closing of a segment filled framed");
-        drop(cell);
-        check_rolled(&LocalCell::open(dir, OPTIONS).unwrap(), 5, "the cell opened again");
+        cell.close().await.unwrap();
+        check_rolled(
+            &LocalCell::open(dir, DESCRIPTION, OPTIONS).unwrap(),
+            5,
+            "the cell opened again",
+        );
     })
 }
 
@@ -1006,14 +899,14 @@ fn closing_during_a_framing_at_a_commit() {
     block_on(async {
         let (dir, cell) = framing_at_a_commit_stalls().await;
         cell.write(extent(5), 0, &pattern(5, 2 * BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
+        cell.commit(None).await.unwrap();
         dir.wait_until_stalled();
         let reopening = {
             let (cell, dir) = (cell.clone(), dir.clone());
             thread::spawn(move || {
                 block_on(async move {
                     cell.close().await.unwrap();
-                    let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+                    let reopened = LocalCell::open(dir, DESCRIPTION, OPTIONS).unwrap();
                     check_rolled(
                         &reopened,
                         5,
@@ -1034,8 +927,7 @@ fn closing_during_a_framing_at_a_commit() {
 fn uploading_what_a_segment_filled_holds() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir, description, ROLLING).unwrap());
+        let cell = Arc::new(LocalCell::create(dir, DESCRIPTION, ROLLING).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         cell.commit(None).await.unwrap();
         let writer = {
@@ -1061,10 +953,8 @@ fn uploading_what_a_segment_filled_holds() {
 /// As an uploader gathers for a commit waiting for it, adding what it takes to `taken`: what is
 /// closed, closing the rest.
 async fn gather(cell: &LocalCell<MemDir>, taken: &mut Vec<u64>) {
-    cell.flush().await.unwrap();
     taken.extend(cell.closed(8).await.unwrap().iter().map(|closed| closed.last()));
     cell.close_now().await.unwrap();
-    cell.flush().await.unwrap();
     taken.extend(cell.closed(8).await.unwrap().iter().map(|closed| closed.last()));
 }
 
@@ -1077,8 +967,7 @@ async fn gather(cell: &LocalCell<MemDir>, taken: &mut Vec<u64>) {
 fn uploading_what_a_spanning_commit_closed() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir, description, ROLLING).unwrap());
+        let cell = Arc::new(LocalCell::create(dir, DESCRIPTION, ROLLING).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         cell.commit(None).await.unwrap();
         let writer = {
@@ -1090,7 +979,7 @@ fn uploading_what_a_spanning_commit_closed() {
                             .await
                             .unwrap();
                     }
-                    cell.commit_ordered(None).await.unwrap();
+                    cell.commit(None).await.unwrap();
                 })
             })
         };
@@ -1100,103 +989,6 @@ fn uploading_what_a_spanning_commit_closed() {
         gather(&cell, &mut taken).await;
         assert_eq!(taken.last(), Some(&2), "no commit's segment reached the uploader: {taken:?}");
     })
-}
-
-/// One run of a guest's requests while the flush of a commit, its record appended to the open
-/// segment's log, stalls at its barrier, as on a slow disk: a flush holds none of the cell's locks
-/// but its own as it makes commits durable (TASK-92.56, TASK-165.9). So the cell serves its
-/// writes, reads and commits meanwhile; Shuttle, whose waits that can't end are deadlocks it
-/// reports, finds so. Both commits are durable after, in their order.
-fn serving_during_a_flush() {
-    block_on(async {
-        let dir = Stalling::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
-        cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
-        dir.arm(Op::Barrier, "");
-        let committing = {
-            let cell = cell.clone();
-            thread::spawn(move || block_on(async move { cell.commit(None).await.unwrap() }))
-        };
-        dir.wait_until_stalled();
-        cell.write(extent(2), 0, &pattern(2, BLOCK)).await.unwrap();
-        check_flushed(&cell, "a read while a flush syncs");
-        cell.commit_ordered(None).await.unwrap();
-        dir.let_go(Ok(()));
-        committing.join().unwrap();
-        cell.flush().await.unwrap();
-        drop(cell);
-        let reopened = LocalCell::open(dir, OPTIONS).unwrap();
-        assert_eq!(reopened.last_commit().unwrap(), 2, "the commits made durable were not");
-        check_flushed(&reopened, "the cell opened again");
-    })
-}
-
-/// One run of a flush, an uploader's, of a commit only ordered, stalled at its barrier, as a
-/// daemon's turn looks whether commits wait to be made durable (`LocalCell::flush_pending`): the
-/// commit the flush took waits until it ends, not durable meanwhile. Pending only while no flush
-/// had taken it, the daemon's turn, finding none, told the guest of it as durable, and a daemon
-/// killed then lost it (GCE r717's crash-dax-daemon-killed, TASK-165.9).
-fn pending_during_a_flush() {
-    block_on(async {
-        let dir = Stalling::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
-        cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
-        dir.arm(Op::Barrier, "");
-        let flushing = {
-            let cell = cell.clone();
-            thread::spawn(move || block_on(async move { cell.flush().await.unwrap() }))
-        };
-        dir.wait_until_stalled();
-        assert!(cell.flush_pending(), "a commit a flush in flight took is not pending");
-        dir.let_go(Ok(()));
-        flushing.join().unwrap();
-        assert!(!cell.flush_pending(), "a commit made durable is pending");
-    })
-}
-
-/// One run of a flush, as a daemon's turn makes its guests' commits durable, while the framing of
-/// the segment a closing between commits, the uploader's, closed stalls, as on a slow disk: the
-/// flush waits for no framing, its commits' records going to the logs of the segments they were
-/// made in (TASK-165.9). Waiting for framings held the daemon's turns up past their 50 ms, and a
-/// daemon killed meanwhile lost commits its guest was told were durable (GCE r719's
-/// crash-dax-daemon-killed); Shuttle, whose waits that can't end are deadlocks it reports, finds a
-/// flush that waits. A crash then recovers both commits, closing both segments again from their
-/// logs, the one being framed and the open one.
-fn flushing_during_a_framing() {
-    block_on(async {
-        let (dir, cell) = framing_stalls().await;
-        let closing = spawn_closing(&cell);
-        dir.wait_until_stalled();
-        cell.write(extent(2), 0, &pattern(2, BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
-        cell.flush().await.unwrap();
-        assert!(!cell.flush_pending(), "a commit flushed during a framing is pending");
-        for seed in 0..4 {
-            let crashed = LocalCell::open(dir.crash(seed), OPTIONS).unwrap();
-            assert_eq!(
-                crashed.last_commit().unwrap(),
-                2,
-                "a crash during a framing lost a commit flushed"
-            );
-            check_flushed(&crashed, "a crash during a framing");
-        }
-        dir.let_go(Ok(()));
-        closing.join().unwrap();
-    })
-}
-
-/// Reads extents 1 and 2 of a cell [`serving_during_a_flush`] wrote, through `cell`, which must
-/// be as written.
-fn check_flushed<D: Dir>(cell: &LocalCell<D>, failure: &str) {
-    for sequence in 1..=2 {
-        let mut read = vec![0; BLOCK];
-        let reading = cell.read(extent(sequence), 0, &mut read);
-        reading.unwrap_or_else(|error| panic!("{failure}: extent {sequence}: {error:#}"));
-        assert!(read == pattern(sequence as u8, BLOCK), "{failure}: extent {sequence} differs");
-    }
 }
 
 /// Shuttle's configuration: threads' stacks large enough for the cell's (Shuttle runs each on a
@@ -1210,16 +1002,6 @@ fn config() -> Config {
 /// Runs random schedules of `test`.
 fn randomly(test: fn()) {
     Runner::new(RandomScheduler::new(runs()), config()).run(test);
-}
-
-#[test]
-fn flushes_in_flight_keep_their_commits_pending() {
-    randomly(pending_during_a_flush);
-}
-
-#[test]
-fn flushes_wait_for_no_framing() {
-    randomly(flushing_during_a_framing);
 }
 
 #[test]
@@ -1259,12 +1041,6 @@ fn frees_racing_writes_by_pct() {
 }
 
 #[test]
-fn uploads_begun_during_flushes_by_pct() {
-    set_rules(Rules::ALL);
-    Runner::new(PctScheduler::new(3, runs()), config()).run(uploading_during_flushes);
-}
-
-#[test]
 fn failing_during_a_commit_by_pct() {
     set_rules(Rules::ALL);
     Runner::new(PctScheduler::new(3, runs()), config()).run(failing_during_a_commit);
@@ -1277,12 +1053,6 @@ fn closing_during_a_commit_by_pct() {
 }
 
 #[test]
-fn closing_during_a_flush_by_pct() {
-    set_rules(Rules::ALL);
-    Runner::new(PctScheduler::new(3, runs()), config()).run(closing_during_a_flush);
-}
-
-#[test]
 fn requests_served_during_a_framing_by_pct() {
     set_rules(Rules::ALL);
     Runner::new(PctScheduler::new(3, runs()), config()).run(serving_during_a_framing);
@@ -1292,6 +1062,12 @@ fn requests_served_during_a_framing_by_pct() {
 fn closing_during_a_framing_by_pct() {
     set_rules(Rules::ALL);
     Runner::new(PctScheduler::new(3, runs()), config()).run(closing_during_a_framing);
+}
+
+#[test]
+fn discarding_during_a_framing_by_pct() {
+    set_rules(Rules::ALL);
+    Runner::new(PctScheduler::new(3, runs()), config()).run(discarding_during_a_framing);
 }
 
 #[test]
@@ -1326,12 +1102,6 @@ fn uploads_of_what_a_spanning_commit_closed_by_pct() {
     Runner::new(scheduler, config()).run(uploading_what_a_spanning_commit_closed);
 }
 
-#[test]
-fn requests_served_during_a_flush_by_pct() {
-    set_rules(Rules::ALL);
-    Runner::new(PctScheduler::new(3, runs()), config()).run(serving_during_a_flush);
-}
-
 /// Replays the schedule the file `SHUTTLE_REPLAY` names holds, as a failing run prints it, if set:
 /// with this test's configuration, which `shuttle::replay`'s default stacks are too small for; and
 /// with the rules `SHUTTLE_RULES_OFF` names (separated by commas) off, as a `needs_` test had them.
@@ -1348,7 +1118,6 @@ fn replay() {
             "recheck_after_waiting" => rules.recheck_after_waiting = false,
             "close_waits_for_commits" => rules.close_waits_for_commits = false,
             "drop_writes_to_freed_extents" => rules.drop_writes_to_freed_extents = false,
-            "close_waits_for_flushes" => rules.close_waits_for_flushes = false,
             "close_waits_for_framings" => rules.close_waits_for_framings = false,
             "framings_end_themselves" => rules.framings_end_themselves = false,
             other => panic!("SHUTTLE_RULES_OFF names no rule {other:?}"),
@@ -1362,13 +1131,11 @@ fn replay() {
         Ok("racing") => racing,
         Ok("rolling_over") => rolling_over,
         Ok("freeing_during_a_write") => freeing_during_a_write,
-        Ok("uploading_during_flushes") => uploading_during_flushes,
-        Ok("closing_during_a_flush") => closing_during_a_flush,
         Ok("failing_during_a_commit") => failing_during_a_commit,
         Ok("closing_during_a_commit") => closing_during_a_commit,
         Ok("serving_during_a_framing") => serving_during_a_framing,
-        Ok("flushing_during_a_framing") => flushing_during_a_framing,
         Ok("closing_during_a_framing") => closing_during_a_framing,
+        Ok("discarding_during_a_framing") => discarding_during_a_framing,
         Ok("closing_after_a_failed_framing") => closing_after_a_failed_framing,
         Ok("serving_during_a_framing_at_a_commit") => serving_during_a_framing_at_a_commit,
         Ok("closing_during_a_framing_at_a_commit") => closing_during_a_framing_at_a_commit,
@@ -1484,24 +1251,15 @@ fn needs_writes_to_freed_extents_dropped() {
     fails_without(rules, &expected, freeing_during_a_write);
 }
 
-/// The cell closing while a flush is in flight, as if nothing were left to flush: a crash then
-/// loses commits made before it closed; or the close itself finds that it goes without them.
-#[test]
-fn needs_closes_to_wait_for_flushes() {
-    let rules = Rules { close_waits_for_flushes: false, ..Rules::ALL };
-    let expected = ["a crash after the cell closed", "closed without its last commits"];
-    fails_without(rules, &expected, closing_during_a_flush);
-}
-
-/// The cell closing while a closing between commits frames a segment: another opening
-/// of the cell frames it again meanwhile, from its raw file, which the first removes, or the first
-/// finds the framed file made; or the other opening's recovery finds the framed file the first's
-/// framing made after it closed, which its footprint says was made around it (board 8187).
+/// The cell closing, its commits wanted by no one, while a closing between commits frames a segment: the
+/// next opening writes a segment of the same number, and the framing before removes its raw file, or
+/// makes its framed one; or finds its own files gone. A close that keeps what the cell committed waits
+/// for its framings anyway, as it indexes them.
 #[test]
 fn needs_closes_to_wait_for_framings() {
     let rules = Rules { close_waits_for_framings: false, ..Rules::ALL };
     let expected = ["raced the cell's closing", "made around its cell directory"];
-    fails_without(rules, &expected, closing_during_a_framing);
+    fails_without(rules, &expected, discarding_during_a_framing);
 }
 
 /// The segments a commit closes past the one it ends in, those filled since the commit before,

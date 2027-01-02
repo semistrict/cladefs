@@ -29,15 +29,18 @@ impl Error {
         Self(self.0.context(context))
     }
 
-    /// The errno that caused the error, if one did: `ENOTSUP` for a cell of another format, an
-    /// older one included, which is refused (`local_cell::Format`, TASK-165.6); `ENOENT` for one
-    /// its maker never made whole, which is no cell (`local_cell::Unmade`, TASK-196); `ENOSPC` for
+    /// The errno that caused the error, if one did: `ENOTSUP` for one of another format, which is
+    /// refused (`formats::Refused`); `ENOENT` for a directory no cell is in
+    /// (`local_cell::NoCell`), or whose maker is making one still, which is none yet
+    /// (`local_cell::Unmade`, TASK-196); `ENOSPC` for
     /// one whose making its disk or its tenant's limits refused (`local_cell::footprint::DiskFull`,
     /// doc-22), or whose host filesystem answered `ENOSPC` / `StorageFull` (board 15016).
     pub fn errno(&self) -> Option<Errno> {
         // An errno added as context is found by downcasting the error, not its causes.
         let errno = self.0.downcast_ref::<Errno>().copied();
         errno
+            // One of these among its causes keeps its own, which its context says, not its causes.
+            .or_else(|| self.0.chain().find_map(|cause| cause.downcast_ref::<Self>())?.errno())
             .or_else(|| self.0.chain().find_map(|cause| cause.downcast_ref::<Errno>()).copied())
             .or_else(|| {
                 self.0.chain().find_map(|cause| {
@@ -47,14 +50,13 @@ impl Error {
                 })
             })
             .or_else(|| {
-                self.0
-                    .chain()
-                    .any(|cause| cause.is::<local_cell::Format>() || cause.is::<formats::Refused>())
-                    .then_some(Errno::ENOTSUP)
+                self.0.chain().any(|cause| cause.is::<formats::Refused>()).then_some(Errno::ENOTSUP)
             })
             .or_else(|| {
                 (self.0.chain())
-                    .any(|cause| cause.is::<local_cell::Unmade>())
+                    .any(|cause| {
+                        cause.is::<local_cell::NoCell>() || cause.is::<local_cell::Unmade>()
+                    })
                     .then_some(Errno::ENOENT)
             })
             .or_else(|| {
@@ -87,27 +89,6 @@ impl Error {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
         })
-    }
-
-    /// Whether the failure is a permanent Peer WAL backup restart
-    /// (`bucket_cell::Error::WalRestarted`, i.e. the backup peer restarted with a new incarnation
-    /// and wiped its process-scoped NVMe WAL) that waiting/retrying cannot resolve.
-    pub fn is_wal_restarted(&self) -> bool {
-        self.0.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<bucket_cell::Error>(),
-                Some(bucket_cell::Error::WalRestarted { .. })
-            ) || matches!(
-                cause.downcast_ref::<local_cell::upload::Failure>(),
-                Some(local_cell::upload::Failure::Bucket(bucket_cell::Error::WalRestarted { .. }))
-            )
-        })
-    }
-
-    /// Whether the local cell directory was already unlinked from the running host before a final
-    /// durability step (such as syncing the parent directory) failed (hotbed review 406 #2483).
-    pub fn local_removed_despite_error(&self) -> bool {
-        local_cell::local_removed_despite_error(&self.0)
     }
 }
 

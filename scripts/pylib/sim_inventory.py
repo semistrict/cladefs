@@ -129,12 +129,6 @@ def guards():
 
 # A runner phase such as *_needs_* does not imply a production rule was disabled.
 MUTATIONS = {
-    "wal_follows": {
-        "test": "logs_need_to_follow_needs_wal_follows",
-        "reach": "Keep A's local free through a crash, upload on B, return to A with the old log",
-        "oracle": "An uploaded change on B fences A's log. Check A's first read after retaking the cell",
-        "gap": "Need a guest free under bucket blackout, retained disk and paired rule builds",
-    },
     "wal_preserve_on_take": {
         "test": "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take",
         "reach": "Peer ACK with bucket behind, writer crash, take with live backup",

@@ -6,9 +6,8 @@
 //! CLADEFS_SEAL_STATS set in its environment, each commit that copies anything says, by why, how
 //! many extents it copied and how many bytes, logged; otherwise nothing is counted. A commit seals
 //! each extent open in one run in the open segment, or one filled since the last commit, or a file
-//! of its own; one whose data is not one run there already, it copies whole (see `LocalCell::seal`),
-//! which the commit's flush then syncs: up to 111 MiB at once under pgbench, the turns after
-//! waiting for it (GCE r958, TASK-221).
+//! of its own; one whose data is not one run there already, it copies whole (see `LocalCell::seal`):
+//! up to 111 MiB at once under pgbench (GCE r958, TASK-221).
 
 use crate::layout::{Piece, SegmentId};
 

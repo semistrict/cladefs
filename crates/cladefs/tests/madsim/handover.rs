@@ -5,7 +5,7 @@
 //! Hand-overs that must not go through: of a cell taken since the plan was made, and of bytes that
 //! aren't the source's as they arrive.
 
-use super::post_copy::{arm, made_cell, offering, paused_writer, placing, received};
+use super::post_copy::{arm, holds_data, made_cell, offering, paused_writer, placing, received};
 use super::*;
 use bucket_cell::{
     faults::Odds,
@@ -15,7 +15,8 @@ use bucket_cell::{
 use cladefs::cladefsd::{
     control::proto::{
         AbortCellHandoverRequest, AllowCellPreCopyRequest, CellHandover, CellKind, FsyncLevel,
-        PreCopyCellHandoverRequest, StartCellHandoverRequest,
+        PreCopyCellHandoverRequest, ReceiveCellHandoverRequest, StartCellHandoverRequest,
+        StartCellHandoverResponse,
     },
     migration::TargetFault,
 };
@@ -42,8 +43,9 @@ async fn assert_not_there(host: &madsim::runtime::NodeHandle, id: CellId, when: 
 
 /// A cell is taken while a manager still moves it: by another host, its source taken for lost, or
 /// by the source itself, opened again. Nothing the manager asks for then, of either host, grants or
-/// makes a copy of the cell, starts its hand-over or touches the taker's head, and an abort says
-/// whether the cell left the plan's placement.
+/// makes a copy of the cell, moves it or touches the taker's head, and an abort says whether the cell
+/// left the plan's placement. A source that had nothing to ask the bucket since offers what it has in
+/// memory, as it knows of no taker: no target gets the cell by that.
 #[madsim::test]
 async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
     let (bucket, gate) = world();
@@ -53,12 +55,20 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
     // The taker's placement token is the plan's source's or a later one: the first is told by its
     // epoch alone. The source's own directory stays the head's when it takes the cell again: only
     // what the head says of its writer then tells a start that the plan is stale.
-    for (round, by_source, token) in
-        [(1u8, false, 10), (2, false, 11), (3, true, 10), (4, true, 11)]
-    {
+    // A source with commits to upload still finds out as it makes its offer, by a write of the head,
+    // that another has the cell.
+    use cladefs::Commit::{Ordered, Uploaded};
+    for (round, by_source, token, commit) in [
+        (1u8, false, 10, Uploaded),
+        (2, false, 11, Uploaded),
+        (3, true, 10, Uploaded),
+        (4, true, 11, Uploaded),
+        (5, false, 10, Ordered),
+        (6, false, 11, Ordered),
+    ] {
         let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
         let id = CellId { tenant: 0, id: cell };
-        let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
+        let (_, barrier) = paused_writer(&nodes[0], cell, commit).await;
         let plan = placing(90 + round, cell, (10, 12), &barrier);
         let moving = plan.clone();
         mgr.spawn(async move {
@@ -85,7 +95,20 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
             let copy = connect(2).await.pre_copy_cell_handover(pre_copy(&plan)).await;
             refused("a live copy", copy.unwrap_err());
             let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
-            refused("a start", connect(1).await.start_cell_handover(start).await.unwrap_err());
+            match connect(1).await.start_cell_handover(start).await {
+                Err(err) => refused("a start", err),
+                Ok(offered) => {
+                    let StartCellHandoverResponse { digests, offers } = offered.into_inner();
+                    let receiving = ReceiveCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        peer: peer(1).to_string(),
+                        digests,
+                        offers,
+                    };
+                    let received = connect(2).await.receive_cell_handover(receiving).await;
+                    refused("a move", received.unwrap_err());
+                }
+            }
             let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             refused("a grant", connect(1).await.allow_cell_pre_copy(grant).await.unwrap_err());
             for host in [1, 2] {
@@ -113,7 +136,8 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
 
 /// A piece of a cell damaged between the source's disk and the target's is found by the digest the
 /// source sends of what it read, whichever copy it is of, live or closing: the target moves
-/// nothing, the offer stands, and asked again, it has what the source holds.
+/// nothing, the offer stands, and asked again, it has what the source holds. The bucket takes none of
+/// it, so that all of it goes by the hand-over.
 #[madsim::test]
 async fn a_piece_damaged_on_its_way_never_moves() {
     let (bucket, gate) = world();
@@ -122,6 +146,7 @@ async fn a_piece_damaged_on_its_way_never_moves() {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
+    gate.hold_writes(Some(holds_data));
     let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let plan = placing(93, cell, (10, 12), &barrier);
     let mismatched = |err: tonic::Status| {

@@ -5,16 +5,16 @@
 # Killer: bucket::peer_wal::a_takeover_takes_no_more_memory_the_more_its_peer_has
 --- a/crates/local_cell/src/peer_wal/recovery.rs
 +++ b/crates/local_cell/src/peer_wal/recovery.rs
-@@ -111,8 +111,11 @@ impl Takeover<'_> {
-             Failure::from(err.refusing_take(cell, peer))
-         };
-         let mut records = client.fence_and_read(cell, epoch, peer).await.map_err(refused)?;
+@@ -103,8 +103,11 @@
+     ) -> Result<(), Failure> {
+         let mut checker = Checker::new(self, open.last_commit()?);
+         let mut replay = open.replay(self.peer.epoch);
 +        let mut all = Vec::new();
          while let Some(record) = records.next().await {
--            let record = record.map_err(refused)?;
-+            all.push(record.map_err(refused)?);
+-            let record = record.map_err(|err| self.refused(err))?;
++            all.push(record.map_err(|err| self.refused(err))?);
 +        }
 +        for record in all {
-             host_fs::blocking_async(|| restoring.take(record)).await?;
-             if bucket_cell::buggify!(0.02) {
-                 bucket_cell::buggify::hold(Duration::from_millis(500)).await;
+             if let Some(part) = host_fs::blocking_async(|| checker.take(record)).await? {
+                 part.make(&mut replay).await?;
+             }

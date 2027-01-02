@@ -8,13 +8,16 @@
 //! collects them: what their segments hold that no extent is in leaves with the segments, once
 //! acknowledged in the bucket, whose collector takes it back (TASK-165.8).
 //!
-//! Every cell directory keeps its cell in a bucket, which its description names (TASK-165.6): one
-//! made on a host of cladefs's system, this host's (`[bucket].url`); one made elsewhere, as an
-//! image of the cladefs CLI's or a test's is, a file bucket of its own, beside its directory, which
-//! its forks share ([`create`]). Opening a cell directory opens its bucket ([`Opened`]), the one
-//! this process has of that URL ([`bucket`]). A cell directory made by older code, of an older
-//! format, is refused (`local_cell::Format`), opened or deleted alike: nothing reads or converts
-//! it.
+//! Every cell directory keeps its cell in a bucket (TASK-165.6): one made on a host of cladefs's
+//! system, this host's (`[bucket].url`); one made elsewhere, as an image of the cladefs CLI's or a
+//! test's is, a file bucket of its own, beside its directory, which its forks share ([`create`]).
+//! Opening a cell directory opens its bucket ([`Opened`]), the one this process has of that URL
+//! ([`bucket`]).
+//!
+//! What a directory is, the cell in it, the bucket of it, and whether it is whole, its host alone
+//! knows, in memory (`local_cell::CellDir`): a making that fails, or whose caller gives up, and a
+//! deletion, leave a directory that is no cell's from then on, whose head and files go at once or at
+//! a later try ([`finish_removal_on`]).
 //!
 //! A cell directory holds its cell alone. Forks, versions and deletions are the bucket's
 //! (TASK-165.7): a fork is a commit of its parent's naming the child, made once its segment is
@@ -28,10 +31,12 @@ use anyhow::Context as _;
 use bucket_cell::Bucket as _;
 use bucket_cell::cell;
 use bucket_cell::layout::{CellId, Child};
-use bucket_cell::lifecycle::OnHost;
+use bucket_cell::lifecycle::{OnHost, UnmadeHead};
 use bucket_cell::object_bucket::ObjectBucket;
 use local_cell::upload::{self, Failure, Uploader};
-use local_cell::{Description, HostDir, LocalCell, Making, Options, Recovering};
+use local_cell::{
+    CellDir, Described, Description, HostDir, LocalCell, MakingDir, Options, Recovering, Stage,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -84,7 +89,7 @@ pub async fn new_cell_at_on(host: &crate::Host, url: &str, tenant: u64) -> Resul
 
 /// A cell of a new cell of the default tenant's, of a random ID no allocator gave: for tests
 /// that write a cell's objects themselves, as no cell does, or name a fork's child
-/// (`OpenCell::fork_to`).
+/// (`LiveCell::fork_to`).
 #[cfg(any(test, feature = "testing"))]
 pub fn new_alone() -> CellId {
     named(DEFAULT_TENANT)
@@ -97,7 +102,7 @@ pub fn named(tenant: u64) -> CellId {
 }
 
 /// A child of a fork of `parent`, of a random ID no allocator gave, for tests that name it
-/// (`OpenCell::fork_to`): of a new cell of its tenant's. Random, not next to its parent's: an
+/// (`LiveCell::fork_to`): of a new cell of its tenant's. Random, not next to its parent's: an
 /// allocator gives the IDs of its block in order, the next to another cell.
 #[cfg(any(test, feature = "testing"))]
 pub fn fork_child(parent: CellId) -> CellId {
@@ -475,53 +480,35 @@ pub fn keeping() -> Result<upload::Options, Failure> {
     keeping_on(crate::Host::process())
 }
 
-/// A cell directory opened ([`open`]), with the bucket its description names, which its cell is
-/// kept in, and its uploader, which took the cell's head, or holds its version (TASK-165.9).
+/// A cell directory opened ([`open`]), with the bucket its cell is kept in, and its uploader, which
+/// took the cell's head, or holds its version (TASK-165.9).
 pub struct Opened {
     pub local: Arc<LocalCell<HostDir>>,
     pub bucket: Arc<ObjectBucket>,
     pub uploader: Uploader<HostDir>,
-    /// True only when this creation won the conditional bucket head creation (`keys::make`
-    /// returned `true`), so failure cleanup knows whether `path` owns the bucket head without
-    /// re-reading `unmade` from disk (board 15718, review 437 #2761/#2762).
-    pub owned_bucket_child: bool,
-    /// `(dev, ino)` of the directory created by this maker, used to bind failure cleanup so a
-    /// concurrent replacement at `path` is never removed or marked unmade (review 439 #2794).
-    pub created_dir_inode: Option<(u64, u64)>,
-    /// The random writer `holder` ID used when taking the bucket head, so owned failure retirement
-    /// only retires a head still owned by this creator (review 439 #2793).
-    pub holder: u64,
-    /// The fencing token used when opening/taking this cell.
-    pub token: u64,
 }
 
 impl Opened {
-    /// The cell, whose maker made it whole (TASK-196): opening it opens it from now on.
-    pub fn made(&self) -> anyhow::Result<()> {
-        self.local.made()
-    }
-
-    /// cladefs: places this already-open cell at `token` through its held directory lock
-    /// (review 869 finding 5100).
+    /// cladefs: places this already-open cell at `token`, through what is open of it.
     pub fn place(&self, host: &crate::Host, token: u64) -> anyhow::Result<()> {
-        local_cell::place_open_cell(host.local(), &self.local, token, false)?;
+        local_cell::place_open_cell(host.local(), &self.local, token)?;
         Ok(())
     }
 
     /// cladefs: closes it, its uploader stopped (`Uploader::close`), and returns once nothing of it
     /// holds the cell open, which may be opened again at once (TASK-685.3).
     pub async fn close(self) {
-        let Opened { local, bucket, uploader, .. } = self;
+        let Opened { local, bucket, uploader } = self;
         // Mark closing before any `.await` so concurrent openers wait, stop the uploader while
         // `local` is still open so final uploads finish, then close `local` asynchronously so
         // `LocalCell::drop` never blocks an async worker thread.
         local.closing();
-        uploader.close().await;
+        uploader.stop().await;
         // Its maker, answered already, isn't told: its host remembers what it lost.
-        if let Err(err) = local.close_without().await {
+        if let Err(err) = local.close_having(uploader.kept_through()).await {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
-        drop((local, bucket));
+        drop((local, bucket, uploader));
     }
 
     /// cladefs: its close ([`Opened::close`]), the cell marked closing now, so that an opening of
@@ -534,49 +521,24 @@ impl Opened {
     }
 }
 
-/// The bucket the cell directory at `path` names on `host`, if its description is there.
-pub fn bucket_at_on(host: &crate::Host, path: &Path) -> anyhow::Result<Option<Arc<ObjectBucket>>> {
-    match local_cell::host_bucket(path) {
-        Ok(Some(url)) => Ok(Some(bucket_on(host, &url)?)),
-        Ok(None) => Ok(None),
-        Err(err)
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
+/// The URL of the bucket that the cell in the directory at `path` on `host` is kept in, or the one
+/// that was in it, while it is removed: none if no cell is there.
+fn bucket_url_at_on(host: &crate::Host, path: &Path) -> Option<String> {
+    host.local().cell_dir(path)?.described.bucket
 }
 
-/// Async version of [`bucket_at_on`] that offloads directory metadata reads (including
-/// `store.deleted` fallback) to `host_fs::blocking_async`.
+/// The bucket of the cell in the directory at `path` on `host`, if one is there.
+pub fn bucket_at_on(host: &crate::Host, path: &Path) -> anyhow::Result<Option<Arc<ObjectBucket>>> {
+    bucket_url_at_on(host, path).map(|url| bucket_on(host, &url)).transpose()
+}
+
+/// [`bucket_at_on`], the storage version the bucket is at read if it wasn't yet
+/// ([`bucket_loaded_on`]).
 pub async fn bucket_at_async_on(
     host: &crate::Host,
     path: &Path,
 ) -> anyhow::Result<Option<Arc<ObjectBucket>>> {
-    let path = path.to_owned();
-    let url = host_fs::blocking_async(move || match local_cell::host_bucket(&path) {
-        Ok(url) => Ok(url),
-        Err(err)
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            // When `store` was already renamed to `store.deleted` (board 16430 / interrupted
-            // deletion), fall back to the bucket URL recorded in `store.deleted` so deletion
-            // resume resolves the cell's bucket even without a default daemon bucket.
-            match local_cell::host_deleted_bucket_cell(&path) {
-                Ok(Some((_, _, _, url))) => Ok(url),
-                Ok(None) => Ok(None),
-                Err(err) => Err(err),
-            }
-        }
-        Err(err) => Err(err),
-    })
-    .await?;
-    match url {
+    match bucket_url_at_on(host, path) {
         Some(url) => Ok(Some(bucket_loaded_on(host, &url).await?)),
         None => Ok(None),
     }
@@ -597,32 +559,8 @@ pub async fn create_on(
     kind: cell::Kind,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    let opened = create_unmade_on(host, path, capacity, of, kind, None, keeping).await?;
-    let expected_cell = opened.local.description().cell;
-    let expected_inode = opened.created_dir_inode;
-    let bucket = Arc::clone(&opened.bucket);
-    let owned_head = opened
-        .owned_bucket_child
-        .then_some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: opened.holder });
-    let token = opened.token;
-    if let Err(err) = host_fs::blocking_async(|| opened.made()).await {
-        opened.close().await;
-        // Its making's last step failing may have left it looking made (`UNMADE` gone, not
-        // durably): retire any owned head before discarding the local directory, and bind cleanup
-        // to `(expected_inode, expected_cell)` so a concurrent replacement at `path` is never
-        // removed or marked unmade (board 5668, review 437 #2762, review 439 #2793/#2794/#2797).
-        retire_and_discard_created_on(
-            host,
-            path,
-            Some(&bucket),
-            Some(expected_cell),
-            token,
-            expected_inode,
-            owned_head,
-        )
-        .await;
-        return Err(err.into());
-    }
+    let (opened, making) = create_unmade_on(host, path, capacity, of, kind, None, keeping).await?;
+    making.made();
     Ok(opened)
 }
 
@@ -637,7 +575,8 @@ pub async fn create(
     create_on(crate::Host::process(), path, capacity, of, kind, keeping).await
 }
 
-/// Makes a new cell at `path` on `host`, unmade until its maker says it is whole.
+/// Makes a new cell at `path` on `host`, which no one else opens until its maker says that it is
+/// whole ([`MakingDir::made`]).
 pub async fn create_unmade_on(
     host: &crate::Host,
     path: &Path,
@@ -646,7 +585,7 @@ pub async fn create_unmade_on(
     kind: cell::Kind,
     bucket: Option<&str>,
     keeping: upload::Options,
-) -> Result<Opened, Failure> {
+) -> Result<(Opened, MakingDir), Failure> {
     create_unmade_with_kind_on(host, path, capacity, of, Some(kind), bucket, keeping).await
 }
 
@@ -661,196 +600,168 @@ pub async fn create_unmade_with_kind_on(
     expected_kind: Option<cell::Kind>,
     bucket: Option<&str>,
     keeping: upload::Options,
-) -> Result<Opened, Failure> {
+) -> Result<(Opened, MakingDir), Failure> {
     let keeping = in_copy_at(path, keeping);
-    let mut created_dir = false;
-    let mut created_dir_inode: Option<(u64, u64)> = None;
-    let mut created_bucket: Option<Arc<ObjectBucket>> = None;
-    let mut created_cell: Option<CellId> = None;
-    let mut created_owned_head: Option<bucket_cell::lifecycle::UnmadeHead> = None;
-    let keeping_token = keeping.token;
-    let create_dir = || async {
-        host_fs::blocking_async(|| {
-            local_cell::create_cell_dir_inode(path)
-                .map_err(|err| Failure::local(err, format!("creating {}", path.display())))
-        })
-        .await
-    };
-    let made = async {
-        match of {
-            CellOf::New(_) | CellOf::Minted(_) => {
-                created_dir_inode = create_dir().await?;
-                created_dir = true;
-            }
-            CellOf::Named(_) | CellOf::Taken(_) => {
-                // Check the directory entry itself with `symlink_metadata` (not `exists`, which
-                // follows symlinks) so dangling symlinks still fail `AlreadyExists` immediately
-                // before consulting the bucket (board 14867, hotbed review 261).
-                match host_fs::aio::symlink_metadata(path).await {
-                    Ok(_) => {
-                        return Err(Failure::local(
-                            std::io::Error::from(std::io::ErrorKind::AlreadyExists),
-                            format!("creating {}", path.display()),
-                        ));
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(Failure::local(err, format!("a stat of {}", path.display())));
-                    }
-                }
-            }
-        }
+    let creating = |err| Failure::local(err, format!("creating {}", path.display()));
+    let making = async {
+        vacant(host, path).await.map_err(creating)?;
         let url =
             bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_formatted_on(host, &url).await?;
-        created_bucket = Some(Arc::clone(&bucket));
         // cladefs: a new cell's head is created synchronously by its first opening, in its final
-        // form, already taken (`upload::First::Root`).
-        let mut root = None;
-        let (cell, kind, initial_head, owned_bucket_child) = match of {
-            CellOf::New(tenant) => {
-                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                let cell = new_cell(&bucket, tenant).await?;
-                root = Some(upload::First::Root {
-                    owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
-                });
-                (cell, kind, None, true)
-            }
-            CellOf::Minted(cell) => {
-                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                root = Some(upload::First::Root {
-                    owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
-                });
-                (cell, kind, None, true)
-            }
+        // form, already taken.
+        let root = || upload::First::Root {
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
+        let wanted = expected_kind.unwrap_or(cell::Kind::Disk);
+        // A cell the bucket has is refused by what its head says before anything of it is made here
+        // (board 14867): a stale, deleted, shredded, ephemeral, or wrong-kind one fails with no disk
+        // I/O, nor any read of its state.
+        let (cell, kind, first) = match of {
+            CellOf::New(tenant) => (new_cell(&bucket, tenant).await?, wanted, root()),
+            CellOf::Minted(cell) => (cell, wanted, root()),
             CellOf::Named(cell) => {
-                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                match learn_taken(&bucket, cell, (keeping.token, Some(kind))).await? {
-                    Some(read) => {
-                        // Head preconditions validated by the read before creating any directory on
-                        // disk (board 14867) so stale, deleted, shredded, ephemeral, or wrong-kind
-                        // cells fail immediately with zero local disk I/O or R2 recovery.
-                        read.head()?;
-                        created_dir_inode = create_dir().await?;
-                        created_dir = true;
-                        (cell, kind, Some(read), false)
-                    }
-                    None => {
-                        created_dir_inode = create_dir().await?;
-                        created_dir = true;
-                        // Use the conditional `Start::Create` result from `keys::make` so a
-                        // losing concurrent `Named` creator never marks another creator's bucket
-                        // head as owned (review 437 #2761).
-                        let created_head = make_keys_on(host, &bucket, cell).await?;
-                        (cell, kind, None, created_head)
-                    }
-                }
+                let read = learn_taken(&bucket, cell, (keeping.token, Some(wanted))).await?;
+                (cell, wanted, upload::First::Read(read))
             }
             CellOf::Taken(cell) => {
-                match learn_taken(&bucket, cell, (keeping.token, expected_kind)).await? {
-                    Some(read) => {
-                        let Some(head) = read.head()? else {
-                            return Err(bucket_cell::Error::NoCell.into());
-                        };
-                        let Some(kind) = expected_kind.or(head.kind) else {
-                            return Err(bucket_cell::Error::Corrupt(format!(
-                                "cell {cell}'s head names no kind"
-                            ))
-                            .into());
-                        };
-                        created_dir_inode = create_dir().await?;
-                        created_dir = true;
-                        (cell, kind, Some(read), false)
-                    }
-                    None => return Err(bucket_cell::Error::NoCell.into()),
-                }
+                let read = learn_taken(&bucket, cell, (keeping.token, expected_kind)).await?;
+                let read = read.ok_or(bucket_cell::Error::NoCell)?;
+                let head = read.head()?.ok_or(bucket_cell::Error::NoCell)?;
+                let Some(kind) = expected_kind.or(head.kind) else {
+                    return Err(bucket_cell::Error::Corrupt(format!(
+                        "cell {cell}'s head names no kind"
+                    ))
+                    .into());
+                };
+                (cell, kind, upload::First::Read(Some(read)))
             }
         };
-        created_cell = Some(cell);
-        // Pre-generate and persist our non-zero taking `holder` into `UNMADE` BEFORE writing
-        // `store` and BEFORE calling `head::take`, so a failure or crash after the epoch-1 take
-        // (including Peer WAL activation or `made()` failure) still matches `OwnedBy { holder }`
-        // and never wedges with `ESTALE`, while any other writer's take is still rejected (review
-        // 444 #2813).
-        let intended_holder = owned_bucket_child.then(next_holder);
-        created_owned_head =
-            intended_holder.map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder });
-        host_fs::blocking_async(|| -> Result<(), Failure> {
-            let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-            if let Some(head) = created_owned_head {
-                local_cell::create_host_owned_head_with_on(
-                    host.local(),
-                    path,
-                    description,
-                    &url,
-                    kind,
-                    head,
-                    |_| Ok(()),
-                )?;
-            } else {
-                local_cell::create_host_on(host.local(), path, description, &url, kind)?;
-            }
-            Ok(())
-        })
-        .await?;
-        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
-        host_fs::aio::sync_dir(parent.unwrap_or(Path::new(".")))
-            .await
-            .map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
-        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
-            Ok(LocalCell::recover_unmade(host_dir_on(host, path)?)?)
-        })
-        .await?;
-        // Taking an existing cell (`initial_head.is_some()`) remains cancellable until the cell
-        // opens; a newly created cell (`initial_head.is_none()`) has already allocated its bucket
-        // head/keys and runs to completion (board 5599, board 14867).
-        let mut opened = match (initial_head, root) {
-            (Some(read), _) => {
-                let first = upload::First::Read(Some(read));
-                // Boxed, as each opening's large futures are (board 16216).
-                let opening = opened_with_head_and_holder_on(
-                    host,
-                    recovering,
-                    keeping,
-                    first,
-                    intended_holder,
-                );
-                Box::pin(opening).await?
-            }
-            (None, first) => {
-                let first = first.unwrap_or(upload::First::Read(None));
-                let opening = opened_with_head_and_holder_on(
-                    host,
-                    recovering,
-                    keeping,
-                    first,
-                    intended_holder,
-                );
-                crate::caller::finish_to_end(Box::pin(opening)).await?
-            }
-        };
-        opened.owned_bucket_child = owned_bucket_child;
-        opened.created_dir_inode = created_dir_inode;
-        Ok(opened)
-    };
-    // Leave nothing half made behind. Retire any newly minted root head matching our pre-persisted
-    // `created_owned_head` before discarding the local directory via descriptor-bound cleanup
-    // (review 439 #2797, review 444 #2813/#2814). Boxed (board 16379): a making's future is large,
-    // and every making of a cell, a create's or a take's, is wrapped in several more.
-    let made = Box::pin(made).await;
-    if made.is_err() && created_dir {
-        let retiring = retire_and_discard_created_on(
-            host,
-            path,
-            created_bucket.as_deref(),
-            created_cell,
-            keeping_token,
-            created_dir_inode,
-            created_owned_head,
+        let (rooted, taken) = (
+            matches!(first, upload::First::Root { .. }),
+            matches!(first, upload::First::Read(Some(_))),
         );
-        Box::pin(retiring).await;
+        let description = Description { block_size: BLOCK_SIZE, capacity, cell };
+        let making = MakingDir::begin(host.local(), path, Described::kept(description, &url, kind))
+            .map_err(creating)?;
+        // Said before the head may be taken with it, so that a making that fails after that, or is
+        // given up, ends the head it took, and no other writer's. Of two makings of the cell at
+        // once, the one that made its head alone has it to end.
+        let holder = next_holder();
+        if rooted || (!taken && make_keys_on(host, &bucket, cell).await?) {
+            making.owns(UnmadeHead::OwnedBy { holder });
+        }
+        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+            making.fill(|_| Ok(()))?;
+            Ok(making.recover()?)
+        })
+        .await?;
+        // Boxed, as each opening's large futures are (board 16216).
+        let opening =
+            Box::pin(opened_in_bucket_on(host, recovering, keeping, bucket, first, holder));
+        // Taking a cell the bucket had remains cancellable until the cell opens; a new one has its
+        // head by now, or is about to, and its opening runs to completion (board 5599, board 14867).
+        let opened = match taken {
+            true => opening.await?,
+            false => crate::caller::finish_to_end(opening).await?,
+        };
+        Ok((opened, making))
+    };
+    // Boxed (board 16379): a making's future is large, and every making of a cell, a create's or a
+    // take's, is wrapped in several more.
+    let made = Box::pin(making).await;
+    if made.is_err() {
+        clear_given_up_on(host, path).await;
     }
     made
+}
+
+/// Checks that nothing is at `path` on `host` before anything else is asked for a cell to be made
+/// there, and has what was being removed there gone, if it can: `EEXIST` if something is, be it a
+/// symlink that leads nowhere.
+async fn vacant(host: &crate::Host, path: &Path) -> std::io::Result<()> {
+    clear_given_up_on(host, path).await;
+    match host_fs::aio::symlink_metadata(path).await {
+        Ok(_) => Err(std::io::Error::from_raw_os_error(libc::EEXIST)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// [`finish_removal_on`], what fails said and left for a later try: nothing finds a cell there
+/// meanwhile.
+pub async fn clear_given_up_on(host: &crate::Host, path: &Path) {
+    // Boxed (board 16379): the makings that await it are large themselves.
+    if let Err(err) = Box::pin(finish_removal_on(host, path)).await {
+        log::warn!("cladefs: removing {}, to be tried again: {err}", path.display());
+    }
+}
+
+/// Goes on with the removal of the directory at `path` on `host`, if one is under way, to its end: of
+/// a cell that was deleted, or moved away, or whose maker gave it up ([`Stage::Removing`]). The head
+/// its maker made is ended first, if it did and no one took it since; then its files go. What fails is
+/// left as it was, for a later call (`local_cell::Host::removals`).
+pub async fn finish_removal_on(host: &crate::Host, path: &Path) -> Result<(), Failure> {
+    let Some(CellDir { described, stage: Stage::Removing { owes } }) = host.local().cell_dir(path)
+    else {
+        return Ok(());
+    };
+    forget_directory_on(host, path);
+    if let Some(head) = owes {
+        let ending = Box::pin(end_given_up_on(host, path, &described, head));
+        crate::caller::finish_to_end(ending).await?;
+        host.local().head_ended(path, head);
+    }
+    let cleared = local_cell::clear_dir_on(host.local(), path).await;
+    cleared.map_err(|err| Failure::local(err, format!("removing {}", path.display())))
+}
+
+/// Ends `head`, which the making of the cell `described` at `path` on `host`, given up, made in its
+/// bucket, or may have: unless another writer has it, whose the cell is then, here only its directory
+/// going.
+async fn end_given_up_on(
+    host: &crate::Host,
+    path: &Path,
+    described: &Described,
+    head: UnmadeHead,
+) -> Result<(), Failure> {
+    let cell = described.cell;
+    let bucket = bucket_of_on(host, path, described).await?;
+    let holder = bucket.random_u64();
+    let ended = match described.ephemeral {
+        true => {
+            let on = on_host(host, path);
+            bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, on, holder).await
+        }
+        false => {
+            let token = described.token.map_or_else(|| token_on(host), Ok)?;
+            bucket_cell::lifecycle::delete_unmade_child(&*bucket, cell, holder, token, head).await
+        }
+    };
+    match ended {
+        Ok(_) => Ok(()),
+        Err(bucket_cell::Error::Stale) => {
+            log::warn!(
+                "cladefs: cell {cell} at {}, given up by its maker, is another writer's: its head \
+                 is left",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The bucket that the cell `described`, in the directory at `path`, is kept in, on `host`.
+async fn bucket_of_on(
+    host: &crate::Host,
+    path: &Path,
+    described: &Described,
+) -> Result<Arc<ObjectBucket>, Failure> {
+    let url = described.bucket.as_deref();
+    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
+    let bucket = bucket_loaded_on(host, url).await;
+    Ok(bucket.with_context(|| format!("opening the bucket {url}"))?)
 }
 
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
@@ -861,7 +772,7 @@ pub async fn create_unmade(
     kind: cell::Kind,
     bucket: Option<&str>,
     keeping: upload::Options,
-) -> Result<Opened, Failure> {
+) -> Result<(Opened, MakingDir), Failure> {
     create_unmade_on(crate::Host::process(), path, capacity, of, kind, bucket, keeping).await
 }
 
@@ -978,7 +889,7 @@ pub async fn inspect_with_bucket_and_head_on(
 ) -> Result<Option<(local_cell::InspectedMetadata, Arc<ObjectBucket>)>, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = host_fs::blocking_async(|| -> Result<_, Failure> {
-        Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
+        Ok(local_cell::claim_host_read_only_on(host.local(), path)?)
     })
     .await?;
     let url = claimed.bucket().map(str::to_owned);
@@ -1040,49 +951,11 @@ async fn open_with_initial_head_on(
     let keeping = in_copy_at(path, keeping);
     // cladefs: a close of it on this host waited for first, holding no thread (doc-24).
     closed_on(host, path).await?;
-    let recovered = host_fs::blocking_async(|| -> Result<_, Failure> {
-        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+        Ok(local_cell::recover_host_on(host.local(), path)?)
     })
-    .await;
-    match recovered {
-        Ok(recovering) => {
-            // If opening a freshly forked `OwnedUntaken` child directory for the first time (e.g.
-            // under `defer_durability_on` in `OPEN_FORK`), bind the intended non-zero taking
-            // `holder` in `UNMADE` before `head::take` so a crash or error after the epoch-1 take
-            // can still retire our own take without matching any other host's writer (review 444
-            // #2812).
-            let intended_holder = host_fs::blocking_async(|| -> Result<Option<u64>, Failure> {
-                match local_cell::unmade_ownership_host(path) {
-                    Ok(local_cell::UnmadeOwnership::OwnedUntaken) => {
-                        let holder = next_holder();
-                        local_cell::mark_unmade_owned_head_on(
-                            path,
-                            bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder },
-                        )
-                        .map_err(|err| {
-                            Failure::local(err, format!("recording holder at {}", path.display()))
-                        })?;
-                        Ok(Some(holder))
-                    }
-                    Ok(_) => Ok(None),
-                    Err(err) => Err(Failure::local(
-                        err,
-                        format!("reading unmade marker at {}", path.display()),
-                    )),
-                }
-            })
-            .await?;
-            opened_with_initial_head_and_holder_on(
-                host,
-                recovering,
-                keeping,
-                initial_head,
-                intended_holder,
-            )
-            .await
-        }
-        Err(recover_err) => Err(recover_err),
-    }
+    .await?;
+    opened_on(host, recovering, keeping, initial_head).await
 }
 
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
@@ -1104,48 +977,6 @@ fn in_copy_at(path: &Path, keeping: upload::Options) -> upload::Options {
     upload::Options { copy: Some(copies::at(path)), ..keeping }
 }
 
-/// The host directory of the cell at `path` on `host`.
-fn host_dir_on(host: &crate::Host, path: &Path) -> Result<HostDir, Failure> {
-    HostDir::new_on(host.local(), path)
-        .map_err(|err| Failure::local(err, format!("{}", path.display())))
-}
-
-/// Opens the cell directory at `path` on `host`, dropping its WAL if another writer diverged.
-pub async fn take_on(
-    host: &crate::Host,
-    path: &Path,
-    keeping: upload::Options,
-) -> Result<Opened, Failure> {
-    take_with_head_on(host, path, keeping, None).await
-}
-
-/// Like [`take_on`], forwarding an already-fetched [`bucket_cell::head::Read`] on the initial
-/// open attempt (board 15702).
-pub async fn take_with_head_on(
-    host: &crate::Host,
-    path: &Path,
-    keeping: upload::Options,
-    initial_head: Option<bucket_cell::head::Read>,
-) -> Result<Opened, Failure> {
-    match open_with_head_on(host, path, keeping.clone(), initial_head).await {
-        Err(Failure::Bucket(bucket_cell::Error::Diverged)) => {
-            let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
-                let mut recovering = LocalCell::recover(host_dir_on(host, path)?)?;
-                log::warn!(
-                    "cladefs: dropping {}'s write-ahead log: another writer moved cell {} past it",
-                    path.display(),
-                    recovering.cell()
-                );
-                recovering.drop_wal()?;
-                Ok(recovering)
-            })
-            .await?;
-            opened_on(host, recovering, in_copy_at(path, keeping)).await
-        }
-        opened => opened,
-    }
-}
-
 fn next_holder() -> u64 {
     loop {
         let holder: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
@@ -1155,23 +986,13 @@ fn next_holder() -> u64 {
     }
 }
 
-/// The cell `recovering` recovered, opened on `host` with its uploader as `keeping` says.
+/// The cell `recovering` recovered, opened on `host` with its uploader as `keeping` says:
+/// `initial_head` is its head, if it is of its bucket instance and cell ID.
 async fn opened_on(
     host: &crate::Host,
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
-) -> Result<Opened, Failure> {
-    opened_with_head_and_holder_on(host, recovering, keeping, upload::First::Read(None), None).await
-}
-
-/// Like [`opened_with_head_and_holder_on`], resolving an optional [`InitialHead`] against the
-/// recovered directory's bucket instance and cell ID before handing it to the uploader.
-async fn opened_with_initial_head_and_holder_on(
-    host: &crate::Host,
-    recovering: Recovering<HostDir>,
-    keeping: upload::Options,
     initial_head: InitialHead,
-    intended_holder: Option<u64>,
 ) -> Result<Opened, Failure> {
     let url = recovering.bucket().map(str::to_owned);
     let path = || recovering_path(&recovering);
@@ -1183,46 +1004,21 @@ async fn opened_with_initial_head_and_holder_on(
         InitialHead::Raw(read) => Some(read),
         InitialHead::Bound(bound) => bound.into_matching(&bucket, recovering.cell()),
     };
-    opened_in_bucket_on(
-        host,
-        recovering,
-        keeping,
-        bucket,
-        upload::First::Read(read),
-        intended_holder,
-    )
-    .await
+    let first = upload::First::Read(read);
+    opened_in_bucket_on(host, recovering, keeping, bucket, first, next_holder()).await
 }
 
-/// Like [`opened_on`], its head found as `first` says (board 16305), using a
-/// caller-supplied non-zero `holder` when given (so newly created roots and forks persist their
-/// intended taking holder in `UNMADE` before `head::take`; review 444 #2812/#2813).
-async fn opened_with_head_and_holder_on(
-    host: &crate::Host,
-    recovering: Recovering<HostDir>,
-    keeping: upload::Options,
-    first: upload::First,
-    intended_holder: Option<u64>,
-) -> Result<Opened, Failure> {
-    let url = recovering.bucket().map(str::to_owned);
-    let path = || recovering_path(&recovering);
-    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
-    let bucket =
-        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
-    opened_in_bucket_on(host, recovering, keeping, bucket, first, intended_holder).await
-}
-
+/// The cell `recovering` recovered, opened on `host`, its head in `bucket` found as `first` says
+/// (board 16305), and taken by `holder`.
 async fn opened_in_bucket_on(
     host: &crate::Host,
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
     bucket: Arc<ObjectBucket>,
     first: upload::First,
-    intended_holder: Option<u64>,
+    holder: u64,
 ) -> Result<Opened, Failure> {
     let runtime = crate::bucket::runtime_on(host)?;
-    let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
-    let token = keeping.token;
     let holding = (holder, keeping);
     let opening = upload::open_first_cancellable(
         recovering,
@@ -1236,132 +1032,12 @@ async fn opened_in_bucket_on(
     // Boxed (board 16379): every opening of a cell, of every kind, waits on it, each wrapper of
     // which held it inline, copied frame by frame onto the stack of what polls it.
     let (local, uploader) = Box::pin(opening).await?;
-    Ok(Opened {
-        local,
-        bucket,
-        uploader,
-        owned_bucket_child: false,
-        created_dir_inode: None,
-        holder,
-        token,
-    })
+    Ok(Opened { local, bucket, uploader })
 }
 
 /// The path of the directory `recovering` is of, for what fails of it.
 fn recovering_path(recovering: &Recovering<HostDir>) -> String {
     format!("cell {}'s cell directory", recovering.cell())
-}
-
-/// Whether `path` is a directory a cell's making, or a fork's, left unmade on `host`: a `stat`
-/// that fails, its error, neither (board 14795).
-pub fn unmade_on(host: &crate::Host, path: &Path) -> std::io::Result<bool> {
-    local_cell::unmade_host_on(host.local(), path)
-}
-
-/// Removes what a making that failed left at `path` on `host` (for non-bucket-owned temporary or
-/// ephemeral directories without a separately tracked inode).
-pub fn discard_on(host: &crate::Host, path: &Path) {
-    discarded(host, path, local_cell::remove_unmade_local_only_on(host.local(), path));
-}
-
-/// Removes what a making that failed left at `path` on `host`, whose cell's head is ended, or
-/// another's: whatever its marker says it owns there.
-fn discard_ended_on(host: &crate::Host, path: &Path) {
-    discarded(host, path, local_cell::remove_unmade_local_only_force_on(host.local(), path));
-}
-
-/// Marks what is at `path` on `host` unmade still, if removing it, `removed`, failed.
-fn discarded(host: &crate::Host, path: &Path, removed: anyhow::Result<()>) {
-    if let Err(err) = removed {
-        log::warn!("cladefs: removing {}, which a making left: {err:#}", path.display());
-        if !local_cell::local_removed_despite_error(&err) {
-            local_cell::left_unmade_on(host.local(), path);
-        }
-    }
-}
-
-/// Retires any newly minted owned bucket head (matching `owned_head`) before discarding the local
-/// directory at `path` via descriptor-bound cleanup, preserving the owned unmade directory on disk
-/// if bucket retirement fails transiently while `store` exists so retries can still retire the
-/// bucket head (review 439 #2793/#2794/#2797, review 444 #2814/#2815).
-pub async fn retire_and_discard_created_on(
-    host: &crate::Host,
-    path: &Path,
-    bucket: Option<&ObjectBucket>,
-    expected_cell: Option<CellId>,
-    token: u64,
-    expected_inode: Option<(u64, u64)>,
-    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
-) {
-    if let (Some(head_kind), Some(bucket), Some(cell)) = (owned_head, bucket, expected_cell) {
-        match crate::caller::finish_to_end(bucket_cell::lifecycle::delete_unmade_child(
-            bucket,
-            cell,
-            bucket.random_u64(),
-            token,
-            head_kind,
-        ))
-        .await
-        {
-            Ok(_) => {}
-            Err(bucket_cell::Error::Stale) => {
-                // Another writer already took this cell in the bucket: leave the live
-                // bucket head untouched and proceed to descriptor-bound local-only cleanup (never
-                // writing `store.deleted`; review 444 #2812/#2815).
-                log::warn!(
-                    "cladefs: abandoned created cell {cell} at {} already owned by another writer; \
-                     leaving bucket head intact",
-                    path.display()
-                );
-            }
-            Err(err) => {
-                log::warn!(
-                    "cladefs: retiring abandoned created cell {cell} at {}: {err:#}",
-                    path.display()
-                );
-                // On a transient bucket error, preserve our verified directory with `owned_head`
-                // via its open descriptor when `store` exists so a later retry (or boot staging
-                // reaper) can still retire the bucket head (review 439 #2797, review 444 #2814).
-                let preserved = host_fs::blocking_async(|| {
-                    local_cell::preserve_created_unmade_with_store_on(
-                        host.local(),
-                        path,
-                        expected_inode,
-                        expected_cell,
-                        head_kind,
-                    )
-                })
-                .await;
-                if preserved {
-                    return;
-                }
-            }
-        }
-    }
-    host_fs::blocking_async(|| {
-        discard_created_on(host, path, expected_inode, expected_cell, owned_head);
-    })
-    .await;
-}
-
-/// Removes what a cell creation that failed left at `path` on `host` via descriptor-bound cleanup
-/// bound to `(expected_inode, expected_cell)`, so a concurrent replacement at `path` is never
-/// removed or marked unmade and `store.deleted` is never written (board 15718, review 437
-/// #2762/#2763, review 439 #2794, review 444 #2814/#2815).
-pub fn discard_created_on(
-    host: &crate::Host,
-    path: &Path,
-    expected_inode: Option<(u64, u64)>,
-    expected_cell: Option<CellId>,
-    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
-) {
-    local_cell::discard_created_unmade_dir_on(
-        host.local(),
-        path,
-        expected_inode,
-        expected_cell,
-        owned_head,
-    );
 }
 
 /// Forks `local`, a cell at a version, to `child` on `host`.
@@ -1371,7 +1047,7 @@ pub async fn fork_on(
     uploader: &Uploader<HostDir>,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     fork_with_on(
         host,
@@ -1400,6 +1076,12 @@ impl ChildBase {
             url: local.bucket().ok_or(Errno::EINVAL)?.to_owned(),
             kind: local.kind().ok_or(Errno::EINVAL)?,
         })
+    }
+
+    /// Its child `cell`, in a directory of its own.
+    fn described(&self, cell: CellId) -> Described {
+        let description = Description { block_size: BLOCK_SIZE, capacity: self.capacity, cell };
+        Described::kept(description, &self.url, self.kind)
     }
 }
 
@@ -1434,12 +1116,13 @@ pub(crate) async fn fork_with_on<F>(
     source: ForkSource<'_>,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
     record: impl FnOnce(Child, bucket_cell::keys::Inheriting) -> F,
 ) -> Result<(), Error>
 where
     F: std::future::Future<Output = Result<(), Failure>>,
 {
+    vacant(host, path).await.map_err(|err| Error::new(not_begun(path, err)))?;
     let inheriting = match source {
         ForkSource::Local(local, uploader) => {
             may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
@@ -1447,47 +1130,36 @@ where
         }
         ForkSource::Named(version) => version.inheriting(child).await?,
     };
-    let created_inode = host_fs::blocking_async(|| local_cell::create_cell_dir_inode(path))
-        .await
-        .map_err(|err| match err.kind() {
-        std::io::ErrorKind::AlreadyExists => {
-            Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
-        }
-        _ => Error::new(anyhow::Error::new(err).context(format!("creating {}", path.display()))),
-    })?;
     let cell = child.cell;
-    let failed = |err| fork_failure(cell, err);
-    let made = match record(child, inheriting).await {
-        Err(err) => Err(failed(err)),
-        Ok(()) => {
-            host_fs::blocking_async(|| -> anyhow::Result<()> {
-                failpoint!("fork::recorded");
-                make_child_on(host, base, path, cell, prepare).with_context(|| {
-                    format!("forking to cell {cell}: making its cell directory")
-                })?;
-                failpoint!("fork::made");
-                Ok(())
-            })
-            .await
-        }
+    let making = MakingDir::begin(host.local(), path, base.described(cell))
+        .map_err(|err| Error::new(not_begun(path, err)))?;
+    let forking = async {
+        record(child, inheriting).await.map_err(|err| fork_failure(cell, err))?;
+        // Not before: until then another cell may have its ID.
+        making.owns(UnmadeHead::Untaken);
+        host_fs::blocking_async(|| -> anyhow::Result<()> {
+            failpoint!("fork::recorded");
+            // cladefs: in a span of its own, which a fork's caller waits for: a disk that stalls
+            // shows as what the fork waited for (board 16616).
+            let span = bucket_cell::trace::Span::start("store.make_child");
+            span.set_cell(cell);
+            span.run(|| making.fill(prepare))
+                .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
+            failpoint!("fork::made");
+            Ok(())
+        })
+        .await?;
+        making.made();
+        anyhow::Ok(())
     };
-    let Err(err) = made else { return Ok(()) };
-    // Leave nothing half made behind: discard our created directory via descriptor-bound cleanup
-    // first (TASK-609: a failed fork leaves no directory on a live host, and a crash during
-    // `unfork` leaves no empty directory without `store`), then unfork in the bucket.
-    host_fs::blocking_async(|| {
-        discard_created_on(
-            host,
-            path,
-            created_inode,
-            Some(cell),
-            Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
-        );
-    })
-    .await;
-    if let Err(why) = source.unfork(host, child).await {
-        log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
+    let Err(err) = forking.await else { return Ok(()) };
+    // Leave nothing half made behind: its head goes with what its parent's says of it, then its
+    // directory (TASK-609).
+    match source.unfork(host, child).await {
+        Ok(()) => host.local().head_ended(path, UnmadeHead::Untaken),
+        Err(why) => log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}"),
     }
+    clear_given_up_on(host, path).await;
     Err(Error::new(err))
 }
 
@@ -1565,7 +1237,7 @@ pub async fn fork_ephemeral_on(
     uploader: &Uploader<HostDir>,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
     if !uploader.is_at_version() {
@@ -1584,87 +1256,50 @@ pub async fn fork_ephemeral_on(
 
 pub(crate) async fn fork_ephemeral_from(
     host_ctx: &crate::Host,
-    ChildBase { capacity, url, kind }: ChildBase,
+    base: ChildBase,
     uploader: &upload::VersionSource,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     let host = crate::ephemeral_host::host_on(host_ctx)?;
     let on = OnHost { incarnation: host.incarnation(), copy: copies::at(path) };
+    vacant(host_ctx, path).await.map_err(|err| Error::new(not_begun(path, err)))?;
     let inheriting = uploader.inheriting(child).await?;
-    make_dir(path)?;
     let cell = child.cell;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host_ctx, cell);
-    let made = match uploader.forked_ephemeral(child, kind, inheriting, on).await {
-        Err(err) => Err(fork_failure(cell, err)),
-        Ok((checkpoint, ring)) => {
-            host_fs::blocking_async(|| -> anyhow::Result<()> {
-                let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-                local_cell::create_host_ephemeral_on(
-                    host_ctx.local(),
-                    path,
-                    description,
-                    &url,
-                    kind,
-                    &checkpoint,
-                    ring.try_encrypting()?,
-                    |making| {
-                        prepare(making)?;
-                        durable_in_parent(making, path);
-                        Ok(())
-                    },
-                )
-                .with_context(|| format!("forking to ephemeral cell {cell}: its cell directory"))?;
-                local_cell::made_host_on(host_ctx.local(), path)?;
-                Ok(())
-            })
+    let forking = async {
+        let described = Described { ephemeral: true, ..base.described(cell) };
+        let making = MakingDir::begin(host_ctx.local(), path, described)
+            .map_err(|err| not_begun(path, err))?;
+        // Before its head is there, which names this directory, as no one else's does.
+        making.owns(UnmadeHead::Untaken);
+        uploader
+            .forked_ephemeral(child, base.kind, inheriting, on)
             .await
-        }
+            .map_err(|err| fork_failure(cell, err))?;
+        host_fs::blocking_async(|| -> anyhow::Result<()> {
+            making
+                .fill(prepare)
+                .with_context(|| format!("forking to ephemeral cell {cell}: its cell directory"))
+        })
+        .await?;
+        making.made();
+        anyhow::Ok(())
     };
-    let Err(err) = made else { return Ok(()) };
+    let Err(err) = forking.await else { return Ok(()) };
     log::warn!("cladefs: forking ephemeral cell {cell} at {}: {err:#}", path.display());
-    match bucket_loaded_on(host_ctx, &url).await {
-        Ok(bucket) => unmake_ephemeral(host_ctx, path, &bucket, (cell, child.owner)).await,
-        Err(why) => log::warn!("cladefs: ending failed ephemeral fork {cell}: {why:#}"),
-    }
+    clear_given_up_on(host_ctx, path).await;
     Err(Error::new(err))
 }
 
-/// Undoes the making at `path` on `host` of the new ephemeral cell `cell`, which failed: its head
-/// ended, as `holder`, then its directory removed, which alone would say after a crash that there is
-/// one (board 19989). Marked unmade first, however far its making got: its host may die while the
-/// bucket is out, which this waits for, and the next start clears what is marked. Its caller clears
-/// what this can't.
-async fn unmake_ephemeral(
-    host: &crate::Host,
-    path: &Path,
-    bucket: &ObjectBucket,
-    (cell, holder): (CellId, u64),
-) {
-    let untaken = Some(bucket_cell::lifecycle::UnmadeHead::Untaken);
-    let marking = || local_cell::left_unmade_with_ownership_on(host.local(), path, untaken);
-    host_fs::blocking_async(marking).await;
-    let on = on_host(host, path);
-    match bucket_cell::lifecycle::delete_ephemeral(bucket, cell, on, holder).await {
-        // Another's, it is not the directory's to say.
-        Ok(_) | Err(bucket_cell::Error::Stale) => {
-            host_fs::blocking_async(|| discard_ended_on(host, path)).await;
-        }
-        Err(why) => {
-            log::warn!("cladefs: ending the head of {cell}, whose making failed: {why:#}");
-        }
+/// The error of a fork whose directory at `path` could not be made, `err`: `EEXIST` if anything is
+/// there.
+fn not_begun(path: &Path, err: std::io::Error) -> anyhow::Error {
+    match err.kind() {
+        std::io::ErrorKind::AlreadyExists => anyhow::Error::new(err).context(Errno::EEXIST),
+        _ => anyhow::Error::new(err).context(format!("creating {}", path.display())),
     }
-}
-
-/// cladefs: makes the directory at `path` for a fork's cell: `EEXIST` if anything is there.
-fn make_dir(path: &Path) -> Result<(), Error> {
-    upload::blocking(|| local_cell::create_cell_dir(path)).map_err(|err| match err.kind() {
-        std::io::ErrorKind::AlreadyExists => {
-            Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
-        }
-        _ => Error::new(anyhow::Error::new(err).context(format!("creating {}", path.display()))),
-    })
 }
 
 /// cladefs: the ephemeral cell directory at `path` of `host`, as its cell's head names it.
@@ -1675,9 +1310,10 @@ pub fn on_host(host: &crate::Host, path: &Path) -> OnHost {
 
 /// cladefs: creates a standalone (parentless) host-local ephemeral cell of `kind` and `capacity`
 /// bytes at `path` on `host`, the new cell `of` says ([`CellOf::New`] or [`CellOf::Minted`];
-/// `EINVAL` for one the bucket may have: none is taken so), unmade until the caller marks it
-/// whole: encrypted under a tenant-wrapped cell KEK via the host's KMS, writing nothing to the
-/// bucket and holding no bucket reference or `[disk].ephemeral_journal` entry.
+/// `EINVAL` for one the bucket may have: none is taken so), which no one else opens until the caller
+/// says that it is whole ([`MakingDir::made`]): encrypted under a tenant-wrapped cell KEK via the
+/// host's KMS, writing nothing to the bucket and holding no bucket reference or
+/// `[disk].ephemeral_journal` entry.
 pub async fn create_ephemeral_unmade_on(
     host: &crate::Host,
     path: &Path,
@@ -1685,7 +1321,9 @@ pub async fn create_ephemeral_unmade_on(
     of: CellOf,
     kind: cell::Kind,
     keeping: &upload::Options,
-) -> Result<(Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold), Failure> {
+) -> Result<(EphemeralCell, MakingDir), Failure> {
+    let creating = |err| Failure::local(err, format!("creating {}", path.display()));
+    vacant(host, path).await.map_err(creating)?;
     let url = bucket_for_on(host, path)?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
@@ -1700,59 +1338,41 @@ pub async fn create_ephemeral_unmade_on(
     let runtime = crate::bucket::runtime_on(host)?;
     let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
     let on = on_host(host, path);
-    // Before its head, as a fork's is: a crash between the two leaves what says there may be one.
-    host_fs::blocking_async(|| local_cell::create_cell_dir(path))
-        .await
-        .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
-    let heading =
-        upload::create_standalone_ephemeral(&*bucket, &runtime, cell, capacity, owner, kind, on);
-    let (checkpoint, ring, ring_hold) = match heading.await {
-        Ok(headed) => headed,
-        Err(err) => {
-            unmake_ephemeral(host, path, &bucket, (cell, owner)).await;
-            return Err(err);
-        }
-    };
-    let made = host_fs::blocking_async(|| -> anyhow::Result<LocalCell<HostDir>> {
+    let making = async {
         let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-        local_cell::create_host_ephemeral_on(
-            host.local(),
-            path,
-            description,
-            &url,
-            kind,
-            &checkpoint,
-            ring.try_encrypting()?,
-            |making| {
-                durable_in_parent(making, path);
-                Ok(())
-            },
-        )
-        .with_context(|| {
-            format!("creating standalone ephemeral cell {cell}: its cell directory")
-        })?;
-        let recovering = LocalCell::recover_unmade(host_dir_on(host, path)?)?;
-        let opening = local_cell::EphemeralOpening {
-            parent: None,
-            keys: ring,
-            cache: keeping.cache.clone(),
-            held: keeping.held.clone(),
-        };
-        recovering.open_ephemeral(options(), opening)
-    })
-    .await;
-    match made {
-        Ok(local) => Ok((Arc::new(local), bucket, ring_hold)),
-        Err(err) => {
-            drop(ring_hold);
-            unmake_ephemeral(host, path, &bucket, (cell, owner)).await;
-            Err(Failure::from(err))
-        }
+        let described = Described { ephemeral: true, ..Described::kept(description, &url, kind) };
+        let making = MakingDir::begin(host.local(), path, described).map_err(creating)?;
+        // Before its head is there, as a fork's.
+        making.owns(UnmadeHead::Untaken);
+        let (ring, ring_hold) =
+            upload::create_standalone_ephemeral(&bucket, &runtime, cell, owner, kind, on).await?;
+        let local = host_fs::blocking_async(|| -> anyhow::Result<LocalCell<HostDir>> {
+            making.fill(|_| Ok(())).with_context(|| {
+                format!("creating standalone ephemeral cell {cell}: its cell directory")
+            })?;
+            let opening = local_cell::EphemeralOpening {
+                parent: None,
+                keys: ring,
+                cache: keeping.cache.clone(),
+                held: keeping.held.clone(),
+            };
+            making.recover()?.open_ephemeral(options(), opening)
+        })
+        .await?;
+        Ok(((Arc::new(local), bucket.clone(), ring_hold), making))
+    };
+    let made = making.await;
+    if made.is_err() {
+        clear_given_up_on(host, path).await;
     }
+    made
 }
 
+/// cladefs: an ephemeral cell opened, with the bucket its head is in and the hold of its keys.
+pub type EphemeralCell = (Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold);
+
 /// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`, as
-/// [`create_ephemeral_unmade_on`] does, marked whole (`made`).
+/// [`create_ephemeral_unmade_on`] does, whole.
 pub async fn create_ephemeral_on(
     host: &crate::Host,
     path: &Path,
@@ -1760,19 +1380,11 @@ pub async fn create_ephemeral_on(
     of: CellOf,
     kind: cell::Kind,
     keeping: &upload::Options,
-) -> Result<(Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold), Failure> {
-    let (local, bucket, ring_hold) =
+) -> Result<EphemeralCell, Failure> {
+    let (cell, making) =
         create_ephemeral_unmade_on(host, path, capacity, of, kind, keeping).await?;
-    if let Err(err) = host_fs::blocking_async(|| local.made()).await {
-        let cell = local.description().cell;
-        let holder = bucket_cell::Bucket::random_u64(&*bucket);
-        // Error path: best-effort close before discarding the unmade directory.
-        let _ = local.close().await;
-        drop((local, ring_hold));
-        unmake_ephemeral(host, path, &bucket, (cell, holder)).await;
-        return Err(Failure::from(err));
-    }
-    Ok((local, bucket, ring_hold))
+    making.made();
+    Ok(cell)
 }
 
 /// cladefs: opens the ephemeral cell at `path` on `host`.
@@ -1791,8 +1403,7 @@ pub async fn open_ephemeral_on(
 > {
     closed_on(host, path).await?;
     let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
-        let dir = host_dir_on(host, path)?;
-        Ok(LocalCell::recover(dir)?)
+        Ok(local_cell::recover_host_on(host.local(), path)?)
     })
     .await?;
     let cell = recovering.cell();
@@ -1805,27 +1416,19 @@ pub async fn open_ephemeral_on(
     // incarnation, deleted/abandoned, or persistent; and a directory that isn't the one the
     // cell is in, which a hand-over left or staged.
     let my_inc = crate::ephemeral_host::incarnation_on(host);
-    let head = bucket_cell::head::get(&*bucket, cell).await?;
-    match head {
-        None => {
-            return Err(Failure::from(anyhow::Error::new(Errno::ESTALE)));
-        }
-        Some(head) if head.deleted() => {
-            return Err(Failure::from(anyhow::Error::new(Errno::ESTALE)));
-        }
-        Some(head)
-            if head.copy != Some(copies::at(path)) || head.ephemeral_owner != Some(my_inc) =>
-        {
-            return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
-        }
-        Some(_) => {}
+    let head = match bucket_cell::head::get(&*bucket, cell).await? {
+        Some(head) if !head.deleted() => head,
+        _ => return Err(Failure::from(anyhow::Error::new(Errno::ESTALE))),
+    };
+    if head.copy != Some(copies::at(path)) || head.ephemeral_owner != Some(my_inc) {
+        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
     }
     let runtime = crate::bucket::runtime_on(host)?;
     let held = (keeping.cache.clone(), keeping.held.clone());
     let opened = upload::open_ephemeral_cancellable(
         recovering,
         options(),
-        bucket.clone(),
+        (bucket.clone(), head),
         &runtime,
         held,
         crate::caller::cancelled(),
@@ -1834,21 +1437,10 @@ pub async fn open_ephemeral_on(
     Ok((local, bucket, keys, forked))
 }
 
-/// cladefs: whether the cell directory at `path` is an ephemeral cell's (doc-25, TASK-698.3): no
-/// description there is none, which what opens it next says its own way; one that fails to read
-/// fails, never taken for a cell kept in the bucket (board 14795).
-pub fn is_ephemeral(path: &Path) -> Result<bool, Error> {
-    match local_cell::host_ephemeral(path) {
-        Ok(ephemeral) => Ok(ephemeral),
-        Err(err)
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(Error::new(err)),
-    }
+/// cladefs: whether the cell in the directory at `path` on `host` is an ephemeral one (doc-25,
+/// TASK-698.3): where no cell is, none is, which what opens it next says its own way.
+pub fn is_ephemeral(host: &crate::Host, path: &Path) -> bool {
+    host.local().cell_at(path).is_some_and(|cell| cell.ephemeral)
 }
 
 /// The error of a fork to `cell`, whose ID another cell has in the bucket.
@@ -1857,322 +1449,82 @@ fn taken(cell: CellId) -> anyhow::Error {
     anyhow::Error::new(Errno::EEXIST).context(refused)
 }
 
-/// Makes the cell directory of `cell` on `host`.
-fn make_child_on(
+/// Ends the head in `bucket` of the ephemeral cell `cell`, whose directory on `host` is at `path`:
+/// `EBUSY` if the head says that it is another host's, or on its way there, or a persistent cell's.
+pub(crate) async fn end_ephemeral(
     host: &crate::Host,
-    ChildBase { capacity, url, kind }: ChildBase,
     path: &Path,
+    bucket: &ObjectBucket,
     cell: CellId,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-    // cladefs: in a span of its own, its files and directories synced on the host's disk, which a
-    // fork's caller waits for: a disk that stalls a sync shows as what the fork waited for (board
-    // 16616).
-    let span = bucket_cell::trace::Span::start("store.make_child");
-    span.set_cell(cell);
-    span.run(|| {
-        local_cell::create_host_owned_with_on(host.local(), path, description, &url, kind, |m| {
-            prepare(m)?;
-            durable_in_parent(m, path);
-            Ok(())
-        })?;
-        local_cell::made_host_on(host.local(), path)?;
-        Ok(())
-    })
+) -> Result<(), Failure> {
+    let holder = bucket_cell::Bucket::random_u64(bucket);
+    let ending =
+        bucket_cell::lifecycle::delete_ephemeral(bucket, cell, on_host(host, path), holder);
+    match ending.await {
+        Ok(_) => Ok(()),
+        Err(bucket_cell::Error::Stale) => {
+            Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(format!(
+                "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
+                path.display()
+            )))))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
-/// cladefs: has `making`, of the cell directory at `path`, make the directory's entry in its parent
-/// durable with the rest of it (board 7420): a fork's, which its maker made.
-fn durable_in_parent(making: &mut Making<'_, HostDir>, path: &Path) {
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.unwrap_or(Path::new(".")).to_owned();
-    // sync host_fs: `Making::also` takes a synchronous callback for parent-dir fsync during sync
-    // cell creation.
-    making.also("the cell directory's parent", move || host_fs::File::open(&parent)?.sync_all());
-}
-
-/// Maps `local_cell::TombstonedDir` I/O contention errors (`WouldBlock` / `EBUSY`) to
-/// `Errno::EBUSY` while preserving other errors.
-fn map_tombstone_err(err: anyhow::Error) -> Error {
-    let is_busy = err.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-            io.kind() == std::io::ErrorKind::WouldBlock || io.raw_os_error() == Some(libc::EBUSY)
-        })
-    });
-    if is_busy { Error::new(err.context(Errno::EBUSY)) } else { Error::new(err) }
-}
-
-/// Whether deletion should also delete the cell's bucket branch (board 15630, review 405 #2477).
-#[derive(Clone, Copy)]
-pub enum DeleteTarget<'a> {
-    /// Local-only drop (`DropCell`): removes the local directory without deleting the bucket
-    /// branch.
-    LocalOnly,
-    /// Full deletion (`DeleteCell`, `Storage::delete_on`): deletes the bucket branch (preferring
-    /// any bucket URL recorded in `store`/`store.deleted`, else this fallback bucket) and never
-    /// reports `Ok(DeleteOutcome::Deleted)` on an unmarked directory lacking metadata.
-    Bucket(Option<&'a ObjectBucket>),
-}
-
-/// Outcome of [`delete_on_target`] distinguishing complete deletion from local cleanup of an
-/// unmarked directory whose metadata was already gone (hotbed review 405 #2474).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteOutcome {
-    /// Both the bucket branch (when requested) and the local directory were deleted.
-    Deleted,
-    /// The local unmarked directory was removed, but neither `store` nor `store.deleted` remained
-    /// to delete any bucket branch: callers should clear path-local state and return `ENOENT`.
-    LocalRemovedMissingMetadata,
-}
-
-/// Deletes the cell directory at `path` on `host`, which nothing has open.
+/// Deletes the cell at `path` on `host`, which nothing has open, and its branch in its bucket, as
+/// the writer of its placement, or of `token` if it was never placed: then no cell is there, and its
+/// files go, now or at a later try ([`finish_removal_on`]). `ENOENT` if no cell is there, or one that
+/// is being made still; `EBUSY` while it is open. What fails in the bucket changes nothing here.
 pub async fn delete_on(
-    host_ctx: &crate::Host,
+    host: &crate::Host,
     path: &Path,
-    bucket: Option<&ObjectBucket>,
     token: impl Fn() -> Result<u64, Failure>,
 ) -> Result<(), Error> {
-    let target = match bucket {
-        Some(bucket) => DeleteTarget::Bucket(Some(bucket)),
-        None => DeleteTarget::LocalOnly,
-    };
-    match delete_on_target(host_ctx, path, target, token).await? {
-        DeleteOutcome::Deleted => Ok(()),
-        DeleteOutcome::LocalRemovedMissingMetadata => Err(Errno::ENOENT.into()),
-    }
-}
-
-/// Deletes the cell directory at `path` on `host` with explicit bucket-delete intent
-/// ([`DeleteTarget`]) and distinguishes complete deletion from local cleanup of an unmarked
-/// directory lacking metadata ([`DeleteOutcome`]; board 15630, hotbed review 405 #2474, #2477).
-pub async fn delete_on_target(
-    host_ctx: &crate::Host,
-    path: &Path,
-    target: DeleteTarget<'_>,
-    token: impl Fn() -> Result<u64, Failure>,
-) -> Result<DeleteOutcome, Error> {
-    let bucket = match target {
-        DeleteTarget::LocalOnly => None,
-        DeleteTarget::Bucket(bucket) => bucket,
-    };
-    // An ephemeral cell's ownership lives solely in `<cell>head`. CAS `<cell>head`
-    // to `Head::FINAL` (refusing if owned by another host, or persistent), then remove the local directory.
-    if host_fs::blocking_async(|| is_ephemeral(path)).await? {
-        delete_with_on(host_ctx, path, async |dir, cell| {
-            if matches!(target, DeleteTarget::LocalOnly) {
-                return Ok(());
-            }
-            let opened_bucket =
-                match host_fs::blocking_async(|| local_cell::host_bucket(dir)).await? {
-                    Some(url) => Some(
-                        bucket_loaded_on(host_ctx, &url)
-                            .await
-                            .with_context(|| format!("opening bucket {url}"))?,
-                    ),
-                    None => None,
-                };
-            let Some(target_bucket) = opened_bucket.as_deref().or(bucket) else {
-                return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(
-                    format!("deleting ephemeral cell {cell} at {}: no bucket", dir.display()),
-                ))));
-            };
-            let on = on_host(host_ctx, path);
-            let holder = bucket_cell::Bucket::random_u64(target_bucket);
-            match bucket_cell::lifecycle::delete_ephemeral(target_bucket, cell, on, holder).await {
-                Ok(_) => Ok(()),
-                Err(bucket_cell::Error::Stale) => Err(Failure::Local(Arc::new(
-                    anyhow::Error::new(Errno::EBUSY).context(format!(
-                        "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
-                        dir.display()
-                    )),
-                ))),
-                Err(err) => Err(err.into()),
-            }
-        })
-        .await?;
-        return Ok(DeleteOutcome::Deleted);
-    }
-    // Retry of an ephemeral deletion whose `store` was already renamed to `store.deleted`:
-    // idempotently ensure `<cell>head` is ended, then remove the local directory.
-    let described =
-        host_fs::aio::exists(path.join(local_cell::DESCRIPTION)).await.map_err(Error::new)?;
-    if !described
-        && let Some((cell, bucket_url)) =
-            host_fs::blocking_async(|| local_cell::host_deleted_ephemeral_cell(path))
-                .await
-                .map_err(Error::new)?
-    {
-        if matches!(target, DeleteTarget::Bucket(_)) {
-            let opened_bucket = match bucket_url {
-                Some(url) => Some(
-                    bucket_loaded_on(host_ctx, &url)
-                        .await
-                        .with_context(|| format!("opening bucket {url}"))
-                        .map_err(Error::new)?,
-                ),
-                None => None,
-            };
-            if let Some(target_bucket) = opened_bucket.as_deref().or(bucket) {
-                let on = on_host(host_ctx, path);
-                let holder = bucket_cell::Bucket::random_u64(target_bucket);
-                match bucket_cell::lifecycle::delete_ephemeral(target_bucket, cell, on, holder)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(bucket_cell::Error::Stale) => {
-                        return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
-                            "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
-                            path.display()
-                        ))));
-                    }
-                    Err(err) => return Err(Error::new(err)),
-                }
-            }
+    removed_on(host, path, async |described| {
+        // A directory of a cell at a version is the host's alone: the cell is not its to delete.
+        if described.version.is_some() {
+            return Ok(());
         }
-        delete_with_known_on(host_ctx, path, Some(cell), async |_, _| Ok(())).await?;
-        return Ok(DeleteOutcome::Deleted);
-    }
-    // Board 15630: when `DeleteCell`, `DropCell`, or `Storage::delete_on` resumes an interrupted
-    // deletion whose `store` is already absent (renamed to `store.deleted` or unlinked), hold an
-    // exclusively locked, descriptor-bound `TombstonedDir` (`flock` + in-process claim +
-    // `openat`/`unlinkat` + parent-locked `rmdir`) across bucket I/O and local removal for BOTH
-    // `DeleteTarget::Bucket` and `DeleteTarget::LocalOnly` so no concurrent retry can bypass the
-    // lock or damage a replacement cell directory (hotbed review 404 #2462, review 405 #2472–#2477,
-    // review 406 #2478–#2483).
-    if !described {
-        return delete_tombstoned_on(host_ctx, path, target, &token).await;
-    }
-    // Live non-ephemeral cell: delete through `delete_live_with_on`, which reads `LiveCellMeta`
-    // (`cell`, `version`, `bucket`, `token`) coherently from the single claimed directory fd
-    // rather than re-reading by pathname (hotbed review 406 #2480, review 407 #2488). If `store`
-    // vanished before claim (`Ok(false)`), fall through to `delete_tombstoned_on` rather than
-    // skipping bucket deletion on a tombstoned directory.
-    let deleted_live = delete_live_with_on(host_ctx, path, async |dir, meta| match target {
-        DeleteTarget::LocalOnly => Ok(()),
-        DeleteTarget::Bucket(fallback_bucket) => {
-            if meta.version.is_some() {
-                return Ok(());
-            }
-            let opened_bucket = match meta.bucket {
-                Some(url) => Some(
-                    bucket_loaded_on(host_ctx, &url)
-                        .await
-                        .with_context(|| format!("opening bucket {url}"))?,
-                ),
-                None => None,
-            };
-            let Some(target_bucket) = opened_bucket.as_deref().or(fallback_bucket) else {
-                return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EIO).context(
-                    format!(
-                        "bucket-backed cell {} at {} has no bucket URL",
-                        meta.cell,
-                        dir.display()
-                    ),
-                ))));
-            };
-            let token = meta.token.map_or_else(&token, Ok)?;
-            local_cell::upload::delete_cell(target_bucket, meta.cell, token).await
+        let bucket = crate::caller::until_gone(bucket_of_on(host, path, &described));
+        let bucket = bucket.await.ok_or(Failure::Cancelled)??;
+        if described.ephemeral {
+            return end_ephemeral(host, path, &bucket, described.cell).await;
         }
+        let token = described.token.map_or_else(&token, Ok)?;
+        upload::delete_cell(&*bucket, described.cell, token).await
     })
-    .await?;
-    if !deleted_live {
-        return delete_tombstoned_on(host_ctx, path, target, &token).await;
-    }
-    Ok(DeleteOutcome::Deleted)
+    .await
 }
 
-async fn delete_tombstoned_on(
-    host_ctx: &crate::Host,
+/// Has the cell at `path` on `host`, which nothing has open, be there no more, as [`delete_on`] does,
+/// its branch in its bucket left as it is.
+pub async fn drop_on(host: &crate::Host, path: &Path) -> Result<(), Error> {
+    removed_on(host, path, async |_| Ok(())).await
+}
+
+/// Deletes the cell at `path` on `host`, once `elsewhere` deleted it where else it is kept.
+async fn removed_on(
+    host: &crate::Host,
     path: &Path,
-    target: DeleteTarget<'_>,
-    token: &impl Fn() -> Result<u64, Failure>,
-) -> Result<DeleteOutcome, Error> {
-    let Some(tombstoned) =
-        host_fs::blocking_async(|| local_cell::TombstonedDir::lock_on(host_ctx.local(), path))
-            .await
-            .map_err(map_tombstone_err)?
-    else {
-        return Err(Errno::ENOENT.into());
+    elsewhere: impl AsyncFnOnce(Described) -> Result<(), Failure>,
+) -> Result<(), Error> {
+    let deleting = async |described: Described| -> anyhow::Result<()> {
+        failpoint!("delete::elsewhere");
+        Ok(elsewhere(described).await?)
     };
-    let kind =
-        host_fs::blocking_async(|| tombstoned.deleted_kind()).await.map_err(map_tombstone_err)?;
-    match kind {
-        local_cell::DeletedKind::Ephemeral(_, _) => {
-            // An ephemeral tombstone appeared after our initial check; refuse `EBUSY` so the
-            // caller retries through the ephemeral retirement path.
-            Err(Errno::EBUSY.into())
-        }
-        local_cell::DeletedKind::Bucket { cell, token: placed, version, bucket: bucket_url } => {
-            if let DeleteTarget::Bucket(fallback_bucket) = target
-                && version.is_none()
-            {
-                let opened_bucket = match bucket_url.as_deref() {
-                    Some(url) => Some(
-                        bucket_loaded_on(host_ctx, url)
-                            .await
-                            .with_context(|| format!("opening bucket {url}"))
-                            .map_err(Error::new)?,
-                    ),
-                    None => None,
-                };
-                let Some(target_bucket) = opened_bucket.as_deref().or(fallback_bucket) else {
-                    return Err(Error::new(anyhow::Error::new(Errno::EIO).context(format!(
-                        "tombstoned bucket cell {cell} at {} has no bucket URL",
-                        path.display()
-                    ))));
-                };
-                let token = placed.map_or_else(token, Ok).map_err(Error::from)?;
-                local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
-                    |failure| match crate::bucket::errno(&failure) {
-                        Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
-                        None => Error::from(failure),
-                    },
-                )?;
-            }
-            let removed = host_fs::blocking_async(move || {
-                tombstoned.remove(host_ctx.local(), local_cell::ExpectedTombstone::BucketCell(cell))
-            })
-            .await;
-            if removed.is_ok()
-                || removed.as_ref().is_err_and(local_cell::local_removed_despite_error)
-            {
-                // cladefs: clear version bookkeeping even when parent sync fails after `rmdir`
-                // (hotbed review 405 #2473, review 406 #2483).
-                forget_directory_on(host_ctx, path);
-                // Reclaim what is free now. No caller needs the reclaimed count.
-                let _ = host_ctx.cache().evict_owned_cell(cell, None);
-            }
-            removed.map_err(map_tombstone_err)?;
-            Ok(DeleteOutcome::Deleted)
-        }
-        local_cell::DeletedKind::None => {
-            let unmade = host_fs::blocking_async(|| tombstoned.unmade_marked(host_ctx.local()))
-                .await
-                .map_err(Error::new)?;
-            let removed = host_fs::blocking_async(move || {
-                tombstoned.remove(host_ctx.local(), local_cell::ExpectedTombstone::NoneOnly)
-            })
-            .await;
-            if removed.is_ok()
-                || removed.as_ref().is_err_and(local_cell::local_removed_despite_error)
-            {
-                forget_directory_on(host_ctx, path);
-            }
-            removed.map_err(map_tombstone_err)?;
-            Ok(if matches!(target, DeleteTarget::LocalOnly) || unmade {
-                DeleteOutcome::Deleted
-            } else {
-                DeleteOutcome::LocalRemovedMissingMetadata
-            })
-        }
-    }
+    let deleted = local_cell::delete_host_on(host.local(), path, deleting).await;
+    let deleted = deleted.map_err(map_delete_host_err)?;
+    forget_directory_on(host, path);
+    // Reclaim what is free now. No caller needs the reclaimed count.
+    let _ = host.cache().evict_owned_cell(deleted.cell, None);
+    Ok(())
 }
 
 fn map_delete_host_err(err: anyhow::Error) -> Error {
     // Its errno, if deleting the cell elsewhere failed with one: `ESTALE` for a cell a later
-    // placement holds, or `EBUSY` for a cell whose bucket head is persistent (board 15065),
-    // or `TombstonedDir` contention (`WouldBlock` / `EBUSY`).
+    // placement holds, or `EBUSY` for a cell whose bucket head is persistent (board 15065); or
+    // `EBUSY` for one that is open.
     let failure = err.chain().find_map(|cause| cause.downcast_ref::<Failure>());
     let errno = failure.and_then(|failure| {
         crate::bucket::errno(failure).or_else(|| match failure {
@@ -2184,84 +1536,18 @@ fn map_delete_host_err(err: anyhow::Error) -> Error {
     });
     match errno {
         Some(errno) => Error::new(err.context(errno)),
-        None => map_tombstone_err(err),
-    }
-}
-
-async fn delete_live_with_on(
-    host: &crate::Host,
-    path: &Path,
-    elsewhere: impl AsyncFnOnce(&Path, local_cell::LiveCellMeta) -> Result<(), Failure>,
-) -> Result<bool, Error> {
-    if !host_fs::aio::exists(path).await.map_err(Error::new)? {
-        return Err(Errno::ENOENT.into());
-    }
-    let cell_id = std::sync::Mutex::new(None);
-    let deleting = async |meta: local_cell::LiveCellMeta| -> anyhow::Result<()> {
-        *cell_id.lock().unwrap() = Some(meta.cell);
-        failpoint!("delete::elsewhere");
-        Ok(elsewhere(path, meta).await?)
-    };
-    let deleted = local_cell::delete_live_host_on(host.local(), path, deleting).await;
-    if matches!(deleted, Ok(true))
-        || deleted.as_ref().is_err_and(local_cell::local_removed_despite_error)
-    {
-        forget_directory_on(host, path);
-        if let Some(cell) = *cell_id.lock().unwrap() {
-            // Reclaim what is free now. No caller needs the reclaimed count.
-            let _ = host.cache().evict_owned_cell(cell, None);
+        None if err.chain().any(|cause| {
+            let io = cause.downcast_ref::<std::io::Error>();
+            io.is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+        }) =>
+        {
+            Error::new(err.context(Errno::EBUSY))
         }
+        None => Error::new(err),
     }
-    deleted.map_err(map_delete_host_err)
 }
 
 #[cfg(all(test, not(madsim)))]
-pub async fn delete(
-    path: &Path,
-    bucket: Option<&ObjectBucket>,
-    token: impl Fn() -> Result<u64, Failure>,
-) -> Result<(), Error> {
-    delete_on(crate::Host::process(), path, bucket, token).await
-}
-
-/// Deletes the cell directory at `path` on `host`, `elsewhere` deleting its cell where else it is
-/// kept.
-pub async fn delete_with_on(
-    host: &crate::Host,
-    path: &Path,
-    elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
-) -> Result<(), Error> {
-    delete_with_known_on(host, path, None, elsewhere).await
-}
-
-/// Like [`delete_with_on`], carrying an optional `known_cell` ID (e.g. from an ephemeral
-/// tombstone) so sole-owned extents are evicted from `ExtentCache` even when resuming a deletion
-/// whose `store` description was already renamed away before `delete_host_on` runs (board 15816,
-/// review 461 #2944).
-async fn delete_with_known_on(
-    host: &crate::Host,
-    path: &Path,
-    known_cell: Option<CellId>,
-    elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
-) -> Result<(), Error> {
-    if !host_fs::aio::exists(path).await.map_err(Error::new)? {
-        return Err(Errno::ENOENT.into());
-    }
-    let cell_id = std::sync::Mutex::new(None);
-    let deleting = async |cell| -> anyhow::Result<()> {
-        *cell_id.lock().unwrap() = Some(cell);
-        failpoint!("delete::elsewhere");
-        Ok(elsewhere(path, cell).await?)
-    };
-    let deleted = local_cell::delete_host_on(host.local(), path, deleting).await;
-    if deleted.is_ok() || deleted.as_ref().is_err_and(local_cell::local_removed_despite_error) {
-        // cladefs: what it made versions of is gone (TASK-610), even if syncing the parent
-        // directory failed after `rmdir` (hotbed review 406 #2483).
-        forget_directory_on(host, path);
-        if let Some(cell) = (*cell_id.lock().unwrap()).or(known_cell) {
-            // Reclaim what is free now. No caller needs the reclaimed count.
-            let _ = host.cache().evict_owned_cell(cell, None);
-        }
-    }
-    deleted.map_err(map_delete_host_err)
+pub async fn delete(path: &Path, token: impl Fn() -> Result<u64, Failure>) -> Result<(), Error> {
+    delete_on(crate::Host::process(), path, token).await
 }

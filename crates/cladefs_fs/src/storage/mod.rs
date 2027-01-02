@@ -4,8 +4,8 @@
 
 //! The storage a filesystem lives on: an image, or memory.
 //!
-//! An image is a cell directory, its cell kept in the bucket its description names, an image's own
-//! file bucket where it was made on no host of cladefs's system (`host_cell::create`), opened as an
+//! An image is a cell directory, its cell kept in a bucket, an image's own file bucket where it was
+//! made on no host of cladefs's system (`host_cell::create`), opened as an
 //! [`OpenCell`] and mounted through it ([`OpenCellDevice`]): the extent daemon's own path, the
 //! cell's page cache and the extent cache, which guests' filesystems take too (board 8260). An
 //! image's own bucket's collector runs in the process, after commits ([`collect`]); a host's
@@ -20,6 +20,7 @@ use cladefs_core::open_cell::{OpenCell, Opening, release};
 pub use device::{OpenCellDevice, VersionDevice};
 use extent_device::DeviceHolder;
 use extent_device::fake_device::FakeDevice;
+use local_cell::MakingDir;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -62,25 +63,6 @@ impl Storage {
     /// The size of the blocks storage is read and written in. Storage sizes are multiples of it.
     pub const BLOCK_SIZE: u32 = host_cell::BLOCK_SIZE;
 
-    /// Opens a standalone disk cell at `path` on `host`, verifying its kind is `Kind::Disk`.
-    pub async fn read_disk_on(
-        host: &Arc<cladefs_core::Host>,
-        path: &Path,
-    ) -> Result<DeviceHolder, Error> {
-        let storage = Self::open_on(host, path).await?;
-        let cell = storage
-            .open_cell_weak()
-            .and_then(|weak| weak.upgrade())
-            .ok_or(cladefs_core::Errno::EIO)?;
-        let kind = cell.kind();
-        drop(cell);
-        if kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
-            storage.close().await;
-            return Err(cladefs_core::Errno::EINVAL.into());
-        }
-        Ok(storage.into_device())
-    }
-
     /// The image at `path` opened on `host`.
     pub async fn open_on(
         host: &Arc<cladefs_core::Host>,
@@ -103,7 +85,7 @@ impl Storage {
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
             let context = || format!("opening {}", dir.display());
-            if host_fs::blocking_async(|| host_cell::is_ephemeral(&dir)).await? {
+            if host_cell::is_ephemeral(&task_host, &dir) {
                 let opening = Opening::keeping_on(
                     task_host.clone(),
                     keeping,
@@ -121,14 +103,15 @@ impl Storage {
         .await
     }
 
-    /// The image at `path`: a cell directory, a fork's or not, its cell kept in the bucket its
-    /// description names ([`host_cell::open`]).
+    /// The image at `path`: a cell directory this process made, a fork's or not
+    /// ([`host_cell::open`]).
     ///
     /// Its cell's files bypass the host's page cache where the host filesystem allows, as the
     /// cell's page cache, and the in-process kernel's, cache their pages already (one memory
     /// budget, TASK-433). Its uploader takes its cell's head as a copy never placed takes it where
-    /// this process is no host's daemon ([`host_cell::keeping`]). It fails for an image made by
-    /// older code, which kept its cell in no bucket, and which nothing converts.
+    /// this process is no host's daemon ([`host_cell::keeping`]). It fails with
+    /// `ENOENT` for a directory that another process made, whose cell its bucket alone has for this
+    /// one.
     #[cfg(not(madsim))]
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_on(cladefs_core::Host::process(), path).await
@@ -137,57 +120,90 @@ impl Storage {
     /// Creates a new SQLite cell at `path` of `size` bytes on the default host.
     #[cfg(not(madsim))]
     pub async fn create_sqlite(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
-        let host = cladefs_core::Host::process();
-        let keeping = Self::keeping_on(host)?;
-        Self::make_on(
-            host,
-            path.as_ref(),
-            (size, CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT)),
-            bucket_cell::cell::Kind::Sqlite,
-            true,
-            keeping,
-        )
-        .await
+        Self::create_whole(path.as_ref(), size, bucket_cell::cell::Kind::Sqlite).await
     }
 
     /// Creates a new Disk cell at `path` of `size` bytes on the default host.
     #[cfg(not(madsim))]
     pub async fn create_disk(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
+        Self::create_whole(path.as_ref(), size, bucket_cell::cell::Kind::Disk).await
+    }
+
+    /// A new image at `path` of `size` bytes and `kind`, on the default host, whole.
+    #[cfg(not(madsim))]
+    async fn create_whole(
+        path: &Path,
+        size: u64,
+        kind: bucket_cell::cell::Kind,
+    ) -> Result<Self, Error> {
         let host = cladefs_core::Host::process();
         let keeping = Self::keeping_on(host)?;
         let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
-        let kind = bucket_cell::cell::Kind::Disk;
-        Self::make_on(host, path.as_ref(), (size, of), kind, true, keeping).await
+        let making = Self::create_unmade_kind_keeping_on(host, path, (size, of), kind, keeping);
+        let (storage, making) = making.await?;
+        making.made();
+        Ok(storage)
     }
 
-    /// cladefs: a new unmade cell of `kind` at `path` on `host` of `size` bytes, the new cell `of`
-    /// says, kept as `keeping` says (board 11222).
+    /// cladefs: a new cell of `kind` at `path` on `host` of `size` bytes, the new cell `of` says,
+    /// kept as `keeping` says (board 11222), which no one else opens until the caller says that it is
+    /// whole ([`MakingDir::made`]).
     pub async fn create_unmade_kind_keeping_on(
         host: &Arc<cladefs_core::Host>,
         path: impl AsRef<Path>,
         (size, of): (u64, CellOf),
         kind: bucket_cell::cell::Kind,
         keeping: local_cell::upload::Options,
-    ) -> Result<Self, Error> {
-        Self::make_on(host, path.as_ref(), (size, of), kind, false, keeping).await
-    }
-
-    /// cladefs: a new unmade standalone (parentless) host-local ephemeral cell of `kind` at `path`
-    /// on `host` of `size` bytes, the new cell `of` says, uploading nothing to the bucket.
-    pub async fn create_unmade_ephemeral_kind_keeping_on(
-        host: &Arc<cladefs_core::Host>,
-        path: impl AsRef<Path>,
-        (size, of): (u64, CellOf),
-        kind: bucket_cell::cell::Kind,
-        keeping: local_cell::upload::Options,
-    ) -> Result<Self, Error> {
+    ) -> Result<(Self, MakingDir), Error> {
         if size < Self::BLOCK_SIZE as u64 {
             return Err(Error::msg("the image is smaller than a block"));
         }
         let path = path.as_ref().to_owned();
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
-            let (local, bucket, keys) =
+            let kept = keeping.clone();
+            let making = host_cell::create_unmade_on(&task_host, &path, size, of, kind, None, kept);
+            let (opened, making) = making.await?;
+            let storage = Self::opened_on(&task_host, path, opened, keeping).await;
+            Self::making(&task_host, storage, making).await
+        })
+        .await
+    }
+
+    /// `storage`, which `making` makes the cell of on `host`, or, if it failed, neither.
+    async fn making(
+        host: &cladefs_core::Host,
+        storage: Result<Self, Error>,
+        making: MakingDir,
+    ) -> Result<(Self, MakingDir), Error> {
+        match storage {
+            Ok(storage) => Ok((storage, making)),
+            Err(err) => {
+                let path = making.path().to_owned();
+                drop(making);
+                host_cell::clear_given_up_on(host, &path).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// cladefs: a new standalone (parentless) host-local ephemeral cell of `kind` at `path` on
+    /// `host` of `size` bytes, the new cell `of` says, uploading nothing to the bucket, which no one
+    /// else opens until the caller says that it is whole ([`MakingDir::made`]).
+    pub async fn create_unmade_ephemeral_kind_keeping_on(
+        host: &Arc<cladefs_core::Host>,
+        path: impl AsRef<Path>,
+        (size, of): (u64, CellOf),
+        kind: bucket_cell::cell::Kind,
+        keeping: local_cell::upload::Options,
+    ) -> Result<(Self, MakingDir), Error> {
+        if size < Self::BLOCK_SIZE as u64 {
+            return Err(Error::msg("the image is smaller than a block"));
+        }
+        let path = path.as_ref().to_owned();
+        let task_host = host.clone();
+        on_bucket_runtime_on(host, async move {
+            let ((local, bucket, keys), making) =
                 host_cell::create_ephemeral_unmade_on(&task_host, &path, size, of, kind, &keeping)
                     .await?;
             let opening = Opening::keeping_on(
@@ -196,10 +212,12 @@ impl Storage {
                 cladefs_core::ArenaChoice::BypassCache,
             )
             .for_host();
-            let cell = Arc::new(
-                OpenCell::from_ephemeral_parts(&path, local, bucket, keys, opening).await?,
-            );
-            Self::wrap_cell(path, cell, None).await
+            let opened = opening.opened_ephemeral(&path, local, bucket, keys).await;
+            let storage = match opened {
+                Ok(cell) => Self::wrap_cell(path, Arc::new(cell), None).await,
+                Err(err) => Err(err),
+            };
+            Self::making(&task_host, storage, making).await
         })
         .await
     }
@@ -207,63 +225,6 @@ impl Storage {
     /// How an image `host` makes keeps its cell.
     fn keeping_on(host: &cladefs_core::Host) -> Result<local_cell::upload::Options, Error> {
         host_cell::keeping_on(host).map_err(Error::new)
-    }
-
-    /// cladefs: the image at `path` on `host` is whole.
-    pub fn made_on(host: &cladefs_core::Host, path: impl AsRef<Path>) -> Result<(), Error> {
-        local_cell::made_host_on(host.local(), path.as_ref()).map_err(Error::new)
-    }
-
-    /// cladefs: the image at `path`, made by [`Storage::create_unmade`] and closed since, is whole.
-    #[cfg(not(madsim))]
-    pub fn made(path: impl AsRef<Path>) -> Result<(), Error> {
-        Self::made_on(cladefs_core::Host::process(), path)
-    }
-
-    /// cladefs: whether `path` is unmade on `host`: a `stat` that fails, its error, neither.
-    pub fn is_unmade_on(host: &cladefs_core::Host, path: impl AsRef<Path>) -> Result<bool, Error> {
-        host_cell::unmade_on(host, path.as_ref()).map_err(Error::new)
-    }
-
-    /// cladefs: whether `path` is what a making of an image, or of a cell, left unmade, its maker
-    /// dying part way: no cell, which deleting finishes (TASK-196).
-    #[cfg(not(madsim))]
-    pub fn is_unmade(path: impl AsRef<Path>) -> Result<bool, Error> {
-        Self::is_unmade_on(cladefs_core::Host::process(), path)
-    }
-
-    /// A new image at `path` on `host`, the new cell `of` says, of `kind`, whole if
-    /// `whole`.
-    pub(super) async fn make_on(
-        host: &Arc<cladefs_core::Host>,
-        path: &Path,
-        (size, of): (u64, CellOf),
-        kind: bucket_cell::cell::Kind,
-        whole: bool,
-        keeping: local_cell::upload::Options,
-    ) -> Result<Self, Error> {
-        if size < Self::BLOCK_SIZE as u64 {
-            return Err(Error::msg("the image is smaller than a block"));
-        }
-        let path = path.to_owned();
-        let task_host = host.clone();
-        on_bucket_runtime_on(host, async move {
-            let opened = host_cell::create_unmade_on(
-                &task_host,
-                &path,
-                size,
-                of,
-                kind,
-                None,
-                keeping.clone(),
-            );
-            let opened = opened.await?;
-            if whole {
-                host_fs::blocking_async(|| opened.made()).await.map_err(Error::new)?;
-            }
-            Self::opened_on(&task_host, path, opened, keeping).await
-        })
-        .await
     }
 
     /// The storage of the image `opened` at `dir` on `host`.
@@ -280,7 +241,7 @@ impl Storage {
         let opening =
             Opening::keeping_on(host.clone(), keeping, cladefs_core::ArenaChoice::BypassCache)
                 .for_host();
-        let cell = Arc::new(OpenCell::new(&dir, opened, opening).await?);
+        let cell = Arc::new(opening.opened(&dir, opened).await?);
         Self::wrap_cell(dir, cell, collecting).await
     }
 
@@ -357,36 +318,7 @@ impl Storage {
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
             // As a copy never placed deletes its cell where this process is no host's daemon.
-            // Also check `store.deleted` if `store` was already tombstoned by an interrupted drop
-            // so a bucket-backed image still resolves its recorded bucket URL (hotbed review 404
-            // #2471).
-            let mut bucket =
-                host_cell::bucket_at_async_on(&task_host, &path).await.map_err(Error::new)?;
-            if bucket.is_none()
-                && let Some((_, _, _, Some(url))) =
-                    host_fs::blocking_async(|| local_cell::host_deleted_bucket_cell(&path))
-                        .await
-                        .map_err(Error::new)?
-            {
-                bucket = Some(host_cell::bucket_on(&task_host, &url).map_err(Error::new)?);
-            }
-            // Preserve bucket-delete intent (`DeleteTarget::Bucket`) separately from bucket
-            // resolution so an unmarked directory whose `store.deleted` was already unlinked
-            // returns `ENOENT` instead of falsely reporting `Ok(())` while a bucket branch stays
-            // live (hotbed review 405 #2477).
-            match host_cell::delete_on_target(
-                &task_host,
-                &path,
-                host_cell::DeleteTarget::Bucket(bucket.as_deref()),
-                host_cell::token,
-            )
-            .await?
-            {
-                host_cell::DeleteOutcome::Deleted => Ok(()),
-                host_cell::DeleteOutcome::LocalRemovedMissingMetadata => {
-                    Err(cladefs_core::Errno::ENOENT.into())
-                }
-            }
+            host_cell::delete_on(&task_host, &path, host_cell::token).await
         })
         .await
     }

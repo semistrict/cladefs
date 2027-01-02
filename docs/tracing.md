@@ -36,7 +36,7 @@ The layer is `crates/cladefsd/src/grpc.rs`, around each service and the peers' c
 
 ### Sampling
 
-Each request, each background flush, each upload and each relief pass starts a trace, and a busy daemon starts thousands a second.
+Each request, each upload and each relief pass starts a trace, and a busy daemon starts thousands a second.
 A recorded span costs about 5 µs under load: recording every one took 7% of the daemon's CPU under pgbench (see [What it costs](#what-it-costs)).
 So unless `OTEL_TRACES_SAMPLER` is set, the daemon makes `parentbased_traceidratio` with ratio `0.01`: one trace in a hundred, whole.
 The sampler decides per trace, from the trace ID, as it would for a root span, so every span of a sampled trace is exported together.
@@ -74,12 +74,11 @@ A failed request also has `cladefs.errno`.
 | `cladefsd.<kind>` (`cladefsd.map`, `cladefsd.write`, `cladefsd.commit`, `cladefsd.read`, `cladefsd.free`, `cladefsd.fault`, `cladefsd.open`, ...; `cladefsd.request` for a kind the metrics keep none of) | each request a VM process sends, from its dispatch to its reply | root | `request.kind`, `cell`, `bytes` (read, write, map, unmap), `extents` (free, map), `level` (commit), `store` (open), `request_id` (see below), `errno` |
 | `store.commit` | every commit of a writer's cell | the request, or whatever commits | `cell`, `level` (`ordered`, `wal` or `uploaded`) |
 | `commit.seal` | sealing the extents written since the last commit | `store.commit` | `extents`, `bytes` copied |
-| `commit.write` | recording the commit in the open segment and queuing its flush | `store.commit` | `commit`, its number |
-| `store.flush` | making ordered commits local: syncs and log appends | whatever waits for it, or root for the daemon's own flushes | `cell`, `commits` |
+| `commit.write` | recording the commit in the open segment | `store.commit` | `commit`, its number |
 | `commit.upload_wait` | a commit waiting for the bucket (uploaded: until uploaded; otherwise: within its lag) | `store.commit` | `commit` |
-| `store.open`, `store.create`, `store.inspect` | opening a cell, making a new one, or reading one's description without opening it to a VM | the request or control call | `store`, `cell` |
+| `store.open`, `store.create`, `store.inspect` | opening a cell, making a new one, or reading what a closed one is without opening it to a VM | the request or control call | `store`, `cell` |
 | `store.fork` | a fork of a cell | the request or control call | `cell`, `child` |
-| `store.make_child` | making a fork's directory on the host's disk, and syncing it | the fork | `cell` |
+| `store.make_child` | making a fork's directory on the host's disk | the fork | `cell` |
 | `cache.page_in` | reading a part of a cached extent into memory | the fault or read that needed it | `cell`, `extent`, `arena`, `bytes`, `source` (see below) |
 | `cache.relief` | an eviction pass freeing memory for an arena under pressure | root | `arena`, `bytes` evicted, `extents` evicted |
 | `upload.segment` | uploading a segment, its large extents first | root, on the uploader | `cell`, `segment`, `extents`, `bytes` |

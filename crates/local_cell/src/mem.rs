@@ -2,36 +2,25 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A cell directory in memory, which simulates crashes, for tests.
+//! A cell directory in memory, for tests.
 //!
 //! Its files and directories are a file system in memory, [`host_fs::mem`], which each simulated
-//! host's disk is too, so that the cells' crash tests and the simulation crash alike (board 8264):
-//! it keeps what a host's file system would have made durable, a file's contents as of its last
-//! sync and a directory's entries as of its last sync, and a crash ([`MemDisk::crash`]) keeps that,
-//! and any of what happened since, at random: each sector of each write since the file's last sync,
-//! and each entry made, removed or renamed since its directory's last sync, in order. A directory
-//! made is durable at the next sync of anything, which commits a journaling file system's journal,
-//! as ext4 and XFS have it (board 5748); a crash before loses it, or keeps it, at random, with all
-//! under it. A crash may also corrupt what it kept of the writes since
-//! ([`MemDisk::crash_corrupting`], TASK-680, as FoundationDB's simulation's power losses do): each
-//! sector written since its file's last sync there whole, not at all, garbage, or torn, at a random
-//! offset ([`host_fs::crash`]).
+//! host's disk is too. No crash of a host is simulated in it: a cell's directory is no one's after
+//! the process that made it ([`Dir`]).
 //!
 //! What it checks besides is a cell's: a rename or link refuses to go over a file there
 //! ([`Dir::rename`]); its disk may be of a capacity ([`MemDisk::with_capacity`]); and
 //! [`MemDir::fail_after`] makes the file system fail every operation that would change it after a
-//! number of them, as a crash would interrupt them. cladefs: which of them fails, and so what a
-//! crash keeps, is a function of the cell's calls, and of the crash's seed, only if the cell does
-//! no I/O on threads of its own, in a directory made [`MemDir::serial`], or if a seeded schedule
-//! orders that I/O, as Shuttle's do; it says whether the first that failed was a thread's of the
-//! cell's ([`MemDir::failed_elsewhere`], TASK-79.79).
+//! number of them, as a failing disk does. cladefs: which of them fails is a function of the cell's
+//! calls only if the cell does no I/O on threads of its own, in a directory made
+//! [`MemDir::serial`], or if a seeded schedule orders that I/O, as Shuttle's do; it says whether the
+//! first that failed was a thread's of the cell's ([`MemDir::failed_elsewhere`], TASK-79.79).
 
 use crate::cached::{CachedDir, CachedFile};
 use crate::dir::{Dir, DirFile, File};
 use crate::pages::{Options, PageCache};
 use crate::sync::{Mutex, thread};
 use bucket_cell::host_disk::{self, HostDisk, Sample};
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,6 +36,8 @@ pub struct MemDisk {
     /// cladefs: ephemeral read pins shared across all clones/reopenings of this memory directory
     /// (board 15828, review 477 #3012).
     punch_pins: Arc<crate::cell::PunchPins>,
+    /// What its cell closed with ([`Dir::index`]): the process's, in none of its files.
+    index: Arc<Mutex<Option<Arc<crate::Index>>>>,
     /// cladefs: whether the cell does all of its I/O in it on its callers' threads
     /// ([`MemDir::serial`]): as it never changes, asking takes no lock ([`Dir::concurrent`]), which
     /// under Shuttle would be a scheduling point of its own.
@@ -61,11 +52,8 @@ pub struct MemDiskFile {
 
 #[derive(Clone, Default)]
 struct State {
-    /// Its files and directories, and what a crash would leave of them.
+    /// Its files and directories.
     fs: host_fs::mem::Fs,
-    /// cladefs: the bytes written to each file since the last write-back of any of its range, or
-    /// sync, by its inode.
-    unwritten: HashMap<u64, u64>,
     /// How many more operations that change the file system succeed, if limited.
     budget: Option<u64>,
     /// cladefs: the thread that last set the budget ([`MemDir::fail_after`]), if any.
@@ -73,10 +61,7 @@ struct State {
     /// cladefs: the thread whose operation the file system failed first since the budget was last
     /// set, if any.
     failed_on: Option<thread::ThreadId>,
-    /// The file whose syncs fail, what was written to it left unsynced, if any
-    /// ([`MemDir::fail_syncs_of`]), and how many failed.
-    failing_syncs: Option<(String, u64)>,
-    /// The bytes read and written since it was made, or crashed, and the files opened.
+    /// The bytes read and written since it was made, and the files opened.
     io: Io,
     /// cladefs: the most it holds, if limited ([`MemDisk::with_capacity`]).
     capacity: Option<u64>,
@@ -89,15 +74,6 @@ pub struct Io {
     pub read: u64,
     pub written: u64,
     pub opened: u64,
-    /// cladefs: the most bytes a file held written, but neither written back ([`File::write_back`])
-    /// nor synced since, at any time: what a sync of it would have had to write (TASK-165.9).
-    pub most_unwritten: u64,
-    /// cladefs: the most bytes a sync of a file found written, but neither written back nor synced
-    /// since: what it wrote at once (TASK-401).
-    pub most_synced_unwritten: u64,
-    /// cladefs: the syncs of directories, and of files (TASK-369, TASK-333).
-    pub synced_dirs: u64,
-    pub synced_files: u64,
 }
 
 /// `err`, of a call on `path`: one saying nothing is there names it, as a cell's errors then say
@@ -122,7 +98,7 @@ impl State {
         match &mut self.budget {
             Some(0) => {
                 self.failed_on.get_or_insert_with(|| thread::current().id());
-                Err(io::Error::other("the file system crashed"))
+                Err(io::Error::other("the file system failed"))
             }
             Some(budget) => {
                 *budget -= 1;
@@ -130,18 +106,6 @@ impl State {
             }
             None => Ok(()),
         }
-    }
-
-    /// Fails a sync of `inode` if it is the file's whose syncs fail ([`MemDisk::fail_syncs_of`]).
-    fn fails_sync(&mut self, inode: u64) -> io::Result<()> {
-        if let Some((path, failed)) = &mut self.failing_syncs
-            && self.fs.lookup(Path::new(path)).is_ok_and(|found| found == inode)
-        {
-            *failed += 1;
-            self.fs.sync_failed(inode)?;
-            return Err(io::Error::from_raw_os_error(libc::EIO));
-        }
-        Ok(())
     }
 
     fn lookup(&self, path: &str) -> io::Result<u64> {
@@ -201,13 +165,12 @@ impl MemDisk {
         });
         let footprint = crate::footprint::Footprint::new(None, Some(disk.clone()));
         let punch_pins = Arc::new(crate::cell::PunchPins::default());
-        Self { state, disk, footprint, punch_pins, serial }
+        Self { state, disk, footprint, punch_pins, index: Arc::default(), serial }
     }
 
     /// cladefs: an empty directory in which the cell does all of its I/O on its callers' threads,
     /// none on threads of its own ([`Dir::concurrent`]): so that its operations come in an order
-    /// the cell's calls alone decide, and so where it fails ([`MemDir::fail_after`]), and what a
-    /// crash of a seed keeps; as do the directories its crashes leave (TASK-79.79).
+    /// the cell's calls alone decide, and so where it fails ([`MemDir::fail_after`], TASK-79.79).
     pub fn serial() -> Self {
         Self { serial: true, ..Self::new() }
     }
@@ -225,19 +188,6 @@ impl MemDisk {
         (state.limited_on, state.failed_on) = (Some(thread::current().id()), None);
     }
 
-    /// Makes every sync of the file at `path` fail with `EIO` from now on, as a disk failing for a
-    /// while fails one: what was written before it stays written, read back by whoever opens the
-    /// file while the host is up, and at a power loss's mercy, a later sync's success
-    /// notwithstanding ([`host_fs::mem::Fs::sync_failed`]); or none, if `None`.
-    pub fn fail_syncs_of(&self, path: Option<&str>) {
-        self.state.lock().unwrap().failing_syncs = path.map(|path| (path.to_owned(), 0));
-    }
-
-    /// How many syncs failed since [`MemDisk::fail_syncs_of`] was last called.
-    pub fn failed_syncs(&self) -> u64 {
-        self.state.lock().unwrap().failing_syncs.as_ref().map_or(0, |&(_, failed)| failed)
-    }
-
     /// The bytes its files were read and written so far.
     pub fn io(&self) -> Io {
         self.state.lock().unwrap().io
@@ -251,14 +201,14 @@ impl MemDisk {
 
     /// cladefs: whether the first operation the file system failed, since its budget was last set
     /// ([`MemDir::fail_after`]), was another thread's than the one that set it: in a test whose
-    /// thread runs the cell, and sets the budget, one of the cell's own, framing a segment or
-    /// syncing a flush's files, which a crash then interrupted (TASK-79.79).
+    /// thread runs the cell, and sets the budget, one of the cell's own, framing a
+    /// segment (TASK-79.79).
     pub fn failed_elsewhere(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.failed_on.is_some() && state.failed_on != state.limited_on
     }
 
-    /// cladefs: every file in it, by its path, with what it holds now, durable or not: what tests
+    /// cladefs: every file in it, by its path, with what it holds now: what tests
     /// search for bytes that must be in no file of a host's (TASK-411.9).
     pub fn files(&self) -> Vec<(String, Vec<u8>)> {
         let state = self.state.lock().unwrap();
@@ -271,41 +221,19 @@ impl MemDisk {
             .collect()
     }
 
-    /// cladefs: the directory as a process killed with its host up leaves it (board 5744): all it
-    /// wrote, durable or not, its writes since their syncs at a later power loss's mercy still,
-    /// which [`MemDisk::crash`] of what this returns models.
+    /// cladefs: a copy of the directory as it is now, failing nothing: what a process killed at this
+    /// point wrote (board 5744).
     pub fn killed(&self) -> MemDisk {
         let mut state = self.state.lock().unwrap().clone();
         (state.budget, state.limited_on, state.failed_on) = (None, None, None);
-        state.failing_syncs = None;
         Self::over(state, self.serial)
-    }
-
-    /// The directory as a crash would leave it: what was durable, and any of what happened since,
-    /// chosen at random by an RNG seeded with `seed`. See the module docs.
-    pub fn crash(&self, seed: u64) -> MemDisk {
-        self.crash_with(seed, false)
-    }
-
-    /// cladefs: the directory as a crash would leave it, as [`MemDisk::crash`] says, each block
-    /// written since its file's last sync also garbage, or torn, at random (TASK-680): garbage in
-    /// the bytes its write changes alone, as powersafe overwrite has it (board 5890, decision-3).
-    pub fn crash_corrupting(&self, seed: u64) -> MemDisk {
-        self.crash_with(seed, true)
-    }
-
-    fn crash_with(&self, seed: u64, corrupting: bool) -> MemDisk {
-        let state = self.state.lock().unwrap();
-        let fs = state.fs.crashed(seed, corrupting);
-        MemDisk::over(State { fs, capacity: state.capacity, ..State::default() }, self.serial)
     }
 }
 
-/// A cell directory in memory, which simulates crashes ([`MemDisk`]), its extents' files through
+/// A cell directory in memory ([`MemDisk`]), its extents' files through
 /// a page cache of its own, as a host's are through the process's ([`crate::HostDir`], TASK-433):
 /// small, so that the cell's tests write back often, and with no flusher, so that what is written
-/// when is a function of the cell's calls alone ([`PageCache::without_flusher`]). What its pages
-/// hold dirty a crash loses, as a host's crash loses a process's memory.
+/// when is a function of the cell's calls alone ([`PageCache::without_flusher`]).
 ///
 /// cladefs: its changes counted, as it makes them, in its footprint ([`crate::Metered`],
 /// TASK-539.4), as a host's are.
@@ -363,16 +291,6 @@ impl MemDir {
         self.disk().fail_after(operations)
     }
 
-    /// As [`MemDisk::fail_syncs_of`].
-    pub fn fail_syncs_of(&self, path: Option<&str>) {
-        self.disk().fail_syncs_of(path)
-    }
-
-    /// As [`MemDisk::failed_syncs`].
-    pub fn failed_syncs(&self) -> u64 {
-        self.disk().failed_syncs()
-    }
-
     /// As [`MemDisk::io`]: what reached the directory under the page cache.
     pub fn io(&self) -> Io {
         self.disk().io()
@@ -402,19 +320,6 @@ impl MemDir {
     /// what its page cache held dirty lost, as a process's memory is.
     pub fn killed(&self) -> MemDir {
         Self::on(self.disk().killed(), page_cache())
-    }
-
-    /// The directory as a crash would leave it ([`MemDisk::crash`]): what its page cache held
-    /// dirty lost, as a process's memory is; its footprint counted anew, as listed.
-    pub fn crash(&self, seed: u64) -> MemDir {
-        Self::on(self.disk().crash(seed), page_cache())
-    }
-
-    /// cladefs: the directory as a crash would leave it, as [`MemDir::crash`] says, what it kept
-    /// of the writes since their files' last syncs corrupted at random
-    /// ([`MemDisk::crash_corrupting`], TASK-680).
-    pub fn crash_corrupting(&self, seed: u64) -> MemDir {
-        Self::on(self.disk().crash_corrupting(seed), page_cache())
     }
 }
 
@@ -446,9 +351,7 @@ impl Dir for MemDisk {
         state.fs.remove(Path::new(path), false).map_err(at(path))
     }
 
-    /// cladefs: within a directory, at once; from one to another, its removal from the one and its
-    /// entry in the other each durable as its directory is synced (TASK-310). Never over a file
-    /// there.
+    /// cladefs: at once, and never over a file there.
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.spend()?;
@@ -457,24 +360,11 @@ impl Dir for MemDisk {
         state.fs.rename(Path::new(from), Path::new(to)).map_err(at(to))
     }
 
-    /// cladefs: `to`'s entry, of `from`'s file, durable as its directory is synced (TASK-310).
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.spend()?;
         state.lookup(from)?;
         state.fs.link(Path::new(from), Path::new(to)).map_err(at(to))
-    }
-
-    /// cladefs: its file written and synced, then put at `path`, which a crash keeps or not until
-    /// its directory is synced.
-    fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        state.fits(host_disk::counted(bytes.len() as u64))?;
-        state.spend()?;
-        state.fs.replace(Path::new(path), bytes).map_err(at(path))?;
-        state.io.written += bytes.len() as u64;
-        state.io.synced_files += 1;
-        Ok(())
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {
@@ -506,28 +396,20 @@ impl Dir for MemDisk {
         Ok(found.collect())
     }
 
-    fn sync_dir(&self, path: &str) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        state.spend()?;
-        let inode = state.lookup(path)?;
-        if !state.fs.stat(inode)?.dir {
-            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-        }
-        state.fs.sync(inode)?;
-        state.io.synced_dirs += 1;
-        Ok(())
-    }
-
-    fn barrier(&self) -> io::Result<()> {
-        self.state.lock().unwrap().spend()
-    }
-
     fn concurrent(&self) -> bool {
         !self.serial
     }
 
     fn disk(&self) -> Option<&Arc<HostDisk>> {
         Some(&self.disk)
+    }
+
+    fn index(&self) -> Option<Arc<crate::Index>> {
+        self.index.lock().unwrap().clone()
+    }
+
+    fn set_index(&self, index: Option<Arc<crate::Index>>) {
+        *self.index.lock().unwrap() = index;
     }
 
     fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
@@ -559,15 +441,6 @@ impl File for MemDiskFile {
         state.spend()?;
         state.fs.write(self.inode, offset, buf)?;
         state.io.written += buf.len() as u64;
-        let unwritten = state.unwritten.entry(self.inode).or_default();
-        *unwritten += buf.len() as u64;
-        let unwritten = *unwritten;
-        state.io.most_unwritten = state.io.most_unwritten.max(unwritten);
-        Ok(())
-    }
-
-    fn write_back(&self, _offset: u64, _len: u64) -> io::Result<()> {
-        self.state.lock().unwrap().unwritten.remove(&self.inode);
         Ok(())
     }
 
@@ -575,18 +448,7 @@ impl File for MemDiskFile {
         Ok(self.state.lock().unwrap().fs.data(self.inode)?.len() as u64)
     }
 
-    fn sync(&self) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        state.spend()?;
-        state.fails_sync(self.inode)?;
-        state.fs.sync(self.inode)?;
-        let unwritten = state.unwritten.remove(&self.inode).unwrap_or(0);
-        state.io.synced_files += 1;
-        state.io.most_synced_unwritten = state.io.most_synced_unwritten.max(unwritten);
-        Ok(())
-    }
-
-    /// Written as zeros, as a crash keeps or loses a write, and its whole blocks given back.
+    /// Written as zeros, and its whole blocks given back.
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.spend()?;

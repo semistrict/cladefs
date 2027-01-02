@@ -4,14 +4,13 @@
 # found in the LICENSE file.
 
 # One of a host's [[disks]] is read-only as its daemon starts again, as ext4 leaves one whose journal
-# it aborted: the daemon serves, and the cells of its other disk open. Each case has two ext4
+# it aborted: the daemon serves, and every cell opens, from the bucket. Each case has two ext4
 # filesystems of its own on loop devices, a cell on each, and the real cladefsd, stopped and started
 # once the case did what it does to disk 1:
 #
-#   writable      nothing: the control, in which disk 1's cell opens too
+#   writable      nothing: the control
 #   remount       mount -o remount,ro
 #   fs-error      an error ext4 finds itself (trigger_fs_error), mounted errors=remount-ro
-#   no-peer-wal   as remount, disk 1's peer-wal/ removed first
 #   part-cache    as remount, with [disk].part_cache
 #   alias         as remount, disk 1 configured a second time by a symlink: the daemon refuses that
 #
@@ -23,7 +22,7 @@ set -euo pipefail
 (( $# >= 2 )) || { echo "usage: $0 CLADEFSD CLADEFSCTL [CASE...]" >&2; exit 2; }
 cladefsd=$(realpath "$1") cladefsctl=$(realpath "$2")
 shift 2
-cases=" writable remount fs-error no-peer-wal part-cache alias "
+cases=" writable remount fs-error part-cache alias "
 # shellcheck disable=SC2086 # Its words are the cases.
 (( $# )) || set -- $cases
 # Before any is a directory's name, or has anything mounted there.
@@ -77,10 +76,10 @@ start() {
     return 1
 }
 
-# disk_of CELL: the disks that have a directory of it.
+# disk_of CELL: the disks that have a directory of it, of any daemon's.
 disk_of() {
     local id=${1#*/}
-    find "$dir"/disk0/cells "$dir"/disk1/cells -mindepth 2 -maxdepth 2 -name "*$id.*" \
+    find "$dir"/disk[01]/boot-*/cells -mindepth 2 -maxdepth 2 -name "*$id.*" \
         | sed "s|$dir/\(disk.\)/.*|\1|" | sort -u | tr '\n' ' '
 }
 
@@ -135,10 +134,6 @@ TOML
     case $case in
         writable) ;;
         remount | part-cache | alias) mount -o remount,ro "$dir/disk1" ;;
-        no-peer-wal)
-            rm -r "$dir/disk1/peer-wal"
-            mount -o remount,ro "$dir/disk1"
-            ;;
         fs-error)
             local device
             device=$(basename "$(findmnt -n -o SOURCE "$dir/disk1")")
@@ -172,19 +167,15 @@ TOML
     elif start "$dir/second.log"; then
         echo "  cladefsd serves; its disks:"
         grep -E '\.(id|state) ' "$dir/disks" | sed 's/^/    /'
-        if said=$(ctl version "$cell0" 2>&1); then
-            echo "  disk 0's cell opens: version $said"
-        else
-            echo "  FAILED: disk 0's cell doesn't open: $said"
-            failed=1
-        fi
-        # Of a disk read-only, said and not held to anything.
-        if said=$(ctl version "$cell1" 2>&1); then
-            echo "  disk 1's cell opens: version $said"
-        else
-            echo "  disk 1's cell doesn't open: $said"
-            [[ $case != writable ]] || failed=1
-        fi
+        local cell
+        for cell in "$cell0" "$cell1"; do
+            if said=$(ctl version "$cell" 2>&1); then
+                echo "  $cell opens: version $said"
+            else
+                echo "  FAILED: $cell doesn't open: $said"
+                failed=1
+            fi
+        done
     else
         echo "  FAILED: cladefsd doesn't start with disk 1 read-only; it says:"
         grep -v ' INFO\|"INFO"' "$dir/second.log" | tail -n 5 | sed 's/^/    /'

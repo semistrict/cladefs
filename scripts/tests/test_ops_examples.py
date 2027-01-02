@@ -126,7 +126,7 @@ class Examples(unittest.TestCase):
         return config, init, containers, manifest
 
     def test_the_deployments_daemon_drains_once_its_vms_have_moved(self):
-        """cladefsd's drain disconnects every VM still there, and a pod's disk goes with it. As a
+        """cladefsd's drain disconnects every VM still there, and a pod's cells go with it. As a
         sidecar it gets SIGTERM only after sandbox-host exits; as a plain container, with it."""
         config, init, containers, manifest = self.deployment()
         self.assertEqual(list(init), ["config", "cladefsd"])
@@ -164,9 +164,8 @@ class Examples(unittest.TestCase):
         self.assertIn("s/POD_IP/$POD_IP/", init["config"])
         self.assertNotIn("peers", config["peers"])
         self.assertEqual(config["peers"]["tls_dir"], mounts["peer-tls"])
-        limit = int(re.search(r"sizeLimit: (\d+)Ti\}", manifest).group(1)) << 10
-        caps = sum(int(re.fullmatch(r"(\d+)GiB", d["cap"]).group(1)) for d in config["disks"])
-        self.assertLess(caps, 0.9 * limit)
+        # The node's own disk, so that a host starts with the part cache of the one before it there.
+        self.assertRegex(manifest, r"(?m)^ {8}- name: data\n {10}hostPath: \{path: /\S+, type: Directory\}$")
         # The daemon refuses a key it doesn't know: each is one the example shows, set or not.
         example = (ROOT / "docs" / "cladefs.example.toml").read_text()
         for section, keys in config.items():

@@ -15,7 +15,9 @@ use zerocopy::FromZeros;
 
 use crate::config::{Config, StreamConfig, private_max};
 use crate::notices::{ConfigInterrupt, Notices};
-use crate::persist::{ConfigState, MappingState, Snapshot, SnapshotError, SnapshotMode, State};
+use crate::persist::{
+    ConfigState, EphemeralCell, MappingState, Snapshot, SnapshotError, SnapshotMode, State,
+};
 use crate::protocol::{
     ConfigSpace, DAX_WINDOW_SHM_ID, MAX_EXTENT, MAX_ROOT, MAX_TAG_LEN, MAX_TRANSFER,
     STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
@@ -63,6 +65,8 @@ pub enum Error {
          hold the migrated cell)"
     )]
     CellMismatch { id: String, expected: u64, found: u64 },
+    #[error("Extent device {0}: {1}")]
+    EphemeralCell(String, EphemeralCell),
     #[error("The tag {0:?} is longer than 36 bytes")]
     TagTooLong(String),
     #[error("Extent device {0}: invalid configuration: {1}")]
@@ -349,7 +353,8 @@ impl Device {
         vm: Arc<dyn WindowVm>,
         on_lost: OnLost,
     ) -> Result<Self, Error> {
-        let snapshot = Snapshot::from(state);
+        let snapshot = Snapshot::try_from(state)
+            .map_err(|refused| Error::EphemeralCell(state.config.id.clone(), refused))?;
         let making = Making::Restore {
             snapshot: &snapshot,
             window_addr: state.window_addr,
@@ -438,8 +443,8 @@ impl Device {
                     Some((cell, id)) if config.disk => daemon.open_disk_version(cell, id),
                     _ => daemon.open(&config.path_on_host, config.capacity),
                 },
-                Making::Restore { snapshot, .. } => match snapshot.target {
-                    cladefs::CellSnapshot::Version(version) if version.version == 0 => {
+                Making::Restore { snapshot: Snapshot { version, .. }, .. } => {
+                    if version.version == 0 {
                         let target = if config
                             .path_on_host
                             .parse::<cladefs::CellId>()
@@ -451,22 +456,13 @@ impl Device {
                             config.path_on_host.clone()
                         };
                         daemon.open_existing(&target)
+                    } else {
+                        daemon.open_forked(&config.path_on_host, *version, config.capacity)
                     }
-                    cladefs::CellSnapshot::Version(version) => {
-                        daemon.open_forked(&config.path_on_host, version, config.capacity)
-                    }
-                    cladefs::CellSnapshot::LocalEphemeral { tenant, cell, committed } => daemon
-                        .open_ephemeral_at_commit(
-                            &config.path_on_host,
-                            cladefs::CellId { tenant, id: cell },
-                            committed,
-                            config.capacity,
-                        ),
-                },
+                }
             })
             .map_err(|err| Error::Cell(config.path_on_host.clone(), err))?;
-        if let Making::Restore { snapshot, .. } = &making
-            && let cladefs::CellSnapshot::Version(version) = snapshot.target
+        if let Making::Restore { snapshot: Snapshot { version, .. }, .. } = &making
             && version.version == 0
             && version.cell != 0
             && cell.cell() != version.cell
@@ -482,10 +478,7 @@ impl Device {
         let (frozen, no_restore) = match &making {
             Making::Boot => (false, false),
             Making::Restore { snapshot, frozen, .. } => {
-                let migration = matches!(
-                    snapshot.target,
-                    cladefs::CellSnapshot::Version(version) if version.version == 0
-                );
+                let migration = snapshot.version.version == 0;
                 (*frozen, pmem_window.is_some() && !config.disk && migration)
             }
         };
@@ -685,7 +678,8 @@ impl Device {
 
     /// cladefs: takes a snapshot of the device's cell according to `mode`:
     /// - [`SnapshotMode::Versioned`]: requires the guest's filesystem to be frozen, verifies no
-    ///   private DAX pages exist, makes a cell version, and records the window's mappings.
+    ///   private DAX pages exist, makes a cell version, and records the window's mappings. Refused,
+    ///   nothing of the VM changed, if it has an ephemeral cell, this device's or any other.
     /// - [`SnapshotMode::Migration`]: skips the guest frozen check and makes no cell version
     ///   (`version.version == 0`, recording `version.cell` for restore verification), verifies no
     ///   private DAX pages and no uncommitted open extents exist, and records the window's
@@ -698,111 +692,72 @@ impl Device {
         if self.cell().is_read_only() {
             return Err(SnapshotError::Version(id, cladefs::Errno::EROFS));
         }
-        // cladefs: a disk's window is its cell's block device (`F_DISK`). Guests do not freeze it
-        // with `VIRTIO_EXTENT_T_FREEZE`; on a paused VM the extent daemon commits dirty disk pages
-        // and pending discards into the block device before making a version or checking
-        // quiescence for live migration.
-        if self.config.disk {
-            match mode {
-                SnapshotMode::Versioned => {
-                    let target = self
-                        .cell()
-                        .snapshot_disk_cell()
-                        .map_err(|errno| SnapshotError::Version(id.clone(), errno))?;
-                    self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
-                }
-                SnapshotMode::Migration => {
-                    let (_, frozen) =
-                        self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
-                            if errno == cladefs::Errno::EBUSY {
-                                SnapshotError::NotQuiescent(id.clone())
-                            } else {
-                                SnapshotError::Mappings(id.clone(), errno)
-                            }
-                        })?;
-                    self.notices.set_frozen(frozen);
-                    let target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
-                        tenant: self.cell().tenant(),
-                        cell: self.cell().cell(),
-                        version: 0,
-                    });
-                    self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
-                }
-            }
-            return Ok(());
+        // Said before its private pages are, which a freeze would rebind for nothing. The daemon,
+        // which knows the VM's other cells too, says so of them (`ENOTSUP`).
+        if mode == SnapshotMode::Versioned && self.cell().is_ephemeral() {
+            return Err(SnapshotError::EphemeralCell(id));
         }
-        if self.pmem_window.is_some() {
-            match mode {
-                SnapshotMode::Versioned => {
-                    let target =
-                        self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
-                            cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
-                            errno => SnapshotError::Version(id.clone(), errno),
-                        })?;
-                    self.notices.set_frozen(true);
-                    self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
-                }
-                SnapshotMode::Migration => {
-                    let (mappings, frozen) =
-                        self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
-                            if errno == cladefs::Errno::EBUSY {
-                                SnapshotError::NotQuiescent(id.clone())
-                            } else {
-                                SnapshotError::Mappings(id.clone(), errno)
-                            }
-                        })?;
-                    self.notices.set_frozen(frozen);
-                    let target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
-                        tenant: self.cell().tenant(),
-                        cell: self.cell().cell(),
-                        version: 0,
-                    });
-                    self.snapshot = Some(Snapshot { target, mappings });
-                }
-            }
-            return Ok(());
-        }
-        let private = self.cell().private_pages();
-        if private > 0 {
-            return Err(SnapshotError::Private(id, private));
-        }
-        match mode {
-            SnapshotMode::Versioned => {
-                let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
-                    cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
-                    errno => SnapshotError::Version(id.clone(), errno),
-                })?;
-                self.notices.set_frozen(true);
-                let mappings = match self.cell().window_mappings() {
-                    Ok(mappings) => mappings,
-                    Err(errno) => {
-                        if let cladefs::CellSnapshot::Version(version) = target {
-                            self.drop_version(version.version);
-                        }
-                        return Err(SnapshotError::Mappings(id, errno));
-                    }
-                };
-                self.snapshot = Some(Snapshot { target, mappings });
-            }
-            SnapshotMode::Migration => {
-                let (mappings, frozen) =
-                    self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
-                        if errno == cladefs::Errno::EBUSY {
-                            SnapshotError::NotQuiescent(id.clone())
-                        } else {
-                            SnapshotError::Mappings(id.clone(), errno)
-                        }
-                    })?;
-                self.notices.set_frozen(frozen);
-                let target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
-                    tenant: self.cell().tenant(),
-                    cell: self.cell().cell(),
-                    version: 0,
-                });
-                self.snapshot = Some(Snapshot { target, mappings });
+        // cladefs: a disk's window is its cell's block device (`F_DISK`), whose dirty pages the
+        // daemon commits; a pmem window's private pages, the memory backend's persist keeps.
+        if !self.config.disk && self.pmem_window.is_none() {
+            let private = self.cell().private_pages();
+            if private > 0 {
+                return Err(SnapshotError::Private(id, private));
             }
         }
+        self.snapshot = Some(match mode {
+            SnapshotMode::Versioned => self.versioned_snapshot(id)?,
+            SnapshotMode::Migration => self.migration_snapshot(id)?,
+        });
         Ok(())
+    }
+
+    /// [`SnapshotMode::Versioned`]'s, of the device `id`: a version of its cell, and its own
+    /// window's mappings, if it has one.
+    fn versioned_snapshot(&self, id: String) -> Result<Snapshot, SnapshotError> {
+        // cladefs: guests do not freeze a disk with `VIRTIO_EXTENT_T_FREEZE`; on a paused VM the
+        // extent daemon commits dirty disk pages and pending discards into the block device before
+        // making a version.
+        let made = match self.config.disk {
+            true => self.cell().make_disk_version(),
+            false => self.cell().make_version_frozen(),
+        };
+        let version = made.map_err(|errno| match errno {
+            cladefs::Errno::ENOTSUP => SnapshotError::EphemeralCell(id.clone()),
+            cladefs::Errno::EPERM if !self.config.disk => SnapshotError::NotFrozen(id.clone()),
+            errno => SnapshotError::Version(id.clone(), errno),
+        })?;
+        if self.config.disk {
+            return Ok(Snapshot { version, mappings: Vec::new() });
+        }
+        self.notices.set_frozen(true);
+        if self.pmem_window.is_some() {
+            return Ok(Snapshot { version, mappings: Vec::new() });
+        }
+        match self.cell().window_mappings() {
+            Ok(mappings) => Ok(Snapshot { version, mappings }),
+            Err(errno) => {
+                self.drop_version(version.version);
+                Err(SnapshotError::Mappings(id, errno))
+            }
+        }
+    }
+
+    /// [`SnapshotMode::Migration`]'s, of the device `id`: its cell, no version made of it, and its
+    /// window's mappings, a disk's being none.
+    fn migration_snapshot(&self, id: String) -> Result<Snapshot, SnapshotError> {
+        let (mappings, frozen) =
+            self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| match errno {
+                cladefs::Errno::EBUSY => SnapshotError::NotQuiescent(id.clone()),
+                errno => SnapshotError::Mappings(id.clone(), errno),
+            })?;
+        self.notices.set_frozen(frozen);
+        let version = cladefs::CellVersion {
+            tenant: self.cell().tenant(),
+            cell: self.cell().cell(),
+            version: 0,
+        };
+        Ok(Snapshot { version, mappings })
     }
 
     /// cladefs: closes the device's cell connection on a paused VM so `HandOverCell` can acquire
@@ -972,13 +927,9 @@ impl Device {
     /// snapshot fails after it: no snapshot file names its version then, which its cell would keep,
     /// and all it holds, for good (TASK-575). The device has no snapshot then. Only a snapshot this
     /// device took: one restored from is the VM manager's (the daemon refuses it, `EPERM`).
-    /// Host-local ephemeral snapshots make no bucket version, so dropping them is local-only.
     pub fn drop_snapshot(&mut self) {
-        let Some(snapshot) = self.snapshot.take() else { return };
-        if let cladefs::CellSnapshot::Version(version) = snapshot.target
-            && version.version != 0
-            && self.cell.is_some()
-        {
+        let Some(Snapshot { version, .. }) = self.snapshot.take() else { return };
+        if version.version != 0 && self.cell.is_some() {
             self.drop_version(version.version);
         }
     }
@@ -1015,7 +966,7 @@ impl Device {
         State {
             config,
             window_addr: self.window.as_ref().map(WindowMemory::guest_addr),
-            target: snapshot.target,
+            target: cladefs::CellSnapshot::Version(snapshot.version),
             mappings: snapshot.mappings.iter().map(MappingState::from).collect(),
             frozen: self.notices.frozen(),
         }

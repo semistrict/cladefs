@@ -407,8 +407,7 @@ fn audit_cluster(hosts: &[Ipv4Addr], model: Option<&Value>, wal_drain: bool) -> 
     // 1 s), `DRAIN_ORPHAN_GRACE` (2 s), and tail upload (~2 s) = 10 s while keeping the tighter
     // 3 s default for `ordered_mode` and single-host suites (still far below `cladefsd`'s 60 s
     // default drain bound on any real drain wedge).
-    let check_drain_ms =
-        if wal_drain { 10_000 } else { cluster_audit::DEFAULT_CLUSTER_DRAIN_MS };
+    let check_drain_ms = if wal_drain { 10_000 } else { cluster_audit::DEFAULT_CLUSTER_DRAIN_MS };
     let opts = ClusterAuditOptions {
         bucket: env_or("CHAOS_AUDIT_BUCKET", cluster_audit::DEFAULT_BUCKET),
         hosts: hosts.iter().map(|h| format!("{h}:9100")).collect(),
@@ -480,9 +479,20 @@ fn handover_cell(
     let src_peer = format!("{src}:7000");
     for _ in 0..6 {
         check_panics(hosts)?;
+        // Read for each plan: a target whose daemon started anew is another host.
+        let incarnation_cmd = "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move incarnation \
+                               /run/cladefsd/control.sock";
+        let Ok(incarnation_out) = agent_exec_checked(dst, 8_000, incarnation_cmd) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let Some(dst_inc) = first_token(&incarnation_out).map(str::to_owned) else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
         let plan_cmd = format!(
             "CLADEFS_FALSIM_NO_SANCOV=1 cladefs-memory-driver move plan-persistent \
-             /run/cladefsd/control.sock {cell} {src_peer} {src_tok} {dst_tok}"
+             /run/cladefsd/control.sock {cell} {src_peer} {src_tok} {dst_tok} {dst_inc}"
         );
         let Ok(plan_out) = agent_exec_checked(src, 8_000, &plan_cmd) else {
             std::thread::sleep(Duration::from_millis(250));

@@ -488,11 +488,12 @@ impl Look {
 
 /// cladefs: what a look at a part of a segment's data that may be framed in place saw of it: its
 /// bytes as stored, as a raw part's, their CRC and, of an encrypted raw file's sectors, their tag
-/// (TASK-411.23); and a look at its data (TASK-310).
+/// (TASK-411.23); and a look at its data (TASK-310), unless it was seen as stored alone
+/// ([`read_seen_raw`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Seen {
     pub part: RawPart,
-    pub look: Look,
+    pub look: Option<Look>,
 }
 
 /// cladefs: part `part` of a segment's data, of `len` bytes, read from its raw file `raw` through
@@ -515,7 +516,7 @@ fn read_seen<F: File>(
     let stored = RawPart::of(part, &data, raw.sectors());
     raw.decrypt(at, &mut data);
     let look = Look::at(&data, packer);
-    Ok((data, Seen { part: stored, look }))
+    Ok((data, Seen { part: stored, look: Some(look) }))
 }
 
 /// cladefs: part `part` of an ephemeral segment's data, of `len` bytes, read as stored for its
@@ -527,7 +528,7 @@ fn read_seen_raw<F: File>(raw: &RawFile<F>, (part, len): (u64, u64)) -> io::Resu
     let at = part * PART;
     raw.file().read_at(&mut data, at)?;
     let stored = RawPart::of(part, &data, raw.sectors());
-    Ok((data, Seen { part: stored, look: Look::default() }))
+    Ok((data, Seen { part: stored, look: None }))
 }
 
 /// cladefs: what a look ahead at a part of a segment's data took of it, as the segment filled
@@ -575,10 +576,11 @@ pub(crate) fn see_raw<F: File>(raw: &RawFile<F>, part: u64) -> io::Result<Seen> 
     Ok(seen)
 }
 
-/// cladefs: what a raw-only look at part `part` sees, for audit checks of [`read_raw`].
+/// cladefs: what a raw-only look at part `part` sees of it as stored, for audit checks of
+/// [`read_raw`].
 #[cfg(any(test, feature = "audit"))]
-fn seen_again_raw<F: File>(raw: &RawFile<F>, part: u64) -> io::Result<Seen> {
-    Ok(read_seen_raw(raw, (part, PART))?.1)
+fn stored_again<F: File>(raw: &RawFile<F>, part: u64) -> io::Result<RawPart> {
+    Ok(read_seen_raw(raw, (part, PART))?.1.part)
 }
 
 /// cladefs: the parts of an ephemeral segment framed in place (`board 6905`, `board 11365`): uses
@@ -596,8 +598,8 @@ pub(crate) fn read_raw<F: File>(
             if let Some(Looked { seen, held }) = ahead.next().flatten() {
                 #[cfg(any(test, feature = "audit"))]
                 assert_eq!(
-                    seen_again_raw(raw, part)?,
-                    seen,
+                    stored_again(raw, part)?,
+                    seen.part,
                     "ephemeral part {part}, seen ahead, changed since"
                 );
                 return Ok(Read::new(None, held, seen, part_len));
@@ -646,7 +648,7 @@ pub(crate) fn look_ahead<F: File>(
     packer.sync();
     let (data, seen) = seen?;
     SEEN_AHEAD.fetch_add(PART, Ordering::Relaxed);
-    let packs = !before.plus(seen.look).saves_little();
+    let packs = !seen.look.map_or(before, |look| before.plus(look)).saves_little();
     Ok((seen, packs.then_some(data)))
 }
 
@@ -938,7 +940,11 @@ pub(crate) fn read<F: File>(
     let mut ahead = ahead.into_iter();
     let parts = (0..len.div_ceil(PART)).map(|part| {
         let part_len = (len - part * PART).min(PART);
-        let looked = ahead.next().flatten().filter(|looked| in_place || looked.held.is_some());
+        // One seen as stored alone, its segment to be framed in place whatever it held then, says
+        // not whether compressing it saves anything.
+        let of_use =
+            |Looked { seen, held }: &Looked| held.is_some() || in_place && seen.look.is_some();
+        let looked = ahead.next().flatten().filter(of_use);
         if let Some(Looked { seen, held }) = looked {
             let seen = match in_place {
                 true => {

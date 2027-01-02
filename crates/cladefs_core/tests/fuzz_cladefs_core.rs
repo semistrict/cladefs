@@ -7,7 +7,7 @@
 //!   dialects with multi-segment `Buffers`
 //! - Canonical protocol validators (`protocol::*`, `extent_requests::protocol::*`) and boot
 //!   read-evidence prediction/measurement (`evidence`)
-//! - `ephemeral_host` record decoding (`ephemeral_host::decode`) and `cell_dir::HandOver::read`
+//! - `ephemeral_host` record decoding (`ephemeral_host::decode`)
 
 use std::future::Future;
 use std::pin::Pin;
@@ -15,7 +15,6 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
 
 use bucket_cell::evidence::Unit;
-use cladefs_core::cell_dir::HandOver;
 use cladefs_core::ephemeral_host;
 use cladefs_core::evidence::fuzz_hooks::exercise_boot_and_measure;
 use cladefs_core::extent_requests::protocol::{
@@ -502,7 +501,7 @@ fn fuzz_protocol_and_evidence() {
 }
 
 #[test]
-fn fuzz_ephemeral_host_and_cell_records() {
+fn fuzz_ephemeral_host_records() {
     let cfg = FuzzConfig::new("cladefs_core::ephemeral_host")
         .max_len(16 * 1024)
         .max_duration(Duration::from_secs(2))
@@ -523,10 +522,6 @@ fn fuzz_ephemeral_host_and_cell_records() {
         if let Ok(child) = ephemeral_host::decode::<CellId>(input) {
             let reencoded = ephemeral_host::encode(&child).expect("child re-encodes");
             assert_eq!(ephemeral_host::decode::<CellId>(&reencoded).unwrap(), child);
-        }
-        if let Ok(said) = HandOver::read(input) {
-            let roundtrip = HandOver::read(said.text().as_bytes()).expect("a hand-over decodes");
-            assert_eq!(roundtrip, said);
         }
     });
 

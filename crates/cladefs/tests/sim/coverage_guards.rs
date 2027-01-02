@@ -227,7 +227,6 @@ pub const fn audit_bucket_rules(rules: bucket_cell::Rules) -> usize {
         forks_check_versions,
         forks_pending,
         collector_abandons,
-        wal_follows,
         references,
         clones_refer_first,
         references_held,
@@ -263,7 +262,6 @@ pub const fn audit_bucket_rules(rules: bucket_cell::Rules) -> usize {
         + forks_check_versions as usize
         + forks_pending as usize
         + collector_abandons as usize
-        + wal_follows as usize
         + references as usize
         + clones_refer_first as usize
         + references_held as usize

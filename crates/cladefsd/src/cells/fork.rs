@@ -65,7 +65,7 @@ pub(crate) async fn read_trusted(
         log::warn!("cladefsd: reading head of {cell}: {err}");
         let failure = local_cell::upload::Failure::Bucket(err);
         let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-        CellError { errno, reason: Some(failure.to_string()), wal_restarted: false }
+        CellError { errno, reason: Some(failure.to_string()) }
     })
 }
 
@@ -73,11 +73,7 @@ pub(crate) async fn read_trusted(
 pub(crate) fn read_head(
     read: &bucket_cell::head::Read,
 ) -> Result<Option<bucket_cell::layout::Head>, CellError> {
-    read.head().map_err(|err| CellError {
-        errno: Errno::EIO,
-        reason: Some(err.to_string()),
-        wal_restarted: false,
-    })
+    read.head().map_err(|err| CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
 }
 
 pub(crate) async fn authorize_cross_tenant_version(
@@ -99,15 +95,11 @@ pub(crate) async fn upload_pending(
     cell: CellId,
     version: u64,
 ) -> Result<(), CellError> {
-    // Their paths alone: a reference to a cell kept across its sync would keep it from
-    // closing (TASK-648).
-    let writers: Vec<PathBuf> = (daemon.table.instances().into_iter())
-        .filter_map(|(path, open_cell)| {
-            inspect(daemon, open_cell, |open| (open.cell() == cell).then_some(path))
-        })
-        .collect();
-    for path in writers {
-        match sync(daemon, path.clone()).await {
+    // In memory until all it has is uploaded, its version among that, whether its VM is here still
+    // or not (TASK-644).
+    let here = daemon.table.cells().into_iter().filter(|(_, live)| live.cell() == cell);
+    for (path, live) in here {
+        match cladefs_core::caller::until_gone(uploaded(&live)).await.ok_or(Errno::ECONNABORTED)? {
             // Fenced: a later placement took the cell, on another host, recovering from
             // what this copy uploaded, the rest lost with it. What it uploaded is in the
             // bucket, which the version is read from, or found not named there (`ENOENT`):
@@ -118,23 +110,9 @@ pub(crate) async fn upload_pending(
                          the bucket",
                 path.display()
             ),
-            synced => synced?,
+            uploaded => uploaded?,
         }
     }
-    // A cell its connection let go of is none of those, while it closes on a blocking
-    // thread, uploading its last commits, the version's among them: its close waited for,
-    // if the version was made here, before the bucket is read for it (TASK-644).
-    if let Some(of) = cladefs_core::host_cell::version_made_of_on(&daemon.host, cell, version) {
-        cladefs_core::caller::until_gone(local_cell::closed_on(daemon.host.local(), &of))
-            .await
-            .ok_or(Errno::ECONNABORTED)?
-            .map_err(|err| {
-                let reason = format!("waiting for {} to close: {err}", of.display());
-                log::warn!("cladefsd: {reason}");
-                CellError { errno: Errno::EBUSY, reason: Some(reason), wal_restarted: false }
-            })?;
-    }
-
     Ok(())
 }
 
@@ -282,7 +260,7 @@ async fn fork_made(
     fsync: bucket_cell::layout::Fsync,
 ) -> Result<(), CellError> {
     let child_tenant = child.tenant;
-    let held = hold_to_fork(daemon, path).await?;
+    let hold = Arc::new(hold(daemon, path).await?);
     let forked = {
         let mut attempt = 0usize;
         loop {
@@ -324,44 +302,40 @@ async fn fork_made(
     };
     forked?;
     if capacity == 0 && fsync != bucket_cell::layout::Fsync::Wal {
-        drop(held);
+        drop(hold);
         if let Some(token) = token {
             place(daemon, path.to_owned(), token, Placing::NewFork).await?;
         }
         return Ok(());
     }
-    // Needs capacity resize and/or `Fsync::Wal` head stamping: place locally under `held` first
+    // Needs capacity resize and/or `Fsync::Wal` head stamping: place locally under `hold` first
     // (if requested) so the single open + take carries `token` and `level = Some(Wal)`, then
-    // resize and close cleanly.
+    // resize.
     if let Some(token) = token {
-        let host = daemon.host.clone();
-        let place_path = path.to_owned();
-        blocking(move || {
-            Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
-                .map_err(cladefs_core::Error::new)
-                .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
-        })
-        .await??;
+        let placed = host_fs::blocking_async(|| daemon.host.local().place(path, token)).await;
+        placed.map_err(|err| {
+            let err = cladefs_core::Error::new(err);
+            error_of(format_args!("placing {}", path.display()), err)
+        })?;
     }
-    let opened = attached_detailed(daemon, path, async |keeping| {
-        let keeping = local_cell::upload::Options { fsync, ..keeping };
-        let opening = Opening::keeping_on(
-            daemon.host.clone(),
-            keeping,
-            cladefs_core::ArenaChoice::BypassCache,
-        )
-        .guest(false);
-        OpenCell::open_with(path, opening).await
-    })
-    .await?;
-    let opened = Arc::new(opened);
-    let sized = match capacity {
-        0 => Ok(()),
-        capacity => ensure_capacity(&opened, capacity, source_capacity).await,
+    let bring = move |mut opening: Opening, path: PathBuf| async move {
+        opening.keeping.fsync = fsync;
+        opening.open_live(&path).await
     };
-    let closed = release_checked(opened).await;
-    drop(held);
-    sized.and(closed).map_err(|errno| {
+    let live = in_memory(daemon, &hold, path, bring).await?;
+    live.expect_its_vm();
+    let opened = view(&here(daemon, keeping_for(daemon)?), &live, &hold).await?;
+    drop(hold);
+    let sized = async {
+        if capacity != 0 {
+            ensure_capacity(&opened, capacity, source_capacity).await?;
+        }
+        // Another host's to take, once its caller is told of it.
+        cladefs_core::caller::until_gone(uploaded(&live)).await.ok_or(Errno::ECONNABORTED)?
+    };
+    let sized = sized.await;
+    release(opened).await;
+    sized.map_err(|errno| {
         log::warn!("cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}");
         CellError::from(errno)
     })
@@ -416,7 +390,7 @@ async fn fork_ephemeral_to(
     (cell, child): (CellId, CellId),
     path: &Path,
 ) -> Result<(), CellError> {
-    let _child = hold_to_fork(daemon, path).await?;
+    let _child = hold(daemon, path).await?;
     reader.prefetch_forks_prediction(child.tenant);
     reader.fork_ephemeral_into(path, child).await.map_err(|err| {
         error_of(format_args!("forking {cell} ephemerally to {}", path.display()), err)
@@ -569,16 +543,31 @@ pub(super) async fn held_at_version(
         } else {
             ensure_capacity(open_cell, capacity, source_capacity).await?;
             // The try before may have set it, and failed waiting for the same.
-            open_cell.make_wal_or_local().await?;
+            open_cell.reach_level().await?;
         }
     }
     Ok(())
 }
 
-/// Runs a mutation on a live or newly opened writer, preserving detailed [`CellError`] reasons for control API calls (board
-/// 14314). Waits for a going connection's close upload/checkpoint via [`CLOSE_WAIT`] (aborting
-/// promptly on caller disconnect via `until_gone`, board 16427) and uses any live non-going writer
-/// directly.
+/// The cell at `path` on `daemon` for its own work, and nothing more that a writer's client was
+/// answered for and hasn't committed yet: through its writer, if a connection that isn't going
+/// writes it (`EBUSY` if that one is opening it yet); or held, and in memory, brought there if it
+/// isn't. Waits for whoever else has it ([`CLOSE_WAIT`], board 16427). Let go by [`release`].
+pub(super) async fn open_to_work(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<Arc<OpenCell>, CellError> {
+    match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
+        Holding::Writer(writer) => {
+            writer.drain_pending().await?;
+            Ok(writer.cell().cloned().ok_or(Errno::EBUSY)?)
+        }
+        Holding::Held(hold) => work_on(daemon, path, &Arc::new(hold)).await,
+    }
+}
+
+/// Runs `work`, a mutation, on the cell at `path` ([`open_to_work`]), preserving detailed
+/// [`CellError`] reasons for control API calls (board 14314).
 ///
 /// `work` is not begun for a caller that gave up meanwhile (`ECONNABORTED`, board 20058): it would
 /// come after what that caller asked next and was told done, dropping the version it was told made
@@ -588,124 +577,53 @@ pub(super) async fn with_cell_detailed<T>(
     path: &Path,
     work: impl AsyncFnOnce(&OpenCell) -> Result<T, CellError>,
 ) -> Result<T, CellError> {
-    // Opened by its VM, or here for one yet to come, which hasn't gone on without what it lost.
-    let work = async |open_cell: &OpenCell| {
+    let open_cell = open_to_work(daemon, path).await?;
+    let worked = async {
+        // Opened by its VM, or here for one yet to come, which hasn't gone on without what it lost.
         open_cell.check_gone_on()?;
         if cladefs_core::caller::is_gone() {
             return Err(Errno::ECONNABORTED.into());
         }
-        work(open_cell).await
+        work(&open_cell).await
     };
-    if let Some((writer, open_cell)) = writer_by_connection(daemon, path) {
-        let done = match writer {
-            Some(writer) => match writer.drain_pending().await {
-                Ok(()) => {
-                    drop(writer);
-                    work(&open_cell).await
-                }
-                Err(err) => {
-                    drop(writer);
-                    Err(err.into())
-                }
-            },
-            None => work(&open_cell).await,
-        };
-        if let Err(aborted) = release_or_behind(daemon, open_cell).await {
-            return Err(aborted.into());
-        }
-        return done;
-    }
-    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
-        cladefs_core::cell_table::Holding::Writer(writer) => {
-            let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            let done = match writer.drain_pending().await {
-                Ok(()) => {
-                    drop(writer);
-                    work(&open_cell).await
-                }
-                Err(err) => {
-                    drop(writer);
-                    Err(err.into())
-                }
-            };
-            if let Err(aborted) = release_or_behind(daemon, open_cell).await {
-                return Err(aborted.into());
-            }
-            return done;
-        }
-        cladefs_core::cell_table::Holding::Held(hold) => {
-            close_kept_for_caller(daemon, hold).await?
-        }
-    };
-    if let Some(open_cell) = held.instance() {
-        let here = Here::of(daemon, open_cell, Some(held));
-        let done = work(&here.held().open_cell).await;
-        return finish_here_detailed(here, done).await;
-    }
-    held.wait_closed_async(CLOSE_WAIT).await?;
-    let here = Here::open_detailed(daemon, path, held).await?;
-    let done = work(&here.held().open_cell).await;
-    finish_here_detailed(here, done).await
+    let worked = worked.await;
+    release(open_cell).await;
+    worked
 }
 
 /// Cuts an immutable version of the cell at `path` on `daemon` and waits until the bucket has
-/// uploaded and epoch-fenced (`states::count`) that exact cut ([`OpenCell::make_version_at`],
-/// [`OpenCell::uploaded_detailed`]).
+/// uploaded and epoch-fenced (`states::count`) that exact cut ([`LiveCell::make_version_at`],
+/// [`LiveCell::uploaded_detailed`]), the cell let go meanwhile.
 pub(crate) async fn make_version(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     keep_last: Option<u32>,
 ) -> Result<u64, CellError> {
-    if keep_last.is_none() {
-        return with_cell_detailed(daemon, &path, async |open_cell| {
-            let (id, epoch) = open_cell.make_version_at(None).await.map_err(|err| {
-                error_of(format_args!("making a version of {}", path.display()), err)
-            })?;
-            cladefs_core::caller::until_gone(open_cell.uploaded_detailed(epoch))
-                .await
-                .ok_or(Errno::ECONNABORTED)?
-                .map_err(|err| {
-                    error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
-                })?;
-            Ok(id)
-        })
-        .await;
-    }
-    if cladefs_core::caller::is_gone() {
-        return Err(Errno::ECONNABORTED.into());
-    }
-    // Tie `keep_last` cache invalidation to upload completion inside a daemon task tracked by
-    // `cleanup_work` (so drain accounts for it) while inheriting the caller's cancellation scope
-    // (so `with_cell_detailed` still obeys board 20058 and never starts `make_version_at` after
-    // the caller disconnected, yet once committed `uploaded_detailed` + cache invalidation still
-    // run to completion).
-    let d = Arc::clone(daemon);
-    let cleanup = daemon.cleanup_work.track();
-    let parent = bucket_cell::trace::Parent::current();
-    let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
-        let _cleanup = cleanup;
-        with_cell_detailed(&d, &path, async |open_cell| {
-            let (id, epoch) = open_cell.make_version_at(keep_last).await.map_err(|err| {
-                error_of(format_args!("making a version of {}", path.display()), err)
-            })?;
-            let cell = open_cell.cell();
-            let res = open_cell.uploaded_detailed(epoch).await;
-            if res.is_ok() {
-                d.versions.settled(cell, epoch);
-            } else {
-                d.versions.unsettled(cell, epoch);
+    let (live, id, epoch) = with_cell_detailed(daemon, &path, async |open_cell| {
+        let made = open_cell.make_version_at(keep_last).await;
+        let (id, epoch) = made
+            .map_err(|err| error_of(format_args!("making a version of {}", path.display()), err))?;
+        Ok((Arc::clone(open_cell.live()), id, epoch))
+    })
+    .await?;
+    let on = Arc::clone(daemon);
+    // Of the daemon's, as the versions that `keep_last` dropped are read here no more once it is
+    // uploaded, whoever gave up on it.
+    let uploading = async move {
+        let uploaded = live.uploaded_detailed(epoch).await;
+        if keep_last.is_some() {
+            match uploaded {
+                Ok(_) => on.versions.settled(live.cell(), epoch),
+                // Returned below: here it only says that the head may drop them yet.
+                Err(_) => on.versions.unsettled(live.cell(), epoch),
             }
-            res.map_err(|err| {
-                error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
-            })?;
-            Ok(id)
+        }
+        uploaded.map_err(|err| {
+            error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
         })
-        .await
-    })));
-    cladefs_core::caller::until_gone(task)
-        .await
-        .ok_or(Errno::ECONNABORTED)?
-        .map_err(|_| CellError::from(Errno::EIO))?
+    };
+    finished(daemon, "uploading a version", uploading).await??;
+    Ok(id)
 }
 
 /// cladefs: the versions of the cell at `path` on `daemon` ([`OpenCell::versions`]).

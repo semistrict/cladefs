@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: a segment of the cell's write-ahead log, for its uploader to upload ([`Closed`]).
+//! cladefs: a closed segment of the cell's, for its uploader to upload ([`Closed`]).
 
 use crate::dir::File;
 use crate::framed::read_object;
@@ -85,7 +85,7 @@ pub struct Closed<F> {
     /// cladefs: bucket layout format version to stamp on restamped footers (doc-28).
     pub bucket_format: u32,
     /// Whether this segment was framed as `Encryption::Sectors` without running compression
-    /// sampling (`sector_in_place` backlog framing or crash recovery; board 19224).
+    /// sampling (`sector_in_place` backlog framing; board 19224).
     pub unchecked_sectors: bool,
 }
 

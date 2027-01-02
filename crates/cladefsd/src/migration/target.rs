@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 //! Shared target-side primitives for unified bucket-fenced [`super::handover`]: per-cell
-//! serialization (`Taking`), bounded peer file staging (`write` / `validate_file_request`),
-//! directory durability (`sync_tree`), and the loop that reaps idle live copies and sweeps
-//! directories that are no cell's.
+//! serialization (`Taking`), bounded peer file staging (`write` / `validate_file_request`), and the
+//! loop that reaps idle live copies and sweeps directories that are no cell's.
 
 use super::*;
 
@@ -79,16 +78,7 @@ pub(super) async fn to_the_end<T: Send + 'static>(
 
 /// Maximum file length permitted for a relative path inside a staged cell directory.
 pub(super) fn max_file_len(path: &str) -> u64 {
-    if path == local_cell::LOCAL_CHECKPOINT {
-        local_cell::MAX_LOCAL_CHECKPOINT_BYTES
-    } else if path.starts_with("logs/") {
-        local_cell::MAX_LOG_BYTES
-    } else if path == local_cell::DESCRIPTION
-        || path == "start"
-        || path == "attached-bases"
-        || path == "ancestry"
-        || path.starts_with("public-")
-    {
+    if path == "ancestry" || path.starts_with("public-") {
         MAX_METADATA_FILE_BYTES
     } else {
         MAX_DATA_FILE_BYTES
@@ -97,25 +87,14 @@ pub(super) fn max_file_len(path: &str) -> u64 {
 
 /// Validates untrusted `MigrateFileRequest` path, offset/length bounds, and hole ranges.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(super) fn validate_file_request<'a>(
+pub(super) fn validate_file_request(
     staged: &Path,
-    request: &'a MigrateFileRequest,
-) -> Result<Option<&'a str>, Status> {
+    request: &MigrateFileRequest,
+) -> Result<(), Status> {
     let MigrateFileRequest { path, offset, bytes, len, holes, .. } = request;
-    if path.split('/').next().is_some_and(|first| super::CONTROL.contains(&first)) {
-        return Err(Status::invalid_argument(format!(
-            "{path:?} uses a reserved daemon control name"
-        )));
-    }
-    let left = || Status::invalid_argument(format!("{path:?} leaves the cell"));
-    if let Some(dir) = path.strip_suffix('/') {
-        within(staged, dir).ok_or_else(left)?;
-        if *offset != 0 || *len != 0 || !bytes.is_empty() || !holes.is_empty() {
-            return Err(Status::invalid_argument(format!("{path:?}: directory has file data")));
-        }
-        return Ok(Some(dir));
-    }
-    within(staged, path).ok_or_else(left)?;
+    within(staged, path).ok_or_else(|| {
+        Status::invalid_argument(format!("{path:?} leaves the cell, or is no file"))
+    })?;
     let limit = max_file_len(path);
     let end = offset.checked_add(bytes.len() as u64);
     let valid_len = *len <= limit
@@ -138,7 +117,7 @@ pub(super) fn validate_file_request<'a>(
             )));
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 /// Writes one validated piece into `staging`, enforcing disk governor admission and bounds.
@@ -148,10 +127,7 @@ pub(super) fn write(
     request: MigrateFileRequest,
 ) -> Result<(), Status> {
     use local_cell::{Dir as _, File as _};
-    let staged = staging.path();
-    if let Some(dir) = validate_file_request(staged, &request)? {
-        return made_dirs(staging, dir).map_err(|err| status(&request.path, err));
-    }
+    validate_file_request(staging.path(), &request)?;
     let MigrateFileRequest { migration, path, offset, bytes, len, holes } = request;
     let failed = |err: std::io::Error| status(&path, err);
     if let Some((dir, _)) = path.rsplit_once('/') {
@@ -224,9 +200,8 @@ fn made_dirs(staging: &local_cell::HostDir, dir: &str) -> std::io::Result<()> {
 
 /// Has `daemon`, whether it serves peers or not, reap expired pre-copies from time to time, and
 /// sweep what makings and hand-overs left on its disks ([`crate::copies::sweep_all`]): a making that
-/// fails needs no peer to leave something, and a disk that could not be listed as the daemon booted
-/// is listed so, and what it has of cells whose commits the bucket lacks uploaded. Supervised: its
-/// panic aborts the daemon, which would keep them for ever (board 9414).
+/// fails needs no peer to leave something. Supervised: its panic aborts the daemon, which would keep
+/// them for ever (board 9414).
 pub(crate) fn start_reaping_on(daemon: &Arc<Daemon>) -> std::io::Result<()> {
     let idle = super::idle_on(daemon);
     let reaped = Arc::downgrade(daemon);
@@ -244,28 +219,6 @@ pub(crate) fn start_reaping_on(daemon: &Arc<Daemon>) -> std::io::Result<()> {
 pub(super) fn within(staged: &Path, path: &str) -> Option<PathBuf> {
     let normal = |name: &str| !matches!(name, "" | "." | "..");
     (!path.is_empty() && path.split('/').all(normal)).then(|| staged.join(path))
-}
-
-/// Syncs every file and directory under `root`, bottom-up.
-pub(super) async fn sync_tree(root: &Path) -> std::io::Result<()> {
-    let mut stack = vec![root.to_owned()];
-    let mut dirs_post = Vec::new();
-    while let Some(dir) = stack.pop() {
-        dirs_post.push(dir.clone());
-        let mut entries = host_fs::aio::read_dir(&dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if host_fs::aio::is_dir(&path).await? {
-                stack.push(path);
-            } else {
-                host_fs::aio::File::open(&path).await?.sync_all().await?;
-            }
-        }
-    }
-    for dir in dirs_post.into_iter().rev() {
-        host_fs::aio::sync_dir(&dir).await?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

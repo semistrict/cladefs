@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 mod common;
 use common::process::SpawnedDaemon;
@@ -240,21 +241,6 @@ fn declare_wal_lost_writes_declaration_for_peer_incarnation() {
     );
 }
 
-#[test]
-fn managed_disk_refuses_symlinked_cells_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    let disk = dir.path().join("disk");
-    let outside = dir.path().join("outside");
-    std::fs::create_dir(&disk).unwrap();
-    std::fs::create_dir(&outside).unwrap();
-    let (cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
-    let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
-    let master = "ab".repeat(32);
-    std::os::unix::fs::symlink(&outside, disk.join("cells")).unwrap();
-    let message = boot_refusal(dir.path(), &config, &master);
-    assert!(message.contains("cells") || message.contains("symlink"), "{message}");
-}
-
 fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     use std::time::{Duration, Instant};
     let log = dir.join("daemon.log");
@@ -450,29 +436,30 @@ fn a_ratchet_stays_within_what_this_build_writes() {
     assert!(shown.starts_with(&at), "{shown}");
 }
 
-/// A daemon refuses a disk with cell directories of a build before, which name no copy, and says
-/// which: the bucket has what they hold once their host was drained (hotbed question 744).
+/// What daemons before left on a disk, whatever it is, hinders no daemon: each of them went with
+/// what it knew of it. It goes from the disk as the daemon serves, and the part cache stays.
 #[test]
-fn a_daemon_refuses_the_cell_directories_of_a_build_before() {
+fn what_daemons_before_left_goes_as_the_next_one_serves() {
     let dir = tempfile::tempdir().unwrap();
-    let disk = dir.path().join("disk");
-    let tenant = disk.join("cells").join(base32_id::Padded(0).to_string());
-    std::fs::create_dir_all(&tenant).unwrap();
-    let (config, _) = build_daemon_config(dir.path(), &disk, &[]);
-    let config = common::write_config(&dir.path().join("cladefs.toml"), &config);
-    let old = [
-        base32_id::Padded(0xcafe).to_string(),
-        ".staging-1234".to_owned(),
-        format!(".handover-{:032x}-{:016x}", 7, 0xcafe),
-    ];
-    for name in old {
-        let path = tenant.join(&name);
-        std::fs::create_dir(&path).unwrap();
-        let refused = boot_refusal(dir.path(), &config, &"ab".repeat(32));
-        assert!(refused.contains(&name), "{name}: {refused}");
-        assert!(path.exists(), "{name} was removed");
-        std::fs::remove_dir(&path).unwrap();
+    let disk = dir.path().join("disk0");
+    let boot = format!("boot-{}", base32_id::Short(0xcafe));
+    let earlier = ["cells/0000000000000/0000000000CAF", "peer-wal/x", &boot].map(|d| disk.join(d));
+    for path in &earlier {
+        std::fs::create_dir_all(path.join("segments")).unwrap();
+        std::fs::write(path.join("segments/1"), vec![1; 8192]).unwrap();
     }
+    let kept = disk.join("part-cache/of-no-one");
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, b"kept").unwrap();
+    let (_, _daemon) = daemon(dir.path(), &[], std::process::Stdio::inherit());
+    let started = std::time::Instant::now();
+    while earlier.iter().any(|path| path.exists()) {
+        assert!(started.elapsed() < Duration::from_secs(60), "still there: {earlier:?}");
+        // real-time-wait: another process deletes them behind its serving, and tells nobody.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(common::boot_dirs(&disk).len(), 1, "its own alone");
+    assert!(kept.exists());
 }
 
 /// A non-empty bucket with neither `metadata.json` nor `identity` is refused as foreign, and a

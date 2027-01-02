@@ -95,7 +95,6 @@ pub struct Rules {
     pub forks_check: bool,
     pub forks_pending: bool,
     pub collector_abandons: bool,
-    pub wal_follows: bool,
     pub acks_between_commits: bool,
     pub whole_commits_kept: bool,
     pub references: bool,
@@ -139,7 +138,6 @@ impl Rules {
         forks_check: true,
         forks_pending: true,
         collector_abandons: true,
-        wal_follows: true,
         acks_between_commits: true,
         whole_commits_kept: true,
         references: true,
@@ -3338,7 +3336,7 @@ impl BucketModel {
         }
         let a_slice = &ws[..k];
         let rs = &ws[k..];
-        let keep = !rs.is_empty() && (follows || !self.rules.wal_follows);
+        let keep = !rs.is_empty() && follows;
         let new_wal = if keep { Self::restamp(rs, s.seq, s.epoch, nxt) } else { Vec::new() };
         if (self.rules.epoch_sequences && !s.lazy && !last.taking(&s, b))
             || (s.seq as usize + new_wal.len() > self.segs as usize)
@@ -6383,35 +6381,6 @@ pub fn run_all(threads: usize) {
             },
             "NothingNeededGone",
             |m, s| s.nothing_needed_gone(m),
-        ),
-        (
-            "bucket/NoWalFollows",
-            BucketModel {
-                num_hosts: 2,
-                num_cells: 2,
-                root: 1,
-                segs: 5,
-                max_takes: 3,
-                max_commits: 2,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 1,
-                can: CanFlags { commit: true, crash: true, ..CanFlags::NONE },
-                rules: Rules {
-                    wal_follows: false,
-                    versions_kept: false,
-                    versions_carried: false,
-                    versions_acked: false,
-                    state_before_ack: false,
-                    wal_acks_after_state: false,
-                    reread_after_listing: false,
-                    makings_kept: false,
-                    ..Rules::ALL
-                },
-            },
-            "NoAckedLost",
-            |m, s| s.no_acked_lost(m),
         ),
         (
             "bucket/NoWholeCommitsKept",

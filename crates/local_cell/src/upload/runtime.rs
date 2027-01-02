@@ -167,6 +167,11 @@ pub fn bucket_runtime_threads() -> usize {
     bucket_runtime_threads_for(cpus, None)
 }
 
+/// The fewest threads that a bucket runtime may have for what blocks on its host's disk: hundreds of
+/// cells' uploaders read and remove files at once (board 744, board 2944).
+#[cfg(not(madsim))]
+const MIN_BLOCKING_THREADS: usize = 32;
+
 /// cladefs: `host`'s bucket runtime (TASK-34, TASK-449's review, board 15560): every cell's
 /// uploader and fetches on `host`, so that one runtime serves every connection to `host`'s
 /// buckets. Made at its first need; a making that fails, a thread not spawned, is made anew at the
@@ -180,7 +185,7 @@ pub(super) fn built_bucket_runtime_on(host: &crate::Host) -> Result<&Arc<BuiltRu
         // TASK-685.1: madsim's runtime starts no threads of its own.
         #[cfg(not(madsim))]
         building
-            .max_blocking_threads(crate::host::FLUSH_TURNS.max(threads.saturating_mul(2)))
+            .max_blocking_threads(MIN_BLOCKING_THREADS.max(threads.saturating_mul(2)))
             .on_thread_start(crate::shared::prepare_thread);
         let runtime = building
             .enable_all()

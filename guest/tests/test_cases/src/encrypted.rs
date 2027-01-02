@@ -11,8 +11,7 @@
 //!   that wrote objects has a DEK; every framed object (segments,
 //!   own extents, checkpoints, moves) says in its trailer it is encrypted or authenticated, none in
 //!   the clear.
-//! - **The cells' directories**: no framed file in the clear, no segment's log headed so
-//!   (`local_cell::on_disk`).
+//! - **The cells' directories**: no framed file in the clear, nor one that is no frame.
 //! - **Known plaintext**: no file of the directories checked, cells, buckets, part caches and all,
 //!   nor object of the buckets, holds a run of [`crate::canary`]'s bytes, which the cases write
 //!   into their guests' filesystems.
@@ -23,9 +22,10 @@
 
 use anyhow::Context as _;
 use bucket_cell::Bucket as _;
-use bucket_cell::layout::{self, CellId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read as _;
+use bucket_cell::layout;
+use extent_frame::{Corrupt, Frame};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// The variable scripts/test-e2e.sh sets when the run's cells are to be encrypted, which the runner
@@ -66,8 +66,6 @@ pub struct Report {
     pub objects: usize,
     pub files: usize,
     pub bytes: u64,
-    /// The buckets its cells named that it can't read: in a daemon's memory (`memory:///`).
-    pub unread: BTreeSet<String>,
     /// What it found in the clear, a line each.
     pub clear: Vec<String>,
 }
@@ -75,18 +73,13 @@ pub struct Report {
 impl Report {
     /// What it looked at, on a line.
     pub fn summary(&self) -> String {
-        let Self { cell_dirs, cells, objects, files, bytes, unread, clear } = self;
-        let mut said = format!(
+        let Self { cell_dirs, cells, objects, files, bytes, clear } = self;
+        format!(
             "{cell_dirs} cell directories, {cells} cells, {objects} objects, {files} files \
              ({} MiB) read: {} in the clear",
             bytes >> 20,
             clear.len()
-        );
-        if !unread.is_empty() {
-            let unread: Vec<&str> = unread.iter().map(String::as_str).collect();
-            said += &format!("; not read, in a daemon's memory: {}", unread.join(" "));
-        }
-        said
+        )
     }
 
     /// Ok if nothing was found in the clear; the first things found otherwise.
@@ -106,40 +99,35 @@ impl Report {
     }
 }
 
-/// Checks a case's directory `dir`: every cell in it, every bucket in it, and the cells of other
-/// buckets its cells are of (the run's own, whose other cells are other cases'), and every file
-/// under it for known plaintext.
+/// Checks a case's directory `dir`: every cell directory in it, every bucket in it, and every file
+/// under it for known plaintext. What its cells left in the run's own bucket is checked with that, at
+/// the run's end: no cell directory says which bucket its cell is in.
 pub fn case(dir: &Path) -> anyhow::Result<Report> {
     run(&[], &[dir.to_owned()])
 }
 
-/// Checks the buckets `buckets` (URLs) whole, and every cell and file under `dirs`, and the
-/// buckets and cells they name, as [`case`] does: the run's own bucket and part cache.
+/// Checks the buckets `buckets` (URLs), and every cell directory, bucket and file under `dirs`, as
+/// [`case`] does: the run's own bucket and part cache.
 pub fn run(buckets: &[String], dirs: &[PathBuf]) -> anyhow::Result<Report> {
     let mut report = Report::default();
-    let mut scope = Scope::default();
-    for url in buckets {
-        scope.whole.insert(url.clone());
-    }
+    let mut buckets: BTreeSet<String> = buckets.iter().cloned().collect();
     let finder = Finder::new();
     for dir in dirs {
-        walk(dir, &finder, &mut report, &mut scope)?;
+        walk(dir, &finder, &mut report, &mut buckets)?;
     }
-    buckets_of(&scope, &finder, &mut report)?;
+    check_buckets(&buckets, &finder, &mut report)?;
     Ok(report)
 }
 
-/// What of which buckets a check reads: some whole, of others some cells.
-#[derive(Default)]
-struct Scope {
-    whole: BTreeSet<String>,
-    cells: BTreeMap<String, BTreeSet<CellId>>,
-}
-
-/// Walks `dir`: every regular file searched for known plaintext; each cell's directory checked
-/// (`local_cell::on_disk`), its cell in the bucket it names put in `scope`; each
-/// file bucket, a directory holding the local bucket's locks, put in `scope` whole.
-fn walk(dir: &Path, finder: &Finder, report: &mut Report, scope: &mut Scope) -> anyhow::Result<()> {
+/// Walks `dir`: every regular file searched for known plaintext; each cell directory, which has one
+/// for each kind of a cell's files, checked ([`cell_dir`]); each file bucket, a directory
+/// holding the local bucket's locks, put in `buckets`.
+fn walk(
+    dir: &Path,
+    finder: &Finder,
+    report: &mut Report,
+    buckets: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -148,79 +136,115 @@ fn walk(dir: &Path, finder: &Finder, report: &mut Report, scope: &mut Scope) -> 
             Err(err) => return Err(err).with_context(|| dir.display().to_string()),
         };
         let mut bucket = false;
+        let mut within = BTreeSet::new();
         for entry in entries {
             let entry = entry.with_context(|| dir.display().to_string())?;
             let path = entry.path();
             let kind = entry.file_type().with_context(|| path.display().to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
             if kind.is_dir() {
+                within.insert(name);
                 dirs.push(path);
             } else if kind.is_file() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
                 bucket |= name.starts_with(bucket_cell::local::LOCK);
-                if name == "store" {
-                    cell_dir(&dir, report, scope)?;
-                }
                 search_file(&path, finder, report)?;
             }
         }
+        if local_cell::KINDS.iter().all(|&kind| within.contains(kind)) {
+            cell_dir(&dir, report)?;
+        }
         if bucket {
-            scope.whole.insert(format!("file://{}/", dir.display()));
+            buckets.insert(format!("file://{}/", dir.display()));
         }
     }
     Ok(())
 }
 
-/// Checks the cell directory `dir`, if it holds a cell (its description, `store`, says so).
-fn cell_dir(dir: &Path, report: &mut Report, scope: &mut Scope) -> anyhow::Result<()> {
-    let host = local_cell::HostDir::new(dir).with_context(|| dir.display().to_string())?;
-    let Some(on_disk) = local_cell::on_disk(&host).with_context(|| dir.display().to_string())?
-    else {
-        return Ok(());
-    };
+/// Checks the cell directory `dir`: each file framed whole says in its trailer that it is encrypted.
+/// Raw files say nothing of it, and are searched for known plaintext alone.
+fn cell_dir(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
     report.cell_dirs += 1;
-    for file in on_disk.clear {
-        report.clear.push(format!("{}/{}: {}, in the clear", dir.display(), file.path, file.what));
-    }
-    match on_disk.bucket {
-        Some(url) if url.starts_with("memory:") => _ = report.unread.insert(url),
-        Some(url) => _ = scope.cells.entry(url).or_default().insert(on_disk.cell),
-        None => {}
+    for kind in local_cell::KINDS {
+        for cell in names(&dir.join(kind))? {
+            for file in names(&dir.join(kind).join(&cell))? {
+                let path = format!("{kind}/{cell}/{file}");
+                if !local_cell::is_framed(&path) {
+                    continue;
+                }
+                let path = dir.join(path);
+                let Some(trailer) = trailer(&path).with_context(|| path.display().to_string())?
+                else {
+                    continue;
+                };
+                let frame = Frame::of_trailer(&trailer);
+                check_frame(&trailer, frame, || path.display().to_string(), report);
+            }
+        }
     }
     Ok(())
 }
 
-/// Checks the buckets and cells `scope` names.
-fn buckets_of(scope: &Scope, finder: &Finder, report: &mut Report) -> anyhow::Result<()> {
+/// The names in the directory `dir`, none if it is gone, as what a cell being served has may be.
+fn names(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| dir.display().to_string()),
+    };
+    let named = entries.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()));
+    named.collect::<std::io::Result<_>>().with_context(|| dir.display().to_string())
+}
+
+/// The last bytes of the framed file at `path`, as many as a trailer has or all there are, or none if
+/// it is gone.
+fn trailer(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(extent_frame::TRAILER)))?;
+    let mut trailer = Vec::new();
+    file.read_to_end(&mut trailer)?;
+    Ok(Some(trailer))
+}
+
+/// Checks the framed file or object at `at`, which ends in `bytes`: `frame` is what they parse as.
+fn check_frame(
+    bytes: &[u8],
+    frame: Result<Frame, Corrupt>,
+    at: impl Fn() -> String,
+    report: &mut Report,
+) {
+    if extent_frame::in_the_clear(bytes) {
+        report.clear.push(format!("{}: framed in the clear", at()));
+    } else if let Err(err) = frame {
+        report.clear.push(format!("{}: not a frame: {err}", at()));
+    }
+}
+
+/// Checks the buckets at `urls`.
+fn check_buckets(
+    urls: &BTreeSet<String>,
+    finder: &Finder,
+    report: &mut Report,
+) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("a runtime for the buckets")?;
-    for url in &scope.whole {
-        runtime.block_on(bucket(url, "", finder, report))?;
-    }
-    for (url, cells) in &scope.cells {
-        if scope.whole.contains(url) {
-            continue;
-        }
-        for cell in cells {
-            runtime.block_on(bucket(url, &cell.prefix(), finder, report))?;
-        }
+    for url in urls {
+        runtime.block_on(bucket(url, finder, report))?;
     }
     Ok(())
 }
 
-/// Checks the objects of the bucket at `url` under `prefix`.
-async fn bucket(
-    url: &str,
-    prefix: &str,
-    finder: &Finder,
-    report: &mut Report,
-) -> anyhow::Result<()> {
+/// Checks the objects of the bucket at `url`.
+async fn bucket(url: &str, finder: &Finder, report: &mut Report) -> anyhow::Result<()> {
     let object_bucket =
         bucket_cell::object_bucket::ObjectBucket::from_url(url).map_err(anyhow::Error::msg)?;
-    let listed =
-        object_bucket.list(prefix).await.with_context(|| format!("listing {url}{prefix}"))?;
+    let listed = object_bucket.list("").await.with_context(|| format!("listing {url}"))?;
     let written: BTreeSet<_> = listed
         .iter()
         .filter_map(|meta| match layout::kind(&meta.key) {
@@ -267,11 +291,7 @@ async fn bucket(
         report.objects += 1;
         report.bytes += object.bytes.len() as u64;
         if framed {
-            if extent_frame::in_the_clear(&object.bytes) {
-                report.clear.push(format!("{}: framed in the clear", at()));
-            } else if let Err(err) = extent_frame::Frame::of(&object.bytes) {
-                report.clear.push(format!("{}: not a frame: {err}", at()));
-            }
+            check_frame(&object.bytes, Frame::of(&object.bytes), at, report);
         }
         if let Some(offset) = finder.find(&object.bytes) {
             report.clear.push(format!("{}: holds known plaintext at {offset}", at()));
@@ -368,6 +388,7 @@ fn word(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bucket_cell::layout::CellId;
 
     /// Runs of the canary are found at any offset, in any bytes, once long enough; other bytes,
     /// and runs too short, are not.
@@ -408,6 +429,47 @@ mod tests {
         let held = dir.path().join("sub/held");
         // Found at the first place in it, the second chunk's first byte.
         assert_eq!(report.clear, [format!("{}: holds known plaintext at {CHUNK}", held.display())]);
+        assert!(report.verdict().is_err());
+    }
+
+    /// Of a cell directory, the files framed whole are checked by their trailers: not those still
+    /// being framed, nor raw ones.
+    #[test]
+    fn a_cells_framed_files_are_checked() {
+        let dir = tempfile::Builder::new().prefix("encrypted-cell").tempdir().unwrap();
+        let secret = extent_keys::Secret::from_bytes(&[5; extent_keys::KEY_LEN]);
+        let key = extent_keys::KeyId { cell: 1, generation: 1 };
+        let whole = extent_frame::Packer::new((&secret, key)).finish(b"footer");
+        let mut clear = whole.clone();
+        let kind = clear.len() - extent_frame::TRAILER as usize + 28;
+        clear[kind] = 0;
+        assert!(extent_frame::in_the_clear(&clear));
+        // As `base32_id::Padded` names the files of numbers below 10.
+        let name = |number: u64| format!("{number:013}");
+        let cell = dir.path().join("cell");
+        for kind in local_cell::KINDS {
+            let of = cell.join(kind).join(name(1));
+            std::fs::create_dir_all(&of).unwrap();
+            std::fs::write(of.join(name(1)), &whole).unwrap();
+            std::fs::write(of.join(name(2)), &clear).unwrap();
+            std::fs::write(of.join(name(3)), b"no frame").unwrap();
+            std::fs::write(of.join(format!("framing-{}", name(4))), b"no frame yet").unwrap();
+        }
+        let report = case(dir.path()).unwrap();
+        assert_eq!(report.cell_dirs, 1);
+        let mut found = report.clear.clone();
+        found.sort();
+        let at = |kind: &str, number| cell.join(kind).join(name(1)).join(name(number));
+        let (in_the_clear, no_frame) = ("framed in the clear", "not a frame");
+        let meant = ["extents", "segments"].into_iter().flat_map(|kind| {
+            [(2, in_the_clear), (3, no_frame)]
+                .map(|(number, why)| format!("{}: {why}", at(kind, number).display()))
+        });
+        let meant: Vec<String> = meant.collect();
+        assert_eq!(found.len(), meant.len(), "{found:?}");
+        for (found, meant) in found.iter().zip(&meant) {
+            assert!(found.starts_with(meant), "{found}, not {meant}");
+        }
         assert!(report.verdict().is_err());
     }
 

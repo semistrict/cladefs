@@ -479,8 +479,7 @@ async fn govern_disks(
         let effective_size = disk.effective_capacity(sample.size);
         let cap_headroom = crate::governor::disk_headroom(effective_size, headroom_spec);
         let headroom = fs_headroom.min(cap_headroom);
-        let wal_used = disk.wal.get();
-        let spare = allowance.saturating_sub(disk.cells.charged()).saturating_sub(wal_used);
+        let spare = allowance.saturating_sub(disk.taken());
         // Derived first: each part cache shard on this disk keeps what the cells leave (capped by
         // any per-disk `cache_cap`), down a band below it once it must give back, so that it
         // doesn't evict at every look.
@@ -534,7 +533,7 @@ pub(super) fn host_disks_on(
 ) -> Vec<(&'static str, &'static str, Vec<(String, u64)>)> {
     type Gauge =
         (&'static str, &'static str, fn(&HostDisk, Option<&host_disk::Sample>) -> Option<u64>);
-    let gauges: [Gauge; 17] = [
+    let gauges: [Gauge; 18] = [
         ("cladefsd_host_disk_size_bytes", "A disk's filesystem's size.", |_, sample| {
             sample.map(|s| s.size)
         }),
@@ -584,15 +583,14 @@ pub(super) fn host_disks_on(
             Some(disk.wal.get())
         }),
         (
+            "cladefsd_host_disk_earlier_bytes",
+            "What earlier daemons left on a disk, still to be deleted.",
+            |disk, _| Some(disk.earlier.get()),
+        ),
+        (
             "cladefsd_host_disk_spare_bytes",
-            "What the cells and WAL on a disk leave of its allowance.",
-            |disk, _| {
-                Some(
-                    disk.allowance()
-                        .saturating_sub(disk.cells.charged())
-                        .saturating_sub(disk.wal.get()),
-                )
-            },
+            "What the cells, WAL and earlier daemons' files on a disk leave of its allowance.",
+            |disk, _| Some(disk.allowance().saturating_sub(disk.taken())),
         ),
         (
             "cladefsd_host_disk_other_bytes",
@@ -707,7 +705,7 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, (allowance, headroom): (u64, u64
         }
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
-    let others = disk.cells.charged().saturating_sub(allotted).saturating_add(disk.wal.get());
+    let others = disk.taken().saturating_sub(allotted);
     let weighted: Vec<_> =
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {

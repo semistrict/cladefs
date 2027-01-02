@@ -33,12 +33,13 @@ pub mod testing;
 
 #[cfg(not(madsim))]
 pub use disk::import_disk;
-pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_keeping_on};
+pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_live};
 
 use crate::storage::Storage;
 use anyhow::{Context as _, bail, ensure};
 use cladefs_core::error::{Errno, Error};
 use cladefs_core::host_cell::CellOf;
+use cladefs_core::open_cell::LiveCell;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -82,7 +83,35 @@ pub async fn import_memory(
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
     let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
-    import_memory_keeping_on(host, path.as_ref(), file, of, make_version, false, keeping).await
+    let path = path.as_ref();
+    let live = import_memory_live(host, path, file, of, false, keeping).await?;
+    made_and_closed(host, path, live, make_version).await
+}
+
+/// Closes `live`, just imported at `path` on `host`, for a process that has it for the import alone,
+/// with an initial version if `make_version`: its ID and the version's. Deleted if that fails.
+#[cfg(not(madsim))]
+async fn made_and_closed(
+    host: &std::sync::Arc<cladefs_core::Host>,
+    path: &Path,
+    live: std::sync::Arc<LiveCell>,
+    make_version: bool,
+) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
+    let version = match make_version {
+        true => live.make_version(None).await.map(Some),
+        false => Ok(None),
+    };
+    let closed = live.close().await.map_err(Error::new);
+    match version.and_then(|version| closed.map(|()| version)) {
+        Ok(version) => Ok((live.cell(), version)),
+        Err(err) => {
+            drop(live);
+            if let Err(err) = Storage::delete_on(host, path).await {
+                log::error!("cladefs: deleting the cell imported at {}: {err:#}", path.display());
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Opens `path` as a regular file without blocking on FIFOs (boards 15614, 15621): passes
@@ -471,20 +500,16 @@ pub(crate) fn write_file_direct(path: &Path, bytes: &[u8]) -> anyhow::Result<()>
 }
 
 /// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, the new cell `of`
-/// says, kept as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
-/// ephemeral memory cell with zero bucket uploads (`make_version` must be false).
-pub async fn import_memory_keeping_on(
+/// says, kept as `keeping` says (board 11222), and returns it whole, in memory; when `ephemeral`, a
+/// standalone host-local ephemeral memory cell, with zero bucket uploads.
+pub async fn import_memory_live(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
     file: &Path,
     of: CellOf,
-    make_version: bool,
     ephemeral: bool,
     keeping: local_cell::upload::Options,
-) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
-    if ephemeral && make_version {
-        return Err(Error::new(Errno::EINVAL).context("an ephemeral memory cell has no versions"));
-    }
+) -> Result<std::sync::Arc<LiveCell>, Error> {
     let page = cladefs_core::OpenCell::BLOCK_SIZE as u64;
     let source_path = file.to_owned();
     let (source, size) = host_fs::blocking_async(move || -> Result<_, Error> {
@@ -500,13 +525,8 @@ pub async fn import_memory_keeping_on(
         Ok((opened, size))
     })
     .await?;
-    if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
-        Storage::delete_on(host, path).await?;
-    } else if host_fs::aio::exists(path).await.map_err(Error::new)? {
-        return Err(Error::new(Errno::EEXIST));
-    }
     let capacity = memory_capacity(size);
-    let storage = if ephemeral {
+    let (storage, making) = if ephemeral {
         Storage::create_unmade_ephemeral_kind_keeping_on(
             host,
             path,
@@ -525,7 +545,7 @@ pub async fn import_memory_keeping_on(
         )
         .await?
     };
-    let unfinished = Unfinished::of(host, path, of);
+    let unfinished = Unfinished::of(host, making);
     let (device, kind) = storage.into_parts();
     let open_cell = match kind {
         crate::storage::Kind::Image { cell, .. } => {
@@ -558,92 +578,87 @@ pub async fn import_memory_keeping_on(
         }
         blocks.flush_async().await.map_err(Error::new)
     };
-    if let Err(err) = writing.await {
-        cladefs_core::open_cell::release(open_cell).await;
-        unfinished.delete().await;
-        return Err(err);
-    }
-    let cell = open_cell.cell();
-    let version = if make_version {
-        match open_cell.make_version(None).await {
-            Ok(version) => Some(version),
-            Err(err) => {
-                cladefs_core::open_cell::release(open_cell).await;
-                unfinished.delete().await;
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-    if let Err(errno) = cladefs_core::open_cell::release_checked(open_cell).await {
-        unfinished.delete().await;
-        return Err(Error::new(errno));
-    }
-    fail::fail_point!("cladefsd::publishing_import");
-    if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
-        unfinished.delete().await;
-        return Err(err);
-    }
-    unfinished.finish();
-    Ok((cell, version))
+    let written = writing.await;
+    unfinished.finished(open_cell, written).await
 }
 
-/// A cell being made, at the path it holds, which is deleted unless it is
-/// [`finish`](Self::finish)ed: as filling it fails ([`delete`](Self::delete)), or panics, or the
-/// future making it is dropped, as this drops. The future filling it, which owns its storage, is
-/// made after this, so it is dropped first, closing the storage, which [`Storage::delete_on`] needs
-/// closed. One whose ID its caller minted is the caller's to delete, which alone knows a head another
-/// host took since from the making's.
+/// A cell being made, which is given up unless it is [`finished`](Self::finished): as filling it
+/// fails ([`give_up`](Self::give_up)), or panics, or the future making it is dropped, as this drops.
+/// The future filling it, which owns its storage, is made after this, so it is dropped first, closing
+/// the storage, whose directory goes once it is closed.
 struct Unfinished {
     host: std::sync::Arc<cladefs_core::Host>,
-    path: Option<PathBuf>,
+    making: Option<local_cell::MakingDir>,
 }
 
 impl Unfinished {
-    /// The cell `of` says, being made at `path` on `host`.
-    fn of(
-        host: &std::sync::Arc<cladefs_core::Host>,
-        path: &Path,
-        of: cladefs_core::CellOf,
-    ) -> Self {
-        let deletes = !matches!(of, cladefs_core::CellOf::Minted(_));
-        Self { host: host.clone(), path: deletes.then(|| path.to_owned()) }
+    /// The cell being made on `host` in the directory that `making` makes.
+    fn of(host: &std::sync::Arc<cladefs_core::Host>, making: local_cell::MakingDir) -> Self {
+        Self { host: host.clone(), making: Some(making) }
     }
 
-    /// Keeps the cell, made whole.
-    fn finish(mut self) {
-        self.path = None;
+    /// The cell, which its making has as `open_cell`, once its filling ended as `filled` says: whole,
+    /// and in memory still; or closed, and gone.
+    async fn finished(
+        mut self,
+        open_cell: std::sync::Arc<cladefs_core::OpenCell>,
+        filled: Result<(), Error>,
+    ) -> Result<std::sync::Arc<LiveCell>, Error> {
+        let live = open_cell.live().clone();
+        cladefs_core::open_cell::release(open_cell).await;
+        let whole = async {
+            filled?;
+            live.committed().map_err(Error::new)?;
+            fail::fail_point!("cladefsd::publishing_import");
+            Ok(())
+        };
+        match whole.await {
+            Ok(()) => {
+                if let Some(making) = self.making.take() {
+                    making.made();
+                }
+                Ok(live)
+            }
+            Err(err) => {
+                // Logged by the close itself; why it isn't made is said.
+                let _ = live.close().await;
+                drop(live);
+                self.give_up().await;
+                Err(err)
+            }
+        }
     }
 
-    /// Deletes the cell, half made.
-    async fn delete(mut self) {
+    /// Gives up the cell, half made.
+    async fn give_up(mut self) {
         fail::fail_point!("cladefs_fs::import_failed");
-        if let Some(path) = self.path.take() {
-            delete_half_made(self.host.clone(), path).await;
+        if let Some(making) = self.making.take() {
+            given_up(self.host.clone(), making).await;
         }
     }
 }
 
-/// Deletes the cell half made at `path` ([`Unfinished`]).
-async fn delete_half_made(host: std::sync::Arc<cladefs_core::Host>, path: PathBuf) {
-    if let Err(err) = Storage::delete_on(&host, &path).await {
-        log::error!("cladefs: deleting the cell half made at {}: {err:#}", path.display());
-    }
+/// Gives up the cell that `making` makes on `host`: no one finds it, and its head and its directory
+/// go ([`Unfinished`]).
+fn given_up(
+    host: std::sync::Arc<cladefs_core::Host>,
+    making: local_cell::MakingDir,
+) -> impl Future<Output = ()> + Send + 'static {
+    let path = making.path().to_owned();
+    drop(making);
+    async move { cladefs_core::host_cell::clear_given_up_on(&host, &path).await }
 }
 
 impl Drop for Unfinished {
-    /// cladefs: given up on, or panicking: deleted by a task of the runtime the making ran on, its
-    /// own; or, on a thread no runtime runs, waiting here, an outermost entry's (board 5614). A
-    /// task its host dies before leaves the cell unmade, which its next making deletes
-    /// (TASK-196).
+    /// cladefs: given up on, or panicking: cleared by a task of the runtime the making ran on, its
+    /// own; or, on a thread no runtime runs, waiting here, an outermost entry's (board 5614).
     fn drop(&mut self) {
-        let Some(path) = self.path.take() else { return };
-        let deleting = delete_half_made(self.host.clone(), path);
+        let Some(making) = self.making.take() else { return };
+        let clearing = given_up(self.host.clone(), making);
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn(deleting)),
+            Ok(runtime) => drop(runtime.spawn(clearing)),
             // No runtime: the thread is the dropper's to block.
-            Err(_) => local_cell::upload::wait_on_host(self.host.local(), deleting),
+            Err(_) => local_cell::upload::wait_on_host(self.host.local(), clearing),
         }
     }
 }

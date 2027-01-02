@@ -266,9 +266,8 @@ async fn only_a_new_fork_is_placed_before_its_daemons_token() {
 /// created, in its final form, in the background, which its uploads wait for. Its host killed at
 /// any moment, before its head lands, as it uploads or after, the collector passing over the
 /// bucket meanwhile: the bucket holds nothing of the cell, or its head with whatever else, never
-/// its segments without it; and a cell whose head landed another host takes, its recovery finding
-/// nothing lost. A cell whose host was killed before its head landed is made by that host's next
-/// boot, its making kept on its disk (board 18522), then taken as any.
+/// its segments without it; and a cell whose head landed any host takes, its recovery finding
+/// nothing lost. One whose host was killed before its head landed went with that host's daemon.
 #[madsim::test]
 async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
     use madsim::rand::Rng as _;
@@ -345,43 +344,11 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
                 headless.is_empty(),
                 "round {round}: cell {cell}'s objects {headless:?} are in the bucket, its head not"
             );
-            // Board 18522: told made before its head landed, its making kept on its host's disk,
-            // which that host's next boot resumes: its head lands, no bucket's fault lasting. No seed
-            // reaches this yet, its BUGGIFY hold never outlasting the kill's wait (board 18842).
-            let until = madsim::time::Instant::now() + Duration::from_secs(60);
-            while bucket_cell::head::get(&*bucket, id).await.unwrap().is_none() {
-                assert!(
-                    madsim::time::Instant::now() < until,
-                    "round {round}: cell {cell}, told made, never made by its host's next boot"
-                );
-                madsim::time::sleep(Duration::from_millis(100)).await;
-            }
+            continue;
         }
-        // Board 19026: its VM opens it again on its host, restarted. The daemon's own upload of
-        // the commits its last run left (its making resumed, or its head made after its last
-        // opening closed) is parked, which the opening adopts or displaces: never `EBUSY`, for
-        // however long that upload takes. Few seeds here leave that upload under way as the VM
-        // opens: the reopen workload's seed 27 does (madsim-seeds), and board 19056 makes one that
-        // reaches it every time.
-        let host = handle.get_node(nodes[0].id()).unwrap();
-        let reopened = host.spawn(async move {
-            let guest = guest().await;
-            let until = madsim::time::Instant::now() + Duration::from_secs(60);
-            loop {
-                match guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
-                    Ok(_) => return Ok(()),
-                    Err(cladefs::Errno::EBUSY) => return Err("EBUSY".to_owned()),
-                    Err(errno) if madsim::time::Instant::now() >= until => {
-                        return Err(format!("{errno:?} for 60 s"));
-                    }
-                    Err(_) => madsim::time::sleep(Duration::from_millis(100)).await,
-                }
-            }
-        });
-        if let Err(why) = reopened.await.unwrap() {
-            panic!("round {round}: cell {cell}, opened again on its host restarted: {why}");
-        }
-        let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
+        // By the host it was on, started again, or another.
+        let taker = madsim::rand::thread_rng().gen_range(1..=2);
+        let taken = manager.spawn(try_take(taker, cell, round + 2)).await.unwrap();
         if let Err(lost) = taken {
             panic!("round {round}: cell {cell}, its head made: {lost}");
         }
@@ -1264,23 +1231,14 @@ fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
     run_seed_profile_nvme(sim::SeedProfile::Ephemeral);
 }
 
-/// Positive case ported from `local_cell::sim`: with `Rules::ALL`, a restarted host holding a
-/// diverged local upload WAL refuses to open the cell until an operator drops the log, and then has
-/// it whole, with the newer commits.
-#[test]
-fn logs_put_after_takeovers() {
-    run_seed_profile(sim::SeedProfile::WalFollows);
-}
-
 /// The random runs of ephemeral cells do hand cells over, disturb it, and check them at their end:
 /// for months hardly one did, and all passed whatever became of a moved cell (board 19680).
 #[test]
 fn a_random_ephemeral_run_needs_a_hand_over() {
     use sim::SeedProfile::{Ephemeral, EphemeralAborts, EphemeralDisk};
-    const SEEDS: u64 = 40;
-    for profile in [Ephemeral, EphemeralDisk, EphemeralAborts] {
+    for (profile, seeds) in [(Ephemeral, 40), (EphemeralDisk, 120), (EphemeralAborts, 40)] {
         let mut runs = std::collections::BTreeMap::<String, u64>::new();
-        for seed in 1..=SEEDS {
+        for seed in 1..=seeds {
             let mut trace = fuzz_engine::StateTrace::default();
             let report = sim::run_schedule(&profile.generate(seed), &mut trace);
             for (milestone, _) in report.milestone_counts {
@@ -1288,19 +1246,20 @@ fn a_random_ephemeral_run_needs_a_hand_over() {
             }
         }
         // Well below what they reach, for a change of the schedules not to trip it: of 200 runs of
-        // EphemeralDisk, whose disks fail, 41 in 100 hand a cell over.
+        // EphemeralDisk, whose disks fail, 38 in 100 hand a cell over, and 6 in 100 have one moved
+        // with no answer, for which that profile runs more seeds than the others.
         for (milestone, at_least) in [
-            ("ephemeral_handed_over", SEEDS / 4),
-            ("hand_over_disturbed", SEEDS / 3),
-            ("final_ephemeral_cell_verified", SEEDS / 3),
+            ("ephemeral_handed_over", seeds / 4),
+            ("hand_over_disturbed", seeds / 3),
+            ("final_ephemeral_cell_verified", seeds / 3),
             ("handover_taken_back", 1),
             ("handover_moved_unanswered", 1),
-            ("closed_with_its_disk_out", SEEDS / 10),
+            ("closed_with_its_disk_out", seeds / 10),
         ] {
             let reached = runs.get(milestone).copied().unwrap_or(0);
             assert!(
                 reached >= at_least,
-                "{reached} of {SEEDS} runs of {profile:?} reached {milestone}, not {at_least}: \
+                "{reached} of {seeds} runs of {profile:?} reached {milestone}, not {at_least}: \
                  {runs:?}"
             );
         }
@@ -1322,20 +1281,6 @@ fn a_copy_held_up_on_its_target_is_no_cell() {
     assert!(runs.is_some(), "{met} of {MOST} runs had a copy held up on its target");
 }
 
-/// Negative rule search ported from `local_cell::sim`: disabling `wal_follows` allows a stale local
-/// upload WAL on a restarted host to rebase past a diverged bucket head, losing or corrupting the
-/// newer writer's acknowledged state.
-#[test]
-fn logs_need_to_follow_needs_wal_follows() {
-    sim::rules::assert_rule_needed(
-        "wal_follows",
-        sim::SeedProfile::WalFollows,
-        bucket_cell::Rules { wal_follows: false, ..bucket_cell::Rules::ALL },
-        1,
-        20,
-    );
-}
-
 #[test]
 #[ignore = "measures the search of a rule named in its environment (board 14493)"]
 fn search_named_rule() {
@@ -1349,7 +1294,6 @@ fn search_named_rule() {
         "swarm" => sim::SeedProfile::Swarm,
         "plain" => sim::SeedProfile::Plain,
         "peer_wal" => sim::SeedProfile::PeerWal,
-        "wal_follows" => sim::SeedProfile::WalFollows,
         "collected" => sim::SeedProfile::Collected,
         "bases" => sim::SeedProfile::Bases,
         "gcs" => sim::SeedProfile::GcsSpaced,
@@ -1370,10 +1314,16 @@ fn search_named_rule() {
     sim::rules::assert_rule_needed(&rule_name, profile, rules, 1, seeds);
 }
 
+/// Where the daemon up on `node` keeps its cells on the disk at `root`.
+fn cells_at(node: madsim::task::NodeId, root: &Path) -> PathBuf {
+    let boot_id = daemon_on(node).expect("the daemon is up").boot_id();
+    root.join(format!("boot-{}", base32_id::Short(boot_id))).join("cells")
+}
+
 /// The directories of tenant 0's cells on the disk at `root`, on the host `node`, each with whose it
 /// is: of a cell, the one it is in, and what hand-overs left.
 async fn cell_dirs(node: &madsim::runtime::NodeHandle, root: &Path) -> Vec<(u64, PathBuf)> {
-    let tenant = root.join("cells").join(base32_id::Padded(0).to_string());
+    let tenant = cells_at(node.id(), root).join(base32_id::Padded(0).to_string());
     node.spawn(async move {
         host_fs::may_block(|| {
             let mut found = Vec::new();
@@ -1391,226 +1341,47 @@ async fn cell_dirs(node: &madsim::runtime::NodeHandle, root: &Path) -> Vec<(u64,
     .unwrap()
 }
 
-/// What hand-overs a crash cut short left on a host's disk is told apart by the cells' heads alone
-/// as it boots: a directory staged for a move that landed is the cell, one whose offer ended goes,
-/// as does one of a cell with no head, or with none described; what is no cell's stays.
+/// A making of an ephemeral cell that is refused its directory, one there already, leaves that as it
+/// was, and the bucket no live head of the cell (board 19197).
 #[madsim::test]
-async fn a_booting_daemon_sweeps_what_hand_overs_left() {
-    use cladefs_core::cell_dir::{HandOver, STAGED};
-    use cladefs_core::copies;
-    use host_fs::aio;
-    let (bucket, faults) = world();
-    faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
-    let node = nodes[0].id();
-    let manager = manager();
-    // Use a persistent cell (which survives host crash-restart) and sync once so `swaps >= 1`,
-    // plus an ephemeral cell whose dead-boot directory must be swept on restart.
-    let child = manager
-        .spawn(async move {
-            let mut one = connect(1).await;
-            let made = one
-                .create_cell(CreateCellRequest {
-                    capacity: 64 << 20,
-                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
-                    ..CreateCellRequest::default()
-                })
-                .await
-                .unwrap()
-                .into_inner();
-            one.sync_cell(SyncCellRequest { tenant: made.tenant, cell: made.cell }).await.unwrap();
-            made.cell
-        })
-        .await
-        .unwrap();
-    let child_id = cladefs::CellId { tenant: 0, id: child };
-    let swaps = bucket_cell::head::get(&*bucket, child_id).await.unwrap().unwrap().swaps;
-    assert!(swaps >= 1, "expected synced persistent head swaps >= 1, got {swaps}");
-    let tenant = roots[0].join("cells").join(base32_id::Padded(0).to_string());
-    let nobodys = cladefs::CellId { tenant: 0, id: child ^ 0x5555 };
-    let [ended, unread, orphan, bare] = [child_id, child_id, nobodys, child_id]
-        .map(|cell| copies::path(&tenant, cell, copies::draw()));
-    let unrelated = tenant.join("unrelated-dir");
-    let gone = [ended.clone(), unread.clone(), orphan.clone(), bare.clone()];
-    let kept = unrelated.clone();
-    let the_cell = nodes[0]
-        .spawn(async move {
-            guest().await.close();
-            let daemon = current_daemon().unwrap();
-            let local = Arc::clone(daemon.host().local());
-            let the_cell = host_fs::may_block(|| daemon.cell_path(child_id)).unwrap();
-            let staged = |swaps| HandOver { plan: [1; 32], swaps, target: 0, digest: [2; 32] };
-            let store = the_cell.join(local_cell::DESCRIPTION);
-            let store = host_fs::may_block(|| host_fs::read(store)).unwrap();
-            let earlier = swaps.checked_sub(1);
-            for (path, said) in [(&ended, earlier), (&unread, None), (&orphan, Some(swaps))] {
-                aio::create_dir_all_durably(path).await.unwrap();
-                let mut file = aio::File::create(path.join(local_cell::DESCRIPTION)).await.unwrap();
-                file.write_all(&store).await.unwrap();
-                file.sync_all().await.unwrap();
-                host_fs::may_block(|| staged(said).write_on(&local, path, STAGED)).unwrap();
-                aio::sync_dir(path).await.unwrap();
-            }
-            // Its move landed, its target dying before it could say so there.
-            host_fs::may_block(|| staged(earlier).write_on(&local, &the_cell, STAGED)).unwrap();
-            aio::create_dir_all_durably(&bare).await.unwrap();
-            aio::create_dir_all_durably(unrelated.join("parts")).await.unwrap();
-            the_cell
-        })
-        .await
-        .unwrap();
-    restart_host(node).await;
-    madsim::runtime::Handle::current()
-        .get_node(node)
-        .unwrap()
-        .spawn(async move {
-            let g = guest().await;
-            assert!(aio::exists(kept.join("parts")).await.unwrap());
-            for path in gone {
-                assert!(!aio::exists(&path).await.unwrap(), "left {}", path.display());
-            }
-            assert!(!aio::exists(the_cell.join(STAGED)).await.unwrap(), "staged still");
-            g.open_cell(child_id).await.unwrap();
-            g.close();
-        })
-        .await
-        .unwrap();
-}
-
-/// Board 19197: failed or crash-interrupted storage-v11 ephemeral cell creation must retire its
-/// bucket `<child>head` rather than leaking a live `ephemeral_owner` head until host decommission.
-/// So must one whose description the crash tore, which its directory's path alone names (board
-/// 19787).
-#[madsim::test]
-async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
+async fn an_ephemeral_making_refused_its_directory_leaves_no_head() {
     use bucket_cell::Bucket as _;
 
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
-    let handle = madsim::runtime::Handle::current();
-    let host1 = handle.get_node(nodes[0].id()).unwrap();
     let root = roots[0].clone();
-
-    let (inc, unmade_cells, unmade_paths) = host1
-        .spawn({
-            let (root, seen) = (root.clone(), bucket.clone());
-            async move {
-                let daemon = loop {
-                    if let Some(d) = current_daemon().filter(|d| d.serving()) {
-                        break d;
-                    }
-                    madsim::time::sleep(Duration::from_millis(10)).await;
-                };
-                let inc = cladefs_core::ephemeral_host::incarnation_on(daemon.host());
-                let tenant_dir = root.join("cells").join("0000000000000");
-                host_fs::aio::create_dir_all(&tenant_dir).await.unwrap();
-                let keeping = local_cell::upload::Options::default();
-
-                // 1. Failing `create_cell_dir` (pre-existing path) must roll back `<child>head`
-                //    without removing the pre-existing directory.
-                let occupied = tenant_dir.join(".occupied-ephemeral-test");
-                host_fs::aio::create_dir_all(&occupied).await.unwrap();
-                let err = cladefs_core::host_cell::create_ephemeral_unmade_on(
-                    daemon.host(),
-                    &occupied,
-                    8 << 20,
-                    cladefs_core::CellOf::New(0),
-                    bucket_cell::cell::Kind::Disk,
-                    &keeping,
-                )
-                .await
-                .err()
-                .expect("create_ephemeral_unmade_on must fail on an existing directory");
-                assert!(
-                    err.to_string().contains("creating"),
-                    "unexpected error from occupied dir: {err:#}"
-                );
-                assert!(
-                    host_fs::aio::exists(&occupied).await.unwrap(),
-                    "pre-existing dir must stay intact"
-                );
-                host_fs::aio::remove_dir_all(&occupied).await.unwrap();
-
-                // 2. Ephemeral cells whose making a crash cuts short (UNMADE kept on disk), as in an
-                //    interrupted `fork_ephemeral_in`; the second's description, the crash tore.
-                let mut unmade = Vec::new();
-                for _ in 0..2 {
-                    let cell = cladefs_core::host_cell::new_cell(&*seen, 0).await.unwrap();
-                    let copy = cladefs_core::copies::draw();
-                    let path = cladefs_core::copies::path(&tenant_dir, cell, copy);
-                    let (local, _, _hold) = cladefs_core::host_cell::create_ephemeral_unmade_on(
-                        daemon.host(),
-                        &path,
-                        8 << 20,
-                        cladefs_core::CellOf::Minted(cell),
-                        bucket_cell::cell::Kind::Disk,
-                        &keeping,
-                    )
-                    .await
-                    .unwrap();
-                    assert!(local.close().await.is_ok());
-                    unmade.push((cell, path));
-                }
-                let store = unmade[1].1.join(local_cell::DESCRIPTION);
-                let torn = host_fs::aio::File::create(store).await.unwrap();
-                torn.sync_all().await.unwrap();
-                let (cells, paths): (Vec<_>, Vec<_>) = unmade.into_iter().unzip();
-                (inc, cells, paths)
+    let making = nodes[0].spawn(async move {
+        let daemon = loop {
+            if let Some(d) = current_daemon().filter(|d| d.serving()) {
+                break d;
             }
-        })
-        .await
-        .unwrap();
+            madsim::time::sleep(Duration::from_millis(10)).await;
+        };
+        let occupied = cells_at(madsim::plugin::node(), &root)
+            .join(base32_id::Padded(0).to_string())
+            .join(".occupied-ephemeral-test");
+        host_fs::aio::create_dir_all(&occupied).await.unwrap();
+        let keeping = local_cell::upload::Options::default();
+        let made = cladefs_core::host_cell::create_ephemeral_unmade_on(
+            daemon.host(),
+            &occupied,
+            8 << 20,
+            cladefs_core::CellOf::New(0),
+            bucket_cell::cell::Kind::Disk,
+            &keeping,
+        );
+        let err = made.await.err().expect("made in an existing directory");
+        assert!(err.to_string().contains("creating"), "refused for another reason: {err:#}");
+        assert!(host_fs::aio::exists(&occupied).await.unwrap(), "what was there is gone");
+    });
+    making.await.unwrap();
 
-    // Every head in the bucket other than the deliberately unmade cells' must already be
-    // deleted (in particular, the rolled-back head from step 1's `create_cell_dir` failure).
     for meta in bucket.list("tenants/").await.unwrap() {
         if let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key) {
             let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
-            if unmade_cells.contains(&cell) {
-                assert_eq!(head.ephemeral_owner, Some(inc));
-                assert!(!head.deleted());
-            } else {
-                assert!(
-                    head.deleted(),
-                    "failed ephemeral create leaked live head for {cell}: {head:?}"
-                );
-            }
+            assert!(head.deleted(), "a making that failed left the live head of {cell}: {head:?}");
         }
-    }
-
-    // Crash and reboot host 1: boot recovery must retire every unmade ephemeral head matching its
-    // local directory copy ID (even with a fresh per-boot ID) and remove every unmade directory.
-    kill_down(nodes[0].id()).await;
-    node_local::start(nodes[0].id());
-    handle
-        .get_node(nodes[0].id())
-        .unwrap()
-        .spawn(async move {
-            loop {
-                if current_daemon().is_some_and(|d| d.serving()) {
-                    break;
-                }
-                madsim::time::sleep(Duration::from_millis(10)).await;
-            }
-            for path in unmade_paths {
-                assert!(
-                    !host_fs::aio::exists(&path).await.unwrap(),
-                    "boot recovery must remove the unmade ephemeral {}",
-                    path.display()
-                );
-            }
-        })
-        .await
-        .unwrap();
-
-    for cell in unmade_cells {
-        let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
-        assert!(
-            head.deleted(),
-            "boot recovery must retire unmade ephemeral head for {cell}: {head:?}"
-        );
-        assert_eq!(head.ephemeral_owner, None);
     }
 }
 
@@ -1667,20 +1438,37 @@ async fn crashing_at_any_call<T>(
     answer.ok()?.map_err(|status| assert_eq!(refused(&status), None, "refused: {status}")).ok()
 }
 
+/// Waits for host 1 of `cluster`, up, to delete what the daemons before its own left.
+async fn earlier_deleted(cluster: &Cluster) {
+    let started = madsim::time::Instant::now();
+    loop {
+        let boots = sim::cluster::boots_on(cluster.host_node(1));
+        let current = cluster.state.incarnation(1);
+        if boots.iter().all(|&boot_id| Some(boot_id) == current) {
+            return;
+        }
+        let waited = started.elapsed();
+        assert!(waited < STARTED_WITHIN, "host 1, up as {current:x?}, keeps {boots:x?}");
+        madsim::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Board 19787, board 19828: a new ephemeral cell, a fork of a version or of no parent, whose making
-/// a crash cuts short at any of its disk calls, leaves nothing once its host is up again: a directory
-/// not whole goes, whatever of it the crash left, and with it the head that the bucket was given.
+/// a crash cuts short at any of its disk calls, leaves nothing: its directory goes with its daemon's,
+/// and the collector ends the head that the bucket was given once that daemon's boot ID is
+/// decommissioned.
 #[madsim::test]
-async fn forks_cut_short_leave_nothing() {
+async fn makings_cut_short_leave_nothing() {
     use bucket_cell::layout::CellId;
-    const FORKS: usize = 60;
+    use cladefs::cladefsd::control::proto::DecommissionHostRequest;
+    const MAKINGS: usize = 120;
 
     let cluster = hosts_to_crash().await;
     let manager = cluster.manager_handle();
-    let forking = manager.spawn(async move {
+    let making = manager.spawn(async move {
         let (cell, version) = versioned(&cluster).await;
         let mut told = std::collections::BTreeSet::from([CellId { tenant: 0, id: cell }]);
-        for round in 0..2 * FORKS {
+        for round in 0..MAKINGS {
             let mut control = connect(1).await;
             let making = async {
                 if round % 2 == 0 {
@@ -1694,33 +1482,86 @@ async fn forks_cut_short_leave_nothing() {
                 told.insert(CellId { tenant: 0, id });
             }
         }
-        let settled = sim::heal::cut_short_settled(&cluster, &told).await;
-        assert_eq!(settled.kept, 0, "an ephemeral cell's directory, for nobody, is kept");
-        assert!(settled.retired > 0, "no crash cut the making of a fork short");
-        half_removed_cleared(&cluster).await;
-        // Made whole, and its host dead before the call was answered: ephemeral cells are bound to
-        // their creating per-boot ID and do not reopen after a crash-restart, so any completed
-        // unanswered cell belongs to a prior boot ID (refused with EBUSY) rather than a torn dir.
-        let current_boot = cluster.state.incarnation(1).unwrap_or(0);
-        for unanswered in &sim::cluster::cells_on(cluster.host_node(1)) - &told {
-            let head = sim::heal::head_healed(&cluster, unanswered)
-                .await
-                .unwrap_or_else(|| panic!("host 1 keeps {unanswered} with no head"));
-            assert!(!head.deleted(), "host 1 keeps deleted {unanswered}: {head:?}");
-            let owner = head.ephemeral_owner.expect("unanswered cell must be ephemeral");
-            let opened = used_on(&cluster, 1, unanswered, |_| async {}).await;
-            if owner == current_boot {
-                assert_eq!(opened, Ok(()), "host 1 keeps {unanswered}, which is no whole cell");
-            } else {
-                assert_eq!(
-                    opened,
-                    Err(cladefs::Errno::EBUSY),
-                    "prior-boot ephemeral cell {unanswered} must not reopen on boot {current_boot:x}"
-                );
-            }
+        earlier_deleted(&cluster).await;
+        let left = sim::heal::untold_headed(&cluster, &told).await;
+        assert!(!left.is_empty(), "no crash cut a making short once its head was made");
+        for incarnation in cluster.state.past_incarnations(1) {
+            let request = DecommissionHostRequest { incarnation, none_ok: true };
+            let decommissioning =
+                || async move { connect(1).await.decommission_host(request).await };
+            calling(1, decommissioning).await.unwrap();
+        }
+        collect_pass(&cluster.bucket, 1).await;
+        let current = cluster.state.incarnation(1);
+        for cell in left {
+            // Ended, and collected since.
+            let Some(head) = sim::heal::head_healed(&cluster, cell).await else { continue };
+            // Of the daemon up, whose answer came too late.
+            let held = current.is_some() && head.ephemeral_owner == current;
+            assert!(head.deleted() || held, "{cell}'s head is left: {head:?}");
         }
     });
-    forking.await.unwrap();
+    making.await.unwrap();
+}
+
+/// A daemon starts with none of the cells that the one before had, and deletes what it left, a crash
+/// at any of its disk calls meanwhile or not. Each cell is as the bucket has it, with all that was
+/// told uploaded; an ephemeral one is no more.
+#[madsim::test]
+async fn daemons_start_with_no_cells_and_delete_what_others_left() {
+    use bucket_cell::layout::CellId;
+    const ROUNDS: u64 = 16;
+
+    let mut cluster = hosts_to_crash().await;
+    let manager = cluster.manager_handle();
+    let restarting = manager.spawn(async move {
+        let (cell, version) = versioned(&cluster).await;
+        let id = CellId { tenant: 0, id: cell };
+        let extent = move |sequence| cladefs::ExtentId { cell, sequence };
+        let mut cut_short = 0;
+        // Of each round: one block told uploaded, and one ordered after it.
+        for round in 1..=ROUNDS {
+            let writing = used_on(&cluster, 1, id, move |guest| async move {
+                for (sequence, level) in [
+                    (2 * round, cladefs::Commit::Uploaded),
+                    (2 * round + 1, cladefs::Commit::Ordered),
+                ] {
+                    guest.write(extent(sequence), 0, &block_of(round, sequence)).await.unwrap();
+                    guest.commit(level).await.unwrap();
+                }
+            });
+            writing.await.unwrap();
+            let forking = || async move {
+                let forking = Asking::ForkEphemeral.forking((cell, version)).unwrap();
+                connect(1).await.fork_cell(forking).await
+            };
+            let ephemeral = calling(1, forking).await.unwrap().into_inner().cell;
+
+            cluster.crash_host(1, false, true).await;
+            let deleting = async {
+                earlier_deleted(&cluster).await;
+                Ok::<_, tonic::Status>(())
+            };
+            if crashing_at_any_call(&cluster, 0.02, deleting).await.is_none() {
+                cut_short += 1;
+            }
+            earlier_deleted(&cluster).await;
+            let here = sim::cluster::cells_on(cluster.host_node(1));
+            assert!(here.is_empty(), "round {round}: a daemon just started has {here:?}");
+
+            let ephemeral = CellId { tenant: 0, id: ephemeral };
+            let opened = used_on(&cluster, 1, ephemeral, |_| async {}).await;
+            assert!(opened.is_err(), "round {round}: {ephemeral} outlived its daemon");
+            taking(&cluster, 1, id).await.unwrap();
+            let reading = used_on(&cluster, 1, id, move |guest| async move {
+                guest.read(extent(2 * round), 0, 4096).await
+            });
+            let block = reading.await.unwrap();
+            assert_eq!(block.ok(), Some(block_of(round, 2 * round)), "round {round}");
+        }
+        assert!(cut_short > 0, "no crash cut a deletion short");
+    });
+    restarting.await.unwrap();
 }
 
 /// How a new cell is asked for whose ID the daemon mints, which a caller hears by the answer alone.
@@ -2062,57 +1903,6 @@ async fn a_cell_taken_before_its_making_is_cleared_stays() {
     asking.await.unwrap();
 }
 
-/// Board 19989: a new ephemeral cell, or an unmade import, whose making failed, however far it got,
-/// and whose maker's daemon died before it could clear it, the bucket being out, goes at the
-/// daemon's next start, with its versions: nobody was told its ID, and nobody will ask for it again.
-#[madsim::test]
-async fn makings_refused_go_at_the_next_start() {
-    use bucket_cell::layout::CellId;
-    const LEFT: usize = 6;
-    const ROUNDS: usize = 600;
-    let mut cluster = hosts_to_crash().await;
-    let _cleared = ClearedWithoutBucket::of(&cluster);
-    let manager = cluster.manager_handle();
-    let asking = manager.spawn(async move {
-        let of = versioned(&cluster).await;
-        let mut told = std::collections::BTreeSet::from([CellId { tenant: 0, id: of.0 }]);
-        // How many were left, by how each was asked for.
-        let mut left = std::collections::BTreeMap::new();
-        let mut rounds = 0..ROUNDS;
-        while left.values().sum::<usize>() < LEFT || !left.contains_key(&Asking::ImportVersioned) {
-            let round = rounds.next().expect("too few cells were left to clear");
-            let asking = [
-                Asking::CreateEphemeral,
-                Asking::ForkEphemeral,
-                Asking::ImportEphemeral,
-                Asking::ImportVersioned,
-            ];
-            let asking = asking[round % asking.len()];
-            // The versioned one's only once it is whole, its version uploaded.
-            let failing = || {
-                if asking != Asking::ImportVersioned {
-                    host_fs::faults::set(host_fs::faults::Odds { fail: 0.05, reads: 0.02 });
-                }
-            };
-            let made = made_or_uncleared(asking.ask(&cluster, of, failing)).await;
-            if let Some(id) = made {
-                cluster.heal_faults();
-                told.insert(CellId { tenant: 0, id });
-                continue;
-            }
-            let host = cluster.host_node(1);
-            if !sim::cluster::cells_on(host).is_subset(&told) {
-                *left.entry(asking).or_insert(0) += 1;
-                cluster.crash_host(1, false, true).await;
-            }
-            cluster.heal_faults();
-            drop(connect(1).await);
-            sim::heal::untold_cleared(&cluster, 1, &told).await;
-        }
-    });
-    asking.await.unwrap();
-}
-
 /// Board 19989: a call for a new cell that fails, however it asks, and whichever of its host's disk
 /// calls and the bucket's fail, those that clear up after it among them, leaves nothing once they
 /// work again, with no restart and nobody asking: no caller was told the cell's ID. Nobody takes
@@ -2191,263 +1981,6 @@ async fn makings_refused_leave_nothing() {
         }
     });
     asking.await.unwrap();
-}
-
-/// Waits for host 1 of `cluster`, started again, to finish every removal cut short.
-async fn half_removed_cleared(cluster: &Cluster) {
-    let started = madsim::time::Instant::now();
-    loop {
-        let left = sim::cluster::cells_half_removed(cluster.host_node(1));
-        if left.is_empty() {
-            return;
-        }
-        let waited = started.elapsed();
-        assert!(waited < STARTED_WITHIN, "host 1, started again, keeps {left:?}");
-        madsim::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-/// Board 19989: a cell's removal cut short by a crash at any of its disk calls is finished by its
-/// host's next start, or was never begun: nobody has to ask for it again.
-#[madsim::test]
-async fn removals_cut_short_are_finished() {
-    use bucket_cell::layout::CellId;
-    use cladefs::cladefsd::control::proto::{DeleteCellRequest, DropCellRequest};
-    const REMOVALS: usize = 60;
-
-    let mut cluster = hosts_to_crash().await;
-    let manager = cluster.manager_handle();
-    let removing = manager.spawn(async move {
-        let (parent, version) = versioned(&cluster).await;
-        let mut cut_short = 0;
-        for round in 0..REMOVALS {
-            let forking = || async move {
-                let persistent = Some(round % 2 == 0);
-                let request =
-                    ForkCellRequest { version, cell: parent, persistent, ..Default::default() };
-                connect(1).await.fork_cell(request).await
-            };
-            let cell = calling(1, forking).await.unwrap().into_inner().cell;
-            let mut control = connect(1).await;
-            let removing = async {
-                match round % 4 < 2 {
-                    true => control.drop_cell(DropCellRequest { tenant: 0, cell }).await.map(drop),
-                    false => {
-                        let request = DeleteCellRequest { tenant: 0, cell };
-                        control.delete_cell(request).await.map(drop)
-                    }
-                }
-            };
-            if crashing_at_any_call(&cluster, 0.2, removing).await.is_none() {
-                cut_short += 1;
-            }
-            half_removed_cleared(&cluster).await;
-        }
-        assert!(cut_short > 0, "no crash cut a removal short");
-
-        // By hand, a removal's last two states and a making's first, too rare to draw: its tombstone
-        // alone, whatever a crash left of that, an empty directory, and one of directories alone.
-        assert!(
-            sim::cluster::cells_on(cluster.host_node(1))
-                .contains(&CellId { tenant: 0, id: parent })
-        );
-        let [tombstoned, emptied, begun] =
-            [1, 2, 3].map(|n| CellId { tenant: 0, id: parent + n * 0x1000 });
-        let leaving = move || {
-            let tenant = base32_id::Padded(0).to_string();
-            let cells = Path::new("/sim-hosts/host1/cells").join(tenant);
-            let copy = cladefs_core::copies::draw();
-            let dir = |cell: CellId| cladefs_core::copies::path(&cells, cell, copy);
-            for cell in [tombstoned, emptied] {
-                host_fs::create_dir_all_durably(dir(cell)).unwrap();
-            }
-            host_fs::create_dir_all_durably(dir(begun).join("segments").join("1")).unwrap();
-            let tombstone = dir(tombstoned).join("store.deleted");
-            host_fs::write(&tombstone, b"").unwrap();
-            host_fs::File::open(&tombstone).unwrap().sync_all().unwrap();
-            host_fs::sync_dir(&dir(tombstoned)).unwrap();
-        };
-        let node = Cluster::node_handle(cluster.host_node(1));
-        node.spawn(async move { host_fs::may_block(leaving) }).await.unwrap();
-        let left = std::collections::BTreeSet::from([tombstoned, emptied, begun]);
-        assert_eq!(sim::cluster::cells_half_removed(cluster.host_node(1)), left);
-        cluster.crash_host(1, false, true).await;
-        half_removed_cleared(&cluster).await;
-    });
-    removing.await.unwrap();
-}
-
-/// Board 19955: a persistent cell's making at a token above its host's own, cut short by a crash at
-/// any of its disk calls, leaves no head once its host is up again and cleared its directory, which
-/// didn't say the token yet.
-#[madsim::test]
-async fn makings_at_a_token_cut_short_leave_no_head() {
-    use bucket_cell::layout::CellId;
-    use cladefs::cladefsd::control::proto::CellKind;
-    const MAKINGS: usize = 60;
-    /// Above that of host 1, which is its number.
-    const TOKEN: u64 = 9;
-
-    let cluster = hosts_to_crash().await;
-    let manager = cluster.manager_handle();
-    let making = manager.spawn(async move {
-        let mut told = std::collections::BTreeSet::new();
-        for _ in 0..MAKINGS {
-            let mut control = connect(1).await;
-            let making = control.create_cell(CreateCellRequest {
-                capacity: 64 << 20,
-                kind: CellKind::Disk.into(),
-                token: Some(TOKEN),
-                ..Default::default()
-            });
-            if let Some(made) = crashing_at_any_call(&cluster, 0.15, making).await {
-                told.insert(CellId { tenant: 0, id: made.into_inner().cell });
-            }
-        }
-        let settled = sim::heal::cut_short_settled(&cluster, &told).await;
-        assert!(settled.retired > 0, "no crash cut the making of a cell short");
-    });
-    making.await.unwrap();
-}
-
-/// Board 19835: a cell whose promotion a build before began and never finished is let go by its host,
-/// that cut short by a crash or not. One whose state in the bucket holds it is persistent, and its
-/// copy alone goes; any other is ephemeral, and its head ends with it. That one opens as before
-/// unless its directory is marked, as the build before may have a write of its state under way.
-#[madsim::test]
-async fn cells_left_half_promoted_drop() {
-    use bucket_cell::Bucket as _;
-    use bucket_cell::bucket::PutMode;
-    use bucket_cell::layout::{self, CellId, EpochState};
-    use cladefs::cladefsd::control::proto::DropCellRequest;
-    const ROUNDS: u64 = 60;
-
-    let mut cluster = hosts_to_crash().await;
-    let manager = cluster.manager_handle();
-    let leaving = manager.spawn(async move {
-        let (parent, version) = versioned(&cluster).await;
-        let mut cut_short = 0;
-        for round in 0..ROUNDS {
-            let (persistent, marked) =
-                [(true, true), (false, true), (false, false)][usize::try_from(round % 3).unwrap()];
-            let forking = || async move {
-                let persistent = Some(false);
-                let request =
-                    ForkCellRequest { version, cell: parent, persistent, ..Default::default() };
-                connect(1).await.fork_cell(request).await
-            };
-            let cell = calling(1, forking).await.unwrap().into_inner().cell;
-            let id = CellId { tenant: 0, id: cell };
-            let written = cladefs::ExtentId { cell, sequence: 1 };
-            let guest = cluster.connect_guest(1).await.unwrap();
-            let node = || Cluster::node_handle(cluster.host_node(1));
-            let writing = node().spawn(async move {
-                guest.open_cell(id).await.unwrap();
-                guest.write(written, 0, &block_of(round, 1)).await.unwrap();
-                guest.commit(cladefs::Commit::Uploaded).await.unwrap();
-                guest.close();
-            });
-            writing.await.unwrap();
-
-            let source = bucket_cell::testing::leave_half_promoted(&*cluster.bucket, id).await;
-            if persistent {
-                let state = EpochState { epoch: 1, end: 1, ..EpochState::default() };
-                let key = layout::state(id, state.epoch, state.n);
-                cluster.bucket.put(&key, state.encode().into(), PutMode::Create).await.unwrap();
-            }
-            if marked {
-                let copy = host_fs::walk_disk(cluster.host_node(1)).into_iter().find_map(
-                    |(path, stat)| (stat.dir && cell_named(&path) == Some(id)).then_some(path),
-                );
-                let copy = copy.expect("the cell's directory");
-                let marking = move || {
-                    let marker = copy.join(local_cell::PROMOTING_MARKER);
-                    host_fs::write(&marker, b"1").unwrap();
-                    host_fs::File::open(marker).unwrap().sync_all().unwrap();
-                    host_fs::sync_dir(&copy).unwrap();
-                };
-                node().spawn(async move { host_fs::may_block(marking) }).await.unwrap();
-            }
-            let guest = cluster.connect_guest(1).await.unwrap();
-            let opening = node().spawn(async move {
-                let block = match guest.open_cell(id).await {
-                    Ok(_) => guest.read(written, 0, 4096).await,
-                    Err(errno) => Err(errno),
-                };
-                guest.close();
-                block
-            });
-            let expected = if marked { Err(cladefs::Errno::EBUSY) } else { Ok(block_of(round, 1)) };
-            assert_eq!(opening.await.unwrap(), expected, "cell {id}, marked: {marked}");
-            if marked && !persistent {
-                // Nor does it move, to where no host could open it.
-                let moving = &CellMove::new(id, (source, &peer(1).to_string()), source ^ 1);
-                let allowing = || async move { moving.allow(&mut connect(1).await).await };
-                let starting = || {
-                    let mut moving = moving.clone();
-                    async move { moving.start(&mut connect(1).await).await }
-                };
-                let allowed = calling(1, allowing).await.map(drop);
-                let started = calling(1, starting).await.map(drop);
-                let refused = Err(cladefs::Errno::EBUSY);
-                assert_eq!((allowed, started), (refused, refused), "cell {id}, marked, moves");
-            }
-
-            // Itself cut short, a drop is asked for again, and finds nothing if it was done.
-            let request = DropCellRequest { tenant: 0, cell };
-            let mut control = connect(1).await;
-            let dropping = control.drop_cell(request.clone());
-            if crashing_at_any_call(&cluster, 0.3, dropping).await.is_none() {
-                cut_short += 1;
-                let request = &request;
-                let dropping = || async move { connect(1).await.drop_cell(request.clone()).await };
-                let dropped = calling(1, dropping).await.map(drop);
-                let gone = matches!(dropped, Ok(()) | Err(cladefs::Errno::ENOENT));
-                assert!(gone, "cell {id}'s copy drops not ({dropped:?})");
-            }
-            let left = sim::cluster::cells_on(cluster.host_node(1));
-            assert!(!left.contains(&id), "cell {id}'s copy, dropped, is there");
-            let head = sim::heal::head_healed(&cluster, id).await;
-            let lives = head.as_ref().is_some_and(|head| !head.deleted());
-            assert_eq!(lives, persistent, "cell {id}, dropped: {head:?}");
-        }
-        assert!(cut_short > 0, "no crash cut a drop short");
-
-        // By hand, what a crash that kept the last of a removal's calls and not the first leaves,
-        // too rare to draw: the marker alone, in the directory of a cell of the parent's tenant.
-        assert!(
-            sim::cluster::cells_on(cluster.host_node(1))
-                .contains(&CellId { tenant: 0, id: parent })
-        );
-        let id = CellId { tenant: 0, id: parent + 0x1000 };
-        let leaving = move || {
-            let tenant = base32_id::Padded(0).to_string();
-            let cells = Path::new("/sim-hosts/host1/cells").join(tenant);
-            let left = cladefs_core::copies::path(&cells, id, cladefs_core::copies::draw());
-            host_fs::create_dir_all_durably(&left).unwrap();
-            let marker = left.join(local_cell::PROMOTING_MARKER);
-            host_fs::write(&marker, b"1").unwrap();
-            host_fs::File::open(marker).unwrap().sync_all().unwrap();
-            host_fs::sync_dir(&left).unwrap();
-        };
-        let node = Cluster::node_handle(cluster.host_node(1));
-        node.spawn(async move { host_fs::may_block(leaving) }).await.unwrap();
-        cluster.crash_host(1, false, true).await;
-        // It names no cell a drop could be of: its host clears it as it boots, and says there is none.
-        let cleared = async {
-            while sim::cluster::cells_on(cluster.host_node(1)).contains(&id) {
-                madsim::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let cleared = madsim::time::timeout(Duration::from_secs(10), cleared).await;
-        assert!(cleared.is_ok(), "a removal cut short is not finished");
-        let dropping = || async move {
-            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell: id.id }).await
-        };
-        let dropped = calling(1, dropping).await.map(drop);
-        assert_eq!(dropped, Err(cladefs::Errno::ENOENT));
-    });
-    leaving.await.unwrap();
 }
 
 #[test]
@@ -3077,11 +2610,14 @@ async fn lost_history_with_deleted_intermediate() {
 }
 
 /// Board 17174: torn mid-syscall local disk crashes injected directly inside `host_fs::aio`
-/// (`write -> fdatasync -> rename -> sync_dir`) across WAL volume writes, segment flushes,
-/// uploads, cell metadata updates, and part-cache operations recover cleanly without data loss
-/// both locally on the crashed host and on cross-host bucket takeover.
+/// (`write -> fdatasync -> rename -> sync_dir`) across segment writes, uploads, cell metadata
+/// updates, and part-cache operations lose nothing that was told uploaded, whichever host takes the
+/// cell after: the one that crashed, its daemon started anew, or another.
 #[madsim::test]
 async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
+    /// How long a taking may take on a host that runs.
+    const TAKEN_WITHIN: Duration = Duration::from_secs(20);
+
     struct ResetCrashCut;
     impl Drop for ResetCrashCut {
         fn drop(&mut self) {
@@ -3127,15 +2663,20 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
         cooldown: Duration::from_millis(200),
     });
 
-    // Write and commit across multiple rounds on host 1, exercising both `Commit::Local` (local
-    // WAL volume durability) and `Commit::Uploaded` (segment upload + cell metadata), recovering
-    // host 1 after every torn mid-syscall kill.
+    // Write and commit across multiple rounds on host 1, which takes the cell from the bucket in
+    // each, as after every torn mid-syscall kill.
     for round in 1..=8u64 {
         if handle.is_exit(nodes[0].id()) {
             node_local::restart(nodes[0].id()).await;
         }
         // Wait until host 1's daemon control API is up after any crash-cut reboot.
         let _ = manager.spawn(async move { connect(1).await }).await.unwrap();
+        let taking = madsim::time::timeout(TAKEN_WITHIN, try_take(1, cell, token_of(round)));
+        match manager.spawn(taking).await.unwrap() {
+            Ok(taken) => taken.unwrap(),
+            // Killed amid it.
+            Err(_) => continue,
+        }
         let acked_round = Arc::clone(&acked);
         let res = node(0)
             .spawn(async move {
@@ -3179,14 +2720,15 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
     let hits = host_fs::faults::crash_cut_hits();
     assert!(hits > 0, "expected at least one mid-syscall host_fs::aio crash cut to fire");
 
-    // Disarm faults, ensure host 1 is booted, and verify every locally or bucket-acknowledged
-    // block reads back intact on host 1 first.
+    // Disarm faults, ensure host 1 is booted, and verify every block told uploaded reads back
+    // intact on host 1 first.
     host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
     faults.set(bucket_cell::faults::Odds::NONE);
     if handle.is_exit(nodes[0].id()) {
         node_local::restart(nodes[0].id()).await;
     }
     let _ = manager.spawn(async move { connect(1).await }).await.unwrap();
+    manager.spawn(try_take(1, cell, token_of(9))).await.unwrap().unwrap();
 
     let expected = acked.lock().unwrap().clone();
     assert!(expected.len() >= 2, "expected committed blocks beyond baseline: {}", expected.len());
@@ -3207,7 +2749,7 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
             })
             .await
             .unwrap();
-            try_take(2, cell, token_of(1)).await.unwrap();
+            try_take(2, cell, token_of(10)).await.unwrap();
         })
         .await
         .unwrap();

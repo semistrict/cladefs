@@ -31,7 +31,7 @@ CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 # paths (board 5227). The VM manager finds the VM socket, the control socket and the tenants' there.
 RuntimeDirectory=cladefsd
 RuntimeDirectoryMode=0750
-# Its cell directories, part cache, and ephemeral journal, which outlive it.
+# Its part cache, which the next daemon goes on using, and its cells' files, which the next deletes.
 StateDirectory=cladefsd
 StateDirectoryMode=0700
 
@@ -71,7 +71,7 @@ LimitNOFILE=1048576
 
 # SIGTERM drains it: no new VM processes or control calls, every connection closed (its VM exits
 # 158), every cell closed and uploaded, within [daemon].drain_secs seconds, then exit 0, or 1 past
-# them saying what was left (docs/operating.md, "What a drain does"). systemd's stop
+# them saying what was left, which is then lost (docs/operating.md, "What a drain does"). systemd's stop
 # waits longer than the drain, so that it never SIGKILLs one under way.
 KillSignal=SIGTERM
 TimeoutStopSec=90

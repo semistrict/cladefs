@@ -7,8 +7,11 @@
 //! Every ephemeral cell has a `<child>head` record carrying `ephemeral_owner: Some(inc)` and one
 //! permanent `<parent>refs/<at>/<c>` reference written at fork and retired only after `<child>head`
 //! is deleted. A hand-over is one conditional write of `<child>head` by the target, bound to the version
-//! of the head that its plan was made from; `handover` models it in full, with the directories, and this
+//! of the head that its plan was made from; `handover` models it in full, with the copies, and this
 //! model has how it meets the fork, the reference and the collector.
+//!
+//! A cell is in its daemon's memory, and ends with it: what its head and its data come to then is the
+//! collector's, once that daemon is decommissioned.
 
 use stateright::{Model, Property, Representative};
 
@@ -41,8 +44,8 @@ pub struct EphemeralModel {
     pub num_hosts: usize,
     pub max_commits: u8,
     pub max_migrations: u8,
-    pub max_crashes: u8,
-    pub max_losses: u8,
+    /// Daemons that end, each with another after it.
+    pub max_ends: u8,
     pub max_passes: u8,
     pub rules: Rules,
 }
@@ -52,8 +55,7 @@ impl EphemeralModel {
         num_hosts: 2,
         max_commits: 2,
         max_migrations: 2,
-        max_crashes: 1,
-        max_losses: 1,
+        max_ends: 2,
         max_passes: 2,
         rules: Rules::ALL,
     };
@@ -62,8 +64,7 @@ impl EphemeralModel {
         num_hosts: 3,
         max_commits: 1,
         max_migrations: 2,
-        max_crashes: 1,
-        max_losses: 1,
+        max_ends: 1,
         max_passes: 2,
         rules: Rules::ALL,
     };
@@ -85,12 +86,6 @@ impl Inc {
             Self { host: p[self.host as usize], num: self.num }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub enum Phase {
-    Serving,
-    Down,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -134,8 +129,8 @@ pub struct State {
     pub cref: bool,
     pub head: HeadState,
     pub owner: Inc,
-    /// The hand-over the source offers, which the bucket knows nothing of: the head's version it is
-    /// bound to (0: none), its target, and the log of the closed cell.
+    /// The hand-over the source offers, which its memory alone has: the head's version it is bound to
+    /// (0: none), its target, and the log of the sealed cell.
     pub offer_ver: u8,
     pub offer_target: Inc,
     pub offer_log: u8,
@@ -143,7 +138,6 @@ pub struct State {
     /// Bitmask per host of decommissioned incarnation generations `k` (`(decomm[h] & (1 << k)) != 0`).
     pub decomm: [u8; MAX_HOSTS],
     pub inc: [u8; MAX_HOSTS],
-    pub phase: [Phase; MAX_HOSTS],
     pub st: [HostState; MAX_HOSTS],
     pub staged_ver: [u8; MAX_HOSTS],
     pub log: [u8; MAX_HOSTS],
@@ -156,12 +150,10 @@ pub struct State {
     pub aver: u8,
     pub aowner: Inc,
     pub passes: u8,
-    pub crashes: u8,
-    pub losses: u8,
+    pub ends: u8,
     pub migrations: u8,
     pub handovers: u8,
     pub aborts: u8,
-    pub boot_recovered: u8,
     pub abandoned: u8,
 }
 
@@ -241,7 +233,6 @@ impl State {
             let nh = p[h] as usize;
             out.decomm[nh] = self.decomm[h];
             out.inc[nh] = self.inc[h];
-            out.phase[nh] = self.phase[h];
             out.st[nh] = self.st[h];
             out.staged_ver[nh] = self.staged_ver[h];
             out.log[nh] = self.log[h];
@@ -282,7 +273,7 @@ pub enum Action {
     ForkLate(u8),
     ForkFail(u8),
     Commit(u8),
-    /// The source closes the cell and offers it to a host. Nothing is written to the bucket.
+    /// The source seals the cell and offers it to a host. Nothing is written to the bucket.
     Offer(u8, u8),
     TargetStage(u8, u8),
     TargetAccept(u8),
@@ -290,9 +281,7 @@ pub enum Action {
     TargetDropStaged(u8),
     SourceClean(u8),
     SourceAbort(u8),
-    Crash(u8),
-    Start(u8),
-    Lose(u8),
+    End(u8),
     Decommission(u8, u8),
 }
 
@@ -314,7 +303,6 @@ impl Model for EphemeralModel {
             head_ver: 0,
             decomm: [0; MAX_HOSTS],
             inc: [0; MAX_HOSTS],
-            phase: [Phase::Serving; MAX_HOSTS],
             st: [HostState::None; MAX_HOSTS],
             staged_ver: [0; MAX_HOSTS],
             log: [0; MAX_HOSTS],
@@ -327,12 +315,10 @@ impl Model for EphemeralModel {
             aver: 0,
             aowner: Inc::NONE,
             passes: 0,
-            crashes: 0,
-            losses: 0,
+            ends: 0,
             migrations: 0,
             handovers: 0,
             aborts: 0,
-            boot_recovered: 0,
             abandoned: 0,
         }]
     }
@@ -364,68 +350,61 @@ impl Model for EphemeralModel {
         }
         for h in 0..self.num_hosts {
             let me = s.cur_inc(h);
-            if s.phase[h] == Phase::Serving {
-                if !s.forked && !s.is_decomm(me) && (self.rules.forks_refer_first || s.named) {
-                    actions.push(Action::ForkBegin(h as u8));
-                }
-                if s.st[h] == HostState::Forking && s.head == HeadState::Forking && s.owner == me {
-                    actions.push(Action::ForkRead(h as u8));
-                }
-                if s.st[h] == HostState::Early {
-                    actions.push(Action::ForkLate(h as u8));
-                }
-                if s.st[h] == HostState::Failing {
-                    actions.push(Action::ForkFail(h as u8));
-                }
-                if s.serving(h, &self.rules) && s.log[h] < self.max_commits {
-                    actions.push(Action::Commit(h as u8));
-                }
-                if s.st[h] == HostState::Writer
-                    && s.head == HeadState::Live
-                    && s.owner == me
-                    && s.migrations < self.max_migrations
-                {
-                    for t in 0..self.num_hosts {
-                        if t != h {
-                            actions.push(Action::Offer(h as u8, t as u8));
-                        }
-                    }
-                }
-                if s.st[h] == HostState::None && s.offer_ver != 0 && s.offer_target == me {
-                    if self.rules.open_at_named {
-                        actions.push(Action::TargetStage(h as u8, s.offer_log));
-                    } else {
-                        for l in 0..=s.offer_log {
-                            actions.push(Action::TargetStage(h as u8, l));
-                        }
-                    }
-                }
-                if s.st[h] == HostState::Staged {
-                    let agrees = s.head == HeadState::Live && s.staged_ver[h] == s.head_ver;
-                    if agrees || !self.rules.cas_commit {
-                        actions.push(Action::TargetAccept(h as u8));
-                    }
-                    if !agrees {
-                        actions.push(Action::TargetDropStaged(h as u8));
-                    }
-                }
-                if s.st[h] == HostState::Committed {
-                    actions.push(Action::TargetInstall(h as u8));
-                }
-                if s.st[h] == HostState::Handing && s.head == HeadState::Live && s.owner != me {
-                    actions.push(Action::SourceClean(h as u8));
-                }
-                if s.st[h] == HostState::Handing && s.head == HeadState::Live && s.owner == me {
-                    actions.push(Action::SourceAbort(h as u8));
-                }
-                if s.crashes < self.max_crashes {
-                    actions.push(Action::Crash(h as u8));
-                }
-            } else if !s.is_decomm(me) {
-                actions.push(Action::Start(h as u8));
+            if !s.forked && !s.is_decomm(me) && (self.rules.forks_refer_first || s.named) {
+                actions.push(Action::ForkBegin(h as u8));
             }
-            if s.losses < self.max_losses {
-                actions.push(Action::Lose(h as u8));
+            if s.st[h] == HostState::Forking && s.head == HeadState::Forking && s.owner == me {
+                actions.push(Action::ForkRead(h as u8));
+            }
+            if s.st[h] == HostState::Early {
+                actions.push(Action::ForkLate(h as u8));
+            }
+            if s.st[h] == HostState::Failing {
+                actions.push(Action::ForkFail(h as u8));
+            }
+            if s.serving(h, &self.rules) && s.log[h] < self.max_commits {
+                actions.push(Action::Commit(h as u8));
+            }
+            if s.st[h] == HostState::Writer
+                && s.head == HeadState::Live
+                && s.owner == me
+                && s.migrations < self.max_migrations
+            {
+                for t in 0..self.num_hosts {
+                    if t != h {
+                        actions.push(Action::Offer(h as u8, t as u8));
+                    }
+                }
+            }
+            if s.st[h] == HostState::None && s.offer_ver != 0 && s.offer_target == me {
+                if self.rules.open_at_named {
+                    actions.push(Action::TargetStage(h as u8, s.offer_log));
+                } else {
+                    for l in 0..=s.offer_log {
+                        actions.push(Action::TargetStage(h as u8, l));
+                    }
+                }
+            }
+            if s.st[h] == HostState::Staged {
+                let agrees = s.head == HeadState::Live && s.staged_ver[h] == s.head_ver;
+                if agrees || !self.rules.cas_commit {
+                    actions.push(Action::TargetAccept(h as u8));
+                }
+                if !agrees {
+                    actions.push(Action::TargetDropStaged(h as u8));
+                }
+            }
+            if s.st[h] == HostState::Committed {
+                actions.push(Action::TargetInstall(h as u8));
+            }
+            if s.st[h] == HostState::Handing && s.head == HeadState::Live && s.owner != me {
+                actions.push(Action::SourceClean(h as u8));
+            }
+            if s.st[h] == HostState::Handing && s.head == HeadState::Live && s.owner == me {
+                actions.push(Action::SourceAbort(h as u8));
+            }
+            if s.ends < self.max_ends {
+                actions.push(Action::End(h as u8));
             }
             for k in 0..s.inc[h] {
                 if !s.is_decomm(Inc { host: h as u8, num: k }) {
@@ -558,33 +537,13 @@ impl Model for EphemeralModel {
                 s.st[src] = HostState::Writer;
                 s.aborts += 1;
             }
-            Action::Crash(h) => {
-                s.crashes += 1;
-                s.phase[h as usize] = Phase::Down;
-            }
-            Action::Start(h) => {
+            Action::End(h) => {
                 let h = h as usize;
-                let me = last.cur_inc(h);
-                s.phase[h] = Phase::Serving;
-                if last.st[h] == HostState::Committed
-                    && last.head == HeadState::Live
-                    && last.owner == me
-                {
-                    s.st[h] = HostState::Writer;
-                    s.boot_recovered += 1;
-                } else if last.st[h] == HostState::Staged
-                    && !(last.head == HeadState::Live && last.owner == me)
-                {
-                    s.st[h] = HostState::None;
-                    s.staged_ver[h] = 0;
-                    s.log[h] = 0;
+                if last.st[h] == HostState::Handing && last.owner == last.cur_inc(h) {
+                    s.end_offer();
                 }
-            }
-            Action::Lose(h) => {
-                let h = h as usize;
-                s.losses += 1;
+                s.ends += 1;
                 s.inc[h] += 1;
-                s.phase[h] = Phase::Down;
                 s.st[h] = HostState::None;
                 s.staged_ver[h] = 0;
                 s.log[h] = 0;
@@ -683,10 +642,10 @@ pub fn run_all(threads: usize) {
         threads,
     );
     check_reaches(
-        "ephemeral/ReachesBootRecovery",
+        "ephemeral/ReachesMovedThenCollected",
         EphemeralModel::DEFAULT,
-        "BootRecovery",
-        |_, s| s.boot_recovered > 0,
+        "MovedThenCollected",
+        |_, s| s.handovers > 0 && s.abandoned > 0 && !s.data,
         threads,
     );
     check_reaches(

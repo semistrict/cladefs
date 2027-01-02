@@ -73,7 +73,7 @@ impl Holder {
 // The process's awaited locks, which a panic names: diagnostics, every host's together.
 static AWAITED: std::sync::Mutex<Vec<(Holder, &'static str)>> = std::sync::Mutex::new(Vec::new());
 
-/// cladefs: a holding of a shared lock taken by awaiting it, as a cell's commit's and flush's are
+/// cladefs: a holding of a shared lock taken by awaiting it, as a cell's commit's is
 /// (`AsyncMutex`, board 2944), by its holder: what the panic hook sees held by the task it panics
 /// in, wherever it was polled, from its making to its drop. A thread's [`Holding`] cannot say so,
 /// as the task moves between threads, holding it, at its awaits.

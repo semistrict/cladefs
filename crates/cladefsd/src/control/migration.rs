@@ -170,9 +170,9 @@ impl Control {
         request: Request<StartCellHandoverRequest>,
     ) -> Result<Response<StartCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let (digest, Offer { copy, swaps, epoch, whole_through }) =
+        let (digest, Offer { copy, swaps }) =
             crate::migration::handover::start(&self.daemon, req.plan).await?;
-        let offer = CellOffer { copy, swaps, epoch, whole_through };
+        let offer = CellOffer { copy, swaps, ..Default::default() };
         let (digests, offers) = (vec![digest.to_vec()], vec![offer]);
         Ok(Response::new(StartCellHandoverResponse { digests, offers }))
     }
@@ -183,14 +183,7 @@ impl Control {
     ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
         let req = request.into_inner();
         let offers = req.offers.into_iter();
-        let offers = offers
-            .map(|CellOffer { copy, swaps, epoch, whole_through }| Offer {
-                copy,
-                swaps,
-                epoch,
-                whole_through,
-            })
-            .collect();
+        let offers = offers.map(|CellOffer { copy, swaps, .. }| Offer { copy, swaps }).collect();
         let (transferred_bytes, reused_bytes) = crate::migration::handover::receive(
             &self.daemon,
             req.plan,

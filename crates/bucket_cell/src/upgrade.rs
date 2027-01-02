@@ -3262,7 +3262,7 @@ mod tests {
                 false => crate::testing::take(bucket, CRASHED, 9, 2).await.unwrap(),
                 true => {
                     let offer = head::handover::Offer::of(&unswept.head(CRASHED).await).unwrap();
-                    let target = head::handover::Target { holder: 9, token: 2, copy: 888 };
+                    let target = head::handover::Target { host: 7, holder: 9, token: 2, copy: 888 };
                     head::handover::move_cell(bucket, CRASHED, &offer, target).await.unwrap()
                 }
             };

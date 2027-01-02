@@ -219,7 +219,6 @@ pub fn trace_model(rules: Rules) -> PeerWalModel {
         allow_double_loss: true,
         allow_moves: false,
         traced_aborts: true,
-        asks_again: false,
         track_witnesses: true,
         rules,
     }
@@ -1358,7 +1357,6 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
         match action {
             Action::Take { .. } => "Take",
             Action::FenceAndRead { .. } => "FenceAndRead",
-            Action::SkipPeer { .. } => "SkipPeer",
             Action::UploadRecovered { .. } => "UploadRecovered",
             Action::FinishRecovery { .. } => "FinishRecovery",
             Action::ForceRecover { .. } => "ForceRecover",
@@ -1381,10 +1379,8 @@ impl TraceAdapter<PeerWalModel> for PeerWalTraceAdapter {
             Action::AbortHandoff { .. } => "AbortHandoff",
             Action::DetectBackupFailed { .. } => "DetectBackupFailed",
             Action::FinishFailover { .. } => "FinishFailover",
-            Action::Close { .. } => "Close",
             Action::GiveUpOpening { .. } => "GiveUpOpening",
             Action::Move { .. } => "Move",
-            Action::SayAgain { .. } => "SayAgain",
             Action::StartDetach { .. } => "StartDetach",
             Action::FinishDetach { .. } => "FinishDetach",
             Action::DropReplica { .. } => "DropReplica",

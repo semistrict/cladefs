@@ -2,12 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A cell a daemon served is whole on its disk once its VM process goes, as a host's check of a
-//! guest's crash finds it: as of its last commit, durable or only ordered, as a guest's fsyncs are
-//! (TASK-26.6.2). The daemon closes the cell as the VM process goes, flushing it. cladefs: a host's
-//! one daemon owns its cells, which no other process opens beside it (board 14305): so the check
-//! waits for that close as a writer does, by opening the cell again through the daemon, then kills
-//! the daemon, as a crash would, no drain flushing anything, and opens the cell itself.
+//! A cell whose VM process goes is whole for the next one that opens it, as of its last commit,
+//! uploaded or only ordered, as a guest's fsyncs are (TASK-26.6.2), for as long as its daemon serves:
+//! what it committed the daemon has, uploaded or not yet. An ephemeral cell ends with its VM, which
+//! can't be suspended to have another VM process open it.
 
 // cladefs: the daemon's, on Linux and macOS (board 13065).
 #![cfg(not(madsim))]
@@ -15,48 +13,42 @@
 mod common;
 use common::process::SpawnedDaemon;
 
-use cladefs::{CellClient, CellId, ExtentId, OpenCell, VolatileSlice, VolatileSliceMut};
+use cladefs::cladefsd::control::proto::ListVersionsRequest;
+use cladefs::{CellClient, DaemonConnection, Errno, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// A daemon serving in `dir`, and its socket: its cells in a file bucket there, which
-/// another process reads what they hold in once it has left their directories, uploaded
-/// (TASK-165.8).
+/// The control socket of the [`daemon`] serving in `dir`.
+fn control_socket(dir: &Path) -> PathBuf {
+    dir.join("control.sock")
+}
+
+/// A daemon serving in `dir`, and its VM socket: its cells in a file bucket there.
 fn daemon(dir: &Path) -> (SpawnedDaemon, PathBuf) {
     let socket = dir.join("cladefsd.sock");
     let bucket = format!("file://{}/", dir.canonicalize().unwrap().join("bucket").display());
-    let cfg = common::test_daemon_config(&socket, dir, &bucket, 1);
+    let mut cfg = common::test_daemon_config(&socket, dir, &bucket, 1);
+    let control = control_socket(dir);
+    cfg.daemon.control_socket = Some(control.clone());
     let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command.args(["--config", config_path.to_str().unwrap()]);
-    let daemon = SpawnedDaemon::serving(&mut command, &[&socket]);
+    let daemon = SpawnedDaemon::serving(&mut command, &[&socket, &control]);
     (daemon, socket)
 }
 
-/// The cell `cell`, closed by `daemon` as its VM process went, then `daemon` killed: its VM's
-/// next connection waiting for that close (the cell table's `writers_wait_for_closing`), the
-/// daemon then dying, as a crash kills it, nothing flushed past what its close did. The caller
-/// opens the cell directory itself before starting the next round's daemon so no two processes
-/// open the same cell directory at once (board 14305).
-fn closed_then_crashed(mut daemon: (SpawnedDaemon, PathBuf), cell: CellId) {
-    let waited = CellClient::connect_cell(&daemon.1, cell).unwrap();
-    daemon.0.crash();
-    drop(waited);
-    std::fs::remove_file(&daemon.1).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cells_open_whole_in_another_process_once_their_vm_goes() {
+#[test]
+fn cells_open_whole_again_once_their_vm_goes() {
     let dir = common::daemon::isolated_test_dir();
-    let mut daemon = Some(daemon(dir.path()));
-    let cell =
-        common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
-    let path = common::cell_dir(dir.path(), cell);
-    let mut sequence = 1;
+    let (_daemon, socket) = daemon(dir.path());
+    let cell = common::cell_of(&CellClient::connect_new(&socket, 0, 1 << 28).unwrap());
+    let (mut root, mut sequence) = (Vec::new(), 1);
     for round in 0..50 {
-        let client = CellClient::connect_cell(&daemon.as_ref().unwrap().1, cell).unwrap();
-        let mut root = Vec::new();
+        let client = CellClient::connect_cell(&socket, cell).unwrap();
+        assert_eq!(client.root().unwrap(), root, "round {round}");
+        // A cell that holds no extent says 0.
+        assert_eq!(client.info().unwrap().next_sequence.max(1), sequence, "round {round}");
         for commit in 0..20 {
             for _ in 0..4 {
                 let extent = ExtentId { cell: client.cell(), sequence };
@@ -67,33 +59,24 @@ async fn cells_open_whole_in_another_process_once_their_vm_goes() {
             root = format!("round {round} commit {commit}").into_bytes();
             client.commit(Some(&root)).unwrap();
         }
-        drop(client);
-        closed_then_crashed(daemon.take().unwrap(), cell);
-        let opened = OpenCell::open(&path).await.unwrap();
-        assert_eq!(opened.root().unwrap(), root, "round {round}");
-        sequence = opened.info().unwrap().next_sequence.max(sequence);
-        opened.close().await.unwrap();
-        if round + 1 < 50 {
-            daemon = Some(self::daemon(dir.path()));
-        }
     }
 }
 
-/// A guest's fsyncs are ordered commits, which its host makes durable within its lag: one whose VM
-/// goes right after them opens in another process with every one of them, as the daemon makes
-/// them durable before letting the cell go. The crash test's lost fsyncs (TASK-26.6.2) were its
-/// check opening the cell before then, which recovered it as of the daemon's last flush.
-#[tokio::test(flavor = "multi_thread")]
-async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
+/// A guest's fsyncs are ordered commits, uploaded later: a cell whose VM goes right after them opens
+/// again with every one of them.
+#[test]
+fn ordered_commits_are_whole_once_their_vm_goes() {
     let dir = common::daemon::isolated_test_dir();
-    let mut daemon = Some(daemon(dir.path()));
-    let cell =
-        common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
-    let path = common::cell_dir(dir.path(), cell);
-    let mut sequence = 1;
+    let (_daemon, socket) = daemon(dir.path());
+    let cell = common::cell_of(&CellClient::connect_new(&socket, 0, 1 << 28).unwrap());
+    let (mut last, mut sequence) = (Vec::<(ExtentId, Vec<u8>)>::new(), 1);
     for round in 0..50u64 {
-        let client = CellClient::connect_cell(&daemon.as_ref().unwrap().1, cell).unwrap();
-        let mut last = Vec::new();
+        let client = CellClient::connect_cell(&socket, cell).unwrap();
+        for (extent, data) in last.drain(..) {
+            let mut read = vec![0; data.len()];
+            let found = client.read(extent, 0, &mut [VolatileSliceMut::from(&mut read[..])]);
+            assert_eq!(found.map(|()| read), Ok(data), "round {round}: {extent:?}");
+        }
         for commit in 0..20u64 {
             let extent = ExtentId { cell: client.cell(), sequence };
             sequence += 1;
@@ -101,19 +84,6 @@ async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
             client.write(extent, 0, &[VolatileSlice::from(&data[..])]).unwrap();
             client.commit_ordered(None).unwrap();
             last.push((extent, data));
-        }
-        drop(client);
-        closed_then_crashed(daemon.take().unwrap(), cell);
-        let opened = OpenCell::open(&path).await.unwrap();
-        for (extent, data) in &last {
-            let mut read = vec![0; data.len()];
-            let found = opened.read(*extent, 0, &mut [VolatileSliceMut::from(&mut read[..])]).await;
-            assert_eq!(found.map(|()| read), Ok(data.clone()), "round {round}: {extent:?}");
-        }
-        sequence = opened.info().unwrap().next_sequence.max(sequence);
-        opened.close().await.unwrap();
-        if round + 1 < 50 {
-            daemon = Some(self::daemon(dir.path()));
         }
     }
 }
@@ -141,4 +111,45 @@ fn cells_are_told_when_their_daemon_goes() {
     assert_eq!(lost.recv_timeout(Duration::from_secs(10)), Ok("cell"));
     assert_eq!(write(2), Err(cladefs::Errno::EIO));
     assert!(lost.try_recv().is_err(), "a cell closed was told");
+}
+
+/// A VM with an ephemeral cell can't be suspended, whichever of its cells the VMM asks a version of
+/// first: refused (`ENOTSUP`), it has made none, and each of the VM's cells goes on, as it was. The
+/// same VM is suspended once it has persistent cells alone.
+#[test]
+fn a_vm_with_an_ephemeral_cell_is_not_suspended() {
+    let dir = common::daemon::isolated_test_dir();
+    let (_daemon, socket) = daemon(dir.path());
+    let control = cladefs::testing::Control::connect(control_socket(dir.path())).unwrap();
+    let persistent = CellClient::connect_new(&socket, 0, 1 << 28).unwrap();
+    let disk = common::cell_of(&persistent);
+    let versions = || {
+        let of = ListVersionsRequest { tenant: disk.tenant, cell: disk.id };
+        control.call(async |client| client.list_versions(of).await).unwrap().versions
+    };
+    let connection = DaemonConnection::connect(&socket).unwrap();
+    let ephemeral = connection.open_disk_ephemeral("0/0", 1 << 28).unwrap();
+    assert!(ephemeral.is_ephemeral() && !persistent.is_ephemeral());
+
+    for cell in [&persistent, &ephemeral] {
+        let extent = |sequence| ExtentId { cell: cell.cell(), sequence };
+        let write = |sequence| {
+            let data = [sequence as u8; 4096];
+            cell.write(extent(sequence), 0, &[VolatileSlice::from(&data[..])]).unwrap();
+            cell.commit_ordered(None).unwrap();
+        };
+        write(1);
+        assert_eq!(cell.make_version(), Err(Errno::ENOTSUP));
+        assert!(versions().is_empty(), "a refused version was made");
+        write(2);
+        for sequence in [1, 2] {
+            let mut read = [0; 4096];
+            cell.read(extent(sequence), 0, &mut [VolatileSliceMut::from(&mut read[..])]).unwrap();
+            assert_eq!(read, [sequence as u8; 4096]);
+        }
+    }
+
+    drop(ephemeral);
+    let made = persistent.make_version().unwrap();
+    assert_eq!(versions().iter().map(|listed| listed.id).collect::<Vec<_>>(), [made.version]);
 }

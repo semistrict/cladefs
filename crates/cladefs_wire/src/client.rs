@@ -10,9 +10,7 @@ use crate::codec::{Forked, Info, Opened, Request};
 use crate::wire::*;
 use bucket_cell::cell::Kind;
 use cladefs_core::error::{Errno, Error, Result};
-use cladefs_core::{
-    CellId, CellSnapshot, CellVersion, Commit, ExtentId, ExtentInfo, MappingContents, WindowMapping,
-};
+use cladefs_core::{CellVersion, Commit, ExtentId, ExtentInfo, MappingContents, WindowMapping};
 use futures::future::BoxFuture;
 use std::borrow::Cow;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -411,8 +409,8 @@ impl CellClient {
         blocking(self.commit_async(root, Commit::Uploaded))
     }
 
-    /// Commits, and sets the root to `root` if given, once ordered, not local: the daemon makes
-    /// it local soon after (`COMMIT`).
+    /// Commits, and sets the root to `root` if given, once ordered: what the daemon has of it
+    /// reaches the bucket soon after (`COMMIT`).
     pub fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         blocking(self.commit_async(root, Commit::Ordered))
     }
@@ -460,31 +458,29 @@ impl CellClient {
         Ok(out)
     }
 
-    /// Snapshots the cell once nothing is open: makes a bucket-backed version for a regular cell,
-    /// or quiesces and checkpoints a host-local ephemeral cell at its latest commit (`EBUSY` while
-    /// an extent is open or the window holds private pages).
-    pub fn snapshot_cell(&self) -> Result<CellSnapshot> {
-        self.snapshot_cell_with(false, false)
+    /// Makes a version of the cell, once nothing is open
+    /// ([`OpenCell::is_quiescent`](crate::OpenCell::is_quiescent)), as with its guest's
+    /// filesystem frozen, and the window holds no private pages, `EBUSY` otherwise: what a VM
+    /// snapshot holds, which any number of hosts fork at once ([`DaemonConnection::open_forked`]),
+    /// and none writes. `ENOTSUP`, nothing of it changed, if any cell this process has open is
+    /// ephemeral, which ends with its VM.
+    pub fn make_version(&self) -> Result<CellVersion> {
+        self.make_version_with(false, false)
     }
 
-    /// Snapshots an `F_DISK` block-device cell: skips the local private-page refusal because the
-    /// daemon commits any dirty private disk pages (`DISK_DIRTY`) into the cell's `BlockDevice`
-    /// before creating the version/checkpoint.
-    pub fn snapshot_disk_cell(&self) -> Result<CellSnapshot> {
-        self.snapshot_cell_with(false, true)
+    /// [`CellClient::make_version`] of an `F_DISK` block-device cell, whose window may hold private
+    /// pages: the daemon commits any dirty ones (`DISK_DIRTY`) into the cell's `BlockDevice` first.
+    pub fn make_disk_version(&self) -> Result<CellVersion> {
+        self.make_version_with(false, true)
     }
 
-    /// [`CellClient::snapshot_cell`], also requiring the guest's filesystem to be frozen on the
+    /// [`CellClient::make_version`], also requiring the guest's filesystem to be frozen on the
     /// connection's stream (`FORK_FROZEN`, returning `EPERM` when unfrozen, board 15014).
-    pub fn snapshot_cell_frozen(&self) -> Result<CellSnapshot> {
-        self.snapshot_cell_with(true, false)
+    pub fn make_version_frozen(&self) -> Result<CellVersion> {
+        self.make_version_with(true, false)
     }
 
-    fn snapshot_cell_with(
-        &self,
-        require_frozen: bool,
-        allow_private: bool,
-    ) -> Result<CellSnapshot> {
+    fn make_version_with(&self, require_frozen: bool, allow_private: bool) -> Result<CellVersion> {
         // cladefs: not while its window holds private pages, whose bytes no extent holds: a VM
         // restored from the snapshot would read their sources' old bytes (TASK-203). This process
         // alone knows of them (doc-26). `F_DISK` flushes its dirty private pages via `DISK_DIRTY`
@@ -493,28 +489,8 @@ impl CellClient {
             return Err(Errno::EBUSY);
         }
         let reply = self.client.request_blocking(&Request::Version { require_frozen })?;
-        let Forked { version, tenant, committed, ephemeral } =
-            Forked::decode(&reply.header).map_err(|_| Errno::EIO)?;
-        if ephemeral {
-            Ok(CellSnapshot::LocalEphemeral { tenant, cell: self.cell, committed })
-        } else {
-            Ok(CellSnapshot::Version(CellVersion { tenant, cell: self.cell, version }))
-        }
-    }
-
-    /// Makes a version of the cell, once nothing is open
-    /// ([`OpenCell::is_quiescent`](crate::OpenCell::is_quiescent)), as with its guest's
-    /// filesystem frozen, `EBUSY` otherwise: what a VM snapshot holds, which any number of hosts
-    /// fork at once ([`DaemonConnection::open_forked`]), and none writes. `ENOTSUP` for an
-    /// ephemeral cell, which has no versions.
-    pub fn make_version(&self) -> Result<CellVersion> {
-        if self.ephemeral {
-            return Err(Errno::ENOTSUP);
-        }
-        match self.snapshot_cell()? {
-            CellSnapshot::Version(version) => Ok(version),
-            CellSnapshot::LocalEphemeral { .. } => Err(Errno::ENOTSUP),
-        }
+        let Forked { version, tenant } = Forked::decode(&reply.header).map_err(|_| Errno::EIO)?;
+        Ok(CellVersion { tenant, cell: self.cell, version })
     }
 
     /// cladefs: drops the version `version`, which [`CellClient::make_version`] made on this

@@ -152,9 +152,6 @@ pub enum SeedProfile {
     EphemeralDisk,
     /// Ephemeral live handover + abort/cancel churn.
     EphemeralAborts,
-    /// Negative-rule focus for `wal_follows` (ported from `local_cell::sim`): `Ordered` + `Wal`
-    /// commits interleaved with host restarts, disk loss, and cross-host takes.
-    WalFollows,
 }
 
 impl SeedProfile {
@@ -195,7 +192,7 @@ impl SeedProfile {
         let buggify_salt = (rng.next_u64() & 0xffff) as u16;
         // Drawn last, so that the seeds kept draw the rest as they did.
         config.low_recovery_limit = matches!(self, Self::PeerWal | Self::Swarm) && rng.chance(1, 2);
-        if config.peers && self != Self::WalFollows && rng.chance(1, 3) {
+        if config.peers && rng.chance(1, 3) {
             let at = rng.range(first, ops.len() + 1);
             ops.splice(at..at, a_move_then_its_targets_end(&mut rng));
         }
@@ -325,80 +322,11 @@ impl SeedProfile {
                 cfg.extra_rw_disks = 2;
                 cfg.more_cache_shards = 1;
             }
-            Self::WalFollows => {
-                cfg.host_count = 2;
-                cfg.peers = true;
-                cfg.alternating_zones = false;
-                cfg.nvme_latency = false;
-                cfg.initial_bucket_faults = BucketFaultLevel::Healthy;
-                cfg.buggify = true;
-            }
         }
         cfg
     }
 
     fn push_initial_ops(self, rng: &mut Rng, ops: &mut Vec<Op>) {
-        // WalFollows: construct a diverged local upload WAL on host 1 (BlackHole -> local Ordered
-        // free/write -> disk-preserving crash -> host 2 takes & uploads new commit -> host 1
-        // restarts & takes back with stale local WAL on disk -> rebase must detect divergence!).
-        if self == Self::WalFollows {
-            ops.push(Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Ordered,
-                ephemeral: false,
-                large_cap: false,
-                short_upload_interval: false,
-            });
-            ops.push(Op::GuestOpen { cell_idx: 0 });
-            ops.push(Op::GuestWriteCommit {
-                cell_idx: 0,
-                commit: SimCommit::Uploaded,
-                size: WriteSize::Block4K,
-                burst_len: 2,
-                salt: rng.next_u8(),
-            });
-            ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
-            // Host 1 frees an extent locally while bucket is blackholed (creates un-uploaded local WAL).
-            ops.push(Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered });
-            ops.push(Op::GuestWriteCommit {
-                cell_idx: 0,
-                commit: SimCommit::Ordered,
-                size: WriteSize::Block4K,
-                burst_len: 1,
-                salt: rng.next_u8(),
-            });
-            // Flush local WAL segment to host 1's disk before crash (bucket stays blackholed!).
-            ops.push(Op::AdvanceTime { millis: 1500 });
-            // Crash host 1 preserving its local disk (and stale un-uploaded WAL!).
-            ops.push(Op::CrashHost { host: 1, lose_disk: false, restart_now: false });
-            ops.push(Op::BucketFault { level: BucketFaultLevel::Healthy });
-            // Host 2 takes the cell, observes extent 1 still live (settling it durable!), and
-            // uploads a new durable commit, diverging from host 1's stale local WAL!
-            ops.push(Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false });
-            ops.push(Op::GuestReadVerify { cell_idx: 0 });
-            ops.push(Op::GuestWriteCommit {
-                cell_idx: 0,
-                commit: SimCommit::Uploaded,
-                size: WriteSize::Block4K,
-                burst_len: 2,
-                salt: rng.next_u8(),
-            });
-            // Host 1 restarts with its stale local disk and re-places via TakeCell -> PlaceCell!
-            ops.push(Op::RestartHost { host: 1 });
-            ops.push(Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false });
-            ops.push(Op::GuestWriteCommit {
-                cell_idx: 0,
-                commit: SimCommit::Uploaded,
-                size: WriteSize::Block4K,
-                burst_len: 1,
-                salt: rng.next_u8(),
-            });
-            ops.push(Op::GuestReadVerify { cell_idx: 0 });
-            return;
-        }
-
         let (kind, fsync, ephemeral) = match self {
             Self::PeerWal => (SimCellKind::Disk, SimFsync::Wal, false),
             Self::Ephemeral | Self::EphemeralDisk | Self::EphemeralAborts => {
@@ -454,7 +382,7 @@ impl SeedProfile {
             };
         }
         match self {
-            Self::PeerWal | Self::WalFollows => match r % 16 {
+            Self::PeerWal => match r % 16 {
                 0 => Op::GuestOpen { cell_idx: a },
                 1..=4 => Op::GuestWriteCommit {
                     cell_idx: a,

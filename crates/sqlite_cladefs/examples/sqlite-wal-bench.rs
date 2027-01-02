@@ -30,7 +30,7 @@ use futures::TryStreamExt as _;
 use local_cell::peer_wal::{
     InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalStore,
 };
-use local_cell::{Description, HeldParts, HostDir, LocalCell, Options as LocalOptions};
+use local_cell::{Described, Description, HeldParts, HostDir, LocalCell, Options as LocalOptions};
 use object_store::ObjectStore as _;
 use object_store::memory::InMemory;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
@@ -359,9 +359,9 @@ impl SqliteEnv {
             let recovering = host_fs::blocking_async(move || {
                 std::fs::create_dir_all(&dir_for_make).unwrap();
                 let dir = HostDir::new(&dir_for_make).unwrap();
-                LocalCell::make(&dir, description, Some("memory:///sqlite-wal-bench"), Some(kind))
-                    .unwrap();
-                LocalCell::recover_unmade(dir).unwrap()
+                LocalCell::make(&dir, description).unwrap();
+                let described = Described::kept(description, "memory:///sqlite-wal-bench", kind);
+                LocalCell::recover(dir, described).unwrap()
             })
             .await;
             let uploading = local_cell::upload::Options {
@@ -386,17 +386,7 @@ impl SqliteEnv {
             )
             .await
             .unwrap();
-            let local_made = Arc::clone(&local);
-            host_fs::blocking_async(move || local_made.made().unwrap()).await;
-            let opened = Opened {
-                local,
-                bucket: Arc::clone(&self.bucket),
-                uploader,
-                owned_bucket_child: false,
-                created_dir_inode: None,
-                holder: id + if create_in_bucket { 0 } else { 1000 },
-                token: 1,
-            };
+            let opened = Opened { local, bucket: Arc::clone(&self.bucket), uploader };
             let arena = cladefs_core::pages::Arena::new_on(&self.host).unwrap();
             let opening = Opening::keeping_on(
                 Arc::clone(&self.host),
@@ -404,7 +394,7 @@ impl SqliteEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.unwrap()
+            opening.opened(&cell_dir, opened).await.unwrap()
         });
         (Arc::new(open_cell), cell_dir)
     }

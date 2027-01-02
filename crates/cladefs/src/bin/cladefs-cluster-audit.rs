@@ -12,9 +12,9 @@
 //!   2. Checks `/proc/<pid>/fd` against `--max-fds` for file-descriptor leaks.
 //!   3. When `--check-drain-ms > 0`, sends `SIGTERM` to `cladefsd` and verifies it exits cleanly
 //!      within the deadline (catching shutdown/drain wedges).
-//!   4. Walks `--data-root` (`/data/cells`, `/data/jbod0`, `/data/jbod1`, `/data/ephemeral`) for
-//!      post-drain on-disk metadata contradictions and re-scans `/tmp/logs/cladefsd.log` to catch
-//!      any drop-time panics (such as `OpenCell::drop`).
+//!   4. Checks the journals in `/data/ephemeral` (below `--data-root`), which the daemon left as it
+//!      drained, and re-scans `/tmp/logs/cladefsd.log` to catch any drop-time panics (such as
+//!      `OpenCell::drop`).
 //! - `cluster`: runs on `driver` after the workload finishes:
 //!   1. Reads `--model` JSON (if present) and fetches live bucket keys from `--s3` via
 //!      `GET /_audit/keys?bucket=<bucket>` (falling back to unsigned S3 ListObjectsV2
@@ -29,7 +29,6 @@
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod imp {
     use anyhow::{Context, Result, anyhow, bail};
-    use cladefs_core::cell_dir;
     use falsim_harness::cluster_audit::{one_line, parse_http_endpoint};
     use serde_json::Value;
     use std::fs;
@@ -45,7 +44,6 @@ mod imp {
     const DEFAULT_BUCKET: &str = "cladefs";
     const DEFAULT_CLUSTER_DRAIN_MS: u64 = 3000;
     const EPHEMERAL_HOST_HEADER: &str = "cladefs ephemeral host ";
-    const MAX_WALK_DEPTH: usize = 8;
 
     fn usage() -> &'static str {
         "usage:\n  \
@@ -247,101 +245,6 @@ mod imp {
         }
     }
 
-    #[derive(Default)]
-    struct HygieneStats {
-        cells_scanned: usize,
-        ephemeral_files: usize,
-        unmade: usize,
-        promoting: usize,
-        offered: usize,
-        staged: usize,
-        store_deleted: usize,
-    }
-
-    fn audit_cell_dir(dir: &Path, stats: &mut HygieneStats) {
-        let has_store = dir.join(local_cell::DESCRIPTION).is_file();
-        let has_store_deleted = dir.join("store.deleted").is_file();
-        let has_unmade = dir.join("unmade").exists();
-        let has_promoting = dir.join(local_cell::PROMOTING_MARKER).exists();
-        let has_offered = dir.join(cell_dir::OFFERED).exists();
-        let has_staged = dir.join(cell_dir::STAGED).exists();
-
-        if !(has_store
-            || has_store_deleted
-            || has_unmade
-            || has_promoting
-            || has_offered
-            || has_staged)
-        {
-            return;
-        }
-
-        stats.cells_scanned += 1;
-        if has_unmade {
-            stats.unmade += 1;
-        }
-        if has_promoting {
-            stats.promoting += 1;
-        }
-        if has_offered {
-            stats.offered += 1;
-        }
-        if has_staged {
-            stats.staged += 1;
-        }
-        if has_store_deleted {
-            stats.store_deleted += 1;
-        }
-
-        // Invariant 1: `commit_delete_host` atomically renames `store` -> `store.deleted`, and no
-        // code path ever creates a live `store` inside a tombstoned directory.
-        if has_store && has_store_deleted {
-            audit_fail(
-                "metadata_hygiene",
-                "METADATA_HYGIENE_CORRUPT",
-                &format!("cell directory {} contains both store and store.deleted", dir.display()),
-            );
-        }
-    }
-
-    fn walk_cell_tree(dir: &Path, depth: usize, stats: &mut HygieneStats) {
-        if depth > MAX_WALK_DEPTH {
-            return;
-        }
-        let Ok(meta) = fs::symlink_metadata(dir) else {
-            return;
-        };
-        if !meta.is_dir() {
-            return;
-        }
-
-        audit_cell_dir(dir, stats);
-
-        // Once inside a cell directory, don't recurse into its internal extent/segment/log dirs.
-        if dir.join(local_cell::DESCRIPTION).exists()
-            || dir.join("store.deleted").exists()
-            || dir.join("unmade").exists()
-        {
-            return;
-        }
-
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if name == "part-cache" {
-                continue;
-            }
-            if let Ok(ft) = entry.file_type()
-                && ft.is_dir()
-            {
-                walk_cell_tree(&path, depth + 1, stats);
-            }
-        }
-    }
-
     fn is_ephemeral_staged(path: &Path) -> bool {
         path.file_name()
             .and_then(|n| n.to_str())
@@ -414,13 +317,15 @@ mod imp {
         }
     }
 
-    fn audit_ephemeral_dir(eph_dir: &Path, stats: &mut HygieneStats) {
+    /// Checks the journals in `eph_dir`, if it is there, and returns how many there are.
+    fn audit_ephemeral_dir(eph_dir: &Path) -> usize {
+        let mut files = 0;
         if !eph_dir.is_dir() {
-            return;
+            return files;
         }
         let incarnation = eph_dir.join("incarnation");
         if incarnation.is_file() {
-            stats.ephemeral_files += 1;
+            files += 1;
             verify_ephemeral_record(&incarnation);
         }
         for sub in ["cells", "accepted"] {
@@ -436,11 +341,12 @@ mod imp {
                 if let Ok(ft) = entry.file_type()
                     && ft.is_file()
                 {
-                    stats.ephemeral_files += 1;
+                    files += 1;
                     verify_ephemeral_record(&path);
                 }
             }
         }
+        files
     }
 
     fn cmd_host(args: &[String]) -> Result<()> {
@@ -580,32 +486,17 @@ mod imp {
             }
         }
 
-        // Check 4: Post-drain on-disk metadata hygiene + post-drain daemon log re-scan.
-        let mut stats = HygieneStats::default();
-        for sub in ["cells", "jbod0", "jbod1"] {
-            let root = cfg.data_root.join(sub);
-            if root.is_dir() {
-                walk_cell_tree(&root, 0, &mut stats);
-            }
-        }
-        audit_ephemeral_dir(&cfg.data_root.join("ephemeral"), &mut stats);
+        // Check 4: Post-drain ephemeral journals + post-drain daemon log re-scan.
+        let ephemeral_files = audit_ephemeral_dir(&cfg.data_root.join("ephemeral"));
 
         // Re-scan daemon log after SIGTERM drain to catch drop-time panics (e.g. `OpenCell::drop`).
         check_daemon_log(&cfg.log_file, "post-drain", pid.is_some());
 
         println!(
-            "HOST_AUDIT_OK pid={} fds={} drained_ms={} cells={} eph_files={} \
-             transient=(unmade={},promoting={},offered={},staged={},deleted={})",
+            "HOST_AUDIT_OK pid={} fds={} drained_ms={} eph_files={ephemeral_files}",
             pid.map_or_else(|| "none".to_owned(), |p| p.to_string()),
             observed_fds.map_or_else(|| "none".to_owned(), |n| n.to_string()),
             drained_ms.map_or_else(|| "skip".to_owned(), |ms| ms.to_string()),
-            stats.cells_scanned,
-            stats.ephemeral_files,
-            stats.unmade,
-            stats.promoting,
-            stats.offered,
-            stats.staged,
-            stats.store_deleted,
         );
         Ok(())
     }

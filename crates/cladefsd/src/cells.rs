@@ -11,22 +11,22 @@
 //! runtime's blocking threads ([`blocking`]), as do opening and closing a cell, which waits for
 //! another process's lock of it, and its cell's take from object storage.
 //!
-//! Who holds a cell, and what is open of it, is the daemon's one table's (`crate::cell_table`,
-//! TASK-160.8), each hold a value that lets the cell go as it is dropped. cladefs: a cell open is
-//! one instance ([`OpenCell`]): its writer's, if a connection writes it, which the daemon's work
-//! through it shares; or the one the cells a base is attached to share (backlog doc-10). No writer
-//! opens a cell others have open (`EBUSY`).
+//! Who holds a cell, and the cell in memory ([`LiveCell`]), is the daemon's one table's
+//! (`crate::cell_table`, TASK-160.8), each hold a value that lets the cell go as it is dropped. There
+//! is one cell in memory however many use it, each through a view of its own ([`OpenCell`]), which
+//! has its user's hold: its writer, if a connection writes it, which the daemon's work on it goes
+//! through; or the daemon. It stays there until all of it is uploaded and nobody has it
+//! ([`in_memory`]), so that a VM that comes back attaches to its cell as it is.
 
 use crate::Daemon;
 use crate::disks::DiskPool;
 use crate::storage::{daemon_bucket_on, part_cache, upload_closed, upload_interval_on};
 use bucket_cell::cell::Kind;
-use cladefs_core::cell_table::{self, CellTable};
-use cladefs_core::open_cell::{Opening, release_checked};
+use cladefs_core::cell_table::{self, CellTable, Holding};
+use cladefs_core::open_cell::{LiveCell, Opening, release};
 use cladefs_core::pages::Arena;
 use cladefs_core::read_only::VersionReader;
 use cladefs_core::{CellId, CellOf, Errno, ExtentInfo, OpenCell};
-use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -36,6 +36,7 @@ mod delete;
 mod fork;
 mod hold;
 mod leftovers;
+mod live;
 mod open;
 mod stat;
 mod wal;
@@ -45,19 +46,19 @@ pub(crate) use delete::*;
 pub(crate) use fork::*;
 pub(crate) use hold::*;
 pub(crate) use leftovers::*;
+pub(crate) use live::*;
 pub(crate) use open::*;
 pub(crate) use stat::*;
 pub(crate) use wal::*;
 
 /// The daemon's cells, by their keys ([`cell_dir_key`]): who holds each, a writer (a VM process's
-/// connection, or a cell embedded in the daemon's process) or the daemon working on it, and what
-/// is open of it, the cell its writer has open or a kept cell kept open for forks.
-pub(super) type Table = CellTable<dyn CellWriter, OpenCell, Kept>;
+/// connection, or a cell embedded in the daemon's process) or the daemon working on it, and the
+/// cell in memory, whoever holds it.
+pub(super) type Table = CellTable<dyn CellWriter, LiveCell>;
 
 /// A cell held (`daemon.table`): by a writer, or by the daemon working on it, which no writer
 /// opens meanwhile; until it is dropped.
-pub(super) type Hold = cell_table::Hold<dyn CellWriter, OpenCell, Kept>;
-pub(super) type AloneHold = cell_table::AloneHold<dyn CellWriter, OpenCell, Kept>;
+pub(super) type Hold = cell_table::Hold<dyn CellWriter, LiveCell>;
 
 /// cladefs: what writes a cell the daemon holds (board 13909): a VM process's connection
 /// ([`crate::server::Connection`]), or a cell the daemon's own process has open, with no VM process
@@ -79,6 +80,10 @@ pub(super) trait CellWriter: cell_table::Writer {
         &self,
         capacity: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>;
+    /// The PID of the VM process it writes its cell for, that process's own while this isn't
+    /// [going](cell_table::Writer::going): none of one in the daemon's own process, whose VMs, a
+    /// test's or an embedder's, it doesn't tell apart.
+    fn vm_process(&self) -> std::io::Result<Option<libc::pid_t>>;
     /// It, if it is a VM process's connection.
     #[cfg_attr(
         not(all(target_os = "linux", not(madsim))),
@@ -87,47 +92,38 @@ pub(super) trait CellWriter: cell_table::Writer {
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>>;
 }
 
+/// An ephemeral cell that the VM process `pid` has open, a disk's or its memory's, if it has any.
+pub(super) fn ephemeral_cell_of(
+    daemon: &Daemon,
+    pid: libc::pid_t,
+) -> std::io::Result<Option<CellId>> {
+    for (key, cell) in daemon.table.cells() {
+        if cell.is_ephemeral()
+            && let Some(writer) = daemon.table.writer(&key)
+            && writer.vm_process()? == Some(pid)
+            && !writer.going()
+        {
+            return Ok(Some(cell.cell()));
+        }
+    }
+    Ok(None)
+}
+
 /// Holds the cell `key` names on `daemon` for `connection` to write it, once a connection whose VM
-/// process is gone lets it go, waiting at most [`CLOSING_WAIT`] (`EBUSY`), holding no thread
-/// meanwhile: `EBUSY` while a connection not going writes it. cladefs: the cell kept open of it
-/// for forks, which the hold takes, closed, once the forks of it under way are done.
-#[cfg(not(madsim))]
+/// process is gone lets it go, or the daemon, waiting at most [`CLOSING_WAIT`] (`EBUSY`), holding no
+/// thread meanwhile: `EBUSY` while a connection not going writes it.
 pub(super) async fn hold_to_write(
-    daemon: &Arc<Daemon>,
+    daemon: &Daemon,
     key: &Path,
     connection: Weak<dyn CellWriter>,
 ) -> Result<Hold, Errno> {
-    let (hold, kept) = hold_to_write_taking_kept(daemon, key, connection).await?;
-    close_kept(daemon, kept).await;
-    Ok(hold)
-}
-
-/// Like [`hold_to_write`], returning any displaced [`Kept`] cell to the caller so an embedded
-/// opener can adopt a parked taken `OpenCell` in-place instead of closing and reopening it from
-/// the bucket (board 16873).
-pub(super) async fn hold_to_write_taking_kept(
-    daemon: &Arc<Daemon>,
-    key: &Path,
-    connection: Weak<dyn CellWriter>,
-) -> Result<(Hold, Option<Kept>), Errno> {
     daemon.table.hold_to_write(key, connection, CLOSING_WAIT).await
 }
 
-/// Like [`hold_to_write_taking_kept`] for background unattended uploads: waits for brief daemon
-/// holds (such as `StatCell`) or a closing foreground writer without firing `CloseRequest::Reopen`
-/// (`cut_short`) at its clean Peer WAL detach or close checkpoint.
-pub(super) async fn hold_to_upload_taking_kept(
-    daemon: &Arc<Daemon>,
-    key: &Path,
-    connection: Weak<dyn CellWriter>,
-) -> Result<(Hold, Option<Kept>), Errno> {
-    daemon.table.hold_to_upload(key, connection, CLOSING_WAIT).await
-}
-
-/// How long holding a cell waits for a connection whose VM process is gone (or an unattended
-/// uploader yielding to a foreground opener) to let it go: as a VM restored from a snapshot at
-/// once opens the cell its VM had (TASK-39.1). Must exceed two `ZOMBIE_HOLD`s (16 s) so an
-/// in-flight `head::take` or close step delayed by bucket tail latency does not return `EBUSY`.
+/// How long holding a cell waits for a connection whose VM process is gone, or the daemon at work on
+/// the cell, to let it go: as a VM restored from a snapshot at once opens the cell its VM had
+/// (TASK-39.1). Must exceed two `ZOMBIE_HOLD`s (16 s) so an in-flight `head::take` or close step
+/// delayed by bucket tail latency does not return `EBUSY`.
 pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// cladefs: how long control operations (`SyncCell`, `MakeVersion`, `DeleteCell`, `DropVersions`,
@@ -139,7 +135,7 @@ pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_s
 /// either used directly (where allowed) or refused `EBUSY` immediately (for exclusive ops like
 /// `DeleteCell`), mounted cells fail `EBUSY` immediately, and caller disconnects still abort the
 /// RPC promptly via `until_gone`.
-const CLOSE_WAIT: std::time::Duration = std::time::Duration::MAX;
+pub(crate) const CLOSE_WAIT: std::time::Duration = std::time::Duration::MAX;
 
 /// The path that names the cell at `path` in the daemon's [`table`]: whichever way a request
 /// names it.
@@ -183,7 +179,7 @@ mod shuttle_tests {
                 let fork = {
                     let daemon = daemon.clone();
                     thread::spawn(move || {
-                        match block_on(hold_to_fork_within(&daemon, path, Duration::ZERO)) {
+                        match block_on(hold_within(&daemon, path, Duration::ZERO)) {
                             Ok(held) => {
                                 thread::yield_now();
                                 assert!(daemon.table.try_hold(&cell_dir_key(path)).is_none());

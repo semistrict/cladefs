@@ -8,10 +8,11 @@
 //! encrypted (TASK-411.28), its raw files encrypted a sector at a time ([`SECTOR`]), AES-256-XTS,
 //! the sector's place in the file its tweak, under a key of the file's own: derived from the cell's
 //! DEK, the newest, and a salt drawn for the file ([`RawEncryption`]). Every write reaching such a
-//! file is whole sectors (TASK-411.8), so none reads, changes and writes a sector again. An open
-//! segment's salt and DEK are in its log's header, which is MACed, as its records are, under
-//! another subkey of the same DEK and salt (`wal::LogHeader`); a large extent's raw file never
-//! outlives its process (opening a cell removes those left), so its salt is kept in memory alone.
+//! file is whole sectors (TASK-411.8), so none reads, changes and writes a sector again. No
+//! raw file outlives its process, so its salt is kept in memory; an open segment's goes to its
+//! cell's backup peer too, with its DEK's name, in the header of the log the peer keeps of it,
+//! which is MACed, as the log's records are, under another subkey of the same DEK and salt
+//! ([`crate::peer_wal`]).
 //!
 //! cladefs: the file's key is an object's ([`extent_frame::ObjectKey::sectors`], TASK-411.23): a
 //! encrypted raw file framed in place is an object of its sectors as they are, its trailer naming
@@ -34,7 +35,8 @@ pub const SECTOR: u64 = extent_keys::xts::SECTOR as u64;
 const ENCRYPTING_MOST: usize = 1 << 20;
 const _: () = assert!((ENCRYPTING_MOST as u64).is_multiple_of(SECTOR));
 
-/// cladefs: how an encrypted cell's raw file is encrypted, and its log authenticated: under subkeys
+/// cladefs: how an encrypted cell's raw file is encrypted, and the log a backup
+/// peer keeps of it authenticated: under subkeys
 /// of its cell's DEK `key`, from a salt of the file's own, `salt` (TASK-411.5). Its sectors' key is
 /// the key of the object the file is once framed in place (TASK-411.23).
 pub(crate) struct RawEncryption {
@@ -57,7 +59,7 @@ impl RawEncryption {
         Self { key, salt, sectors, mac: dek.derive(&salt, &[b"cladefs raw file log mac"]) }
     }
 
-    /// The MAC of `bytes`, of the file's log, at `at` in it: so that none is taken for another's,
+    /// The MAC of `bytes`, of the log a backup peer keeps of the file, at `at` in it: so that none is taken for another's,
     /// moved in the log, nor of another file's.
     pub fn mac(&self, at: u64, bytes: &[u8]) -> [u8; MAC_LEN] {
         self.mac.mac(&at_bytes(at, bytes))
@@ -66,11 +68,6 @@ impl RawEncryption {
     /// Checks `mac` is the MAC of `bytes` at `at` in the file's log ([`RawEncryption::mac`]).
     pub fn verify(&self, at: u64, bytes: &[u8], mac: &[u8; MAC_LEN]) -> bool {
         self.mac.verify(&at_bytes(at, bytes), mac).is_ok()
-    }
-
-    /// Its sectors' key: the key of the object its raw file is once framed in place.
-    pub fn sectors(&self) -> &Arc<ObjectKey> {
-        &self.sectors
     }
 
     /// Encrypts `sectors` in place, whole sectors at `at`, a multiple of [`SECTOR`], in the file.
@@ -128,7 +125,7 @@ impl<F: File> RawFile<F> {
     }
 
     /// The file as it stores the bytes, encrypted: for a reader of them as stored, as a
-    /// log's records hold them (`wal::LogRecord`), syncs and writing back; and for an I/O of a
+    /// backup peer's records hold them, and writing back; and for an I/O of a
     /// caller's own, of bytes [`RawFile::read_range`] and [`RawFile::decrypt`] read, or that
     /// [`crate::Write::stored`] gives. Never for writing anything else, but a framing in place's
     /// tail, past its data (TASK-310), in the clear, as any object's is (TASK-411.23).
@@ -224,10 +221,6 @@ impl<F: File> File for RawFile<F> {
 
     fn size(&self) -> io::Result<u64> {
         self.file.size()
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        self.file.sync()
     }
 
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {

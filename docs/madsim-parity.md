@@ -84,7 +84,7 @@ Preserve targeted regression replay, full-suite sweeps, fresh deterministic reru
   Each schedule that asks to create a cell must succeed at least once.
   Each `Aimed` input must meet its own aims and each `Sought` family must meet all its aims in one of 2,000 attempts.
   Each of the 15 `aimed` records contains the exact decoded input.
-  Each of the 12 `sought` records gives the family index in `corpus::sought()` at that revision and its first input.
+  Each of the 10 `sought` records gives the family index in `corpus::sought()` at that revision and its first input.
   Use the generator with seeds 1 through `sought_among` to find a witness for the whole `reaches` list in a single run.
   Keep separate records when the same goal applies to different bucket backends.
   Report skipped, refused and failed operations separately.
@@ -96,36 +96,18 @@ Preserve targeted regression replay, full-suite sweeps, fresh deterministic reru
 
 ## A paired protocol defect
 
-Run the standing negative search and inspect the step outcomes.
+A protocol rule is shown needed by a pair of runs of one schedule: one fails with the rule off, and the other passes with it on.
+An unrelated failure, or one that the intact run has too, shows nothing of the rule.
 
-```sh
-bazel test --config=madsim //crates/cladefs:madsim_test \
-  --test_env=CLADEFS_SIM_STEPS=1 --test_output=all \
-  --test_arg=--exact --test_arg=logs_need_to_follow_needs_wal_follows --test_arg=--nocapture
-```
-
-On main at `0a77494a5`, the first `WalFollows` schedule (seed 1) reproduced the defect.
-Host A uploaded two extents on an Ordered disk cell, then acknowledged a local free and write with the bucket blackholed.
-A crashed with its disk retained.
-After the bucket healed, B took the cell, verified its contents and uploaded its own change.
-A restarted, took the cell back and uploaded again.
-With [the rebase rule](../crates/bucket_cell/src/wal.rs) disabled, the next read reported `LOST DURABLE EXTENT` with `Errno(ENOENT)`.
-The identical schedule passed with all rules enabled.
-The [search](../crates/cladefs/tests/sim/rules.rs) tracks the locally freed extent and requires the failure on A's first read after taking the cell back.
-The intact replay must verify that same extent without faults at that step.
-An unrelated panic or a later recovery read cannot satisfy the check.
-The complementary control in the shared model keeps the old log possible after a sync that uploaded no change (board 20040).
-
-The VM equivalent now lives in [tools/falsim/model_exploration.rs](../tools/falsim/model_exploration.rs) (`//tools/falsim:model_exploration`), driving `cladefs_model` directly through Falsim `v0.10.0` `Explore::operations()` / `sim::operations(...)` and named probe ordering against real `cladefsd` hosts and `cladefs-falsim-s3`.
-Under `--config=falsim*` on Linux only (never compiled into production builds), `CLADEFS_FALSIM_DISABLE_RULE=wal_follows` disables only the rebase guard inside the guest daemon while keeping the driver's `ClusterModel` oracle intact.
-Under the same `--config=falsim*` Linux-only gate, `CLADEFS_FALSIM_DISABLE_RULE=wal_preserve_on_take` disables only the backup-peer preservation rule during `head::take`, while `CLADEFS_PEER_WAL_TRACE_ADDR` streams real `bucket_cell::spec_trace::PeerWalEvent` post-states over TCP to [tools/falsim/model_wal_trace.rs](../tools/falsim/model_wal_trace.rs).
+The VM pair lives in [tools/falsim/model_exploration.rs](../tools/falsim/model_exploration.rs) (`//tools/falsim:model_exploration`), driving `cladefs_model` directly through Falsim `v0.10.0` `Explore::operations()` / `sim::operations(...)` and named probe ordering against real `cladefsd` hosts and `cladefs-falsim-s3`.
+Under `--config=falsim*` on Linux only (never compiled into production builds), `CLADEFS_FALSIM_DISABLE_RULE=wal_preserve_on_take` disables only the backup-peer preservation rule during `head::take`, and keeps the driver's `ClusterModel` oracle intact, while `CLADEFS_PEER_WAL_TRACE_ADDR` streams real `bucket_cell::spec_trace::PeerWalEvent` post-states over TCP to [tools/falsim/model_wal_trace.rs](../tools/falsim/model_wal_trace.rs).
 The trace collector orders events by per-process FIFO sequence (`proc_id`, `seq`) plus indexed physical cross-VM send-to-receive causality without reordering protocol safety edges (`PeerAppend` vs `AckViaPeer`, `FenceAndRead` vs `FinishRecovery`, `DeclarePeerLoss` vs `Take`, or `SweepReplica`).
 A backup's `DropReplica` comes after the writer's `SendDropReplica` that has the same `drop_id`, and a drop with a missing, unknown, duplicated or mismatched ID is rejected.
 Sequence numbers of different VMs are never compared.
 The collector fails hard on prefix/internal sequence gaps, sender drops, parse/framing errors, collector overflow, or cycles, waits for explicit per-operation terminal events (`Take`, `FinishRecovery`, `FinishDetach`, `FinishFailover`), and normalizes events with the same mapping as `crates/cladefs/tests/madsim/wal_trace.rs`.
 `wal_preserve_on_take_intact`, `wal_preserve_on_take_mutant_needs_rule`, and `peer_wal_trace_coverage` validate every trace against `spec_models::peer_wal_trace::validate_peer_wal_trace`; `model_profiles_and_corpus` uses the collector only to track live backup attachments under nemesis rather than validating full Peer WAL traces.
 For `wal_preserve_on_take`, the VM emits the actual head after takeover so the intact trace model rejects the missing `head_peer` (`PostStateMismatch` on `Action::Take`) at the exact same trace index where the mutated trace model confirms `InvariantViolated("AckedNeverLost")`.
-A named ordering alone proves neither defect.
+A named ordering alone does not prove the defect.
 
 ### Phase 2: paired defects and first profiles on Hotbed L0 (`v0.10.0`, no overrides)
 
@@ -133,10 +115,6 @@ All runs below executed on `vultr-ord-b92f` (`amd64`, `SANCOV=1`, `EXPLORE_JOBS=
 
 | Test case | Hotbed run ID | Result | Branches | Features | Probe orders / forks | Notes |
 |---|---|---|---:|---:|---:|---|
-| `wal_follows_intact` | `fsim-d552315c8e0f3f29` | Passed | 8 / 8 | 19,073 | 68 / 2 | Intact `cladefsd` rejects the diverged local WAL with `ESTALE` on `OpenCell`, drops the stale local copy, recovers from the bucket, and verifies the designated post-take-back witness read (`wal-follows-lost-durable-extent`: 2/2 true, `wal-follows-witness-verified`: 2 hits). |
-| `wal_follows_mutant_needs_rule` | `fsim-bce332b788482806` | Failed (expected) | 3 (2 failed) | 18,002 | 55 / — | With `CLADEFS_FALSIM_DISABLE_RULE=wal_follows`, `seed=4` fails specifically on `always "wal-follows-lost-durable-extent"` (`WAL_FOLLOWS WITNESS LOST DURABLE EXTENT ... sequence: 1099511627776: Errno(ENOENT)`) during the explicit post-take-back `Op::GuestReadVerify` on host A, and `seed=3` shrinks from 16 to 13 ops while preserving `CrashHost(lose_disk: false)` through the final `GuestReadVerify` (`LOST DURABLE EXTENT ... sequence: 4398046511104: Errno(ENOENT)`). |
-| `wal_follows` paired shrunk 13-op replay | `fsim-53503c0b2ee94e15` / `fsim-0f4692f2bdce1d47` | Mutant reproduced / Intact passed | 1 / 1 | — | — | Replaying the identical minimized 13-op `repro.json` (`seed=3, schedule=2`) reproduces `LOST DURABLE EXTENT ... sequence: 4398046511104: Errno(ENOENT)` in 2,285 ms with `wal_follows` disabled (`fsim-53503c0b2ee94e15`) and passes cleanly on the intact daemon (`fsim-0f4692f2bdce1d47`). |
-| `wal_follows` paired 16-op witness replay | `fsim-bd2554d7118383a8` / `fsim-8bc13d87c31b5c7c` | Mutant reproduced / Intact passed | 1 / 1 | — | — | Replaying the identical 16-op `seed=4, schedule=3` tape reproduces `always "wal-follows-lost-durable-extent"` (`WAL_FOLLOWS WITNESS LOST DURABLE EXTENT ... sequence: 1099511627776: Errno(ENOENT)`) in 2,291 ms with `wal_follows` disabled (`fsim-bd2554d7118383a8`) and passes cleanly on the intact daemon (`fsim-8bc13d87c31b5c7c`). |
 | `wal_preserve_on_take_intact` | `fsim-744bf65898bf36e5` | Passed | 8 / 8 | 21,061 | 46 / 2 | 3-host Peer WAL cluster with intact `cladefsd` passes full `spec_models::peer_wal_trace` validation (`wal-preserve-on-take` true 8/8) and witnesses remote backup recovery (`wal-preserve-on-take-recovered` true 8/8). |
 | `wal_preserve_on_take_mutant_needs_rule` | `fsim-81b7499cf5011756` | Failed (expected) | 2 (2 failed) | 9,291 | 6 / — | With `CLADEFS_FALSIM_DISABLE_RULE=wal_preserve_on_take`, `always "wal-preserve-on-take"` fails after intact trace validation rejects `Take head_peer: model=Some(...) impl=None` (`PostStateMismatch`) and the mutated model catches `InvariantViolated("AckedNeverLost")` at the same `Take` event (recorded run `ceaaf7bbc91daf8d`); `repro.json` shrinks the 9-op seed to 5 minimal ops. |
 | `wal_preserve_on_take` paired shrunk 5-op replay | `fsim-ce6c1e652e16f11a` / `fsim-4b2fad404f46e48b` | Mutant reproduced / Intact passed | 1 / 1 | — | — | Fresh `hotbed falsim replay-repro` of the identical minimized 5-op `repro.json` reproduces the exact `wal-preserve-on-take` failure in 874 ms wall time and 461 ms virtual time with `wal_preserve_on_take` disabled (`fsim-ce6c1e652e16f11a`, `reproduced: true`) and passes cleanly on the intact daemon (`fsim-4b2fad404f46e48b`, `passed: true`, 2,895 ms wall / 704 ms virtual). |
@@ -145,7 +123,7 @@ All runs below executed on `vultr-ord-b92f` (`amd64`, `SANCOV=1`, `EXPLORE_JOBS=
 | `model_corpus_ops` | `fsim-3f54d6e4ba8347e0` | Passed | 12 / 12 | 22,819 | 236 / 4 | Structured exploration seeded from decoded `cladefs_model::corpus` tapes and `SeedProfile::{Plain, Zombies}` under nemesis and disk faults passed with full final open + extent recovery verification. |
 | `model_profiles_and_corpus` | `fsim-cb1f05121aff63e8` | Passed | 16 / 16 | 39,222 | 345 / 1 | Expanded `cladefs_model` executor seeded from `SeedProfile::{PeerWal, Bases, Ephemeral, Swarm}`, `corpus::all_seeds()`, `corpus::rare_seeds()`, `corpus::aimed_seeds()`, and `corpus::sought()` under nemesis and disk faults recorded 18 / 48 completed `Op` variants, 14 milestones (11 / 65 `REQUIRED_MILESTONES`), and 250 total steps (194 effective — 168 succeeded, 11 refused, 15 failed — plus 56 skipped) via `CoverageReport::record_step`. |
 
-Against the `scripts/madsim-seeds.py parity` baseline inventory (48 operations, 65 required milestones, 24 Peer WAL core actions), real-VM `model_exploration` now closes both paired protocol defects (`wal_follows` and `wal_preserve_on_take`) with paired mutant-and-intact shrunk deterministic `replay-repro` artifacts and reaches 23 / 24 Peer WAL core actions (exceeding the 18 / 24 floor).
+Against the `scripts/madsim-seeds.py parity` baseline inventory (48 operations, 65 required milestones, 24 Peer WAL core actions), real-VM `model_exploration` has a paired mutant-and-intact shrunk deterministic `replay-repro` of `wal_preserve_on_take` and reaches 23 / 24 Peer WAL core actions (exceeding the 18 / 24 floor).
 
 ### Phase 3: the rest of the operations and the corpus
 
@@ -166,8 +144,6 @@ Steps are those that succeeded, were refused, failed and were skipped, over all 
 | `model_handover_corpus_second` | `fsim-35a6a436f75aa3ae` | Passed | 29 / 29 | 41,158 | 15 / 28 | 399 / 0 / 82 / 16 |
 | `model_corpus_ops` | `fsim-e4962b7b9e6831ec` | Passed | 12 / 12 | 24,328 | 17 / 8 | 97 / 5 / 18 / 34 |
 | `model_profiles_and_corpus` | `fsim-44441a7aa00daa62` | Passed | 16 / 16 | 48,345 | 32 / 35 | 165 / 7 / 14 / 48 |
-| `wal_follows_intact` | `fsim-9576ca978ee887f5` | Passed | 8 / 8 | 19,501 | 10 / 1 | 112 / 0 / 14 / 2 |
-| `wal_follows_mutant_needs_rule` | `fsim-ff77dc4cad4e87eb` | Failed (expected), on `lost-durable-extent` | 1 of 2 failed | 18,390 | — | — |
 | `wal_preserve_on_take_intact` | `fsim-953f5bdf1a64a861` | Passed | 8 / 8 | 21,179 | 7 / 4 | 72 / 0 / 0 / 0 |
 | `wal_preserve_on_take_mutant_needs_rule` | `fsim-f58e18f9afc5ed18` | Failed (expected), on `wal-preserve-on-take` | 2 of 2 failed | 9,274 | — | — |
 | `peer_wal_trace_coverage` | `fsim-424cabc3631033c7` | Passed | 4 / 4 | 29,230 | — | — |
@@ -176,9 +152,10 @@ Steps are those that succeeded, were refused, failed and were skipped, over all 
 
 Together they complete 47 of the 48 operations and reach 56 of the 65 required milestones, from 18 and 11 in Phase 2.
 Of 2,841 steps, 2,505 succeeded, 30 were refused, 177 failed and 129 were skipped.
-14 of the 15 `Aimed` records meet all their aims in one run of the unchanged schedule.
+These totals count two suites of a protocol rule that has no switch any more, `wal_follows`, and the corpus has changed since: all `Aimed` records but the last are others now, `Sought` family 6 has another aim, and four families are gone: two of a daemon that uploaded what the one before it had left on its disk, one of an owner that refused a take for the sake of another under way, and one, family 7, of a version's making that landed after one asked for later.
+14 of the 15 `Aimed` records of that time meet all their aims in one run of the unchanged schedule.
 The other, record 14, reaches `wal_declared_lost` but not `settled_by_a_sync`, for a cause not traced yet.
-One of the 12 `Sought` families has a witness, its first schedule: family 6.
+One of the 12 `Sought` families of that time has a witness, its first schedule: family 6.
 This is not parity with MadSim, which finds each family's aims within 2,000 schedules: the VM suites run one schedule of a family at most.
 
 | `Sought` family | Aim | Why it has no witness on VMs |
@@ -186,11 +163,7 @@ This is not parity with MadSim, which finds each family's aims within 2,000 sche
 | 0 | `wal_dropped_by_a_dying_daemon` | Not run. Needs the head read beneath the bucket's faults after a forced take that got no answer, which the executor does not do. |
 | 1, 2 | `wal_dropped_by_a_refused_take` | Not run. Needs that same reading of the head after a refused forced take. |
 | 3, 4, 5 | `wal_kept_by_a_refused_drop` | Not run. Needs it too, to say that the refused take never landed. |
-| 7 | `final_take_refused_beside_dead_backup` | Run. The owner refuses the first healed take, but the opening that it was busy with has ended its recovery by then, and the head names no backup. |
-| 8 | `told_version_dropped_late` | Run. The head names the version told made alone: the making that got no answer had not landed. |
-| 9 | `synced_since_a_reboot` | Not run. Needs a daemon that rebooted unasked noted before the next answer, which only the nemesis suites do. |
-| 10 | `version_made_since_a_reboot` | Not run. As family 9. |
-| 11 | `final_leftover_swept_without_peers` | Not run. Needs hosts without peers, which no VM suite sets up. |
+| 8 | `final_leftover_swept_without_peers` | Not run. Needs hosts without peers, which no VM suite sets up. |
 
 `stat_after_restart_needs_fix` is expected to fail until `wsi_PW4RiUM-er1HHoKP` is fixed: the first `StatCell` of a cell placed after its daemon restarted holds the cell while it waits 6.4 s for a take that only another holder ends, then answers `ESTALE`.
 The suites ask again.
@@ -213,8 +186,7 @@ These required milestones are not reached on VMs:
 | Milestone | Why |
 |---|---|
 | `wal_waited_for_room` | Production counts it in the `peer_wal.waited_for_room` probe, which the executor does not read from the daemon yet. |
-| `final_take_refused_beside_dead_backup` | The schedule of `Sought` family 7 runs, and lets go of the dead backup before the take is refused, above. |
-| `final_leftover_swept_without_peers` | Needs a cluster of hosts without peers (`Sought` family 11), which no VM suite sets up. |
+| `final_leftover_swept_without_peers` | Needs a cluster of hosts without peers (`Sought` family 8), which no VM suite sets up. |
 | `disk_taken_out` | Comes of `TakeDiskOut`, above. |
 | `closed_with_its_disk_out` | Comes of `TakeDiskOut`, above. |
 | `disk_call_failed` | Needs an I/O error on one call, which `DiskFault` does not inject on VMs, above. |

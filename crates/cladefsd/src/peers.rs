@@ -86,91 +86,62 @@ const CONNECTIONS_MOST: usize = 1024;
 #[cfg(not(madsim))]
 const PEER_NAME: &str = "cladefs-peer";
 
+/// What a hand-over sends of a cell: its files, and what its bucket lacks of it. A literal, not
+/// `Format::new`, whose arguments `scripts/format-freeze.py` reads: nothing keeps one, so that none is
+/// frozen, and hosts of two versions hand no cell over to each other, but let its VM go through the
+/// bucket.
+const HAND_OVER: formats::Format =
+    formats::Format { name: "cell hand-over", oldest: 1, current: 1 };
+
+/// The version of hand-overs this host sends and takes: [`HAND_OVER`]'s, or a test's, of a daemon of
+/// another build's (`peers::formats=return(N)`).
+fn hand_over() -> formats::Format {
+    fail::fail_point!("peers::formats", |value: Option<String>| {
+        // Text that is no number is version 0, which no build sends.
+        let version = value.and_then(|value| value.parse().ok()).unwrap_or(0);
+        formats::Format { oldest: version, current: version, ..HAND_OVER }
+    });
+    HAND_OVER
+}
+
 /// cladefs: the format versions `host` writes, its home bucket's storage version saying which of
 /// the bucket layout's (doc-28).
 pub(crate) fn formats_on(host: &cladefs_core::Host) -> Result<proto::Formats, formats::GateError> {
     let storage = host.bucket_host().ratchet().storage();
-    let mut versions = proto::Formats {
-        cell_directory: local_cell::FORMAT.current,
-        cell_records: cladefs_core::cell_dir::FORMAT.current,
+    Ok(proto::Formats {
+        // Builds before 2027-01, which hand over whole cell directories, read no version 0 of these.
+        cell_directory: 0,
+        cell_records: 0,
         extent_frame: extent_frame::FORMAT.current,
         bucket_layout: bucket_cell::layout::format_for_storage(storage)?,
-    };
-    // A test's daemon of another build's cell directories: `peers::formats=return(15)`.
-    if let Some(cell) = cell_directory_override() {
-        versions.cell_directory = cell;
-    }
-    Ok(versions)
+        hand_over: hand_over().current,
+    })
 }
 
-/// cladefs: a test failpoint (`peers::formats=return(N)`) overriding this host's cell directory
-/// version for both sending and receiving, simulating a peer of another build.
-fn cell_directory_override() -> Option<u32> {
-    fail::fail_point!("peers::formats", |value: Option<String>| {
-        // Unparseable failpoint text falls back to 0, which is outside every format's range.
-        Some(value.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0))
-    });
-    None
-}
-
-/// cladefs: the format families' versions a peer receiver reads.
-#[derive(Clone, Copy, Debug)]
-struct SupportedFormats {
-    cell_directory: formats::Format,
-    cell_records: formats::Format,
-    extent_frame: formats::Format,
-    bucket_layout: formats::Format,
-}
-
-impl SupportedFormats {
-    fn current() -> Self {
-        let cell_directory = match cell_directory_override() {
-            // A literal, not `Format::new`, whose arguments `scripts/format-freeze.py` reads.
-            Some(version) => {
-                formats::Format { name: local_cell::FORMAT.name, oldest: version, current: version }
-            }
-            None => local_cell::FORMAT,
-        };
-        Self {
-            cell_directory,
-            cell_records: cladefs_core::cell_dir::FORMAT,
-            extent_frame: extent_frame::FORMAT,
-            bucket_layout: bucket_cell::layout::FORMAT,
-        }
-    }
-
-    /// Checks a live migration's prepare versions: `cell_directory`, `cell_records`,
-    /// `extent_frame`, and `bucket_layout` must each be one this build reads.
-    fn check_migration(
-        &self,
-        migration: u64,
-        theirs: Option<proto::Formats>,
-    ) -> Result<(), Status> {
-        let Some(theirs) = theirs else {
-            return Err(Status::failed_precondition(format!(
-                "migration {migration:x}: the source named no format versions: refused"
-            )));
-        };
-        let reject = |why: String| {
-            Status::failed_precondition(format!(
-                "migration {migration:x}: the source's formats are not read here: {why}"
-            ))
-        };
-        self.cell_directory.check(theirs.cell_directory).map_err(|e| reject(e.to_string()))?;
-        self.cell_records.check(theirs.cell_records).map_err(|e| reject(e.to_string()))?;
-        self.extent_frame.check(theirs.extent_frame).map_err(|e| reject(e.to_string()))?;
-        self.bucket_layout.check(theirs.bucket_layout).map_err(|e| reject(e.to_string()))?;
-        Ok(())
-    }
-}
-
-/// cladefs: whether `theirs`, a live migration prepare's format versions, are ones this host
-/// reads (`FAILED_PRECONDITION` if absent, or not).
+/// cladefs: whether `theirs`, the format versions of the source of a hand-over, `migration`, are ones
+/// this host reads (`FAILED_PRECONDITION` if absent, or not).
 pub(crate) fn check_migration_formats(
     migration: u64,
     theirs: Option<proto::Formats>,
 ) -> Result<(), Status> {
-    SupportedFormats::current().check_migration(migration, theirs)
+    let Some(theirs) = theirs else {
+        return Err(Status::failed_precondition(format!(
+            "migration {migration:x}: the source named no format versions: refused"
+        )));
+    };
+    let read = [
+        (hand_over(), theirs.hand_over),
+        (extent_frame::FORMAT, theirs.extent_frame),
+        (bucket_cell::layout::FORMAT, theirs.bucket_layout),
+    ];
+    for (format, theirs) in read {
+        format.check(theirs).map_err(|refused| {
+            Status::failed_precondition(format!(
+                "migration {migration:x}: the source's formats are not read here: {refused}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Tracks how this daemon's peer list is governed: either via bucket-wide `events`

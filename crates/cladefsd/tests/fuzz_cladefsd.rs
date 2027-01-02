@@ -33,7 +33,7 @@ fn fuzz_migration_wire_and_validators() {
     .encode_to_vec();
 
     let formats_seed =
-        Formats { cell_directory: 22, cell_records: 1, extent_frame: 1, bucket_layout: 46 }
+        Formats { extent_frame: 1, bucket_layout: 46, hand_over: 1, ..Default::default() }
             .encode_to_vec();
 
     let cfg = FuzzConfig::new("cladefsd::migration_wire")
@@ -87,6 +87,7 @@ fn fuzz_migration_wire_and_validators() {
             cell_records: u.u32(),
             extent_frame: u.u32(),
             bucket_layout: u.u32(),
+            hand_over: u.u32(),
         };
         let _ = mig::check_migration_formats(u.u64(), Some(formats));
     });

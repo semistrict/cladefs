@@ -12,9 +12,11 @@
 //!   controlled backup handoff (`B1 -> B2`), uncontrolled backup failover via S3, uncontrolled
 //!   writer crash recovery (`Take -> FenceAndRead -> Upload -> Reanchor`), orphan self-drain on
 //!   the backup peer, and explicit operator double-loss declaration.
-//! - Closed cells whose logs stay on their hosts' disks (`CellLog`), the hand-over that moves one to
-//!   another host (`Move`), and the opening that goes on from such a log, whole, without the backup
-//!   peer (`SkipPeer`).
+//! - The hand-over that moves a cell from one daemon's memory to another's, with the commits that S3
+//!   lacks (`Move`): its target has them all, and needs no backup peer to go on. `handover` has how
+//!   the daemons come to that one write of the head.
+//!
+//! A cell is in its daemon's memory alone: whoever takes one has of it what S3 and the backup peer do.
 
 use stateright::{Model, Property, Representative};
 
@@ -53,30 +55,6 @@ pub struct ReplicaLog {
     pub held_mask: u8,
     /// The writer had it drop commits the bucket has (kept for a witness alone).
     pub trimmed: bool,
-}
-
-/// The write-ahead log of a closed cell on a host's disk, as its writer there left it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct CellLog {
-    /// Its last commit.
-    pub end: u8,
-    /// Its host knows that it holds every commit its writer made: not one that a crash of its
-    /// writer's process left, which may have answered for a commit once a peer had it, before it
-    /// was local.
-    pub whole: bool,
-    /// A hand-over brought it (kept for a witness alone).
-    pub moved: bool,
-}
-
-/// What the source of a hand-over said of the log it gave, the hand-over asked for again.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Said {
-    /// The host that the log is on.
-    pub to: u8,
-    /// The last commit of the log, which was whole.
-    pub through: u8,
-    /// `<C>head` names no other backup peer than it did then.
-    pub same_peer: bool,
 }
 
 impl ReplicaLog {
@@ -199,6 +177,8 @@ pub enum WriterPhase {
         fenced: bool,
         recovered_end: u8,
         orphan_drain: bool,
+        /// A hand-over brought the cell, whole to `recovered_end`: nothing of `prev_peer` is needed.
+        moved: bool,
     },
     /// Active (or zombie) writer serving commits in `epoch`.
     Serving { epoch: u8, committed: u8, max_peer_acked: u8, ctrl: PeerCtrl, masks: SegMasks },
@@ -230,13 +210,14 @@ impl WriterPhase {
 
     fn permute(self, map: [u8; NUM_HOSTS]) -> Self {
         match self {
-            Self::Recovering { epoch, prev_peer, fenced, recovered_end, orphan_drain } => {
+            Self::Recovering { epoch, prev_peer, fenced, recovered_end, orphan_drain, moved } => {
                 Self::Recovering {
                     epoch,
                     prev_peer: prev_peer.permute(map),
                     fenced,
                     recovered_end,
                     orphan_drain,
+                    moved,
                 }
             }
             Self::Serving { epoch, committed, max_peer_acked, ctrl, masks } => {
@@ -268,13 +249,12 @@ pub struct Rules {
     pub refuse_lost_peer_without_declare: bool,
     pub ack_only_joined: bool,
     pub bounded_backlog: bool,
-    pub skip_peer_only_if_whole: bool,
-    pub whole_only_while_named: bool,
-    /// An orphan drain leaves `<C>head` naming the directory it named.
-    pub orphan_drain_keeps_home: bool,
-    /// What a hand-over's source said of the log, said again, holds as long as `<C>head` names the
-    /// backup peer it named then: a writer since answers nobody by a peer of its own before that.
-    pub said_while_same_peer: bool,
+    /// A cell that may move to the daemon of its own backup peer is offered only once S3 has every
+    /// commit: the two daemons that had them would be one.
+    pub move_to_backup_waits_cold_ack: bool,
+    /// Such a move names no backup peer in `<C>head`: a taker would ask for one that ended with the
+    /// cell, and need an operator to get past it, though S3 has all.
+    pub move_clears_own_peer: bool,
     pub sweep_checks_head: bool,
     pub sweep_fenced: bool,
 }
@@ -300,10 +280,8 @@ impl Rules {
         refuse_lost_peer_without_declare: true,
         ack_only_joined: true,
         bounded_backlog: true,
-        skip_peer_only_if_whole: true,
-        whole_only_while_named: true,
-        orphan_drain_keeps_home: true,
-        said_while_same_peer: true,
+        move_to_backup_waits_cold_ack: true,
+        move_clears_own_peer: true,
         sweep_checks_head: true,
         sweep_fenced: true,
     };
@@ -327,13 +305,11 @@ pub struct PeerWalModel {
     pub allow_failover: bool,
     pub allow_orphan_drain: bool,
     pub allow_double_loss: bool,
-    /// Cells close with commits S3 lacks, their logs left on their hosts, and move between hosts.
+    /// Cells move between hosts, with commits that S3 lacks.
     pub allow_moves: bool,
     /// A writer may give up attaching a peer, and the `Drop` of an abandoned attach or of either end
     /// of a hand-off may be lost. Only traces need these steps, and exhaustive checks would grow.
     pub traced_aborts: bool,
-    /// Hand-overs are asked for again once their moves landed, their target's daemon restarted.
-    pub asks_again: bool,
     pub track_witnesses: bool,
     pub rules: Rules,
 }
@@ -353,13 +329,12 @@ impl PeerWalModel {
         allow_double_loss: true,
         allow_moves: false,
         traced_aborts: false,
-        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
 
     pub const DEEP_TAKEOVER: Self = Self {
-        max_commits: 1,
+        max_commits: 2,
         max_epochs: 3,
         max_crashes: 2,
         allow_handoff: false,
@@ -372,7 +347,6 @@ impl PeerWalModel {
         allow_double_loss: true,
         allow_moves: false,
         traced_aborts: false,
-        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -391,7 +365,6 @@ impl PeerWalModel {
         allow_double_loss: false,
         allow_moves: false,
         traced_aborts: false,
-        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -410,7 +383,6 @@ impl PeerWalModel {
         allow_double_loss: false,
         allow_moves: false,
         traced_aborts: false,
-        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -428,7 +400,6 @@ impl PeerWalModel {
         allow_double_loss: false,
         allow_moves: false,
         traced_aborts: false,
-        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -445,23 +416,13 @@ impl PeerWalModel {
     };
     pub const LIMITED: Self =
         Self { max_commits: 3, max_crashes: 1, recovery_limit: 1, ..Self::CORE };
-    /// Closed cells with commits S3 lacks, opened again and moved.
+    /// Cells that move with commits S3 lacks, their backup peers lost or not.
     pub const MOVES: Self = Self {
         max_commits: 1,
         max_epochs: 3,
-        allow_failover: false,
+        allow_lost_drops: true,
         allow_moves: true,
-        traced_aborts: false,
         ..Self::CORE
-    };
-    /// [`Self::MOVES`], and a target that crashes once its writer took the cell.
-    pub const MOVES_ASKED_AGAIN: Self = Self {
-        max_epochs: 4,
-        max_crashes: 1,
-        allow_orphan_drain: false,
-        allow_double_loss: false,
-        asks_again: true,
-        ..Self::MOVES
     };
     pub const LIMITED_HANDOFF: Self = Self { max_commits: 3, recovery_limit: 1, ..Self::HANDOFF };
 
@@ -491,13 +452,6 @@ pub struct State {
     pub replica: [Option<ReplicaLog>; NUM_HOSTS],
     /// Per-host writer session (may include zombies from earlier epochs).
     pub writer: [Option<WriterPhase>; NUM_HOSTS],
-    /// The host whose directory `<C>head` names (`copy`): 0 before the first take. An orphan drain
-    /// has none that is the cell, and names none (rule `orphan_drain_keeps_home`).
-    pub home: u8,
-    /// Per-host log of the closed cell on its disk.
-    pub log: [Option<CellLog>; NUM_HOSTS],
-    /// Of the last move, if its log was whole ([`PeerWalModel::asks_again`]).
-    pub said: Option<Said>,
     /// Highest commit ever acknowledged to the guest.
     pub acked: u8,
     /// True once an operator explicitly authorized loss via `DeclarePeerLoss`.
@@ -509,9 +463,9 @@ pub struct State {
     pub gap_corrupted: bool,
     /// True if a live peer ever refused a taker, holding more than one reads.
     pub take_refused: bool,
-    /// True if an orphan drain ever took the cell away from a whole log of commits S3 lacked: one
-    /// crash more, of the peer, would lose them.
-    pub whole_log_disowned: bool,
+    /// True if a crash ever took a cell that a hand-over brought together with the backup peer that
+    /// `<C>head` names.
+    pub moved_to_its_peer: bool,
     /// Crash counter.
     pub crashes: u8,
 
@@ -532,12 +486,12 @@ pub struct State {
     pub w_double_loss_declared: bool,
     pub w_full_peer_waited_for_s3: bool,
     pub w_append_after_trim: bool,
-    pub w_skipped_lost_peer: bool,
-    pub w_moved_past_lost_peer: bool,
-    pub w_orphan_took_from_whole_log: bool,
-    pub w_log_outlived_orphan_drain: bool,
-    pub w_said_again: bool,
-    pub w_skipped_peer_as_said_again: bool,
+    /// A cell moved with a commit that was answered for, and its target crashed before S3 had that.
+    pub w_moved_then_target_lost: bool,
+    /// As [`Self::w_moved_then_target_lost`], but its backup peer.
+    pub w_moved_then_peer_lost: bool,
+    /// A taker uploaded some of what it read of the peer, and not all.
+    pub w_half_recovered: bool,
     pub w_swept_fenced: bool,
 }
 
@@ -562,15 +516,12 @@ impl State {
                 self.writer[perm[1]].map(|w| w.permute(map)),
                 self.writer[perm[2]].map(|w| w.permute(map)),
             ],
-            home: if self.home == 0 { 0 } else { map[idx(self.home)] },
-            said: self.said.map(|said| Said { to: map[idx(said.to)], ..said }),
-            log: [self.log[perm[0]], self.log[perm[1]], self.log[perm[2]]],
             acked: self.acked,
             forced: self.forced,
             double_loss_occurred: self.double_loss_occurred,
             gap_corrupted: self.gap_corrupted,
             take_refused: self.take_refused,
-            whole_log_disowned: self.whole_log_disowned,
+            moved_to_its_peer: self.moved_to_its_peer,
             crashes: self.crashes,
             w_steady_peer_ack: self.w_steady_peer_ack,
             w_zero_pause_handoff: self.w_zero_pause_handoff,
@@ -587,12 +538,9 @@ impl State {
             w_double_loss_declared: self.w_double_loss_declared,
             w_full_peer_waited_for_s3: self.w_full_peer_waited_for_s3,
             w_append_after_trim: self.w_append_after_trim,
-            w_skipped_lost_peer: self.w_skipped_lost_peer,
-            w_moved_past_lost_peer: self.w_moved_past_lost_peer,
-            w_orphan_took_from_whole_log: self.w_orphan_took_from_whole_log,
-            w_log_outlived_orphan_drain: self.w_log_outlived_orphan_drain,
-            w_said_again: self.w_said_again,
-            w_skipped_peer_as_said_again: self.w_skipped_peer_as_said_again,
+            w_moved_then_target_lost: self.w_moved_then_target_lost,
+            w_moved_then_peer_lost: self.w_moved_then_peer_lost,
+            w_half_recovered: self.w_half_recovered,
             w_swept_fenced: self.w_swept_fenced,
         }
     }
@@ -619,10 +567,8 @@ pub enum Action {
     Take { h: u8, as_orphan_drain: bool },
     /// Recovering host `h` fences and reads `prev_peer`.
     FenceAndRead { h: u8 },
-    /// Recovering host `h` goes on from the cell's log on its own disk, `prev_peer` neither fenced
-    /// nor read, lost or not.
-    SkipPeer { h: u8 },
-    /// Recovering host `h` uploads recovered tail to S3 (`cold = max(cold, recovered_end)`).
+    /// Recovering host `h` uploads the next commit of the recovered tail to S3: one that ends before the
+    /// last leaves the next taker some of them in S3 and the rest on `prev_peer`.
     UploadRecovered { h: u8 },
     /// Recovering host `h` finishes recovery, clearing `head_peer = None` (and entering `Serving`
     /// unless `orphan_drain`, in which case it closes cleanly), and sends `Drop` to `prev_peer`.
@@ -643,9 +589,8 @@ pub enum Action {
     /// segment (`mid_segment == false`) or continuing the prior segment without a 4 KiB header
     /// (`mid_segment == true`).
     LocalCommit { h: u8, mid_segment: bool },
-    /// Serving host `h` has no record of commit `seq` to send a peer, and never will: it recovered
-    /// the commit from its own disk, or took the record from its outbox and attaching a peer
-    /// failed, or the request waiting for it gave up.
+    /// Serving host `h` has no record of commit `seq` to send a peer, and never will: it took the
+    /// record from its outbox and attaching a peer failed, or the request waiting for it gave up.
     LoseRecord { h: u8, seq: u8 },
     /// Serving host `h` appends commit `seq` to backup peer `b` (over TCP stream).
     PeerAppend { h: u8, b: u8, seq: u8 },
@@ -678,17 +623,12 @@ pub enum Action {
     /// Serving host `h` completes failover once S3 caught up, clearing `old` and moving to `Detached`.
     FinishFailover { h: u8 },
 
-    /// Serving host `h` closes the cell with no wait for S3, `head_peer` named still, its log left on
-    /// its disk: `whole`, or as a crash of its process leaves it, without the last commit.
-    Close { h: u8, whole: bool },
-    /// Recovering host `h` gives up opening the cell, which it took.
+    /// Recovering host `h` gives up opening the cell, which it took, with nothing read of `prev_peer`.
+    /// One that has its commits keeps them until S3 does.
     GiveUpOpening { h: u8 },
-    /// The closed cell on host `h` moves to host `to`, its log with it: one conditional write of
-    /// `<C>head` (`head_epoch + 1`, `head_peer` kept).
+    /// The cell of serving host `h` moves to host `to`, with every commit made: one conditional write
+    /// of `<C>head` (`head_epoch + 1`, `head_peer` kept unless it is at `to`), which its target sends.
     Move { h: u8, to: u8 },
-    /// The last move is asked for again of its target, which knows nothing of the log on its disk
-    /// since it crashed, and hears what the source said of it.
-    SayAgain { to: u8 },
 
     /// Serving host `h` starts clean writer shutdown (`Detach`).
     StartDetach { h: u8 },
@@ -718,15 +658,12 @@ impl State {
             draining: [false; NUM_HOSTS],
             replica: [None; NUM_HOSTS],
             writer: [None; NUM_HOSTS],
-            home: 0,
-            said: None,
-            log: [None; NUM_HOSTS],
             acked: 0,
             forced: false,
             double_loss_occurred: false,
             gap_corrupted: false,
             take_refused: false,
-            whole_log_disowned: false,
+            moved_to_its_peer: false,
             crashes: 0,
             w_steady_peer_ack: false,
             w_zero_pause_handoff: false,
@@ -743,12 +680,9 @@ impl State {
             w_double_loss_declared: false,
             w_full_peer_waited_for_s3: false,
             w_append_after_trim: false,
-            w_skipped_lost_peer: false,
-            w_moved_past_lost_peer: false,
-            w_orphan_took_from_whole_log: false,
-            w_log_outlived_orphan_drain: false,
-            w_said_again: false,
-            w_skipped_peer_as_said_again: false,
+            w_moved_then_target_lost: false,
+            w_moved_then_peer_lost: false,
+            w_half_recovered: false,
             w_swept_fenced: false,
         }
     }
@@ -788,47 +722,29 @@ impl State {
             || !self.replica[idx(p.host)].is_some_and(|log| model.is_full(log))
     }
 
-    /// The log on host `h`, if `<C>head` names its directory and no other took the cell since
-    /// (rule `whole_only_while_named`), and it is whole (rule `skip_peer_only_if_whole`).
-    fn whole_log(&self, h: u8, model: &PeerWalModel) -> Option<CellLog> {
-        self.log[idx(h)].filter(|log| {
-            (self.home == h || !model.rules.whole_only_while_named)
-                && (log.whole || !model.rules.skip_peer_only_if_whole)
-        })
+    /// The host that has the cell as a hand-over brought it, `head_peer` its source's still.
+    fn moved_to(&self) -> Option<u8> {
+        let moved_to = |h: &u8| {
+            matches!(
+                self.writer[idx(*h)],
+                Some(WriterPhase::Recovering { epoch, moved: true, .. }) if epoch == self.head_epoch
+            )
+        };
+        (1..=NUM_HOSTS as u8).find(moved_to)
     }
 
-    /// Drops the logs of the hosts whose directories `<C>head` no longer names, which nothing can go
-    /// on from again (rule `whole_only_while_named`).
-    fn drop_left_logs(&mut self, model: &PeerWalModel) {
-        if model.rules.whole_only_while_named {
-            for h in (1..=NUM_HOSTS as u8).filter(|&h| h != self.home) {
-                self.log[idx(h)] = None;
-            }
-        }
+    /// Whether `<C>head` names a backup peer on host `h`, which is there still.
+    fn live_peer_at(&self, h: u8) -> bool {
+        self.head_peer.is_some_and(|p| p.host == h && self.peer_is_live(p))
     }
 
-    /// `<C>head` names `peer` from now on, which a writer attached.
-    fn name_peer(&mut self, peer: PeerRef) {
-        self.head_peer = Some(peer);
-        if let Some(said) = &mut self.said {
-            said.same_peer = false;
-        }
+    /// Whether a writer serves the cell with every commit answered for in S3, of which there are.
+    fn serves_all_from_s3(&self) -> bool {
+        self.current_serving_writer().is_some() && self.acked > 0 && self.cold >= self.acked
     }
 
-    /// Whether a disk holds every commit answered for, its host knowing so, for the cell to be
-    /// opened there.
-    fn acked_in_whole_log(&self) -> bool {
-        self.home != 0
-            && self.log[idx(self.home)].is_some_and(|log| log.whole && log.end >= self.acked)
-    }
-
-    /// Whether the host whose directory `<C>head` names has the cell closed, its log whole.
-    fn whole_log_at_home(&self) -> bool {
-        self.home != 0 && self.log[idx(self.home)].is_some_and(|log| log.whole)
-    }
-
-    /// Notes that the last crash took the last of the commits S3 lacks, if it did: no live writer,
-    /// whole log nor taker that read them has them, and `head_peer` is dead too.
+    /// Notes that the last crash took the last of the commits S3 lacks, if it did: no live writer nor
+    /// taker that read them has them, and `head_peer` is dead too.
     fn note_double_loss(&mut self) {
         let recovered_in_flight = matches!(
             self.current_recovering_writer(),
@@ -837,7 +753,6 @@ impl State {
         if self.cold < self.acked
             && self.current_serving_writer().is_none()
             && !recovered_in_flight
-            && !self.acked_in_whole_log()
             && self.head_peer.is_some_and(|p| !self.peer_is_live(p))
         {
             self.double_loss_occurred = true;
@@ -909,8 +824,7 @@ impl State {
     /// or the operator forced loss, every acknowledged commit `<= acked` is either:
     /// 1. Already in S3 (`cold >= acked`),
     /// 2. Held by the live current-epoch writer (`committed >= acked`), or
-    /// 3. In the whole log of the closed cell, on the host whose directory `<C>head` names, or
-    /// 4. Recoverable contiguously from `head_peer` (or currently in `Recovering` with
+    /// 3. Recoverable contiguously from `head_peer` (or currently in `Recovering` with
     ///    `recovered_end >= acked`).
     pub fn acked_never_lost(&self, model: &PeerWalModel) -> bool {
         if self.forced || self.double_loss_occurred || self.cold >= self.acked {
@@ -936,9 +850,6 @@ impl State {
             if recovered_end >= self.acked {
                 return true;
             }
-        }
-        if self.acked_in_whole_log() {
-            return true;
         }
         // Otherwise (no live writer at `head_epoch`, e.g., writer crashed!), `head_peer` MUST
         // point to a live backup holding a contiguous tail covering `cold..=acked`!
@@ -1031,11 +942,8 @@ impl Model for PeerWalModel {
                         || !self.rules.refuse_lost_peer_without_declare
                 }
             };
-            {
+            if peer_ready_for_take {
                 for h in 1..=(NUM_HOSTS as u8) {
-                    if !peer_ready_for_take && state.whole_log(h, self).is_none() {
-                        continue;
-                    }
                     let already_current = matches!(
                         state.writer[idx(h)],
                         Some(
@@ -1075,21 +983,9 @@ impl Model for PeerWalModel {
                 continue;
             };
             match phase {
-                WriterPhase::Recovering {
-                    epoch,
-                    prev_peer,
-                    fenced,
-                    recovered_end,
-                    orphan_drain,
-                } => {
-                    if self.allow_moves {
-                        actions.push(Action::GiveUpOpening { h });
-                    }
-                    if !fenced && !orphan_drain && state.log[idx(h)].is_some() {
-                        // Kept by its take only if this may go on from it.
-                        actions.push(Action::SkipPeer { h });
-                    }
+                WriterPhase::Recovering { epoch, prev_peer, fenced, recovered_end, .. } => {
                     if !fenced {
+                        actions.push(Action::GiveUpOpening { h });
                         // Can fence & read if `prev_peer` is live (or if `check_incarnation` rule
                         // is mutated off, even a restarted host with wrong incarnation!).
                         if state.peer_is_live(prev_peer) || !self.rules.check_incarnation {
@@ -1140,10 +1036,19 @@ impl Model for PeerWalModel {
                             }
                         }
                     }
-                    if self.allow_moves {
-                        actions.push(Action::Close { h, whole: true });
-                        if committed > state.cold {
-                            actions.push(Action::Close { h, whole: false });
+                    if self.allow_moves
+                        && epoch == state.head_epoch
+                        && state.head_epoch < self.max_epochs
+                    {
+                        for to in 1..=(NUM_HOSTS as u8) {
+                            let may = !state.live_peer_at(to)
+                                || state.cold >= committed
+                                || !self.rules.move_to_backup_waits_cold_ack;
+                            // This model's hosts have one writer each, and one of an earlier epoch
+                            // may be left at `to`.
+                            if state.writer[idx(to)].is_none() && !state.draining[idx(to)] && may {
+                                actions.push(Action::Move { h, to });
+                            }
                         }
                     }
                     // Upload to S3 (succeeds only if `epoch == head_epoch`, modeling doc-33
@@ -1374,30 +1279,6 @@ impl Model for PeerWalModel {
             }
         }
 
-        // A hand-over of the closed cell, on the host whose directory `<C>head` names.
-        if self.allow_moves
-            && state.home != 0
-            && state.head_epoch < self.max_epochs
-            && state.log[idx(state.home)].is_some()
-            && state.writer[idx(state.home)].is_none()
-        {
-            for to in 1..=(NUM_HOSTS as u8) {
-                // One with a writer of an earlier epoch has another directory of the cell's, which
-                // this model's hosts keep one of.
-                if to != state.home && state.writer[idx(to)].is_none() {
-                    actions.push(Action::Move { h: state.home, to });
-                }
-            }
-        }
-        if let Some(Said { to, same_peer, .. }) = state.said
-            && (same_peer || !self.rules.said_while_same_peer)
-            && state.home == to
-            && state.writer[idx(to)].is_none()
-            && state.log[idx(to)].is_none()
-        {
-            actions.push(Action::SayAgain { to });
-        }
-
         // 3. Controlled backup shutdown (`SIGTERM`).
         if self.allow_handoff {
             for b in 1..=(NUM_HOSTS as u8) {
@@ -1422,9 +1303,7 @@ impl Model for PeerWalModel {
         // 5. Uncontrolled host crash/restart.
         if state.crashes < self.max_crashes {
             for h in 1..=(NUM_HOSTS as u8) {
-                let has_state = state.writer[idx(h)].is_some()
-                    || state.replica[idx(h)].is_some()
-                    || state.log[idx(h)].is_some();
+                let has_state = state.writer[idx(h)].is_some() || state.replica[idx(h)].is_some();
                 if has_state {
                     actions.push(Action::CrashHost { h });
                 }
@@ -1432,14 +1311,12 @@ impl Model for PeerWalModel {
         }
 
         // 6. Operator double-loss declaration (`lost-wal-volumes/<inc>`): only after confirming
-        //    both the backup peer AND any live current-epoch writer/recoverer are gone, and with
-        //    them any host that closed the cell, or was moved it, and has its whole log.
+        //    both the backup peer AND any live current-epoch writer/recoverer are gone.
         if self.allow_double_loss && state.lost_peer.is_none() {
             if let Some(p) = state.head_peer {
                 if !state.peer_is_live(p)
                     && state.current_serving_writer().is_none()
                     && state.current_recovering_writer().is_none()
-                    && !state.whole_log_at_home()
                 {
                     actions.push(Action::DeclarePeerLoss { b: p.host, inc: p.inc });
                 }
@@ -1453,16 +1330,6 @@ impl Model for PeerWalModel {
             Action::Take { h, as_orphan_drain } => {
                 let new_epoch = last.head_epoch + 1;
                 s.head_epoch = new_epoch;
-                if !as_orphan_drain {
-                    s.home = h;
-                    s.log[idx(h)] = last.whole_log(h, self);
-                } else if !self.rules.orphan_drain_keeps_home {
-                    s.home = 0;
-                }
-                s.drop_left_logs(self);
-                let had = last.cold < last.acked && last.acked_in_whole_log();
-                s.whole_log_disowned |= as_orphan_drain && had && !s.acked_in_whole_log();
-                s.w_orphan_took_from_whole_log |= self.track_witnesses && as_orphan_drain && had;
                 match last.head_peer {
                     Some(prev_peer) if self.rules.preserve_peer_on_take => {
                         s.writer[idx(h)] = Some(WriterPhase::Recovering {
@@ -1471,12 +1338,12 @@ impl Model for PeerWalModel {
                             fenced: false,
                             recovered_end: last.cold,
                             orphan_drain: as_orphan_drain,
+                            moved: false,
                         });
                     }
                     _ => {
                         // Either no `head_peer` existed, or `preserve_peer_on_take` was mutated off!
                         s.head_peer = None;
-                        s.log[idx(h)] = None;
                         s.writer[idx(h)] = Some(WriterPhase::serving(new_epoch, last.cold));
                     }
                 }
@@ -1518,59 +1385,39 @@ impl Model for PeerWalModel {
                     fenced: true,
                     recovered_end,
                     orphan_drain,
+                    moved: false,
                 });
             }
-            Action::SkipPeer { h } => {
-                let Some(WriterPhase::Recovering { epoch, prev_peer, orphan_drain, .. }) =
-                    last.writer[idx(h)]
-                else {
-                    return None;
-                };
-                let log = last.log[idx(h)]?;
-                if self.track_witnesses {
-                    let needed = last.cold < last.acked && !last.peer_is_live(prev_peer);
-                    s.w_skipped_lost_peer |= log.moved && needed;
-                    s.w_log_outlived_orphan_drain |= last.w_orphan_took_from_whole_log && needed;
-                    s.w_skipped_peer_as_said_again |=
-                        last.w_said_again && needed && log.end >= last.acked;
-                }
-                s.writer[idx(h)] = Some(WriterPhase::Recovering {
-                    epoch,
-                    prev_peer,
-                    fenced: true,
-                    recovered_end: log.end.max(last.cold),
-                    orphan_drain,
-                });
-            }
-            Action::GiveUpOpening { h } => {
-                s.writer[idx(h)] = None;
-                s.note_double_loss();
-            }
-            Action::Close { h, whole } => {
+            Action::GiveUpOpening { h } => s.writer[idx(h)] = None,
+            Action::Move { h, to } => {
                 let Some(WriterPhase::Serving { committed, .. }) = last.writer[idx(h)] else {
                     return None;
                 };
-                let end = if whole { committed } else { committed - 1 };
-                s.log[idx(h)] = Some(CellLog { end, whole, moved: false });
-                s.drop_left_logs(self);
+                let epoch = last.head_epoch + 1;
+                s.head_epoch = epoch;
+                // Its source sealed the cell before, and drops it.
                 s.writer[idx(h)] = None;
-                s.note_double_loss();
-            }
-            Action::Move { h, to } => {
-                s.head_epoch = last.head_epoch + 1;
-                s.home = to;
-                s.log[idx(to)] =
-                    last.log[idx(h)].map(|log| CellLog { moved: self.track_witnesses, ..log });
-                s.log[idx(h)] = None;
-                s.said = last.log[idx(h)]
-                    .filter(|log| self.asks_again && log.whole)
-                    .map(|log| Said { to, through: log.end, same_peer: true });
-            }
-            Action::SayAgain { to } => {
-                // The least its disk may have, which it looks at: with less, it takes nobody's word.
-                let end = last.said?.through;
-                s.log[idx(to)] = Some(CellLog { end, whole: true, moved: false });
-                s.w_said_again |= self.track_witnesses;
+                if self.rules.move_clears_own_peer && last.live_peer_at(to) {
+                    s.head_peer = None;
+                }
+                s.writer[idx(to)] = Some(match s.head_peer {
+                    Some(prev_peer) => WriterPhase::Recovering {
+                        epoch,
+                        prev_peer,
+                        fenced: true,
+                        recovered_end: committed,
+                        orphan_drain: false,
+                        moved: true,
+                    },
+                    // What S3 lacks, if anything, nobody was answered for, and the target uploads.
+                    None => WriterPhase::Serving {
+                        epoch,
+                        committed,
+                        max_peer_acked: last.cold,
+                        ctrl: PeerCtrl::Detached,
+                        masks: SegMasks::EMPTY,
+                    },
+                });
             }
             Action::UploadRecovered { h } => {
                 let Some(WriterPhase::Recovering { epoch, recovered_end, .. }) =
@@ -1584,8 +1431,9 @@ impl Model for PeerWalModel {
                     return Some(s);
                 }
                 if recovered_end > s.cold {
-                    s.cold = recovered_end;
+                    s.cold += 1;
                 }
+                s.w_half_recovered |= self.track_witnesses && s.cold < recovered_end;
             }
             Action::FinishRecovery { h, drop_lost } => {
                 let Some(WriterPhase::Recovering {
@@ -1603,12 +1451,6 @@ impl Model for PeerWalModel {
                     return Some(s);
                 }
                 s.head_peer = None;
-                if !orphan_drain {
-                    s.log[idx(h)] = None;
-                }
-                if self.track_witnesses {
-                    s.w_moved_past_lost_peer |= last.w_skipped_lost_peer && last.cold >= last.acked;
-                }
                 // Drop old peer replica after clearing `head_peer`.
                 if !drop_lost && last.inc[idx(prev_peer.host)] == prev_peer.inc {
                     if matches!(
@@ -1649,7 +1491,6 @@ impl Model for PeerWalModel {
                     }
                 }
                 s.head_peer = None;
-                s.log[idx(h)] = None;
                 s.writer[idx(h)] = Some(WriterPhase::serving(epoch, last.cold));
             }
             Action::StartAttach { h, b } => {
@@ -1711,7 +1552,7 @@ impl Model for PeerWalModel {
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
-                s.name_peer(target);
+                s.head_peer = Some(target);
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
@@ -1959,7 +1800,7 @@ impl Model for PeerWalModel {
                 *cas_sent = true;
                 let (epoch, old, new_peer) = (*epoch, *old, *new_peer);
                 if epoch == last.head_epoch && last.head_peer == Some(old) {
-                    s.name_peer(new_peer);
+                    s.head_peer = Some(new_peer);
                 }
             }
             Action::LandHandoffCas { h, drop_lost } => {
@@ -1977,7 +1818,7 @@ impl Model for PeerWalModel {
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
-                s.name_peer(new_peer);
+                s.head_peer = Some(new_peer);
                 // Drop `old`'s replica now that CAS succeeded.
                 if !drop_lost && last.inc[idx(old.host)] == old.inc {
                     s.replica[idx(old.host)] = None;
@@ -2092,13 +1933,17 @@ impl Model for PeerWalModel {
                 s.replica[idx(b)] = None;
             }
             Action::CrashHost { h } => {
+                if self.track_witnesses && last.acked > last.cold && last.moved_to().is_some() {
+                    s.w_moved_then_target_lost |= last.moved_to() == Some(h);
+                    s.w_moved_then_peer_lost |= last.live_peer_at(h);
+                }
+                s.moved_to_its_peer |= last.moved_to() == Some(h) && last.live_peer_at(h);
                 s.crashes = last.crashes + 1;
                 s.inc[idx(h)] = last.inc[idx(h)] + 1;
                 s.promised[idx(h)] = 0;
                 s.draining[idx(h)] = false;
                 s.replica[idx(h)] = None;
                 s.writer[idx(h)] = None;
-                s.log[idx(h)] = None;
                 s.note_double_loss();
             }
             Action::DeclarePeerLoss { b, inc } => {
@@ -2116,7 +1961,7 @@ impl Model for PeerWalModel {
             Property::always("NoGapCorruption", |_, s: &State| s.no_gap_corruption()),
             Property::always("NoSilentDoubleLoss", |_, s: &State| s.no_silent_double_loss()),
             Property::always("TakeNeverRefused", |_, s: &State| !s.take_refused),
-            Property::always("WholeLogNeverDisowned", |_, s: &State| !s.whole_log_disowned),
+            Property::always("PeerApartFromMoved", |_, s: &State| !s.moved_to_its_peer),
         ]
     }
 }
@@ -2133,7 +1978,7 @@ pub fn run_all(threads: usize) {
     //    - LOST_DROPS: replicas left behind by a `Drop` that never comes, which their hosts sweep.
     //    - LIMITED, LIMITED_HANDOFF: peers that refuse a taker more commits than one reads, and
     //      writers that go further than that ahead of S3.
-    //    - MOVES: closed cells with commits S3 lacks, opened again and moved, their peers lost.
+    //    - MOVES: cells moved with commits S3 lacks, their peers and targets lost.
     let (core_unique, _) = crate::check::check_intact_sym(PeerWalModel::CORE, threads);
     assert!(core_unique > 1_000, "unexpectedly small Core state space: {core_unique}");
     let (deep_unique, _) = crate::check::check_intact_sym(PeerWalModel::DEEP_TAKEOVER, threads);
@@ -2182,10 +2027,6 @@ pub fn run_all(threads: usize) {
     let (moves_unique, _) = crate::check::check_intact_sym(PeerWalModel::MOVES, threads);
     assert!(moves_unique > 1_000, "unexpectedly small Moves state space: {moves_unique}");
 
-    let (again_unique, _) =
-        crate::check::check_intact_sym(PeerWalModel::MOVES_ASKED_AGAIN, threads);
-    assert!(again_unique > 1_000, "unexpectedly small MovesAskedAgain state space: {again_unique}");
-
     let base_mut = PeerWalModel {
         max_commits: 1,
         max_epochs: 2,
@@ -2200,7 +2041,6 @@ pub fn run_all(threads: usize) {
         allow_double_loss: false,
         allow_moves: false,
         traced_aborts: false,
-        asks_again: false,
         track_witnesses: false,
         rules: Rules::ALL,
     };
@@ -2396,40 +2236,22 @@ pub fn run_all(threads: usize) {
             |m, s| s.acked_never_lost(m),
         ),
         (
-            "NoSkipPeerOnlyIfWhole",
+            "NoMoveToBackupWaitsColdAck",
             PeerWalModel {
-                rules: Rules { skip_peer_only_if_whole: false, ..Rules::ALL },
+                rules: Rules { move_to_backup_waits_cold_ack: false, ..Rules::ALL },
                 ..PeerWalModel::MOVES
             },
             "AckedNeverLost",
             |m, s| s.acked_never_lost(m),
         ),
         (
-            "NoWholeOnlyWhileNamed",
+            "NoMoveClearsOwnPeer",
             PeerWalModel {
-                rules: Rules { whole_only_while_named: false, ..Rules::ALL },
+                rules: Rules { move_clears_own_peer: false, ..Rules::ALL },
                 ..PeerWalModel::MOVES
             },
-            "AckedNeverLost",
-            |m, s| s.acked_never_lost(m),
-        ),
-        (
-            "NoOrphanDrainKeepsHome",
-            PeerWalModel {
-                rules: Rules { orphan_drain_keeps_home: false, ..Rules::ALL },
-                ..PeerWalModel::MOVES
-            },
-            "WholeLogNeverDisowned",
-            |_, s| !s.whole_log_disowned,
-        ),
-        (
-            "NoSaidWhileSamePeer",
-            PeerWalModel {
-                rules: Rules { said_while_same_peer: false, ..Rules::ALL },
-                ..PeerWalModel::MOVES_ASKED_AGAIN
-            },
-            "AckedNeverLost",
-            |m, s| s.acked_never_lost(m),
+            "PeerApartFromMoved",
+            |_, s| !s.moved_to_its_peer,
         ),
     ];
 
@@ -2526,19 +2348,38 @@ pub fn run_all(threads: usize) {
             "ReachesMovedPastLostPeer",
             PeerWalModel { max_crashes: 1, track_witnesses: true, ..PeerWalModel::MOVES },
             "MovedPastLostPeer",
-            |_, s| s.w_moved_past_lost_peer,
+            |_, s| s.w_moved_then_peer_lost && s.serves_all_from_s3(),
         ),
         (
-            "ReachesLogOutlivedOrphanDrain",
+            "ReachesRecoveredAfterMove",
             PeerWalModel { max_crashes: 1, track_witnesses: true, ..PeerWalModel::MOVES },
-            "LogOutlivedOrphanDrain",
-            |_, s| s.w_log_outlived_orphan_drain,
+            "RecoveredAfterMove",
+            |_, s| s.w_moved_then_target_lost && s.serves_all_from_s3(),
         ),
         (
-            "ReachesSkippedPeerAsSaidAgain",
-            PeerWalModel { track_witnesses: true, ..PeerWalModel::MOVES_ASKED_AGAIN },
-            "SkippedPeerAsSaidAgain",
-            |_, s| s.w_skipped_peer_as_said_again,
+            // Its replica left there, which no drop was lost of: a take would have dropped it.
+            "ReachesMovedToItsBackup",
+            PeerWalModel { max_crashes: 0, allow_lost_drops: false, ..PeerWalModel::MOVES },
+            "MovedToItsBackup",
+            |_, s| {
+                let Some((h, ..)) = s.current_serving_writer() else { return false };
+                let of_source = |log: ReplicaLog| {
+                    log.writer_epoch < s.head_epoch && s.acked > 0 && log.end >= s.acked
+                };
+                s.replica[idx(h)].is_some_and(of_source)
+            },
+        ),
+        (
+            // A taker that S3 has some commits of from the taker before it, and the peer the rest.
+            "ReachesTakenHalfUploaded",
+            PeerWalModel { track_witnesses: true, ..PeerWalModel::DEEP_TAKEOVER },
+            "TakenHalfUploaded",
+            |_, s| {
+                let Some((_, prev_peer, true, end)) = s.current_recovering_writer() else {
+                    return false;
+                };
+                s.w_half_recovered && prev_peer.epoch + 2 == s.head_epoch && end > s.cold
+            },
         ),
     ];
 

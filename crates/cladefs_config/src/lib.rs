@@ -398,8 +398,8 @@ pub struct DiskEntryConfig {
     /// Stable operator-facing identifier for this disk (defaults to `disk-<index>`).
     #[serde(default)]
     pub id: Option<String>,
-    /// Root directory owned by `cladefsd` on this filesystem (`cells/` and `part-cache/`
-    /// are managed automatically inside it).
+    /// Root directory owned by `cladefsd` on this filesystem, which keeps in it what it writes: a
+    /// `boot-<BOOT ID>/` of its own, and the `part-cache/` that the next daemon goes on with.
     pub path: PathBuf,
     /// Per-disk hard byte cap (`cells + reserve + pledged + cache`). Unset = uncapped (governed
     /// by filesystem free space minus headroom).
@@ -630,8 +630,8 @@ pub struct FuseConfig {
     /// The directory the daemon mounts its FUSE filesystem on, absolute: none if unset.
     #[serde(default)]
     pub mountpoint: Option<PathBuf>,
-    /// What `fsync(2)` and `fdatasync(2)` of a `volume.img` wait for: the commit `local` (the
-    /// default), or `uploaded`, in the bucket.
+    /// What `fsync(2)` and `fdatasync(2)` of a `volume.img` wait for: what a VM's flush of the
+    /// `cell` waits for (the default), or for the commit to be `uploaded`, in the bucket.
     #[serde(default)]
     pub fsync: FuseSync,
     /// The uid owning every file and directory of the mount (default: the daemon's).
@@ -656,10 +656,10 @@ pub struct FuseConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FuseSync {
-    /// Synced to the host's disk: what a VM's flush waits for.
+    /// The cell's own: what a VM's flush of it waits for.
     #[default]
-    Local,
-    /// In the bucket: for a host whose disk doesn't outlive it, as a container's.
+    Cell,
+    /// In the bucket, whatever the cell's own level is.
     Uploaded,
 }
 
