@@ -1244,10 +1244,9 @@ fn logs_put_after_takeovers() {
 #[test]
 fn a_random_ephemeral_run_needs_a_hand_over() {
     use sim::SeedProfile::{Ephemeral, EphemeralAborts, EphemeralDisk};
-    const SEEDS: u64 = 40;
-    for profile in [Ephemeral, EphemeralDisk, EphemeralAborts] {
+    for (profile, seeds) in [(Ephemeral, 40), (EphemeralDisk, 120), (EphemeralAborts, 40)] {
         let mut runs = std::collections::BTreeMap::<String, u64>::new();
-        for seed in 1..=SEEDS {
+        for seed in 1..=seeds {
             let mut trace = fuzz_engine::StateTrace::default();
             let report = sim::run_schedule(&profile.generate(seed), &mut trace);
             for (milestone, _) in report.milestone_counts {
@@ -1255,19 +1254,20 @@ fn a_random_ephemeral_run_needs_a_hand_over() {
             }
         }
         // Well below what they reach, for a change of the schedules not to trip it: of 200 runs of
-        // EphemeralDisk, whose disks fail, 41 in 100 hand a cell over.
+        // EphemeralDisk, whose disks fail, 38 in 100 hand a cell over, and 6 in 100 have one moved
+        // with no answer, for which that profile runs more seeds than the others.
         for (milestone, at_least) in [
-            ("ephemeral_handed_over", SEEDS / 4),
-            ("hand_over_disturbed", SEEDS / 3),
-            ("final_ephemeral_cell_verified", SEEDS / 3),
+            ("ephemeral_handed_over", seeds / 4),
+            ("hand_over_disturbed", seeds / 3),
+            ("final_ephemeral_cell_verified", seeds / 3),
             ("handover_taken_back", 1),
             ("handover_moved_unanswered", 1),
-            ("closed_with_its_disk_out", SEEDS / 10),
+            ("closed_with_its_disk_out", seeds / 10),
         ] {
             let reached = runs.get(milestone).copied().unwrap_or(0);
             assert!(
                 reached >= at_least,
-                "{reached} of {SEEDS} runs of {profile:?} reached {milestone}, not {at_least}: \
+                "{reached} of {seeds} runs of {profile:?} reached {milestone}, not {at_least}: \
                  {runs:?}"
             );
         }
