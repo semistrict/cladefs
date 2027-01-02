@@ -2182,7 +2182,7 @@ fn hand_over(swaps: u64, index: Option<local_cell::CellIndex>) -> crate::disks::
 /// Has the cell in the directory at `path` offered to another host, as a hand-over's source does, in
 /// memory as it is: the offer, and what its target is to have.
 fn offered(
-    daemon: &Arc<Daemon>,
+    daemon: &Arc<crate::Daemon>,
     path: &std::path::Path,
 ) -> (bucket_cell::head::handover::Offer, cladefs_core::open_cell::OfferedCell) {
     use crate::disks::CopyState;
