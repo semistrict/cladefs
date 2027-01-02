@@ -7,9 +7,9 @@
 //! reads (`abort_only_before_cas`, docs/design/peer-wal.md).
 
 use super::{
-    ATTACH_WITHIN, WalLatencyGuard, create_wal_disk, host_index_for_addr, lose_writer_with_a_tail,
-    open_cell_retrying, take_wal_cell, take_wal_request, wait_for_attached_peer,
-    wait_head_wal_peer_cleared, wal_block,
+    ATTACH_WITHIN, RemoveFailpoint, WalLatencyGuard, create_wal_disk, host_index_for_addr,
+    lose_writer_with_a_tail, open_cell_retrying, take_wal_cell, take_wal_request,
+    wait_for_attached_peer, wait_head_wal_peer_cleared, wal_block,
 };
 use crate::{Bound, Kept, connect, daemon_on, guest, hosts_keeping, manager};
 use bucket_cell::faults::{Odds, Seeded, SeededBackend};
@@ -601,18 +601,21 @@ async fn a_taker_taken_from_is_not_told_of_a_loss() {
     let mut takers = (2..=HOSTS).filter(|host| *host != peer);
     let (late, second) = (takers.next().unwrap(), takers.next().unwrap());
 
-    // The late one's host stops as its head lands, its next step to read the peer.
-    let late_node = node(late).id();
+    // The late one's host stops once it has the cell, as it is about to ask the peer.
+    let (sim, late_node) = (madsim::runtime::Handle::current().seed(), node(late).id());
     let (took_tx, took_rx) = futures::channel::oneshot::channel();
-    let mut took_tx = Some(took_tx);
-    reach.on_head(id, move |by, _, _| {
-        if by == late_node
-            && let Some(took) = took_tx.take()
+    let took_tx = Mutex::new(Some(took_tx));
+    let _fence = RemoveFailpoint("peer_wal::fence");
+    fail::cfg_callback("peer_wal::fence", move || {
+        let handle = madsim::runtime::Handle::current();
+        if (handle.seed(), madsim::plugin::node()) == (sim, late_node)
+            && let Some(took) = took_tx.lock().unwrap().take()
         {
-            madsim::runtime::Handle::current().pause(late_node);
+            handle.pause(late_node);
             took.send(()).unwrap();
         }
-    });
+    })
+    .unwrap();
     let taking = mgr.spawn(async move {
         connect(late).await.create_cell(take_wal_request(cell, 20, false)).await.map(drop)
     });
