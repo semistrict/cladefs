@@ -316,7 +316,8 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 Dropping a version that has children keeps its data until they go.
 
 **Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
-It survives what keeps the host's disk, supports host-local in-place suspend/resume, and moves to another host by hand-over.
+It lasts as long as its host's daemon runs, and no longer: one started again on the same disk has a new boot ID and no such cell.
+It supports host-local in-place suspend/resume, and moves to another host by hand-over.
 It is ephemeral until it is deleted.
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 

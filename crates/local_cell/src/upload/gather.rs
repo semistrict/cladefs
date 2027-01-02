@@ -261,6 +261,17 @@ fn maybe_compress_sectors(
     if out.len() < object.len() { Ok((out, true)) } else { Ok((object, false)) }
 }
 
+/// Why a segment wasn't read for its upload, as the bucket's writer goes by: its disk's error as it
+/// is, whose errno says whether it is tried again, whatever it came wrapped in.
+fn unread(err: anyhow::Error) -> std::io::Error {
+    let disk = err.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    match disk.map(|disk| (disk.raw_os_error(), disk.kind())) {
+        Some((Some(errno), _)) => std::io::Error::from_raw_os_error(errno),
+        Some((None, kind)) => std::io::Error::new(kind, err),
+        None => std::io::Error::other(err),
+    }
+}
+
 fn own_body(reader: ClosedOwn, stop_token: Option<std::sync::Weak<RunningUploader>>) -> Body {
     Body::new_async(reader.size, move || {
         let reader = reader.clone();
@@ -803,7 +814,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             if seg_parts[seg_idx].is_none() {
                                 let Some((parts, raw_footer)) =
                                     crate::framed::read_frame(&*files[seg_idx], &ring_view)
-                                        .map_err(std::io::Error::other)?
+                                        .map_err(unread)?
                                 else {
                                     return Err(std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
@@ -858,7 +869,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 seg_idx,
                                 &mut last_part,
                             )
-                            .map_err(std::io::Error::other)?;
+                            .map_err(unread)?;
                             payload.extend_from_slice(&bytes);
                         }
                         drop(last_part);
