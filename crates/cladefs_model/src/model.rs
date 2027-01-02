@@ -688,7 +688,7 @@ impl<Incarnation> CellModel<Incarnation> {
     /// A `DropCell` asked of `host` gave no answer: it names no plan or token, so it may still
     /// remove a copy of this cell on `host` (even one taken or handed over there later) until
     /// `host`'s daemon ends (`docs/operating.md`). While a guest holds the cell open on `host`,
-    /// `hold_for_removal` excludes `DropCell` until [`Self::guest_released`].
+    /// `DropCell` can't have it alone, as it must to remove it, until [`Self::guest_released`].
     pub fn drop_unanswered(&mut self, host: u8) {
         self.late_drops.insert(host);
         self.copy_in_doubt(host);
@@ -698,7 +698,7 @@ impl<Incarnation> CellModel<Incarnation> {
     }
 
     /// The last guest holding this cell on `host` released it: if an unanswered `DropCell` is still
-    /// in flight on `host`, it can now acquire `hold_for_removal` and drop the local copy.
+    /// in flight on `host`, it can now have the cell alone and drop the local copy.
     pub fn guest_released(&mut self, host: u8) {
         if host == self.owner && self.copy_may_be_dropped() {
             self.maybe_dropped();

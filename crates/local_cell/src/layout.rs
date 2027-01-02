@@ -100,8 +100,9 @@ pub(crate) fn framing_path(segment: SegmentId) -> String {
     format!("{}/framing-{}", cell_dir(SEGMENTS, segment.cell), Padded(segment.number))
 }
 
-/// The directories of a cell's files, each a directory for each cell's.
-pub(crate) const KINDS: [&str; 4] = [SEGMENTS, EXTENTS, OPEN_SEGMENTS, OPEN_EXTENTS];
+/// The directories of a cell's files, each a directory for each cell's: what a cell directory has, by
+/// which the guest tests' harness tells one from others.
+pub const KINDS: [&str; 4] = [SEGMENTS, EXTENTS, OPEN_SEGMENTS, OPEN_EXTENTS];
 
 /// Creates the directories of segments, extents and open files, and `cell`'s in each, where there are
 /// none.

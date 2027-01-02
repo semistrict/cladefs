@@ -402,7 +402,6 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
 SYNC_HOST_FS_LEGACY_FILES = (
     "/local_cell/src/dir.rs",
     "/local_cell/src/footprint.rs",
-    "/local_cell/src/host.rs",
 )
 
 

@@ -49,10 +49,6 @@ mod tests {
             ResourceTarget::parse("file:///tmp/my%20disk.ext4").unwrap(),
             ResourceTarget::File(PathBuf::from("/tmp/my disk.ext4"))
         );
-        assert_eq!(
-            ResourceTarget::parse("cladefs://dir/var/lib/cladefs/cell1").unwrap(),
-            ResourceTarget::CladefsDir { dir: PathBuf::from("/var/lib/cladefs/cell1") }
-        );
 
         // `cladefs://version/<tenant>/<cell>/<version>` uses Crockford base-32 (`CellId::from_str`)
         // by default so all-digit base-32 IDs match `cladefsctl` output, and supports `dec:` for
@@ -104,7 +100,7 @@ mod tests {
         assert!(ResourceTarget::parse("http://example.com/disk.img").is_err());
         assert!(ResourceTarget::parse("cladefs://socket/tmp/vm.sock").is_err());
         assert!(ResourceTarget::parse("cladefs://unknown/foo").is_err());
-        assert!(ResourceTarget::parse("cladefs://dir/bad%ZZ").is_err());
+        assert!(ResourceTarget::parse("cladefs://file/bad%ZZ").is_err());
     }
 
     #[test]

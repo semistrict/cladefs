@@ -260,7 +260,8 @@ The next daemon deletes it and never reads it; only the part cache beside it goe
 _Avoid_: store, store directory
 
 **Cell directory**: The directory holding a cell's segments on a managed disk (`<boot directory>/cells/<TENANT>/<CELL>.<COPY>`), of one **copy** of the cell.
-It is room for data that the daemon's memory points to: which of its bytes are the cell's, and where they belong, is in that memory alone (the cell's **index**), so nothing ever works out a cell from its directory.
+It is room for data that the daemon's memory points to, and nothing ever works out a cell from its directory.
+That memory alone has which cell it is, whether that is being made, is whole or is being removed, which of its bytes are the cell's, and where they belong (the cell's **index**).
 Control RPCs identify it by tenant and cell ID.
 _Avoid_: store, store directory
 
@@ -621,7 +622,7 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
 - **store**: retired for a cell on a host, in code too (2026-11-21, board 5622): its directory is the **cell directory** (`cell_dir`), the cell opened from it an **open cell** (`OpenCell`), and else just the **cell**.
   Left to the **extent store**, the component (`local_cell`, the daemon's storage).
   A CPU's is a **write** (a **store instruction** where a syscall's write could be meant).
-  The cell directory's files (`store`, `store.deleted`), some metric names and proto fields keep the word.
+  Some metric names and proto fields keep the word.
 - **volume**: retired.
   A cell's array of blocks, with no filesystem, is its **block device** (`block_device::BlockDevice`).
   `lost-wal-volumes/` and a disk root's `volume.sb` keep the word.

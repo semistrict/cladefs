@@ -559,8 +559,7 @@ pub async fn create_on(
     kind: cell::Kind,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    let (opened, making) =
-        create_unmade_on(host, path, capacity, of, kind, None, keeping).await?;
+    let (opened, making) = create_unmade_on(host, path, capacity, of, kind, None, keeping).await?;
     making.made();
     Ok(opened)
 }
@@ -1533,7 +1532,8 @@ pub async fn delete_on(
         if described.version.is_some() {
             return Ok(());
         }
-        let bucket = bucket_of_on(host, path, &described).await?;
+        let bucket = crate::caller::until_gone(bucket_of_on(host, path, &described));
+        let bucket = bucket.await.ok_or(Failure::Cancelled)??;
         if described.ephemeral {
             return end_ephemeral(host, path, &bucket, described.cell).await;
         }

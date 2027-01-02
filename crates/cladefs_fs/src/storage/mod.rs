@@ -63,25 +63,6 @@ impl Storage {
     /// The size of the blocks storage is read and written in. Storage sizes are multiples of it.
     pub const BLOCK_SIZE: u32 = host_cell::BLOCK_SIZE;
 
-    /// Opens a standalone disk cell at `path` on `host`, verifying its kind is `Kind::Disk`.
-    pub async fn read_disk_on(
-        host: &Arc<cladefs_core::Host>,
-        path: &Path,
-    ) -> Result<DeviceHolder, Error> {
-        let storage = Self::open_on(host, path).await?;
-        let cell = storage
-            .open_cell_weak()
-            .and_then(|weak| weak.upgrade())
-            .ok_or(cladefs_core::Errno::EIO)?;
-        let kind = cell.kind();
-        drop(cell);
-        if kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
-            storage.close().await;
-            return Err(cladefs_core::Errno::EINVAL.into());
-        }
-        Ok(storage.into_device())
-    }
-
     /// The image at `path` opened on `host`.
     pub async fn open_on(
         host: &Arc<cladefs_core::Host>,

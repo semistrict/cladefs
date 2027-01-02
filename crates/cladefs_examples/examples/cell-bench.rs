@@ -67,7 +67,9 @@
 //! three time a cell as the daemon runs it.
 
 use extent_device::ExtentId;
-use local_cell::{Described, Description, Dir, HeldParts, HostDir, LocalCell, MemDir, Opening, Options};
+use local_cell::{
+    Described, Description, Dir, HeldParts, HostDir, LocalCell, MemDir, Opening, Options,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

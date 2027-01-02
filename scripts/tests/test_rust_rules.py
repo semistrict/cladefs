@@ -354,7 +354,7 @@ class AsyncHostFs(unittest.TestCase):
             """), [])
         # Legacy files in SYNC_HOST_FS_LEGACY_FILES, host_fs itself, and non-simulated crates pass.
         sync_code = "fn f(p: &Path) { let _ = host_fs::read(p); }\n"
-        self.assertEqual(self.matches(sync_code, path="crates/local_cell/src/host.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/local_cell/src/footprint.rs"), [])
         self.assertEqual(self.matches(sync_code, path="crates/host_fs/src/aio.rs"), [])
         self.assertEqual(self.matches(sync_code, path="crates/cladefs_fuse/src/x.rs"), [])
         self.assertEqual(self.matches(sync_code, path="crates/cladefsd/src/tests.rs"), [])

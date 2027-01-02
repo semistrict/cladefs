@@ -596,8 +596,7 @@ async fn lifecycle(extents: u64, latency: Duration) {
     let snapshot = run.phase("snapshot", async || vm.make_version(None).await.unwrap()).await;
     run.phase("drop snapshot", async || vm.drop_versions(&[snapshot].into()).await.unwrap()).await;
     run.phase("close after snapshot", async || drop(vm)).await;
-    let deleting =
-        async |name: &str| host_cell::delete(&at(name), || Ok(1)).await.unwrap();
+    let deleting = async |name: &str| host_cell::delete(&at(name), || Ok(1)).await.unwrap();
     run.phase("delete", async || deleting("vm").await).await;
     // A sandbox that lived minutes: restored, written, closed, deleted. Its deletion.
     let short = taken.fork(at("short"), DEFAULT_TENANT).await.unwrap();
@@ -796,9 +795,8 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         vm.drop_versions(&[snap_id].into()).await.unwrap();
         vm.close().await.unwrap();
 
-        let (_, del_asked, del_events) = run
-            .asked(async || host_cell::delete(&at("vm"), || Ok(1)).await.unwrap())
-            .await;
+        let (_, del_asked, del_events) =
+            run.asked(async || host_cell::delete(&at("vm"), || Ok(1)).await.unwrap()).await;
         let del_checkpoints = del_events
             .iter()
             .filter(|ev| matches!(ev.kind, "get" | "get-range") && ev.key.contains("/ckpt/"))
@@ -818,11 +816,8 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         taken.fork(&at("unwritten"), DEFAULT_TENANT).await.unwrap();
         let unwritten = opened_read(&at("unwritten")).await;
         unwritten.close().await.unwrap();
-        let (_, del_unw_asked, del_unw_events) = run
-            .asked(async || {
-                host_cell::delete(&at("unwritten"), || Ok(1)).await.unwrap()
-            })
-            .await;
+        let (_, del_unw_asked, del_unw_events) =
+            run.asked(async || host_cell::delete(&at("unwritten"), || Ok(1)).await.unwrap()).await;
         assert_eq!(
             del_unw_events
                 .iter()

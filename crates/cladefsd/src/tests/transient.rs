@@ -1707,14 +1707,14 @@ fn controlled(
     (daemon, runtime, client)
 }
 
-/// A DropCell takes the cell's description out first. While its directory's sync fails, asked again
-/// or not, it removes nothing else: a power loss could bring the description back, and with it a
-/// cell whose files are gone (board 19979). Once the disk works again, the drop ends.
+/// A cell dropped while its disk refuses to remove a file is no cell from then on, whatever of it is
+/// on the disk still: it isn't found, and is asked for anew, in a directory of its own. What is left
+/// goes as the daemon's sweeps try it again, once the disk removes files, with no restart.
 #[test]
-fn a_drop_removes_nothing_before_the_description_is_surely_gone() {
+fn a_cell_dropped_on_a_disk_that_removes_nothing_goes_once_it_does() {
     use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
-    let syncs = fault_injection::syscalls::sync_calls().into_iter();
-    let rule = Rule::new(syncs.map(|call| (call, vec![libc::EIO]))).threads(the_daemons());
+    let removals = fault_injection::syscalls::removal_calls().into_iter();
+    let rule = Rule::new(removals.map(|call| (call, vec![libc::EIO]))).threads(the_daemons());
     let injector = Injector::install([&rule], fault_injection::seed());
     injector.exempt();
     let _bucket = Bucket::host();
@@ -1726,25 +1726,27 @@ fn a_drop_removes_nothing_before_the_description_is_surely_gone() {
     let dropping = DropCellRequest { tenant: made.tenant, cell: made.cell };
     let cell = cladefs_core::CellId { tenant: made.tenant, id: made.cell };
     let path = daemon.cell_path(cell).expect("a cell made is in the pool");
-    let files = || {
-        let entries = std::fs::read_dir(&path).unwrap();
-        entries.map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>()
-    };
     // Its opening closes behind CreateCell's answer.
     eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.cleanup_work.count() == 0);
+    let swept = || daemon.block_on(daemon.spawn(crate::copies::sweep_all(daemon))).unwrap();
 
     let failing = injector.fault(rule.under(&path));
-    runtime.block_on(client.drop_cell(dropping)).unwrap_err();
-    let left = files();
-    assert!(left.contains(std::ffi::OsStr::new(local_cell::DELETED)), "{left:?}");
-    assert!(left.len() > 1, "{left:?}");
-    for _ in 0..3 {
-        runtime.block_on(client.drop_cell(dropping)).unwrap_err();
-        assert_eq!(files(), left);
-    }
-    assert!(failing.end().total() > 0);
     runtime.block_on(client.drop_cell(dropping)).unwrap();
-    assert!(!path.exists());
+    assert!(path.exists(), "a file was removed: the disk refuses none");
+    swept();
+    assert!(path.exists() && daemon.host.local().removals() == [path.clone()]);
+    assert_eq!(daemon.cell_path(cell), None);
+    let again = runtime.block_on(client.drop_cell(dropping)).unwrap_err();
+    assert_eq!(again.code(), tonic::Code::NotFound, "{again}");
+    let taking = CreateCellRequest { tenant: made.tenant, cell: made.cell, ..making };
+    runtime.block_on(client.create_cell(taking)).unwrap();
+    let anew = daemon.cell_path(cell).expect("a cell made again is in the pool");
+    assert_ne!(anew, path);
+
+    assert!(failing.end().total() > 0);
+    swept();
+    assert!(!path.exists() && daemon.host.local().removals().is_empty());
+    assert_eq!(daemon.cell_path(cell), Some(anew));
 }
 
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
@@ -2028,30 +2030,6 @@ fn managed_surfaces_recover_after_fault_windows() {
     Arc::into_inner(services).expect("all probes joined").finish();
 }
 
-/// Regression test for ci-d554adc1 (Cluster E): overwriting `Leftover::Making` with
-/// `Leftover::Removal` in `DiskPool::leftovers` after a failed `DropCell` / `DeleteCell` must still
-/// clean up an `unmade` directory on `copies::sweep_all` instead of returning `Ok(())` and
-/// forgetting it on disk.
-#[test]
-fn sweep_all_cleans_unmade_dir_after_removal_leftover_overwrite() {
-    let _bucket = Bucket::host();
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, runtime, _client) = controlled(dir.path());
-    let pool = daemon.disk_pool().expect("disk pool configured");
-    let disk = &pool.disks()[0];
-    let cell = cladefs_core::CellId { tenant: 0, id: 0x1234_5678 };
-
-    let path = runtime.block_on(pool.new_dir(disk, cell, crate::disks::CopyState::Cell)).unwrap();
-    std::fs::create_dir_all(&path).unwrap();
-    local_cell::left_unmade_on(daemon.host.local(), &path);
-    pool.leave(cell, &path, crate::disks::Leftover::Making);
-    // Simulate a failed DeleteCell/DropCell overwriting the Making leftover tag.
-    pool.leave(cell, &path, crate::disks::Leftover::Removal);
-
-    runtime.block_on(crate::copies::sweep_all(daemon));
-    assert!(!path.exists(), "sweep_all leaked unmade dir {}", path.display());
-}
-
 /// Regression test for `cells::make_version` when `keep_last.is_some()`:
 /// 1. Caller cancellation before entering `make_version_at` must abort cleanly without cutting a
 ///    version once the cell becomes available (board 20058).
@@ -2290,7 +2268,7 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
         "competing move_cell with withdrawn offer must be fenced as Stale, got {stale_move:?}"
     );
     let pool = daemon.disk_pool().expect("disk pool");
-    assert_eq!(pool.state(cell, &path), Some(CopyState::Cell), "the cell is offered still");
+    assert_eq!(pool.state(&path), Some(CopyState::Cell), "the cell is offered still");
     assert_eq!(
         bucket.read_extent(daemon, cell, ext2, BLOCK as u64),
         Some(expected),
@@ -2328,14 +2306,16 @@ fn drain_removes_an_unlanded_staged_copy() {
     });
     let old_offer = Offer::of(&head_before).expect("live offer");
 
-    // Stage an unlanded sibling copy directory on disk, of an offer at `head.swaps` and a distinct
-    // copy ID, so `copies::fate` returns `Fate::Moving`.
+    // Stage an unlanded sibling copy, of an offer at `head.swaps` and a distinct copy ID, so
+    // `copies::fate` returns `Fate::Moving`.
     let pool = daemon.disk_pool().expect("disk pool");
     let disk = pool.disks().first().expect("managed disk");
     let staged_copy = head_before.copy.unwrap_or(1).wrapping_add(1).max(1);
     let staged_path = cladefs_core::copies::path(&disk.cells_dir, cell, staged_copy);
-    std::fs::create_dir_all(&staged_path).unwrap();
-    std::fs::write(staged_path.join(local_cell::DESCRIPTION), b"staged").unwrap();
+    let local = daemon.host.local();
+    let source_path = daemon.cell_path(cell).expect("created cell must be in the disk pool");
+    let described = local.cell_at(&source_path).expect("a cell in the pool is the daemon's");
+    local_cell::create_host_on(local, &staged_path, described).unwrap();
     let over = Arc::new(hand_over(head_before.swaps, None));
     pool.set(cell, &staged_path, CopyState::Staged(Some(over)));
     daemon.host.local().count_handing_over(&staged_path, cell);
@@ -2445,14 +2425,18 @@ fn drain_uploads_staged_copy_when_late_move_wins_before_fence() {
     let disk = pool.disks().first().expect("managed disk");
     let staged_copy = head_before.copy.unwrap_or(1).wrapping_add(1).max(1);
     let staged_path = cladefs_core::copies::path(&disk.cells_dir, cell, staged_copy);
+    let local = daemon.host.local();
+    let described = local.cell_at(&source_path).expect("a cell in the pool is the daemon's");
+    let staging = local_cell::MakingDir::begin(local, &staged_path, described).unwrap();
     copy_dir_recursive(&source_path, &staged_path);
     daemon.block_on(async {
         let wait = crate::cells::CLOSE_WAIT;
         let hold = crate::cells::hold_as_it_is(daemon, &source_path, wait).await.unwrap();
-        crate::cells::give_up_held(daemon, &source_path, &hold).await.unwrap();
-        crate::copies::remove(daemon, pool, cell, &source_path).await.unwrap();
+        crate::cells::remove_held(daemon, &source_path, &hold, None).await;
     });
-    daemon.host.local().bring(&staged_path, cell, what.index).unwrap();
+    assert!(!source_path.exists());
+    staging.brought(what.index).unwrap();
+    staging.made();
     let over = Arc::new(hand_over(head_before.swaps, None));
     pool.set(cell, &staged_path, CopyState::Staged(Some(over)));
     daemon.host.local().count_handing_over(&staged_path, cell);
@@ -2496,7 +2480,7 @@ fn drain_uploads_staged_copy_when_late_move_wins_before_fence() {
         "drain must keep and upload a staged copy when a late move wins before the fence"
     );
     assert!(staged_path.exists(), "staged copy that won ownership must not be deleted");
-    assert_eq!(pool.state(cell, &staged_path), Some(CopyState::Cell), "staged still, once owned");
+    assert_eq!(pool.state(&staged_path), Some(CopyState::Cell), "staged still, once owned");
     assert_eq!(
         bucket.read_extent(daemon, cell, ext2, BLOCK as u64),
         Some(expected),

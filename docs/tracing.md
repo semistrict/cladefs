@@ -77,7 +77,7 @@ A failed request also has `cladefs.errno`.
 | `commit.write` | recording the commit in the open segment and queuing its flush | `store.commit` | `commit`, its number |
 | `store.flush` | making ordered commits local: syncs and log appends | whatever waits for it, or root for the daemon's own flushes | `cell`, `commits` |
 | `commit.upload_wait` | a commit waiting for the bucket (uploaded: until uploaded; otherwise: within its lag) | `store.commit` | `commit` |
-| `store.open`, `store.create`, `store.inspect` | opening a cell, making a new one, or reading one's description without opening it to a VM | the request or control call | `store`, `cell` |
+| `store.open`, `store.create`, `store.inspect` | opening a cell, making a new one, or reading what a closed one is without opening it to a VM | the request or control call | `store`, `cell` |
 | `store.fork` | a fork of a cell | the request or control call | `cell`, `child` |
 | `store.make_child` | making a fork's directory on the host's disk, and syncing it | the fork | `cell` |
 | `cache.page_in` | reading a part of a cached extent into memory | the fault or read that needed it | `cell`, `extent`, `arena`, `bytes`, `source` (see below) |

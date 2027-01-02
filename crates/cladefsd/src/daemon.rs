@@ -1173,6 +1173,13 @@ impl Daemon {
         self.disk_pool().map_or_else(Vec::new, |pool| pool.staged())
     }
 
+    /// Its cell directories, each with how far it is.
+    #[cfg(madsim)]
+    pub fn cell_dirs(&self) -> Vec<(PathBuf, local_cell::Stage)> {
+        let dirs = self.host.local().cell_dirs_in(std::path::Path::new("/"));
+        dirs.into_iter().map(|(path, dir)| (path, dir.stage)).collect()
+    }
+
     /// Injects `bucket` as this daemon's bucket before any cell opens (tests and `madsim`).
     #[cfg(any(test, madsim))]
     pub fn use_bucket(self: &Arc<Self>, bucket: Arc<ObjectBucket>) {

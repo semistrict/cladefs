@@ -48,14 +48,13 @@ impl Error {
                 })
             })
             .or_else(|| {
-                self.0
-                    .chain()
-                    .any(|cause| cause.is::<formats::Refused>())
-                    .then_some(Errno::ENOTSUP)
+                self.0.chain().any(|cause| cause.is::<formats::Refused>()).then_some(Errno::ENOTSUP)
             })
             .or_else(|| {
                 (self.0.chain())
-                    .any(|cause| cause.is::<local_cell::NoCell>() || cause.is::<local_cell::Unmade>())
+                    .any(|cause| {
+                        cause.is::<local_cell::NoCell>() || cause.is::<local_cell::Unmade>()
+                    })
                     .then_some(Errno::ENOENT)
             })
             .or_else(|| {

@@ -631,12 +631,8 @@ fn run_workload_inner(
             cold_hosts.push(cold_host);
             active_cells.push(cold_disk);
         } else {
-            let warm_disk = env.reopen_warm_disk_cell(
-                cfg,
-                cell_id,
-                cell_dir,
-                200_000 + cell_base + i as u64,
-            )?;
+            let warm_disk =
+                env.reopen_warm_disk_cell(cfg, cell_id, cell_dir, 200_000 + cell_base + i as u64)?;
             active_cells.push(warm_disk);
         }
     }
