@@ -1586,7 +1586,8 @@ async fn peer_wal_prefers_cross_zone_backup_peer() {
 /// Regression test for board 19609: clean close (`Shared::wind_down_clean`) must clear
 /// `<C>head.wal_peer = None` and drop the backup peer BEFORE running the optional close
 /// checkpoint (`checkpoint_unless_cut`), so a slow or failed/cut-short checkpoint never holds
-/// the backup peer open or leaks `<C>head.wal_peer`.
+/// the backup peer open or leaks `<C>head.wal_peer`. Its host drains, as else that checkpoint goes
+/// before the close, the cell still there for a VM that comes back, its backup peer with it.
 #[madsim::test]
 async fn peer_wal_clean_close_detaches_before_checkpoint() {
     let _latency = WalLatencyGuard::nvme();
@@ -1675,6 +1676,8 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
     })
     .unwrap();
 
+    let daemon = daemon_on(n0).unwrap();
+    let draining = nodes[0].spawn(async move { daemon.drain(CLEAN_DETACH_WITHIN).await });
     // Restore bucket writes and wait directly for `wind_down_clean`'s close checkpoint to reach
     // `writer::checkpoint`.
     faults.set(Odds::NONE);
@@ -1689,6 +1692,7 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
         "head.wal_peer was still set when wind_down_clean entered writer::checkpoint"
     );
     wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
+    draining.await.unwrap().unwrap();
     let head = bucket_cell::head::get(&*bucket, cell_id).await.unwrap().unwrap();
     assert!(head.wal_peer.is_none(), "head.wal_peer must stay cleared: {:?}", head.wal_peer);
 

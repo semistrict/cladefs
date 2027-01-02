@@ -15,7 +15,7 @@ use bucket_cell::{
         self, Held, Taking,
         handover::{Offer, Target, Withdrawn, move_cell, withdraw},
     },
-    layout::{CellId, Fsync},
+    layout::{CellId, Fsync, Head},
 };
 use cladefs::{
     cladefsd::{
@@ -1968,20 +1968,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     assert_eq!(aborted_a.epoch, live_a.epoch, "a late abort fenced the writer");
     done_tx.send(()).unwrap();
     writer_a.await.unwrap();
-    let closing_a = Bound::new(Duration::from_secs(10));
-    let final_a = loop {
-        mgr.spawn(async move {
-            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_a }).await.unwrap();
-        })
-        .await
-        .unwrap();
-        let h = head::get(&*bucket, id_a).await.unwrap().unwrap();
-        if h.wal_peer.is_none() && h.swaps > aborted_a.swaps {
-            break h;
-        }
-        assert!(!closing_a.passed(), "cell_a close did not detach wal_peer: {closing_a}");
-        madsim::time::sleep(Duration::from_millis(20)).await;
-    };
+    let final_a = detached_since(&bucket, &aborted_a, id_a).await;
     assert_eq!(final_a.epoch, live_a.epoch);
 
     // 2. Idle WAL cell (writer_epoch == 0): reopening still keeps the same
@@ -2043,22 +2030,23 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     assert_eq!(aborted_b.epoch, live_b.epoch, "a late abort fenced the writer");
     done_tx.send(()).unwrap();
     writer_b.await.unwrap();
-    let closing_b = Bound::new(Duration::from_secs(10));
-    let final_b = loop {
-        mgr.spawn(async move {
-            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_b }).await.unwrap();
-        })
-        .await
-        .unwrap();
-        let h = head::get(&*bucket, id_b).await.unwrap().unwrap();
-        if h.wal_peer.is_none() && h.swaps > aborted_b.swaps {
-            break h;
-        }
-        assert!(!closing_b.passed(), "cell_b close did not detach wal_peer: {closing_b}");
-        madsim::time::sleep(Duration::from_millis(20)).await;
-    };
+    let final_b = detached_since(&bucket, &aborted_b, id_b).await;
     assert_eq!(final_b.epoch, live_b.epoch);
     assert_eq!(final_b.wal_peer, None);
+}
+
+/// The head of `cell`, its guest gone, once its close let its backup peer go, which it does unasked,
+/// since it was `before`. Asking for the cell then would open it anew, by another writer.
+async fn detached_since(bucket: &ObjectBucket, before: &Head, cell: CellId) -> Head {
+    let closing = Bound::new(Duration::from_secs(10));
+    loop {
+        let head = head::get(bucket, cell).await.unwrap().unwrap();
+        if head.wal_peer.is_none() && head.swaps > before.swaps {
+            return head;
+        }
+        assert!(!closing.passed(), "the close of {cell:?} did not detach its peer: {closing}");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn write_ephemeral_cell(

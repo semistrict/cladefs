@@ -12,7 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, boots_on, cells_on};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, STEP_RPC_TIMEOUT, verify_extents_on_guest, verify_live_reader};
-use super::model::{CellModel, Ending, Publicness, VersionSnapshot, is_loss_error, says_wal_held};
+use super::model::{CellModel, Ending, Publicness, is_loss_error, says_wal_held};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::left_over_except;
@@ -913,17 +913,6 @@ impl ExecCtx {
             return;
         }
         let named = self.versions_named(&cell).await;
-        let told = |id: &u64| cell.versions.iter().any(|version| version.id == *id);
-        let pruned = |version: &VersionSnapshot| {
-            version.maybe_pruned.is_some() && !version.maybe_dropped && !named.contains(&version.id)
-        };
-        // The making that dropped it left a version, which its manager never heard of.
-        if cell.late_keeps.contains_key(&cell.owner)
-            && cell.versions.iter().any(pruned)
-            && !named.iter().all(told)
-        {
-            self.observer().milestone("told_version_dropped_late");
-        }
         let there = cell.versions.iter().filter(|version| named.contains(&version.id));
         let hosts = 1..=self.host_count();
         for (version, host) in there.flat_map(|v| hosts.clone().map(move |host| (v, host))) {

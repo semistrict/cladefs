@@ -424,7 +424,8 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
 /// work on it or to move it, saying so, and keeps it until it is dropped.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved() {
-    let scene = Scene::kept_in_the_bucket().await;
+    use cladefs::cladefsd::control::proto::{PreCopyCellHandoverRequest, StartCellHandoverRequest};
+    let scene = Scene::placed().await;
     scene.bucket.hold_writes(Some(post_copy::holds_data));
     scene.loses_commits().await;
 
@@ -433,12 +434,19 @@ async fn a_cell_that_lost_commits_is_not_moved() {
     let published = promptly(scene.manager.spawn(publishing)).await.unwrap().unwrap_err();
     assert_eq!(cladefs::cladefsd::control::errno(&published), Some(Errno::EIO), "{published:?}");
     // Neither its live copy nor the cell itself.
-    let moving = scene.manager.spawn(allowed_to_move(1, 2, scene.child)).await.unwrap().unwrap();
-    let copying = moving.clone();
-    let copied = async move { copying.pre_copy(&mut connect(2).await, 4).await };
+    let plan = Some(scene.moving());
+    let copying = PreCopyCellHandoverRequest {
+        plan: plan.clone(),
+        peer: peer(1).to_string(),
+        max_rounds: 4,
+        stop_below_bytes: 0,
+    };
+    let copied = async move { connect(2).await.pre_copy_cell_handover(copying).await };
     let copied = scene.manager.spawn(copied).await.unwrap().unwrap_err();
     assert_eq!(cladefs::cladefsd::control::errno(&copied), Some(Errno::EIO), "{copied:?}");
-    let refused = scene.offer(&moving).await.unwrap_err();
+    let offering = StartCellHandoverRequest { plan };
+    let offered = async move { connect(1).await.start_cell_handover(offering).await };
+    let refused = scene.manager.spawn(offered).await.unwrap().unwrap_err();
     assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
     assert!(scene.has_directory(1).await && !scene.has_directory(2).await);
 
@@ -991,15 +999,26 @@ impl Vm {
 }
 
 impl Scene {
-    /// A cell with `closed` closed segments that its bucket has none of, moved so to host 2, where
-    /// nothing has it open; and what its VM's memory held. The bucket takes no segment until told
-    /// to ([`Gate::hold_writes`]).
-    async fn moved_with_a_backlog(closed: usize) -> (Self, Memory) {
+    /// A cell of a bucket's, which its manager placed on host 1.
+    async fn placed() -> Self {
         use cladefs::cladefsd::control::proto::{CellKind, FsyncLevel};
         let mut scene = Self::without_a_cell().await;
         let making = post_copy::made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered);
         scene.child = making.await;
         scene.directory = scene.directories(1).await.remove(0);
+        scene
+    }
+
+    /// The plan that moves the cell of [`Self::placed`], which nobody has open, to host 2.
+    fn moving(&self) -> cladefs::cladefsd::control::proto::CellHandover {
+        post_copy::placing_idle(0x5b, self.child, (10, 12))
+    }
+
+    /// A cell with `closed` closed segments that its bucket has none of, moved so to host 2, where
+    /// nothing has it open; and what its VM's memory held. The bucket takes no segment until told
+    /// to ([`Gate::hold_writes`]), and none of host 1's ever, which is gone.
+    async fn moved_with_a_backlog(closed: usize) -> (Self, Memory) {
+        let mut scene = Self::placed().await;
         let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
         scene.bucket.hold_writes(Some(post_copy::holds_data));
         for _ in 0..closed {
@@ -1008,8 +1027,9 @@ impl Scene {
         }
         drop(open);
         let memory = vm.goes();
-        let plan = post_copy::placing_idle(0x5b, scene.child, (10, 12));
-        post_copy::moved_by(&scene.manager, &plan, (1, 2)).await;
+        post_copy::moved_by(&scene.manager, &scene.moving(), (1, 2)).await;
+        // With its uploads that the bucket holds, which would land once it takes some.
+        kill_down(scene.nodes[0].id()).await;
         scene.at = 2;
         scene.directory = scene.directories(2).await.remove(0);
         (scene, memory)

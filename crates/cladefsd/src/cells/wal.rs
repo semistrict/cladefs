@@ -98,6 +98,8 @@ pub(crate) async fn pre_copy_hold(
     let in_memory = daemon.table.cell(&cell_dir_key(path)).filter(|live| live.is_usable());
     let held = match &in_memory {
         Some(live) => {
+            // First, as no plan is of what is left of a cell.
+            live.check_gone_on()?;
             let epoch = match of {
                 PreCopied::Persistent { epoch, .. } => Some(epoch),
                 PreCopied::Ephemeral => None,
@@ -109,7 +111,6 @@ pub(crate) async fn pre_copy_hold(
             {
                 return Err(Errno::ESTALE);
             }
-            live.check_gone_on()?;
             live.make_local().await?;
             None
         }

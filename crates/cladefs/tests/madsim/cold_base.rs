@@ -83,6 +83,7 @@ pub(super) struct WanBucket {
     stalled: AtomicU64,
     rtt_ms: AtomicU64,
     bytes_per_sec: AtomicU64,
+    put_bytes_per_sec: AtomicU64,
     gets: AtomicU64,
     range_gets: AtomicU64,
     tail_gets: AtomicU64,
@@ -125,6 +126,7 @@ impl WanBucket {
             stalled: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
             bytes_per_sec: AtomicU64::new(0),
+            put_bytes_per_sec: AtomicU64::new(0),
             gets: AtomicU64::new(0),
             range_gets: AtomicU64::new(0),
             tail_gets: AtomicU64::new(0),
@@ -142,6 +144,12 @@ impl WanBucket {
     pub(super) fn set_wan(&self, rtt: Duration, bytes_per_sec: u64) {
         self.rtt_ms.store(rtt.as_millis() as u64, Ordering::Relaxed);
         self.bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
+        self.put_bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    /// Has each object written take `bytes_per_sec`, at once again if 0, and reads what they did.
+    pub(super) fn set_uplink(&self, bytes_per_sec: u64) {
+        self.put_bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
     }
 
     fn reset_metrics(&self) {
@@ -175,8 +183,12 @@ impl WanBucket {
     }
 
     async fn sleep_wan(&self, bytes: u64) {
+        self.sleep_over(&self.bytes_per_sec, bytes).await;
+    }
+
+    async fn sleep_over(&self, link: &AtomicU64, bytes: u64) {
         let rtt = Duration::from_millis(self.rtt_ms.load(Ordering::Relaxed));
-        let bps = self.bytes_per_sec.load(Ordering::Relaxed);
+        let bps = link.load(Ordering::Relaxed);
         let xfer = if bps > 0 && bytes > 0 {
             Duration::from_nanos(((u128::from(bytes) * 1_000_000_000u128) / u128::from(bps)) as u64)
         } else {
@@ -211,7 +223,7 @@ impl ObjectStore for WanBucket {
     ) -> object_store::Result<PutResult> {
         self.puts.fetch_add(1, Ordering::Relaxed);
         let len = payload.content_length() as u64;
-        self.sleep_wan(len).await;
+        self.sleep_over(&self.put_bytes_per_sec, len).await;
         self.inner.put_opts(location, payload, opts).await
     }
 

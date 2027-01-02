@@ -305,7 +305,9 @@ pub struct CellModel<Incarnation> {
     /// How many versions those makings kept, of those that dropped the rest.
     pub unseen_keeps: BTreeSet<usize>,
     /// By host, the fewest versions that a making asked of it which gave no answer keeps, if any
-    /// drops the rest: it may be made yet, after others told made since, until its daemon ends.
+    /// drops the rest: it may be made yet, after others told made since, until its daemon ends. Its
+    /// manager can't tell otherwise, though a host makes versions in the order asked for: each goes
+    /// by the one cell that the host has in memory.
     pub late_keeps: BTreeMap<u8, usize>,
     /// Hosts where a `DropCell` asked of this cell gave no answer: it names no plan or token, so it
     /// may still drop a copy on that host (including one moved or taken there since) until that
