@@ -209,11 +209,6 @@ impl Refused {
 }
 
 impl<F> Framing<F> {
-    /// cladefs: whether a look ahead is queued, or reading its part ([`Framing::looking`]).
-    pub fn looks_ahead(&self) -> bool {
-        self.looking || self.queue.iter().any(|job| matches!(job, Job::See(..)))
-    }
-
     /// Whether nothing of it runs, or waits to.
     pub fn is_idle(&self) -> bool {
         self.queue.is_empty() && !self.running && !self.tidy

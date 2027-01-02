@@ -23,7 +23,7 @@ use bucket_cell::fetch::{Budget, Limits};
 use bucket_cell::object_bucket::ObjectBucket;
 use futures::FutureExt as _;
 use local_cell::upload::{self, Runtime, Uploader};
-use local_cell::{BucketData, Index, LocalCell, MemDir, Recovering};
+use local_cell::{BucketData, Dir as _, LocalCell, MemDir, Recovering};
 use object_store::memory::InMemory;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -369,15 +369,13 @@ struct Crashed {
     collected: u64,
     /// What the bucket held as the host crashed.
     bucket: InMemory,
-    /// What it closed with if it hadn't, if it could.
+    /// The cell closed instead, if it could be.
     closed: Option<Closed>,
 }
 
-/// What a cell closed with: its directory, and its index of that, its last commit, and what the bucket
-/// held then.
+/// A cell closed: its directory, its last commit, and what the bucket held then.
 struct Closed {
     dir: MemDir,
-    index: Index,
     last: usize,
     bucket: InMemory,
 }
@@ -396,10 +394,7 @@ async fn crashed(
     LocalCell::make(&dir, DESCRIPTION).unwrap();
     let bucket = host.bucket();
     bucket_cell::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let (cell, uploader) = host
-        .open(LocalCell::recover(dir.clone(), DESCRIPTION).unwrap(), 1, interval)
-        .await
-        .unwrap();
+    let (cell, uploader) = host.open(recovering(&dir), 1, interval).await.unwrap();
     let uploader = Arc::new(uploader);
     // The commits opening it made, the cell's capacity set, hold nothing.
     let first = cell.last_commit().unwrap() as usize;
@@ -507,17 +502,15 @@ async fn crashed(
 
     let failed = dir.has_failed();
     dir.fail_after(None);
+    // As a host closes a cell.
     uploader.stop().await;
-    let last = cell.last_commit();
-    let index = cell.index().await;
+    let last = cell.last_commit().map_or(uploader.last_uploaded(), |last| last) as usize;
+    let whole = cell.close_having(uploader.kept_through()).await;
     drop(uploader);
     drop(cell);
-    assert!(index.is_ok() || failed, "round {round}: {index:?}, its disk failing it nothing");
-    // None of a cell that its disk failed.
-    let closed = index.ok().map(|index| {
-        let last = last.expect("a cell indexed is whole") as usize;
-        Closed { dir, index, last, bucket: reached.fork() }
-    });
+    assert!(whole.is_ok() || failed, "round {round}: {whole:?}, its disk failing it nothing");
+    // None of a cell that its disk failed, unless its bucket has all of it.
+    let closed = whole.is_ok().then(|| Closed { dir, last, bucket: reached.fork() });
     Crashed {
         epochs,
         acknowledged,
@@ -529,12 +522,12 @@ async fn crashed(
     }
 }
 
-impl Closed {
-    /// The cell, to be opened again by what it closed with.
-    fn recovering(&self, dir: MemDir) -> Recovering<MemDir> {
-        LocalCell::recover(dir, DESCRIPTION).unwrap().with_index(self.index.clone())
-    }
+/// The cell in `dir`, to be opened as it closed there.
+fn recovering(dir: &MemDir) -> Recovering<MemDir> {
+    LocalCell::recover(dir.clone(), DESCRIPTION).unwrap()
+}
 
+impl Closed {
     /// Checks that the cell, which `opened` is, is all that `epochs` says it committed.
     async fn check(
         &self,
@@ -579,8 +572,7 @@ pub fn inline_cleanup(round: u64) -> bool {
 async fn taken(host: &Host, round: u64, epochs: &[Model], least: usize) -> usize {
     let elsewhere = MemDir::new();
     LocalCell::make(&elsewhere, DESCRIPTION).unwrap();
-    let recovering = LocalCell::recover(elsewhere, DESCRIPTION).unwrap();
-    let (cell, _uploader) = host.open(recovering, 3, HOUR).await.unwrap();
+    let (cell, _uploader) = host.open(recovering(&elsewhere), 3, HOUR).await.unwrap();
     let epoch = cell.last_commit().unwrap() as usize;
     assert!(
         (least..epochs.len()).contains(&epoch),
@@ -607,10 +599,10 @@ pub async fn kept(round: u64) -> Found {
     collected_alone(&host, round).await;
 
     // And closed instead, it opens again as it was, and uploads what it closed with.
-    let ahead = closed.as_ref().is_some_and(|closed| !closed.index.is_empty());
+    let ahead = closed.as_ref().is_some_and(|closed| closed.dir.index().is_some());
     if let Some(closed) = &closed {
         host.reach(closed.bucket.fork());
-        let opened = host.open(closed.recovering(closed.dir.clone()), 2, interval).await;
+        let opened = host.open(recovering(&closed.dir), 2, interval).await;
         let uploader = closed.check(&host, &format!("round {round}"), &epochs, opened).await;
         uploader.uploaded(closed.last as u64).await.unwrap();
         uploader.stop().await;
@@ -651,7 +643,7 @@ async fn collected_alone(host: &Host, round: u64) {
 }
 
 /// Round `round` of the cut openings: the cell that a kept round closed opened again, its file system
-/// failing at each of the opening's writes in turn; opened once more, by the same index, it is all that
+/// failing at each of the opening's writes in turn; opened once more, where that left it, it is all that
 /// it closed with. Returns how many writes the opening made.
 pub async fn cut(round: u64) -> u64 {
     let host = Host::new();
@@ -659,13 +651,15 @@ pub async fn cut(round: u64) -> u64 {
     let interval = Duration::from_millis(rng.random_range(1..=20));
     let Crashed { epochs, closed, .. } = crashed(&host, round, &mut rng, interval, false).await;
     let closed = closed.expect("a disk that fails nothing");
+    let index = closed.dir.index();
     // What its page cache holds is in its copies too.
     closed.dir.files();
     for writes in 0.. {
         host.reach(closed.bucket.fork());
         let dir = closed.dir.killed();
+        dir.set_index(index.clone());
         dir.fail_after(Some(writes));
-        let opened = host.open(closed.recovering(dir.clone()), 2, HOUR).await;
+        let opened = host.open(recovering(&dir), 2, HOUR).await;
         let failed = dir.has_failed();
         dir.fail_after(None);
         if !failed {
@@ -673,7 +667,7 @@ pub async fn cut(round: u64) -> u64 {
             return writes;
         }
         if opened.is_err() {
-            let again = host.open(closed.recovering(dir), 3, HOUR).await;
+            let again = host.open(recovering(&dir), 3, HOUR).await;
             let at = format!("round {round}, failed at write {writes}");
             closed.check(&host, &at, &epochs, again).await;
         }

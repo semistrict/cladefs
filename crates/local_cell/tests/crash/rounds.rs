@@ -11,8 +11,8 @@
 use bucket_cell::layout::NewVersion;
 use extent_device::{ExtentId, SealedExtent};
 use local_cell::{
-    Described, Description, Dir as _, EphemeralOpening, File as _, Index, LocalCell, MemDir,
-    Opening, Options,
+    Described, Description, Dir as _, EphemeralOpening, File as _, LocalCell, MemDir, Opening,
+    Options,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -57,16 +57,13 @@ impl Kept {
     /// A new cell in `dir`.
     fn made(self, dir: MemDir) -> LocalCell<MemDir> {
         LocalCell::make(&dir, DESCRIPTION).unwrap();
-        self.opened(dir, None).unwrap()
+        self.opened(dir).unwrap()
     }
 
-    /// The cell in `dir`, opened by `index`, if it has one.
-    fn opened(self, dir: MemDir, index: Option<Index>) -> anyhow::Result<LocalCell<MemDir>> {
+    /// The cell in `dir`, opened as it closed there.
+    fn opened(self, dir: MemDir) -> anyhow::Result<LocalCell<MemDir>> {
         let ephemeral = self == Self::Ephemeral;
-        let mut closed = LocalCell::recover(dir, Described { ephemeral, ..DESCRIPTION.into() })?;
-        if let Some(index) = index {
-            closed = closed.with_index(index);
-        }
+        let closed = LocalCell::recover(dir, Described { ephemeral, ..DESCRIPTION.into() })?;
         if !ephemeral {
             return closed.open(OPTIONS, Opening::new(CELL));
         }
@@ -435,10 +432,9 @@ pub fn same(round: u64, first: &Left, second: &Left) {
     }
 }
 
-/// Files of a cell's that no index has, as an opening or a process before may have left: whatever they
-/// are called, they are nothing of the cell's, and go as it opens.
-fn leave_strays(dir: &MemDir, index: &Index) {
-    let has = index.files(CELL.id);
+/// Files of a cell's that it did not close with, `has` being those it did, as an opening or a process
+/// before may have left: whatever they are called, they are nothing of the cell's, and go as it opens.
+fn leave_strays(dir: &MemDir, has: &BTreeSet<String>) {
     let cell = base32_id::Padded(CELL.id);
     for kind in ["segments", "extents", "open-segments", "open-extents"] {
         for number in [0, 1, 2, 1000].map(base32_id::Padded) {
@@ -451,17 +447,17 @@ fn leave_strays(dir: &MemDir, index: &Index) {
     }
 }
 
-/// `cell`, in `dir`, closed and opened again, as `kept` says, what its index doesn't have left beside
-/// it: none if it can't be closed whole.
+/// `cell`, in `dir`, closed and opened again, as `kept` says, files left beside those it closed with:
+/// none if it can't be closed whole.
 async fn reopened(kept: Kept, cell: LocalCell<MemDir>, dir: &MemDir) -> Option<LocalCell<MemDir>> {
-    let index = cell.index().await.ok()?;
+    cell.close().await.ok()?;
     drop(cell);
-    leave_strays(dir, &index);
-    let files = index.files(CELL.id);
-    let cell = kept.opened(dir.clone(), Some(index)).expect("a cell closed whole opens");
+    let files = dir.index().map(|index| index.files(CELL.id)).unwrap_or_default();
+    leave_strays(dir, &files);
+    let cell = kept.opened(dir.clone()).expect("a cell closed whole opens");
     let data = |path: &String| path.starts_with("segments/") || path.starts_with("extents/");
     let left = dir.files().into_iter().map(|(path, _)| path);
-    assert!(left.filter(data).all(|path| files.contains(&path)), "a file that no index has stays");
+    assert!(left.filter(data).all(|path| files.contains(&path)), "a file it closed without stays");
     Some(cell)
 }
 
@@ -469,8 +465,14 @@ async fn reopened(kept: Kept, cell: LocalCell<MemDir>, dir: &MemDir) -> Option<L
 pub struct Closed {
     /// The directories it left.
     pub left: Left,
-    /// Whether its cell closed whole each time, its disk failing it at no time before.
+    /// Whether its cell closed whole each time.
     pub whole: bool,
+    /// Whether its disk failed a thread of the cell's own first, framing ([`MemDir::failed_elsewhere`]).
+    #[allow(
+        dead_code,
+        reason = "Shuttle's rounds count them; the crash test's, sharing these, don't"
+    )]
+    pub elsewhere: bool,
 }
 
 /// Round `round` of the closing rounds, its cell, kept as `kept` says, in `dir`: after each of its
@@ -484,19 +486,22 @@ pub async fn closing(round: u64, dir: MemDir, kept: Kept) -> Closed {
     let mut model = Model::default();
     let failing = rng.random_range(0..FAILING);
     dir.fail_after(rng.random_bool(0.5).then_some(failing));
+    let mut elsewhere = false;
     for life in ["its first closing", "its second", "its third"] {
         let before = cell.last_commit().unwrap();
         let mut epochs = vec![model];
         workload(&mut rng, &cell, &mut epochs, epochs[0].clone()).await;
         let failed = dir.has_failed();
+        elsewhere |= dir.failed_elsewhere();
         dir.fail_after(None);
-        let last = cell.last_commit();
+        // One that failed closes whole only if it had committed nothing.
+        let last = cell.last_commit().unwrap_or(before);
         let Some(opened) = reopened(kept, cell, &dir).await else {
             assert!(failed, "round {round}: a cell whose disk failed it nothing didn't close");
-            return Closed { left, whole: false };
+            return Closed { left, whole: false, elsewhere };
         };
         cell = opened;
-        let epoch = (last.unwrap() - before) as usize;
+        let epoch = (last - before) as usize;
         model = epochs.swap_remove(epoch);
         assert_eq!(contents(&cell), model, "round {round}, {life}: epoch {epoch} differs");
         left.push((life, digest(&dir)));
@@ -513,7 +518,7 @@ pub async fn closing(round: u64, dir: MemDir, kept: Kept) -> Closed {
     // audit asserts as it closes it (TASK-165.9's AC #5).
     cell.close_segment().unwrap();
     cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: a commit failed: {e:?}"));
-    Closed { left, whole: true }
+    Closed { left, whole: true, elsewhere }
 }
 
 /// cladefs: round `round` of the versioning rounds: a cell that makes versions in its random workloads

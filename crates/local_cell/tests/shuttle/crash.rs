@@ -43,18 +43,16 @@ fn a_cell_closed_opens_as_of_its_last_commit_concurrently() {
     set_rules(Rules::ALL);
     let (mut whole, mut elsewhere) = (0, 0);
     for round in 0..ROUNDS {
-        let ((first, failed_elsewhere), (second, _)) =
-            futures::executor::block_on(twice(async || {
-                concurrently(round, |round, dir| {
-                    let kept = if round % 2 == 0 { Kept::Persistent } else { Kept::Ephemeral };
-                    let closed = block_on(closing(round, dir.clone(), kept));
-                    (closed, dir.failed_elsewhere())
-                })
-            }));
+        let (first, second) = futures::executor::block_on(twice(async || {
+            concurrently(round, |round, dir| {
+                let kept = if round % 2 == 0 { Kept::Persistent } else { Kept::Ephemeral };
+                block_on(closing(round, dir, kept))
+            })
+        }));
         assert_eq!(first.whole, second.whole, "round {round}");
         same(round, &first.left, &second.left);
         whole += first.whole as u64;
-        elsewhere += failed_elsewhere as u64;
+        elsewhere += first.elsewhere as u64;
     }
     assert!((ROUNDS / 3..ROUNDS * 9 / 10).contains(&whole), "{whole} rounds closed whole");
     // The disks failed the cells' own threads, framing, as well as the workloads.

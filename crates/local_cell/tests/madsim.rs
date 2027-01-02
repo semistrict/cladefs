@@ -6,8 +6,8 @@
 //! (`local_cell::blocks!`), rather than stopping the simulation's one thread for good. Built with
 //! `RUSTFLAGS="--cfg madsim"`.
 //!
-//! And a cell's framings on a disk in trouble while commits wait for a flush (board 19668): they are
-//! tried for as long as those commits aren't local, and what waits for one is told so.
+//! And a cell's framings on a disk in trouble (board 19668): they are tried until the disk takes them,
+//! and what waits for one is told so.
 
 #![cfg(madsim)]
 
@@ -26,7 +26,6 @@ const OPTIONS: Options = Options {
     segment_age: Duration::from_secs(3600),
     large_extent: 24 << 10,
     open_files: 3,
-    held_most: 8 << 10,
 };
 
 /// An extent that fills a segment, which its commit then closes.
@@ -41,7 +40,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// Longer than until its next try, before which a wait is told what the last met.
 const PAST_A_TRY: Duration = Duration::from_secs(1);
 
-/// A cell on a host whose disk fails as its test says, with no daemon to flush it.
+/// A cell on a host whose disk fails as its test says.
 struct Cell {
     cell: Arc<LocalCell<HostDir>>,
     node: madsim::task::NodeId,
@@ -63,15 +62,14 @@ impl Cell {
         Self { cell: Arc::new(cell), node, dir, written: 0, _host: host }
     }
 
-    /// Writes `extents` more of `len` bytes each, and commits them, not local yet.
+    /// Writes `extents` more of `len` bytes each, and commits them.
     async fn commit(&mut self, extents: u64, len: usize) {
         for sequence in self.written..self.written + extents {
             let extent = ExtentId { cell: CELL.id, sequence };
             self.cell.write(extent, 0, &vec![sequence as u8; len]).await.unwrap();
         }
         self.written += extents;
-        self.cell.commit_ordered(None).await.unwrap();
-        assert!(self.cell.flush_pending());
+        self.cell.commit(None).await.unwrap();
     }
 
     /// Closes the open segment, its framing to go on behind, begun as its test next waits.
@@ -111,8 +109,8 @@ fn refused(error: &anyhow::Error, errno: i32) -> bool {
         .any(|error| error.raw_os_error() == Some(errno))
 }
 
-/// A commit closes more segments than may wait to be made durable: the framer waits for what makes
-/// them durable, a task of the same simulated host's.
+/// A commit closes more segments than are framed at once: the framer, a task of the same simulated
+/// host's, frames each.
 #[test]
 fn a_commit_of_many_segments_is_framed() {
     on_a_host(async |node| {
@@ -124,39 +122,21 @@ fn a_commit_of_many_segments_is_framed() {
     });
 }
 
-/// The uploader's wait for a segment whose framed file the disk refuses, a commit after it not local
-/// yet: it is told, and its next finds the segment, once the disk takes it.
-#[test]
-fn a_wait_for_a_framing_refused_for_long_says_so() {
-    on_a_host(async |node| {
-        let mut cell = Cell::new(node);
-        cell.commit(1, SMALL).await;
-        cell.cell.flush().await.unwrap();
-        cell.disk_fails_at("segments", libc::EIO);
-        cell.close_segment().await;
-        cell.commit(1, SMALL).await;
-        let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
-        assert!(refused(&error, libc::EIO), "{error:#}");
-        cell.disk_recovers_at("segments");
-        madsim::time::sleep(PAST_A_TRY).await;
-        assert_eq!(promptly(cell.cell.closed(1)).await.unwrap().len(), 1);
-        cell.cell.close().await.unwrap();
-    });
-}
-
-/// The same with every commit local, of a disk full or failing: what waits may be what keeps a disk
-/// full, as the flusher of a cell to be deleted is, which its connection's end waits for. The cell
-/// goes on once the disk does: it doesn't fail for it, however long that took, as a daemon's queue
-/// may have answered for commits the cell has yet to take (board 19855).
+/// The uploader's wait for a segment whose framed file the disk, full or failing, refuses, a commit
+/// after it or none: it is told, as what waits may be what keeps a disk full; and its next finds the
+/// segment, once the disk takes it. The cell goes on once the disk does: it doesn't fail for it, however
+/// long that took, as its guest was answered for the commits (board 19855).
 #[test]
 fn a_cell_outlasts_a_disk_that_refuses_its_framings() {
-    for errno in [libc::ENOSPC, libc::EIO] {
+    for (errno, after) in [(libc::ENOSPC, false), (libc::EIO, false), (libc::EIO, true)] {
         on_a_host(async move |node| {
             let mut cell = Cell::new(node);
             cell.commit(1, SMALL).await;
-            cell.cell.flush().await.unwrap();
             cell.disk_fails_at("segments", errno);
             cell.close_segment().await;
+            if after {
+                cell.commit(1, SMALL).await;
+            }
             let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
             assert!(refused(&error, errno), "{error:#}");
             madsim::time::sleep(PATIENCE).await;
@@ -169,28 +149,19 @@ fn a_cell_outlasts_a_disk_that_refuses_its_framings() {
     }
 }
 
-/// Segments framed that the disk refuses to make durable, as many as may wait for that, so that the
-/// framer waits too: what waits for them, as a flush does before it checkpoints, is told, rather than
-/// keep the next flush waiting, which alone would make the commit after them local.
+/// Many segments closed that the disk refuses, so that the framer's queue is full: what waits for all
+/// of them, as a hand-over does, is told; and they are framed once the disk takes them.
 #[test]
-fn a_wait_for_framed_segments_never_made_durable_says_so() {
+fn a_wait_for_many_framings_refused_says_so() {
     on_a_host(async |node| {
         let mut cell = Cell::new(node);
-        cell.commit(1, SMALL).await;
-        // Where the segment's framed file goes once durable.
-        let first = PathBuf::from("segments")
-            .join(base32_id::Padded(CELL.id).to_string())
-            .join(base32_id::Padded(0).to_string());
-        cell.disk_fails_at(first.to_str().unwrap(), libc::EIO);
-        cell.close_segment().await;
+        cell.disk_fails_at("segments", libc::EIO);
         cell.commit(40, FILLING).await;
         assert!(cell.cell.framing().len() > 4, "{:?}", cell.cell.framing());
-        let error = promptly(cell.cell.wait_framed()).await.expect_err("they are durable");
+        let error = promptly(cell.cell.wait_framed()).await.expect_err("they are framed");
         assert!(refused(&error, libc::EIO), "{error:#}");
-        assert!(cell.cell.flush_pending());
-        cell.disk_recovers_at(first.to_str().unwrap());
+        cell.disk_recovers_at("segments");
         madsim::time::sleep(PAST_A_TRY).await;
-        cell.cell.flush().await.unwrap();
         promptly(cell.cell.wait_framed()).await.unwrap();
         cell.cell.close().await.unwrap();
     });
@@ -215,7 +186,7 @@ fn a_cell_deleted_on_a_failing_disk_is_found_no_more() {
             };
             host_fs::may_block(|| host_fs::create_dir_all("/disk").unwrap());
             make().unwrap();
-            for held in ["wal", "segments/1", "segments/2", "logs/3"] {
+            for held in ["segments/1", "segments/2", "extents/2"] {
                 host_fs::may_block(|| host_fs::write(dir.join(held), b"held").unwrap());
             }
             host_fs::faults::set(host_fs::faults::Odds { fail: 0.3, reads: 0.0 });
@@ -256,7 +227,7 @@ fn a_cell_is_not_at_rest_until_a_root_names_what_it_holds() {
             cell.take_back_waste().await.unwrap();
         }
         assert_eq!((cell.root().unwrap(), cell.at_rest().unwrap()), (b"before".to_vec(), false));
-        cell.commit_ordered(None).await.unwrap();
+        cell.commit(None).await.unwrap();
         assert!(!cell.at_rest().unwrap());
         cell.commit(Some(b"after")).await.unwrap();
         assert!(cell.at_rest().unwrap());

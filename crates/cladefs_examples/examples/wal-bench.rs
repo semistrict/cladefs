@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Durable-volume (`cell_dir` on EBS/PVC) write-path microbenchmark (board 17308).
+//! Write-path microbenchmark of cells with a write-ahead log on a backup peer (board 17308).
 //!
-//! Measures single-cell and multi-cell `Commit::Ordered` (`Fsync::Wal`) latency (`mean`, `p50`,
+//! Measures single-cell and multi-cell commit (`Fsync::Wal`) latency (`mean`, `p50`,
 //! `p99`, `max`), throughput (`ops/s`), CPU time (`getrusage`), heap allocations (`allocs/op`,
 //! `bytes/op`, `peak KiB` via `Bounded`), phase breakdown (`write`, `local_commit`,
 //! `make_wal_durable`), and burst-after-idle latency under simulated 20 ms object-store RTT.
@@ -176,7 +176,7 @@ async fn bench_local_only() {
             let ext = ExtentId::new(cell_id.id, next_seq);
             next_seq += 1;
             cell.write(ext, 0, &payload).await.unwrap();
-            cell.commit_ordered(None).await.unwrap();
+            cell.commit(None).await.unwrap();
         }
         let mut lats = Vec::with_capacity(ops);
         let mut write_us = 0.0f64;
@@ -191,7 +191,7 @@ async fn bench_local_only() {
             cell.write(ext, 0, &payload).await.unwrap();
             write_us += s0.elapsed().as_secs_f64() * 1e6;
             let s1 = Instant::now();
-            cell.commit_ordered(None).await.unwrap();
+            cell.commit(None).await.unwrap();
             commit_us += s1.elapsed().as_secs_f64() * 1e6;
             lats.push(s0.elapsed());
         }
@@ -205,7 +205,7 @@ async fn bench_local_only() {
             &mut lats,
             cpu,
             alloc,
-            &[("write", write_us / ops as f64), ("commit_ordered", commit_us / ops as f64)],
+            &[("write", write_us / ops as f64), ("commit", commit_us / ops as f64)],
         );
     }
     cell.close().await.unwrap();
@@ -218,7 +218,7 @@ async fn bench_cell_wal(name: &str, payload_len: usize, ops: usize) {
     let mut seq = 1u64;
     for _ in 0..8 {
         cell.write(ExtentId::new(10, seq), 0, &payload).await.unwrap();
-        cell.commit_ordered(Some(&seq.to_le_bytes())).await.unwrap();
+        cell.commit(Some(&seq.to_le_bytes())).await.unwrap();
         let ep = cell.last_commit().unwrap();
         uploader.make_wal_durable(ep).await.unwrap();
         seq += 1;
@@ -237,7 +237,7 @@ async fn bench_cell_wal(name: &str, payload_len: usize, ops: usize) {
         cell.write(ExtentId::new(10, seq), 0, &payload).await.unwrap();
         write_us += w0.elapsed().as_secs_f64() * 1e6;
         let c0 = Instant::now();
-        cell.commit_ordered(Some(&seq.to_le_bytes())).await.unwrap();
+        cell.commit(Some(&seq.to_le_bytes())).await.unwrap();
         let ep = cell.last_commit().unwrap();
         commit_us += c0.elapsed().as_secs_f64() * 1e6;
         let d0 = Instant::now();
@@ -258,7 +258,7 @@ async fn bench_cell_wal(name: &str, payload_len: usize, ops: usize) {
         alloc,
         &[
             ("write", write_us / ops as f64),
-            ("commit_ordered", commit_us / ops as f64),
+            ("commit", commit_us / ops as f64),
             ("make_wal_durable", durable_us / ops as f64),
         ],
     );
@@ -274,7 +274,7 @@ async fn bench_multi_cell(cells: usize, ops_per_cell: usize) {
         let (cell, uploader) = env.open_cell(id, Duration::from_secs(60)).await;
         let payload = pattern(i as u64 + 1, BLOCK);
         cell.write(ExtentId::new(id, 1), 0, &payload).await.unwrap();
-        cell.commit_ordered(Some(b"warm")).await.unwrap();
+        cell.commit(Some(b"warm")).await.unwrap();
         let ep = cell.last_commit().unwrap();
         uploader.make_wal_durable(ep).await.unwrap();
         handles.push((id, cell, uploader));
@@ -294,7 +294,7 @@ async fn bench_multi_cell(cells: usize, ops_per_cell: usize) {
                 let seq = 10 + op as u64;
                 let op0 = Instant::now();
                 cell.write(ExtentId::new(id, seq), 0, &payload).await.unwrap();
-                cell.commit_ordered(Some(&seq.to_le_bytes())).await.unwrap();
+                cell.commit(Some(&seq.to_le_bytes())).await.unwrap();
                 let ep = cell.last_commit().unwrap();
                 uploader.make_wal_durable(ep).await.unwrap();
                 lats.push(op0.elapsed());
@@ -327,7 +327,7 @@ async fn bench_burst_idle() {
     let (cell, uploader) = env.open_cell(999, Duration::from_secs(60)).await;
     let payload = pattern(99, BLOCK);
     cell.write(ExtentId::new(999, 1), 0, &payload).await.unwrap();
-    cell.commit_ordered(Some(b"seed")).await.unwrap();
+    cell.commit(Some(b"seed")).await.unwrap();
     let ep = cell.last_commit().unwrap();
     uploader.make_wal_durable(ep).await.unwrap();
 
@@ -340,7 +340,7 @@ async fn bench_burst_idle() {
         let seq = 10 + i;
         let op0 = Instant::now();
         cell.write(ExtentId::new(999, seq), 0, &payload).await.unwrap();
-        cell.commit_ordered(Some(&seq.to_le_bytes())).await.unwrap();
+        cell.commit(Some(&seq.to_le_bytes())).await.unwrap();
         let ep = cell.last_commit().unwrap();
         uploader.make_wal_durable(ep).await.unwrap();
         lats.push(op0.elapsed());
@@ -388,7 +388,7 @@ async fn bench_overwrite_coalesce(
     // Warm-attach `<C>head.wal = Some(volume.id())` before starting the overwrite burst.
     let warm_payload = pattern(1, block_len);
     cell.write(ExtentId::new(CELL_ID, 1), 0, &warm_payload).await.unwrap();
-    cell.commit_ordered(Some(b"warm")).await.unwrap();
+    cell.commit(Some(b"warm")).await.unwrap();
     let warm_ep = cell.last_commit().unwrap();
     uploader.make_wal_durable(warm_ep).await.unwrap();
     uploader.uploaded(warm_ep).await.unwrap();
@@ -427,7 +427,7 @@ async fn bench_overwrite_coalesce(
             if let Some(prev) = live_seqs[slot].replace(seq) {
                 cell.free(ExtentId::new(CELL_ID, prev)).unwrap();
             }
-            cell.commit_ordered(Some(&seq.to_le_bytes())).await.unwrap();
+            cell.commit(Some(&seq.to_le_bytes())).await.unwrap();
             let ep = cell.last_commit().unwrap();
             uploader.make_wal_durable(ep).await.unwrap();
             lats.push(op0.elapsed());

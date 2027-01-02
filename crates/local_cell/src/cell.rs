@@ -1422,11 +1422,11 @@ impl<D: Dir> LocalCell<D> {
         }
         let on_host = self.dir.host().zip(self.dir.footprint().and_then(|of| of.path()));
         // One deleted, or moved away, lacks nothing that anyone asks for.
-        let on_host = on_host.filter(|(host, path)| host.cell_at(path).is_some());
+        let goes_on = on_host.is_none_or(|(host, path)| host.cell_at(path).is_some());
         let why = match self.indexed().await {
             Ok(index) => {
-                if let Some((host, path)) = on_host {
-                    host.indexes.set(path, Arc::new(index));
+                if goes_on {
+                    self.dir.set_index(Some(Arc::new(index)));
                 }
                 return Ok(());
             }
@@ -1438,7 +1438,7 @@ impl<D: Dir> LocalCell<D> {
         }
         let lost = crate::LostCommits { cell: self.cell, committed, kept };
         log::error!("extent store: {lost}: {why:#}");
-        if let Some((host, path)) = on_host {
+        if let Some((host, path)) = on_host.filter(|_| goes_on) {
             host.lost.set(path, lost);
         }
         Err(why.context(lost))

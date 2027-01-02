@@ -788,9 +788,9 @@ impl Drop for LiveCell {
         // Its uploader first, which closes its open segment, uploads what it committed and stops
         // (TASK-192); then the cell. Closing from the first: what waits for the close, as a fork of
         // a version it made does, waits for its uploads too (TASK-644). Dropped unclosed, outside the
-        // simulation, closed here, waiting on the dropping thread (board 2944). Its error is logged,
-        // with no one to hear it.
+        // simulation, closed here, waiting on the dropping thread (board 2944).
         self.local.closing();
+        // Logged by the close itself, with no one here to hear it.
         let _ = local_cell::wait_here(self.close_first());
     }
 }

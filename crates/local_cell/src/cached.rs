@@ -218,6 +218,14 @@ impl<D: Dir> Dir for CachedDir<D> {
         self.shared.dir.host()
     }
 
+    fn index(&self) -> Option<Arc<crate::Index>> {
+        self.shared.dir.index()
+    }
+
+    fn set_index(&self, index: Option<Arc<crate::Index>>) {
+        self.shared.dir.set_index(index)
+    }
+
     fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
         self.shared.dir.punch_pins()
     }

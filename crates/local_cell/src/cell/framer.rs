@@ -522,25 +522,6 @@ impl<D: Dir> LocalCell<D> {
         })
     }
 
-    /// cladefs: waits, holding no lock, for the framings of segment `number` and those before it to
-    /// end: fails if one failed.
-    pub(super) async fn wait_framed_through(&self, number: u64) -> Result<(), Error> {
-        let framing =
-            |segment: &SegmentId| segment.cell == self.cell.id && segment.number <= number;
-        let failure = self
-            .wait_for_framings(|state| {
-                let segment = SegmentId { cell: self.cell.id, number };
-                let ended = !state.segments.framings().iter().any(framing);
-                ended.then(|| state.segments.framing_failure(segment).map(str::to_owned))
-            })
-            .await
-            .with_context(|| format!("framing segment {}", Short(number)))?;
-        match failure {
-            Some(error) => bail!("framing segment {}: {error}", Short(number)),
-            None => Ok(()),
-        }
-    }
-
     /// cladefs: waits, holding no lock, for the framings of `segments` to end, each of which ends
     /// itself ([`LocalCell::frame_behind`]): fails if one failed.
     pub(super) async fn wait_framed_all(&self, segments: Vec<SegmentId>) -> Result<(), Error> {

@@ -156,7 +156,7 @@ const WRITES: [(u64, u64); 3] = [(0, 1), (5 << 20, 2), (CAPACITY - (64 << 10), 3
 fn a_pattern_written_and_synced_survives_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let mut hosts = Hosts::new(dir.path());
-    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Cell);
     let cell = disk_cell(&mut daemon, CAPACITY);
     let volume = file(&mountpoint, cell, "volume.img");
     let tenant_dir: Vec<_> = std::fs::read_dir(mountpoint.join("0"))
@@ -175,7 +175,7 @@ fn a_pattern_written_and_synced_survives_reopening() {
     }
     drain(&daemon, &mountpoint);
 
-    let (daemon, mountpoint) = hosts.taking(FuseSync::Local, cell);
+    let (daemon, mountpoint) = hosts.taking(FuseSync::Cell, cell);
     let volume = file(&mountpoint, cell, "volume.img");
     let image = OpenOptions::new().read(true).open(&volume).unwrap();
     for (at, seed) in WRITES {
@@ -254,7 +254,7 @@ fn ext4_on_a_loop_device_survives_reopening() {
 fn a_second_writer_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut hosts = Hosts::new(dir.path());
-    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Cell);
     let cell = disk_cell(&mut daemon, CAPACITY);
     let volume = file(&mountpoint, cell, "volume.img");
     let busy =
@@ -409,7 +409,7 @@ impl Drop for TightMemoryCgroup {
 fn ext4_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
     let dir = tempfile::tempdir().unwrap();
     let mut hosts = Hosts::new(dir.path());
-    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Cell);
     let cell = disk_cell(&mut daemon, EXT4_CAPACITY);
     let volume = file(&mountpoint, cell, "volume.img");
     let mounted = dir.path().join("ext4");

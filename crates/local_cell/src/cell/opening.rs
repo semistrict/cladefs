@@ -24,13 +24,6 @@ impl<D: Dir> Recovering<D> {
         self.dir.host()
     }
 
-    /// Goes by `index`, as its host does by what a closing left or a hand-over brought: for a
-    /// directory of no host's, a test's.
-    pub fn with_index(mut self, index: Index) -> Self {
-        self.index = Some(Arc::new(index));
-        self
-    }
-
     /// Goes by nothing that its directory has: the cell moved on without it, or may have.
     pub fn without_index(mut self) -> Self {
         self.index = None;
@@ -246,9 +239,7 @@ impl<D: Dir> Recovering<D> {
         // Nothing fails from here on: an opening that did left the directory as its index has it, to
         // be opened again. Open, the cell is what its memory says.
         let unreferenced = framer::remove_files(&*dir, leaving);
-        if let Some((host, path)) = on_host(&*dir) {
-            host.indexes.remove(path);
-        }
+        dir.set_index(None);
         let queue = Queue::new(wal.start(), queued);
         let assembled = Assembled {
             options,
@@ -280,12 +271,6 @@ impl<D: Dir> Recovering<D> {
             assembled,
         ))
     }
-}
-
-/// The host of the cell directory `dir`, and the key by which it keeps what it does of it: none of one
-/// in memory.
-fn on_host<D: Dir>(dir: &D) -> Option<(&Arc<crate::Host>, &std::path::Path)> {
-    Some((dir.host()?, dir.footprint()?.path()?))
 }
 
 /// The segments that `index` has of `cell`, in `dir`: each by its footer and its number, with the
@@ -538,7 +523,7 @@ impl<D: Dir> LocalCell<D> {
         let claim = Claim(dir.clone());
         let file = described()?;
         ensure!(!file.ephemeral, "an ephemeral cell is looked at in memory alone");
-        let index = on_host(&*dir).and_then(|(host, path)| host.indexes.get(path));
+        let index = dir.index();
         Ok(ClaimedReadOnly { dir, _taken: taken, _claim: claim, file, index })
     }
 
@@ -555,7 +540,7 @@ impl<D: Dir> LocalCell<D> {
         dir.claim().context("taking the cell directory")?;
         let claim = Claim(dir.clone());
         let file = described()?;
-        let index = on_host(&*dir).and_then(|(host, path)| host.indexes.get(path));
+        let index = dir.index();
         Ok(Recovering { dir, taken, claim, file, index, bucket_ratchet: None })
     }
 }

@@ -266,14 +266,11 @@ fn files_of(dir: &MemDir, kind: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// TASK-411.5, AC #1, #2, #4: what an encrypted cell's guest writes is in no file of its directory,
-/// its open segment's raw file, its log and a large extent's raw file among them, written,
-/// committed, or framed; reads of the extents, open, sealed in the open segment or in a file of
-/// their own, and framed, give it back; its logs are headed `wal::LOG_MAGIC`. TASK-411.15:
-/// [`crate::on_disk`], holding no key, finds none of its framed files and logs in the clear; and
-/// copies of them made as cells wrote them in the clear before TASK-411.28, a framed file's
-/// encryption of kind 0 and a log headed `FXLOG\0\0\x02`, all so.
+/// its open segment's raw file and a large extent's raw file among them, written, committed, or framed;
+/// reads of the extents, open, sealed in the open segment or in a file of their own, and framed, give
+/// it back; and its framed files say that they are encrypted (TASK-411.15).
 #[tokio::test(flavor = "multi_thread")]
-async fn encrypted_cells_raw_files_and_logs_hold_no_plaintext() {
+async fn encrypted_cells_raw_files_hold_no_plaintext() {
     let world = World::new();
     let host = world.host(5);
     let cell = test_cell(7);
@@ -304,33 +301,13 @@ async fn encrypted_cells_raw_files_and_logs_hold_no_plaintext() {
     open_cell.commit(None).await.unwrap();
     open_cell.closed(usize::MAX).await.unwrap();
     check("framed");
-    let logs = files_of(&dir, "logs/");
-    assert!(!logs.is_empty());
-    for (path, log) in &logs {
-        assert_eq!(&log[..8], crate::wal::LOG_MAGIC, "{path}");
-    }
-    // TASK-411.15: and so a reader holding no key tells, by their trailers and headers.
-    let on_disk = crate::on_disk(&dir).unwrap();
-    assert_eq!(on_disk.clear, Vec::new(), "{on_disk:?}");
-    assert!(on_disk.read >= 3, "{on_disk:?}");
-    // Copies headed and encrypted as cells in the clear wrote them: found so.
-    let (log, mut header) = logs[0].clone();
-    header[..8].copy_from_slice(crate::CLEAR_LOG_MAGIC);
-    let framed = files_of(&dir, "segments/").into_iter().chain(files_of(&dir, "extents/"));
-    for (path, mut bytes) in framed.chain([(log, header)]) {
-        if !path.starts_with("logs/") {
-            let at = bytes.len() - extent_frame::TRAILER as usize;
-            // The trailer's encryption's kind, after the lengths of its data, parts and footer, and
-            // the footer's CRC.
-            bytes[at + 28] = 0;
-            assert!(extent_frame::in_the_clear(&bytes), "{path}");
+    for kind in ["segments/", "extents/"] {
+        let framed = files_of(&dir, kind);
+        assert!(!framed.is_empty(), "{kind}");
+        for (path, bytes) in framed {
+            assert!(!extent_frame::in_the_clear(&bytes), "{path}");
         }
-        dir.open(&path, false).unwrap().write_at(&bytes, 0).unwrap();
     }
-    let on_disk = crate::on_disk(&dir).unwrap();
-    let clear: BTreeSet<&str> = on_disk.clear.iter().map(|file| file.what).collect();
-    let expected = BTreeSet::from(["a framed extent", "a framed segment", "a segment's log"]);
-    assert_eq!(clear, expected, "{on_disk:?}");
     uploader.cut_short();
 }
 
@@ -498,18 +475,12 @@ async fn encrypted_cells_frame_in_place_writing_what_clear_cells_write() {
     }
 }
 
-/// TASK-411.23, the TASK-411.9 pattern: an encrypted cell crashed as a segment framed in place is
-/// being made durable, its framed file, the raw file's sectors and their tail, written under its
-/// own name (`layout::framing_path`) and linked, not synced: each crash closes the segment again
-/// from its raw file and log, in a copy, encrypted (its raw file's tail past its runs not read),
-/// reopened with its directory failing after each of the opening's operations in turn until one
-/// opens, no file holding its data in the clear at any point; it reads back. Crashed once its
-/// framing is durable, the cell reads the segment from its framed file, the object of its raw
-/// file's sectors, framed in place.
+/// TASK-411.23: an encrypted cell closed with a segment framed in place, its raw file the object of its
+/// own sectors, opens again with it, reopened with its directory failing after each of the opening's
+/// operations in turn until one opens, no file holding its data in the clear at any point; it reads
+/// back.
 #[tokio::test(flavor = "multi_thread")]
-async fn segments_framed_in_place_encrypted_recover_from_crashes() {
-    use std::sync::Mutex;
-    use std::sync::mpsc::channel;
+async fn segments_framed_in_place_encrypted_open_again() {
     let world = World::new();
     let host = world.host(5);
     let cell = test_cell(7);
@@ -521,75 +492,26 @@ async fn segments_framed_in_place_encrypted_recover_from_crashes() {
     let (open_cell, remote) = open_with(&world, &host, (CELL, &dir), quiet.clone()).await.unwrap();
     open_cell.write(extent, 0, &data).await.unwrap();
     open_cell.commit(None).await.unwrap();
-    open_cell.flush().await.unwrap();
-    let (framing, framed) = channel();
-    let framing = Mutex::new(framing);
-    let framing = fail::FailGuard::with_callback("segments::framing", move || {
-        let _ = framing.lock().unwrap().send(());
-    })
-    .unwrap();
-    let (holding, held) = channel();
-    let (go, gone) = channel::<()>();
-    let (holding, gone) = (Mutex::new(holding), Mutex::new(gone));
-    let durable = fail::FailGuard::with_callback("segments::making_durable", move || {
-        let _ = holding.lock().unwrap().send(());
-        let _ = gone.lock().unwrap().recv();
-    })
-    .unwrap();
     let before = crate::segments_framed_in_place();
-    open_cell.close_segment().unwrap();
-    open_cell.commit(None).await.unwrap();
-    framed.recv().unwrap();
-    held.recv().unwrap();
+    remote.cut_short();
+    open_cell.close().await.unwrap();
     assert_eq!(crate::segments_framed_in_place() - before, 1, "framed in place");
-    let torn = (0..4).map(|seed| dir.crash(seed)).collect::<Vec<_>>();
-    drop((framing, durable, go));
-    open_cell.wait_framed().await.unwrap();
-    let whole = dir.crash(0);
-    remote.cut_short();
-    drop(open_cell);
+    drop((open_cell, remote));
 
-    for (seed, crashed) in torn.iter().enumerate() {
-        assert_eq!(clear_files(crashed, &data), Vec::<String>::new(), "seed {seed}");
-        let (open_cell, remote) =
-            open_with(&world, &host, (CELL, &crashed.crash(0)), quiet.clone()).await.unwrap();
-        assert_eq!(
-            read(&world, &host, &open_cell, extent, data.len()).await,
-            Ok(data.clone()),
-            "seed {seed}"
-        );
-        let segments: Vec<String> =
-            files_of(crashed, "segments/").into_iter().map(|(path, _)| path).collect();
-        assert!(segments.iter().all(|path| path.contains("framing")), "seed {seed}: {segments:?}");
-        remote.cut_short();
-    }
-    let crashed = &torn[0];
-    let mut attempts = 0;
-    let (open_cell, remote) = loop {
-        let attempt = crashed.crash(0);
-        attempt.fail_after(Some(attempts));
-        let opened = open_with(&world, &host, (CELL, &attempt), quiet.clone());
-        assert_eq!(clear_files(&attempt, &data), Vec::<String>::new(), "budget {attempts}");
-        match opened.await {
-            Ok(opened) if !attempt.has_failed() => break opened,
-            Ok((_, remote)) => remote.cut_short(),
-            Err(_) => {}
-        }
-        attempts += 1;
-    };
-    assert!(attempts > 10, "the opening took {attempts} operations");
-    assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
-    remote.cut_short();
-    drop(open_cell);
-
-    // Durable: read from its framed file, framed in place.
-    let segments = encryptions_of(&whole, "segments/");
+    let segments = encryptions_of(&dir, "segments/");
     let [(_, encryption)] = &segments[..] else { panic!("{segments:?}") };
     assert!(matches!(encryption, extent_frame::Encryption::Sectors { .. }), "{encryption:?}");
-    let (open_cell, remote) = open_with(&world, &host, (CELL, &whole), quiet).await.unwrap();
-    assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
-    assert_eq!(clear_files(&whole, &data), Vec::<String>::new());
-    remote.cut_short();
+    for attempts in 0.. {
+        dir.fail_after(Some(attempts));
+        let opened = open_with(&world, &host, (CELL, &dir), quiet.clone()).await;
+        dir.fail_after(None);
+        assert_eq!(clear_files(&dir, &data), Vec::<String>::new(), "budget {attempts}");
+        let Ok((open_cell, remote)) = opened else { continue };
+        assert!(attempts > 0, "the opening wrote nothing");
+        assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
+        remote.cut_short();
+        break;
+    }
 }
 
 /// A host of placement `token` as [`World::host`] makes one, but its KMS the one `url` names, as
@@ -733,7 +655,7 @@ async fn sealed_cells_open_through_openbao() {
 
 /// Board 19224: during an upload backlog, `sector_in_place` frames newly
 /// closed local segments as uncompressed `Encryption::Sectors` so dead 1 MiB parts can be
-/// hole-punched locally. When S3 recovers (including after a crash/reboot), a single-segment
+/// hole-punched locally. When S3 recovers (including after the cell was closed and opened again), a single-segment
 /// upload group isolated by a `MakeVersion` cut MUST repack compressible `Encryption::Sectors`
 /// data into compressed `Encryption::Encrypted` rather than uploading it verbatim uncompressed,
 /// while genuinely incompressible `Encryption::Sectors` data stays `Encryption::Sectors`.
@@ -762,7 +684,6 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .commit_version(bucket_cell::layout::NewVersion { id: 1, keep_last: None }, false)
         .await
         .unwrap();
-    open_cell.flush().await.unwrap();
     open_cell.wait_framed().await.unwrap();
     open_cell.punch_dead_local_segments().await.unwrap();
 
@@ -776,7 +697,6 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .commit_version(bucket_cell::layout::NewVersion { id: 2, keep_last: None }, false)
         .await
         .unwrap();
-    open_cell.flush().await.unwrap();
     open_cell.wait_framed().await.unwrap();
 
     // Segment 2: 256 KiB of incompressible noise ending at a third `MakeVersion` cut.
@@ -788,7 +708,6 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .commit_version(bucket_cell::layout::NewVersion { id: 3, keep_last: None }, false)
         .await
         .unwrap();
-    open_cell.flush().await.unwrap();
     open_cell.wait_framed().await.unwrap();
 
     // Both segments were framed locally as uncompressed `Encryption::Sectors` under backlog.
@@ -799,12 +718,12 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         .count();
     assert!(local_sectors >= 2, "expected >= 2 local Encryption::Sectors segments: {local_segs:?}");
 
-    // Crash/reboot so recovery has no in-memory state from before the crash, then upload.
+    // Closed, and opened by another holder, which has nothing in memory of them but their index.
     uploader.cut_short();
-    drop(open_cell);
-    let crashed = dir.crash(0);
+    open_cell.close().await.unwrap();
+    drop((open_cell, uploader));
     let host2 = world.host(6);
-    let (reopened, uploader2) = open_on(&world, &host2, (CELL, &crashed)).await.unwrap();
+    let (reopened, uploader2) = open_on(&world, &host2, (CELL, &dir)).await.unwrap();
     recorded(&reopened, &uploader2).await;
 
     let comp_loc = location(&reopened, ext_comp);
@@ -870,7 +789,6 @@ async fn healthy_uploads_do_not_spuriously_disable_compression() {
         open_cell.commit(None).await.unwrap();
         open_cell.close_segment().unwrap();
         open_cell.commit(None).await.unwrap();
-        open_cell.flush().await.unwrap();
         open_cell.wait_framed().await.unwrap();
         // Assert no local segment was framed uncompressed as `Encryption::Sectors`.
         let local_sectors: Vec<_> = encryptions_of(&dir, "segments/")

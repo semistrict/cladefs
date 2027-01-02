@@ -25,14 +25,10 @@
 //! - `burst`: a guest writing N MiB (256) of extents of 256 KiB after a commit, and committing,
 //!   in a directory of the host's: more than a segment and an extent hold, so that the open
 //!   segment fills between commits, again and again: how long the writes take, the longest, and
-//!   the commit after them, ordered, durable and framed, what it seals in files of their own
-//!   (TASK-79.2), which its flush syncs at once (TASK-92.42), and the bytes the cell wrote for it
+//!   the commit after them, and the framing of it, what it seals in files of their own
+//!   (TASK-79.2), and the bytes the cell wrote for it
 //!   by kind: cladefs: since the commit seals the extents in the segments filled where they are, a
 //!   commit spanning them (TASK-92.41), none copied, none in files of their own.
-//! - `durable`: a guest's durable commits, a hundred of them one after another, each sealing N
-//!   extents (2) in files of their own, in a directory of the host's: how long each commit's flush
-//!   takes, which syncs their files and their directory, as many at once as there are of each,
-//!   up to sixteen; and with N 1, one at a time (TASK-92.42).
 //! - `framing`: N segments (64) of 32 MiB, each written as extents of 1 MiB and closed by a commit,
 //!   by `CLADEFS_BENCH_STORES` cells at once (4), each on a thread of its own, in a directory of
 //!   the host's (`CLADEFS_BENCH_DIR`, or a temporary one), beside `CLADEFS_BENCH_HOGS` threads (0)
@@ -61,10 +57,10 @@
 //! (`local_cell::UNKEPT_DEK`, TASK-411.5). `0`, a clear twin through uploaders before TASK-411.28,
 //! is refused: measure the clear with an old pin's cell-bench.
 //!
-//! The cells of all but `close-now`, `burst` and `durable` are in memory ([`MemDir`]), so that
+//! The cells of all but `close-now` and `burst` are in memory ([`MemDir`]), so that
 //! what is timed is the cell's own work. On Linux, the cells' page cache is sized first as the
 //! extent daemon's governor sizes it at its first look ([`govern`], TASK-433.8), so that those
-//! three time a cell as the daemon runs it.
+//! two time a cell as the daemon runs it.
 
 use extent_device::ExtentId;
 use local_cell::{
@@ -98,20 +94,15 @@ fn each(elapsed: Duration, count: u64) -> f64 {
 }
 
 /// Commits `cell`, writing `extent` first, and freeing `freed` if any, and returns how long the
-/// commit took: ordered, as its flush, each hundredth commit, is not timed, the cell in memory
-/// copying each file it syncs whole.
+/// commit took.
 async fn commit(cell: &LocalCell<MemDir>, extent: ExtentId, freed: Option<ExtentId>) -> Duration {
     cell.write(extent, 0, &data(extent.sequence, BLOCK)).await.unwrap();
     if let Some(freed) = freed {
         cell.free(freed).unwrap();
     }
     let started = Instant::now();
-    cell.commit_ordered(None).await.unwrap();
-    let elapsed = started.elapsed();
-    if extent.sequence.is_multiple_of(100) {
-        cell.flush().await.unwrap();
-    }
-    elapsed
+    cell.commit(None).await.unwrap();
+    started.elapsed()
 }
 
 async fn segments(count: u64) {
@@ -129,7 +120,6 @@ async fn segments(count: u64) {
     for sequence in count..count + COMMITS {
         elapsed += commit(&cell, extent(sequence), None).await;
     }
-    cell.flush().await.unwrap();
     println!("commits after them: {:8.1} µs each", each(elapsed, COMMITS));
     let description = cell.description();
     drop(cell);
@@ -187,7 +177,7 @@ async fn close_now(mib: u64) {
                 let started = Instant::now();
                 cell.write(extent(sequence), 0, &[1; BLOCK]).await.unwrap();
                 let written = Instant::now();
-                cell.commit_ordered(None).await.unwrap();
+                cell.commit(None).await.unwrap();
                 writes.add(written - started);
                 commits.add(written.elapsed());
                 sequence += 1;
@@ -200,10 +190,9 @@ async fn close_now(mib: u64) {
     for _ in 0..SEGMENTS {
         for _ in 0..mib {
             cell.write(extent(sequence), 0, &data(sequence, MIB)).await.unwrap();
-            cell.commit_ordered(None).await.unwrap();
+            cell.commit(None).await.unwrap();
             sequence += 1;
         }
-        cell.flush().await.unwrap();
         let started = Instant::now();
         assert!(cell.close_now().await.unwrap());
         closings.add(started.elapsed());
@@ -231,10 +220,8 @@ async fn burst(mib: u64) {
         writes.add(started.elapsed());
     }
     let (started, before) = (Instant::now(), local_cell::written());
-    cell.commit_ordered(None).await.unwrap();
-    let ordered = started.elapsed();
-    cell.flush().await.unwrap();
-    let durable = started.elapsed();
+    cell.commit(None).await.unwrap();
+    let committed = started.elapsed();
     // Its segments framed: what the uploader takes waits for that.
     let closed = cell.closed(usize::MAX).await.unwrap().len();
     let framed = started.elapsed();
@@ -245,49 +232,19 @@ async fn burst(mib: u64) {
     writes.print("writes");
     let ms = |took: Duration| took.as_secs_f64() * 1e3;
     println!(
-        "the commit: ordered in {:.1} ms, durable in {:.1} ms, its {closed} segments framed in \
-         {:.1} ms, sealing {} extents in files of their own",
-        ms(ordered),
-        ms(durable),
+        "the commit: in {:.1} ms, its {closed} segments framed in {:.1} ms, sealing {} extents in \
+         files of their own",
+        ms(committed),
         ms(framed),
         own.count()
     );
     let mib = |bytes: u64| bytes as f64 / (1 << 20) as f64;
     println!(
-        "written for it: copied {:.1} MiB, own {:.1} MiB, framed {:.1} MiB, log {:.2} MiB",
+        "written for it: copied {:.1} MiB, own {:.1} MiB, framed {:.1} MiB",
         mib(after.copied - before.copied),
         mib(after.own - before.own),
-        mib(after.framed - before.framed),
-        mib(after.log - before.log)
+        mib(after.framed - before.framed)
     );
-}
-
-async fn durable(files: u64) {
-    const COMMITS: u64 = 100;
-    // Each extent's one write ends where an extent takes a file of its own, the rest of it a hole,
-    // so that its file is quick to write, and the flush's syncs are most of what it takes.
-    const WRITE: usize = 64 << 10;
-    let temp = tempfile::tempdir().unwrap();
-    let options = Options::default();
-    let cell = create(HostDir::new(temp.path()).unwrap(), options);
-    let mut flushes = Waits::default();
-    let mut sequence = 0;
-    for _ in 0..COMMITS {
-        for _ in 0..files {
-            sequence += 1;
-            let offset = options.large_extent - WRITE as u64;
-            cell.write(extent(sequence), offset, &data(sequence, WRITE)).await.unwrap();
-        }
-        cell.commit_ordered(None).await.unwrap();
-        let started = Instant::now();
-        cell.flush().await.unwrap();
-        flushes.add(started.elapsed());
-    }
-    let own =
-        std::fs::read_dir(temp.path().join(format!("extents/{}", base32_id::Padded(CELL.id))))
-            .unwrap();
-    flushes.print(&format!("flushes of commits sealing {files} extents in files of their own"));
-    println!("{} extents in files of their own", own.count());
 }
 
 /// `CLADEFS_BENCH_{name}`'s value, or `default`.
@@ -575,7 +532,6 @@ fn framing(segments: u64, runtime: &tokio::runtime::Handle) {
                         }
                         cell.close_segment().unwrap();
                         cell.commit(None).await.unwrap();
-                        cell.flush().await.unwrap();
                         // Its framing written, its timings recorded.
                         cell.closed(usize::MAX).await.unwrap();
                     }
@@ -690,12 +646,11 @@ fn main() {
         Some("segments") => runtime.block_on(segments(n(2_000))),
         Some("close-now") => runtime.block_on(close_now(n(32))),
         Some("burst") => runtime.block_on(burst(n(256))),
-        Some("durable") => runtime.block_on(durable(n(2))),
         Some("framing") => framing(n(64), runtime.handle()),
         Some("writes") => runtime.block_on(writes(n(256))),
         _ => {
             eprintln!(
-                "usage: cell-bench segments|close-now|burst|durable|framing|writes \
+                "usage: cell-bench segments|close-now|burst|framing|writes \
                  [N]"
             );
             std::process::exit(2);

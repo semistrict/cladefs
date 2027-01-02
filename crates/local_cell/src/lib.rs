@@ -180,7 +180,6 @@ mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};
 pub mod footprint;
-mod on_disk;
 pub mod pages;
 pub mod peer_wal;
 pub mod pool;
@@ -232,7 +231,6 @@ pub use framing::{
 pub use host::{Host, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, UploadHostStats};
 pub use layout::{Description, KINDS, Place};
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
-pub use on_disk::{ClearFile, OnDisk, on_disk};
 pub use pool::set_idle_thread_hook;
 pub use raw::{RawFile, SECTOR};
 pub use segments::{

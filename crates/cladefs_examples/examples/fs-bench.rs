@@ -593,7 +593,7 @@ async fn bench_ephemeral_host() {
     Table::Fs.report("ephemeral-host/open", ops, wall, &mut lats, cpu, alloc);
 }
 
-/// `LocalCell<HostDir>`: write + commit_ordered, flush, and read with wall/CPU/alloc accounting.
+/// `LocalCell<HostDir>`: write + commit, and read with wall/CPU/alloc accounting.
 async fn bench_local_cell() {
     let dir = bench_dir();
     let cell_id = CellId { tenant: 0, id: 1 };
@@ -603,7 +603,7 @@ async fn bench_local_cell() {
     })
     .unwrap();
 
-    // 4 KiB write + commit_ordered
+    // 4 KiB write + commit
     {
         let ops = 500usize;
         let payload = pattern(21, BLOCK);
@@ -614,34 +614,13 @@ async fn bench_local_cell() {
         for i in 1..=ops as u64 {
             let s = Instant::now();
             cell.write(ExtentId::new(cell_id.id, i), 0, &payload).await.unwrap();
-            cell.commit_ordered(None).await.unwrap();
-            lats.push(s.elapsed());
-        }
-        let wall = t0.elapsed();
-        let cpu = cpu_micros() - cpu0;
-        let alloc = snap.elapsed();
-        Table::Fs.report("local-cell/write-4k+ordered", ops, wall, &mut lats, cpu, alloc);
-        cell.flush().await.unwrap();
-    }
-
-    // 4 KiB write + commit (durable flush)
-    {
-        let ops = 100usize;
-        let payload = pattern(22, BLOCK);
-        let mut lats = Vec::with_capacity(ops);
-        let snap = heap::Snapshot::start();
-        let cpu0 = cpu_micros();
-        let t0 = Instant::now();
-        for i in 1..=ops as u64 {
-            let s = Instant::now();
-            cell.write(ExtentId::new(cell_id.id, 10_000 + i), 0, &payload).await.unwrap();
             cell.commit(None).await.unwrap();
             lats.push(s.elapsed());
         }
         let wall = t0.elapsed();
         let cpu = cpu_micros() - cpu0;
         let alloc = snap.elapsed();
-        Table::Fs.report("local-cell/write-4k+durable", ops, wall, &mut lats, cpu, alloc);
+        Table::Fs.report("local-cell/write-4k+commit", ops, wall, &mut lats, cpu, alloc);
     }
 
     // 4 KiB sealed read

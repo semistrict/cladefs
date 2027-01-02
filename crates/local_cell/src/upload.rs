@@ -3829,7 +3829,7 @@ mod in_flight_window_tests {
                 }
                 let ext = extent_device::ExtentId::new(cell_id.id, i);
                 cell.write(ext, 0, &data).await.unwrap();
-                cell.commit_ordered(None).await.unwrap();
+                cell.commit(None).await.unwrap();
                 target = cell
                     .commit_version(
                         extent_frame::segment::NewVersion { id: i, keep_last: None },
@@ -3838,7 +3838,6 @@ mod in_flight_window_tests {
                     .await
                     .unwrap();
             }
-            cell.flush().await.unwrap();
             cell.wait_framed().await.unwrap();
 
             // Each segment's PUT waits for the others, so that all of them are in flight together
@@ -4043,7 +4042,6 @@ mod in_flight_window_tests {
                 )
                 .await
                 .unwrap();
-            cell.flush().await.unwrap();
             assert!(!shared.ask(Awaited::Uploaded(target)).unwrap());
 
             // Wait until `state.slots.ack_work` is suspended inside `states::create` holding `writer.held`.

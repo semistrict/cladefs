@@ -6,7 +6,7 @@
 //!
 //! A cell's state is in memory alone, and its files say nothing of it. So a cell that closes before
 //! its bucket has all of it leaves this index of its files with its host, by which its next opening
-//! there finds them ([`super::Recovering::with_index`]); and a hand-over to another host gives it with the
+//! there finds them ([`Dir::index`]); and a hand-over to another host gives it with the
 //! files. Without one, whatever a directory holds is nothing.
 
 use super::punch::MAX_PUNCHED_EXTENTS;

@@ -205,6 +205,22 @@ impl<D: Dir> Dir for Metered<D> {
         self.shared.dir.host()
     }
 
+    /// Its host keeps it, by the directory's path, as it does what else it knows of the directory.
+    fn index(&self) -> Option<Arc<crate::Index>> {
+        match self.host().zip(Metered::footprint(self).path()) {
+            Some((host, path)) => host.indexes.get(path),
+            None => self.shared.dir.index(),
+        }
+    }
+
+    fn set_index(&self, index: Option<Arc<crate::Index>>) {
+        match (self.host().zip(Metered::footprint(self).path()), index) {
+            (Some((host, path)), Some(index)) => host.indexes.set(path, index),
+            (Some((host, path)), None) => drop(host.indexes.remove(path)),
+            (None, index) => self.shared.dir.set_index(index),
+        }
+    }
+
     fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
         self.shared.dir.punch_pins()
     }

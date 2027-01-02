@@ -767,12 +767,6 @@ impl<F: File> Segments<F> {
         self.tracked.get(&number).map_or(0, |segment| segment.len)
     }
 
-    /// cladefs: the next bucket segment number this cell's chain will stamp on its open segment
-    /// when it closes, used by fast WAL large-extent pre-upload (doc-29).
-    pub fn next_bucket_segment(&self) -> u64 {
-        self.chain.next_segment()
-    }
-
     /// cladefs: the bytes of the extents the open segment's commits sealed, in its data and in
     /// files of their own: what closing it uploads, and not
     /// the writes no commit sealed yet, which no upload takes (TASK-165.9); and the first full
@@ -1278,28 +1272,6 @@ impl<F: File> Segments<F> {
             return None;
         }
         Some(self.files.get(number).map(|framed| framed.file.clone()))
-    }
-
-    /// cladefs: the underlying file of closed segment `number`, if it is tracked and closed: what
-    /// an ephemeral cell punches freed runs out of (board 6905). Failing if it can't be opened,
-    /// never taken for one there is none of (board 6908).
-    pub fn closed_file<D: Dir<File = F>>(
-        &mut self,
-        dir: &D,
-        number: SegmentId,
-    ) -> Result<Option<Arc<F>>, Error> {
-        if !matches!(self.tracked.get(&number).map(|s| &s.phase), Some(Phase::Closed)) {
-            return Ok(None);
-        }
-        if let Some(framed) = self.files.get(number) {
-            return Ok(Some(framed.file.clone()));
-        }
-        let path = segment_path(number);
-        let keys = self.keys.of(number.cell);
-        let file = dir.open(&path, true).with_context(|| format!("opening {path}"))?;
-        let framed =
-            Arc::new(Framed::open(file, &path, &keys, crate::framed::unpacked_for(dir.host()))?);
-        Ok(Some(self.files.insert(number, framed).file.clone()))
     }
 
     /// Lets go of the segments no extent's data is in any more, closed and acknowledged in the

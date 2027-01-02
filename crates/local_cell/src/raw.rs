@@ -68,11 +68,6 @@ impl RawEncryption {
         self.mac.verify(&at_bytes(at, bytes), mac).is_ok()
     }
 
-    /// Its sectors' key: the key of the object its raw file is once framed in place.
-    pub fn sectors(&self) -> &Arc<ObjectKey> {
-        &self.sectors
-    }
-
     /// Encrypts `sectors` in place, whole sectors at `at`, a multiple of [`SECTOR`], in the file.
     pub fn encrypt(&self, at: u64, sectors: &mut [u8]) {
         self.sectors.encrypt_sectors(at / SECTOR, sectors);

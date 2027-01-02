@@ -229,6 +229,18 @@ pub trait Dir: Send + Sync + 'static {
         None
     }
 
+    /// What its cell closed with that the cell's bucket lacks, by which its next opening in this process
+    /// finds it, if anything ([`crate::Index`]).
+    fn index(&self) -> Option<Arc<crate::Index>> {
+        None
+    }
+
+    /// Has the directory's next opening go by `index`, or find nothing of a cell's in it, if `None`. By
+    /// default, it always does.
+    fn set_index(&self, index: Option<Arc<crate::Index>>) {
+        let _ = index;
+    }
+
     /// cladefs: per-directory ephemeral read pins shared across all openings of the same cell
     /// directory so reopen recovery never punches a segment still pinned by an outstanding reader
     /// (board 15828, review 477 #3012).
@@ -242,24 +254,6 @@ pub const MAX_LOG_BYTES: u64 = 128 << 20;
 
 /// Maximum size of a raw open-segment file read whole during recovery (board 9316).
 pub const MAX_RAW_SEGMENT_BYTES: u64 = 1 << 30;
-
-/// The whole of `file`, read as it is, refusing any file longer than `max` before allocating
-/// (board 9316): a cell's file that holds no extents' data, whose reads need not be aligned.
-pub(crate) fn read_file<F: File>(file: &F, max: u64) -> io::Result<Vec<u8>> {
-    let size = file.size()?;
-    if size > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file length {size} exceeds limit {max}"),
-        ));
-    }
-    let len = usize::try_from(size).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("file length {size} overflows usize"))
-    })?;
-    let mut bytes = vec![0; len];
-    file.read_at(&mut bytes, 0)?;
-    Ok(bytes)
-}
 
 /// Whether `err` says a file is not there.
 pub(crate) fn not_found(err: &io::Error) -> bool {
