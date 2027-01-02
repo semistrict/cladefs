@@ -2569,6 +2569,165 @@ fn sweep_rejects_offered_marker_without_swaps() {
     assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
 }
 
+/// Regression test for `ci-f6af6b4c` (`20270101203545`, `20270101204654`):
+/// offering a directory that still carries `STAGED` (e.g. after `copies::settle` returned `path`
+/// on `EBUSY` while `ReceiveCellHandover` still held it before failing to unmark `STAGED`), or
+/// unmarking/reclaiming/sweeping a directory carrying both `OFFERED` and `STAGED`, must never
+/// leave `STAGED` on disk once the directory transitions to `CopyState::Offered`, `Cell`, or
+/// `Left`. Leaving `STAGED` behind under `CopyState::Cell` hid the copy from `pool.unsettled()`
+/// and caused `Opening` (`unattended` uploads and opens) to loop on `EBUSY`.
+#[test]
+fn handover_offer_and_sweep_clear_lingering_staged_marker() {
+    use crate::control::proto::{
+        CellHandover, CellKind, CreateCellRequest, HandoverCell, SyncCellRequest,
+    };
+    use crate::disks::CopyState;
+    use bucket_cell::head::handover::{Offer, Target, move_cell, withdraw};
+    use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED};
+
+    let _bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    let cell = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    let path = daemon.cell_path(cell).expect("created cell must be in the disk pool");
+    let pool = daemon.disk_pool().expect("disk pool");
+
+    let head_now = || {
+        runtime.block_on(async {
+            let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+            bucket_cell::head::get_record(&*b, cell).await.unwrap().expect("live head")
+        })
+    };
+
+    // 1. Offering a live directory that is still `CopyState::Staged` with `STAGED` on disk must
+    //    remove `STAGED` before marking `OFFERED`, and reclaiming must leave `Cell` openable.
+    let head = head_now();
+    let stale_staged = HandOver {
+        plan: [0x11; 32],
+        swaps: Some(head.swaps.saturating_sub(1)),
+        target: 0,
+        digest: [0x22; 32],
+    };
+    pool.set(cell, &path, CopyState::Staged);
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    let plan = CellHandover {
+        tenant: cell.tenant,
+        secret: vec![0x33; 32],
+        cells: vec![HandoverCell {
+            cell: cell.id,
+            source_token: head.token,
+            target_token: head.token.saturating_add(1),
+            ..Default::default()
+        }],
+    };
+    daemon
+        .block_on(crate::migration::handover::offer_path(daemon, &plan, &path))
+        .expect("offering a landed staged copy must succeed");
+    assert!(
+        !path.join(STAGED).exists(),
+        "offer must clear lingering STAGED before writing OFFERED"
+    );
+    assert!(path.join(OFFERED).exists(), "offer must write OFFERED");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
+
+    daemon
+        .block_on(crate::copies::reclaim(daemon, &path))
+        .expect("reclaiming offered copy must succeed");
+    assert!(!path.join(OFFERED).exists());
+    assert!(!path.join(STAGED).exists());
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Cell));
+
+    // 2. Defense in depth: if both `OFFERED` and `STAGED` coexist on disk, `copies::reclaim`
+    //    (`unmark(OFFERED)`) must remove both so the cell does not fail opens/syncs with `EBUSY`.
+    let head = head_now();
+    let offered =
+        HandOver { plan: [0x44; 32], swaps: Some(head.swaps), target: 0, digest: [0x55; 32] };
+    pool.set(cell, &path, CopyState::Offered);
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    offered.write_on(daemon.host.local(), &path, OFFERED).unwrap();
+    daemon
+        .block_on(crate::copies::reclaim(daemon, &path))
+        .expect("reclaim with coexisting OFFERED + STAGED must succeed");
+    assert!(!path.join(OFFERED).exists(), "reclaim must remove OFFERED");
+    assert!(!path.join(STAGED).exists(), "reclaim must also remove lingering STAGED");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Cell));
+    runtime
+        .block_on(client.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }))
+        .expect("cell must remain openable/syncable after reclaim without EBUSY");
+
+    // 3. `copies::reclaim` when `OFFERED` is missing on disk (interrupted offer mark) must still
+    //    clear any lingering `STAGED` before resetting to `CopyState::Cell`.
+    pool.set(cell, &path, CopyState::Offered);
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    daemon
+        .block_on(crate::copies::reclaim(daemon, &path))
+        .expect("reclaim without OFFERED file must succeed");
+    assert!(!path.join(STAGED).exists(), "reclaim fallback must remove lingering STAGED");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Cell));
+
+    // 4. `copies::sweep` on `Fate::Cell` clears lingering `STAGED` both while the offer still
+    //    stands and once the offer has expired (`head.swaps > offered.swaps`).
+    let head = head_now();
+    let standing =
+        HandOver { plan: [0x66; 32], swaps: Some(head.swaps), target: 0, digest: [0x77; 32] };
+    pool.set(cell, &path, CopyState::Offered);
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    standing.write_on(daemon.host.local(), &path, OFFERED).unwrap();
+    daemon.block_on(crate::copies::sweep(daemon, cell)).expect("standing-offer sweep must succeed");
+    assert!(path.join(OFFERED).exists(), "standing offer must stay offered");
+    assert!(!path.join(STAGED).exists(), "standing-offer sweep must clear lingering STAGED");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
+
+    // Withdraw the offer on `<C>head` so `head.swaps > standing.swaps`, re-plant `STAGED`, and
+    // verify `copies::sweep` clears both `STAGED` and `OFFERED`.
+    let offer = Offer::of(&head).expect("live offer");
+    runtime.block_on(async {
+        let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+        withdraw(&*b, cell, &offer).await.unwrap();
+    });
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    daemon.block_on(crate::copies::sweep(daemon, cell)).expect("expired-offer sweep must succeed");
+    assert!(!path.join(OFFERED).exists(), "expired-offer sweep must remove OFFERED");
+    assert!(!path.join(STAGED).exists(), "expired-offer sweep must remove lingering STAGED");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Cell));
+
+    // 5. `copies::sweep` on `Fate::Left` (persistent cell moved to another copy) must remove any
+    //    lingering `STAGED` before transitioning to `CopyState::Left`.
+    let head = head_now();
+    let old_offer = Offer::of(&head).expect("live offer");
+    let moved_copy = head.copy.unwrap_or(1).wrapping_add(100).max(1);
+    runtime.block_on(async {
+        let b = crate::storage::daemon_bucket_on(daemon).unwrap();
+        move_cell(
+            &*b,
+            cell,
+            &old_offer,
+            Target {
+                holder: head.holder.wrapping_add(1),
+                token: head.token.saturating_add(1),
+                copy: moved_copy,
+            },
+        )
+        .await
+        .expect("moving persistent head to another copy");
+    });
+    pool.set(cell, &path, CopyState::Offered);
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    standing.write_on(daemon.host.local(), &path, OFFERED).unwrap();
+    daemon.block_on(crate::copies::sweep(daemon, cell)).expect("left-copy sweep must succeed");
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Left));
+    assert!(!path.join(STAGED).exists(), "Fate::Left sweep must remove lingering STAGED");
+}
+
 /// Each read of a file's bytes failing with `errno`.
 fn failing_reads(errno: i32) -> Rule {
     let calls = fault_injection::syscalls::read_calls();

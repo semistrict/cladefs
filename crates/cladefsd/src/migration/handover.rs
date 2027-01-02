@@ -428,6 +428,16 @@ async fn offer(
         }
     }
     let head = current.head;
+    // Clear any lingering `STAGED` marker before offering this directory (e.g. if `copies::settle`
+    // returned `path` while `ReceiveCellHandover` still held it before failing to unmark `STAGED`):
+    // `head` already names `path` on this host, so `STAGED` is obsolete and must never coexist
+    // with `OFFERED` or survive into `CopyState::Cell`/`CopyState::Left`.
+    let pool = pool(d)?;
+    if pool.state(p.cell, path) == Some(CopyState::Staged) {
+        copies::unmark(d, pool, p.cell, path, STAGED).await.map_err(errno)?;
+    } else if cells::exists(&path.join(STAGED)).await.map_err(errno)? {
+        copies::remove_stale_staged(d, path).await.map_err(errno)?;
+    }
     // Whichever commit the plan names: what the cell answered for since, or before a cold move,
     // whose plan names none, only this host knows it lost.
     cells::check_whole(d, path).await.map_err(|err| Status::data_loss(err.to_string()))?;
@@ -457,7 +467,7 @@ async fn offer(
     let said = HandOver { plan: p.id, swaps: Some(offer.swaps), target, digest };
     // Known as offered from before it is marked, so that a marker whose writing failed half-way
     // is taken out by the next opening ([`copies::reclaim`]) rather than refuse every one.
-    pool(d)?.set(p.cell, path, CopyState::Offered);
+    pool.set(p.cell, path, CopyState::Offered);
     mark(d, path, OFFERED, said).await?;
     count(&COUNTS.offered, 1);
     Ok((digest, offer))
@@ -1279,6 +1289,19 @@ pub async fn stalled_pre_copy(
     .await?
     .into_inner();
     Ok(move || stream.is_closed())
+}
+
+/// Test hook to exercise [`offer`] directly on a directory that still carries `STAGED` (as when
+/// `copies::settle` returned `Ok(Some(path))` after hitting `EBUSY` on a concurrent receiver).
+#[cfg(test)]
+pub(crate) async fn offer_path(
+    d: &Arc<Daemon>,
+    req: &CellHandover,
+    path: &Path,
+) -> Result<(), Status> {
+    let p = Plan::decode(Some(req))?;
+    let b = daemon_bucket_on(d).map_err(errno)?;
+    offer(d, &b, &p, path).await.map(drop)
 }
 
 #[cfg(test)]
