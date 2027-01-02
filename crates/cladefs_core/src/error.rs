@@ -38,6 +38,8 @@ impl Error {
         // An errno added as context is found by downcasting the error, not its causes.
         let errno = self.0.downcast_ref::<Errno>().copied();
         errno
+            // One of these among its causes keeps its own, which its context says, not its causes.
+            .or_else(|| self.0.chain().find_map(|cause| cause.downcast_ref::<Self>())?.errno())
             .or_else(|| self.0.chain().find_map(|cause| cause.downcast_ref::<Errno>()).copied())
             .or_else(|| {
                 self.0.chain().find_map(|cause| {
