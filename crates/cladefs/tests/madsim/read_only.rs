@@ -303,6 +303,9 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         .await
         .unwrap();
 
+    let of_v1 = segments_of(&bucket, cell).await;
+    assert_ne!(of_v1, [""; 0], "`v1` has no segment to reclaim");
+
     // Host 2 opens `v1` cold via `Opening::SqliteVersion` (wrong kind `DiskVersion` is refused).
     let (reader_ready_tx, reader_ready_rx) = tokio::sync::oneshot::channel();
     let (reader_verify_tx, reader_verify_rx) = tokio::sync::oneshot::channel();
@@ -404,12 +407,27 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         assert!(!bound.passed(), "host ref did not retire after close: {bound}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
-    let after = gc.collect(&*bucket, 2).await.unwrap();
-    assert!(after.deleted > 0, "GC must reclaim dropped version after last reader closes");
+    gc.collect(&*bucket, 2).await.unwrap();
+    // By the collector, or by the cell's writer, which cleans up too while it is in memory.
+    let left = segments_of(&bucket, cell).await;
+    assert!(
+        of_v1.iter().all(|key| !left.contains(key)),
+        "the dropped version's segments stay after its last reader closes: {of_v1:?} of {left:?}"
+    );
 
     drop(ended);
     let violations = bucket_cell::buggify::violations();
     assert!(violations.is_empty(), "protocol violations: {violations:?}");
+}
+
+/// The keys of the segments that `cell` has in `bucket`.
+async fn segments_of(bucket: &ObjectBucket, cell: CellId) -> Vec<String> {
+    let listed = bucket_cell::bucket::list(bucket, &cell.prefix()).await.unwrap();
+    let keys = listed.into_iter().map(|meta| meta.key);
+    keys.filter(|key| {
+        matches!(bucket_cell::layout::kind(key), bucket_cell::layout::Kind::Segment { .. })
+    })
+    .collect()
 }
 
 struct AheadBucket {
