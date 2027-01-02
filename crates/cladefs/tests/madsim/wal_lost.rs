@@ -163,7 +163,7 @@ impl ObjectStore for Reach {
 }
 
 /// Every host's control API answers.
-async fn all_serve(mgr: &NodeHandle, count: u8) {
+pub(super) async fn all_serve(mgr: &NodeHandle, count: u8) {
     mgr.spawn(async move {
         for host in 1..=count {
             let _ = connect(host).await;
@@ -196,7 +196,7 @@ async fn unread_by(g: &Guest, cell: u64, expected: &BTreeMap<u64, Vec<u8>>) -> V
 }
 
 /// [`unread_by`] a guest of `node` that opens `cell` for it.
-async fn unread(
+pub(super) async fn unread(
     node: &NodeHandle,
     cell: u64,
     expected: BTreeMap<u64, Vec<u8>>,

@@ -1053,14 +1053,11 @@ async fn drain_one_orphan(
         }
     }
 
-    // Create a temporary scratch cell dir on a managed disk to stage, upload, and clear `wal_peer`.
-    let Some(pool) = daemon.disk_pool() else {
+    // Create a temporary scratch cell dir to stage, upload, and clear `wal_peer`.
+    let Some(root) = store.staging_root(orphan) else {
+        // Dropped, or another stream's by now.
         return;
     };
-    let Some(disk) = pool.disks().first() else {
-        return;
-    };
-    let root = disk.cells_dir.parent().unwrap_or(&disk.cells_dir);
     let scratch = root.join(local_cell::peer_wal::PEER_WAL_SUBDIR).join(format!(
         "orphan-drain-{}-{}-{}",
         base32_id::Padded(cell.tenant),

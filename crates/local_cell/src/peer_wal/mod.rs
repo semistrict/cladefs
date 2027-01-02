@@ -1295,6 +1295,22 @@ impl PeerWalStore {
         })
     }
 
+    /// The directory of a disk on which to put the commits of `session`'s replica together, for
+    /// them to be uploaded: none if the store holds it no more. The replica's own disk, which has to
+    /// serve for it to be read whatever the others do; or, that one taking no writes, as its operator
+    /// said, one that does.
+    pub fn staging_root(&self, session: &ReplicaSession) -> Option<PathBuf> {
+        let cells = self.lock_cells();
+        let active = cells.get(&session.cell)?.active.as_ref()?;
+        if active.session != session.id {
+            return None;
+        }
+        let own = self.disks.get(active.disk_idx)?;
+        let takes = |disk: &&PeerWalDisk| disk.host_disk.accepts_writes();
+        let disk = std::iter::once(own).chain(&self.disks).find(takes).unwrap_or(own);
+        Some(disk.root.clone())
+    }
+
     /// Returns this replica's stable orphan self-drain holder ID, minting and storing one via
     /// `mint` on the first attempt for `(cell, writer_epoch)`.
     pub fn get_or_set_self_drain_holder(
