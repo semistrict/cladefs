@@ -691,7 +691,7 @@ fn volume_size(daemon: &Arc<Daemon>, cell: CellId) -> Result<u64, Errno> {
     if let Some(disk) = &slot.disk {
         return Ok(disk.size);
     }
-    let path = cell_dir(daemon, cell)?;
+    let path = current_dir(daemon, cell)?;
     let working = Arc::clone(daemon);
     // cladefs: outside the simulation: FUSE, never built under madsim.
     daemon.block_on(daemon.run(async move { cells::logical_capacity(&working, path).await }))
@@ -828,6 +828,17 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 /// The directory of `cell` on the daemon's disks: `ENOENT` if none keeps it.
 fn cell_dir(daemon: &Daemon, cell: CellId) -> Result<PathBuf, Errno> {
     daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_sync(cell)?.ok_or(Errno::ENOENT)
+}
+
+/// [`cell_dir`], of a cell its head is asked about if more than one directory here may be it. Blocks:
+/// off the daemon's runtime.
+fn current_dir(daemon: &Arc<Daemon>, cell: CellId) -> Result<PathBuf, Errno> {
+    if !daemon.disk_pool().ok_or(Errno::ENOTSUP)?.is_contended(cell) {
+        return cell_dir(daemon, cell);
+    }
+    let working = Arc::clone(daemon);
+    // cladefs: outside the simulation: FUSE, never built under madsim.
+    daemon.block_on(daemon.run(async move { cells::managed_cell_dir(&working, cell).await }))
 }
 
 /// `Ok` if `cell` is a disk cell on the daemon's disks, else `ENOENT`.
@@ -1268,7 +1279,7 @@ fn wait_for(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Er
 
 /// What `cell.json` says of a cell: see [`Meta`].
 fn meta(daemon: &Arc<Daemon>, cell: CellId) -> Result<Vec<u8>, Errno> {
-    let path = cell_dir(daemon, cell)?;
+    let path = current_dir(daemon, cell)?;
     let here = {
         let slot = daemon.fuse.slot(cell);
         let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);

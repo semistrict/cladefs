@@ -328,6 +328,9 @@ A reload applies whole or not at all, one at a time, and refuses (`EBUSY`) what 
 
 - **Renaming the KEK of a tenant that has cells.**
   Their KEKs are wrapped under the old name, which an unwrap checks, and nothing rewraps them.
+  A deleted cell counts until the collector removes it, as its head keeps its wrapped keys.
+  What a fork that failed once it had a KEK leaves counts until it is shredded, as the collector never removes that head.
+  A deleted head with no keys doesn't count: one is left by a making that failed before it had a KEK, as when the tenant's own was not to be had, and that tenant can still be given one.
 - **Dropping a master key** that the registry records, or that a tenant's KEK object is under.
   The host makes no KEK object between that check and the swap, so that none is made under the dropped key unseen.
   This holds for one host only; another may still wrap under the old key, which is why a rotation gives every host the new one first.

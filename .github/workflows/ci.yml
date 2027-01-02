@@ -20,7 +20,8 @@
 #   `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
 #   Coccinelle only when guest/cocci changed), plus path-filtered
 #   `guest`/`go`/`firecracker`/`worker`. macOS is skipped on PRs.
-# - Heavy/post-merge checks (full workspace, RPC latency, fuzz, soak, object-stores,
+# - `object-stores` runs on PRs that change the daemon's crates or its own scripts.
+# - Heavy/post-merge checks (full workspace, RPC latency, fuzz, soak,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on push to
 #   main, workflow_dispatch and nightly (`schedule`); `musl-release` runs on nightly (`schedule`),
 #   `workflow_dispatch`, and `release.yml`; `formats`' proto compat runs on push (it compares
@@ -368,8 +369,7 @@ jobs:
         run: scripts/test.sh --no-fail-fast
 
   # The tests over real object stores (RustFS S3, Azurite Azure, local-kms, OpenBao Transit).
-  # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~13m and
-  # cache churn).
+  # Runs on full runs, and on PRs that change what it tests (scripts/ci-matrix.py): about 3m.
   object-stores:
     needs: [changes]
     if: needs.changes.outputs.run_object_stores == 'true'

@@ -163,9 +163,9 @@ See [why an upgrade requires a drain](operating.md#why-a-drain).
 An ephemeral cell keeps its changes on one host.
 It can inherit a bucket version, held by its `<child>head` record (`ephemeral_owner`) and one permanent `<parent>refs/<at>/<child>` reference, or start without a parent.
 Its closed segments stay local and it has no uploader or versions of its own.
-The daemon records its incarnation in `[disk].ephemeral_journal`.
-They end with their host unless handed over first.
-`DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
+Its record names the daemon that has it by that daemon's [boot ID](glossary.md), its incarnation, which each start makes anew.
+So ephemeral cells end with their host's daemon, a crash and restart on the same disk included, unless handed over first.
+`DecommissionHost` writes a tombstone for a lost incarnation so the collector can abandon its cells.
 
 For a live hand-over, the target copies segments while the guest runs.
 Then the source closes the cell and offers it, the target stages a whole copy of it, synced, and moves the cell with one conditional write of its record, which names the host and the one local directory (`<CELL>.<COPY>`) that is the cell.

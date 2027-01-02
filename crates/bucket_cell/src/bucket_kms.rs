@@ -34,9 +34,10 @@
 //!   refuses to start with, naming both (TASK-411.28: every cell is encrypted).
 
 use crate::bucket::{self, Bucket, Created, Updated};
+use crate::head;
 use crate::identity::{self, NAMED};
 use crate::keys::{KmsKey, Kmses, Unfound};
-use crate::layout;
+use crate::layout::{self, CellId};
 use crate::object_bucket::ObjectBucket;
 use extent_keys::kms::bucket::{self as formats, KekObject, TenantKek};
 use extent_keys::kms::master::{MASTER_KEY_FILE_VAR, MASTER_KEY_VAR, MasterKeyId, MasterKeys};
@@ -44,7 +45,7 @@ use extent_keys::kms::{self, Error, Kms, Origin, Trust, Vars};
 use extent_keys::{Secret, Unauthentic, Wrapped};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -947,9 +948,7 @@ impl HostKmses {
                 else {
                     return Ok(reloaded);
                 };
-                for &tenant in staged.renamed() {
-                    self.cell_less(tenant).await?;
-                }
+                self.cell_less(staged.renamed(), SEEN).await?;
                 reloaded.renamed = staged.renamed().to_vec();
                 kms::Staged::apply_all([staged]).expect("reloads are one at a time");
                 reloaded.renamed.sort_unstable();
@@ -1044,22 +1043,80 @@ impl HostKmses {
         }
     }
 
-    /// Refuses renaming `tenant`'s KEK if the tenant has cells in the host's bucket.
-    async fn cell_less(&self, tenant: u64) -> Result<(), Unreloaded> {
+    /// Refuses renaming the KEKs of `tenants` if one has cells in the host's bucket, but for those
+    /// whose heads say that nothing is wrapped under its name ([`keyless`]), `most` of them at most.
+    async fn cell_less(&self, tenants: &[u64], most: usize) -> Result<(), Unreloaded> {
+        /// Passes at most: each but the last found a cell made since the one before.
+        const PASSES: usize = 16;
+        // All of them again until nothing is new, so that a cell made while the heads were read,
+        // another tenant's among them, which takes far longer than the listings, is found.
+        let mut seen = HashSet::new();
+        for _ in 0..PASSES {
+            let before = seen.len();
+            for &tenant in tenants {
+                self.look_over(tenant, &mut seen, most).await?;
+            }
+            if seen.len() == before {
+                return Ok(());
+            }
+        }
+        Err(Unreloaded::Unreached(format!(
+            "the host's bucket: cells of tenants {tenants:?} are made as fast as they are listed"
+        )))
+    }
+
+    /// Reads the heads of `tenant`'s cells in the host's bucket that aren't in `seen`, and adds them
+    /// to it, which holds `most` at most: refused at the first that isn't [`keyless`].
+    async fn look_over(
+        &self,
+        tenant: u64,
+        seen: &mut HashSet<CellId>,
+        most: usize,
+    ) -> Result<(), Unreloaded> {
+        /// Heads read at once: a caller that kept asking for a cell left one each time, for good.
+        const AT_ONCE: usize = 16;
         let bucket_name = "the host's bucket".to_owned();
         let unreached = |why: String| Unreloaded::Unreached(format!("{bucket_name}: {why}"));
-        let first =
-            async { std::pin::pin!(crate::cell::of_tenant(&*self.home, tenant)).next().await };
-        match within(bucket_name.clone(), first).await? {
-            None => Ok(()),
-            Some(Err(refused)) => Err(unreached(refused.to_string())),
-            Some(Ok(cell)) => Err(Unreloaded::InUse(format!(
-                "{}: tenant {tenant}'s KEK would be renamed, and it has cells in \
-                 {bucket_name} ({cell} among them), whose KEKs are wrapped under its \
-                 name now and would open no more (board 2062): keep its name",
-                self.own_key
-            ))),
+        let before = seen.len();
+        let read = |cell: Result<CellId, bucket::Refused>| {
+            let new = cell.as_ref().is_ok_and(|cell| !seen.contains(cell));
+            if new && seen.len() >= most {
+                let why = format!(
+                    "more than {most} cells to look at: a restart reads the overrides without \
+                     looking, which is safe only if the tenants renamed have no cells left"
+                );
+                return futures::future::Either::Left(std::future::ready(Err(why)));
+            }
+            seen.extend(cell.iter().copied());
+            futures::future::Either::Right(async move {
+                let cell = cell.map_err(|refused| refused.to_string())?;
+                if !new {
+                    return Ok((cell, true));
+                }
+                let head = head::get_record(&*self.home, cell).await;
+                let head = head.map_err(|err| format!("the head of cell {cell}: {err}"))?;
+                Ok((cell, head.is_some_and(|head| keyless(&head))))
+            })
+        };
+        let cells = crate::cell::of_tenant(&*self.home, tenant);
+        let mut cells = Box::pin(cells.map(read).buffered(AT_ONCE));
+        // Each answer within the limit, not all: however many there are, a reload gets to the end.
+        while let Some(read) = within(bucket_name.clone(), cells.next()).await? {
+            let (cell, passed) = read.map_err(unreached)?;
+            if !passed {
+                return Err(Unreloaded::InUse(format!(
+                    "{}: tenant {tenant}'s KEK would be renamed, and it has cells in \
+                     {bucket_name} ({cell} among them), whose KEKs are wrapped under its \
+                     name now and would open no more (board 2062): keep its name",
+                    self.own_key
+                )));
+            }
         }
+        drop(cells);
+        if seen.len() > before {
+            fail::fail_point!("bucket_kms::heads_read");
+        }
+        Ok(())
     }
 
     /// The host's own KMS, and its name.
@@ -1071,8 +1128,19 @@ impl HostKmses {
     }
 }
 
+/// cladefs: whether `head` is of a cell that is gone and has no key, wrapped under its tenant's KEK
+/// or under its own: what is left of one whose making failed (`lifecycle::delete_untold`) as its
+/// tenant's KEK was not to be had, or of one shredded. A cell deleted with its keys isn't.
+fn keyless(head: &layout::Head) -> bool {
+    head.deleted() && head.keks.is_empty() && head.deks.is_empty() && head.inherited.is_empty()
+}
+
 /// cladefs: how long [`HostKmses::shred`] waits for events publishing before reporting failure.
 pub const SHRED_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// cladefs: the most cells [`HostKmses::reload`] looks at to rename tenants' KEKs: it keeps their IDs,
+/// about 9 MiB.
+const SEEN: usize = 1 << 18;
 
 /// cladefs: how long [`HostKmses::reload`] waits for the bucket before refusing.
 pub const RELOAD_WITHIN: Duration = Duration::from_secs(30);
@@ -1228,5 +1296,164 @@ mod tests {
             assert!(bucket.get(&kek_key).await.is_ok());
             assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE);
         });
+    }
+
+    /// The tenant whose KEK the tests below rename.
+    const TENANT: u64 = 7;
+
+    /// Another, which the overrides name the same KEK for.
+    const OTHER: u64 = 8;
+
+    fn cell(id: u64) -> CellId {
+        CellId { tenant: TENANT, id }
+    }
+
+    /// Makes `made` once the reload reads the heads of cells new to it for the `nth` time.
+    fn make_at(bucket: &Arc<ObjectBucket>, made: CellId, nth: usize) {
+        let (bucket, left) = (bucket.clone(), Mutex::new(nth));
+        fail::cfg_callback("bucket_kms::heads_read", move || {
+            let mut left = left.lock().unwrap();
+            let now = *left == 1;
+            *left = left.saturating_sub(1);
+            if now {
+                // Memory's bucket never waits.
+                let made = crate::lifecycle::create(&*bucket, made, 5);
+                assert!(futures::executor::block_on(made).unwrap());
+            }
+        })
+        .unwrap();
+    }
+
+    /// A host's bucket in a store, and its KMS with an overrides file naming [`TENANT`]'s KEK.
+    struct Renaming {
+        home: Arc<ObjectBucket>,
+        kmses: HostKmses,
+        /// Has the file name the tenant's KEK, for the next reload.
+        name: Box<dyn Fn(&str)>,
+        _dir: Arc<tempfile::TempDir>,
+    }
+
+    impl Renaming {
+        fn new(store: Arc<dyn object_store::ObjectStore>) -> Self {
+            use extent_keys::kms::openbao::TOKEN_ENV;
+            let dir = Arc::new(tempfile::tempdir().unwrap());
+            let keys = dir.path().join("keys");
+            // No server: a reload asks none.
+            let url =
+                format!("openbao://127.0.0.1:1/transit?key=t-{{tenant}}&keys={}", keys.display());
+            let kept = dir.clone();
+            let name = Box::new(move |key: &str| {
+                let keys = kept.path().join("keys");
+                std::fs::write(
+                    keys,
+                    [TENANT, OTHER].map(|of| format!("{} {key}\n", base32_id::Short(of))).concat(),
+                )
+                .unwrap();
+            });
+            name("first");
+            let vars = Arc::new(Vars::new([(TOKEN_ENV.to_owned(), "token".to_owned())]));
+            let kms = kms::from_url_with(&url, &vars, Origin::Host).unwrap();
+            let home = Arc::new(ObjectBucket::new(store, ""));
+            let kmses = HostKmses::new(home.clone(), HostKms::Named(url, kms), vars, None);
+            Self { home, kmses, name, _dir: dir }
+        }
+    }
+
+    /// Leaves in `bucket` what a making of `cell` that failed before it had a key does.
+    async fn failed_making(bucket: &ObjectBucket, cell: CellId) {
+        use crate::lifecycle::{self, Maker, OnHost};
+        let maker = Maker { on: OnHost { incarnation: 101, copy: 1 }, token: 20, takings: &[] };
+        assert!(lifecycle::delete_untold(bucket, cell, 5, maker).await.unwrap());
+    }
+
+    /// A making that failed as its tenant's key was not to be had leaves an ended head, which must
+    /// not keep the tenant from being given the right key: every making that failed would (board
+    /// 19989's heads, board 8487's reload). A cell with keys does, deleted or not, as does a live
+    /// one yet to be given any.
+    #[tokio::test]
+    async fn a_making_that_failed_keeps_no_tenant_from_another_key() {
+        use crate::key_records::Kek;
+        use crate::lifecycle;
+        let Renaming { home, kmses, name, .. } = Renaming::new(Arc::new(InMemory::new()));
+        // More than are read at once.
+        for id in 1..=40 {
+            failed_making(&home, cell(id)).await;
+        }
+        name("second");
+        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT, OTHER]);
+
+        name("third");
+        let refused = async |why: &str| {
+            let refused = kmses.reload().await.unwrap_err();
+            let named = format!("{} among them", cell(50));
+            assert!(
+                matches!(&refused, Unreloaded::InUse(said) if said.contains(&named)),
+                "{why}: {refused:?}"
+            );
+        };
+        assert!(lifecycle::create(&*home, cell(50), 5).await.unwrap());
+        refused("a live cell yet to be given keys").await;
+        // Its keys as a taking gives them.
+        let mut head = head::get_record(&*home, cell(50)).await.unwrap().unwrap();
+        head.keks = vec![Kek { generation: 1, wrapped: Wrapped(vec![1, 2, 3, 4]) }];
+        let record = layout::Record::of(&head).encode().unwrap();
+        home.put(&layout::head(cell(50)), record.into(), PutMode::Overwrite).await.unwrap();
+        refused("a live cell").await;
+        lifecycle::delete(&*home, cell(50), 5, 1).await.unwrap();
+        refused("a deleted cell with its keys").await;
+    }
+
+    /// A cell made while the heads of failed makings are read, after the listing that names them,
+    /// keeps its tenant's key as one made before does: whether its own tenant's heads are read or
+    /// those of another renamed by the same reload, after its own.
+    #[tokio::test]
+    async fn a_cell_made_as_heads_are_read_keeps_its_tenants_key() {
+        for nth in [1, 2] {
+            let Renaming { home, kmses, name, .. } = Renaming::new(Arc::new(InMemory::new()));
+            failed_making(&home, cell(1)).await;
+            failed_making(&home, CellId { tenant: OTHER, id: 1 }).await;
+            name("second");
+            make_at(&home, cell(2), nth);
+            let refused = kmses.reload().await.unwrap_err();
+            fail::remove("bucket_kms::heads_read");
+            let named = format!("{} among them", cell(2));
+            assert!(
+                matches!(&refused, Unreloaded::InUse(said) if said.contains(&named)),
+                "made at {nth}: {refused:?}"
+            );
+        }
+    }
+
+    /// As many cells as a reload looks at pass, its second pass over them among them; one more is
+    /// refused.
+    #[tokio::test]
+    async fn a_reload_looks_at_so_many_cells_and_no_more() {
+        let Renaming { home, kmses, .. } = Renaming::new(Arc::new(InMemory::new()));
+        for id in 1..=3 {
+            failed_making(&home, cell(id)).await;
+        }
+        kmses.cell_less(&[TENANT, OTHER], 3).await.unwrap();
+        let refused = kmses.cell_less(&[TENANT, OTHER], 2).await.unwrap_err();
+        assert!(matches!(&refused, Unreloaded::Unreached(_)), "{refused:?}");
+    }
+
+    /// Failed makings that take longer to read than a reload waits for an answer, each answered in
+    /// time, don't fail it: nothing ever removes them.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_gets_through_any_number_of_failed_makings() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let store = Arc::new(InMemory::new());
+        let bucket = ObjectBucket::new(store.clone(), "");
+        for id in 1..=100 {
+            failed_making(&bucket, cell(id)).await;
+        }
+        let wait_get_per_call = RELOAD_WITHIN / 5;
+        let slow = ThrottleConfig { wait_get_per_call, ..ThrottleConfig::default() };
+        let Renaming { kmses, name, .. } =
+            Renaming::new(Arc::new(ThrottledStore::new(store, slow)));
+        name("second");
+        let began = tokio::time::Instant::now();
+        assert_eq!(kmses.reload().await.unwrap().renamed, [TENANT, OTHER]);
+        assert!(began.elapsed() > RELOAD_WITHIN, "{:?}: no wait to outlast", began.elapsed());
     }
 }

@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) const CELLS_SUBDIR: &str = "cells";
 /// Subdirectory inside each managed disk root holding that disk's part-cache shard.
 pub(crate) const PART_CACHE_SUBDIR: &str = "part-cache";
+/// The directory made in a managed disk's root, and removed, as its daemon boots ([`takes_writes`]).
+const PROBE: &str = ".cladefsd-probe";
 
 /// One managed local disk inside [`DiskPool`].
 #[derive(Debug)]
@@ -209,11 +211,45 @@ async fn own(root: &std::path::Path) -> Result<host_fs::aio::Flock, String> {
     })
 }
 
-/// A configured multi-disk JBOD entry whose root returned `EIO` at boot, retained offline for the
-/// lifetime of this daemon process (board 15027, review 424 #2633, review 427 #2663-#2666):
+/// Makes a directory on the disk at `root`, locked, and removes it: one that takes no writes, a file
+/// system its kernel made read-only, fails that, whatever its mount's options say, where making the
+/// directories it has already doesn't. A full one takes writes, once it has room.
+///
+/// A directory, as neither making nor removing one touches what else has that name: a crash may have
+/// left this one, and anything else there is refused.
+async fn takes_writes(root: &Path) -> std::io::Result<()> {
+    let probe = root.join(PROBE);
+    match host_fs::aio::create_dir(&probe).await {
+        Ok(()) => {}
+        // A full disk isn't a read-only one.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
+            return Ok(());
+        }
+        // Left by a boot cut short: removing it is a write too.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    host_fs::aio::remove_dir(&probe).await?;
+    // For good: one that a loss of power brings back is there until the next boot.
+    host_fs::aio::sync_dir(root).await
+}
+
+/// Whether more than one of `copies`, a cell's directories, may be the cell, so that only its head
+/// says which is: a disk that was offline while the cell left this host and came back to another
+/// disk has one that nothing marks, whatever a hand-over marked the other.
+fn contended(copies: &[CellCopy]) -> bool {
+    copies.iter().filter(|copy| copy.state != CopyState::Left).count() > 1
+}
+
+/// A configured multi-disk JBOD entry that failed at boot with `EIO`, or takes no writes (`EROFS`,
+/// as ext4 leaves a disk whose journal it aborted), retained offline for the lifetime of this daemon
+/// process, the others serving (board 15027, review 424 #2633, review 427 #2663-#2666):
 /// - [`DiskPool::find`] returns `EIO` on any miss across healthy disks so a cell living on the offline
 ///   disk is never mistaken for absent (`ENOENT`) and no duplicate cell ID can be created.
-/// - `ListDisks` reports it as `DiskHealthOffline` so operators see the degraded disk.
+/// - `ListDisks` reports it as `DiskHealthOffline`, and `cladefsd_disks_offline_at_boot` counts it,
+///   so operators see the degraded disk.
+/// - Nothing is placed on it, a new cell or a backup of another host's: it is none of
+///   [`DiskPool::disks`]. A drain counts it among the disks that may have commits it can't vouch for.
 /// - We intentionally never attempt lazy in-place recovery via `create_dir_all` on an unmounted
 ///   mountpoint; bringing a failed cell disk back online requires repairing/remounting the disk
 ///   and restarting the daemon.
@@ -228,7 +264,7 @@ pub(crate) struct DiskPool {
     /// brought by a hand-over, among them from when it is the cell ([`DiskPool::set`]).
     host: Arc<local_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
-    /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
+    /// Configured disks that failed to open at boot and remain offline for this run.
     degraded: Vec<DegradedDisk>,
     /// Ordered `<disk>/part-cache` directories for every configured disk, including disks that
     /// failed to open with `EIO` during degraded multi-disk boot so the part cache keeps their
@@ -260,6 +296,10 @@ impl DiskPool {
         }
         let multi = entries.len() > 1;
         let is_eio = |err: &std::io::Error| err.raw_os_error() == Some(libc::EIO);
+        // Of what is written below an entry's directory, which is there: one that isn't, on a
+        // read-only file system, is a path configured wrong.
+        let is_disks =
+            |err: &std::io::Error| is_eio(err) || err.raw_os_error() == Some(libc::EROFS);
         let mut dev_counts: HashMap<u64, usize> = HashMap::new();
         let mut roots: HashMap<PathBuf, String> = HashMap::new();
         let mut raw_disks = Vec::with_capacity(entries.len());
@@ -288,6 +328,8 @@ impl DiskPool {
                         format!("disk {id} ({}): the directory of disk {other}", root.display()),
                     ));
                 }
+                // Whatever becomes of it from here on, offline too.
+                roots.insert(root.clone(), id.clone());
                 let owned = own(&root).await.map_err(|err| {
                     let eio = err.contains("Input/output error") || err.contains("os error 5");
                     (eio, format!("disk {id} ({}): {err}", root.display()))
@@ -314,11 +356,17 @@ impl DiskPool {
                     }
                 }
                 host_fs::aio::create_dir_all(&cells_dir).await.map_err(|err| {
-                    (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                    (is_disks(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                })?;
+                takes_writes(&root).await.map_err(|err| {
+                    (
+                        is_disks(&err),
+                        format!("disk {id} ({}): writing to it: {err}", root.display()),
+                    )
                 })?;
                 if enable_part_cache {
                     host_fs::aio::create_dir_all(&part_cache_dir).await.map_err(|err| {
-                        (is_eio(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
+                        (is_disks(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
                     })?;
                 }
                 let host_disk =
@@ -330,7 +378,6 @@ impl DiskPool {
             .await;
             match opened {
                 Ok((id, cells_dir, part_cache_dir, host_disk, policy, owned, root)) => {
-                    roots.insert(root.clone(), id.clone());
                     if let Some(dev) = host_disk.dev() {
                         let count = dev_counts.entry(dev).or_insert(0);
                         *count += 1;
@@ -345,10 +392,14 @@ impl DiskPool {
                     raw_disks.push((id, cells_dir, host_disk, policy, owned));
                 }
                 Err((true, msg)) if multi => {
-                    log::warn!(
-                        "cladefsd: retaining failed disk offline at boot (degraded JBOD): {msg}"
+                    log::error!(
+                        "cladefsd: {msg}: serving without this disk, offline until it is repaired \
+                         and the daemon restarted"
                     );
                     part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
+                    // Its part cache's shard is used again once it is back, as it was configured.
+                    let shard = entry.path.join(PART_CACHE_SUBDIR);
+                    HostDisk::expect_on(host.bucket(), &shard, policy.clone());
                     degraded.push(DegradedDisk { id, policy });
                     last_eio = Some(msg);
                 }
@@ -524,8 +575,8 @@ impl DiskPool {
         &self.disks
     }
 
-    /// Configured disks that booted offline due to `EIO` (reported by `ListDisks` as
-    /// `DiskHealthOffline`; review 427 #2664).
+    /// Configured disks that booted offline (reported by `ListDisks` as `DiskHealthOffline`; review
+    /// 427 #2664).
     pub(crate) fn degraded(&self) -> &[DegradedDisk] {
         &self.degraded
     }
@@ -718,8 +769,9 @@ impl DiskPool {
         Ok(match found {
             Found::Cell(path) => Some(path),
             Found::AskHead => {
-                let offered = |copy: &CellCopy| copy.state == CopyState::Offered;
-                self.copies(cell).into_iter().find(offered).map(|copy| copy.path)
+                let copies = self.copies(cell);
+                let of = |state| copies.iter().find(|copy| copy.state == state);
+                of(CopyState::Offered).or(of(CopyState::Cell)).map(|copy| copy.path.clone())
             }
             Found::Nowhere => None,
         })
@@ -732,6 +784,7 @@ impl DiskPool {
         self.told(cell)?;
         let mut ask = false;
         let (copies, whole) = self.look(cell);
+        let contended = contended(&copies);
         for CellCopy { path, state } in copies {
             if state == CopyState::Left || !there(&path).await? {
                 continue;
@@ -739,7 +792,7 @@ impl DiskPool {
             // Its making may have begun since: it is reserved from before it has a directory.
             self.told(cell)?;
             match state {
-                CopyState::Cell => return Ok(Found::Cell(path)),
+                CopyState::Cell if !contended => return Ok(Found::Cell(path)),
                 _ => ask = true,
             }
         }
@@ -774,6 +827,12 @@ impl DiskPool {
         // task may list it meanwhile ([`Self::list_rest`]).
         let whole = !self.partial();
         (self.copies(cell), whole)
+    }
+
+    /// Whether only its head says which of `cell`'s directories is the cell ([`contended`]).
+    #[cfg(not(madsim))]
+    pub(crate) fn is_contended(&self, cell: CellId) -> bool {
+        contended(&self.copies(cell))
     }
 
     /// Every directory of `cell`'s that is known.
@@ -1161,6 +1220,22 @@ mod tests {
         pool.forget(cell, &path);
         let found = pool.find_with(cell, async |_: &Path| Ok(false)).await;
         assert_eq!(found, Ok(Found::Nowhere));
+    }
+
+    /// A pool refused for one of its disks, which another daemon has, removes nothing from those
+    /// before it: that disk may be anywhere below one of them.
+    #[tokio::test]
+    async fn a_pool_refused_removes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("disk");
+        let inner = outer.join("peer-wal").join("other");
+        let kept = inner.join(CELLS_SUBDIR).join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let _other = own(&inner).await.unwrap();
+        let refused = DiskPool::from_roots(&local_cell::Host::new(), &[outer, inner]).await;
+        let why = refused.err().expect("another daemon's disk taken");
+        assert!(why.contains("another extent daemon owns it"), "{why}");
+        assert!(kept.exists());
     }
 }
 
