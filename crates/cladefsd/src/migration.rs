@@ -56,10 +56,6 @@ pub mod fuzz_hooks {
 /// Chunk size for peer cell tail transfers (1 MiB).
 pub(super) const PIECE: usize = 1 << 20;
 
-/// The files at the root of a cell's directory that say what the directory is, no part of the cell:
-/// none is sent, nor taken from a peer.
-const CONTROL: [&str; 2] = [local_cell::DELETED, local_cell::UNMADE];
-
 /// Bounds the number of hole punches a peer can request in one piece.
 const HOLES_MOST: usize = 4096;
 
@@ -255,8 +251,8 @@ fn is_segment(relative: &str) -> bool {
         && !relative.rsplit('/').next().unwrap_or_default().starts_with("framing-")
 }
 
-/// The files of the cell directory at `path` but its control files, and their lengths, in order; of a
-/// `live` cell, whose files go as they are listed, those that stay.
+/// The files of the cell directory at `path`, and their lengths, in order; of a `live` cell, whose
+/// files go as they are listed, those that stay.
 async fn files(path: &Path, live: bool) -> std::io::Result<Vec<(String, u64)>> {
     use std::io::ErrorKind::NotFound;
     let mut found = Vec::new();
@@ -269,9 +265,6 @@ async fn files(path: &Path, live: bool) -> std::io::Result<Vec<(String, u64)>> {
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if CONTROL.contains(&relative.as_str()) {
-                continue;
-            }
             let metadata = match entry.metadata().await {
                 Err(e) if live && e.kind() == NotFound => continue,
                 result => result?,

@@ -18,14 +18,14 @@
 //! leave nothing they should have collected (TASK-390).
 
 use super::host_runtime::HostRuntime;
-use super::rounds::{BLOCK, CELL, Model, OPTIONS, Uploading, workload_uploading};
+use super::rounds::{BLOCK, CELL, DESCRIPTION, Model, OPTIONS, Uploading, workload_uploading};
 use bucket_cell::bucket::{ByteRange, Error as BucketError, Meta, Object, PutMode, Version};
 use bucket_cell::collector;
 use bucket_cell::fetch::{Budget, Limits};
 use bucket_cell::object_bucket::ObjectBucket;
 use futures::FutureExt as _;
 use local_cell::upload::{self, Runtime, Uploader};
-use local_cell::{BucketData, Description, LocalCell, MemDir, Recovering};
+use local_cell::{BucketData, LocalCell, MemDir, Recovering};
 use object_store::memory::InMemory;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -45,9 +45,6 @@ pub const CUT_ROUNDS: u64 = 30;
 /// How many segments go between checkpoints in [`Host::open`]: low enough that every burst (which
 /// spans more than two segments by construction) triggers a checkpoint (board 5456, board 15492).
 const CHECKPOINT_EVERY: u64 = 2;
-
-/// What the bucket's URL is to the cell's description; the rounds hand the uploader the bucket.
-const URL: &str = "memory:///kept";
 
 /// A host's: its cells' uploaders' runtime, and the bucket their cells are kept in, as it
 /// reaches it: since its last crash, a copy of what the bucket held then ([`Host::crash`]).
@@ -387,9 +384,6 @@ struct Crashed {
     collected: u64,
 }
 
-const DESCRIPTION: Description =
-    Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
-
 /// A cell made on `host`, kept in its bucket, its uploader uploading every `interval`, crashing
 /// in a random workload, as `rng` says, as its file system fails from a random version on;
 /// cladefs: what the crash keeps of its unsynced writes garbage or torn at times if `torn`
@@ -402,13 +396,14 @@ async fn crashed(
     torn: bool,
 ) -> Crashed {
     let dir = MemDir::new();
-    LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+    LocalCell::make(&dir, DESCRIPTION).unwrap();
     let bucket = host.bucket();
     bucket_cell::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let (cell, uploader) =
-        host.open(LocalCell::recover_unmade(dir.clone()).unwrap(), 1, interval).await.unwrap();
+    let (cell, uploader) = host
+        .open(LocalCell::recover(dir.clone(), DESCRIPTION).unwrap(), 1, interval)
+        .await
+        .unwrap();
     let uploader = Arc::new(uploader);
-    cell.made().unwrap();
     // The commits opening it made, the cell's capacity set, hold nothing.
     let first = cell.last_commit().unwrap() as usize;
     let mut epochs = vec![Model::default(); first + 1];
@@ -540,7 +535,7 @@ async fn reopened(
     holder: u64,
     least: usize,
 ) -> usize {
-    let recovering = LocalCell::recover(dir)
+    let recovering = LocalCell::recover(dir, DESCRIPTION)
         .unwrap_or_else(|err| panic!("round {round}: the cell doesn't recover: {err:#}"));
     let (cell, uploader) = host
         .open(recovering, holder, HOUR)
@@ -605,10 +600,9 @@ pub async fn kept_crashing(round: u64, torn: bool) -> Found {
 
     // Its disk lost, another host takes the cell from the bucket.
     let elsewhere = MemDir::new();
-    LocalCell::make(&elsewhere, DESCRIPTION, Some(URL), None).unwrap();
-    let recovering = LocalCell::recover_unmade(elsewhere).unwrap();
+    LocalCell::make(&elsewhere, DESCRIPTION).unwrap();
+    let recovering = LocalCell::recover(elsewhere, DESCRIPTION).unwrap();
     let (taken, uploader) = host.open(recovering, 2, interval).await.unwrap();
-    taken.made().unwrap();
     let epoch = taken.last_commit().unwrap() as usize;
     assert!(
         (*acknowledged..epochs.len()).contains(&epoch),
@@ -671,7 +665,7 @@ pub async fn cut(round: u64) -> u64 {
         // A copy of what the crash left, which the opening cut at its write `writes` changes.
         let dir = crashed.dir.crash(0);
         dir.fail_after(Some(writes));
-        let opening = LocalCell::recover(dir.clone()).map_err(upload::Failure::from);
+        let opening = LocalCell::recover(dir.clone(), DESCRIPTION).map_err(upload::Failure::from);
         let opened = match opening {
             Ok(recovering) => host.open(recovering, holder, HOUR).await,
             Err(err) => Err(err),
@@ -702,11 +696,10 @@ pub async fn reused_segment_number_after_unsynced_unlink_survives_power_loss() {
     for resurrect_first in [false, true] {
         let host = Host::new();
         let dir = MemDir::new();
-        LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+        LocalCell::make(&dir, DESCRIPTION).unwrap();
         bucket_cell::lifecycle::create(&*host.bucket(), CELL, 1).await.unwrap();
-        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         let (cell, uploader) = host.open(recovering, 1, Duration::from_millis(5)).await.unwrap();
-        cell.made().unwrap();
 
         let ext1 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
         let data1 = vec![0x11u8; BLOCK];
@@ -741,11 +734,11 @@ pub async fn reused_segment_number_after_unsynced_unlink_survives_power_loss() {
 
         // Aborted recovery (e.g. cancelled drainer / failed take): runs `wal::recover` and drops
         // `Recovering` before `Segments::open` creates a new open segment.
-        let aborted = LocalCell::recover(dir.clone()).unwrap();
+        let aborted = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         drop(aborted);
 
         // Next open sees empty `segments/`, `open-segments/`, `logs/` -> reuses segment `0`.
-        let recovering = LocalCell::recover(dir.clone()).unwrap();
+        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         let (cell, uploader) = host.open(recovering, 2, HOUR).await.unwrap();
         let ext2 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
         let data2 = vec![0x22u8; BLOCK];
@@ -772,7 +765,7 @@ pub async fn reused_segment_number_after_unsynced_unlink_survives_power_loss() {
                 "resurrect_first={resurrect_first} seed={seed}: stale framed segment resurrected \
                  after Segments::open: {stale_framed:?}"
             );
-            let recovering = LocalCell::recover(crashed).unwrap();
+            let recovering = LocalCell::recover(crashed, DESCRIPTION).unwrap();
             let (reopened, uploader) = host.open(recovering, 3 + seed as u64, HOUR).await.unwrap();
             assert_eq!(
                 reopened.last_commit().unwrap(),
@@ -800,11 +793,10 @@ pub async fn stale_acknowledged_framed_segment_does_not_shadow_newer_log() {
 
     let host = Host::new();
     let dir = MemDir::new();
-    LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+    LocalCell::make(&dir, DESCRIPTION).unwrap();
     bucket_cell::lifecycle::create(&*host.bucket(), CELL, 1).await.unwrap();
-    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
     let (cell, uploader) = host.open(recovering, 1, Duration::from_millis(5)).await.unwrap();
-    cell.made().unwrap();
 
     let ext1 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
     let data1 = vec![0x33u8; BLOCK];
@@ -826,8 +818,8 @@ pub async fn stale_acknowledged_framed_segment_does_not_shadow_newer_log() {
         .expect("expected a crash seed that resurrects acknowledged segments/0");
 
     // Aborted recovery resets `next = 0`, then reopen commits `ext2` durably into segment `0`.
-    drop(LocalCell::recover(dir.clone()).unwrap());
-    let recovering = LocalCell::recover(dir.clone()).unwrap();
+    drop(LocalCell::recover(dir.clone(), DESCRIPTION).unwrap());
+    let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
     let (cell, uploader) = host.open(recovering, 2, HOUR).await.unwrap();
     let ext2 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
     let data2 = vec![0x44u8; BLOCK];
@@ -853,7 +845,7 @@ pub async fn stale_acknowledged_framed_segment_does_not_shadow_newer_log() {
     let seg_dir = stale_path.rsplit_once('/').unwrap().0;
     crashed.sync_dir(seg_dir).unwrap();
 
-    let recovering = LocalCell::recover(crashed).unwrap();
+    let recovering = LocalCell::recover(crashed, DESCRIPTION).unwrap();
     let (reopened, uploader) = host.open(recovering, 3, HOUR).await.unwrap();
     assert_eq!(
         reopened.last_commit().unwrap(),
@@ -888,12 +880,11 @@ pub async fn an_unsynced_start_survives_a_cut_reopening() {
 
     let host = Host::new();
     let dir = MemDir::new();
-    LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+    LocalCell::make(&dir, DESCRIPTION).unwrap();
     bucket_cell::lifecycle::create(&*host.bucket(), CELL, 1).await.unwrap();
-    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
     let tasks = HostRuntime::new();
     let (cell, uploader) = host.open_on(&tasks, recovering, 1, HOUR).await.unwrap();
-    cell.made().unwrap();
 
     // A commit uploaded, its acknowledgement written to the start and never synced; then, the
     // uploader stopped, one durable here alone.
@@ -931,7 +922,7 @@ pub async fn an_unsynced_start_survives_a_cut_reopening() {
         host.reach(bucket.fork());
         let cut = killed.killed();
         cut.fail_after(Some(writes));
-        let opened = match LocalCell::recover(cut.clone()) {
+        let opened = match LocalCell::recover(cut.clone(), DESCRIPTION) {
             Ok(recovering) => host.open(recovering, holder, HOUR).await,
             Err(err) => Err(err.into()),
         };
@@ -949,7 +940,7 @@ pub async fn an_unsynced_start_survives_a_cut_reopening() {
         for loss in 0..LOSSES {
             let at = format!("cut at write {writes}, power loss {loss}");
             host.reach(bucket.fork());
-            let recovering = LocalCell::recover(cut.crash(loss))
+            let recovering = LocalCell::recover(cut.crash(loss), DESCRIPTION)
                 .unwrap_or_else(|err| panic!("{at}: the cell doesn't recover: {err:#}"));
             let (cell, uploader) = host
                 .open(recovering, holder, HOUR)

@@ -11,7 +11,8 @@
 use bucket_cell::layout::NewVersion;
 use extent_device::{ExtentId, SealedExtent};
 use local_cell::{
-    Description, Dir as _, EphemeralOpening, File as _, LocalCell, LocalCheckpoint, MemDir, Options,
+    Described, Description, Dir as _, EphemeralOpening, File as _, LocalCell, LocalCheckpoint,
+    MemDir, Options,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -53,32 +54,31 @@ pub enum Kept {
     Ephemeral,
 }
 
+/// The rounds' cells.
+pub const DESCRIPTION: Description =
+    Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
+
 impl Kept {
     /// A new cell in `dir`.
     fn made(self, dir: MemDir) -> LocalCell<MemDir> {
-        let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
         if self == Self::Persistent {
-            return LocalCell::create(dir, description, OPTIONS).unwrap();
+            return LocalCell::create(dir, DESCRIPTION, OPTIONS).unwrap();
         }
-        let checkpoint = LocalCheckpoint::root(description.capacity, Vec::new());
+        let checkpoint = LocalCheckpoint::root(DESCRIPTION.capacity, Vec::new());
         let encrypting = bucket_cell::testing::encrypting(CELL);
-        LocalCell::make_ephemeral(&dir, description, None, None, &checkpoint, encrypting, |_| {
-            Ok(())
-        })
-        .unwrap();
-        let cell = self.opened(dir).unwrap();
-        cell.made().unwrap();
-        cell
+        LocalCell::make_ephemeral(&dir, DESCRIPTION, &checkpoint, encrypting, |_| Ok(())).unwrap();
+        self.opened(dir).unwrap()
     }
 
     /// The cell in `dir`, opened.
     fn opened(self, dir: MemDir) -> anyhow::Result<LocalCell<MemDir>> {
         if self == Self::Persistent {
-            return LocalCell::open(dir, OPTIONS);
+            return LocalCell::open(dir, DESCRIPTION, OPTIONS);
         }
         let keys = bucket_cell::testing::ring([CELL]);
         let opening = EphemeralOpening { parent: None, keys, cache: None, held: None };
-        LocalCell::recover_unmade(dir)?.open_ephemeral(OPTIONS, opening)
+        let described = Described { ephemeral: true, ..DESCRIPTION.into() };
+        LocalCell::recover(dir, described)?.open_ephemeral(OPTIONS, opening)
     }
 }
 
@@ -649,15 +649,14 @@ async fn rebuilds(round: u64, cell: &LocalCell<MemDir>) {
 pub async fn versioning(round: u64, first: First) {
     let mut rng = StdRng::seed_from_u64(round);
     let dir = MemDir::serial();
-    let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
-    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+    let cell = LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap();
     let mut epochs = vec![Model::default()];
     dir.fail_after(Some(rng.random_range(0..600)));
     let (durable, _, made) =
         workload_versioning(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
     drop(cell);
     let crashed = stopped(&dir, first, round);
-    let cell = LocalCell::open(crashed.clone(), OPTIONS)
+    let cell = LocalCell::open(crashed.clone(), DESCRIPTION, OPTIONS)
         .unwrap_or_else(|e| panic!("round {round} ({first:?}): the cell doesn't open: {e:?}"));
     let epoch = cell.last_commit().unwrap() as usize;
     assert!(
@@ -693,7 +692,7 @@ pub async fn versioning(round: u64, first: First) {
     }
     drop(cell);
     let crashed = crashed_again(&crashed, first, round + ROUNDS);
-    let cell = LocalCell::open(crashed.clone(), OPTIONS).unwrap();
+    let cell = LocalCell::open(crashed.clone(), DESCRIPTION, OPTIONS).unwrap();
     assert_eq!(cell.last_commit().unwrap(), last, "round {round} ({first:?}): carrying on");
     assert_eq!(contents(&cell), model, "round {round} ({first:?}): carrying on");
     assert_eq!(cell.local_versions(0), expected, "round {round} ({first:?}): carrying on");

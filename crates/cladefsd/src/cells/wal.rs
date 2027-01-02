@@ -120,19 +120,11 @@ pub(crate) async fn pre_copy_hold(
                 log::error!("cladefsd: {}: {err}", path.display());
                 err.errno
             })?;
-            let described = host_fs::blocking_async(|| {
-                let says = (
-                    local_cell::host_cell(path)?,
-                    local_cell::host_ephemeral(path)?,
-                    local_cell::host_kind(path)?,
-                );
-                Ok::<_, anyhow::Error>(says)
-            });
-            let (found, is_ephemeral, kind) = described.await.map_err(|err| {
-                log::warn!("cladefsd: reading what {} is: {err:#}", path.display());
-                Errno::EIO
-            })?;
-            if found != cell || is_ephemeral != ephemeral || !of.moves(kind) {
+            let described = daemon.host.local().cell_at(path).ok_or(Errno::ENOENT)?;
+            if described.cell != cell
+                || described.ephemeral != ephemeral
+                || !of.moves(described.kind)
+            {
                 return Err(Errno::ESTALE);
             }
             Some(held)

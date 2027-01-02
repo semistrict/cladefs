@@ -52,12 +52,6 @@ pub(super) fn decoded(cell: CellId, bytes: &[u8]) -> Result<CellIndex, Status> {
     Ok(index)
 }
 
-/// Has `hash` go on with the index encoded as `bytes`, before the files that it is of.
-pub(super) fn digested(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update((bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
-}
-
 /// Sends the index encoded as `bytes` to `tx`.
 pub(super) async fn send(tx: &Sender, bytes: &[u8]) -> Result<(), Status> {
     for piece in bytes.chunks(AT_ONCE) {

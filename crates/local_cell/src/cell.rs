@@ -4,6 +4,7 @@
 
 //! The cell. See the crate's docs.
 
+use crate::cell_dirs::Described;
 use crate::dir::{Dir, File, not_found, read_file};
 use crate::durability::{Due, Durability, FileSyncs, Syncs};
 use crate::extents::{Entry, Extents, Sparse};
@@ -13,10 +14,10 @@ use crate::framing::{self, Look, Seen};
 use crate::held::{HeldParts, Hold};
 use crate::kept::{self, Kept, KeptExtents};
 use crate::layout::{
-    CellFile, Change, DESCRIPTION, Data, Description, EXTENTS, Extent, FileKey, LOGS, OPEN_EXTENTS,
-    Piece, Place, SEGMENTS, SegmentId, add_piece, cell_dir, create_cell_dirs, extent_path,
-    files_of, list_numbers, log_path, numbered_path, open_extent_path, open_segment_path,
-    segment_path, spare_path,
+    Change, Data, Description, EXTENTS, Extent, FileKey, LOGS, OPEN_EXTENTS, Piece, Place,
+    SEGMENTS, SegmentId, add_piece, cell_dir, create_cell_dirs, extent_path, files_of,
+    list_numbers, log_path, numbered_path, open_extent_path, open_segment_path, segment_path,
+    spare_path,
 };
 use crate::pool::{Turn, spawn_turns};
 use crate::raw::{RawEncryption, RawFile};
@@ -269,7 +270,7 @@ pub struct LocalCell<D: Dir> {
     dir: Arc<D>,
     block_size: u32,
     cell: CellId,
-    /// cladefs: its cell's kind, if its description names one (TASK-364, doc-20).
+    /// cladefs: its cell's kind, if it has one (TASK-364, doc-20).
     kind: Option<Kind>,
     /// cladefs: the version of its cell it is at, if it is one (TASK-476).
     version: Option<u64>,
@@ -277,7 +278,7 @@ pub struct LocalCell<D: Dir> {
     /// numbers of the commits cutting them: those of its write-ahead log, and those cut since it
     /// opened, until it learns their commits uploaded ([`LocalCell::local_versions`], TASK-476).
     cuts: Mutex<BTreeMap<u64, NewVersion>>,
-    /// cladefs: the URL of the bucket its cell is kept in, if its description names one.
+    /// cladefs: the URL of the bucket its cell is kept in, if it is kept in one.
     bucket: Option<String>,
     /// Live storage-version ratchet of this cell's owning bucket (board 15225), overriding
     /// `dir.host().bucket().ratchet()` for routed member buckets and observing runtime ratchet
@@ -838,14 +839,10 @@ impl<F> Default for StagedSeal<F> {
     }
 }
 
-/// cladefs: the file a cell directory holds until its maker made it whole, which opening it refuses
-/// ([`Unmade`]): written before its description, removed once whole ([`LocalCell::made`]), as an
-/// import fills it, so that a maker dying part way leaves no cell that opens (TASK-196).
-pub const UNMADE: &str = "unmade";
-
-/// cladefs: the error of opening a cell whose maker never made it whole ([`UNMADE`], TASK-196).
+/// cladefs: the error of opening a cell that its maker has yet to say is whole
+/// ([`crate::MakingDir`]), as an import fills it (TASK-196).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the cell was never made whole: its maker stopped part way")]
+#[error("the cell is not whole: its maker is making it still")]
 pub struct Unmade;
 
 /// cladefs: what the bucket holds of the cell it opens (doc-14, Opening a cell; TASK-165.9): its
@@ -903,7 +900,7 @@ pub struct Recovering<D: Dir> {
     dir: Arc<D>,
     taken: Arc<TakenDir<D>>,
     claim: Claim<D>,
-    file: CellFile,
+    file: Described,
     wal: Recovered,
     /// Whether `wal` is as a hand-over's index has it ([`index::CellIndex`]), not as the directory does.
     brought: bool,
@@ -931,13 +928,13 @@ pub struct InspectedMetadata {
 }
 
 /// A closed bucket-backed cell directory claimed strictly read-only for metadata inspection: holds
-/// `dir`, `taken`, `claim`, and its parsed `CellFile` without touching or parsing the local WAL
-/// yet (board 16190, review 724 #4455). Local WAL recovery runs lazily during inspection.
+/// `dir`, `taken`, `claim`, and the cell it is the directory of, without touching or parsing the
+/// local WAL yet (board 16190, review 724 #4455). Local WAL recovery runs lazily during inspection.
 pub struct ClaimedReadOnly<D: Dir> {
     dir: Arc<D>,
     _taken: Arc<TakenDir<D>>,
     _claim: Claim<D>,
-    file: CellFile,
+    file: Described,
 }
 
 /// cladefs: what an opening found of a cell, from which it is put together
@@ -1310,14 +1307,13 @@ impl<D: Dir> LocalCell<D> {
         Ok(ordered.into_iter().map(|(_, key, bytes)| (key, bytes)).collect())
     }
 
-    /// cladefs: the URL of the bucket its cell is kept in, as its description names it: every
-    /// cell in a host's directory names one ([`crate::create_host_on`]); none, one of memory's
-    /// (TASK-165.6).
+    /// cladefs: the URL of the bucket its cell is kept in, as every cell in a host's directory is:
+    /// none, of one of memory's (TASK-165.6).
     pub fn bucket(&self) -> Option<&str> {
         self.bucket.as_deref()
     }
 
-    /// cladefs: its cell's kind, as its description names it (TASK-364, doc-20).
+    /// cladefs: its cell's kind, if it has one (TASK-364, doc-20).
     pub fn kind(&self) -> Option<Kind> {
         self.kind
     }
@@ -1566,8 +1562,8 @@ impl<D: Dir> LocalCell<D> {
         let lost = crate::LostCommits { cell: self.cell, committed, local };
         if last != LastFlush::Tell
             && let (Some(host), Some(dir)) = (self.dir.host(), dir)
-            // A look that fails says it may be there.
-            && !matches!(host_fs::aio::exists(dir).await, Ok(false))
+            // One deleted, or moved away, lacks nothing that anyone asks for.
+            && host.cell_at(dir).is_some()
         {
             host.lost.set(dir, lost);
         }
@@ -1695,7 +1691,7 @@ impl<D: Dir> LocalCell<D> {
                 flushed = Err(error);
             }
             // cladefs: before its directory may be opened again.
-            if let Some(lost) = self.lose_commits(last).await
+            if let Some(lost) = self.lose_commits(last)
                 && flushed.is_ok()
             {
                 // A flush that panicked took them, and none is left to fail.

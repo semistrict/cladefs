@@ -1733,7 +1733,8 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
     let gone = Arc::new(AtomicBool::new(false));
     embedded.serve_to(Arc::new(Process(gone.clone())));
     // Its process there: refused at once, as a VM process's live connection's cell is.
-    assert_eq!(control(crate::cells::delete(daemon, path.clone())), Err(Errno::EBUSY));
+    let refused = control(crate::cells::delete(daemon, path.clone()));
+    assert_eq!(refused.map_err(|err| err.errno), Err(Errno::EBUSY));
     // Its process gone, its server yet to see so: waited for, ...
     gone.store(true, Ordering::SeqCst);
     let deleting = std::thread::spawn({

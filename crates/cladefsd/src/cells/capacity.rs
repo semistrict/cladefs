@@ -273,7 +273,7 @@ pub(crate) async fn resize(
         |writer, cap| async move { writer.resize(cap).await },
         |hold| async {
             let hold = Arc::new(hold.ok_or(Errno::EBUSY)?);
-            if hold.cell().is_none() && !exists(&key).await? {
+            if hold.cell().is_none() && !is_cell(daemon, &key) {
                 return Err(Errno::ENOENT);
             }
             let open_cell = work_on(daemon, &key, &hold).await.map_err(|err| err.errno)?;

@@ -236,11 +236,6 @@ pub async fn import_disk_live(
         }
         let source_owned = source.to_owned();
         let ref_owned = reference.map(str::to_owned);
-        if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
-            Storage::delete_on(host, path).await?;
-        } else if host_fs::aio::exists(path).await.map_err(Error::new)? {
-            return Err(Error::new(Errno::EEXIST));
-        }
 
         // Keep scratch files on the same managed host disk as the cell directory when possible.
         // Size the underlying `OpenCell` with CoW/B-tree metadata headroom above `disk_size` so
@@ -248,7 +243,7 @@ pub async fn import_disk_live(
         // writeback (board 15833).
         let cell_capacity = cladefs_core::memory::disk_cell_capacity(disk_size);
         let scratch_parent = path.parent().map(Path::to_owned);
-        let storage = if options.ephemeral {
+        let (storage, making) = if options.ephemeral {
             Storage::create_unmade_ephemeral_kind_keeping_on(
                 host,
                 path,
@@ -267,7 +262,7 @@ pub async fn import_disk_live(
             )
             .await?
         };
-        let unfinished = Unfinished::of(host, path, of);
+        let unfinished = Unfinished::of(host, making);
         let (device, kind) = storage.into_parts();
         let open_cell = match kind {
             crate::storage::Kind::Image { cell, .. } => {

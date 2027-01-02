@@ -294,28 +294,24 @@ mod tests {
     #[test]
     fn forks_inherit_their_cells_records() {
         let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let to = to.path().join("fork");
         mark_public(from.path(), &[5]).unwrap();
         let older = vec![(3, PathBuf::from("/cells/grandparent"))];
         let cell = local_cell::CellId { tenant: 0, id: 6 };
         let description = local_cell::Description { block_size: 4096, capacity: 1 << 20, cell };
-        let made = local_cell::create_host_with(
-            to.path(),
-            description,
-            "memory:///cells",
-            bucket_cell::cell::Kind::Disk,
-            |to| Ok(inherit(from.path(), 4, &older, to)?),
-        );
-        made.unwrap();
-        assert_eq!(public_cells(to.path()), Ok(BTreeSet::from([5])));
+        let host = local_cell::Host::new();
+        let making = local_cell::MakingDir::begin(&host, &to, description.into()).unwrap();
+        making.fill(|to| Ok(inherit(from.path(), 4, &older, to)?)).unwrap();
+        assert_eq!(public_cells(&to), Ok(BTreeSet::from([5])));
         let parent = host_fs::canonicalize(&from.path()).unwrap();
-        assert_eq!(ancestry(to.path()), Ok(vec![(4, parent), (3, "/cells/grandparent".into())]));
+        assert_eq!(ancestry(&to), Ok(vec![(4, parent), (3, "/cells/grandparent".into())]));
     }
 
     /// board 5388: if copying public markers into a version directory fails,
-    /// `OpenCell::create_at_version_with_on` discards the unmade directory rather than leaving it
-    /// marked made; retrying succeeds with the public markers intact.
-    #[test]
-    fn failed_public_inheritance_discards_version_dir_and_retry_succeeds() {
+    /// `OpenCell::create_at_version_with_on` leaves no directory rather than one without them;
+    /// retrying succeeds with the public markers intact.
+    #[tokio::test]
+    async fn failed_public_inheritance_discards_version_dir_and_retry_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let from = dir.path().join("from");
         let to = dir.path().join("version");
@@ -326,7 +322,7 @@ mod tests {
         let cell = local_cell::CellId { tenant: 1, id: 9 };
         let desc = local_cell::Description { block_size: 4096, capacity: 1 << 20, cell };
 
-        // Fail inheritance once: the version directory must be discarded, not left marked made.
+        // Fail inheritance once: the version directory goes, and no cell is found there.
         fail::cfg("cell_dir::inherit_public", "1*return->off").unwrap();
         let first = crate::OpenCell::create_at_version_with_on(
             host,
@@ -335,12 +331,14 @@ mod tests {
             desc,
             1,
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
-        );
+        )
+        .await;
         assert!(first.is_err(), "expected injected inheritance failure");
         assert!(
             !host_fs::exists(&to).unwrap(),
             "failed version dir must be discarded, not marked made"
         );
+        assert_eq!(host.local().cell_dir(&to), None);
 
         // Retrying succeeds and preserves the public markers.
         crate::OpenCell::create_at_version_with_on(
@@ -351,8 +349,10 @@ mod tests {
             1,
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
         )
+        .await
         .unwrap();
-        assert!(!local_cell::unmade_host_on(host.local(), &to).unwrap());
+        let made = host.local().whole_cell_at(&to).unwrap();
+        assert_eq!((made.cell, made.version), (cell, Some(1)));
         assert_eq!(public_cells(&to), Ok(BTreeSet::from([7])));
     }
 }

@@ -546,15 +546,17 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             if let Some(parent) = dir.parent() {
                 host_fs::create_dir_all_durably(parent).map_err(cladefs::Error::new)?;
             }
-            cladefs::OpenCell::create_at_version_with_on(
-                &host,
-                &dir,
-                (&url, bucket_cell::cell::Kind::Disk),
-                desc,
-                vid,
-                || Ok(()),
-            )
+            Ok::<_, cladefs::Error>(())
         })?;
+        cladefs::OpenCell::create_at_version_with_on(
+            &host,
+            &dir,
+            (&url, bucket_cell::cell::Kind::Disk),
+            desc,
+            vid,
+            || Ok(()),
+        )
+        .await?;
         let keeping = cladefs_core::host_cell::keeping_on(&host)?;
         let arena = cladefs_core::pages::Arena::new_on(&host).map_err(cladefs::Error::new)?;
         cladefs_core::open_cell::Opening::keeping_on(
@@ -1641,17 +1643,16 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
             capacity: 1 << 24,
             cell: cell1,
         };
-        host_fs::may_block(|| {
-            host_fs::create_dir_all_durably(dir.parent().unwrap()).unwrap();
-            cladefs::OpenCell::create_at_version_with_on(
-                &host,
-                &dir,
-                (&url, bucket_cell::cell::Kind::Disk),
-                desc,
-                vid1,
-                || Ok(()),
-            )
-        })
+        host_fs::may_block(|| host_fs::create_dir_all_durably(dir.parent().unwrap()).unwrap());
+        cladefs::OpenCell::create_at_version_with_on(
+            &host,
+            &dir,
+            (&url, bucket_cell::cell::Kind::Disk),
+            desc,
+            vid1,
+            || Ok(()),
+        )
+        .await
         .unwrap();
         let keeping = cladefs_core::host_cell::keeping_on(&host).unwrap();
         let arena = cladefs_core::pages::Arena::new_on(&host).unwrap();

@@ -617,8 +617,7 @@ async fn create_at_version_refuses_unwritable_buckets() {
     let ro_url = format!("memory:///board-18895-ro-{:p}", Arc::as_ptr(&ro_bucket));
     crate::host_cell::use_bucket(&ro_url, ro_bucket);
     let ro_ver = dir.path().join("ver-ro");
-    host_fs::may_block(|| OpenCell::create_at_version(&ro_ver, (&ro_url, kind), desc, vid))
-        .unwrap();
+    OpenCell::create_at_version(&ro_ver, (&ro_url, kind), desc, vid).await.unwrap();
     let ro_err = Opening::here(ArenaChoice::BypassCache)
         .unwrap()
         .for_host()
@@ -856,8 +855,7 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
     let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
 
     let ver_path = dir.path().join("ver-cancel");
-    host_fs::may_block(|| OpenCell::create_at_version(&ver_path, (&paused_url, kind), desc, vid))
-        .unwrap();
+    OpenCell::create_at_version(&ver_path, (&paused_url, kind), desc, vid).await.unwrap();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let open_path = ver_path.clone();
@@ -1044,8 +1042,7 @@ async fn inspect_for_read_version_race_with_drop_and_gc_returns_version_dropped(
     let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
 
     let ver_path = dir.path().join("ver-inspect");
-    host_fs::may_block(|| OpenCell::create_at_version(&ver_path, (&inspect_url, kind), desc, vid))
-        .unwrap();
+    OpenCell::create_at_version(&ver_path, (&inspect_url, kind), desc, vid).await.unwrap();
 
     // Arm pause on the first recovery segment/checkpoint GET inside `inspect_for_read_on`.
     pause_store.armed.store(true, Ordering::Release);

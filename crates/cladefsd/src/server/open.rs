@@ -468,8 +468,7 @@ impl Connection {
         // restore forked, holds the version's state, or is refused, as it is (TASK-194).
         let mut there = None;
         if let codec::Opening::ForkOf { tenant, cell, version, capacity } = *how
-            && cells::exists(path).await?
-            && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?
+            && cells::is_cell(daemon, path)
         {
             let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
             let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
@@ -491,14 +490,10 @@ impl Connection {
         }
         let open_cell = match (there, how) {
             (Some(open_cell), _) => open_cell,
-            // cladefs: or where a cell's making was left unmade, its host crashing, which is no
-            // cell: retire any published bucket child and remove it first (TASK-79.84, review 425
-            // #2631).
             (None, &codec::Opening::ForkOf { .. }) if read_only => {
                 return Err(Errno::EROFS);
             }
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
-                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
                 cells::fork_version(
                     daemon,
@@ -511,8 +506,9 @@ impl Connection {
                 // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
                 // question 631), including initialized `Kind::Disk` `BlockDevice` resize when
                 // explicitly growing past the source cell's capacity (review 417 #2589, review 421
-                // #2618). If resizing fails, release the cell and perform ownership-aware bucket +
-                // local deletion (review 417 #2590, review 421 #2620).
+                // #2618). If resizing fails, there is no cell from then on: its directory goes, and
+                // its head in the bucket unless another writer has it (review 417 #2590, review 421
+                // #2620).
                 if capacity > 0
                     && let Err(err) = sized(&open_cell, capacity).await
                 {
@@ -520,22 +516,11 @@ impl Connection {
                         .holder()
                         .map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
                         .unwrap_or(bucket_cell::lifecycle::UnmadeHead::Untaken);
-                    // Unmade again before the cell closes, so that its cleanup retires its head
-                    // holder-bound (`delete_unmade_child`; review 446 #2817).
-                    host_fs::blocking_async(|| {
-                        local_cell::left_unmade_with_ownership_on(
-                            daemon.host.local(),
-                            path,
-                            Some(expected_head),
-                        );
-                    })
-                    .await;
+                    // Before the cell closes, so that it goes though this call is cut short.
+                    daemon.host.local().begin_removal(path, Some(expected_head));
                     open_cell.give_up();
                     cladefs_core::open_cell::release(open_cell).await;
-                    if let Err(errno) = cells::close_held(daemon, hold).await {
-                        log::warn!("cladefsd: closing {}, not sized: {errno}", path.display());
-                    }
-                    cells::delete_held_bucket_cell(daemon, path, expected_head).await;
+                    cells::remove_held(daemon, path, hold, Some(expected_head)).await;
                     return Err(err);
                 }
                 open_cell
@@ -563,7 +548,6 @@ impl Connection {
                 return Err(Errno::EROFS);
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
-                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let new = cells::New {
                     capacity: *capacity,
                     kind: *kind,

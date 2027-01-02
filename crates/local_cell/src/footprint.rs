@@ -29,7 +29,7 @@
 //! it before; the last lets its names go but keeps its totals, so that a cell closed stays
 //! counted, and one changed while closed, by another process, is counted anew at its next
 //! opening. A cell of the host's has one footprint however many times it is opened, by its
-//! directory's device and inode ([`of_host`]); its removal ([`crate::remove_cell_dir_on`]) forgets
+//! directory's device and inode ([`of_host`]); its removal ([`crate::clear_dir_on`]) forgets
 //! it. A directory in memory has one of its own.
 //!
 //! **Allotments.** A directory a tenant is granted is an [`Allotment`]: the footprints of the cells
@@ -1070,7 +1070,7 @@ pub fn charged_on<G>(
     let canonical = host_fs::canonicalize(path)?;
     fail::fail_point!("footprint::sampled");
     let check = || {
-        if crate::host_dir_inode(path)? == Some(id) { Ok(()) } else { Err(missing()) }
+        if pin_dir(path)?.is_some_and(|now| now.id == id) { Ok(()) } else { Err(missing()) }
     };
     let entry =
         host.footprints.ledger.lock().unwrap().as_ref().and_then(|ledger| ledger.get(&id).cloned());
@@ -1114,30 +1114,17 @@ pub fn charged_on<G>(
     Ok(charge)
 }
 
-/// Counts the footprint of each cell in `dir` on `host` not counted yet, at any depth: one listing
-/// of each. A cell directory is one holding its description, or what its deletion or making leaves
-/// of it.
+/// Counts the footprint of each cell directory in `dir`, a canonical path, on `host` not counted yet,
+/// at any depth: one listing of each. Those being made or removed count as well, as long as they take
+/// room.
 fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
-    for entry in host_fs::read_dir(dir)? {
-        let path = entry?.path();
-        if !host_fs::is_dir(&path)? {
-            continue;
-        }
-        let mut cell = false;
-        for name in [
-            crate::layout::DESCRIPTION,
-            crate::layout::LOCAL_PUNCH,
-            crate::host::DELETED,
-            crate::cell::UNMADE,
-        ] {
-            cell |= host_fs::exists(path.join(name))?;
-        }
-        if !cell {
-            count_cells_in_on(host, &path)?;
-            continue;
-        }
+    for (path, _) in host.cell_dirs_in(dir) {
         // The initial allotment scan already owns the tenant directory.
-        charged_on(host, &path, |_| Ok(()))?;
+        match charged_on(host, &path, |_| Ok(())) {
+            // Its maker has yet to make it, which counts it then; or the last of it just went.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            counted => _ = counted?,
+        }
     }
     Ok(())
 }
@@ -1623,7 +1610,7 @@ fn dir_id(path: &Path) -> io::Result<DirId> {
 /// The footprint of the cell whose directory is at `path` (opened at `id`) on `host`, on `disk`:
 /// the one counted already, if it was opened on `host` before. Verifies under `ledger` that `path`
 /// still identifies `id` so a delayed opening whose directory was unlinked and replaced while
-/// `removing_on`/`removing_io_on` finished cleanup cannot register the dead `id` and double-charge
+/// its removal finished cleanup cannot register the dead `id` and double-charge
 /// the replacement directory by pathname (review 683 #4301).
 pub(crate) fn of_host_on(
     host: &crate::Host,
@@ -1643,7 +1630,7 @@ pub(crate) fn of_host_on(
     if let Some(existing) = footprints.get(&id) {
         // Reuse the ledger entry only if it matches this canonical path or still has live openings
         // (an open `DiskDir` holds a directory fd preventing POSIX inode reuse). If a closed
-        // directory was removed around `removing_on` and its `(dev, ino)` was reused at another
+        // directory was removed around its removal here and its `(dev, ino)` was reused at another
         // path (or it was renamed while closed), forget the stale entry so the new directory
         // starts clean and is allotted under its own path (board 16199).
         if existing.path() == Some(canonical.as_path()) || existing.has_openings() {
@@ -1654,13 +1641,11 @@ pub(crate) fn of_host_on(
         }
     }
     let footprint = Footprint::new(Some(canonical), Some(disk.clone()));
-    // An ephemeral cell, closed, counted before any opening says its rule, as a daemon starting
-    // counts the cells of a tenant's directory: as its description says it is, of the options'
-    // default flushes (board 14868). One with no description yet, being made, or unreadable,
-    // reserves as a bucket cell does, the most, until its opening says.
-    if let Ok(described) = crate::host::cell_file(path)
-        && described.ephemeral
-    {
+    // An ephemeral cell, closed, counted before any opening says its rule: as one is, of the options'
+    // default flushes (board 14868). What is no cell's yet, as a hand-over brings it, reserves as a
+    // bucket cell does, the most, until its opening says.
+    let recorded = footprint.path().and_then(|key| host.cell_dirs.get(key));
+    if recorded.is_some_and(|dir| dir.described.ephemeral) {
         footprint.set_reserve(Reserve::ephemeral(crate::Options::default().held_most));
     }
     footprints.insert(id, footprint.clone());
@@ -1672,20 +1657,27 @@ pub(crate) fn of_host_on(
 /// Pins a real (non-symlink) directory across removal so its `(dev, ino)` cannot be recycled by
 /// the OS kernel until after ledger cleanup completes (review 678 #4264/#4265, review 680
 /// #4287/#4292).
-struct PinnedDir {
+pub(crate) struct PinnedDir {
     id: DirId,
     #[cfg(all(unix, not(madsim)))]
     _fd: std::os::fd::OwnedFd,
+}
+
+impl PinnedDir {
+    /// Its device and inode, no other directory's until this is dropped.
+    pub(crate) fn id(&self) -> DirId {
+        self.id
+    }
 }
 
 /// Opens `path` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and reads its
 /// `(dev, ino)` via `fstat`. Returns `Ok(None)` if `path` does not exist or is not an actual
 /// directory (e.g., a symlink pointing to another cell; review 678 #4265). Holding the open fd
 /// across unlink and ledger removal guarantees the kernel cannot reuse `(dev, ino)` for a new
-/// directory (at the same or another path) before `forget_pinned_on` finishes, while still
+/// directory (at the same or another path) before `forget_pinned_id_on` finishes, while still
 /// catching any first opening that raced during removal (review 680 #4287, #4292).
 #[cfg(all(unix, not(madsim)))]
-fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
+pub(crate) fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -1725,7 +1717,7 @@ fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
 }
 
 #[cfg(any(not(unix), madsim))]
-fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
+pub(crate) fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use host_fs::MetadataExt as _;
     match host_fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => {
@@ -1735,19 +1727,6 @@ fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
-}
-
-/// Removes and forgets the footprint for `pinned` while `pinned` still holds the directory inode
-/// alive so no replacement directory can share `pinned.id` (review 680 #4287, #4292).
-fn forget_pinned_on(host: &crate::Host, pinned: Option<PinnedDir>) {
-    let Some(pinned) = pinned else {
-        return;
-    };
-    forget_pinned_id_on(host, pinned.id);
-    // Keep `_fd` open across `forget_pinned_id_on` so the inode cannot be reused before the
-    // ledger entry is removed; on `madsim` / non-Unix `PinnedDir` holds only `id` (board 16317).
-    #[cfg(all(unix, not(madsim)))]
-    drop(pinned._fd);
 }
 
 /// Removes and forgets the footprint for a directory whose `(dev, ino)` is pinned open by the
@@ -1762,37 +1741,4 @@ pub(crate) fn forget_pinned_id_on(host: &crate::Host, id: (u64, u64)) {
     if let Some(footprint) = footprint {
         footprint.forget();
     }
-}
-
-/// [`removing_on`] for `io::Result`-returning directory removals (such as
-/// [`crate::remove_dir_all_on`], board 16199).
-pub(crate) fn removing_io_on<T>(
-    host: &crate::Host,
-    path: &Path,
-    forgotten: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    let pinned = pin_dir(path)?;
-    let removed = forgotten();
-    if removed.is_ok() {
-        forget_pinned_on(host, pinned);
-    }
-    removed
-}
-
-/// Forgets the footprint of the cell whose directory is at `path` on `host`, if it was counted:
-/// removed. `forgotten` runs between, the cell directory removed by it if it is `Ok`. A directory
-/// that is not there (or is a symlink) was counted by none; one whose identity can't be read fails
-/// it, never left counted for good.
-pub(crate) fn removing_on<T>(
-    host: &crate::Host,
-    path: &Path,
-    forgotten: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let pinned = pin_dir(path)
-        .map_err(|err| anyhow::Error::new(err).context(format!("{}", path.display())))?;
-    let removed = forgotten();
-    if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {
-        forget_pinned_on(host, pinned);
-    }
-    removed
 }

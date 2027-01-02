@@ -598,7 +598,7 @@ impl<D: Dir> Recovering<D> {
         opening: EphemeralOpening,
     ) -> Result<LocalCell<D>, Error> {
         let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet, brought: _ } = self;
-        let CellFile { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
+        let Described { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
         options.large_extent = u64::MAX;
@@ -1027,22 +1027,17 @@ fn punch_and_sync_segment<D: Dir>(
 }
 
 impl<D: Dir> LocalCell<D> {
-    /// cladefs: makes a new ephemeral cell in `dir` (doc-25, TASK-698.2, board 6905), as
-    /// [`LocalCell::make`] does, its description naming `bucket`, its parent's, which its parent's
-    /// extents are read in, and `kind`, its cell's; and `checkpoint`, its local checkpoint,
-    /// authenticated under `encrypting`. Unmade until its maker says it is whole
-    /// ([`LocalCell::made`]).
+    /// cladefs: makes `dir` the directory of a new ephemeral cell (doc-25, TASK-698.2, board 6905), as
+    /// [`LocalCell::make_with`] does, `checkpoint` its local checkpoint, authenticated under
+    /// `encrypting`.
     pub fn make_ephemeral(
         dir: &D,
         description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
         checkpoint: &LocalCheckpoint,
         encrypting: impl bucket_cell::layout::KeyArg,
         extra: impl FnOnce(&D) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let unmade_marker = bucket.map(|_| crate::host::UNMADE_OWNED_MARKER);
-        Self::make_described(dir, description, bucket, kind, (None, true, unmade_marker), |dir| {
+        Self::make_with(dir, description, |dir| {
             extra(dir)?;
             checkpoint.write(dir, encrypting)?;
             StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)

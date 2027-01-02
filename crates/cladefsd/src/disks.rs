@@ -7,14 +7,14 @@
 //!
 //! Callers never pick host directories: `cladefsd` owns every configured disk root and lays out
 //! `boot-<BOOT ID>/cells/<TENANT>/<CELL>.<COPY>` ([`crate::boot_dir`], [`cladefs_core::copies`])
-//! and `part-cache/` inside each root automatically. It starts with no cell there, so what it has
-//! in memory of its cells ([`DiskPool::copies`]) is all there is, kept up with each directory made
-//! and removed.
+//! and `part-cache/` inside each root automatically. It starts with no cell there, so what its host
+//! has in memory of its cells' directories ([`local_cell::CellDir`]) is all there is; the pool adds
+//! what hand-overs made of some ([`CopyState`]).
 
 use bucket_cell::host_disk::{DiskHeadroom, DiskPlacement, DiskPolicy, HostDisk};
 use cladefs_core::config::{DiskDefaultsConfig, DiskEntryConfig};
 use cladefs_core::{CellId, Errno, copies};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -110,10 +110,11 @@ pub(crate) struct GovernanceUpdate {
     pub placement: Option<DiskPlacement>,
 }
 
-/// What a cell directory is, as far as is known without a read of its cell's head.
+/// What a directory that has a cell, or that one is being made in, is to its cell, as far as is known
+/// without a read of its head.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopyState {
-    /// The cell; or, by its other files, what its making or its deletion left of it.
+    /// The cell: no hand-over offered or brought it.
     Cell,
     /// Offered to another host by this hand-over: the cell, for as long as its head names it.
     Offered(Arc<HandOver>),
@@ -130,7 +131,8 @@ pub(crate) struct HandOver {
     pub plan: [u8; 32],
     /// The writes of the cell's head as of the offer (`bucket_cell::head::handover::Offer`).
     pub swaps: u64,
-    /// The digest of what the target is to have: the index, and the directory's files.
+    /// The digest of what the target is to have: what the cell is, its index, and the directory's
+    /// files.
     pub digest: [u8; 32],
     /// What the files hold that the cell's bucket lacks: none of an ephemeral cell's, which say it.
     pub index: Option<local_cell::CellIndex>,
@@ -161,23 +163,9 @@ pub(crate) enum Found {
     Nowhere,
 }
 
-/// What left a directory that could not be removed then, which says how a sweep clears it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Leftover {
-    /// A making that failed or was cut short: cleaned up if it is unmade still.
-    Making,
-    /// A removal that was cut short past its point of no return (`store.deleted`): finished here
-    /// alone, as a deletion does its part in the bucket before its tombstone is there.
-    Removal,
-    /// A local-only copy removal already renamed out of the cell namespace (`.removing-<CELL>.<COPY>`):
-    /// finished strictly locally without ever touching the bucket head (review #2118 #8482).
-    LocalRemoval,
-}
-
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` or
-/// handover calls so retries receive `EBUSY` instead of racing on the lookup,
-/// `removed_if_unmade_marked_on`, or `pick_disk` (or falsely reporting `EEXIST` for a cell not yet
-/// published on disk where `DropCell` returns `ENOENT`).
+/// handover calls so retries receive `EBUSY` instead of racing on the lookup or `pick_disk` (or
+/// falsely reporting `EEXIST` for a cell not begun yet, where `DropCell` returns `ENOENT`).
 pub(crate) struct CellReservation {
     pool: Arc<DiskPool>,
     cell: CellId,
@@ -232,8 +220,8 @@ struct RawDisk {
 
 /// The daemon's managed pool of local disks, and the cells' directories on them.
 pub(crate) struct DiskPool {
-    /// What counts the cells whose commits the bucket may lack: a directory found on a disk, or
-    /// brought by a hand-over, among them from when it is the cell ([`DiskPool::set`]).
+    /// What says which directories have a cell, and counts the cells whose commits the bucket may
+    /// lack: one brought by a hand-over among them from when it is the cell ([`DiskPool::set`]).
     host: Arc<local_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
     /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
@@ -242,11 +230,9 @@ pub(crate) struct DiskPool {
     /// failed to open with `EIO` during degraded multi-disk boot so the part cache keeps their
     /// shard slot and probes them back online when the disk returns (board 15027).
     part_cache_dirs: Vec<PathBuf>,
-    /// Every directory of every cell on the listed disks.
-    copies: Mutex<BTreeMap<CellId, Vec<CellCopy>>>,
-    /// The directories that makings left, and could not remove yet: a sweep's to clean up
-    /// ([`crate::copies::sweep_all`]).
-    leftovers: Mutex<BTreeMap<PathBuf, (CellId, Leftover)>>,
+    /// The cell directories that hand-overs offered or brought, and how: every other that has a cell
+    /// is its cell ([`CopyState::Cell`]).
+    handed_over: Mutex<BTreeMap<PathBuf, CopyState>>,
     /// What earlier daemons left on each disk, until [`crate::boot_dir::delete_earlier`] takes it.
     earlier: Mutex<Vec<(Arc<HostDisk>, Vec<PathBuf>)>>,
     /// Caller-named cells currently being created/taken across the pool.
@@ -384,8 +370,7 @@ impl DiskPool {
             disks,
             degraded,
             part_cache_dirs,
-            copies: Mutex::default(),
-            leftovers: Mutex::default(),
+            handed_over: Mutex::default(),
             earlier: Mutex::new(earlier_left),
             inflight: Mutex::new(HashMap::new()),
         };
@@ -421,22 +406,6 @@ impl DiskPool {
     /// whoever asks after.
     pub(crate) fn take_earlier(&self) -> Vec<(Arc<HostDisk>, Vec<PathBuf>)> {
         std::mem::take(&mut self.earlier.lock().unwrap())
-    }
-
-    /// The directory at `path`, of `cell`, is one that `left` left, and could not remove yet.
-    pub(crate) fn leave(&self, cell: CellId, path: &Path, left: Leftover) {
-        self.leftovers.lock().unwrap().insert(path.to_owned(), (cell, left));
-    }
-
-    /// Every directory that a making left ([`Self::leave`]) and nobody cleaned up since.
-    pub(crate) fn leftovers(&self) -> Vec<(CellId, PathBuf, Leftover)> {
-        let leftovers = self.leftovers.lock().unwrap();
-        leftovers.iter().map(|(path, &(cell, left))| (cell, path.clone(), left)).collect()
-    }
-
-    /// Nothing that a making left is at `path` any more.
-    pub(crate) fn cleaned(&self, path: &Path) {
-        self.leftovers.lock().unwrap().remove(path);
     }
 
     /// All healthy managed disks in configuration order.
@@ -549,22 +518,12 @@ impl DiskPool {
     }
 
     /// The path of a new directory for `cell` on `disk`, `<TENANT>/<CELL>.<COPY>` of a copy drawn
-    /// at random, not made yet: its tenant's directory is, durably. Known as `state` from here on,
-    /// so that whatever its maker leaves of it if it fails is found; its maker takes it out
-    /// ([`Self::forget`]) if it removes it.
-    pub(crate) async fn new_dir(
-        &self,
-        disk: &ManagedDisk,
-        cell: CellId,
-        state: CopyState,
-    ) -> Result<PathBuf, Errno> {
-        let path = Self::dir_of(disk, cell, copies::draw()).await?;
-        self.set(cell, &path, state);
-        Ok(path)
+    /// at random, not made yet: its tenant's directory is.
+    pub(crate) async fn new_dir(disk: &ManagedDisk, cell: CellId) -> Result<PathBuf, Errno> {
+        Self::dir_of(disk, cell, copies::draw()).await
     }
 
-    /// Where the directory of `copy`, a new one, goes on `disk`: known to no one but its caller yet,
-    /// which says what it is ([`Self::set`]) once it holds it.
+    /// Where the directory of `copy`, a new one, goes on `disk`: known to no one but its caller yet.
     pub(crate) async fn dir_of(
         disk: &ManagedDisk,
         cell: CellId,
@@ -575,10 +534,10 @@ impl DiskPool {
     }
 
     /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` or handover calls
-    /// so retries receive `EBUSY` instead of racing on the lookup, `removed_if_unmade_marked_on`,
-    /// or `pick_disk`. Returns `EBUSY` (not `EEXIST`) so `EEXIST` / `AlreadyExists` strictly means
-    /// an on-disk cell directory exists in `DiskPool` — matching `DropCell` (`find_managed_cell`)
-    /// rather than answering `AlreadyExists` while `DropCell` answers `ENOENT`.
+    /// so retries receive `EBUSY` instead of racing on the lookup or `pick_disk`. Returns `EBUSY`
+    /// (not `EEXIST`) so `EEXIST` / `AlreadyExists` strictly means that a directory here has the
+    /// cell — matching `DropCell` (`find_managed_cell`) rather than answering `AlreadyExists` while
+    /// `DropCell` answers `ENOENT`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
         self.reserve(cell, Reserved::Named)
     }
@@ -604,27 +563,23 @@ impl DiskPool {
         self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&cell)
     }
 
-    /// Finds `cell` on the pool's disks. A `stat` that fails is `EIO`, never taken for no cell
-    /// there: a cell taken for absent would be made anew on another disk (board 14795). One nobody
-    /// was told of yet is `EBUSY` ([`Self::reserve_untold`]).
-    pub(crate) async fn find(&self, cell: CellId) -> Result<Found, Errno> {
-        let there = async |path: &Path| exists(path, host_fs::aio::symlink_metadata(path).await);
-        self.find_with(cell, there).await
+    /// Finds `cell` on the pool's disks, if it is there, or is being made there: what is being removed
+    /// is no cell. One nobody was told of yet is `EBUSY` ([`Self::reserve_untold`]).
+    pub(crate) fn find(&self, cell: CellId) -> Result<Found, Errno> {
+        let mut copies = self.copies(cell);
+        // After the look, as a new cell is reserved from before it has a directory.
+        self.told(cell)?;
+        if let Some(at) = copies.iter().position(|copy| copy.state == CopyState::Cell) {
+            return Ok(Found::Cell(copies.swap_remove(at).path));
+        }
+        Ok(if copies.is_empty() { Found::Nowhere } else { Found::AskHead })
     }
 
-    /// [`Self::find`] for synchronous FUSE handlers and white-box tests (`Daemon::cell_path`): the
-    /// directory of `cell`, one offered to another host too, as only the head tells otherwise.
-    pub(crate) fn find_sync(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
-        // sync host_fs: synchronous lookup for the FUSE kernel thread and white-box test
-        // helper `Daemon::cell_path`.
-        let there = async |path: &Path| exists(path, host_fs::symlink_metadata(path));
-        let mut found = std::pin::pin!(self.find_with(cell, there));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let found = match std::future::Future::poll(found.as_mut(), &mut cx) {
-            std::task::Poll::Ready(found) => found?,
-            std::task::Poll::Pending => unreachable!("find_with only awaits ready futures"),
-        };
-        Ok(match found {
+    /// [`Self::find`] for who can't wait for the cell's head, synchronous FUSE handlers and white-box
+    /// tests (`Daemon::cell_path`): the directory of `cell`, one offered to another host too, as only
+    /// the head tells otherwise.
+    pub(crate) fn find_unasked(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        Ok(match self.find(cell)? {
             Found::Cell(path) => Some(path),
             Found::AskHead => {
                 let offered = |copy: &CellCopy| matches!(copy.state, CopyState::Offered(_));
@@ -634,33 +589,16 @@ impl DiskPool {
         })
     }
 
-    async fn find_with<F>(&self, cell: CellId, mut there: F) -> Result<Found, Errno>
-    where
-        F: AsyncFnMut(&Path) -> Result<bool, Errno>,
-    {
-        self.told(cell)?;
-        let mut ask = false;
-        for CellCopy { path, state } in self.copies(cell) {
-            if !there(&path).await? {
-                continue;
-            }
-            // Its making may have begun since: it is reserved from before it has a directory.
-            self.told(cell)?;
-            match state {
-                CopyState::Cell => return Ok(Found::Cell(path)),
-                _ => ask = true,
-            }
-        }
-        self.told(cell)?;
-        match ask {
-            true => Ok(Found::AskHead),
-            false => Ok(Found::Nowhere),
-        }
-    }
-
-    /// Every directory of `cell`'s.
+    /// Every directory on the pool's disks that `cell` is in, or is being made in.
     pub(crate) fn copies(&self, cell: CellId) -> Vec<CellCopy> {
-        self.copies.lock().unwrap().get(&cell).cloned().unwrap_or_default()
+        let mut dirs = self.host.cell_dirs_of(cell);
+        dirs.retain(|path| self.disk_of(path).is_some());
+        let handed_over = self.handed_over.lock().unwrap();
+        let of = |path: PathBuf| {
+            let state = handed_over.get(&path).cloned().unwrap_or(CopyState::Cell);
+            CellCopy { path, state }
+        };
+        dirs.into_iter().map(of).collect()
     }
 
     /// Fails (`EBUSY`) if `cell` is a new one whose ID nobody was told yet ([`Self::reserve_untold`]).
@@ -674,63 +612,53 @@ impl DiskPool {
 
     /// The cells with a directory that a hand-over offered or brought, which a sweep looks at
     /// ([`crate::copies::sweep`]).
-    pub(crate) fn unsettled(&self) -> Vec<CellId> {
-        let unsettled = |copy: &CellCopy| copy.state != CopyState::Cell;
-        let copies = self.copies.lock().unwrap();
-        copies.iter().filter(|(_, of)| of.iter().any(unsettled)).map(|(&cell, _)| cell).collect()
+    pub(crate) fn unsettled(&self) -> BTreeSet<CellId> {
+        let dirs: Vec<PathBuf> = self.handed_over.lock().unwrap().keys().cloned().collect();
+        let of = |path: &PathBuf| self.host.cell_at(path).map(|described| described.cell);
+        dirs.iter().filter_map(of).collect()
     }
 
     /// The directories that hand-overs brought ([`crate::Daemon::staged`]).
     #[cfg(madsim)]
     pub(crate) fn staged(&self) -> Vec<(CellId, PathBuf, Option<u64>)> {
-        let copies = self.copies.lock().unwrap();
-        let staged = copies.iter().flat_map(|(&cell, of)| of.iter().map(move |copy| (cell, copy)));
-        staged
-            .filter_map(|(cell, CellCopy { path, state })| match state {
-                CopyState::Staged(over) => {
-                    Some((cell, path.clone(), over.as_ref().map(|over| over.swaps)))
-                }
-                CopyState::Cell | CopyState::Offered(_) => None,
-            })
-            .collect()
+        let handed_over = self.handed_over.lock().unwrap().clone();
+        let staged = handed_over.into_iter().filter_map(|(path, state)| {
+            let CopyState::Staged(over) = state else { return None };
+            let cell = self.host.cell_at(&path)?.cell;
+            Some((cell, path, over.map(|over| over.swaps)))
+        });
+        staged.collect()
     }
 
-    /// The directory at `path` is `cell`'s, and `state`. One that is the cell from now on, as a
-    /// hand-over brought it, holds commits that its bucket may lack ([`local_cell::Host::unuploaded`]):
-    /// said here, where it becomes so, whoever has it do so.
+    /// The directory at `path`, which has `cell`, is `state` to it. One that is the cell from now on,
+    /// as a hand-over brought it, holds commits that its bucket may lack
+    /// ([`local_cell::Host::unuploaded`]): said here, where it becomes so, whoever has it do so.
     pub(crate) fn set(&self, cell: CellId, path: &Path, state: CopyState) {
-        let is_the_cell = state == CopyState::Cell;
         let before = {
-            let mut copies = self.copies.lock().unwrap();
-            let of = copies.entry(cell).or_default();
-            match of.iter_mut().find(|copy| copy.path == path) {
-                Some(copy) => Some(std::mem::replace(&mut copy.state, state)),
-                None => {
-                    of.push(CellCopy { path: path.to_owned(), state });
+            let mut handed_over = self.handed_over.lock().unwrap();
+            match state {
+                CopyState::Cell => handed_over.remove(path),
+                state => {
+                    handed_over.insert(path.to_owned(), state);
                     None
                 }
             }
         };
-        if is_the_cell && matches!(before, Some(CopyState::Staged(_))) {
+        if matches!(before, Some(CopyState::Staged(_))) {
             self.host.count_handing_over(path, cell);
         }
     }
 
-    /// What the directory at `path`, of `cell`'s, is: none if it is not known.
-    pub(crate) fn state(&self, cell: CellId, path: &Path) -> Option<CopyState> {
-        let copies = self.copies.lock().unwrap();
-        copies.get(&cell)?.iter().find(|copy| copy.path == path).map(|copy| copy.state.clone())
+    /// What the directory at `path` is to the cell in it: none if none is there, nor is being made.
+    pub(crate) fn state(&self, path: &Path) -> Option<CopyState> {
+        self.host.cell_at(path)?;
+        let handed_over = self.handed_over.lock().unwrap();
+        Some(handed_over.get(path).cloned().unwrap_or(CopyState::Cell))
     }
 
-    /// The directory at `path`, of `cell`'s, is gone.
-    pub(crate) fn forget(&self, cell: CellId, path: &Path) {
-        let mut copies = self.copies.lock().unwrap();
-        if let Some(of) = copies.get_mut(&cell) {
-            of.retain(|copy| copy.path != path);
-            if of.is_empty() {
-                copies.remove(&cell);
-            }
-        }
+    /// The directory at `path` has no cell any more, whatever a hand-over made of it.
+    pub(crate) fn forget(&self, path: &Path) {
+        self.handed_over.lock().unwrap().remove(path);
     }
 
     /// Returns the managed disk ID whose `cells_dir` contains `path`, if any.
@@ -877,15 +805,6 @@ impl DiskPool {
     }
 }
 
-/// Whether something is at `path`, by its `stat`: `EIO` if that failed.
-fn exists(path: &Path, stat: std::io::Result<host_fs::Metadata>) -> Result<bool, Errno> {
-    match stat {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(crate::cells::stat_failed(path, err)),
-    }
-}
-
 /// Maps a host filesystem `io::Error` to its Linux [`Errno`], preserving transient disk errors
 /// instead of collapsing them into `EIO` or `ENOSPC` (board 19109).
 fn io_errno(err: &std::io::Error) -> Errno {
@@ -922,27 +841,27 @@ fn io_errno(err: &std::io::Error) -> Errno {
 mod tests {
     use super::*;
 
-    /// Board 19989: a lookup that began before the cell's making did, and finds the directory that
-    /// made meanwhile, doesn't hand it out: whoever writes to it would lose what it wrote, should
-    /// the making fail.
+    /// Board 19989: a lookup of a cell that nobody was told of yet, listed in the bucket, doesn't hand
+    /// its directory out, whole or not: whoever writes to it would lose what it wrote, should the
+    /// making fail. Nor does any, once it is being removed.
     #[tokio::test]
-    async fn a_lookup_finds_no_cell_whose_making_began_meanwhile() {
+    async fn a_lookup_finds_no_cell_untold_or_being_removed() {
         let root = tempfile::tempdir().unwrap();
         let host = local_cell::Host::new();
         let pool = DiskPool::from_roots(&host, &[root.path().join("disk")]).await.unwrap();
         let pool = Arc::new(pool);
         let cell = CellId { tenant: 0, id: 1 };
-        let path = pool.new_dir(&pool.disks[0], cell, CopyState::Cell).await.unwrap();
-        let mut making = None;
-        let found = pool.find_with(cell, async |_: &Path| {
-            making = Some(pool.reserve_untold(cell)?);
-            Ok(true)
-        });
-        assert_eq!(found.await, Err(Errno::EBUSY));
-        drop(making);
-        pool.forget(cell, &path);
-        let found = pool.find_with(cell, async |_: &Path| Ok(false)).await;
-        assert_eq!(found, Ok(Found::Nowhere));
+        let untold = pool.reserve_untold(cell).unwrap();
+        let path = DiskPool::new_dir(&pool.disks[0], cell).await.unwrap();
+        let description = local_cell::Description { cell, block_size: 4096, capacity: 1 << 20 };
+        let making = local_cell::MakingDir::begin(&host, &path, description.into()).unwrap();
+        assert_eq!(pool.find(cell), Err(Errno::EBUSY));
+        making.made();
+        assert_eq!(pool.find(cell), Err(Errno::EBUSY));
+        drop(untold);
+        assert_eq!(pool.find(cell), Ok(Found::Cell(path.clone())));
+        host.begin_removal(&path, None);
+        assert_eq!(pool.find(cell), Ok(Found::Nowhere));
     }
 }
 

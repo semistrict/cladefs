@@ -12,7 +12,7 @@
 #![cfg(madsim)]
 
 use extent_device::ExtentId;
-use local_cell::{CellId, Description, Host, HostDir, LocalCell, Options};
+use local_cell::{CellId, Description, Host, HostDir, LocalCell, Options, Stage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -196,74 +196,50 @@ fn a_wait_for_framed_segments_never_made_durable_says_so() {
     });
 }
 
-/// A directory of a cell's removed while its disk fails now and then, again and again, as whoever
-/// removes one tries, then by a host that loses power: whatever still reads as a cell is whole. A
-/// removal's first step may have landed and its sync failed, and the next must not take it as done.
+/// A cell deleted while its disk fails now and then, its directory's removal tried again until it is
+/// gone, as a daemon's sweep does: nothing finds a cell there from the first try on, nor is one made
+/// there before the last of it went; then one is.
 #[test]
-fn a_directory_removed_in_part_reads_as_no_cell() {
-    type Removal = fn(&Host, &Path) -> bool;
-    let removals: [Removal; 3] = [
-        |host, dir| local_cell::remove_left_dir_on(host, dir).is_ok(),
-        |host, dir| local_cell::remove_cell_dir_on(host, dir).is_ok(),
-        |host, dir| local_cell::remove_unmade_local_only_force_on(host, dir).is_ok(),
-    ];
-    let whole = || -> Vec<PathBuf> {
-        let dir = Path::new("/disk/cell");
-        ["store", "wal-start", "segments/1", "segments/2", "logs/3"].map(|f| dir.join(f)).into()
-    };
-    let there = |path: &PathBuf| host_fs::exists(path).unwrap();
-    let (mut tried_again, mut brought_back) = (0, 0);
-    for seed in 0..900 {
+fn a_cell_deleted_on_a_failing_disk_is_found_no_more() {
+    let mut tried_again = 0;
+    for seed in 0..300 {
         let config = madsim::Config::default();
         let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, config);
         let node = runtime.create_node().name("host").build();
-        let removal = removals[seed as usize % removals.len()];
-        let unmade = seed % 3 == 2;
-        let tries = node.spawn(async move {
-            host_fs::may_block(|| {
-                let dir = Path::new("/disk/cell");
-                for sub in ["segments", "logs"] {
-                    host_fs::create_dir_all(dir.join(sub)).unwrap();
-                }
-                let marker = unmade.then(|| dir.join("unmade"));
-                for path in whole().into_iter().chain(marker) {
-                    host_fs::write(&path, b"held").unwrap();
-                    host_fs::File::open(&path).unwrap().sync_all().unwrap();
-                }
-                for synced in ["/disk/cell/segments", "/disk/cell/logs", "/disk/cell", "/disk", "/"]
-                {
-                    host_fs::sync_dir(synced).unwrap();
-                }
-                let host = Host::new();
-                host_fs::faults::set(host_fs::faults::Odds { fail: 0.3, reads: 0.0 });
-                let tries = 1 + madsim::rand::random::<u64>() % 4;
-                let gone = (1..=tries).find(|_| removal(&host, dir));
-                host_fs::faults::set(host_fs::faults::Odds::NONE);
-                (gone.unwrap_or(tries), whole().into_iter().filter(there).count())
-            })
+        let tries = node.spawn(async {
+            let host = Host::new();
+            let dir = Path::new("/disk/cell");
+            let description = Description { cell: CELL, block_size: 4096, capacity: 64 << 20 };
+            let make = || {
+                host_fs::may_block(|| local_cell::create_host_on(&host, dir, description.into()))
+            };
+            host_fs::may_block(|| host_fs::create_dir_all("/disk").unwrap());
+            make().unwrap();
+            for held in ["wal", "segments/1", "segments/2", "logs/3"] {
+                host_fs::may_block(|| host_fs::write(dir.join(held), b"held").unwrap());
+            }
+            host_fs::faults::set(host_fs::faults::Odds { fail: 0.3, reads: 0.0 });
+            local_cell::delete_host_on(&host, dir, async |_| Ok(())).await.unwrap();
+            let mut tries = 1;
+            while let Some(left) = host.cell_dir(dir) {
+                assert_eq!(left.stage, Stage::Removing { owes: None });
+                assert_eq!(host.removals(), [dir]);
+                assert_eq!(host.cell_at(dir), None);
+                let opened = host_fs::may_block(|| local_cell::recover_host_on(&host, dir));
+                assert!(opened.err().expect("a cell is there").is::<local_cell::NoCell>());
+                assert!(refused(&make().expect_err("a cell was made there"), libc::EEXIST));
+                tries += 1;
+                let cleared = local_cell::clear_dir_on(&host, dir).await;
+                assert_eq!(cleared.is_ok(), host.cell_dir(dir).is_none(), "{cleared:?}");
+            }
+            host_fs::faults::set(host_fs::faults::Odds::NONE);
+            make().unwrap();
+            assert_eq!(host.cell_at(dir), Some(description.into()));
+            tries
         });
-        let (tries, before) = runtime.block_on(tries).unwrap();
-        tried_again += (tries > 1) as u64;
-        // Its disk as a power loss leaves it: madsim's own restart leaves it as it was.
-        let id = node.id();
-        runtime.block_on(async move { node_local::restart(id).await });
-        let node = runtime.handle().get_node(node.id()).expect("the host, started again");
-        let left = node.spawn(async move {
-            host_fs::may_block(|| {
-                let dir = Path::new("/disk/cell");
-                let reads = there(&dir.join("store")) && !there(&dir.join("unmade"));
-                let (held, gone): (Vec<_>, Vec<_>) = whole().into_iter().partition(there);
-                // An unmade one says it is until the last of it goes.
-                let broken = reads && (unmade || !gone.is_empty());
-                (held.len(), broken.then_some(gone))
-            })
-        });
-        let (after, broken) = runtime.block_on(left).unwrap();
-        brought_back += (after > before) as u64;
-        assert_eq!(broken, None, "seed {seed}: what is gone of what reads as a cell");
+        tried_again += (runtime.block_on(tries).unwrap() > 1) as u64;
     }
-    assert!(tried_again > 100, "{tried_again} removals were tried again");
-    assert!(brought_back > 100, "{brought_back} power losses brought files back");
+    assert!(tried_again > 50, "{tried_again} removals were tried again");
 }
 
 /// What tries of a client's wasted, the disk refusing them, is taken back by a commit without a root:

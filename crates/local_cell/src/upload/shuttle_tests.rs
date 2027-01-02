@@ -234,11 +234,11 @@ impl Session {
     ) -> Self {
         let dir = MemDir::new();
         let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell };
-        LocalCell::make(&dir, description, None, None).unwrap();
+        LocalCell::make(&dir, description).unwrap();
         if create_in_bucket {
             shuttle::future::block_on(lifecycle::create(&**bucket, cell, holder)).unwrap();
         }
-        let recovering = LocalCell::recover_unmade(dir).unwrap();
+        let recovering = LocalCell::recover(dir, description).unwrap();
         // Its interval never runs out: the writer asks for what it commits.
         let never: Clock = Arc::new(|_| futures::future::pending().boxed());
         let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
@@ -258,7 +258,6 @@ impl Session {
             })
         };
         let open_cell = received(&mut start).unwrap();
-        open_cell.made().unwrap();
         let next = uploader.next_sequence();
         Self { uploader, running, open_cell, cell, holds: BTreeMap::new(), next }
     }
@@ -560,13 +559,13 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
     let host = crate::Host::new();
     let dir = MemDir::new();
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
-    LocalCell::make(&dir, description, None, None).unwrap();
+    LocalCell::make(&dir, description).unwrap();
     shuttle::future::block_on(lifecycle::create(&*bucket, CELL, 1)).unwrap();
 
     // First opening: write, free, checkpoint (triggering inline cleanup), then close cleanly
     // while `host` may hand off the taking if eligible.
     let open_dir = |dir: MemDir, holder: u64, host: Option<Arc<crate::Host>>| {
-        let recovering = LocalCell::recover_unmade(dir).unwrap();
+        let recovering = LocalCell::recover(dir, description).unwrap();
         let never: Clock = Arc::new(|_| futures::future::pending().boxed());
         let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
         let options = Options {
@@ -593,7 +592,6 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
             })
         };
         let open_cell = received(&mut start).unwrap();
-        open_cell.made().unwrap();
         let next = uploader.next_sequence();
         Session { uploader, running, open_cell, cell: CELL, holds: BTreeMap::new(), next }
     };

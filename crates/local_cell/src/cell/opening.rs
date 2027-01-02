@@ -36,7 +36,7 @@ impl<D: Dir> Recovering<D> {
         !self.wal.segments.is_empty() || !self.wal.closing.is_empty()
     }
 
-    /// The URL of the bucket its cell is kept in, if its description names one.
+    /// The URL of the bucket its cell is kept in, if it is kept in one.
     pub fn bucket(&self) -> Option<&str> {
         self.file.bucket.as_deref()
     }
@@ -46,13 +46,13 @@ impl<D: Dir> Recovering<D> {
         self.file.token
     }
 
-    /// cladefs: its cell's kind, if its description names one (TASK-364, doc-20).
+    /// cladefs: its cell's kind, if it has one (TASK-364, doc-20).
     pub fn kind(&self) -> Option<Kind> {
         self.file.kind
     }
 
-    /// cladefs: the version of its cell it is at, if its description names one: its
-    /// cell's state at it, which nothing writes (doc-18, TASK-476).
+    /// cladefs: the version of its cell it is at, if it is one: its cell's state at it, which
+    /// nothing writes (doc-18, TASK-476).
     pub fn version(&self) -> Option<u64> {
         self.file.version
     }
@@ -96,15 +96,6 @@ impl<D: Dir> Recovering<D> {
     /// brings none of it back, whose commits the cell moved on from, to upload after the cell's
     /// own since (TASK-295).
     pub fn drop_wal(&mut self) -> Result<(), Error> {
-        // cladefs: its writer's copies, which it holds no more, said so first, durably: a crash
-        // while the log goes, or while members' logs are restored into it, must not leave a log
-        // that counts as one (TASK-683's review).
-        if !self.file.writer_copies.is_empty() {
-            self.file.writer_copies.clear();
-            let text = self.file.text_for_storage(crate::layout::storage_for_dir(&*self.dir))?;
-            self.dir.replace(DESCRIPTION, text.as_bytes())?;
-            self.dir.sync_dir("")?;
-        }
         let dir = &*self.dir;
         let cell = self.file.cell;
         // cladefs: those closed again, not framed, their raw files and logs going (TASK-411.9).
@@ -155,7 +146,7 @@ impl<D: Dir> Recovering<D> {
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
         let Self { dir, taken, claim, file, wal: mut recovered, brought, bucket_ratchet } = self;
-        let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
+        let Described { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
         // cladefs: authenticate every recovered segment (both unframed raw/log segments and whole
@@ -523,79 +514,18 @@ fn inspected_info(
 }
 
 impl<D: Dir> LocalCell<D> {
-    /// cladefs: makes a new cell directory in `dir`, which holds no cell, as `description`
-    /// describes, its description naming `bucket`, the URL of the bucket its cell is kept in, if
-    /// given ([`LocalCell::bucket`]), and `kind`, its cell's kind, if given ([`LocalCell::kind`],
-    /// TASK-364); unmade until its maker says it is whole ([`LocalCell::made`]). The description is
-    /// made last: until it is durable, the directory is no cell either. Its cell is the bucket's,
-    /// which opening it takes ([`LocalCell::recover`]).
-    pub fn make(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-    ) -> Result<(), Error> {
-        Self::make_copy(dir, description, bucket, kind, None)
+    /// cladefs: makes `dir`, which holds no cell, the directory of a new one, as `description`
+    /// describes. Its cell is the bucket's, which opening it takes ([`LocalCell::recover`]).
+    pub fn make(dir: &D, description: Description) -> Result<(), Error> {
+        Self::make_with(dir, description, |_| Ok(()))
     }
 
-    /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make`] does, a copy of the
-    /// version `version` of its cell, if given: its cell's state at the version, which nothing
-    /// writes, as a cell at a version holds the version's (doc-18, TASK-476).
-    pub fn make_copy(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        version: Option<u64>,
-    ) -> Result<(), Error> {
-        Self::make_with(dir, description, bucket, kind, version, |_| Ok(()))
-    }
-
-    /// cladefs: makes a new cell's directory in `dir` as [`LocalCell::make_copy`] does, `extra`
-    /// writing what else it holds into the directory first, before its description. Nothing of a
-    /// making is synced: a cell directory is no one's after the process that made it.
+    /// cladefs: makes `dir` a new cell's directory as [`LocalCell::make`] does, `extra` writing what
+    /// else it holds first. Nothing of a making is synced: a cell directory is no one's after the
+    /// process that made it.
     pub fn make_with(
         dir: &D,
         description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        version: Option<u64>,
-        extra: impl FnOnce(&D) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (version, false, None), extra)
-    }
-
-    /// Like [`LocalCell::make_with`], writing `unmade_marker` into `UNMADE` through `dir` so that
-    /// abandoned unmade cleanup knows both that this directory owns a newly created/forked bucket
-    /// child and which bucket head state it may retire (board 15718, review 439 #2793).
-    pub fn make_with_unmade_marker(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        version: Option<u64>,
-        unmade_marker: &[u8],
-        extra: impl FnOnce(&D) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        Self::make_described(
-            dir,
-            description,
-            bucket,
-            kind,
-            (version, false, Some(unmade_marker)),
-            extra,
-        )
-    }
-
-    /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make_copy`] does, its
-    /// description saying `version` and whether its cell is ephemeral, as `described` says;
-    /// `extra` writes what else it holds first, before its description (TASK-698.2).
-    pub(super) fn make_described(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        (version, ephemeral, unmade_marker): (Option<u64>, bool, Option<&[u8]>),
         extra: impl FnOnce(&D) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let Description { block_size, capacity, cell } = description;
@@ -608,52 +538,9 @@ impl<D: Dir> LocalCell<D> {
         // (doc-22, TASK-539.8).
         let _pledge = dir.footprint().map(|footprint| footprint.admit_made()).transpose()?;
         dir.take().context("taking the cell directory")?;
-        let made = || -> Result<(), Error> {
-            // First: were it cut short with anything else there, nothing would say it is unmade.
-            let unmade = dir.create(UNMADE, false)?;
-            if let Some(marker) = unmade_marker {
-                unmade.write_at(marker, 0)?;
-            }
-            create_cell_dirs(dir, cell.id)?;
-            extra(dir)?;
-            let file = dir.create(DESCRIPTION, false)?;
-            let bucket = bucket.map(str::to_owned);
-            let described = CellFile {
-                block_size,
-                cell,
-                bucket,
-                capacity,
-                token: None,
-                forced: None,
-                forced_after: None,
-                writer_copies: Vec::new(),
-                kind,
-                version,
-                ephemeral,
-            };
-            let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
-            file.write_at(text.as_bytes(), 0)?;
-            Ok(file.sync()?)
-        };
-        let made = made();
+        let made = create_cell_dirs(dir, cell.id).and_then(|()| extra(dir));
         dir.let_go();
         made
-    }
-
-    /// cladefs: the cell is whole, as its maker made it: the file saying it is not goes, durably
-    /// ([`UNMADE`], TASK-196). Its next openings open it.
-    pub fn made(&self) -> Result<(), Error> {
-        match self.dir.remove(UNMADE) {
-            Err(err) if !not_found(&err) => return Err(err.into()),
-            _ => {}
-        }
-        Ok(self.dir.sync_dir("")?)
-    }
-
-    /// cladefs: places this already-open cell at `token` through its held directory lock
-    /// (review 869 finding 5100), returning the written [`crate::LiveCellMeta`].
-    pub fn place_token(&self, token: u64, force: bool) -> Result<crate::LiveCellMeta, Error> {
-        crate::host::place_meta(self.dir.as_ref(), token, force)
     }
 
     /// cladefs: makes a new cell in `dir` as [`LocalCell::make`] does, whole, kept nowhere, and
@@ -661,66 +548,39 @@ impl<D: Dir> LocalCell<D> {
     /// tests' are.
     #[cfg(any(test, feature = "unkept"))]
     pub fn create(dir: D, description: Description, options: Options) -> Result<Self, Error> {
-        Self::make(&dir, description, None, None)?;
-        let cell = Self::recover_unmade(dir)?.open(options, Opening::new(description.cell))?;
-        cell.made()?;
-        Ok(cell)
+        Self::make(&dir, description)?;
+        Self::open(dir, description, options)
     }
 
-    /// cladefs: opens the cell in `dir`, whose cell the bucket holds nothing of
-    /// ([`Opening::new`]), as the cell's own tests' is: refused if its write-ahead log had
-    /// anything acknowledged.
+    /// cladefs: opens the cell in `dir`, which `description` describes, and whose bucket holds
+    /// nothing of it ([`Opening::new`]), as the cell's own tests' is: refused if its write-ahead log
+    /// had anything acknowledged.
     #[cfg(any(test, feature = "unkept"))]
-    pub fn open(dir: D, options: Options) -> Result<Self, Error> {
-        let recovering = Self::recover(dir)?;
-        let cell = recovering.cell();
-        recovering.open(options, Opening::new(cell))
+    pub fn open(dir: D, description: Description, options: Options) -> Result<Self, Error> {
+        Self::recover(dir, description)?.open(options, Opening::new(description.cell))
     }
 
-    /// Takes the cell in `dir` for this process ([`Dir::take`]), and claims it for an opening
-    /// ([`Dir::claim`]), and recovers its write-ahead log ([`crate::wal`]), to be opened as the
-    /// bucket holds its cell ([`Recovering::open`]). Fails while another process has it open, or
-    /// this one; and with [`Unmade`] if its maker never made it whole (TASK-196).
-    pub fn recover(dir: D) -> Result<Recovering<D>, Error> {
-        match dir.open(UNMADE, false) {
-            Ok(_) => return Err(Unmade.into()),
-            Err(err) if not_found(&err) => {}
-            Err(err) => return Err(err.into()),
-        }
-        Self::recover_unmade(dir)
+    /// Takes `dir`, the directory of the cell `described`, for this process ([`Dir::take`]), and claims
+    /// it for an opening ([`Dir::claim`]), and recovers the cell's write-ahead log ([`crate::wal`]),
+    /// to be opened as the bucket holds the cell ([`Recovering::open`]). Fails while this process has
+    /// it open.
+    pub fn recover(dir: D, described: impl Into<Described>) -> Result<Recovering<D>, Error> {
+        Self::recover_as(dir, || Ok(described.into()))
     }
 
-    /// Recovers the cell in `dir` as [`LocalCell::recover`] does, unmade or not: its maker's
-    /// Reads only the cell's description file without claiming the directory or parsing its local
-    /// WAL, returning its `(CellId, bucket_url)` (doc-29, Hotbed review 118).
-    pub fn peek_bucket(dir: &D) -> Result<(CellId, Option<String>), Error> {
-        let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-        let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-            .context("reading the description")?;
-        let parsed = CellFile::parse(&text)?;
-        Ok((parsed.cell, parsed.bucket))
-    }
-
-    /// Claims `dir` strictly read-only for metadata inspection, reading ONLY its description file
-    /// without parsing or mutating the local WAL (board 16190, review 724 #4455). Fails with
-    /// [`Unmade`] if its maker never made it whole, or if the cell is ephemeral.
-    pub fn claim_read_only(dir: D) -> Result<ClaimedReadOnly<D>, Error> {
-        match dir.open(UNMADE, false) {
-            Ok(_) => return Err(Unmade.into()),
-            Err(err) if not_found(&err) => {}
-            Err(err) => return Err(err.into()),
-        }
+    /// Claims `dir` strictly read-only for metadata inspection, without parsing or mutating the local
+    /// WAL (board 16190, review 724 #4455): the directory of the cell that `described` gives once it
+    /// is claimed, which is to be no ephemeral one.
+    pub fn claim_read_only(
+        dir: D,
+        described: impl FnOnce() -> Result<Described, Error>,
+    ) -> Result<ClaimedReadOnly<D>, Error> {
         dir.take().context("taking the cell directory")?;
         let dir = Arc::new(dir);
         let taken = Arc::new(TakenDir(dir.clone()));
         dir.claim().context("taking the cell directory")?;
         let claim = Claim(dir.clone());
-        let file = {
-            let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-            let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-                .context("reading the description")?;
-            CellFile::parse(&text)?
-        };
+        let file = described()?;
         ensure!(
             !file.ephemeral,
             "ephemeral cells are opened via open_ephemeral, not read-only inspect"
@@ -728,20 +588,19 @@ impl<D: Dir> LocalCell<D> {
         Ok(ClaimedReadOnly { dir, _taken: taken, _claim: claim, file })
     }
 
-    /// opening.
-    pub fn recover_unmade(dir: D) -> Result<Recovering<D>, Error> {
+    /// [`LocalCell::recover`], the cell being what `described` gives once its directory is claimed: as
+    /// no one removes it from then on, nor places it.
+    pub(crate) fn recover_as(
+        dir: D,
+        described: impl FnOnce() -> Result<Described, Error>,
+    ) -> Result<Recovering<D>, Error> {
         dir.take().context("taking the cell directory")?;
         let dir = Arc::new(dir);
         // Dropped, as an opening that fails drops them, they let the directory go.
         let taken = Arc::new(TakenDir(dir.clone()));
         dir.claim().context("taking the cell directory")?;
         let claim = Claim(dir.clone());
-        let file = {
-            let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-            let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-                .context("reading the description")?;
-            CellFile::parse(&text)?
-        };
+        let file = described()?;
         // cladefs: an ephemeral cell's checkpoint cut short finished first (TASK-698.2, board 6905).
         let ephemeral =
             if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };

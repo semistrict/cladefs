@@ -4074,8 +4074,8 @@ mod in_flight_window_tests {
             lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
             let dir = crate::MemDir::new();
             let desc = crate::Description { block_size: 4096, capacity: 1 << 30, cell: cell_id };
-            crate::LocalCell::make(&dir, desc, None, None).unwrap();
-            let recovering = crate::LocalCell::recover_unmade(dir).unwrap();
+            crate::LocalCell::make(&dir, desc).unwrap();
+            let recovering = crate::LocalCell::recover(dir, desc).unwrap();
             let cell_opts = crate::Options {
                 segment_size: 64 << 10,
                 max_extent: 256 << 10,
@@ -4269,8 +4269,8 @@ mod in_flight_window_tests {
             lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
             let dir = crate::MemDir::new();
             let desc = crate::Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
-            crate::LocalCell::make(&dir, desc, None, None).unwrap();
-            let recovering = crate::LocalCell::recover_unmade(dir).unwrap();
+            crate::LocalCell::make(&dir, desc).unwrap();
+            let recovering = crate::LocalCell::recover(dir, desc).unwrap();
 
             let host = crate::Host::new();
             let handle = tokio::runtime::Handle::current();

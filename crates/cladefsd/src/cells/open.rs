@@ -17,7 +17,8 @@ pub(crate) async fn new_cell(daemon: &Arc<Daemon>, tenant: u64) -> Result<CellId
 }
 
 /// cladefs: makes `cell` in a directory of its own on `disk`, as `make` does at the path it is
-/// given, and cleans up what a making that failed left there. For a caller-named cell; new cells
+/// given, and has what a making that failed left there gone: what fails to go, or to end in the
+/// bucket, later (board 19734, [`crate::copies::sweep_all`]). For a caller-named cell; new cells
 /// whose ID nobody was told yet go through [`making_managed_cell`].
 pub(crate) async fn make_in_new_dir<T, E: From<Errno>>(
     daemon: &Arc<Daemon>,
@@ -25,47 +26,15 @@ pub(crate) async fn make_in_new_dir<T, E: From<Errno>>(
     cell: CellId,
     make: impl AsyncFnOnce(PathBuf) -> Result<T, E>,
 ) -> Result<T, E> {
-    let pool = daemon.disk_pool().ok_or(Errno::ENOTSUP)?;
-    let path = pool.new_dir(disk, cell, crate::disks::CopyState::Cell).await?;
+    let path = DiskPool::new_dir(disk, cell).await?;
     let made = make(path.clone()).await;
-    if made.is_err() {
-        clean_failed(daemon, cell, &path).await;
+    // One made whole before its making failed stays, as its caller knows its name.
+    if made.is_err()
+        && let Err(err) = finish_removal(daemon, &path, CLOSE_WAIT).await
+    {
+        log::warn!("cladefsd: removing {}, unmade, for later: {err}", path.display());
     }
     made
-}
-
-/// cladefs: cleans up what a making of `cell` at `path` that failed left there, if anything: best
-/// effort, its failure said, the caller failing with its own error. What stays opens as no cell,
-/// and is cleaned up by a later sweep (board 19734, [`crate::copies::sweep_all`]).
-pub(crate) async fn clean_failed(daemon: &Arc<Daemon>, cell: CellId, path: &Path) {
-    let cleaned = async {
-        let _hold = hold_cell_alone(daemon, path).await?;
-        clean_unmade(daemon, cell, path).await
-    };
-    if let Err(err) = cleaned.await {
-        log::warn!("cladefsd: cleaning up {}, unmade, for later: {err}", path.display());
-        if let Some(pool) = daemon.disk_pool() {
-            pool.leave(cell, path, crate::disks::Leftover::Making);
-        }
-    }
-}
-
-/// cladefs: removes the directory at `path`, held, if a making of `cell` left it unmade, first retiring
-/// the head it made ([`remove_unmade_bucket_cell`]): kept, with its error, if the bucket fails, as
-/// it is the only record of that head (review 444 #2816). A cell that is whole stays.
-pub(crate) async fn clean_unmade(
-    daemon: &Arc<Daemon>,
-    cell: CellId,
-    path: &Path,
-) -> Result<(), Errno> {
-    cladefs_core::caller::finish_to_end(remove_unmade_bucket_cell(daemon, path)).await?;
-    if !entry_exists(path).await? {
-        remove_upload_interval(daemon, path);
-        if let Some(pool) = daemon.disk_pool() {
-            pool.forget(cell, path);
-        }
-    }
-    Ok(())
 }
 
 /// cladefs: the directory of `cell`, a cell kept on one of `daemon`'s disks (`ENOENT` if none).
@@ -80,7 +49,7 @@ pub(crate) async fn find_managed_cell(
     daemon: &Arc<Daemon>,
     cell: CellId,
 ) -> Result<Option<PathBuf>, Errno> {
-    match daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find(cell).await? {
+    match daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find(cell)? {
         crate::disks::Found::Cell(path) => Ok(Some(path)),
         crate::disks::Found::AskHead => crate::copies::settle(daemon, cell).await,
         crate::disks::Found::Nowhere => Ok(None),
@@ -157,8 +126,7 @@ async fn opened_at(
     new: Option<New>,
     (arena, around_cache): (Arc<Arena>, bool),
 ) -> Result<Arc<OpenCell>, Errno> {
-    // A stat that fails is no answer: nothing made over what may be there (board 14795).
-    let there = new.is_none() || exists(path).await?;
+    let there = new.is_none() || is_cell(daemon, path);
     bucket_cell::buggify::maybe_yield("cells::open_cell_at").await;
     if there {
         // For a guest, whose writes a hand-over still under way must not leave behind.
@@ -345,12 +313,6 @@ pub(crate) fn create_with_wal(
     Box::pin(async move {
         // Let go of once the work is done.
         let hold = Arc::new(hold(daemon, &path).await?);
-        // cladefs: what a making its host died in left, unmade, is no cell: made anew (TASK-196), the
-        // child it published retired first (review 425 #2631); but nothing is retired for a cell the
-        // bucket has already, whose writer may be live (review 444 #2815).
-        if !matches!(of, CellOf::Taken(_)) {
-            remove_unmade_bucket_cell(daemon, &path).await?;
-        }
         made_cell(daemon, &hold, &path, (capacity, of), making, (fsync, force_drop_wal)).await
     })
 }
@@ -369,7 +331,7 @@ async fn made_cell(
     (token, kind, upload_interval, ephemeral): Making,
     (fsync, force_drop_wal): (bucket_cell::layout::Fsync, bool),
 ) -> Result<CellId, CellError> {
-    if exists(path).await? {
+    if is_cell(daemon, path) {
         return Err(Errno::EEXIST.into());
     }
     if ephemeral && (token.is_some() || upload_interval.is_some()) {
@@ -482,12 +444,10 @@ pub(crate) async fn import_disk(
     imported(daemon, &hold, &path, options.make_version, importing).await
 }
 
-/// Holds the cell to be imported to `path`, which must not exist (`EEXIST`) but for what a making cut
-/// short left there, which goes.
+/// Holds the cell to be imported to `path`, which must not exist (`EEXIST`).
 async fn hold_to_import(daemon: &Arc<Daemon>, path: &Path) -> Result<Arc<Hold>, Errno> {
     let hold = hold(daemon, path).await?;
-    remove_unmade_bucket_cell(daemon, path).await?;
-    match exists(path).await? {
+    match is_cell(daemon, path) {
         true => Err(Errno::EEXIST),
         false => Ok(Arc::new(hold)),
     }
@@ -541,71 +501,4 @@ pub(crate) async fn import_memory(
         cladefs_fs::import::import_memory_live(&host, &path, &file, of, ephemeral, keeping).await
     };
     imported(daemon, &hold, &path, make_version, importing).await
-}
-
-/// Whether something is at `path` on the host's disk: a `stat` that fails, said, is `EIO`, never
-/// taken for nothing there (boards 14722, 14795).
-pub(crate) async fn exists(path: &Path) -> Result<bool, Errno> {
-    host_fs::aio::exists(path).await.map_err(|err| stat_failed(path, err))
-}
-
-/// Whether any directory entry exists at `path` (including a dangling symlink), checked via
-/// `lstat` (`symlink_metadata`) so broken symlinks at cell paths are not mistaken for absent
-/// directories (board 15682, hotbed review 264 #1448).
-pub(crate) async fn entry_exists(path: &Path) -> Result<bool, Errno> {
-    match host_fs::aio::symlink_metadata(path).await {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(stat_failed(path, err)),
-    }
-}
-
-/// The errno of a `stat` of `path` that failed with `err`, said: `EIO`, the host's disk's.
-pub(crate) fn stat_failed(path: &Path, err: std::io::Error) -> Errno {
-    log::warn!("cladefsd: a stat of {}: {err}", path.display());
-    Errno::EIO
-}
-
-/// Whether `path` is a directory a cell's making, or a fork's, left unmade on `host`: an error
-/// reading it is `EIO`, neither (board 14795).
-pub(crate) fn unmade_on(host: &cladefs_core::Host, path: &Path) -> Result<bool, Errno> {
-    cladefs_core::host_cell::unmade_on(host, path).map_err(|err| stat_failed(path, err))
-}
-
-/// What the description of the cell directory at `path` says, if it is unmade, and not one a
-/// deletion is under way of.
-pub(super) fn unmade_described(
-    host: &cladefs_core::Host,
-    path: &Path,
-) -> Result<Option<local_cell::UnmadeDescription>, Errno> {
-    if !unmade_on(host, path)?
-        || local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))?
-    {
-        return Ok(None);
-    }
-    local_cell::unmade_description_host(path).map(Some).map_err(|err| {
-        log::warn!("cladefsd: reading unmade cell description at {}: {err:#}", path.display());
-        Errno::EIO
-    })
-}
-
-/// Removes `path` on `host` only when it is explicitly marked as an unfinished creation
-/// (`unmade` marker file or `left_unmade`, never `store.deleted` or an empty unmarked directory
-/// left by a failed final `rmdir` during `DropCell`, review 339 #2022/#2023). Callers must hold
-/// `hold_cell_alone(daemon, path)` to serialize against concurrent deletion. Always removes
-/// locally without writing `store.deleted` so explicit-ID attach retries never tombstone a live
-/// bucket writer (review 439 #2795, review 444 #2815).
-pub(crate) fn removed_if_unmade_marked_on(
-    host: &cladefs_core::Host,
-    path: &Path,
-) -> Result<(), Errno> {
-    if !local_cell::unmade_marked_host_on(host.local(), path)
-        .map_err(|err| stat_failed(path, err))?
-    {
-        return Ok(());
-    }
-    local_cell::remove_unmade_local_only_force_on(host.local(), path).map_err(|err| {
-        log::warn!("cladefsd: removing {}, a cell unmade: {err:#}", path.display());
-        Errno::EIO
-    })
 }

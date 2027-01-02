@@ -361,7 +361,7 @@ async fn brought_to_upload(daemon: &Arc<Daemon>, path: &Path) -> Result<(), Cell
     };
     let Some(cell) = left_to_upload(daemon, path).await else { return Ok(()) };
     let managed = daemon.disk_pool().is_some();
-    if hold.cell().is_some() || !managed || !crate::copies::is_the_cell(daemon, cell, path) {
+    if hold.cell().is_some() || !managed || !crate::copies::is_the_cell(daemon, path) {
         return Ok(());
     }
     let strike = || host_fs::blocking_async(|| daemon.host.local().strike_closed(path));

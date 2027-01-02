@@ -4,7 +4,8 @@
 
 //! cladefs: what of a cell directory is in the clear, as a reader holding no key tells
 //! (TASK-411.15): for tests that an encrypted cell leaves none of its files so, the guest tests'
-//! harness's among them, which knows nothing of a cell directory but this.
+//! harness's among them, which knows nothing of a cell directory but this, nor which cell it was of:
+//! no file says it.
 //!
 //! A cell's framed files, its closed segments' and its large extents', say they are encrypted in
 //! their trailers (`extent_frame::Encryption`), and its segments' logs are headed [`LOG_MAGIC`]: a
@@ -14,10 +15,9 @@
 //! extents) say nothing: encrypted, they are as random bytes (TASK-411.5), which only a search for
 //! what was written in them tells from the clear.
 
-use crate::dir::{Dir, File as _, not_found, read_file};
-use crate::layout::{CellFile, DESCRIPTION, EXTENTS, LOGS, SEGMENTS, SPARE, parse_number};
+use crate::dir::{Dir, File as _, not_found};
+use crate::layout::{EXTENTS, LOGS, SEGMENTS, SPARE, parse_number};
 use crate::wal::LOG_MAGIC;
-use extent_frame::segment::CellId;
 use extent_frame::{Frame, TRAILER};
 use std::io;
 
@@ -26,12 +26,8 @@ use std::io;
 pub const CLEAR_LOG_MAGIC: &[u8; 8] = b"FXLOG\0\0\x02";
 
 /// What [`on_disk`] found of a cell directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OnDisk {
-    /// Its cell, as its description names it.
-    pub cell: CellId,
-    /// The bucket its cell is kept in, as its description names it, if it does.
-    pub bucket: Option<String>,
     /// How many of its framed files and logs it read, each by its trailer or header.
     pub read: usize,
     /// Those in the clear.
@@ -48,22 +44,12 @@ pub struct ClearFile {
 }
 
 /// What of the cell in `dir` is in the clear: its framed segments and extents whose trailers say
-/// so, and its segments' logs headed so; or none if `dir` holds no cell, no description. A file
+/// so, and its segments' logs headed so. A file
 /// gone as it is read, as a cell being served renames and removes its files, is skipped, and so
 /// is a log too short to have its header yet; a framed file whose trailer doesn't parse is an
 /// error, naming it.
-pub fn on_disk(dir: &impl Dir) -> io::Result<Option<OnDisk>> {
-    let description = match dir
-        .open(DESCRIPTION, false)
-        .and_then(|file| read_file(&file, crate::MAX_DESCRIPTION_BYTES))
-    {
-        Ok(description) => description,
-        Err(err) if not_found(&err) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let description = String::from_utf8_lossy(&description);
-    let file = CellFile::parse(&description).map_err(|err| io::Error::other(format!("{err:#}")))?;
-    let mut found = OnDisk { cell: file.cell, bucket: file.bucket, read: 0, clear: Vec::new() };
+pub fn on_disk(dir: &impl Dir) -> io::Result<OnDisk> {
+    let mut found = OnDisk::default();
     for (kind, what) in [(SEGMENTS, "a framed segment"), (EXTENTS, "a framed extent")] {
         for path in files(dir, kind)? {
             let Some(clear) = in_the_clear(dir, &path)? else { continue };
@@ -85,7 +71,7 @@ pub fn on_disk(dir: &impl Dir) -> io::Result<Option<OnDisk>> {
             found.clear.push(ClearFile { path, what: "a segment's log" });
         }
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
 /// The paths of the files of each cell's directory of `kind` in `dir` (`<kind>/<cell>/<file>`)

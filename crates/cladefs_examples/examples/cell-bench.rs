@@ -67,7 +67,7 @@
 //! three time a cell as the daemon runs it.
 
 use extent_device::ExtentId;
-use local_cell::{Description, Dir, HeldParts, HostDir, LocalCell, MemDir, Opening, Options};
+use local_cell::{Described, Description, Dir, HeldParts, HostDir, LocalCell, MemDir, Opening, Options};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -129,10 +129,11 @@ async fn segments(count: u64) {
     }
     cell.flush().await.unwrap();
     println!("commits after them: {:8.1} µs each", each(elapsed, COMMITS));
+    let description = cell.description();
     drop(cell);
     let before = dir.io();
     let started = Instant::now();
-    let cell = LocalCell::open(dir.clone(), options).unwrap();
+    let cell = LocalCell::open(dir.clone(), description, options).unwrap();
     let elapsed = started.elapsed();
     println!(
         "opening: {:8.1} ms, reading {} bytes",
@@ -406,10 +407,11 @@ impl Host {
         let cell = local_cell::CellId { tenant, id };
         let description = Description { block_size: BLOCK as u32, capacity: 64 << 30, cell };
         let kind = bucket_cell::cell::Kind::Disk;
-        LocalCell::make(&dir, description, Some("memory:///bench"), Some(kind)).unwrap();
+        LocalCell::make(&dir, description).unwrap();
         let making = bucket_cell::lifecycle::create(&*self.bucket, cell, id);
         making.await.unwrap();
-        let recovering = LocalCell::recover_unmade(dir).unwrap();
+        let described = Described::kept(description, "memory:///bench", kind);
+        let recovering = LocalCell::recover(dir, described).unwrap();
         let interval = Duration::from_secs(3600);
         let uploading = local_cell::upload::Options {
             interval,
@@ -423,7 +425,6 @@ impl Host {
             local_cell::upload::open(recovering, options, bucket, holding, &self.upload)
                 .await
                 .unwrap();
-        cell.made().unwrap();
         assert!(cell.keys().encrypts());
         (cell, uploader)
     }
@@ -548,14 +549,13 @@ fn framing(segments: u64, runtime: &tokio::runtime::Handle) {
                                 capacity: 64 << 30,
                                 cell: CELL,
                             };
-                            LocalCell::make(&dir, description, None, None).unwrap();
+                            LocalCell::make(&dir, description).unwrap();
                             let opening =
                                 Opening { held: Some(held.clone()), ..Opening::new(CELL) };
-                            let cell = LocalCell::recover_unmade(dir)
+                            let cell = LocalCell::recover(dir, description)
                                 .unwrap()
                                 .open(options, opening)
                                 .unwrap();
-                            cell.made().unwrap();
                             (Arc::new(cell), None)
                         }
                     };

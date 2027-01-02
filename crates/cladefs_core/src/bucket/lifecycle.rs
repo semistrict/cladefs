@@ -463,11 +463,9 @@ impl Made {
         let url = super::tests::url_of(bucket);
         let description = local_cell::Description { block_size: BLOCK as u32, capacity, cell };
         let kind = bucket_cell::cell::Kind::Disk;
-        host_fs::blocking_async(|| {
-            OpenCell::create_at_version(&self.at(name), (&url, kind), description, version)
-        })
-        .await
-        .unwrap();
+        OpenCell::create_at_version(&self.at(name), (&url, kind), description, version)
+            .await
+            .unwrap();
         opening().take(self.at(name), capacity, cell, None).await.unwrap()
     }
 
@@ -599,7 +597,7 @@ async fn lifecycle(extents: u64, latency: Duration) {
     run.phase("drop snapshot", async || vm.drop_versions(&[snapshot].into()).await.unwrap()).await;
     run.phase("close after snapshot", async || drop(vm)).await;
     let deleting =
-        async |name: &str| host_cell::delete(&at(name), Some(&bucket), || Ok(1)).await.unwrap();
+        async |name: &str| host_cell::delete(&at(name), || Ok(1)).await.unwrap();
     run.phase("delete", async || deleting("vm").await).await;
     // A sandbox that lived minutes: restored, written, closed, deleted. Its deletion.
     let short = taken.fork(at("short"), DEFAULT_TENANT).await.unwrap();
@@ -799,7 +797,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         vm.close().await.unwrap();
 
         let (_, del_asked, del_events) = run
-            .asked(async || host_cell::delete(&at("vm"), Some(&bucket), || Ok(1)).await.unwrap())
+            .asked(async || host_cell::delete(&at("vm"), || Ok(1)).await.unwrap())
             .await;
         let del_checkpoints = del_events
             .iter()
@@ -822,7 +820,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         unwritten.close().await.unwrap();
         let (_, del_unw_asked, del_unw_events) = run
             .asked(async || {
-                host_cell::delete(&at("unwritten"), Some(&bucket), || Ok(1)).await.unwrap()
+                host_cell::delete(&at("unwritten"), || Ok(1)).await.unwrap()
             })
             .await;
         assert_eq!(

@@ -128,7 +128,7 @@ pub trait Dir: Send + Sync + 'static {
     /// synced beside it, renamed over any there, at once, as [`Dir::rename`] renames, so that a
     /// crash leaves the one there before or this, never neither, and this once its directory is
     /// synced (TASK-539.3). Failing, it changed nothing at `path`. What the records beside a cell's
-    /// files are written by: its description, and cladefs's own, each synced so.
+    /// files are written by, each synced so.
     fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
 
     /// cladefs: temporary sibling path that [`Dir::replace`] creates and renames over `path`, if
@@ -236,9 +236,6 @@ pub trait Dir: Send + Sync + 'static {
         Arc::new(crate::cell::PunchPins::default())
     }
 }
-
-/// Maximum size of a cell's description (`store`) or small metadata file (board 9316).
-pub const MAX_DESCRIPTION_BYTES: u64 = 64 << 10;
 
 /// Maximum size of a WAL `start` (metadata + optional root) or replica `incarnation` file
 /// (board 9316).

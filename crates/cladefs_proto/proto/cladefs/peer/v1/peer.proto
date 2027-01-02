@@ -170,6 +170,16 @@ message CellTailChunk {
   // The next piece of an encoded CellIndex, all of them before the first file: of a persistent cell
   // offered, never of a live copy nor of an ephemeral cell.
   bytes index = 5;
+  // What the cell is, with the versions: its files don't say.
+  CellDescription description = 6;
+}
+
+// What a cell is, as its source's daemon has it in memory alone (`local_cell::Described`).
+message CellDescription {
+  // Its bytes, until a commit of its own says otherwise.
+  uint64 capacity = 1;
+  // `disk`, `sqlite` or `memory`.
+  string kind = 2;
 }
 
 // What a persistent cell offered to another host has on its host's disk, which the bucket lacks, in

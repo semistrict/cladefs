@@ -27,7 +27,7 @@ use futures::TryStreamExt as _;
 use local_cell::peer_wal::{
     InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalStore,
 };
-use local_cell::{Description, HeldParts, HostDir, LocalCell, Options};
+use local_cell::{Described, Description, HeldParts, HostDir, LocalCell, Options};
 use object_store::ObjectStore as _;
 use object_store::memory::InMemory;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
@@ -129,8 +129,9 @@ impl BenchEnv {
         let recovering = host_fs::blocking_async(move || {
             std::fs::create_dir_all(&cell_dir).unwrap();
             let dir = HostDir::new(&cell_dir).unwrap();
-            LocalCell::make(&dir, description, Some("memory:///wal-bench"), Some(kind)).unwrap();
-            LocalCell::recover_unmade(dir).unwrap()
+            LocalCell::make(&dir, description).unwrap();
+            let described = Described::kept(description, "memory:///wal-bench", kind);
+            LocalCell::recover(dir, described).unwrap()
         })
         .await;
         let uploading = local_cell::upload::Options {
@@ -146,7 +147,7 @@ impl BenchEnv {
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };
-        let (local, uploader) = local_cell::upload::open(
+        local_cell::upload::open(
             recovering,
             Options::default(),
             Arc::clone(&self.bucket),
@@ -154,10 +155,7 @@ impl BenchEnv {
             &self.upload,
         )
         .await
-        .unwrap();
-        let local_made = Arc::clone(&local);
-        host_fs::blocking_async(move || local_made.made().unwrap()).await;
-        (local, uploader)
+        .unwrap()
     }
 }
 

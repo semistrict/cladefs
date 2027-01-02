@@ -82,7 +82,7 @@ pub(super) fn max_file_len(path: &str) -> u64 {
         local_cell::MAX_LOCAL_CHECKPOINT_BYTES
     } else if path.starts_with("logs/") {
         local_cell::MAX_LOG_BYTES
-    } else if path == local_cell::DESCRIPTION || path == "ancestry" || path.starts_with("public-") {
+    } else if path == "ancestry" || path.starts_with("public-") {
         MAX_METADATA_FILE_BYTES
     } else {
         MAX_DATA_FILE_BYTES
@@ -96,11 +96,6 @@ pub(super) fn validate_file_request(
     request: &MigrateFileRequest,
 ) -> Result<(), Status> {
     let MigrateFileRequest { path, offset, bytes, len, holes, .. } = request;
-    if path.split('/').next().is_some_and(|first| super::CONTROL.contains(&first)) {
-        return Err(Status::invalid_argument(format!(
-            "{path:?} uses a reserved daemon control name"
-        )));
-    }
     within(staged, path).ok_or_else(|| {
         Status::invalid_argument(format!("{path:?} leaves the cell, or is no file"))
     })?;

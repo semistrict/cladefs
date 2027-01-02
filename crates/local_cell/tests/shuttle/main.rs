@@ -63,6 +63,10 @@ use stalling::{Op, Stalling};
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
+
+/// The tests' cells.
+const DESCRIPTION: Description =
+    Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
 /// Small segments, so that commits and the closer close several, and an extent of four blocks in
 /// a file of its own.
 const OPTIONS: Options = Options {
@@ -127,8 +131,7 @@ const STEPS: &[Step] = &[
 fn run() {
     let steps = STEPS;
     let dir = MemDir::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
     // What the cell holds as of each commit, by epoch, the writer's record.
     let history = Arc::new(Mutex::new(vec![Holds::new()]));
     let written = Arc::new(AtomicBool::new(false));
@@ -377,7 +380,7 @@ impl Bucket {
         let keys = bucket_cell::testing::ring([CELL]);
         let opening =
             Opening { state, layer: None, taken: Some(taken), cache: None, keys, held: None };
-        LocalCell::recover(dir).unwrap().open(OPTIONS, opening).unwrap()
+        LocalCell::recover(dir, DESCRIPTION).unwrap().open(OPTIONS, opening).unwrap()
     }
 
     /// `read`, a read of an extent from its start into `buf`; or, its data being in the bucket,
@@ -416,8 +419,7 @@ fn bucket_key<F>(closed: &local_cell::Closed<F>) -> String {
 /// closed after hold what their commits sealed, in them.
 fn racing() {
     block_on(async {
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(MemDir::new(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(MemDir::new(), DESCRIPTION, OPTIONS).unwrap());
         // Extents of one block, in segments, and of four, in a file of its own.
         const WRITES: [(u64, usize); 3] = [(1, 1), (2, 4), (3, 1)];
         let writer = {
@@ -490,8 +492,7 @@ const ROLLING: Options = Options { max_extent: 4 * BLOCK as u64, ..OPTIONS };
 fn rolling_over() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, ROLLING).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, ROLLING).unwrap());
         const EXTENTS: u64 = 6;
         let writer = {
             let cell = cell.clone();
@@ -544,7 +545,7 @@ fn rolling_over() {
             }
         };
         check(&cell);
-        check(&LocalCell::open(dir.crash(0), ROLLING).unwrap());
+        check(&LocalCell::open(dir.crash(0), DESCRIPTION, ROLLING).unwrap());
     })
 }
 
@@ -556,8 +557,7 @@ fn rolling_over() {
 fn freeing_during_a_write() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         let begun = Arc::new(AtomicBool::new(false));
         let writer = {
             let (cell, begun) = (cell.clone(), begun.clone());
@@ -606,7 +606,7 @@ fn freeing_during_a_write() {
         cell.commit(None).await.expect("a write to a freed extent landed: the commit failed");
         drop(Arc::into_inner(cell).unwrap());
         check(
-            &LocalCell::open(dir, OPTIONS)
+            &LocalCell::open(dir, DESCRIPTION, OPTIONS)
                 .expect("a write to a freed extent landed: no cell opens"),
         );
     })
@@ -619,8 +619,7 @@ fn freeing_during_a_write() {
 /// flush made durable, not those of commits a flush took and has yet to sync.
 fn uploading_during_flushes() {
     let dir = MemDir::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
     let writer = {
         let cell = cell.clone();
         thread::spawn(move || {
@@ -649,7 +648,8 @@ fn uploading_during_flushes() {
             block_on(async move {
                 cell.close_now().await.unwrap();
                 for closed in cell.closed(usize::MAX).await.unwrap() {
-                    let crashed = LocalCell::open(dir.crash(closed.last()), OPTIONS).unwrap();
+                    let crashed =
+                        LocalCell::open(dir.crash(closed.last()), DESCRIPTION, OPTIONS).unwrap();
                     let epoch = crashed.last_commit().unwrap();
                     assert!(
                         epoch >= closed.last(),
@@ -672,8 +672,7 @@ fn uploading_during_flushes() {
 fn failing_during_a_commit() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         cell.commit_ordered(None).await.unwrap();
         let (begun, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -739,8 +738,7 @@ fn failing_during_a_commit() {
 fn closing_during_a_commit() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         let (begun, closing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let writer = {
             let (cell, begun, closing) = (cell.clone(), begun.clone(), closing.clone());
@@ -783,7 +781,8 @@ fn closing_during_a_commit() {
         closer.join().unwrap();
         let committed = committer.join().unwrap().map_err(|error| error.to_string());
         assert!(committed == Ok(()), "a closing cut a commit short: {committed:?}");
-        let epoch = LocalCell::open(dir.crash(0), OPTIONS).unwrap().last_commit().unwrap();
+        let epoch =
+            LocalCell::open(dir.crash(0), DESCRIPTION, OPTIONS).unwrap().last_commit().unwrap();
         assert!(epoch == 1, "a crash after the cell closed recovered commit {epoch} of 1");
     })
 }
@@ -793,8 +792,7 @@ fn closing_during_a_commit() {
 fn closing_during_a_flush() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         for sequence in 1..=2 {
             cell.write(extent(sequence), 0, &pattern(sequence as u8, BLOCK)).await.unwrap();
             cell.commit_ordered(None).await.unwrap();
@@ -808,8 +806,10 @@ fn closing_during_a_flush() {
             thread::spawn(move || {
                 block_on(async move {
                     cell.close().await.unwrap();
-                    let epoch =
-                        LocalCell::open(dir.crash(0), OPTIONS).unwrap().last_commit().unwrap();
+                    let epoch = LocalCell::open(dir.crash(0), DESCRIPTION, OPTIONS)
+                        .unwrap()
+                        .last_commit()
+                        .unwrap();
                     assert!(
                         epoch == 2,
                         "a crash after the cell closed recovered commit {epoch} of 2"
@@ -828,8 +828,7 @@ fn closing_during_a_flush() {
 /// between commits stalls framing it, as on a slow disk (TASK-41.1).
 async fn framing_stalls() -> (Stalling, Arc<LocalCell<Stalling>>) {
     let dir = Stalling::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
     cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
     cell.commit(None).await.unwrap();
     dir.arm(Op::Create, &format!("segments/{}/framing-{}", Padded(CELL.id), Padded(0)));
@@ -888,7 +887,7 @@ fn closing_during_a_framing() {
             thread::spawn(move || {
                 block_on(async move {
                     cell.close().await.unwrap();
-                    let reopened = LocalCell::open(dir, OPTIONS);
+                    let reopened = LocalCell::open(dir, DESCRIPTION, OPTIONS);
                     let reopened =
                         reopened.expect("a closing between commits raced the cell's closing");
                     check_framed(&reopened, "a closing between commits raced the cell's closing");
@@ -928,7 +927,7 @@ fn closing_after_a_failed_framing() {
             .await
             .expect_err("a cell whose framing failed closed with its commits durable");
         let failure = "a framing raced the cell's closing after a failed framing";
-        let reopened = LocalCell::open(dir.clone(), OPTIONS);
+        let reopened = LocalCell::open(dir.clone(), DESCRIPTION, OPTIONS);
         let reopened = reopened.unwrap_or_else(|error| panic!("{failure}: {error:#}"));
         // What was durable: the commits the flush took, extents 1 to 3's.
         assert_eq!(
@@ -955,8 +954,7 @@ fn closing_after_a_failed_framing() {
 /// holds where it is, closes it, and its framing stalls, as on a slow disk (TASK-79.2, TASK-92.41).
 async fn framing_at_a_commit_stalls() -> (Stalling, Arc<LocalCell<Stalling>>) {
     let dir = Stalling::new();
-    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    let cell = Arc::new(LocalCell::create(dir.clone(), description, ROLLING).unwrap());
+    let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, ROLLING).unwrap());
     cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
     cell.commit(None).await.unwrap();
     // Six blocks more: the seven it holds at most.
@@ -995,7 +993,11 @@ fn serving_during_a_framing_at_a_commit() {
         cell.flush().await.unwrap();
         check_rolled(&cell, 5, "a read once a commit's closing of a segment filled framed");
         drop(cell);
-        check_rolled(&LocalCell::open(dir, OPTIONS).unwrap(), 5, "the cell opened again");
+        check_rolled(
+            &LocalCell::open(dir, DESCRIPTION, OPTIONS).unwrap(),
+            5,
+            "the cell opened again",
+        );
     })
 }
 
@@ -1013,7 +1015,7 @@ fn closing_during_a_framing_at_a_commit() {
             thread::spawn(move || {
                 block_on(async move {
                     cell.close().await.unwrap();
-                    let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+                    let reopened = LocalCell::open(dir, DESCRIPTION, OPTIONS).unwrap();
                     check_rolled(
                         &reopened,
                         5,
@@ -1034,8 +1036,7 @@ fn closing_during_a_framing_at_a_commit() {
 fn uploading_what_a_segment_filled_holds() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir, description, ROLLING).unwrap());
+        let cell = Arc::new(LocalCell::create(dir, DESCRIPTION, ROLLING).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         cell.commit(None).await.unwrap();
         let writer = {
@@ -1077,8 +1078,7 @@ async fn gather(cell: &LocalCell<MemDir>, taken: &mut Vec<u64>) {
 fn uploading_what_a_spanning_commit_closed() {
     block_on(async {
         let dir = MemDir::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir, description, ROLLING).unwrap());
+        let cell = Arc::new(LocalCell::create(dir, DESCRIPTION, ROLLING).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         cell.commit(None).await.unwrap();
         let writer = {
@@ -1110,8 +1110,7 @@ fn uploading_what_a_spanning_commit_closed() {
 fn serving_during_a_flush() {
     block_on(async {
         let dir = Stalling::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         dir.arm(Op::Barrier, "");
         let committing = {
@@ -1126,7 +1125,7 @@ fn serving_during_a_flush() {
         committing.join().unwrap();
         cell.flush().await.unwrap();
         drop(cell);
-        let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+        let reopened = LocalCell::open(dir, DESCRIPTION, OPTIONS).unwrap();
         assert_eq!(reopened.last_commit().unwrap(), 2, "the commits made durable were not");
         check_flushed(&reopened, "the cell opened again");
     })
@@ -1140,8 +1139,7 @@ fn serving_during_a_flush() {
 fn pending_during_a_flush() {
     block_on(async {
         let dir = Stalling::new();
-        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
+        let cell = Arc::new(LocalCell::create(dir.clone(), DESCRIPTION, OPTIONS).unwrap());
         cell.write(extent(1), 0, &pattern(1, BLOCK)).await.unwrap();
         cell.commit_ordered(None).await.unwrap();
         dir.arm(Op::Barrier, "");
@@ -1175,7 +1173,7 @@ fn flushing_during_a_framing() {
         cell.flush().await.unwrap();
         assert!(!cell.flush_pending(), "a commit flushed during a framing is pending");
         for seed in 0..4 {
-            let crashed = LocalCell::open(dir.crash(seed), OPTIONS).unwrap();
+            let crashed = LocalCell::open(dir.crash(seed), DESCRIPTION, OPTIONS).unwrap();
             assert_eq!(
                 crashed.last_commit().unwrap(),
                 2,

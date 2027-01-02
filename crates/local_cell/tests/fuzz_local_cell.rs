@@ -39,8 +39,12 @@ fn formats_seed_dir(family: &str) -> PathBuf {
     PathBuf::from("formats").join(family)
 }
 
-fn sample_cell_directory_seeds(valid_store: &str) -> Vec<Vec<u8>> {
-    let mut seeds = vec![valid_store.as_bytes().to_vec()];
+/// The cell whose files the fuzzed ones are.
+const FUZZED: Description =
+    Description { block_size: 4096, capacity: 1 << 20, cell: CellId { tenant: 0x2f, id: 7 } };
+
+fn sample_cell_directory_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("tokio runtime");
     rt.block_on(async {
         let dir = MemDir::serial();
@@ -77,8 +81,6 @@ fn sample_cell_directory_seeds(valid_store: &str) -> Vec<Vec<u8>> {
     LocalCell::make_ephemeral(
         &eph_dir,
         eph_desc,
-        None,
-        Some(local_cell::Kind::Disk),
         &checkpoint,
         bucket_cell::testing::encrypting(eph_cell),
         |_| Ok(()),
@@ -151,28 +153,11 @@ fn write_mem_file(dir: &MemDir, path: &str, bytes: &[u8]) {
 
 #[test]
 fn fuzz_cell_directory_and_framed_formats() {
-    let valid_store = format!(
-        "{}{}\nblock_size 4096\ncell {}/{}\ncapacity 1048576\n",
-        local_cell::DESCRIPTION_HEADER,
-        local_cell::FORMAT.current,
-        base32_id::Short(0x2f),
-        base32_id::Short(7),
-    );
-
     let cfg = FuzzConfig::new("local_cell_directory")
         .max_len(16 * 1024)
         .seed_dir(formats_seed_dir("cell-directory"))
-        .seeds(sample_cell_directory_seeds(&valid_store))
-        .dictionary([
-            local_cell::DESCRIPTION_HEADER.as_bytes().to_vec(),
-            b"FXLG".to_vec(),
-            b"FXLOG\0\0".to_vec(),
-            b"cladefs3".to_vec(),
-            b"block_size ".to_vec(),
-            b"capacity ".to_vec(),
-            b"ephemeral yes\n".to_vec(),
-            b"kind disk\n".to_vec(),
-        ]);
+        .seeds(sample_cell_directory_seeds())
+        .dictionary([b"FXLG".to_vec(), b"FXLOG\0\0".to_vec(), b"cladefs3".to_vec()]);
 
     let stats = fuzz_engine::run_with_fixup(
         cfg,
@@ -181,16 +166,9 @@ fn fuzz_cell_directory_and_framed_formats() {
             let _ = LocalCheckpoint::decode_unauthenticated(input);
             let _ = LocalCheckpoint::decode_under(input, &NoKeys);
 
-            // 2. Cell description (`store`) parsing via `peek_bucket` and `recover`.
-            let desc_dir = MemDir::serial();
-            write_mem_file(&desc_dir, local_cell::DESCRIPTION, input);
-            let _ = LocalCell::peek_bucket(&desc_dir);
-            let _ = LocalCell::recover(desc_dir);
-
-            // 3. WAL start (`wal`), segment log (`logs/<cell>/<seg>`), framed segment, and
+            // 2. WAL start (`wal`), segment log (`logs/<cell>/<seg>`), framed segment, and
             //    `read_whole` / `read_object` through `MemDir` + `LocalCell::recover`.
             let wal_dir = MemDir::serial();
-            write_mem_file(&wal_dir, local_cell::DESCRIPTION, valid_store.as_bytes());
             let cell_pad = Padded(7u64).to_string();
             let seg_pad = Padded(3u64).to_string();
             for sub in [
@@ -221,7 +199,7 @@ fn fuzz_cell_directory_and_framed_formats() {
             } else {
                 write_mem_file(&wal_dir, "wal", input);
             }
-            let _ = LocalCell::recover(wal_dir);
+            let _ = LocalCell::recover(wal_dir, FUZZED);
         },
         repair_cell_dir_hashes,
     );
@@ -285,13 +263,6 @@ fn synthetic_held_run_log(offset: u64, run_len: u64, held_len: usize) -> Vec<u8>
 
 #[test]
 fn recover_rejects_sparse_held_run_without_large_allocation() {
-    let valid_store = format!(
-        "{}{}\nblock_size 4096\ncell {}/{}\ncapacity 1048576\n",
-        local_cell::DESCRIPTION_HEADER,
-        local_cell::FORMAT.current,
-        base32_id::Short(0x2f),
-        base32_id::Short(7),
-    );
     let cell_pad = Padded(7u64).to_string();
     let seg_pad = Padded(3u64).to_string();
 
@@ -302,7 +273,6 @@ fn recover_rejects_sparse_held_run_without_large_allocation() {
     {
         let log = synthetic_held_run_log(offset, run_len, held_len);
         let dir = MemDir::serial();
-        write_mem_file(&dir, local_cell::DESCRIPTION, valid_store.as_bytes());
         for sub in [
             "segments".to_owned(),
             format!("segments/{cell_pad}"),
@@ -322,7 +292,7 @@ fn recover_rejects_sparse_held_run_without_large_allocation() {
 
         // Must stay within `BoundedAlloc` without allocating ~1 GiB for the sparse offset.
         let _guard = fuzz_engine::HeapGuard::enter(64 << 20);
-        let _ = LocalCell::recover(dir);
+        let _ = LocalCell::recover(dir, FUZZED);
     }
 }
 
@@ -555,7 +525,7 @@ fn fuzz_local_cell_stateful_crash_recovery() {
                             }
                         };
                         dir = next_dir;
-                        cell = LocalCell::open(dir.clone(), STATEFUL_OPTIONS)
+                        cell = LocalCell::open(dir.clone(), description, STATEFUL_OPTIONS)
                             .expect("reopen after crash");
                         let recovered_abs = cell.last_commit().expect("last_commit") as usize;
                         assert!(

@@ -416,18 +416,12 @@ impl Daemon {
         let found = cells::find_managed_cell(self, cell).await?;
         let here = found.is_some();
         if let Some(cell_dir) = found {
-            let result = if drop_only {
-                cells::drop_here_result(self, cell_dir).await
+            if drop_only {
+                cells::drop_here(self, cell_dir).await?;
             } else {
-                let res = cells::delete_result(self, cell_dir).await;
+                let deleted = cells::delete(self, cell_dir).await;
                 self.versions.invalidate_cell_block_readers(cell);
-                res
-            };
-            match result? {
-                cladefs_core::host_cell::DeleteOutcome::Deleted => {}
-                cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata => {
-                    return Err(Errno::ENOENT.into());
-                }
+                deleted?;
             }
         } else if !drop_only {
             return Err(Errno::ENOENT.into());
@@ -521,38 +515,9 @@ impl Control {
         if cell != 0 {
             let target_id = cladefs_core::CellId { tenant, id: cell };
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
-            while let Some(existing) =
-                cells::find_managed_cell(&self.daemon, target_id).await.map_err(status)?
-            {
-                // In memory, it is no making's leftover.
-                if self.daemon.table.cell(&cells::cell_dir_key(&existing)).is_some() {
-                    return Err(status(Errno::EEXIST));
-                }
-                // Serialize unmade classification and cleanup with concurrent `DropCell` /
-                // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
-                // (never `store.deleted` or an empty unmarked directory left by a failed final
-                // `rmdir`, review 339 #2022/#2023). If a VM or another operation already holds
-                // `existing` (`EBUSY`), treat it as a live duplicate and return `EEXIST`
-                // (`open_cells_are_their_vms`, review 341 #2027).
-                let _held = match cells::hold_cell_alone(&self.daemon, &existing).await {
-                    Ok(held) => held,
-                    Err(Errno::EBUSY) => return Err(status(Errno::EEXIST)),
-                    Err(errno) => return Err(status(errno)),
-                };
-                let host = Arc::clone(&self.daemon.host);
-                let existing_unmade = existing.clone();
-                cells::blocking(move || {
-                    cells::removed_if_unmade_marked_on(&host, &existing_unmade)
-                })
-                .await
-                .map_err(status)?;
-                if cells::entry_exists(&existing).await.map_err(status)? {
-                    return Err(status(Errno::EEXIST));
-                }
-                pool.forget(target_id, &existing);
+            if cells::find_managed_cell(&self.daemon, target_id).await.map_err(status)?.is_some() {
+                return Err(status(Errno::EEXIST));
             }
-            // In a new directory, marked unmade until it is whole, so that a crash mid-creation
-            // never leaves one that blocks retries with `EEXIST` (review 341 #2028).
             let disk = pool.pick_disk().map_err(status)?;
             let daemon = &self.daemon;
             let made = cells::make_in_new_dir(daemon, &disk, target_id, async |path: PathBuf| {
@@ -920,40 +885,19 @@ impl Control {
         reply(
             cells::blocking(move || {
                 let host = daemon.host.local();
-                let failed = |err: std::io::Error| {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        Errno::ENOENT
-                    } else {
-                        cells::stat_failed(&path, err)
-                    }
-                };
-                // sync host_fs: cells::blocking runs this check and the synchronous
-                // footprint lookup together off the async worker.
-                if !host_fs::symlink_metadata(&path).map_err(failed)?.file_type().is_dir()
-                    || local_cell::deleting_host(&path).map_err(failed)?
-                    || local_cell::unmade_host_on(host, &path).map_err(failed)?
-                {
-                    return Err(Errno::ENOENT);
-                }
-                let actual = local_cell::host_cell(&path).map_err(|err| {
-                    log::warn!("cladefsd: reading cell {id} for disk usage: {err:#}");
-                    Errno::EIO
-                })?;
-                if actual != id {
-                    return Err(Errno::EIO);
-                }
+                let failed = |err| cells::errno_of(format_args!("the disk usage of {id}"), err);
+                let whole = host.whole_cell_at(&path);
+                whole.map_err(|err| failed(cladefs_core::Error::new(err)))?;
                 let charged_bytes = local_cell::footprint::charged_on(host, &path, |key| {
                     daemon
                         .table
                         .try_hold(key)
                         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
                 })
-                .map_err(|err| {
-                    if err.kind() == std::io::ErrorKind::WouldBlock {
-                        Errno::EBUSY
-                    } else {
-                        failed(err)
-                    }
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::WouldBlock => Errno::EBUSY,
+                    std::io::ErrorKind::NotFound => Errno::ENOENT,
+                    _ => failed(cladefs_core::Error::new(err)),
                 })?;
                 Ok(GetCellDiskUsageResponse { charged_bytes })
             })

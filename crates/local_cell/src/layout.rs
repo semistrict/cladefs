@@ -7,20 +7,19 @@
 use crate::dir::{Dir, not_found};
 use anyhow::{Context as _, Error, anyhow, ensure};
 use base32_id::Padded;
-use bucket_cell::cell::Kind;
 use extent_device::ExtentId;
 use extent_frame::segment::CellId;
 use extent_frame::segment::Location;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
-/// The first line of a cell's description: its format, frozen (doc-28).
+/// The format of a cell directory's files, frozen (doc-28).
 ///
-/// Every file of a cell directory says its version: the description its first line
-/// ([`DESCRIPTION_HEADER`] and the version), the write-ahead log's start each slot, each
+/// Every file of a cell directory says its version: the write-ahead log's start each slot, each
 /// segment's log its header (`wal::LOG_MAGIC`), an ephemeral cell's local checkpoint its rest,
 /// and `local-punch` its header. Its framed files are the extent frames' family and, within, the
-/// bucket layout's; its markers (`unmade`) are names alone. Any other version is refused by name.
+/// bucket layout's. Any other version is refused by name. What the directory itself is, no file says
+/// ([`crate::cell_dirs`]).
 ///
 /// 22: ephemeral cells use per-epoch segment keys at epoch 0 (`bucket_cell::layout::segment`).
 pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22, 22);
@@ -60,26 +59,6 @@ pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> Result<u32, formats::GateError>
     format_for_storage(storage_for_dir(dir))
 }
 
-/// What a cell's description starts with, its version after it.
-pub const DESCRIPTION_HEADER: &str = "cladefs cell directory ";
-
-/// cladefs: the error of a cell whose description says a version this build doesn't read, or no
-/// version of [`FORMAT`] at all,: refused, as nothing reads it.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a cell directory saying {found:?}: this build reads {DESCRIPTION_HEADER}{} to {}", FORMAT.oldest, FORMAT.current)]
-pub struct Format {
-    /// The description's first line.
-    pub found: String,
-}
-
-/// The version a description's first line, `found`, says, if this build reads it.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn version_of(found: &str) -> Result<u32, Format> {
-    let refused = || Format { found: found.to_owned() };
-    let version = formats::header_version(found, DESCRIPTION_HEADER).ok_or_else(refused)?;
-    FORMAT.check(version).map_err(|_| refused())
-}
-
 /// A cell, as its user sees it: the size of the blocks extents are read and written in, the most
 /// bytes its extents may hold, and its cell, whose extents its user mints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,201 +68,6 @@ pub struct Description {
     pub cell: CellId,
 }
 
-/// The cell's description, its `store` file: its format, block size, and cell; and cladefs: the
-/// URL of the bucket its cell is kept in, which every cell in a host's directory names
-/// (`create_host`, TASK-165.6), and a cell of memory's need not; the capacity its cell has
-/// until a commit sets one, as a cell made for it, or taken into it, says none; and the fencing
-/// token of its placement, if it was placed (TASK-39.7), which takes the cell,
-/// and so its head (TASK-165.9, TASK-364); and whether that placement's takings are forced.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CellFile {
-    pub block_size: u32,
-    pub cell: CellId,
-    pub bucket: Option<String>,
-    pub capacity: u64,
-    pub token: Option<u64>,
-    /// cladefs: the token of the placement whose takings of a replicated cell are forced, if one
-    /// is (`PlaceCell`'s `force`, TASK-681): they go on with the members of the configuration its
-    /// head names that answer, too few for a take, the commits only the others held lost. A later
-    /// placement, of another token, is forced only if it is asked to be.
-    pub forced: Option<u64>,
-    /// cladefs: of a forced placement whose taking fenced fewer members than a take needs, the
-    /// epoch of the last commit the bucket held then, past which commits told replicated may be
-    /// lost (TASK-681): what the cell's status says while that placement holds it.
-    pub forced_after: Option<u64>,
-    /// cladefs: the epochs of the replicated cell's configurations it is its writer's copy of
-    /// (TASK-683): of each, its write-ahead log holds what the writer synced and the bucket
-    /// doesn't hold yet, all of it, or, empty, nothing the bucket doesn't. Its takes add theirs;
-    /// a write-ahead log dropped clears them.
-    pub writer_copies: Vec<u64>,
-    /// cladefs: its cell's kind, if it is kept in a bucket (TASK-364, doc-20).
-    pub kind: Option<Kind>,
-    /// cladefs: the version of its cell it is at, if it is one: its cell's state at the
-    /// version, which nothing writes, as a cell at a version (doc-18, TASK-476).
-    pub version: Option<u64>,
-    /// cladefs: whether its cell is ephemeral (doc-25, TASK-698.2): kept on this host's disk alone,
-    /// never uploaded, its closed segments raw, recovered from its local checkpoint
-    /// ([`crate::ephemeral`]).
-    pub ephemeral: bool,
-}
-
-/// The keys a description may name: any other is refused, as a frozen format grows by a version,
-/// never by a key an older build would pass over (doc-28).
-const KEYS: [&str; 11] = [
-    "block_size",
-    "cell",
-    "capacity",
-    "bucket",
-    "token",
-    "forced",
-    "forced_after",
-    "writer_copies",
-    "kind",
-    "version",
-    "ephemeral",
-];
-
-/// The fields of a description's lines of `key value`, after its first: each of [`KEYS`], once.
-fn fields<'a>(lines: impl Iterator<Item = &'a str>) -> Result<HashMap<String, String>, Error> {
-    let mut fields = HashMap::new();
-    for line in lines {
-        let (key, value) = line.split_once(' ').ok_or_else(|| anyhow!("bad line {line:?}"))?;
-        ensure!(KEYS.contains(&key), "a key of no description: {key:?}");
-        ensure!(fields.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
-    }
-    Ok(fields)
-}
-
-fn number(fields: &HashMap<String, String>, key: &str) -> Result<u64, Error> {
-    let value = fields.get(key).ok_or_else(|| anyhow!("no {key}"))?;
-    value.parse().with_context(|| format!("bad {key}"))
-}
-
-impl CellFile {
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub(crate) fn parse(text: &str) -> Result<Self, Error> {
-        let mut lines = text.lines();
-        let _format = version_of(lines.next().unwrap_or_default())?;
-        let fields = fields(lines)?;
-        let token = fields.contains_key("token").then(|| number(&fields, "token")).transpose()?;
-        let forced =
-            fields.contains_key("forced").then(|| number(&fields, "forced")).transpose()?;
-        let forced_after = (fields.contains_key("forced_after"))
-            .then(|| number(&fields, "forced_after"))
-            .transpose()?;
-        let writer_copies = match fields.get("writer_copies") {
-            None => Vec::new(),
-            Some(epochs) => (epochs.split(' '))
-                .map(|epoch| epoch.parse().with_context(|| format!("bad writer_copies {epochs:?}")))
-                .collect::<Result<_, Error>>()?,
-        };
-        let version = (fields.get("version"))
-            .map(|id| base32_id::parse_padded(id).ok_or_else(|| anyhow!("bad version {id:?}")))
-            .transpose()?;
-        let kind = (fields.get("kind"))
-            .map(|kind| Kind::named(kind).ok_or_else(|| anyhow!("bad kind {kind:?}")))
-            .transpose()?;
-        let ephemeral = match fields.get("ephemeral").map(String::as_str) {
-            None => false,
-            Some("yes") => true,
-            Some(value) => return Err(anyhow!("bad ephemeral {value:?}")),
-        };
-        Ok(Self {
-            block_size: number(&fields, "block_size")?.try_into().context("bad block_size")?,
-            cell: (fields.get("cell").ok_or_else(|| anyhow!("no cell"))?)
-                .parse()
-                .map_err(|err: String| anyhow!("bad cell: {err}"))?,
-            bucket: fields.get("bucket").cloned(),
-            capacity: number(&fields, "capacity")?,
-            token,
-            forced,
-            forced_after,
-            writer_copies,
-            kind,
-            version,
-            ephemeral,
-        })
-    }
-
-    /// The description `bytes`, an unmade directory's, which a crash may have torn as its making
-    /// wrote it: why it is no whole one, if it isn't. Fails only if it is another build's, its
-    /// first line whole and naming a version this one doesn't read.
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub(crate) fn parse_unmade(bytes: &[u8]) -> Result<Result<Self, Error>, Format> {
-        let text = match std::str::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => return Ok(Err(err.into())),
-        };
-        if let Some((first, _)) = text.split_once('\n')
-            && formats::header_version(first, DESCRIPTION_HEADER).is_some()
-        {
-            version_of(first)?;
-        }
-        if !text.ends_with('\n') {
-            return Ok(Err(anyhow!("cut short after {} bytes", text.len())));
-        }
-        Ok(Self::parse(text))
-    }
-
-    /// The description, at the version a bucket at `storage`, one this build writes, has.
-    pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
-        let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
-        Ok(self.text_as(format))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn text(&self) -> String {
-        self.text_as(FORMAT.current)
-    }
-
-    fn text_as(&self, format: u32) -> String {
-        let Self {
-            block_size,
-            cell,
-            bucket,
-            capacity,
-            token,
-            forced,
-            forced_after,
-            writer_copies,
-            kind,
-            version,
-            ephemeral,
-        } = self;
-        let mut text =
-            format!("{DESCRIPTION_HEADER}{format}\nblock_size {block_size}\ncell {cell}\n");
-        text += &format!("capacity {capacity}\n");
-        if let Some(url) = bucket {
-            text += &format!("bucket {url}\n");
-        }
-        if let Some(token) = token {
-            text += &format!("token {token}\n");
-        }
-        if let Some(forced) = forced {
-            text += &format!("forced {forced}\n");
-        }
-        if let Some(after) = forced_after {
-            text += &format!("forced_after {after}\n");
-        }
-        if !writer_copies.is_empty() {
-            let epochs: Vec<_> = writer_copies.iter().map(u64::to_string).collect();
-            text += &format!("writer_copies {}\n", epochs.join(" "));
-        }
-        if let Some(kind) = kind {
-            text += &format!("kind {}\n", kind.name());
-        }
-        if let Some(id) = version {
-            text += &format!("version {}\n", Padded(*id));
-        }
-        if *ephemeral {
-            text += "ephemeral yes\n";
-        }
-        text
-    }
-}
-
-/// The description's file.
-pub const DESCRIPTION: &str = "store";
 /// The directory of segments, a directory for each cell's.
 pub(crate) const SEGMENTS: &str = "segments";
 /// The directory of extents stored on their own, a directory for each cell's.
@@ -713,23 +497,7 @@ pub(crate) fn decode_with<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
-
-    fn described() -> CellFile {
-        CellFile {
-            block_size: 4096,
-            cell: CellId { tenant: 0x2f, id: 7 },
-            bucket: Some("gs://cladefs-test/cells".to_owned()),
-            capacity: 1 << 30,
-            token: Some(0x51),
-            forced: Some(0x51),
-            forced_after: Some(12),
-            writer_copies: vec![3, 4],
-            kind: Some(Kind::Sqlite),
-            version: Some(0x99),
-            ephemeral: true,
-        }
-    }
+    use formats::gates::CURRENT_STORAGE;
 
     #[test]
     fn local_punch_tail_rejects_illegal_combinations_and_other_versions() {
@@ -763,52 +531,6 @@ mod tests {
                 "decode must refuse cell directory version {other}"
             );
         }
-    }
-
-    #[test]
-    fn cell_file_roundtrips_and_refuses_other_versions_and_unknown_keys() {
-        let full = described();
-        for refused in [OLDEST_WRITABLE_STORAGE - 1, CURRENT_STORAGE + 1] {
-            assert!(full.text_for_storage(refused).is_err(), "storage version {refused}");
-        }
-        let text = full.text();
-        assert!(text.starts_with(&format!("{DESCRIPTION_HEADER}{}\n", FORMAT.current)), "{text}");
-        assert_eq!(CellFile::parse(&text).unwrap(), full);
-
-        let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
-        assert_eq!(CellFile::parse(&disk.text()).unwrap(), disk);
-
-        for other in [FORMAT.oldest - 1, FORMAT.current + 1] {
-            let wrong = text.replacen(
-                &format!("directory {}", FORMAT.current),
-                &format!("directory {other}"),
-                1,
-            );
-            let refused = CellFile::parse(&wrong).unwrap_err().to_string();
-            assert!(refused.contains(&format!("{DESCRIPTION_HEADER}{other}")), "{refused}");
-        }
-
-        let unknown = format!("{text}unknown_key 1\n");
-        assert!(CellFile::parse(&unknown).is_err(), "unknown key must be refused");
-    }
-
-    /// An unmade directory's description cut short anywhere, or of garbage, is torn; whole, it is
-    /// what it says; and another build's, its first line whole, is refused by name.
-    #[test]
-    fn an_unmade_description_is_whole_torn_or_another_builds() {
-        let text = described().text();
-        assert_eq!(CellFile::parse_unmade(text.as_bytes()).unwrap().unwrap(), described());
-        let mut torn: Vec<Vec<u8>> =
-            (0..text.len()).map(|cut| text.as_bytes()[..cut].into()).collect();
-        torn.extend([vec![0; text.len()], vec![0xff; text.len()]]);
-        for torn in torn {
-            let parsed = CellFile::parse_unmade(&torn);
-            // One cut at a line's end may read as a whole one of fewer fields.
-            let whole = torn.ends_with(b"\n") && matches!(parsed, Ok(Ok(_)));
-            assert!(whole || matches!(parsed, Ok(Err(_))), "{torn:?}: {parsed:?}");
-        }
-        let other = format!("{DESCRIPTION_HEADER}{}\nof another build", FORMAT.current + 1);
-        assert!(CellFile::parse_unmade(other.as_bytes()).is_err());
     }
 
     #[test]

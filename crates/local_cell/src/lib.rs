@@ -13,8 +13,6 @@
 //! TASK-165.7): the cell makes nothing of them but the commit that names a version
 //! ([`LocalCell::commit_version`]). A cell directory holds:
 //!
-//! - `store`, its description: its format, block size, cell, and the bucket its cell is kept
-//!   in;
 //! - `segments/<cell>/<n>`: the cell's extents' data, in segments (doc-7, Segments): open extents'
 //!   pieces, as they were written, and sealed extents in one 4 KiB-aligned run each. A segment is
 //!   written raw while it is open, in `open-segments/<cell>/<n>`. It closes at a commit once no
@@ -45,8 +43,12 @@
 //!   start, the cell's commit its first segment goes on from (TASK-165.9: the `wal` module has
 //!   the write-ahead log).
 //!
+//! What the directory itself is, its block size, its cell, and the bucket the cell is kept in, no
+//! file says: its host keeps that in memory ([`Host::cell_dir`]), as the process that has a cell
+//! directory is always the one that made it.
+//!
 //! A cell is opened by one process at a time ([`Dir::take`]), and once in it. On a host,
-//! [`create_host_on`] makes the cell directory and [`LocalCell::recover`] takes it for opening.
+//! [`MakingDir`] makes the cell directory and [`recover_host_on`] takes it for opening.
 //! [`delete_host_on`] removes the directory once the cell is deleted from the bucket.
 //!
 //! **Commits.** A commit is a barrier: it seals the extents written before it, copying each whose
@@ -175,6 +177,11 @@ mod golden;
 mod held;
 pub use held::{HeldCounts, HeldParts};
 mod cell;
+mod cell_dirs;
+pub use cell_dirs::{
+    CellDir, Described, MakingDir, NoCell, PlacedLater, Stage, claim_host_read_only_on, clear_dir_on,
+    create_host_on, delete_host_on, host_local_checkpoint_on, place_open_cell, recover_host_on,
+};
 mod host;
 mod kept;
 mod layout;
@@ -217,14 +224,13 @@ pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
     NoSpace, NotQuiescent, Opening, Options, Parent, PartlyRelocated, Recovering, Relocated,
-    Relocating, SpentExtent, TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write,
-    WriteBehind, WriteCommitPhase, WriteCommitResult,
+    Relocating, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind,
+    WriteCommitPhase, WriteCommitResult,
     index::{CellIndex, handed_over},
 };
 pub use dir::{
-    Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,
-    MAX_LOCAL_CHECKPOINT_BYTES, MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES, MAX_START_BYTES, closed_on,
-    unclaimed_on,
+    Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_LOCAL_CHECKPOINT_BYTES,
+    MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES, MAX_START_BYTES, closed_on, unclaimed_on,
 };
 /// cladefs: where a cell is: its tenant's cell, and its ID there (TASK-364).
 pub use extent_frame::segment::CellId;
@@ -236,28 +242,8 @@ pub use framing::{
     buffers_bytes as framing_buffers_bytes, buffers_in_use_bytes as framing_buffers_in_use_bytes,
     evict_buffers_to as evict_framing_buffers_to,
 };
-#[cfg(not(madsim))]
-pub use host::create_host_with;
-pub use host::{
-    DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, PlacedLater,
-    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell,
-    UnmadeDescription, UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir,
-    create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
-    create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
-    delete_live_host_on, deleting_host, discard_created_unmade_dir_on, forget_removed_dir_on,
-    host_bucket, host_cell, host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode,
-    host_ephemeral, host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
-    left_unmade_with_ownership_on, live_meta_host, local_removed_despite_error, made_host_on,
-    mark_unmade_owned_head_on, place, place_host_local_on, place_host_local_with_hint_on,
-    place_host_on, place_open_cell, preserve_created_unmade_with_store_on, remove_cell_dir_on,
-    remove_dir_all_on, remove_empty_cell_dir_on, remove_left_dir_on,
-    remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
-    unmade_description_host, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
-};
-pub use layout::{
-    DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, LOCAL_CHECKPOINT, Place,
-    disposable_on_handover,
-};
+pub use host::{Host, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, UploadHostStats};
+pub use layout::{Description, FORMAT, LOCAL_CHECKPOINT, Place, disposable_on_handover};
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};
 pub use pool::set_idle_thread_hook;

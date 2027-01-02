@@ -635,9 +635,8 @@ impl LiveCell {
     pub async fn place(&self, token: u64) -> Result<(), Error> {
         let admitted = self.admit(Changing::Cell)?;
         let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
-        let place =
-            || local_cell::place_open_cell(self.host.local(), admitted.local(), token, false);
-        host_fs::blocking_async(place).await.map_err(Error::new)?;
+        local_cell::place_open_cell(self.host.local(), admitted.local(), token)
+            .map_err(Error::new)?;
         uploader.place(token).await.map_err(crate::bucket::failed)
     }
 
