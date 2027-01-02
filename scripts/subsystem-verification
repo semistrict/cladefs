@@ -347,7 +347,7 @@ hostile //crates/libmachine_firecracker:libmachine_firecracker_test libmachine_f
   backend.rs hvf.rs main.rs
 
 crate local_cell production
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_cell_that_lost_commits_is_not_moved
   by_dir.rs lost.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_move_waits_for_no_upload
   cell/index.rs upload/offering.rs

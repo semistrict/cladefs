@@ -14,7 +14,7 @@
 
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
-use cladefs::cladefsd::control::proto::{DropCellRequest, SyncCellRequest};
+use cladefs::cladefsd::control::proto::{DropCellRequest, MakePublicRequest, SyncCellRequest};
 use cladefs::{Commit, Errno, ExtentId};
 use std::collections::BTreeMap;
 
@@ -27,9 +27,6 @@ const SETTLED: Duration = Duration::from_secs(2);
 
 /// How soon a call is answered that waits for nothing.
 const PROMPT: Duration = Duration::from_secs(5);
-
-/// What the description of a cell being removed is renamed to in its directory.
-const TOMBSTONE: &str = "store.deleted";
 
 /// Two hosts, a cell on the first, and its VM manager.
 struct Scene {
@@ -153,26 +150,28 @@ impl Scene {
         memory
     }
 
-    /// The cell, on host 1, closes without the second of its VM's two commits, answered both, and
-    /// its directory stays: a drop has it close, its disk failing, and then fails itself, by a look
-    /// at the same disk ([`TOMBSTONE`], which nothing before it asks for).
+    /// The cell, on host 1, loses the last of its VM's commits, all answered: its disk refuses them
+    /// for good, read-only as its file system makes itself after an error, and works again once the
+    /// cell failed.
     async fn loses_commits(&self) -> Memory {
         let mut vm = self.vm(1).await;
         vm.write().await;
         madsim::time::sleep(SETTLED).await;
-        self.disk_fails();
+        let logs = self.directory.join("logs");
+        host_fs::faults::fail_disk(self.nodes[0].id(), &logs, libc::EROFS);
         vm.write().await;
-        let memory = vm.goes();
         madsim::time::sleep(SETTLED).await;
-        self.disk_fails_at(TOMBSTONE);
-        let request = DropCellRequest { tenant: 0, cell: self.child };
-        let dropping = async move { connect(1).await.drop_cell(request).await };
-        let dropped = promptly(self.manager.spawn(dropping)).await.unwrap().unwrap_err();
-        assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
-        self.disk_recovers_at(TOMBSTONE);
+        let memory = vm.goes();
         self.disk_recovers();
         madsim::time::sleep(SETTLED).await;
         memory
+    }
+
+    /// `DropCell` on host 1.
+    async fn drop_cell(&self) -> Result<(), tonic::Status> {
+        let request = DropCellRequest { tenant: 0, cell: self.child };
+        let call = async move { connect(1).await.drop_cell(request).await.map(drop) };
+        promptly(self.manager.spawn(call)).await.unwrap()
     }
 
     /// A VM on host `host` with the cell open, or why it couldn't open it.
@@ -421,14 +420,17 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     scene.arrives_with(moving, &memory).await;
 }
 
-/// What is left of a cell that closed without commits it had answered for is not the cell: its host
-/// refuses to move it, saying so, and keeps it. A VM opens it again as after a crash of its host, and
-/// then it moves.
+/// What is left of a cell that lost commits it had answered for is not the cell: its host refuses to
+/// work on it or to move it, saying so, and keeps it until it is dropped.
 #[madsim::test]
-async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
+async fn a_cell_that_lost_commits_is_not_moved() {
     let scene = Scene::new().await;
-    let memory = scene.loses_commits().await;
+    scene.loses_commits().await;
 
+    let request = MakePublicRequest { tenant: 0, cell: scene.child };
+    let publishing = async move { connect(1).await.make_public(request).await };
+    let published = promptly(scene.manager.spawn(publishing)).await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&published), Some(Errno::EIO), "{published:?}");
     // Neither its live copy nor the cell itself.
     let moving = scene.manager.spawn(allowed_to_move(1, 2, scene.child)).await.unwrap().unwrap();
     let copying = moving.clone();
@@ -439,11 +441,26 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
     assert!(scene.has_directory(1).await && !scene.has_directory(2).await);
 
+    scene.drop_cell().await.unwrap();
+    assert!(!scene.has_directory(1).await);
+}
+
+/// Nor is such a cell said to be in its bucket, once what is left of it is: not until a VM opens it,
+/// and so goes on from that, as after a crash of its host.
+#[madsim::test]
+async fn a_cell_that_lost_commits_is_not_synced_until_a_vm_goes_on_from_it() {
+    let scene = Scene::kept_in_the_bucket().await;
+    scene.bucket.hold_writes(Some(post_copy::holds_data));
+    let memory = scene.loses_commits().await;
+    let synced = scene.sync();
+    madsim::time::sleep(SETTLED).await;
+    scene.bucket.hold_writes(None);
+    let refused = promptly(synced).await.unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
     let vm = scene.vm(1).await;
     assert_eq!(vm.missing(&memory).await, [2]);
-    let mut left = vm.goes();
-    left.0.extend(memory.0.into_iter().filter(|&(sequence, _)| sequence == 1));
-    scene.arrives_with(moving, &left).await;
+    vm.goes();
+    promptly(scene.sync()).await.unwrap();
 }
 
 /// Nor is a host done whose cell closed so: its drain ends at once, nothing left to wait for, and

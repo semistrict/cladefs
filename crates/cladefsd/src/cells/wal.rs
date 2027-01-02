@@ -109,6 +109,7 @@ pub(crate) async fn pre_copy_hold(
             {
                 return Err(Errno::ESTALE);
             }
+            live.check_gone_on()?;
             live.make_local().await?;
             None
         }

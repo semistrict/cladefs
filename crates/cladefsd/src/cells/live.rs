@@ -109,7 +109,8 @@ pub(super) async fn view(
 }
 
 /// The cell at `path`, which `hold` holds, for the daemon's own work: brought into memory if it isn't
-/// there.
+/// there. Not one that lost commits, if no VM went on from what is left of it ([`check_whole`]):
+/// closed so before, or just now, having failed in memory, or brought back to upload the rest.
 pub(super) async fn work_on(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -120,6 +121,7 @@ pub(super) async fn work_on(
     }
     let bring = |opening: Opening, path: PathBuf| async move { opening.open_live(&path).await };
     let live = in_memory(daemon, hold, path, bring).await?;
+    live.check_gone_on()?;
     view(&here(daemon, keeping_for(daemon)?), &live, hold).await
 }
 
