@@ -45,7 +45,7 @@ pub const CUT_ROUNDS: u64 = 30;
 const CHECKPOINT_EVERY: u64 = 2;
 
 /// A host's: its cells' uploaders' runtime, and the bucket their cells are kept in, as it
-/// reaches it: since its last crash, a copy of what the bucket held then ([`Host::crash`]).
+/// reaches it: since a crash, a copy of what the bucket held then ([`Host::reach`]).
 struct Host {
     runtime: HostRuntime,
     bucket: RefCell<Arc<ObjectBucket>>,
@@ -75,18 +75,11 @@ impl Host {
         self.bucket.borrow().clone()
     }
 
-    /// The host crashes: what it had going reaches the bucket no more, as a dead host's work does
-    /// not, but its writes landed so far. Its cells and uploaders, which go on until dropped,
-    /// write to what it reached before; what opens on it from now on reaches a copy of that, as
-    /// it is at one instant ([`InMemory::fork`], under its lock). Copied key by key, the uploader
-    /// going on, a segment put after the listing and a state written before it was read left a
-    /// copy whose state named a segment it lacked (TASK-432).
-    fn crash(&self) {
-        let copy = self.memory.borrow().fork();
-        self.reach(copy);
-    }
-
-    /// What opens on it from now on reaches a bucket holding `objects`.
+    /// What opens on it from now on reaches a bucket holding `objects`, as it does once it crashed:
+    /// what it had going before reaches that no more, as a dead host's work does not. A copy of the
+    /// bucket is made at one instant ([`InMemory::fork`], under its lock): copied key by key, the
+    /// uploader going on, a segment put after the listing and a state written before it was read
+    /// left one whose state named a segment it lacked (TASK-432).
     fn reach(&self, objects: InMemory) {
         let copy = Arc::new(objects);
         *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), ""));
