@@ -2139,9 +2139,12 @@ mod linux_main {
         keep_open: bool,
         op: &str,
     ) -> std::result::Result<Arc<CellClient>, Value> {
-        // One just made waits in memory for its VM, which comes and goes here.
-        let came = opened(state, key, op).await?;
         let cached = state.take_open_cell(key).await;
+        // One just made waits in memory for its VM, which comes and goes here, if none did yet.
+        let came = match cached.is_none() && client.is_none() {
+            true => Some(opened(state, key, op).await?),
+            false => None,
+        };
         // Dropping the last reference to a client closes its connection, which may block.
         let _ = tokio::task::spawn_blocking(move || drop((cached, client, came))).await;
         left_memory(state, key, op).await?;
