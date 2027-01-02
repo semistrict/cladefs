@@ -751,11 +751,9 @@ impl ExecCtx {
                     assert!(!is_loss_error(said), "taking a cell, healed: {status}");
                     if status.code() == tonic::Code::FailedPrecondition
                         && let Some(peer) = self.dead_peer(idx).await
+                        && says_wal_held(&status, peer.incarnation)
                     {
-                        if says_wal_held(&status, peer.incarnation) {
-                            return Err(WalHeld);
-                        }
-                        self.observer().milestone("final_take_refused_beside_dead_backup");
+                        return Err(WalHeld);
                     }
                     format!("taking: {status}")
                 }

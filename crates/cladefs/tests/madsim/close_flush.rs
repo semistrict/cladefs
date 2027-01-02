@@ -424,7 +424,8 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
 /// work on it or to move it, saying so, and keeps it until it is dropped.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved() {
-    let scene = Scene::new().await;
+    let scene = Scene::kept_in_the_bucket().await;
+    scene.bucket.hold_writes(Some(post_copy::holds_data));
     scene.loses_commits().await;
 
     let request = MakePublicRequest { tenant: 0, cell: scene.child };

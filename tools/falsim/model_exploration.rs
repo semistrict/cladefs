@@ -6266,17 +6266,6 @@ impl VmExecutor {
                                 continue;
                             }
                         }
-                        // Refused for what passes, not for the hold of the dead backup that its head
-                        // names.
-                        Outcome::Refused(_)
-                            if self
-                                .last_refusal
-                                .as_ref()
-                                .is_some_and(|r| code_of(r) == "FailedPrecondition")
-                                && self.backup_is_dead(idx)? =>
-                        {
-                            self.report.milestone("final_take_refused_beside_dead_backup");
-                        }
                         _ => {}
                     }
                     std::thread::sleep(HEAL_AGAIN_AFTER);
@@ -6595,16 +6584,6 @@ impl VmExecutor {
             self.model.cells[idx].cell,
             self.last_refusal
         );
-    }
-
-    /// Whether the Peer WAL that cell `idx`'s head names is one that no running host keeps.
-    fn backup_is_dead(&mut self, idx: usize) -> Result<bool> {
-        if !self.model.cells[idx].is_wal() {
-            return Ok(false);
-        }
-        self.refresh_all_peer_wal_attachments()?;
-        let attached = self.wal_attach_cells.get(&self.model.cells[idx].cell);
-        Ok(attached.is_some_and(|(_, inc)| self.lost_wal_incarnations.contains(inc)))
     }
 
     /// The uploaded versions of cell `idx` that its owner lists, which what became of the cell must

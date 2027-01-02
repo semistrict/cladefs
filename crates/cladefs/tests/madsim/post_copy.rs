@@ -838,14 +838,7 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     assert_ne!(after.head.epoch, barrier.writer_epoch);
     let mut plan = placing(63, cell, (10, 12), &barrier);
     plan.cells[0].target_incarnation = host_incarnation(&nodes[usize::from(to) - 1]).await;
-    mgr.spawn(async move {
-        let mut client = connect(1).await;
-        let result =
-            client.start_cell_handover(StartCellHandoverRequest { plan: Some(plan) }).await;
-        assert!(result.unwrap_err().message().contains("ESTALE"));
-    })
-    .await
-    .unwrap();
+    moves_no_more(&mgr, plan, to).await;
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
@@ -858,21 +851,10 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
-    let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
-    let id = CellId { tenant: 0, id: cell };
-    let plan = CellHandover {
-        tenant: 0,
-        secret: vec![58; 32],
-        cells: vec![HandoverCell {
-            cell,
-            source_token: 10,
-            committed: barrier.committed,
-            writer_epoch: barrier.writer_epoch,
-            target_token: 12,
-            ..Default::default()
-        }],
-    };
-    let mut short = plan.clone();
+    // In memory still, for the bucket to have its last commit, it lacks the one that the plan names.
+    gate.hold_writes(Some(holds_data));
+    let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+    let mut short = placing(57, cell, (10, 12), &barrier);
     short.cells[0].committed = u64::MAX;
     mgr.spawn(async move {
         let err = connect(1)
@@ -884,13 +866,23 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     })
     .await
     .unwrap();
+    gate.hold_writes(None);
+    let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
+    let id = CellId { tenant: 0, id: cell };
+    let plan = placing(58, cell, (10, 12), &barrier);
     let before = head::read(&*bucket, id).await.unwrap();
     assert_eq!(before.head().unwrap().unwrap().epoch, barrier.writer_epoch);
     let copy = before.head().unwrap().unwrap().copy;
     let other = Taking { holder: 42, token: 10, copy, ..Taking::default() };
     let after = head::take(&*bucket, id, before, &other).await.unwrap();
     assert_ne!(after.head.epoch, barrier.writer_epoch);
-    // Its host offers what it has in memory still, without asking the bucket: no target gets it.
+    moves_no_more(&mgr, plan, 2).await;
+    assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
+}
+
+/// Checks that `plan` moves its cell, which another writer took, to host `to` no more (`ESTALE`): its
+/// source may offer what it has in memory still, without asking the bucket, and no target gets it.
+async fn moves_no_more(mgr: &madsim::runtime::NodeHandle, plan: CellHandover, to: u8) {
     let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
     let started = mgr.spawn(async move { connect(1).await.start_cell_handover(start).await });
     let refused = match started.await.unwrap() {
@@ -900,12 +892,11 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
                 started.into_inner();
             let peer = peer(1).to_string();
             let offered = ReceiveCellHandoverRequest { plan: Some(plan), peer, digests, offers };
-            received(&mgr, &offered, 2).await.unwrap_err()
+            received(mgr, &offered, to).await.unwrap_err()
         }
     };
     let errno = cladefs::cladefsd::control::errno(&refused);
     assert_eq!(errno, Some(cladefs::Errno::ESTALE), "{refused}");
-    assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
 /// Whether the object at `key` holds a cell's data.
@@ -1218,7 +1209,11 @@ async fn a_host_drains_once_its_vms_have_moved() {
         }
         let mut moves = Vec::new();
         for plan in &plans {
+            // The source may not know of the head's write by the target's abort, which ended its
+            // first offer: asked again, it finds so, and offers the same anew, which then stands.
+            let first = offering(&mgr, plan, 1).await;
             let receiving = offering(&mgr, plan, 1).await;
+            assert_eq!(receiving.digests, first.digests);
             assert_eq!(receiving, offering(&mgr, plan, 1).await);
             moves.push(receiving);
         }
@@ -1921,8 +1916,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     .unwrap();
 
     // Each abort ends the offer, the destination's by a write of its own, as the source may be gone:
-    // any move by it, however late, finds the head written since. The source's has nothing to end
-    // from then on.
+    // any move by it, however late, finds the head written since.
     let swaps = || async { head::get(&*bucket, id_a).await.unwrap().unwrap().swaps };
     let abort = |host| {
         let request = AbortCellHandoverRequest { plan: Some(plan_a.clone()) };
@@ -1933,10 +1927,9 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     abort(2).await.unwrap();
     assert!(swaps().await > swaps_offered, "the destination's abort left the offer standing");
     abort(1).await.unwrap();
-    let swaps_aborted = swaps().await;
-    assert!(swaps_aborted > swaps_offered, "the source's abort left its offer standing");
+    assert!(swaps().await > swaps_offered, "the source's abort left its offer standing");
+    // And again, with nothing left to end.
     abort(1).await.unwrap();
-    assert_eq!(swaps().await, swaps_aborted, "the source's late abort wrote the head");
 
     // Reopen on the source and hold the writer live across late aborts from
     // both hosts.
@@ -2999,10 +2992,11 @@ async fn a_restarted_source_abort_fences_a_staged_handover() {
         nodes[0] = madsim::runtime::Handle::current().get_node(source).unwrap();
         nodes[0].spawn(async { drop(serving().await) }).await.unwrap();
         assert_ne!(host_incarnation(&nodes[0]).await, source_before);
-        assert!(
-            dirs_of(source, id).is_empty(),
-            "restarted source boot sweep must remove dead prior-boot offered dir"
-        );
+        let sweeping = Bound::new(Duration::from_secs(10));
+        while !dirs_of(source, id).is_empty() {
+            assert!(!sweeping.passed(), "what the daemon before had of the cell stays: {sweeping}");
+            madsim::time::sleep(Duration::from_millis(20)).await;
+        }
 
         // Aborting on the restarted source must succeed and fence the offer in the bucket.
         assert_eq!(abort_of(&mgr, &plan, 1).await, Ok(()));

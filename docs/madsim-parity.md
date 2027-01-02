@@ -152,7 +152,7 @@ Steps are those that succeeded, were refused, failed and were skipped, over all 
 
 Together they complete 47 of the 48 operations and reach 56 of the 65 required milestones, from 18 and 11 in Phase 2.
 Of 2,841 steps, 2,505 succeeded, 30 were refused, 177 failed and 129 were skipped.
-These totals count two suites of a protocol rule that has no switch any more, `wal_follows`, and the corpus has changed since: all `Aimed` records but the last are others now, `Sought` family 6 has another aim, and two families are gone, of a daemon that uploaded what the one before it had left on its disk.
+These totals count two suites of a protocol rule that has no switch any more, `wal_follows`, and the corpus has changed since: all `Aimed` records but the last are others now, `Sought` family 6 has another aim, and three families are gone: two of a daemon that uploaded what the one before it had left on its disk, and one of an owner that refused a take for the sake of another under way.
 14 of the 15 `Aimed` records of that time meet all their aims in one run of the unchanged schedule.
 The other, record 14, reaches `wal_declared_lost` but not `settled_by_a_sync`, for a cause not traced yet.
 One of the 12 `Sought` families of that time has a witness, its first schedule: family 6.
@@ -163,9 +163,8 @@ This is not parity with MadSim, which finds each family's aims within 2,000 sche
 | 0 | `wal_dropped_by_a_dying_daemon` | Not run. Needs the head read beneath the bucket's faults after a forced take that got no answer, which the executor does not do. |
 | 1, 2 | `wal_dropped_by_a_refused_take` | Not run. Needs that same reading of the head after a refused forced take. |
 | 3, 4, 5 | `wal_kept_by_a_refused_drop` | Not run. Needs it too, to say that the refused take never landed. |
-| 7 | `final_take_refused_beside_dead_backup` | Run. The owner refuses the first healed take, but the opening that it was busy with has ended its recovery by then, and the head names no backup. |
-| 8 | `told_version_dropped_late` | Run. The head names the version told made alone: the making that got no answer had not landed. |
-| 9 | `final_leftover_swept_without_peers` | Not run. Needs hosts without peers, which no VM suite sets up. |
+| 7 | `told_version_dropped_late` | Run. The head names the version told made alone: the making that got no answer had not landed. |
+| 8 | `final_leftover_swept_without_peers` | Not run. Needs hosts without peers, which no VM suite sets up. |
 
 `stat_after_restart_needs_fix` is expected to fail until `wsi_PW4RiUM-er1HHoKP` is fixed: the first `StatCell` of a cell placed after its daemon restarted holds the cell while it waits 6.4 s for a take that only another holder ends, then answers `ESTALE`.
 The suites ask again.
@@ -188,8 +187,7 @@ These required milestones are not reached on VMs:
 | Milestone | Why |
 |---|---|
 | `wal_waited_for_room` | Production counts it in the `peer_wal.waited_for_room` probe, which the executor does not read from the daemon yet. |
-| `final_take_refused_beside_dead_backup` | The schedule of `Sought` family 7 runs, and lets go of the dead backup before the take is refused, above. |
-| `final_leftover_swept_without_peers` | Needs a cluster of hosts without peers (`Sought` family 11), which no VM suite sets up. |
+| `final_leftover_swept_without_peers` | Needs a cluster of hosts without peers (`Sought` family 8), which no VM suite sets up. |
 | `disk_taken_out` | Comes of `TakeDiskOut`, above. |
 | `closed_with_its_disk_out` | Comes of `TakeDiskOut`, above. |
 | `disk_call_failed` | Needs an I/O error on one call, which `DiskFault` does not inject on VMs, above. |

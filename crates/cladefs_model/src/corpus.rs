@@ -519,47 +519,6 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     out
 }
 
-/// A cell whose backup died with commits the bucket lacks, its owner still at a take that its caller
-/// gave up on: healed, the owner refuses the next for that take's sake, not for the Peer WAL's, and
-/// its head names the dead backup all the same (board 20041).
-fn busy_owner_of_dead_backup(seed: u64) -> Vec<u8> {
-    let write = |commit, burst_len, salt| Op::GuestWriteCommit {
-        cell_idx: 0,
-        commit,
-        size: WriteSize::Block4K,
-        burst_len,
-        salt,
-    };
-    let mut cfg = ClusterConfig::standard_3host();
-    cfg.alternating_zones = true;
-    let mut ops = vec![
-        Op::CreateCell {
-            host: 1,
-            tenant: 0,
-            kind: SimCellKind::Disk,
-            fsync: SimFsync::Wal,
-            ephemeral: false,
-            large_cap: false,
-            short_upload_interval: false,
-        },
-        // Open until its backup, host 2 of the other zone, is attached, which a guest of one write
-        // closes too soon for.
-        Op::GuestOpen { cell_idx: 0 },
-        write(SimCommit::Uploaded, 1, 121),
-        write(SimCommit::Ordered, 2, 122),
-        Op::BucketFault { level: BucketFaultLevel::BlackHole },
-        Op::CrashHost { host: 2, lose_disk: true, restart_now: true },
-        Op::GuestClose { cell_idx: 0 },
-        // An opening that waits for the bucket, and the take for the opening, longer than their
-        // callers do.
-        Op::GuestReadVerify { cell_idx: 0 },
-        Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
-    ];
-    // Out of reach for so long that they are at it still some seconds after it heals.
-    ops.extend([Op::AdvanceTime { millis: 4000 }; 5]);
-    tape::encode_schedule(&base_schedule(seed, cfg, ops))
-}
-
 /// A writer whose bucket takes nothing goes as far ahead of it as its peer has room for, many small
 /// commits or few large ones, then waits; lost there, its cell is another host's with every commit
 /// answered, and, not lost, it goes on once the bucket is back (board 19613).
@@ -784,10 +743,6 @@ pub fn sought() -> Vec<Sought> {
         Sought {
             schedule: handed_over_from_a_lost_disk,
             reaches: &["handover_committed", "settled_by_a_sync"],
-        },
-        Sought {
-            schedule: busy_owner_of_dead_backup,
-            reaches: &["final_take_refused_beside_dead_backup"],
         },
         Sought { schedule: late_version, reaches: &["told_version_dropped_late"] },
         Sought {

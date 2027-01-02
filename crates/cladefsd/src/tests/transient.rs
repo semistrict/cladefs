@@ -2189,7 +2189,7 @@ fn offered(
     daemon.block_on(async {
         let wait = crate::cells::CLOSE_WAIT;
         let hold = crate::cells::hold_as_it_is(daemon, path, wait).await.unwrap();
-        let live = crate::cells::to_offer(daemon, path, &hold).await.unwrap();
+        let live = crate::cells::to_offer(daemon, path, &hold, false).await.unwrap();
         let live = live.expect("a cell that its bucket lacks commits of is in memory");
         let offered = live.offer().await.unwrap().stand();
         let head = offered.head.clone().expect("a persistent cell has a head");
