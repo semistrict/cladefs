@@ -26,9 +26,10 @@ use object_store::memory::InMemory;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
@@ -56,6 +57,8 @@ struct Peer {
     lost_after: AtomicUsize,
     /// Which of the next to read the cell off it finds it holding nothing; zero, none.
     empty_for: AtomicUsize,
+    /// Who next asks whether it has the cell's replica says so, and waits to be let go on.
+    held_check: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// The most memory it and whoever read the cell off it last took meanwhile.
     peak: Arc<AtomicU64>,
 }
@@ -86,7 +89,15 @@ impl PeerWalClient for Peer {
         cell: CellId,
         peer: &WalPeer,
     ) -> BoxFuture<'static, Result<bool, PeerWalError>> {
-        self.client.check_peer(cell, peer)
+        let (client, peer) = (self.client.clone(), peer.clone());
+        let held = self.held_check.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((asked, go_on)) = held {
+                asked.send(()).unwrap();
+                go_on.await.unwrap();
+            }
+            client.check_peer(cell, &peer).await
+        })
     }
 
     fn fence_and_read(
@@ -182,6 +193,7 @@ impl Cluster {
             garbled: false.into(),
             lost_after: 0.into(),
             empty_for: 0.into(),
+            held_check: Mutex::default(),
             peak: Arc::default(),
         });
         Self { dir, gated, bucket, peer, disk, cell: crate::host_cell::new_alone() }
@@ -437,6 +449,30 @@ async fn a_writer_waits_for_the_bucket_and_leaves_its_peers_cells_their_headroom
     timeout(SOON, waiting).await.expect("the commit waits for good").unwrap();
     timeout(SOON, open.wait_uploaded()).await.unwrap().unwrap();
     cluster.a_taker_finds(last + 2).await;
+}
+
+/// A host reads off the cell's head which peer backs it, and asks that one only once the writer has
+/// had the bucket take it all and let go of the peer: it takes the cell, as nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taker_goes_on_if_the_writer_lets_go_of_its_peer_meanwhile() {
+    let cluster = Cluster::new().await;
+    let open = cluster.opened_by("first").await.unwrap();
+    write(&open, 1, &pattern(1, BLOCK)).await;
+    open.commit(Some(&[1])).await.unwrap();
+    cluster.gated.no_segments.store(true, Relaxed);
+    timeout(SOON, commit(&open, 2)).await.unwrap().unwrap();
+
+    let ((asked, is_asked), (go_on, told)) = (oneshot::channel(), oneshot::channel());
+    *cluster.peer.held_check.lock().unwrap() = Some((asked, told));
+    let letting_go = async {
+        is_asked.await.unwrap();
+        cluster.gated.no_segments.store(false, Relaxed);
+        open.wait_uploaded().await.unwrap();
+        open.detach_wal_if_caught_up().await.unwrap();
+        go_on.send(()).unwrap();
+    };
+    let both = async { tokio::join!(cluster.a_taker_finds(2), letting_go) };
+    timeout(SOON, both).await.unwrap();
 }
 
 /// A commit larger than a peer may hold is the bucket's alone.

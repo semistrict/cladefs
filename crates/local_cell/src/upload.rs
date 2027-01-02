@@ -2797,58 +2797,81 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // conditional write (`head::take`).
         let probed = probe.take().unwrap_or_else(|| futures::future::ok(()).boxed()).shared();
         let read_and_recover = async {
-            let read = match initial_head {
-                Some(read) => read,
-                None => head::read(&**bucket, cell).await?,
-            };
-            // A cell with no head is none: its maker makes it before its cell first opens.
-            let Some(found) = read.head()? else {
-                return Err(Failure::from(bucket_cell::Error::NoCell));
-            };
-            // cladefs: refuse deleted, forking, shredded, ephemeral, stale (`head.token > placement`),
-            // or wrong-kind cells immediately after the head read, before unwrapping keys or
-            // downloading checkpoints/segments from object storage (board 14867).
-            let wal_lost =
-                self.options.force_drop_wal || head::peer_lost(&**bucket, &found).await?;
-            head::check_takeable(cell, &found, placement, recovering.kind())?;
-            self.options.still.check(&found, self.options.copy)?;
-            let whole = self.whole_log(&found, &recovering);
-            // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
-            // Peer WAL enabled so a non-WAL host never fences a live writer before failing.
-            let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
-                || found.level == Some(bucket_cell::layout::Fsync::Wal);
-            if is_wal_cell && self.options.peer_wal.is_none() {
-                return Err(Failure::WalUnavailable);
-            }
-            // Rule `check_peer_before_take` (`spec_models::peer_wal`): if `<C>head.wal_peer` names
-            // an active backup peer and it has NOT been declared lost / force-dropped, verify that
-            // the backup peer is live with matching `incarnation` BEFORE `head::take` bumps
-            // `<C>head.epoch` so a spurious takeover while `B1` is crashed never fences a live
-            // writer `W`.
-            //
-            // Not one that has nothing this host's disk and the bucket lack (rule
-            // `skip_peer_only_if_whole`): the cell opens without it, lost or not.
-            if let Some(peer) = &found.wal_peer
-                && !wal_lost
-                && whole.is_none()
-            {
-                let Some(client) = &self.options.peer_wal else {
-                    return Err(Failure::WalUnavailable);
+            let mut seen = initial_head;
+            let (read, found, whole) = loop {
+                let read = match seen.take() {
+                    Some(read) => read,
+                    None => head::read(&**bucket, cell).await?,
                 };
-                if let Err(err) = crate::peer_wal::preflight_peer(client.as_ref(), cell, peer).await
-                {
-                    log::warn!(
-                        "cladefs: peer WAL preflight for cell {} on {} failed: {err}",
-                        cell,
-                        peer.addr
-                    );
-                    let refused = Failure::from(err.refusing_take(cell, peer));
-                    // Nothing is taken yet: asked again, it goes by the head there is then.
-                    let wal = peer.incarnation;
-                    let late = bucket_cell::Error::WalHeld { cell, wal };
-                    return Err(if_named_still(&**bucket, cell, &found, refused, late).await);
+                // A cell with no head is none: its maker makes it before its cell first opens.
+                let Some(found) = read.head()? else {
+                    return Err(Failure::from(bucket_cell::Error::NoCell));
+                };
+                // cladefs: refuse deleted, forking, shredded, ephemeral, stale (`head.token > placement`),
+                // or wrong-kind cells immediately after the head read, before unwrapping keys or
+                // downloading checkpoints/segments from object storage (board 14867).
+                let wal_lost =
+                    self.options.force_drop_wal || head::peer_lost(&**bucket, &found).await?;
+                head::check_takeable(cell, &found, placement, recovering.kind())?;
+                self.options.still.check(&found, self.options.copy)?;
+                let whole = self.whole_log(&found, &recovering);
+                // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
+                // Peer WAL enabled so a non-WAL host never fences a live writer before failing.
+                let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
+                    || found.level == Some(bucket_cell::layout::Fsync::Wal);
+                if is_wal_cell && self.options.peer_wal.is_none() {
+                    return Err(Failure::WalUnavailable);
                 }
-            }
+                // Rule `check_peer_before_take` (`spec_models::peer_wal`): if `<C>head.wal_peer` names
+                // an active backup peer and it has NOT been declared lost / force-dropped, verify that
+                // the backup peer is live with matching `incarnation` BEFORE `head::take` bumps
+                // `<C>head.epoch` so a spurious takeover while `B1` is crashed never fences a live
+                // writer `W`.
+                //
+                // Not one that has nothing this host's disk and the bucket lack (rule
+                // `skip_peer_only_if_whole`): the cell opens without it, lost or not.
+                if let Some(peer) = &found.wal_peer
+                    && !wal_lost
+                    && whole.is_none()
+                {
+                    let Some(client) = &self.options.peer_wal else {
+                        return Err(Failure::WalUnavailable);
+                    };
+                    if let Err(err) =
+                        crate::peer_wal::preflight_peer(client.as_ref(), cell, peer).await
+                    {
+                        log::warn!(
+                            "cladefs: peer WAL preflight for cell {} on {} failed: {err}",
+                            cell,
+                            peer.addr
+                        );
+                        let gone = matches!(err, crate::peer_wal::PeerWalError::NoReplica);
+                        let refused = Failure::from(err.refusing_take(cell, peer));
+                        if !gone {
+                            return Err(refused);
+                        }
+                        // Nothing is taken yet. If the head names that replica no more, whoever saw to
+                        // that saw to what it held first. Was it the cell's writer, done with the peer,
+                        // this goes on by the head there is now, as often as the writer changes it.
+                        let now = head::read(&**bucket, cell).await?;
+                        let Some(head) = now.head()? else {
+                            return Err(Failure::from(bucket_cell::Error::NoCell));
+                        };
+                        if head.epoch != found.epoch {
+                            // Another's by now: asked again, it goes by what that one makes of it.
+                            let wal = peer.incarnation;
+                            return Err(bucket_cell::Error::WalHeld { cell, wal }.into());
+                        }
+                        if head.wal_peer == found.wal_peer {
+                            return Err(refused);
+                        }
+                        bucket_cell::buggify::probe("peer_wal.taker_finds_peer_let_go");
+                        seen = Some(now);
+                        continue;
+                    }
+                }
+                break (read, found, whole);
+            };
             // cladefs: recovered before the taking under its keys, as the taking will hold them,
             // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
             // cell's, which its taking gives them, recovered once it is taken.
@@ -3169,8 +3192,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             (recovering, recovered_peer_commit) = match takeover.recover(recovering).await {
                 Ok(recovered) => recovered,
                 Err(failure) => {
-                    let (cell, late) = (writer.cell(), bucket_cell::Error::Fenced);
-                    return Err(if_named_still(&**bucket, cell, &head_now, failure, late).await);
+                    return Err(if_named_still(&**bucket, writer.cell(), &head_now, failure).await);
                 }
             };
         } else if self.options.force_drop_wal {
@@ -3686,20 +3708,19 @@ enum AckOutcome {
 
 /// `failure`, if it isn't that a backup peer no longer has the replica of `cell` that its head, `seen`,
 /// named ([`bucket_cell::Error::WalGone`]), or the head names that replica still. Else whoever had
-/// the head name it no more saw to what it held first, and nothing is lost: this taker was `late`.
+/// the head name it no more saw to what it held first, and nothing is lost: this taker was fenced.
 async fn if_named_still<B: bucket_cell::Bucket>(
     bucket: &B,
     cell: CellId,
     seen: &Head,
     failure: Failure,
-    late: bucket_cell::Error,
 ) -> Failure {
     if !matches!(failure, Failure::Bucket(bucket_cell::Error::WalGone { .. })) {
         return failure;
     }
     match head::get(bucket, cell).await {
         Ok(Some(head)) if (head.epoch, &head.wal_peer) == (seen.epoch, &seen.wal_peer) => failure,
-        Ok(_) => late.into(),
+        Ok(_) => bucket_cell::Error::Fenced.into(),
         Err(error) => error.into(),
     }
 }
