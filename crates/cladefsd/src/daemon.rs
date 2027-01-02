@@ -27,7 +27,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 /// Worker threads for the daemon's consolidated async runtime (`cladefsd`), replacing the separate
 /// `IO` (2), `control` (2), `peers` (2), and `memory governor` (1) runtimes.
@@ -190,8 +190,6 @@ pub struct Daemon {
     pub(super) default_tenant_memory: OnceLock<Arc<server::Memory>>,
     /// The resolved directories of its `[[disks]]`, if it has any.
     pub(super) roots: OnceLock<Result<Option<Arc<[PathBuf]>>, String>>,
-    /// Concurrency semaphore for background cell flushes (`server::FLUSHES`).
-    pub(super) flush_turns: Semaphore,
     /// Connected VM processes tracked for quarantine and watchdog.
     pub(super) vm_peers: Mutex<Vec<Arc<server::Peer>>>,
     /// Per-thread active quarantine waiters for [`server::Parking::counting`] (board 11703).
@@ -321,7 +319,6 @@ const _: () = {
             connected,
             default_tenant_memory,
             roots,
-            flush_turns,
             vm_peers,
             parking,
             watching_vm_peers,
@@ -394,7 +391,6 @@ const _: () = {
         assert_send_sync(connected);
         assert_send_sync(default_tenant_memory);
         assert_send_sync(roots);
-        assert_send_sync(flush_turns);
         assert_send_sync(vm_peers);
         assert_send_sync(parking);
         assert_send_sync(watching_vm_peers);
@@ -479,7 +475,6 @@ impl Daemon {
             connected: Mutex::new(0),
             default_tenant_memory: OnceLock::new(),
             roots: OnceLock::new(),
-            flush_turns: Semaphore::new(server::FLUSHES),
             vm_peers: Mutex::new(Vec::new()),
             parking: Mutex::new(Vec::new()),
             watching_vm_peers: Once::new(),
@@ -760,7 +755,7 @@ impl Daemon {
     /// Returns the daemon-owned host directory for `cell` in this daemon's [`super::disks::DiskPool`],
     /// if configured and known (for white-box tests inspecting encryption at rest or footprint).
     pub fn cell_path(&self, cell: cladefs_core::CellId) -> Option<PathBuf> {
-        let found = self.disk_pool.get()?.find_sync(cell);
+        let found = self.disk_pool.get()?.find_unasked(cell);
         found.unwrap_or_else(|errno| panic!("finding cell {cell}'s directory: {errno}"))
     }
 
@@ -1171,6 +1166,13 @@ impl Daemon {
     #[cfg(madsim)]
     pub fn staged(&self) -> Vec<(cladefs_core::CellId, PathBuf, Option<u64>)> {
         self.disk_pool().map_or_else(Vec::new, |pool| pool.staged())
+    }
+
+    /// Its cell directories, each with how far it is.
+    #[cfg(madsim)]
+    pub fn cell_dirs(&self) -> Vec<(PathBuf, local_cell::Stage)> {
+        let dirs = self.host.local().cell_dirs_in(std::path::Path::new("/"));
+        dirs.into_iter().map(|(path, dir)| (path, dir.stage)).collect()
     }
 
     /// Injects `bucket` as this daemon's bucket before any cell opens (tests and `madsim`).

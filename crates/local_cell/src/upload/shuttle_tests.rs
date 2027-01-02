@@ -32,7 +32,6 @@ const OPTIONS: crate::Options = crate::Options {
     segment_age: Duration::from_secs(3600),
     large_extent: 2 * BLOCK as u64,
     open_files: 2,
-    held_most: 2 * BLOCK as u64,
 };
 
 /// The schedules each test runs, randomly and by PCT; `SHUTTLE_SOAK` multiplies them.
@@ -234,11 +233,11 @@ impl Session {
     ) -> Self {
         let dir = MemDir::new();
         let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell };
-        LocalCell::make(&dir, description, None, None).unwrap();
+        LocalCell::make(&dir, description).unwrap();
         if create_in_bucket {
             shuttle::future::block_on(lifecycle::create(&**bucket, cell, holder)).unwrap();
         }
-        let recovering = LocalCell::recover_unmade(dir).unwrap();
+        let recovering = LocalCell::recover(dir, description).unwrap();
         // Its interval never runs out: the writer asks for what it commits.
         let never: Clock = Arc::new(|_| futures::future::pending().boxed());
         let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
@@ -258,7 +257,6 @@ impl Session {
             })
         };
         let open_cell = received(&mut start).unwrap();
-        open_cell.made().unwrap();
         let next = uploader.next_sequence();
         Self { uploader, running, open_cell, cell, holds: BTreeMap::new(), next }
     }
@@ -322,7 +320,7 @@ fn collected_while_committing() -> Result<(), String> {
     };
 
     parent.write(0, 1);
-    shuttle::future::block_on(parent.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(parent.open_cell.commit(None)).unwrap();
     // Asked for that commit with an extent of its own open, the uploader closes the open
     // segment between commits: its footer's next sequence number counts the extent, which the
     // next segment names, its object uploaded first (TASK-79.3).
@@ -337,7 +335,7 @@ fn collected_while_committing() -> Result<(), String> {
     parent.ask();
     parent.free(parent.extent(1));
     parent.write(4, 2);
-    shuttle::future::block_on(parent.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(parent.open_cell.commit(None)).unwrap();
     parent.ask();
     parent.free(parent.extent(3));
     shuttle::future::block_on(parent.open_cell.commit(None)).unwrap();
@@ -377,7 +375,7 @@ fn listed_while_committing() -> Result<(), String> {
     let mut parent = Session::open(&bucket, CELL, 1);
     parent.write(0, 1);
     parent.write(1, 3);
-    shuttle::future::block_on(parent.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(parent.open_cell.commit(None)).unwrap();
     parent.ask();
     let before = parent.open_cell.last_commit().unwrap();
     until(|| parent.uploader.last_uploaded() >= before);
@@ -392,7 +390,7 @@ fn listed_while_committing() -> Result<(), String> {
     bucket.gate.reached();
     parent.write(2, 1);
     parent.free(parent.extent(0));
-    shuttle::future::block_on(parent.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(parent.open_cell.commit(None)).unwrap();
     parent.ask();
     let committed = parent.open_cell.last_commit().unwrap();
     until(|| parent.uploader.last_uploaded() >= committed);
@@ -415,7 +413,7 @@ fn a_pass_keeps_what_a_writer_uploads_as_it_lists() {
 /// acknowledgement put off to be coalesced, as the session's clock never comes to it.
 fn commit_uploaded(session: &mut Session, at: u64, ask: fn(&Session)) {
     session.write(at, 1);
-    shuttle::future::block_on(session.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
     ask(session);
     let awaited = Awaited::Uploaded(session.open_cell.last_commit().unwrap());
     shuttle::future::block_on(session.uploader.wait(awaited)).unwrap();
@@ -430,7 +428,6 @@ fn waited_for_as_an_acknowledgement_is_put_off(ask: fn(&Session)) {
     shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
     session.open_cell.close_segment().unwrap();
     shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
-    shuttle::future::block_on(session.open_cell.flush()).unwrap();
     commit_uploaded(&mut session, 1, ask);
     session.end().unwrap();
 }
@@ -476,7 +473,7 @@ fn inline_cleanup_vs_close_or_drain(cut: bool) -> Result<(), String> {
     let mut session = Session::open_with(&bucket, CELL, 1, options, true, Some(host));
     session.write(0, 1);
     session.write(1, 2);
-    shuttle::future::block_on(session.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
     session.ask();
     // Free extent 0 and write extent 2 so the next checkpoint makes segment 0's dead objects
     // eligible for inline cleanup.
@@ -560,13 +557,13 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
     let host = crate::Host::new();
     let dir = MemDir::new();
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
-    LocalCell::make(&dir, description, None, None).unwrap();
+    LocalCell::make(&dir, description).unwrap();
     shuttle::future::block_on(lifecycle::create(&*bucket, CELL, 1)).unwrap();
 
     // First opening: write, free, checkpoint (triggering inline cleanup), then close cleanly
     // while `host` may hand off the taking if eligible.
     let open_dir = |dir: MemDir, holder: u64, host: Option<Arc<crate::Host>>| {
-        let recovering = LocalCell::recover_unmade(dir).unwrap();
+        let recovering = LocalCell::recover(dir, description).unwrap();
         let never: Clock = Arc::new(|_| futures::future::pending().boxed());
         let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
         let options = Options {
@@ -593,7 +590,6 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
             })
         };
         let open_cell = received(&mut start).unwrap();
-        open_cell.made().unwrap();
         let next = uploader.next_sequence();
         Session { uploader, running, open_cell, cell: CELL, holds: BTreeMap::new(), next }
     };
@@ -608,7 +604,7 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
     let mut handed = open_dir(dir, 1, Some(host));
     handed.write(0, 1);
     handed.write(1, 2);
-    shuttle::future::block_on(handed.open_cell.commit_ordered(None)).unwrap();
+    shuttle::future::block_on(handed.open_cell.commit(None)).unwrap();
     handed.ask();
     handed.free(handed.extent(0));
     handed.write(2, 1);

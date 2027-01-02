@@ -2,15 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: a VM's last commits, answered from memory and not yet local as it goes, on a host whose
-//! disk is in trouble just then (board 19668): once the disk works again, the cell has them all,
-//! wherever it was moved; and nothing takes an older state of it for the cell meanwhile, nor after,
-//! where they were lost. Found by a model of the hand-over (Specular's CR-D-42): the last flush was
-//! tried once, its error logged, and the cell moved without the commits, every call answered OK.
+//! cladefs: a VM's last commits, answered from memory as it goes, on a host whose disk is in trouble just
+//! then (board 19668): once the disk works again, the cell has them all, wherever it was moved; and
+//! nothing takes an older state of it for the cell meanwhile, nor after, where they were lost. Found by a
+//! model of the hand-over (Specular's CR-D-42): the cell's close was tried once, its error logged, and
+//! the cell moved without the commits, every call answered OK.
 //!
-//! Two hosts on a bucket without faults, without BUGGIFY, which has a segment close early and so
-//! makes its commits local: the disk of the first is the only trouble. Its VM and its VM manager do
-//! as real ones do, by its connection and by the control API.
+//! Two hosts on a bucket without faults, without BUGGIFY: the disk of the first is the only trouble. Its
+//! VM and its VM manager do as real ones do, by its connection and by the control API.
 
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
@@ -18,11 +17,11 @@ use cladefs::cladefsd::control::proto::{DropCellRequest, MakePublicRequest, Sync
 use cladefs::{Commit, Errno, ExtentId};
 use std::collections::BTreeMap;
 
-/// How often the daemon flushes a cell that has commits to make local (`server`'s `FLUSH_EVERY`).
-const FLUSH_EVERY: Duration = Duration::from_millis(50);
+/// Longer than a cell takes to have a commit of its block image's queue, or to refuse it, and shorter than
+/// it is refused before those after it are.
+const TAKEN_WITHIN: Duration = Duration::from_millis(100);
 
-/// Long enough for the daemon to have made every commit local that it can, and for a close that
-/// can't to say so.
+/// Long enough for a cell to close that can, and for one that can't to say so.
 const SETTLED: Duration = Duration::from_secs(2);
 
 /// How soon a call is answered that waits for nothing.
@@ -119,20 +118,31 @@ impl Scene {
         host_fs::faults::revive_disk(self.host().id(), &self.directory.join(name));
     }
 
-    /// The first host's disk fails every call on the logs of the cell, which its flushes write,
-    /// until [`Self::disk_recovers`]: what else it holds reads.
+    /// The disk of the cell's host refuses its closed segments, until [`Self::disk_recovers`], without
+    /// which it can't leave memory: what else it holds reads, and takes writes.
     fn disk_fails(&self) {
-        self.disk_fails_at("logs");
-    }
-
-    /// [`Self::disk_fails`], full.
-    fn disk_fills(&self) {
-        let logs = self.directory.join("logs");
-        host_fs::faults::fail_disk(self.nodes[0].id(), &logs, libc::ENOSPC);
+        self.disk_fails_at("segments");
     }
 
     fn disk_recovers(&self) {
-        self.disk_recovers_at("logs");
+        self.disk_recovers_at("segments");
+    }
+
+    /// The disk of the cell's host refuses its closed segments with `errno`, and the cell its commits, as
+    /// many wait for the disk as may: each made by `write`, the last of them refused.
+    async fn refuses_commits(&self, errno: i32, mut write: impl AsyncFnMut()) {
+        host_fs::faults::fail_disk(self.host().id(), &self.directory.join("segments"), errno);
+        let open = self.opening().await;
+        for _ in 0..16 {
+            open.local().close_segment().unwrap();
+            let before = open.committed().unwrap();
+            write().await;
+            madsim::time::sleep(TAKEN_WITHIN).await;
+            if open.committed().unwrap() == before {
+                return;
+            }
+        }
+        panic!("the cell takes commits without end that its disk refuses");
     }
 
     /// Has cells take at most `bytes` of the first host's disk (`[disk].cap`).
@@ -150,20 +160,25 @@ impl Scene {
         memory
     }
 
-    /// The cell, on host 1, loses the last of its VM's commits, all answered: its disk refuses them
-    /// for good, read-only as its file system makes itself after an error, and works again once the
-    /// cell failed.
+    /// The cell, on host 1, loses the last of its VM's commits, answered: its disk refuses them for
+    /// good, read-only as its file system makes itself after an error, and works again once the cell
+    /// failed. Its bucket has those before, if it is kept in one, and is out of reach from then on.
     async fn loses_commits(&self) -> Memory {
         let mut vm = self.vm(1).await;
         vm.write().await;
-        madsim::time::sleep(SETTLED).await;
-        let logs = self.directory.join("logs");
-        host_fs::faults::fail_disk(self.nodes[0].id(), &logs, libc::EROFS);
+        if self.opening().await.upload_status().unwrap().is_some() {
+            promptly(self.sync()).await.unwrap();
+            self.bucket.hold_writes(Some(post_copy::holds_data));
+        }
+        let segments = self.directory.join("segments");
+        host_fs::faults::fail_disk(self.nodes[0].id(), &segments, libc::EROFS);
         vm.write().await;
+        // An ephemeral cell, which has no uploader, closes its segment only once it is full.
+        self.opening().await.local().close_segment().unwrap();
         madsim::time::sleep(SETTLED).await;
         let memory = vm.goes();
-        self.disk_recovers();
         madsim::time::sleep(SETTLED).await;
+        self.disk_recovers();
         memory
     }
 
@@ -250,23 +265,11 @@ impl Vm {
         self.memory.0.insert(sequence, block);
     }
 
-    /// Writes its last blocks, the last two of them answered and not local yet, the disk being
-    /// well: an idle cell's next commit is flushed at once, and those after it no sooner than
-    /// [`FLUSH_EVERY`] later, within which they are made. Again, if they took longer.
-    async fn write_last(&mut self, open: &cladefs::OpenCell) {
-        loop {
-            madsim::time::sleep(SETTLED).await;
-            let first = madsim::time::Instant::now();
+    /// Writes its last blocks, which are in its host's memory alone as it goes.
+    async fn write_last(&mut self) {
+        madsim::time::sleep(SETTLED).await;
+        for _ in 0..3 {
             self.write().await;
-            while open.flush_pending() {
-                madsim::time::sleep(Duration::from_millis(1)).await;
-            }
-            self.write().await;
-            self.write().await;
-            if first.elapsed() < FLUSH_EVERY {
-                assert!(open.flush_pending(), "the last commits are local already");
-                return;
-            }
         }
     }
 
@@ -299,7 +302,7 @@ async fn promptly<T>(call: impl std::future::Future<Output = T>) -> T {
 async fn a_cold_move_after_a_blip_at_the_close_loses_nothing() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
-    vm.write_last(&*scene.opening().await).await;
+    vm.write_last().await;
     let memory = scene.goes_in_trouble(vm).await;
     let moving = scene.migrate().await;
     scene.arrives_with(moving, &memory).await;
@@ -313,34 +316,27 @@ async fn a_live_migration_through_a_blip_at_the_close_loses_nothing() {
     let mut vm = scene.vm(1).await;
     vm.write().await;
     let moving = scene.migrate().await;
-    vm.write_last(&*scene.opening().await).await;
+    vm.write_last().await;
     let memory = scene.goes_in_trouble(vm).await;
     scene.arrives_with(moving, &memory).await;
 }
 
-/// The same as the cell's framing of a segment fails too, more often than the disk is given for one:
-/// giving up on it, then or as the cell closes, would fail the cell for good, and its last flush with
-/// it, which the disk takes a moment later.
+/// The same as a segment's framing has failed already, more often than what waits for one is patient:
+/// giving up on it, then or as the cell closes, would fail the cell for good, which the disk takes a
+/// moment later.
 #[madsim::test]
 async fn a_framing_that_fails_at_the_close_loses_nothing() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
-    let open = scene.opening().await;
-    vm.write_last(&open).await;
+    vm.write_last().await;
     scene.disk_fails();
-    scene.disk_fails_at("segments");
-    let closing = {
-        let open = Arc::clone(&open);
-        scene.nodes[0].spawn(async move { open.local().close_now().await })
-    };
+    let open = scene.opening().await;
+    let closing = scene.nodes[0].spawn(async move { open.local().close_now().await });
     let refused = closing.await.unwrap().expect_err("the segment is framed already");
-    assert!(format!("{refused:#}").contains("framing it"), "{refused:#}");
-    assert!(open.flush_pending(), "the last commits are local already");
-    drop(open);
+    assert!(format!("{refused:#}").contains("closing the open segment"), "{refused:#}");
     let memory = vm.goes();
     // Past the framing's next try, 50 ms after its last.
     madsim::time::sleep(Duration::from_millis(100)).await;
-    scene.disk_recovers_at("segments");
     scene.disk_recovers();
     let moving = scene.migrate().await;
     scene.arrives_with(moving, &memory).await;
@@ -358,7 +354,7 @@ async fn a_call_left_with_the_cell_does_not_wait_for_its_disk() {
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
     let synced = scene.sync();
-    madsim::time::sleep(FLUSH_EVERY).await;
+    madsim::time::sleep(TAKEN_WITHIN).await;
     scene.disk_fails();
     vm.write().await;
     let memory = vm.goes();
@@ -397,27 +393,31 @@ async fn a_cell_waits_for_its_disk_to_move_and_has_all_meanwhile() {
     scene.arrives_with(moving, &memory).await;
 }
 
-/// A VM paused to be migrated is told that its last commits can't be made local, while it is there,
-/// its memory whole, to go on. Told they are, no trouble of the disk's after loses them.
+/// A VM paused to be migrated is told that its cell failed, while it is there, its memory whole: what it
+/// was answered for since its bucket last had all is lost. A disk in trouble alone is nothing to tell it
+/// of, as its cell has all in memory, to go once the disk works.
 #[madsim::test]
-async fn a_paused_vm_is_told_its_commits_are_not_local() {
+async fn a_paused_vm_is_told_that_its_cell_failed() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
     vm.write().await;
     let moving = scene.migrate().await;
-    madsim::time::sleep(SETTLED).await;
     scene.disk_fails();
     vm.write().await;
-    assert_eq!(promptly(vm.guest.quiesce()).await, Err(Errno::EIO));
-    // It goes on here, with all it had, and commits again once the disk does: until then a commit
-    // is refused, as one before it isn't local (`LocalCell::acquire_committing`).
-    assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
+    assert_eq!(promptly(vm.guest.quiesce()).await, Ok(()));
     scene.disk_recovers();
-    vm.write_last(&*scene.opening().await).await;
+    vm.write_last().await;
     assert_eq!(vm.guest.quiesce().await, Ok(()));
-    assert!(!scene.opening().await.flush_pending(), "quiesced, a commit is not local");
     let memory = scene.goes_in_trouble(vm).await;
     scene.arrives_with(moving, &memory).await;
+
+    let scene = Scene::new().await;
+    let mut vm = scene.vm(1).await;
+    vm.write().await;
+    let segments = scene.directory.join("segments");
+    host_fs::faults::fail_disk(scene.nodes[0].id(), &segments, libc::EROFS);
+    scene.opening().await.local().close_now().await.unwrap_err();
+    assert_eq!(promptly(vm.guest.quiesce()).await, Err(Errno::EIO));
 }
 
 /// A VM that goes between its changes and their commit leaves its cell as of its last commit to the
@@ -472,7 +472,6 @@ async fn a_cell_that_lost_commits_is_not_moved() {
         AllowCellPreCopyRequest, PreCopyCellHandoverRequest, StartCellHandoverRequest,
     };
     let scene = Scene::placed().await;
-    scene.bucket.hold_writes(Some(post_copy::holds_data));
     scene.loses_commits().await;
 
     let request = MakePublicRequest { tenant: 0, cell: scene.child };
@@ -510,7 +509,6 @@ async fn a_cell_that_lost_commits_is_not_moved() {
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_synced_until_a_vm_goes_on_from_it() {
     let scene = Scene::kept_in_the_bucket().await;
-    scene.bucket.hold_writes(Some(post_copy::holds_data));
     let memory = scene.loses_commits().await;
     let synced = scene.sync();
     madsim::time::sleep(SETTLED).await;
@@ -609,21 +607,19 @@ async fn a_block_image_drops_what_its_disk_refuses_as_its_vm_goes() {
     let mut vm = BlockVm::on(&scene, 1).await;
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    // The cell takes the first, whose flush the disk refuses, and none after it.
-    vm.write().await;
-    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    scene.refuses_commits(libc::EIO, async || vm.write().await).await;
     vm.write().await;
     vm.write().await;
     let mut memory = vm.goes();
+    let refused = memory.0.len() as u64 - 2;
     madsim::time::sleep(SETTLED).await;
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
     let vm = BlockVm::on(&scene, 1).await;
-    assert_eq!(vm.missing(&memory).await, [3, 4]);
+    assert_eq!(vm.missing(&memory).await, [refused, refused + 1, refused + 2]);
     vm.goes();
     madsim::time::sleep(SETTLED).await;
-    memory.0.retain(|&sequence, _| sequence < 3);
+    memory.0.retain(|&sequence, _| sequence < refused);
     let moving = scene.migrate().await;
     scene.image_arrives_with(moving, &memory).await;
 }
@@ -636,11 +632,10 @@ async fn a_block_image_goes_on_once_its_disk_does() {
     let mut vm = BlockVm::on(&scene, 1).await;
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    vm.write().await;
-    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    scene.refuses_commits(libc::EIO, async || vm.write().await).await;
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
+    let next = vm.memory.0.len() as u64 + 1;
     for sync in [false, true] {
         assert_eq!(promptly(vm.commit(sync)).await, Err(Errno::EIO));
     }
@@ -648,7 +643,7 @@ async fn a_block_image_goes_on_once_its_disk_does() {
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
-    assert!(vm.lacks(4 * 4096, &block_of(1, 4)).await, "a commit refused was made");
+    assert!(vm.lacks(next * 4096, &block_of(1, next)).await, "a commit refused was made");
     vm.commit(true).await.unwrap();
     vm.write().await;
     let memory = vm.goes();
@@ -666,10 +661,7 @@ async fn a_block_images_commit_in_parts_is_made_whole_or_not_at_all() {
     vm.write().await;
     for end_is_answered in [true, false] {
         madsim::time::sleep(SETTLED).await;
-        scene.disk_fails();
-        // The cell takes the first, whose flush the disk refuses, and none after it.
-        vm.write().await;
-        madsim::time::sleep(FLUSH_EVERY * 2).await;
+        scene.refuses_commits(libc::EIO, async || vm.write().await).await;
         if !end_is_answered {
             vm.write().await;
         }
@@ -732,10 +724,7 @@ async fn a_block_image_says_its_disk_is_full_though_uploads_are_to_make_room() {
     scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
-    scene.disk_fills();
-    // The cell takes the first, whose flush the disk refuses, and none after it.
-    vm.write().await;
-    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    scene.refuses_commits(libc::ENOSPC, async || vm.write().await).await;
     vm.write().await;
     madsim::time::sleep(SETTLED * 4).await;
     assert_eq!(promptly(vm.commit(true)).await, Err(Errno::ENOSPC));
@@ -800,13 +789,10 @@ async fn a_batch_keeps_its_room(scene: &Scene, full: usize, capped: bool) {
     write(1, 0, 4096).await;
     for at in 1..=full {
         write(4, at * LEN, LEN).await;
-        madsim::time::sleep(FLUSH_EVERY).await;
+        madsim::time::sleep(TAKEN_WITHIN).await;
     }
     madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    // The cell takes the first, whose flush the disk refuses, and none after it.
-    write(2, 0, 4096).await;
-    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    scene.refuses_commits(libc::EIO, async || drop(write(2, 0, 4096).await)).await;
     let last = write(3, 0, LEN).await;
     madsim::time::sleep(Duration::from_secs(60)).await;
     if capped {
@@ -824,77 +810,29 @@ async fn a_batch_keeps_its_room(scene: &Scene, full: usize, capped: bool) {
     promptly(vm.guest.commit_blocks(0, &last, ((1 + full) * LEN) as u64, true)).await.unwrap();
 }
 
-/// The disk refuses a cell's uploader for longer than what waits for an upload is patient, the
-/// commits' records or the framed segments they go in: that is told so, rather than hang on a disk
-/// that may be dead (board 5359), and the uploader goes on. Once the disk works, what the cell was
-/// answered for is uploaded, and its next commit too: before, the uploader ended, or the cell failed,
-/// and every commit after it, until the cell was opened again.
+/// The disk refuses a cell's uploader for longer than what waits for an upload is patient: that is told
+/// so, rather than hang on a disk that may be dead (board 5359), and the uploader goes on. Once the disk
+/// works, what the cell was answered for is uploaded, and its next commit too: before, the uploader
+/// ended, or the cell failed, and every commit after it, until the cell was opened again.
 #[madsim::test]
 async fn an_uploader_outlasts_its_disk_and_says_so_meanwhile() {
     let scene = Scene::kept_in_the_bucket().await;
     let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
-    for refused in ["logs", "segments"] {
-        vm.write_last(&open).await;
-        scene.disk_fails_at(refused);
-        let last = open.committed().unwrap();
-        assert_eq!(promptly(open.uploaded(last)).await, Err(Errno::EIO), "{refused}");
-        // And at once, now that it is known.
-        let asked = madsim::time::Instant::now();
-        assert_eq!(promptly(open.uploaded(last)).await, Err(Errno::EIO), "{refused}");
-        assert!(asked.elapsed() < FLUSH_EVERY, "{refused}: {:?}", asked.elapsed());
-        madsim::time::sleep(SETTLED).await;
-        scene.disk_recovers_at(refused);
-        madsim::time::sleep(SETTLED).await;
-        promptly(open.uploaded(last)).await.unwrap();
-        vm.write().await;
-        promptly(scene.sync()).await.unwrap();
-        assert_eq!(vm.missing(&vm.memory).await, [0; 0], "{refused}");
-    }
-}
-
-/// The disk refuses the record of what the bucket acknowledged alone: uploads go on without it, and
-/// nothing that waits for one is told of the disk.
-#[madsim::test]
-async fn a_cell_uploads_on_a_disk_that_records_no_acknowledgement() {
-    let scene = Scene::kept_in_the_bucket().await;
-    let mut vm = scene.vm(1).await;
-    scene.disk_fails_at("wal");
-    for _ in 0..3 {
-        vm.write().await;
-        promptly(scene.sync()).await.unwrap();
-        madsim::time::sleep(SETTLED).await;
-    }
-    scene.disk_recovers_at("wal");
     vm.write().await;
     promptly(scene.sync()).await.unwrap();
+    scene.disk_fails();
+    vm.write().await;
+    let last = open.committed().unwrap();
+    assert_eq!(promptly(open.uploaded(last)).await, Err(Errno::EIO));
+    // And at once, now that it is known.
+    let asked = madsim::time::Instant::now();
+    assert_eq!(promptly(open.uploaded(last)).await, Err(Errno::EIO));
+    assert!(asked.elapsed() < TAKEN_WITHIN, "{:?}", asked.elapsed());
     madsim::time::sleep(SETTLED).await;
-    let open = scene.opening().await;
-    let status = open.upload_status().unwrap().unwrap();
-    assert_eq!(status.released, open.committed().unwrap(), "{status:?}");
-    assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
-}
-
-/// The same for so long that the uploader holds as many acknowledgements unrecorded as it may: what
-/// waits for an upload is told of the disk from then on, and all goes on once that works.
-#[madsim::test]
-async fn acknowledgements_a_disk_does_not_record_are_bounded() {
-    let scene = Scene::kept_in_the_bucket().await;
-    let mut vm = scene.vm(1).await;
-    scene.disk_fails_at("wal");
-    let most = local_cell::upload::MAX_UNRECORDED_SEGMENTS;
-    let mut uploads = 0;
-    let refused = loop {
-        vm.write().await;
-        match promptly(scene.sync()).await {
-            Ok(_) => uploads += 1,
-            Err(refused) => break refused,
-        }
-        assert!(uploads < 2 * most, "acknowledgements held without bound");
-    };
-    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
-    assert!(uploads >= most, "told of the disk after {uploads} uploads");
-    scene.disk_recovers_at("wal");
+    scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
+    promptly(open.uploaded(last)).await.unwrap();
+    vm.write().await;
     promptly(scene.sync()).await.unwrap();
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
 }
@@ -908,22 +846,19 @@ async fn a_block_image_gives_up_once_its_cells_uploader_stopped_for_good() {
     let mut vm = BlockVm::on(&scene, 1).await;
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    // The cell takes the first, whose flush the disk refuses, and none after it.
-    vm.write().await;
-    madsim::time::sleep(FLUSH_EVERY * 2).await;
-    vm.write().await;
+    scene.refuses_commits(libc::EIO, async || vm.write().await).await;
+    let last = vm.memory.0.len() as u64;
     let panics = PanicsAt::on(&scene, "upload::turn");
     let synced = promptly(scene.sync()).await;
     synced.unwrap_err();
     drop(panics);
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
-    let read = promptly(vm.guest.read_blocks(3 * 4096, 4096)).await;
+    let read = promptly(vm.guest.read_blocks(last * 4096, 4096)).await;
     assert_eq!(read, Err(Errno::EIO), "the image without a commit it answered for");
     let memory = vm.goes();
     madsim::time::sleep(SETTLED).await;
-    assert_eq!(BlockVm::on(&scene, 1).await.missing(&memory).await, [3]);
+    assert_eq!(BlockVm::on(&scene, 1).await.missing(&memory).await, [last]);
 }
 
 /// The first host's tasks panic at a failpoint, until it is dropped: no other test's do.

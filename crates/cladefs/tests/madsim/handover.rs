@@ -5,7 +5,7 @@
 //! Hand-overs that must not go through: of a cell taken since the plan was made, and of bytes that
 //! aren't the source's as they arrive.
 
-use super::post_copy::{arm, made_cell, offering, paused_writer, placing, received};
+use super::post_copy::{arm, holds_data, made_cell, offering, paused_writer, placing, received};
 use super::*;
 use bucket_cell::{
     faults::Odds,
@@ -136,7 +136,8 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
 
 /// A piece of a cell damaged between the source's disk and the target's is found by the digest the
 /// source sends of what it read, whichever copy it is of, live or closing: the target moves
-/// nothing, the offer stands, and asked again, it has what the source holds.
+/// nothing, the offer stands, and asked again, it has what the source holds. The bucket takes none of
+/// it, so that all of it goes by the hand-over.
 #[madsim::test]
 async fn a_piece_damaged_on_its_way_never_moves() {
     let (bucket, gate) = world();
@@ -145,6 +146,7 @@ async fn a_piece_damaged_on_its_way_never_moves() {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
+    gate.hold_writes(Some(holds_data));
     let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let plan = placing(93, cell, (10, 12), &barrier);
     let mismatched = |err: tonic::Status| {

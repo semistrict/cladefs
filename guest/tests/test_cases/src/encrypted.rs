@@ -23,8 +23,8 @@
 
 use anyhow::Context as _;
 use bucket_cell::Bucket as _;
-use bucket_cell::layout::{self, CellId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bucket_cell::layout;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -66,8 +66,6 @@ pub struct Report {
     pub objects: usize,
     pub files: usize,
     pub bytes: u64,
-    /// The buckets its cells named that it can't read: in a daemon's memory (`memory:///`).
-    pub unread: BTreeSet<String>,
     /// What it found in the clear, a line each.
     pub clear: Vec<String>,
 }
@@ -75,18 +73,13 @@ pub struct Report {
 impl Report {
     /// What it looked at, on a line.
     pub fn summary(&self) -> String {
-        let Self { cell_dirs, cells, objects, files, bytes, unread, clear } = self;
-        let mut said = format!(
+        let Self { cell_dirs, cells, objects, files, bytes, clear } = self;
+        format!(
             "{cell_dirs} cell directories, {cells} cells, {objects} objects, {files} files \
              ({} MiB) read: {} in the clear",
             bytes >> 20,
             clear.len()
-        );
-        if !unread.is_empty() {
-            let unread: Vec<&str> = unread.iter().map(String::as_str).collect();
-            said += &format!("; not read, in a daemon's memory: {}", unread.join(" "));
-        }
-        said
+        )
     }
 
     /// Ok if nothing was found in the clear; the first things found otherwise.
@@ -106,40 +99,35 @@ impl Report {
     }
 }
 
-/// Checks a case's directory `dir`: every cell in it, every bucket in it, and the cells of other
-/// buckets its cells are of (the run's own, whose other cells are other cases'), and every file
-/// under it for known plaintext.
+/// Checks a case's directory `dir`: every cell directory in it, every bucket in it, and every file
+/// under it for known plaintext. What its cells left in the run's own bucket is checked with that, at
+/// the run's end: no cell directory says which bucket its cell is in.
 pub fn case(dir: &Path) -> anyhow::Result<Report> {
     run(&[], &[dir.to_owned()])
 }
 
-/// Checks the buckets `buckets` (URLs) whole, and every cell and file under `dirs`, and the
-/// buckets and cells they name, as [`case`] does: the run's own bucket and part cache.
+/// Checks the buckets `buckets` (URLs), and every cell directory, bucket and file under `dirs`, as
+/// [`case`] does: the run's own bucket and part cache.
 pub fn run(buckets: &[String], dirs: &[PathBuf]) -> anyhow::Result<Report> {
     let mut report = Report::default();
-    let mut scope = Scope::default();
-    for url in buckets {
-        scope.whole.insert(url.clone());
-    }
+    let mut buckets: BTreeSet<String> = buckets.iter().cloned().collect();
     let finder = Finder::new();
     for dir in dirs {
-        walk(dir, &finder, &mut report, &mut scope)?;
+        walk(dir, &finder, &mut report, &mut buckets)?;
     }
-    buckets_of(&scope, &finder, &mut report)?;
+    check_buckets(&buckets, &finder, &mut report)?;
     Ok(report)
 }
 
-/// What of which buckets a check reads: some whole, of others some cells.
-#[derive(Default)]
-struct Scope {
-    whole: BTreeSet<String>,
-    cells: BTreeMap<String, BTreeSet<CellId>>,
-}
-
-/// Walks `dir`: every regular file searched for known plaintext; each cell's directory checked
-/// (`local_cell::on_disk`), its cell in the bucket it names put in `scope`; each
-/// file bucket, a directory holding the local bucket's locks, put in `scope` whole.
-fn walk(dir: &Path, finder: &Finder, report: &mut Report, scope: &mut Scope) -> anyhow::Result<()> {
+/// Walks `dir`: every regular file searched for known plaintext; each cell directory, which has one
+/// for each kind of a cell's files, checked (`local_cell::on_disk`); each file bucket, a directory
+/// holding the local bucket's locks, put in `buckets`.
+fn walk(
+    dir: &Path,
+    finder: &Finder,
+    report: &mut Report,
+    buckets: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -148,79 +136,62 @@ fn walk(dir: &Path, finder: &Finder, report: &mut Report, scope: &mut Scope) -> 
             Err(err) => return Err(err).with_context(|| dir.display().to_string()),
         };
         let mut bucket = false;
+        let mut within = BTreeSet::new();
         for entry in entries {
             let entry = entry.with_context(|| dir.display().to_string())?;
             let path = entry.path();
             let kind = entry.file_type().with_context(|| path.display().to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
             if kind.is_dir() {
+                within.insert(name);
                 dirs.push(path);
             } else if kind.is_file() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
                 bucket |= name.starts_with(bucket_cell::local::LOCK);
-                if name == "store" {
-                    cell_dir(&dir, report, scope)?;
-                }
                 search_file(&path, finder, report)?;
             }
         }
+        if local_cell::KINDS.iter().all(|&kind| within.contains(kind)) {
+            cell_dir(&dir, report)?;
+        }
         if bucket {
-            scope.whole.insert(format!("file://{}/", dir.display()));
+            buckets.insert(format!("file://{}/", dir.display()));
         }
     }
     Ok(())
 }
 
-/// Checks the cell directory `dir`, if it holds a cell (its description, `store`, says so).
-fn cell_dir(dir: &Path, report: &mut Report, scope: &mut Scope) -> anyhow::Result<()> {
+/// Checks the cell directory `dir`.
+fn cell_dir(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
     let host = local_cell::HostDir::new(dir).with_context(|| dir.display().to_string())?;
-    let Some(on_disk) = local_cell::on_disk(&host).with_context(|| dir.display().to_string())?
-    else {
-        return Ok(());
-    };
+    let on_disk = local_cell::on_disk(&host).with_context(|| dir.display().to_string())?;
     report.cell_dirs += 1;
     for file in on_disk.clear {
         report.clear.push(format!("{}/{}: {}, in the clear", dir.display(), file.path, file.what));
     }
-    match on_disk.bucket {
-        Some(url) if url.starts_with("memory:") => _ = report.unread.insert(url),
-        Some(url) => _ = scope.cells.entry(url).or_default().insert(on_disk.cell),
-        None => {}
-    }
     Ok(())
 }
 
-/// Checks the buckets and cells `scope` names.
-fn buckets_of(scope: &Scope, finder: &Finder, report: &mut Report) -> anyhow::Result<()> {
+/// Checks the buckets at `urls`.
+fn check_buckets(
+    urls: &BTreeSet<String>,
+    finder: &Finder,
+    report: &mut Report,
+) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("a runtime for the buckets")?;
-    for url in &scope.whole {
-        runtime.block_on(bucket(url, "", finder, report))?;
-    }
-    for (url, cells) in &scope.cells {
-        if scope.whole.contains(url) {
-            continue;
-        }
-        for cell in cells {
-            runtime.block_on(bucket(url, &cell.prefix(), finder, report))?;
-        }
+    for url in urls {
+        runtime.block_on(bucket(url, finder, report))?;
     }
     Ok(())
 }
 
-/// Checks the objects of the bucket at `url` under `prefix`.
-async fn bucket(
-    url: &str,
-    prefix: &str,
-    finder: &Finder,
-    report: &mut Report,
-) -> anyhow::Result<()> {
+/// Checks the objects of the bucket at `url`.
+async fn bucket(url: &str, finder: &Finder, report: &mut Report) -> anyhow::Result<()> {
     let object_bucket =
         bucket_cell::object_bucket::ObjectBucket::from_url(url).map_err(anyhow::Error::msg)?;
-    let listed =
-        object_bucket.list(prefix).await.with_context(|| format!("listing {url}{prefix}"))?;
+    let listed = object_bucket.list("").await.with_context(|| format!("listing {url}"))?;
     let written: BTreeSet<_> = listed
         .iter()
         .filter_map(|meta| match layout::kind(&meta.key) {
@@ -368,6 +339,7 @@ fn word(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bucket_cell::layout::CellId;
 
     /// Runs of the canary are found at any offset, in any bytes, once long enough; other bytes,
     /// and runs too short, are not.

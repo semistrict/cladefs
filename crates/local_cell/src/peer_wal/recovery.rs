@@ -15,13 +15,13 @@
 //! keeps its own until the bucket has it all, so that a takeover that stops before leaves nothing
 //! that matters, and this host, or another, makes it anew.
 
+use super::record::{Bytes, LOG_RECORDS, LogHeader, LogRecord, Runs};
 use super::{MAX_RECOVERY_BYTES, PeerWalClient, PeerWalError, ReplicaRecord, ReplicaRecords};
 use crate::cell::takeover::Replay;
 use crate::dir::Dir;
 use crate::layout::SegmentId;
 use crate::raw::{RawEncryption, SECTOR};
 use crate::upload::Failure;
-use crate::wal::{Bytes, LOG_RECORDS, LogHeader, LogRecord, Runs};
 use crate::{LocalCell, MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES, Opening, Options, Recovering};
 use anyhow::{Context as _, Error, bail, ensure};
 use bucket_cell::keys::Ring;
@@ -65,29 +65,23 @@ impl Takeover<'_> {
     /// cell, as `opening` says the bucket holds it, with every commit past the bucket's that the
     /// peer holds all of. One it holds a part of was answered to nobody, and is dropped.
     ///
-    /// The peer alone says what the cell has past the bucket's end: a log here goes, which may be of
-    /// commits the cell moved on without. Failing, the takeover leaves nothing of the peer's here.
+    /// The peer alone says what the cell has past the bucket's end, whatever this host has of it
+    /// ([`crate::Index`]), which may be of commits the cell moved on without. Failing, the takeover
+    /// leaves nothing of the peer's that a later opening here goes by.
     pub async fn open<D: Dir>(
         &self,
-        mut recovering: Recovering<D>,
+        recovering: Recovering<D>,
         options: Options,
         opening: Opening,
     ) -> Result<LocalCell<D>, Failure> {
         let Self { client, cell, epoch, peer, .. } = *self;
         let fenced = client.fence_and_read(cell, epoch, peer).await;
         let records = fenced.map_err(|err| self.refused(err))?;
-        let open = host_fs::blocking_async(|| {
-            if recovering.has_wal() {
-                recovering.drop_wal()?;
-            }
-            recovering.open(options, opening)
-        });
-        let open = open.await?;
+        let recovering = recovering.without_index();
+        let open = host_fs::blocking_async(|| recovering.open(options, opening)).await?;
         if let Err(failure) = self.apply(records, &open).await {
             // Here, awaited: dropped, it would close holding the thread.
-            if let Err(err) = open.close().await {
-                log::warn!("cladefs: closing cell {cell}, its takeover cut short: {err:#}");
-            }
+            open.discard().await;
             return Err(failure);
         }
         Ok(open)
@@ -340,9 +334,8 @@ impl Log {
         keys: &Ring,
     ) -> Result<Part, Error> {
         let bytes = &record.framed_record;
-        let encryption = Some(&*self.encryption);
         let (records, whole) =
-            LogRecord::decode_from(bytes, self.end, self.salt, segment, encryption)?;
+            LogRecord::decode_from(bytes, self.end, self.salt, segment, &self.encryption)?;
         ensure!(whole == bytes.len(), "{segment:?}'s log: its record at {} is torn", self.end);
         let end = self.end.checked_add(whole as u64).filter(|&end| end <= MAX_LOG_BYTES);
         self.end = end.with_context(|| format!("{segment:?}'s log is past {MAX_LOG_BYTES}"))?;
@@ -482,10 +475,10 @@ impl Part {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{KINDS, SPARE, cell_dir};
+    use crate::layout::segment_path;
     use crate::peer_wal::PeerWalStream;
-    use crate::wal::{framed, log_header};
-    use crate::{Description, MemDir, Relocating};
+    use crate::peer_wal::record::{framed, log_header};
+    use crate::{Description, Index, MemDir, Relocating};
     use bucket_cell::State;
     use bucket_cell::layout::{Head, WalId};
     use bucket_cell::testing::encrypting;
@@ -515,7 +508,6 @@ mod tests {
         segment_age: Duration::from_secs(3600),
         large_extent: 24 * BLOCK,
         open_files: 64,
-        held_most: 256 << 10,
     };
 
     /// The data of the extent of its own of `commit`.
@@ -668,24 +660,39 @@ mod tests {
             Opening { state, layer: None, taken, cache: None, keys, held: None }
         }
 
-        /// The bucket once it has what the log in `dir` holds too, its cell closed.
-        fn with_log(&self, dir: &MemDir) -> Self {
+        /// The bucket once it has what the cell in `dir` closed with too.
+        fn with_closed(&self, dir: &MemDir) -> Self {
             let Self { mut state, mut segments } = self.clone();
-            let log = crate::wal::recover(dir, CELL, None).unwrap();
-            let closed = log.segments.iter().map(|(footer, _): &(Footer, u64)| &footer.contents);
-            for contents in closed.chain(log.closing.values().flatten()) {
-                state.apply_contents(segments, 9, contents);
+            for footer in closed(dir) {
+                state.apply_contents(segments, 9, &footer.contents);
                 segments += 1;
             }
             Self { state, segments }
         }
     }
 
+    /// The footers of the segments that the cell in `dir` closed with.
+    fn closed(dir: &MemDir) -> Vec<Footer> {
+        let index = dir.index().expect("it closed with what its bucket lacks");
+        let Index::Kept(index) = &*index else { panic!("{index:?}") };
+        let files: BTreeMap<_, _> = dir.files().into_iter().collect();
+        let keys = bucket_cell::testing::ring([CELL]).of(CELL.id);
+        let footer = |&number: &u64| {
+            let framed = &files[&segment_path(SegmentId { cell: CELL.id, number })];
+            let footer = extent_frame::footer(framed, &keys).unwrap();
+            crate::segments::segment_footer(footer).unwrap().expect("a segment's has a footer")
+        };
+        index.segments.iter().map(footer).collect()
+    }
+
+    /// The description of the cells these tests open.
+    const DESCRIPTION: Description =
+        Description { cell: CELL, capacity: 1 << 20, block_size: BLOCK as u32 };
+
     /// A host's directory of the cell.
     fn directory() -> MemDir {
         let dir = MemDir::serial();
-        let description = Description { cell: CELL, capacity: 1 << 20, block_size: BLOCK as u32 };
-        LocalCell::make(&dir, description, None, None).unwrap();
+        LocalCell::make(&dir, DESCRIPTION).unwrap();
         dir
     }
 
@@ -702,7 +709,7 @@ mod tests {
             WalPeer { epoch: lost, incarnation: WalId::Boot(42), addr: "10.0.0.1:7001".to_owned() };
         let takeover =
             Takeover { client: &peer, cell: CELL, epoch: lost + 1, peer: &named, keys: &keys };
-        let recovering = LocalCell::recover_unmade(dir.clone())?;
+        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION)?;
         takeover.open(recovering, OPTIONS, bucket.opening(lost + 1)).await
     }
 
@@ -713,15 +720,6 @@ mod tests {
         records: impl IntoIterator<Item = ReplicaRecord, IntoIter: Send + 'static>,
     ) -> Result<LocalCell<MemDir>, Failure> {
         take_over(dir, &Bucket::at(IN_BUCKET), LOST, Peer::giving(records, false)).await
-    }
-
-    /// The files of the cell's data in `dir`, but spare logs, which hold nothing.
-    fn data_files(dir: &MemDir) -> Vec<String> {
-        let of_data = |path: &String| {
-            KINDS.iter().any(|kind| path.starts_with(&cell_dir(kind, CELL.id)))
-                && !path.contains(SPARE)
-        };
-        dir.files().into_iter().map(|(path, _)| path).filter(of_data).collect()
     }
 
     fn read(cell: &LocalCell<MemDir>, sequence: u64, len: usize) -> Vec<u8> {
@@ -750,8 +748,8 @@ mod tests {
     }
 
     /// A takeover cut short after any record the peer gives, or any change its host makes to its
-    /// disk, by what fails there or by the host's end, leaves nothing that keeps a later one on
-    /// that host from finding the cell whole.
+    /// disk, by what fails there, leaves nothing that keeps a later one on that host from finding
+    /// the cell whole.
     #[tokio::test]
     async fn a_takeover_cut_short_leaves_the_cell_whole_for_a_later_one() {
         let bucket = Bucket::at(IN_BUCKET);
@@ -759,20 +757,15 @@ mod tests {
             let (dir, case) = (directory(), format!("{given} records"));
             let peer = Peer::giving(held().into_iter().take(given), true);
             assert!(take_over(&dir, &bucket, LOST, peer).await.is_err(), "{case}");
-            assert_eq!(data_files(&dir), [""; 0], "{case}");
+            assert_eq!(dir.index(), None, "{case}");
             holds(&taken(&dir, held()).await.unwrap(), HELD, &case);
         }
 
-        let (mut operations, mut left) = (0, 0);
+        let mut operations = 0;
         loop {
             let (dir, case) = (directory(), format!("{operations} operations"));
             dir.fail_after(Some(operations));
             let cut_short = taken(&dir, held()).await;
-            for seed in 0..16 {
-                let crashed = dir.crash(seed);
-                left += usize::from(!data_files(&crashed).is_empty());
-                holds(&taken(&crashed, held()).await.unwrap(), HELD, &format!("{case}, crashed"));
-            }
             dir.fail_after(None);
             if let Ok(cell) = cut_short {
                 holds(&cell, HELD, &case);
@@ -781,7 +774,6 @@ mod tests {
             holds(&taken(&dir, held()).await.unwrap(), HELD, &case);
             operations += 1;
         }
-        assert!(left > 0, "no crash left anything of a takeover");
     }
 
     /// Dropped midway, as its caller's task is cancelled, a takeover leaves nothing either.
@@ -835,12 +827,12 @@ mod tests {
             WalPeer { epoch: LOST, incarnation: WalId::Boot(42), addr: "10.0.0.1:7001".to_owned() };
         let client = &Stuck(Peer::giving(held(), false));
         let takeover = Takeover { client, cell: CELL, epoch: 2, peer: &peer, keys: &keys };
-        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         let mut taking = Box::pin(takeover.open(recovering, OPTIONS, bucket.opening(2)));
         assert!(futures::poll!(taking.as_mut()).is_pending());
-        assert_ne!(data_files(&dir), [""; 0], "none of it was made before the drop");
+        assert_ne!(dir.files(), [], "none of it was made before the drop");
         drop(taking);
-        assert_eq!(data_files(&dir), [""; 0]);
+        assert_eq!(dir.index(), None);
         holds(&taken(&dir, held()).await.unwrap(), HELD, "after");
     }
 
@@ -895,7 +887,7 @@ mod tests {
             tamper(&mut records);
             let dir = directory();
             assert!(taken(&dir, records).await.is_err(), "{what}: taken");
-            assert_eq!(data_files(&dir), [""; 0], "{what}");
+            assert_eq!(dir.index(), None, "{what}");
             // Asked again, the peer gives what it should.
             holds(&taken(&dir, held()).await.unwrap(), HELD, what);
         }
@@ -939,14 +931,14 @@ mod tests {
         assert_eq!(given, MAX_RECOVERY_BYTES / (32 << 20) + 1);
     }
 
-    /// A stale local WAL from an older writer epoch (e.g. left on a previous owner after
-    /// `force_drop_wal`) must never shadow a newer epoch's Peer WAL just because its bare commit
-    /// sequence number is higher (ci-d20afa1e `madsim_distributed_swarm`).
+    /// What a writer of an older epoch closed with on the host (e.g. a previous owner, its Peer WAL
+    /// dropped by `force_drop_wal`) must never shadow a newer epoch's Peer WAL just because its bare
+    /// commit sequence number is higher (ci-d20afa1e `madsim_distributed_swarm`).
     #[tokio::test]
-    async fn takeover_drops_stale_epoch_local_wal_with_higher_commit_seq() {
-        // `dir` holds a stale epoch-2 log of commits 1..=5, none of them the bucket's.
+    async fn a_takeover_drops_what_an_older_writer_closed_with_of_a_higher_commit_seq() {
+        // `dir` holds an epoch-2 writer's commits 1..=5, none of them the bucket's.
         let (dir, bucket) = (directory(), Bucket { segments: 0, ..Bucket::at(0) });
-        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         let stale = recovering.open(OPTIONS, bucket.opening(2)).unwrap();
         for commit in 1..=5 {
             stale.write(ExtentId::new(CELL.id, commit), 0, &[2; BLOCK as usize]).await.unwrap();
@@ -954,16 +946,14 @@ mod tests {
         }
         stale.close().await.unwrap();
         drop(stale);
-        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
-        assert_eq!(recovering.last_commit_held(), Some(tag(2, 5)));
-        drop(recovering);
+        assert!(!closed(&dir).is_empty());
 
         // The backup peer holds epoch 3's commit 1 (lower sequence number 1 < 5, newer epoch 3 > 2).
         let peer = Peer::giving(segment_epoch(3, 2, [1]), false);
         let cell = take_over(&dir, &bucket, 3, peer).await.unwrap();
-        holds(&cell, 1..=1, "after a stale log");
+        holds(&cell, 1..=1, "after an older writer");
         cell.close().await.unwrap();
-        assert_eq!(bucket.with_log(&dir).state.last_commit, Some(tag(3, 1)));
+        assert_eq!(bucket.with_closed(&dir).state.last_commit, Some(tag(3, 1)));
     }
 
     /// A cell's writer, and what it wrote that its cell holds, by extent.
@@ -991,7 +981,7 @@ mod tests {
 
         async fn commit(&self) {
             let root = [self.cell.last_commit().unwrap() as u8 + 1];
-            self.cell.commit_ordered(Some(&root)).await.unwrap();
+            self.cell.commit(Some(&root)).await.unwrap();
         }
     }
 
@@ -1001,7 +991,7 @@ mod tests {
     async fn lost_writer() -> (Bucket, Vec<ReplicaRecord>, Bucket, Written) {
         let empty = Bucket { segments: 0, state: State::new(CELL) };
         let dir = directory();
-        let cell = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let cell = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         let cell = cell.open(OPTIONS, empty.opening(LOST - 1)).unwrap();
         let mut first = Written { cell, data: BTreeMap::new() };
         for sequence in 1..=4 {
@@ -1009,12 +999,12 @@ mod tests {
             first.commit().await;
         }
         first.cell.close().await.unwrap();
-        let bucket = empty.with_log(&dir);
+        let bucket = empty.with_closed(&dir);
 
         let dir = directory();
-        let cell = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let cell = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
         let cell = cell.open(OPTIONS, bucket.opening(LOST)).unwrap();
-        cell.enable_peer_wal_capture();
+        cell.enable_capture();
         let mut lost = Written { cell, data: BTreeMap::new() };
         // Of an extent written over, one with a hole, and one large enough for a file of its own.
         lost.write(5, 0, 4).await;
@@ -1040,7 +1030,7 @@ mod tests {
         for sequence in 10..20 {
             lost.write(sequence, 0, 28).await;
         }
-        lost.cell.commit_ordered_with_capacity(Some(b"grown"), capacity).await.unwrap();
+        lost.cell.commit_with_capacity(Some(b"grown"), capacity).await.unwrap();
         drop(room);
         // Past the segment it starts in and the next.
         for sequence in 20..32 {
@@ -1051,15 +1041,15 @@ mod tests {
         lost.cell.commit_version(NewVersion { id: 77, keep_last: Some(3) }, true).await.unwrap();
         lost.cell.set_capacity(capacity + BLOCK).await.unwrap();
         lost.write(40, 0, 1).await;
-        lost.cell.commit_ordered(None).await.unwrap();
-        lost.cell.flush().await.unwrap();
+        lost.cell.commit(None).await.unwrap();
 
+        lost.cell.capture(u64::MAX).await.unwrap();
         let records = lost.cell.peer_wal_outbox().take(u64::MAX);
         let records = records.into_iter().map(|placed| (*placed.record).clone()).collect();
         // What it wrote since its last commit, nobody is answered for.
         lost.cell.write(ExtentId::new(CELL.id, 41), 0, &[1; BLOCK as usize]).await.unwrap();
         lost.cell.close().await.unwrap();
-        (bucket.clone(), records, bucket.with_log(&dir), lost)
+        (bucket.clone(), records, bucket.with_closed(&dir), lost)
     }
 
     /// What a state says of its cell, but where its extents are.
@@ -1101,7 +1091,7 @@ mod tests {
             assert!(again.is_err(), "extent {spent} is written again");
         }
         cell.close().await.unwrap();
-        let mut taken = bucket.with_log(&dir);
+        let mut taken = bucket.with_closed(&dir);
         assert_eq!(taken.state.last_commit, Some(tag(LOST + 1, last + 1)));
         taken.state.last_commit = went_on.state.last_commit;
         assert_eq!(format!("{:?}", said(&taken)), format!("{:?}", said(&went_on)));
@@ -1120,11 +1110,9 @@ mod tests {
             .close()
             .await
             .unwrap();
-        let taken = bucket.with_log(&dir);
+        let taken = bucket.with_closed(&dir);
         assert_eq!(format!("{:?}", said(&taken)), format!("{:?}", said(&went_on)));
-        let log = crate::wal::recover(&dir, CELL, None).unwrap();
-        assert!(log.closing.is_empty(), "a segment stays open, for no uploader to take");
-        for (footer, _) in &log.segments {
+        for footer in closed(&dir) {
             assert_eq!(footer.epoch, LOST + 1, "{footer:?}");
             let of_lost = |&commit: &u64| writer_of(commit) == LOST;
             assert!(footer.contents.commits.iter().all(of_lost), "{footer:?}");

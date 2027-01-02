@@ -52,38 +52,28 @@ pub struct Disks {
     pub part_cache: Vec<PathBuf>,
 }
 
-/// The directories on `disk` that hold a file named `marker`.
-fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> Vec<&'a Path> {
-    (disk.keys())
-        .filter(|path| path.file_name().is_some_and(|name| name == marker))
-        .filter_map(|path| path.parent())
-        .collect()
-}
-
-/// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
-/// nobody, but for copies that a hand-over may move a cell to yet, which its daemon is to keep: whole
-/// ones, offered since the last write of the cell's head, of the cells in `pending_heads`, whose
-/// sources lost their disks, by the writes of their heads. Returns whether there are such too, so
-/// that callers keep the host with them until after `verify_surviving_cell` takes the cell (review
-/// #2118 #8485).
-pub async fn left_over_except(
-    node: &madsim::runtime::NodeHandle,
+/// What makings, removals and hand-overs that failed left on the disks of `daemon`, the host's of
+/// `node`, for nobody, each directory with why, but for copies that a hand-over may move a cell to
+/// yet, which it is to keep: whole ones, offered since the last write of the cell's head, of the
+/// cells in `pending_heads`, whose sources lost their disks, by the writes of their heads. Returns
+/// whether there are such too, so that callers keep the host with them until after
+/// `verify_surviving_cell` takes the cell (review #2118 #8485).
+pub fn left_over_except(
+    node: madsim::task::NodeId,
+    daemon: &Daemon,
     pending_heads: &BTreeMap<CellId, u64>,
-) -> Result<(Vec<String>, bool), String> {
-    let staged = super::cluster::daemon_on(node.id()).map(|daemon| daemon.staged());
-    let (pending, brought): (Vec<_>, Vec<_>) =
-        staged.unwrap_or_default().into_iter().partition(|(cell, _, offered)| {
-            let head = pending_heads.get(cell);
-            head.zip(offered.as_ref()).is_some_and(|(head, offered)| head <= offered)
-        });
-    let brought = brought.into_iter().map(|(_, dir, _)| format!("{}, staged", dir.display()));
-    let half = super::cluster::cells_half_removed(node.id())
-        .into_iter()
-        .map(|cell| format!("cell {cell}: half removed"));
-    Ok((
-        unmade_for_nobody(node).await?.into_iter().chain(brought).chain(half).collect(),
-        !pending.is_empty(),
-    ))
+) -> (BTreeMap<PathBuf, &'static str>, bool) {
+    let mut left = super::cluster::dirs_of_no_cell(node, daemon);
+    let mut pending = false;
+    for (cell, dir, offered) in daemon.staged() {
+        let head = pending_heads.get(&cell);
+        if head.zip(offered.as_ref()).is_some_and(|(head, offered)| head <= offered) {
+            pending = true;
+        } else {
+            left.insert(dir, "staged");
+        }
+    }
+    (left, pending)
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
@@ -225,7 +215,7 @@ impl Shadow {
         found.extend(compare_caches(held, &reopened));
         found.extend(compare_keks(shadow, daemon, held, unpolled_shred_ok).await);
         found.extend(thrown_away(held, &reopened, before, &after_boot, &after, disks));
-        found.extend(kept_for_nobody(shadow).await?);
+        found.extend(kept_for_nobody(shadow.id(), daemon).await);
         drop(opened);
         Ok(found)
     }
@@ -256,38 +246,17 @@ pub async fn taken_from_the_bucket(
     taken.map(drop).map_err(refused)
 }
 
-/// The cell directories on the disks of `node`'s host that a crash or a failure cut the making of
-/// short, and no caller will ask for: those whose description doesn't name their cell, and the
-/// ephemeral, whose IDs their calls minted.
-async fn unmade_for_nobody(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
-    let disk = host_fs::walk_disk(node.id());
-    let unmade: Vec<PathBuf> =
-        marked(&disk, local_cell::UNMADE).into_iter().map(Path::to_owned).collect();
-    let reading = node.spawn(host_fs::blocking_async(move || {
-        unmade
-            .into_iter()
-            .filter_map(|dir| {
-                match local_cell::unmade_description_host(&Path::new("/").join(&dir)) {
-                    Ok(local_cell::UnmadeDescription::Whole(cell)) if !cell.ephemeral => None,
-                    described => Some(format!("/{}, unmade, {described:?}", dir.display())),
-                }
-            })
-            .collect::<Vec<_>>()
-    }));
-    reading.await.map_err(|err| format!("reading unmade cells: {err}"))
-}
-
-/// Those of [`unmade_for_nobody`] and half-removed directories that `shadow`'s boot doesn't clear
-/// in good time (boards 19787, 19989).
-async fn kept_for_nobody(shadow: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
+/// The directories of no whole cell that `daemon`, a shadow's on `node`, doesn't clear in good time
+/// (boards 19787, 19989).
+async fn kept_for_nobody(node: madsim::task::NodeId, daemon: &Daemon) -> Vec<String> {
     let looking = madsim::time::Instant::now();
     loop {
-        let kept = unmade_for_nobody(shadow).await?;
-        let removed = super::cluster::cells_half_removed(shadow.id());
-        if (kept.is_empty() && removed.is_empty()) || looking.elapsed() > SHADOW_WITHIN {
-            let said = |dir| format!("{dir}: for nobody, and kept by a fresh daemon");
-            let half = |cell| format!("cell {cell}: half removed, and kept so by a fresh daemon");
-            return Ok(kept.into_iter().map(said).chain(removed.into_iter().map(half)).collect());
+        let kept = super::cluster::dirs_of_no_cell(node, daemon);
+        if kept.is_empty() || looking.elapsed() > SHADOW_WITHIN {
+            let said = |(dir, why): (PathBuf, &str)| {
+                format!("{}: {why}, and kept so by a fresh daemon", dir.display())
+            };
+            return kept.into_iter().map(said).collect();
         }
         madsim::time::sleep(Duration::from_secs(1)).await;
     }

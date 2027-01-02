@@ -217,26 +217,6 @@ impl Measured {
     }
 }
 
-/// cladefs: fails unless the daemon named `name` the test spawned made half its cells' commits
-/// durable within cladefsd's turn, 50 ms, at least, as its stats file says: doc-12's median
-/// (`local_lag_within_50ms`, TASK-221).
-pub fn check_durable_median(test_setup: &TestSetup, name: &str) -> anyhow::Result<()> {
-    let path = test_setup.tmp_dir.join(format!("{name}-stats.txt"));
-    let kept = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let daemon = kept.lines().find_map(|line| line.strip_prefix("daemon: "));
-    let daemon = daemon.context("no daemon line")?;
-    let field = |name: &str| -> anyhow::Result<u64> {
-        let value = daemon.split(' ').find_map(|field| field.strip_prefix(name)?.strip_prefix('='));
-        Ok(value.with_context(|| format!("no {name}"))?.parse()?)
-    };
-    let (count, within) = (field("local_lag_count")?, field("local_lag_within_50ms")?);
-    anyhow::ensure!(
-        2 * within >= count,
-        "{within} of {count} commits durable within 50 ms: doc-12's median is 50 ms"
-    );
-    Ok(())
-}
-
 /// cladefs: the most bytes a DAX window has, the extent daemon's (`cladefsd::wire::MAX_WINDOW`):
 /// what it keeps for a window grows with the pages it maps, which it bounds so (TASK-150.3).
 pub const MAX_DAX_WINDOW: u64 = 64 << 30;

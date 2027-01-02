@@ -355,7 +355,7 @@ impl Connection {
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
-                        // directly in its directory under `defer_durability_on` (board 7420).
+                        // directly in its directory.
                         // `0/0` on the default tenant's socket: of the version's tenant.
                         let child_tenant = match req_cell.tenant {
                             0 => tenant,
@@ -426,14 +426,8 @@ impl Connection {
                 return Err(err);
             }
         };
-        let flushed = open_cell.clone();
-        let flushing_daemon = Arc::clone(self.daemon());
-        self.start_behind(move |stopped| flush_behind(flushing_daemon, flushed, stopped));
         let cell = open_cell.cell();
         let ephemeral = open_cell.is_ephemeral();
-        if !read_only {
-            open_cell.answers_for_commits();
-        }
         self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);
         // Recorded once per connection when OPEN succeeds; `Opening` ensures OPEN succeeds at most once.
@@ -468,8 +462,7 @@ impl Connection {
         // restore forked, holds the version's state, or is refused, as it is (TASK-194).
         let mut there = None;
         if let codec::Opening::ForkOf { tenant, cell, version, capacity } = *how
-            && cells::exists(path).await?
-            && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?
+            && cells::is_cell(daemon, path)
         {
             let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
             let open_cell = open_cell_at(daemon, path, hold, None, arena).await?;
@@ -491,20 +484,11 @@ impl Connection {
         }
         let open_cell = match (there, how) {
             (Some(open_cell), _) => open_cell,
-            // cladefs: or where a cell's making was left unmade, its host crashing, which is no
-            // cell: retire any published bucket child and remove it first (TASK-79.84, review 425
-            // #2631).
             (None, &codec::Opening::ForkOf { .. }) if read_only => {
                 return Err(Errno::EROFS);
             }
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
-                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
-                // cladefs: a restore's fork, made and opened syncing nothing: durable by its first
-                // flush or its close, before any commit of its VM is (board 7420, the user's
-                // call). A host crash before leaves it unmade, as if the restore never was.
-                // cladefs: a crash of the daemon's too, its VM processes going with it.
-                let deferring = local_cell::defer_durability_on(daemon.host.local(), path);
                 cells::fork_version(
                     daemon,
                     forked,
@@ -516,8 +500,9 @@ impl Connection {
                 // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
                 // question 631), including initialized `Kind::Disk` `BlockDevice` resize when
                 // explicitly growing past the source cell's capacity (review 417 #2589, review 421
-                // #2618). If resizing fails, release the cell and perform ownership-aware bucket +
-                // local deletion (review 417 #2590, review 421 #2620).
+                // #2618). If resizing fails, there is no cell from then on: its directory goes, and
+                // its head in the bucket unless another writer has it (review 417 #2590, review 421
+                // #2620).
                 if capacity > 0
                     && let Err(err) = sized(&open_cell, capacity).await
                 {
@@ -525,20 +510,13 @@ impl Connection {
                         .holder()
                         .map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
                         .unwrap_or(bucket_cell::lifecycle::UnmadeHead::Untaken);
-                    // Abandon deferral BEFORE the cell closes so neither `LocalCell::close` nor
-                    // `Drop for Deferring` settles/unlinks `UNMADE` (carrying
-                    // `owned-holder:<holder>`); cleanup retires via holder-bound
-                    // `delete_unmade_child` without writing `store.deleted` (review 446 #2817).
-                    deferring.abandon();
+                    // Before the cell closes, so that it goes though this call is cut short.
+                    daemon.host.local().begin_removal(path, Some(expected_head));
                     open_cell.give_up();
                     cladefs_core::open_cell::release(open_cell).await;
-                    if let Err(errno) = cells::close_held(daemon, hold).await {
-                        log::warn!("cladefsd: closing {}, not sized: {errno}", path.display());
-                    }
-                    cells::delete_held_bucket_cell(daemon, path, expected_head).await;
+                    cells::remove_held(daemon, path, hold, Some(expected_head)).await;
                     return Err(err);
                 }
-                deferring.opened();
                 open_cell
             }
             (None, codec::Opening::Create(capacity, kind)) => {
@@ -564,7 +542,6 @@ impl Connection {
                 return Err(Errno::EROFS);
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
-                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let new = cells::New {
                     capacity: *capacity,
                     kind: *kind,

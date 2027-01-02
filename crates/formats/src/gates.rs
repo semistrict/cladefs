@@ -32,7 +32,7 @@ pub const CONVERTED_STORAGE: u32 = 13;
 
 /// The newest storage version this build reads and writes.
 ///
-/// 14: `bucket layout` 46, `cell directory` 22, `block device` 3, `snapshot extent state` 3,
+/// 14: `bucket layout` 46, `block device` 3, `snapshot extent state` 3,
 /// `extent frame` 3: the first, whose every earlier version was dropped. A cell's record names the
 /// one local directory that is the cell, and a hand-over is one write of it.
 ///

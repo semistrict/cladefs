@@ -86,19 +86,19 @@ impl VersionInfo {
 
 impl LiveCell {
     /// cladefs: makes a version of the cell (doc-18, doc-20): a name for its state as of its
-    /// last commit, once nothing is open. One local commit closing its segment, Wal or Local when
-    /// this returns, as the cell's level says ([`LiveCell::make_wal_or_local`]): the cell's head
+    /// last commit, once nothing is open. One commit closing its segment, at the cell's level when
+    /// this returns ([`LiveCell::reach_level`]): the cell's head
     /// names it once its segment is uploaded, behind. Of the versions, the newest `keep_last` are
     /// kept then, if given, the rest dropped. Returns its ID. `ENOTSUP` without an uploader, which
     /// names versions. Failing once committed, no peer nor the bucket taking a Wal one, the
     /// version may be made all the same, as a commit that fails so may be.
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
         let (id, _) = self.make_version_at(keep_last).await?;
-        self.make_wal_or_local().await?;
+        self.reach_level().await?;
         Ok(id)
     }
 
-    /// Cuts a version, Local, as [`Self::make_version`] does and returns `(version_id, commit_epoch)`,
+    /// Cuts a version, Ordered, as [`Self::make_version`] does and returns `(version_id, commit_epoch)`,
     /// where `commit_epoch` is the exact local commit number to wait on via
     /// [`Self::uploaded_detailed`] for the bucket to acknowledge and epoch-fence the cut.
     pub async fn make_version_at(&self, keep_last: Option<u32>) -> Result<(u64, u64), Error> {
@@ -280,11 +280,11 @@ impl LiveCell {
     /// opens a version for forks of it ([`OpenCell::create_at_version`]), once the version is
     /// uploaded: for tests of forks of versions.
     #[cfg(test)]
-    pub fn open_version_at(&self, path: impl AsRef<Path>, id: u64) -> Result<(), Error> {
+    pub async fn open_version_at(&self, path: impl AsRef<Path>, id: u64) -> Result<(), Error> {
         let path = path.as_ref();
         let kind = self.local.kind().ok_or(Errno::EINVAL)?;
         let url = self.local.bucket().ok_or(Errno::EINVAL)?;
-        OpenCell::create_at_version(path, (url, kind), self.local.description(), id)
+        OpenCell::create_at_version(path, (url, kind), self.local.description(), id).await
     }
 
     /// cladefs: makes a version, uploaded, and opens it at `path` as [`LiveCell::open_version_at`]
@@ -293,17 +293,16 @@ impl LiveCell {
     pub async fn uploaded_version_at(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
         let id = self.make_version(None).await?;
         self.make_uploaded().await?;
-        host_fs::may_block(|| self.open_version_at(path, id))?;
+        self.open_version_at(path, id).await?;
         Ok(id)
     }
 }
 
 impl OpenCell {
     /// cladefs: makes a cell directory at `path` on `host`, of the version `id` of `description`,
-    /// running `extra` before removing the `unmade` marker so a failure in `extra` (such as copying
-    /// attached bases or public markers, board 5388) discards the directory rather than leaving it
-    /// marked made.
-    pub fn create_at_version_with_on(
+    /// running `extra` before it is whole, so that a failure in it (such as copying attached bases or
+    /// public markers, board 5388) leaves no directory rather than one without them.
+    pub async fn create_at_version_with_on(
         host: &crate::Host,
         path: &Path,
         (url, kind): (&str, Kind),
@@ -311,19 +310,25 @@ impl OpenCell {
         id: u64,
         extra: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        local_cell::create_cell_dir(path).map_err(|err| match err.kind() {
+        let described = local_cell::Described {
+            version: Some(id),
+            ..local_cell::Described::kept(description, url, kind)
+        };
+        let making = local_cell::MakingDir::begin(host.local(), path, described);
+        let making = making.map_err(|err| match err.kind() {
             std::io::ErrorKind::AlreadyExists => Error::new(Errno::EEXIST),
             _ => Error::new(anyhow::Error::new(err).context(format!("making {}", path.display()))),
         })?;
-        let made =
-            local_cell::create_host_at_version_on(host.local(), path, description, url, kind, id)
-                .map_err(Error::new)
-                .and_then(|()| extra())
-                .and_then(|()| local_cell::made_host_on(host.local(), path).map_err(Error::new));
-        if let Err(err) = made {
-            crate::host_cell::discard_on(host, path);
+        let filling = || {
+            making.fill(|_| Ok(())).map_err(Error::new)?;
+            extra()
+        };
+        if let Err(err) = host_fs::blocking_async(filling).await {
+            drop(making);
+            crate::host_cell::clear_given_up_on(host, path).await;
             return Err(err);
         }
+        making.made();
         Ok(())
     }
 
@@ -331,7 +336,7 @@ impl OpenCell {
     /// cell `description` names, of `kind`, kept in the bucket at `url`: what the daemon opens a
     /// version in for forks of it on a host, nothing writing it.
     #[cfg(not(madsim))]
-    pub fn create_at_version(
+    pub async fn create_at_version(
         path: &Path,
         (url, kind): (&str, Kind),
         description: local_cell::Description,
@@ -345,5 +350,6 @@ impl OpenCell {
             id,
             || Ok(()),
         )
+        .await
     }
 }

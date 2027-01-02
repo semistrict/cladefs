@@ -316,14 +316,11 @@ async fn fork_made(
     // (if requested) so the single open + take carries `token` and `level = Some(Wal)`, then
     // resize.
     if let Some(token) = token {
-        let host = daemon.host.clone();
-        let place_path = path.to_owned();
-        blocking(move || {
-            Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
-                .map_err(cladefs_core::Error::new)
-                .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
-        })
-        .await??;
+        let placed = host_fs::blocking_async(|| daemon.host.local().place(path, token)).await;
+        placed.map_err(|err| {
+            let err = cladefs_core::Error::new(err);
+            error_of(format_args!("placing {}", path.display()), err)
+        })?;
     }
     let bring = move |mut opening: Opening, path: PathBuf| async move {
         opening.keeping.fsync = fsync;
@@ -550,7 +547,7 @@ pub(super) async fn held_at_version(
         } else {
             ensure_capacity(open_cell, capacity, source_capacity).await?;
             // The try before may have set it, and failed waiting for the same.
-            open_cell.make_wal_or_local().await?;
+            open_cell.reach_level().await?;
         }
     }
     Ok(())

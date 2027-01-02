@@ -617,8 +617,7 @@ async fn create_at_version_refuses_unwritable_buckets() {
     let ro_url = format!("memory:///board-18895-ro-{:p}", Arc::as_ptr(&ro_bucket));
     crate::host_cell::use_bucket(&ro_url, ro_bucket);
     let ro_ver = dir.path().join("ver-ro");
-    host_fs::may_block(|| OpenCell::create_at_version(&ro_ver, (&ro_url, kind), desc, vid))
-        .unwrap();
+    OpenCell::create_at_version(&ro_ver, (&ro_url, kind), desc, vid).await.unwrap();
     let ro_err = Opening::here(ArenaChoice::BypassCache)
         .unwrap()
         .for_host()
@@ -856,8 +855,7 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
     let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
 
     let ver_path = dir.path().join("ver-cancel");
-    host_fs::may_block(|| OpenCell::create_at_version(&ver_path, (&paused_url, kind), desc, vid))
-        .unwrap();
+    OpenCell::create_at_version(&ver_path, (&paused_url, kind), desc, vid).await.unwrap();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let open_path = ver_path.clone();
@@ -1044,8 +1042,7 @@ async fn inspect_for_read_version_race_with_drop_and_gc_returns_version_dropped(
     let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
 
     let ver_path = dir.path().join("ver-inspect");
-    host_fs::may_block(|| OpenCell::create_at_version(&ver_path, (&inspect_url, kind), desc, vid))
-        .unwrap();
+    OpenCell::create_at_version(&ver_path, (&inspect_url, kind), desc, vid).await.unwrap();
 
     // Arm pause on the first recovery segment/checkpoint GET inside `inspect_for_read_on`.
     pause_store.armed.store(true, Ordering::Release);
@@ -1124,7 +1121,7 @@ async fn fork_freeing_inherited_extent_during_read_ahead_does_not_fail_sibling()
     // (as `evidence::ahead` racing `free()` does).
     fork_a.free(extent).unwrap();
     fork_a.commit(None).await.unwrap();
-    let committed = fork_a.make_local().await.unwrap();
+    let committed = fork_a.committed().unwrap();
     fork_a.uploaded(committed).await.unwrap();
     fork_a.commit(None).await.unwrap();
     let cached_a =
@@ -1195,54 +1192,4 @@ async fn fork_freeing_inherited_extent_during_read_ahead_does_not_fail_sibling()
 
     fork_a.close().await.unwrap();
     fork_b.close().await.unwrap();
-}
-
-/// Board 19668: a flush that panicked has the commits it took in no queue any more. The cell fails,
-/// so that no later flush, of a later commit, says they are local; and closing without them, its
-/// host remembers them lost, if a VM was answered for them, until a VM has the cell again and goes on
-/// without. What only answers its caller, as a resize does, says that it failed.
-#[tokio::test(flavor = "multi_thread")]
-async fn commits_a_panicked_flush_took_are_lost_and_remembered_if_answered_for() {
-    use futures::FutureExt as _;
-
-    struct ClearFailpoint;
-    impl Drop for ClearFailpoint {
-        fn drop(&mut self) {
-            fail::remove("cell::flushing");
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    for answered in [false, true] {
-        let path = dir.path().join(format!("answered-{answered}"));
-        let cell = made(&path, 64 << 20).await;
-        let host = cell.host.clone();
-        cell.flush().await.unwrap();
-        if answered {
-            cell.answers_for_commits();
-        }
-        // Other tests' cells flush meanwhile, on their threads.
-        let here = std::thread::current().id();
-        fail::cfg_callback("cell::flushing", move || {
-            assert_ne!(std::thread::current().id(), here, "a test's flush panics");
-        })
-        .unwrap();
-        let clear = ClearFailpoint;
-        write(&cell, id(&cell, 1), 0, &pattern(1, BLOCK)).await.unwrap();
-        cell.commit_ordered(None).await.unwrap();
-        let flushed = std::panic::AssertUnwindSafe(cell.flush()).catch_unwind().await;
-        assert!(flushed.is_err(), "{flushed:?}");
-        drop(clear);
-        assert!(cell.commit_ordered(None).await.is_err() || cell.flush().await.is_err());
-        assert!(cell.close().await.is_err());
-        assert_eq!(host.local().lost_commits(&path).is_some(), answered);
-
-        let again = Opening::here(crate::ArenaChoice::PublicOnly).unwrap().open(&path).await;
-        let again = again.unwrap();
-        again.answers_for_commits();
-        assert_eq!(host.local().lost_commits(&path).is_some(), answered, "before a VM has it");
-        again.goes_on_without_lost();
-        assert!(host.local().lost_commits(&path).is_none());
-        again.close().await.unwrap();
-    }
 }

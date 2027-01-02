@@ -60,7 +60,7 @@ const FENCING_TRIGGER_PROBES: &[&str] = &[
     "bucket_head_count_check",
     "bucket_head_fenced",
     "upload_fail_fenced",
-    "wal_recover",
+    "peer_wal.recovery_staged",
 ];
 
 // ---------------------------------------------------------------------------
@@ -111,7 +111,6 @@ fn check_daemon_probes(cov: &Coverage, required: &[&str]) -> Result<()> {
         "disk_pool_governance_update",
         "upload_fail_fenced",
         "upload_fail_other",
-        "wal_recover",
     ];
     ensure!(cov.probes.iter().any(|p| DAEMON.contains(&p.as_str())), "no cladefsd probe reached");
     for probe in required {

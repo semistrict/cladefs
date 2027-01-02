@@ -103,54 +103,6 @@ impl<D: Dir> Dir for Metered<D> {
         Ok(())
     }
 
-    fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        // Hold the footprint's replacement lock across BOTH the inner directory `replace` and the
-        // footprint reconciliation so an earlier replacement cannot uncount a later replacement's
-        // surviving temporary file (review 470 #2974).
-        self.shared.footprint.with_replace(|| {
-            let temp = self.shared.dir.replace_temp(path);
-            // Count the replacement file alongside the existing file while `dir.replace` writes it
-            // so `take_peak` and live admission observe both files on disk together (board 14993).
-            let staged = self.shared.footprint.stage_replace(path, bytes.len() as u64);
-            match self.shared.dir.replace(path, bytes) {
-                Ok(()) => {
-                    // Uncount any crash-leftover temporary file that an earlier relist counted
-                    // before `replace` unlinked/renamed it, only for directories that actually
-                    // stage through a temporary sibling (board 5448, review 469 #2970).
-                    if let Some(new) = temp {
-                        self.shared.footprint.removed(&new);
-                    }
-                    self.shared.footprint.commit_replace(path, staged);
-                    Ok(())
-                }
-                Err(err) => {
-                    drop(staged);
-                    // Reconcile any temporary file with the footprint on failure: uncount if
-                    // removed, count its actual size if cleanup left it on disk, or keep a
-                    // conservative charge of at least `bytes.len()` if inspecting it also fails
-                    // (board 5448, review 469 #2969).
-                    if let Some(new) = temp {
-                        match self.shared.dir.open(&new, false) {
-                            Ok(file) => match file.size() {
-                                Ok(len) => self.shared.footprint.replaced(&new, len),
-                                // Unsized: the conservative charge; the replace's error returned.
-                                Err(_) => self.shared.footprint.at_least(&new, bytes.len() as u64),
-                            },
-                            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
-                                self.shared.footprint.removed(&new);
-                            }
-                            // Unopened: the conservative charge; the replace's error returned.
-                            Err(_) => {
-                                self.shared.footprint.at_least(&new, bytes.len() as u64);
-                            }
-                        }
-                    }
-                    Err(err)
-                }
-            }
-        })
-    }
-
     fn create_dir(&self, path: &str) -> io::Result<()> {
         self.shared.dir.create_dir(path)?;
         self.shared.footprint.made_dir(path);
@@ -203,6 +155,22 @@ impl<D: Dir> Dir for Metered<D> {
 
     fn host(&self) -> Option<&Arc<crate::Host>> {
         self.shared.dir.host()
+    }
+
+    /// Its host keeps it, by the directory's path, as it does what else it knows of the directory.
+    fn index(&self) -> Option<Arc<crate::Index>> {
+        match self.host().zip(Metered::footprint(self).path()) {
+            Some((host, path)) => host.indexes.get(path),
+            None => self.shared.dir.index(),
+        }
+    }
+
+    fn set_index(&self, index: Option<Arc<crate::Index>>) {
+        match (self.host().zip(Metered::footprint(self).path()), index) {
+            (Some((host, path)), Some(index)) => host.indexes.set(path, index),
+            (Some((host, path)), None) => drop(host.indexes.remove(path)),
+            (None, index) => self.shared.dir.set_index(index),
+        }
     }
 
     fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
@@ -282,10 +250,6 @@ impl<F: File> File for MeteredFile<F> {
 
     fn size(&self) -> io::Result<u64> {
         self.file.size()
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        self.file.sync()
     }
 
     /// cladefs: counted as the blocks it takes after (TASK-698.2).

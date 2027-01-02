@@ -317,7 +317,7 @@ def main() -> int:
 
     def run_one(name: str) -> tuple[str, int, str, str]:
         if stop_signal:
-            return name, 128 + stop_signal[0], "", "interrupted\n"
+            return name, 128 + stop_signal[0], "", "never started\n"
         proc = subprocess.Popen(
             [*nice_prefix, binary, "--exact", "--nocapture", *run_flags, name],
             stdout=subprocess.PIPE,
@@ -365,15 +365,16 @@ def main() -> int:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
 
-    if stop_signal:
-        return 128 + stop_signal[0]
-
+    # Interrupted too, as by Bazel's timeout: what failed before, and what was running, say why.
     for name, rc, out, err in sorted(failures):
         print(f"FAIL {name} (exit {rc}):", file=sys.stderr)
         if out:
             sys.stderr.write(out)
         if err:
             sys.stderr.write(err)
+
+    if stop_signal:
+        return 128 + stop_signal[0]
 
     print(
         f"shard {shard_index + 1}/{total_shards}: "

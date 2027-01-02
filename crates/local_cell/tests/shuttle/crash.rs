@@ -2,14 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The crash tests' rounds (tests/crash/), with the cell's threads (TASK-79.79): in a directory
-//! whose cell frames the segments its commits close on threads of its own, and syncs a flush's
-//! files at once, as on the host, while the workload goes on, so that the file system fails, and
-//! the crash comes, where their I/O and the workload's interleave: a framing's write failing after
-//! a later commit's record was written, say, which a serial directory never sees. Each round runs
-//! under Shuttle, on a random schedule seeded by the round, as its workload is: so that it is a
-//! function of its seed still, which each round, run twice at once, shows by leaving the same
-//! directories, and a round that failed fails again.
+//! The crash tests' closing rounds (tests/crash/), with the cell's threads (TASK-79.79): in a directory
+//! whose cell frames the segments its commits close on threads of its own, as on the host, while the
+//! workload goes on, so that the file system fails where their I/O and the workload's interleave, which
+//! a serial directory never sees. Each round runs under Shuttle, on a random schedule seeded by the
+//! round, as its workload is: so that it is a function of its seed still, which each round, run twice
+//! at once, shows by leaving the same directories, and a round that failed fails again.
 //!
 //! So a failing round is replayed by its number, which its failure names, not by the schedule
 //! Shuttle prints: [`same`] compares a round's two runs once both are done, outside any of
@@ -21,7 +19,7 @@ mod rounds;
 
 use super::config;
 use local_cell::{MemDir, Rules, set_rules};
-use rounds::{ROUNDS, recovering, same, twice};
+use rounds::{Kept, ROUNDS, closing, same, twice};
 use shuttle::Runner;
 use shuttle::future::block_on;
 use shuttle::scheduler::RandomScheduler;
@@ -41,23 +39,22 @@ fn concurrently<T: Send + 'static>(round: u64, run: fn(u64, MemDir) -> T) -> T {
 }
 
 #[test]
-fn crashes_recover_prefixes_of_their_commits_concurrently() {
+fn a_cell_closed_opens_as_of_its_last_commit_concurrently() {
     set_rules(Rules::ALL);
-    let (mut crashes_mid_commit, mut crashes_elsewhere) = (0, 0);
+    let (mut whole, mut elsewhere) = (0, 0);
     for round in 0..ROUNDS {
-        let ((first, mid_commit, elsewhere), (second, _, _)) =
-            futures::executor::block_on(twice(async || {
-                concurrently(round, |round, dir| {
-                    let (left, mid_commit) = block_on(recovering(round, dir.clone()));
-                    (left, mid_commit, dir.failed_elsewhere())
-                })
-            }));
-        same(round, &first, &second);
-        crashes_mid_commit += mid_commit as u64;
-        crashes_elsewhere += elsewhere as u64;
+        let (first, second) = futures::executor::block_on(twice(async || {
+            concurrently(round, |round, dir| {
+                let kept = if round % 2 == 0 { Kept::Persistent } else { Kept::Ephemeral };
+                block_on(closing(round, dir, kept))
+            })
+        }));
+        assert_eq!(first.whole, second.whole, "round {round}");
+        same(round, &first.left, &second.left);
+        whole += first.whole as u64;
+        elsewhere += first.elsewhere as u64;
     }
-    // The crashes hit commits as well as what came between them; and the cell's own threads'
-    // I/O, a framing's or a flush's syncs, as well as the workload's.
-    assert!(crashes_mid_commit > ROUNDS / 10, "{crashes_mid_commit} crashes in commits");
-    assert!(crashes_elsewhere > ROUNDS / 30, "{crashes_elsewhere} crashes in the cell's threads");
+    assert!((ROUNDS / 3..ROUNDS * 9 / 10).contains(&whole), "{whole} rounds closed whole");
+    // The disks failed the cells' own threads, framing, as well as the workloads.
+    assert!(elsewhere > ROUNDS / 30, "{elsewhere} disks failed the cells' threads");
 }

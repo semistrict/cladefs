@@ -6,8 +6,8 @@
 
 use super::*;
 
-/// Final local barrier while the VM is paused: the epoch of the last commit of the cell at `path`, now
-/// local, and its writer's, which a hand-over of it names.
+/// Final barrier while the VM is paused: the epoch of the last commit of the cell at `path`, and its
+/// writer's, which a hand-over of it names.
 pub(crate) async fn quiesce_handover(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -23,7 +23,7 @@ pub(crate) async fn quiesce_handover(
         return Err(Errno::ESTALE);
     }
     writer.drain_pending().await?;
-    let committed = live.make_local().await?;
+    let committed = live.committed()?;
     let writer_epoch = live.writer_epoch().ok_or(Errno::EAGAIN)?;
     Ok((committed, writer_epoch))
 }
@@ -34,9 +34,9 @@ pub(crate) async fn quiesce_handover(
 pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
     let open_cell = open_to_work(daemon, &path).await?;
     let live = Arc::clone(open_cell.live());
-    let local = live.make_local().await;
+    let committed = live.committed();
     release(open_cell).await;
-    let uploaded = cladefs_core::caller::until_gone(live.uploaded(local?)).await;
+    let uploaded = cladefs_core::caller::until_gone(live.uploaded(committed?)).await;
     // Channel loss is returned as a connection failure.
     Ok(uploaded.ok_or(Errno::ECONNABORTED)??)
 }
@@ -86,8 +86,8 @@ impl PreCopied {
 }
 
 /// Keeps `cell`, at `path`, for one read-only round of copying its directory ahead of its move: in
-/// memory, its commits so far local, stopping neither its uploads nor its next commit, nor keeping
-/// it from anybody; or, if it isn't in memory, held. `ESTALE` if it isn't what `of` says.
+/// memory, its commits so far in its files, stopping neither its uploads nor its next commit, nor
+/// keeping it from anybody; or, if it isn't in memory, held. `ESTALE` if it isn't what `of` says.
 pub(crate) async fn pre_copy_hold(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -111,7 +111,10 @@ pub(crate) async fn pre_copy_hold(
             {
                 return Err(Errno::ESTALE);
             }
-            live.make_local().await?;
+            live.committed()?;
+            let closed = live.close_segment().await;
+            closed
+                .map_err(|err| errno_of(format_args!("copying {} ahead", path.display()), err))?;
             None
         }
         None => {
@@ -120,19 +123,11 @@ pub(crate) async fn pre_copy_hold(
                 log::error!("cladefsd: {}: {err}", path.display());
                 err.errno
             })?;
-            let described = host_fs::blocking_async(|| {
-                let says = (
-                    local_cell::host_cell(path)?,
-                    local_cell::host_ephemeral(path)?,
-                    local_cell::host_kind(path)?,
-                );
-                Ok::<_, anyhow::Error>(says)
-            });
-            let (found, is_ephemeral, kind) = described.await.map_err(|err| {
-                log::warn!("cladefsd: reading what {} is: {err:#}", path.display());
-                Errno::EIO
-            })?;
-            if found != cell || is_ephemeral != ephemeral || !of.moves(kind) {
+            let described = daemon.host.local().cell_at(path).ok_or(Errno::ENOENT)?;
+            if described.cell != cell
+                || described.ephemeral != ephemeral
+                || !of.moves(described.kind)
+            {
                 return Err(Errno::ESTALE);
             }
             Some(held)

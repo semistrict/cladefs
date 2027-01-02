@@ -568,18 +568,6 @@ impl Tail {
     }
 }
 
-/// Retries any pending tail truncation recorded in `tail` after an earlier unaligned direct write
-/// failed its trailing `set_len`.
-pub fn flush_pending_len(file: &File, tail: &mut Tail) -> io::Result<()> {
-    if let Some(pending) = tail.pending_len {
-        if file.metadata()?.len() > pending {
-            file.set_len(pending)?;
-        }
-        tail.pending_len = None;
-    }
-    Ok(())
-}
-
 /// Writes `bytes` at `offset` in `file`, which bypasses the page cache ([`bypass`]): whole blocks,
 /// from memory aligned to them, what `bytes` doesn't cover of the first and last block merged in,
 /// read from the file unless `tail` holds the last it wrote. The file's size is as a plain write's

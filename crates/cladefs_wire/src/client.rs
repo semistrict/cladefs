@@ -409,8 +409,8 @@ impl CellClient {
         blocking(self.commit_async(root, Commit::Uploaded))
     }
 
-    /// Commits, and sets the root to `root` if given, once ordered, not local: the daemon makes
-    /// it local soon after (`COMMIT`).
+    /// Commits, and sets the root to `root` if given, once ordered: what the daemon has of it
+    /// reaches the bucket soon after (`COMMIT`).
     pub fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         blocking(self.commit_async(root, Commit::Ordered))
     }

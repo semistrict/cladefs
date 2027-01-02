@@ -294,8 +294,7 @@ async fn all_uploaded(live: &LiveCell, mut tries: Tries) {
 
 /// Returns once every commit of `live` so far is uploaded, holding no thread.
 pub(crate) async fn uploaded(live: &LiveCell) -> Result<(), Errno> {
-    let epoch = live.make_local().await?;
-    live.uploaded(epoch).await
+    live.uploaded(live.committed()?).await
 }
 
 /// How long a cell that a hand-over brought is left to its VM, whose opening takes it.
@@ -365,7 +364,7 @@ async fn brought_to_upload(daemon: &Arc<Daemon>, path: &Path) -> Result<(), Cell
     };
     let Some(cell) = left_to_upload(daemon, path).await else { return Ok(()) };
     let managed = daemon.disk_pool().is_some();
-    if hold.cell().is_some() || !managed || !crate::copies::is_the_cell(daemon, cell, path) {
+    if hold.cell().is_some() || !managed || !crate::copies::is_the_cell(daemon, path) {
         return Ok(());
     }
     let strike = || host_fs::blocking_async(|| daemon.host.local().strike_closed(path));

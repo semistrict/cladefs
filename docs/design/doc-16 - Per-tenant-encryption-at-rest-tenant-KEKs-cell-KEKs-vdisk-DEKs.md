@@ -142,7 +142,7 @@ A daemon given its memory's size asks for no swapping and checks nothing: its ho
 
 - **Authenticated:** footers, tables, checkpoints (an ephemeral cell's too) and logs.
   They show extent IDs, sizes, and what commits wrote and freed.
-- **Not authenticated by any key:** heads, epoch states, references, collector leases, reader pins, the bucket's `events`, `metadata.json` and the registry; on a host, a cell directory's description.
+- **Not authenticated by any key:** heads, epoch states, references, collector leases, reader pins, the bucket's `events`, `metadata.json` and the registry.
   They show tenant and cell IDs, the fork tree, capacities, hosts and times.
 
 A guest's file names, inodes and directories are data inside extents, so encrypted.

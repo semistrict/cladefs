@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Opening, recovering and inspecting cell directories.
+//! Opening a cell, and looking at a closed one.
 
-use super::index::CellIndex;
+use super::index::{CellIndex, Index, keep_indexed};
 use super::*;
 
 impl<D: Dir> Recovering<D> {
@@ -24,19 +24,18 @@ impl<D: Dir> Recovering<D> {
         self.dir.host()
     }
 
-    /// cladefs: the last commit its write-ahead log holds, if it holds any.
-    pub fn last_commit_held(&self) -> Option<u64> {
-        let segments = self.wal.segments.iter().map(|(footer, _)| &footer.contents);
-        let closing = self.wal.closing.values().flatten();
-        segments.chain(closing).filter_map(|contents| contents.commits.last().copied()).last()
+    /// Goes by nothing that its directory has: the cell moved on without it, or may have.
+    pub fn without_index(mut self) -> Self {
+        self.index = None;
+        self
     }
 
-    /// cladefs: whether it recovered a write-ahead log: segments not yet in its cell's bucket.
-    pub fn has_wal(&self) -> bool {
-        !self.wal.segments.is_empty() || !self.wal.closing.is_empty()
+    /// Whether its directory has what its bucket may lack ([`Index`]).
+    pub fn is_indexed(&self) -> bool {
+        self.index.is_some()
     }
 
-    /// The URL of the bucket its cell is kept in, if its description names one.
+    /// The URL of the bucket its cell is kept in, if it is kept in one.
     pub fn bucket(&self) -> Option<&str> {
         self.file.bucket.as_deref()
     }
@@ -46,124 +45,37 @@ impl<D: Dir> Recovering<D> {
         self.file.token
     }
 
-    /// cladefs: its cell's kind, if its description names one (TASK-364, doc-20).
+    /// cladefs: its cell's kind, if it has one (TASK-364, doc-20).
     pub fn kind(&self) -> Option<Kind> {
         self.file.kind
     }
 
-    /// cladefs: the version of its cell it is at, if its description names one: its
-    /// cell's state at it, which nothing writes (doc-18, TASK-476).
+    /// cladefs: the version of its cell it is at, if it is one: its cell's state at it, which
+    /// nothing writes (doc-18, TASK-476).
     pub fn version(&self) -> Option<u64> {
         self.file.version
     }
 
-    /// The cell's commit its write-ahead log goes on from: the last the bucket acknowledged of
-    /// its commits, if it acknowledged any.
-    pub fn start(&self) -> Option<u64> {
-        self.wal.start
-    }
-
-    /// cladefs: whether `commit`, a cell's last, is its write-ahead log's start or one of its
-    /// commits: a cell whose last commit is never moved on from the log, which then diverged
-    /// not ([`bucket_cell::Error::Diverged`], TASK-345).
-    pub fn holds_commit(&self, commit: Option<u64>) -> bool {
-        let wal = self.wal();
-        let mut commits = wal.segments().flat_map(|(footer, _)| &footer.contents.commits);
-        commit == wal.start() || commit.is_some_and(|commit| commits.any(|&own| own == commit))
-    }
-
-    /// The write-ahead log, as its directory holds it: stamped as it was.
-    fn wal(&self) -> Wal<u64> {
-        Wal::of(self.wal.start, self.wal.segments.iter().cloned())
-    }
-
-    /// Whether its write-ahead log holds nothing.
-    pub fn is_empty(&self) -> bool {
-        self.wal.segments.is_empty()
-    }
-
-    /// Whether its write-ahead log follows the cell whose end a writer found as `taken` says:
-    /// unless the cell moved on from it ([`bucket_cell::Error::Diverged`]). What a cell asks
-    /// of the cell as recovery found it before taking its head, so that a cell plainly stale
-    /// fences no writer.
-    pub fn follows(&self, taken: &bucket_cell::TakenCell) -> bool {
-        self.wal().rebase(taken).is_ok()
-    }
-
-    /// Drops its write-ahead log, the commits it holds never acknowledged lost: what `cladefsctl
-    /// take` does of a cell whose log diverged (doc-14, Opening a cell). Its start goes with it:
-    /// an empty log follows any cell. Durably, before the cell opens past it: a crash after
-    /// brings none of it back, whose commits the cell moved on from, to upload after the cell's
-    /// own since (TASK-295).
-    pub fn drop_wal(&mut self) -> Result<(), Error> {
-        // cladefs: its writer's copies, which it holds no more, said so first, durably: a crash
-        // while the log goes, or while members' logs are restored into it, must not leave a log
-        // that counts as one (TASK-683's review).
-        if !self.file.writer_copies.is_empty() {
-            self.file.writer_copies.clear();
-            let text = self.file.text_for_storage(crate::layout::storage_for_dir(&*self.dir))?;
-            self.dir.replace(DESCRIPTION, text.as_bytes())?;
-            self.dir.sync_dir("")?;
-        }
-        let dir = &*self.dir;
-        let cell = self.file.cell;
-        // cladefs: those closed again, not framed, their raw files and logs going (TASK-411.9).
-        self.wal.drop_closing(dir, cell)?;
-        for (footer, number) in std::mem::take(&mut self.wal.segments) {
-            let segment = SegmentId { cell: cell.id, number };
-            self.remove_files([segment_path(segment)], &footer);
-        }
-        for kind in [SEGMENTS, EXTENTS] {
-            if let Err(err) = dir.sync_dir(&cell_dir(kind, cell.id))
-                && !not_found(&err)
-            {
-                return Err(err.into());
-            }
-        }
-        // Dropping local WAL also invalidates any local-punch tail (best-effort; may not exist).
-        let _ = dir.remove(crate::layout::LOCAL_PUNCH);
-        self.wal.start_file.write(dir, None)?;
-        dir.barrier()?;
-        self.wal.start = None;
-        if std::mem::take(&mut self.brought)
-            && let Some((host, path)) = on_host(dir)
-        {
-            host.brought.remove(path);
-        }
-        Ok(())
-    }
-
-    /// Removes the files at `paths`, and those of the extents stored on their own `footer` names.
-    fn remove_files(&self, paths: impl IntoIterator<Item = String>, footer: &Footer) {
-        let own = footer.own_extents().map(extent_path);
-        for path in paths.into_iter().chain(own) {
-            if let Err(err) = self.dir.remove(&path)
-                && !not_found(&err)
-            {
-                log::warn!("extent store: failed to remove {path}: {err}");
-            }
-        }
-    }
-
-    /// Opens the cell as `opening` says the bucket holds its cell (doc-14, Opening a cell):
-    /// its write-ahead log put after the cell's end, by its commits, those of its segments that
-    /// landed acknowledged, their files into the host's cache, and the rest stamped anew on the
-    /// writer's chain ([`Wal::rebase`]), its start written first; or refused, if the cell moved
-    /// on from it ([`bucket_cell::Error::Diverged`]). The cell's state is the bucket's, its
-    /// extents there, with the log's segments' footers applied over it, their extents here; and
-    /// another segment opens, past them. A version's cell holds its state alone, and no log.
+    /// Opens the cell as `opening` says the bucket holds its cell (doc-14, Opening a cell): its
+    /// state is the bucket's, its extents there; with the segments that its index has, if any, put
+    /// after the cell's end, by their commits: those that landed are let go of, and the rest, stamped
+    /// anew on the writer's chain ([`Wal::rebase`]), applied over it, their extents here. None of
+    /// them, if the cell moved on from them elsewhere: they are no commits of the cell's any more.
+    /// Another segment opens, past them. Whatever else its directory has goes: nothing of this cell refers to it. A version's
+    /// cell holds its state alone.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
-        let Self { dir, taken, claim, file, wal: mut recovered, brought, bucket_ratchet } = self;
-        let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
+        let Self { dir, taken, claim, file, index, bucket_ratchet } = self;
+        let Described { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
-        // cladefs: authenticate every recovered segment (both unframed raw/log segments and whole
-        // framed segments' trailer, table, and footer MAC) under `keys` BEFORE framing raw logs,
-        // rebasing, or trusting `local-punch` (C2), then frame any remaining raw logs under `keys`
-        // (TASK-411.9).
-        recovered.verify_read_only(&*dir, cell, &keys)?;
-        recovered.close(&*dir, cell, &keys, false, bucket_ratchet.as_deref())?;
+        keep_indexed(&*dir, cell.id, index.as_deref())?;
+        let mut index = match index.as_deref() {
+            Some(Index::Kept(index)) => index.clone(),
+            Some(Index::Ephemeral(_)) => bail!("cell {cell}'s index is of an ephemeral cell"),
+            None => CellIndex::default(),
+        };
+        let indexed = indexed_segments(&*dir, cell, &index, &keys)?;
         // cladefs: what the bucket acknowledged goes into the host's cache by a rename when they
         // share a filesystem, or seeded from in-RAM upload buffers when the cache was explicitly
         // configured on separate NVMe mounts (`allows_cross_device`, board 17308). Accidental
@@ -176,15 +88,29 @@ impl<D: Dir> Recovering<D> {
                 cache.dirs_display()
             );
         }
-        // Stamped as the directory holds them: those the rebase stamps anew upload so.
+        // Stamped as their files are: those the rebase stamps anew upload so.
         let stamped: BTreeMap<u64, Footer> =
-            recovered.segments.iter().map(|(footer, number)| (*number, footer.clone())).collect();
-        let mut wal = Wal::of(recovered.start, recovered.segments);
-        let mut start_file = recovered.start_file;
+            indexed.iter().map(|(footer, number, _)| (*number, footer.clone())).collect();
+        let indexed = indexed.into_iter().map(|(footer, number, _)| (footer, number));
+        let mut wal = Wal::of(index.start, indexed);
         let (Rebased { landed }, chain) = match &found {
             Some(found) => {
-                let rebased = wal.rebase(found)?;
-                start_file.write(&*dir, wal.start())?;
+                let rebased = match wal.rebase(found) {
+                    Err(bucket_cell::Error::Diverged) => {
+                        log::error!(
+                            "extent store: cell {cell} moved on from commit {:?} elsewhere, without \
+                             those after it that {} segments here have: they are dropped",
+                            index.start.map(epoch_of),
+                            index.segments.len()
+                        );
+                        keep_indexed(&*dir, cell.id, None)?;
+                        // A number past theirs for the next, as their names were used.
+                        index = CellIndex { next: index.next, ..CellIndex::default() };
+                        wal = Wal::of(found.last_commit, []);
+                        Rebased { landed: Vec::new() }
+                    }
+                    rebased => rebased?,
+                };
                 // Its footers from now on follow those stamped anew.
                 let mut chain = found.chain;
                 for (footer, _) in wal.segments() {
@@ -197,14 +123,13 @@ impl<D: Dir> Recovering<D> {
                 (Rebased { landed: Vec::new() }, Chain::new(cell, 0, 0, 0))
             }
         };
-        // What the head already names is in the bucket: remove landed local files WITHOUT
-        // adopting them into the host's part-cache, because coalesced repacking can upload a
-        // repacked object at `(footer.segment, footer.epoch)` whose layout differs from this
-        // un-repacked local file (part-cache was already seeded with exact repacked bytes on PUT).
+        // What landed is in the bucket: its files go WITHOUT being adopted into the host's
+        // part-cache, because coalesced repacking can upload a repacked object at
+        // `(footer.segment, footer.epoch)` whose layout differs from this un-repacked local file
+        // (part-cache was already seeded with exact repacked bytes on PUT).
         let mut leaving = Vec::new();
         for (footer, number) in landed {
-            let segment = SegmentId { cell: cell.id, number };
-            leaving.push(segment_path(segment));
+            leaving.push(segment_path(SegmentId { cell: cell.id, number }));
             leaving.extend(footer.own().map(|(extent, _)| extent_path(extent)));
         }
 
@@ -214,14 +139,12 @@ impl<D: Dir> Recovering<D> {
             extents: Extents::over(extents, layer, cell),
             segments: HashMap::new(),
         });
-        let mut named_own = BTreeSet::new();
         for (footer, number) in wal.segments() {
             let key = layout::segment(cell, footer.segment, footer.epoch);
             replay.extents.segments.insert(key, SegmentId { cell: cell.id, number: *number });
             replay.apply_contents(footer.segment, footer.epoch, &footer.contents);
-            named_own.extend(footer.own_extents());
         }
-        // cladefs: a log ends with no commit unended (`wal::recover`, TASK-92.41).
+        // cladefs: what an index has ends with no commit unended (TASK-92.41).
         ensure!(replay.begun.is_none(), "cell {cell}'s log ends inside a commit");
         let head = wal.head().or(replay.last_commit);
         let epoch = head.map_or(0, epoch_of);
@@ -244,7 +167,6 @@ impl<D: Dir> Recovering<D> {
         let next_sequence =
             own.map(|(extent, _)| extent.sequence.saturating_add(1)).max().unwrap_or(0);
         let root = root.unwrap_or_default();
-        remove_unheld(&*dir, cell.id, &extents, &named_own)?;
 
         // The segments it holds extents' data in, with the bytes of it each holds, and its own
         // extents' files. They must be there.
@@ -274,17 +196,15 @@ impl<D: Dir> Recovering<D> {
                 Data::Bucket(_) => {}
             }
         }
-        let opened = (epoch, recovered.next, chain);
+        let opened = (epoch, index.next, chain);
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
         let local_punch_enabled = found.as_ref().is_some_and(|taken| taken.head.epoch > 0);
         if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
         }
-        let punched = recovered.punched;
-        let local_punch = LocalPunchState::recover(
-            &*dir,
-            punched.clone(),
+        let local_punch = LocalPunchState::of_index(
+            index.punched,
             &wal,
             found.as_ref(),
             cell,
@@ -310,19 +230,17 @@ impl<D: Dir> Recovering<D> {
                 .with_context(|| format!("segment {number} queued bytes overflow"))?;
             queued_total = queued_total
                 .checked_add(bytes)
-                .context("recovered WAL queued bytes total overflow")?;
+                .context("the bytes that its bucket lacks overflow")?;
             queued.push(Queued::new(*number, footer.clone(), restamped, bytes));
         }
         // cladefs: the versions its log's segments cut, which its cell's head names once their
         // segments are acknowledged (TASK-476).
         let cuts = version_cuts(&wal);
         // Nothing fails from here on: an opening that did left the directory as its index has it, to
-        // be opened again.
-        remove_leaving(&*dir, leaving);
+        // be opened again. Open, the cell is what its memory says.
+        let unreferenced = framer::remove_files(&*dir, leaving);
+        dir.set_index(None);
         let queue = Queue::new(wal.start(), queued);
-        if brought && let Some((host, path)) = on_host(&*dir) {
-            host.brought.set(path, Arc::new(CellIndex::of(&queue, recovered.next, punched)));
-        }
         let assembled = Assembled {
             options,
             extents,
@@ -338,12 +256,11 @@ impl<D: Dir> Recovering<D> {
             queue,
             version: found.is_none(),
             cuts,
-            start_file,
+            unreferenced,
             cache,
             held,
             keys,
-            ephemeral: None,
-            checkpoint_bytes: 0,
+            ephemeral: false,
             bucket_ratchet,
             local_punch_enabled,
             local_punch,
@@ -356,10 +273,26 @@ impl<D: Dir> Recovering<D> {
     }
 }
 
-/// The host of the cell directory `dir`, and the key by which it keeps what it does of it: none of one
-/// in memory.
-fn on_host<D: Dir>(dir: &D) -> Option<(&Arc<crate::Host>, &std::path::Path)> {
-    Some((dir.host()?, dir.footprint()?.path()?))
+/// The segments that `index` has of `cell`, in `dir`: each by its footer and its number, with the
+/// bytes of its data. Each must be there whole, and authentic under `keys`, the cell's.
+fn indexed_segments<D: Dir>(
+    dir: &D,
+    cell: CellId,
+    index: &CellIndex,
+    keys: &Ring,
+) -> Result<Vec<(Footer, u64, u64)>, Error> {
+    let of = |&number: &u64| {
+        let path = segment_path(SegmentId { cell: cell.id, number });
+        let file = dir.open(&path, true).with_context(|| format!("segment {path}"))?;
+        let framed = crate::framed::read_frame(&file, &keys.of(cell.id))?;
+        let (parts, footer) = framed.with_context(|| format!("{path} is no whole framed file"))?;
+        let footer = segments::segment_footer(&footer).with_context(|| path.clone())?;
+        let footer = footer.with_context(|| format!("{path} has no footer"))?;
+        let len = parts.frame.data_len;
+        footer.validate_runs_within(len).with_context(|| path.clone())?;
+        Ok((footer, number, len))
+    };
+    index.segments.iter().map(of).collect()
 }
 
 fn version_cuts<T>(wal: &Wal<T>) -> BTreeMap<u64, NewVersion> {
@@ -398,7 +331,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
     }
 
     /// Computes metadata strictly in memory from a remote state (e.g. a version cell) without
-    /// reading or mutating the local WAL (board 16190, review 724 #4455, #4459).
+    /// reading what the directory has (board 16190, review 724 #4455, #4459).
     pub fn inspect_remote(
         &self,
         state: bucket_cell::State,
@@ -425,9 +358,9 @@ impl<D: Dir> ClaimedReadOnly<D> {
         })
     }
 
-    /// Recovers and authenticates the local WAL strictly read-only (zero disk writes, zero syncs,
-    /// zero removes), rebases it in memory over `taken`, and returns metadata + pending upload
-    /// bytes (board 16190, review 724 #4453, #4454, #4459, #4460).
+    /// The cell's metadata, and the bytes its bucket lacks: as the bucket holds it, in `state`, with
+    /// the segments its index has, if any, over that, put after what a writer would find, `taken`.
+    /// Reads alone (board 16190, review 724 #4453, #4454, #4459, #4460).
     pub fn inspect_local(
         &self,
         mut state: bucket_cell::State,
@@ -442,21 +375,21 @@ impl<D: Dir> ClaimedReadOnly<D> {
                 self.file.cell, state.cell
             )));
         }
-        let recovered = crate::wal::recover_read_only(&*self.dir, self.file.cell, None, keys)?;
-        // Collect verified data lengths (including `Runs::Held` bytes) and double-check every
-        // retained segment under `keys` before rebasing or applying any commit (#4454, #4460,
-        // review 730 #4471, board 16456).
-        let segment_sizes = recovered.verify_read_only(&*self.dir, self.file.cell, keys)?;
-        let mut wal = Wal::of(recovered.start, recovered.segments);
+        let index = match self.index.as_deref() {
+            Some(Index::Kept(index)) => index.clone(),
+            _ => CellIndex::default(),
+        };
+        let indexed = indexed_segments(&*self.dir, self.file.cell, &index, keys)?;
+        let lens: BTreeMap<u64, u64> = indexed.iter().map(|(_, at, len)| (*at, *len)).collect();
+        let indexed = indexed.into_iter().map(|(footer, number, _)| (footer, number));
+        let mut wal = Wal::of(index.start, indexed);
         if wal.rebase(taken).is_err() {
             return Err(bucket_cell::Error::Diverged.into());
         }
         let mut pending_bytes = 0u64;
         for (footer, number) in wal.segments() {
             state.apply_contents(footer.segment, footer.epoch, &footer.contents);
-            let seg_bytes = *segment_sizes
-                .get(number)
-                .with_context(|| format!("segment {number} missing verified size"))?;
+            let seg_bytes = lens[number];
             let own_bytes = footer.contents.own.iter().try_fold(0u64, |acc, &(_, len)| {
                 acc.checked_add(len)
                     .with_context(|| format!("segment {number} own extent bytes overflow"))
@@ -464,11 +397,11 @@ impl<D: Dir> ClaimedReadOnly<D> {
             pending_bytes = pending_bytes
                 .checked_add(seg_bytes)
                 .and_then(|total| total.checked_add(own_bytes))
-                .context("inspected WAL pending bytes overflow")?;
+                .context("the bytes that its bucket lacks overflow")?;
         }
         if state.begun.is_some() {
             return Err(crate::upload::Failure::msg(format!(
-                "cell {}'s log ends inside a commit",
+                "what cell {}'s bucket lacks ends inside a commit",
                 self.file.cell
             )));
         }
@@ -523,82 +456,19 @@ fn inspected_info(
 }
 
 impl<D: Dir> LocalCell<D> {
-    /// cladefs: makes a new cell directory in `dir`, which holds no cell, as `description`
-    /// describes, its description naming `bucket`, the URL of the bucket its cell is kept in, if
-    /// given ([`LocalCell::bucket`]), and `kind`, its cell's kind, if given ([`LocalCell::kind`],
-    /// TASK-364); unmade until its maker says it is whole ([`LocalCell::made`]). The description is
-    /// made last: until it is durable, the directory is no cell either. Its cell is the bucket's,
-    /// which opening it takes ([`LocalCell::recover`]).
-    pub fn make(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-    ) -> Result<(), Error> {
-        Self::make_copy(dir, description, bucket, kind, None)
+    /// cladefs: makes `dir`, which holds no cell, the directory of a new one, as `description`
+    /// describes. Its cell is the bucket's, which opening it takes ([`LocalCell::recover`]).
+    pub fn make(dir: &D, description: Description) -> Result<(), Error> {
+        Self::make_with(dir, description, |_| Ok(()))
     }
 
-    /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make`] does, a copy of the
-    /// version `version` of its cell, if given: its cell's state at the version, which nothing
-    /// writes, as a cell at a version holds the version's (doc-18, TASK-476).
-    pub fn make_copy(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        version: Option<u64>,
-    ) -> Result<(), Error> {
-        Self::make_with(dir, description, bucket, kind, version, |_| Ok(()))
-    }
-
-    /// cladefs: makes a new cell's directory in `dir` as [`LocalCell::make_copy`] does, `extra`
-    /// writing what else it holds into its making first, before its description, made durable
-    /// with it ([`Making`], board 7420).
+    /// cladefs: makes `dir` a new cell's directory as [`LocalCell::make`] does, `extra` writing what
+    /// else it holds first. Nothing of a making is synced: a cell directory is no one's after the
+    /// process that made it.
     pub fn make_with(
         dir: &D,
         description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        version: Option<u64>,
-        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (version, false, None), extra)
-    }
-
-    /// Like [`LocalCell::make_with`], writing `unmade_marker` into `UNMADE` through `dir` before
-    /// syncing it (respecting [`crate::deferral`] with zero extra syncs; board 15718, review 437
-    /// #2765, review 439 #2793) so abandoned unmade cleanup knows both that this directory owns a
-    /// newly created/forked bucket child and which bucket head state it may retire.
-    pub fn make_with_unmade_marker(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        version: Option<u64>,
-        unmade_marker: &[u8],
-        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        Self::make_described(
-            dir,
-            description,
-            bucket,
-            kind,
-            (version, false, Some(unmade_marker)),
-            extra,
-        )
-    }
-
-    /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make_copy`] does, its
-    /// description saying `version` and whether its cell is ephemeral, as `described` says;
-    /// `extra` writes what else it holds first, before its description (TASK-698.2), into its
-    /// making, which makes it durable with the description at once ([`Making`], board 7420).
-    pub(super) fn make_described(
-        dir: &D,
-        description: Description,
-        bucket: Option<&str>,
-        kind: Option<Kind>,
-        (version, ephemeral, unmade_marker): (Option<u64>, bool, Option<&[u8]>),
-        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
+        extra: impl FnOnce(&D) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let Description { block_size, capacity, cell } = description;
         ensure!(
@@ -610,65 +480,9 @@ impl<D: Dir> LocalCell<D> {
         // (doc-22, TASK-539.8).
         let _pledge = dir.footprint().map(|footprint| footprint.admit_made()).transpose()?;
         dir.take().context("taking the cell directory")?;
-        let made = || -> Result<(), Error> {
-            // First: were it cut short with anything else there, nothing would say it is unmade.
-            let unmade = dir.create(UNMADE, false)?;
-            if let Some(marker) = unmade_marker {
-                unmade.write_at(marker, 0)?;
-            }
-            create_cell_dirs(dir, cell.id)?;
-            // Its name too, at once with its bytes: a crash that kept what follows and not it would
-            // leave a directory that nothing says is unmade.
-            let mut marking = Making::new(dir);
-            marking.file(UNMADE, unmade);
-            marking.dir_entries("");
-            marking.sync()?;
-            // Unmade from here on, durably: what follows is synced at once, its description too.
-            let mut making = Making::new(dir);
-            extra(&mut making)?;
-            let file = dir.create(DESCRIPTION, false)?;
-            let bucket = bucket.map(str::to_owned);
-            let described = CellFile {
-                block_size,
-                cell,
-                bucket,
-                capacity,
-                token: None,
-                forced: None,
-                forced_after: None,
-                writer_copies: Vec::new(),
-                kind,
-                version,
-                ephemeral,
-            };
-            let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
-            file.write_at(text.as_bytes(), 0)?;
-            making.file(DESCRIPTION, file);
-            making.dir_entries("");
-            making.sync()?;
-            dir.barrier()?;
-            Ok(())
-        };
-        let made = made();
+        let made = create_cell_dirs(dir, cell.id).and_then(|()| extra(dir));
         dir.let_go();
         made
-    }
-
-    /// cladefs: the cell is whole, as its maker made it: the file saying it is not goes, durably
-    /// ([`UNMADE`], TASK-196). Its next openings open it.
-    pub fn made(&self) -> Result<(), Error> {
-        match self.dir.remove(UNMADE) {
-            Err(err) if !not_found(&err) => return Err(err.into()),
-            _ => {}
-        }
-        self.dir.sync_dir("")?;
-        Ok(self.dir.barrier()?)
-    }
-
-    /// cladefs: places this already-open cell at `token` through its held directory lock
-    /// (review 869 finding 5100), returning the written [`crate::LiveCellMeta`].
-    pub fn place_token(&self, token: u64, force: bool) -> Result<crate::LiveCellMeta, Error> {
-        crate::host::place_meta(self.dir.as_ref(), token, force)
     }
 
     /// cladefs: makes a new cell in `dir` as [`LocalCell::make`] does, whole, kept nowhere, and
@@ -676,99 +490,57 @@ impl<D: Dir> LocalCell<D> {
     /// tests' are.
     #[cfg(any(test, feature = "unkept"))]
     pub fn create(dir: D, description: Description, options: Options) -> Result<Self, Error> {
-        Self::make(&dir, description, None, None)?;
-        let cell = Self::recover_unmade(dir)?.open(options, Opening::new(description.cell))?;
-        cell.made()?;
-        Ok(cell)
+        Self::make(&dir, description)?;
+        Self::open(dir, description, options)
     }
 
-    /// cladefs: opens the cell in `dir`, whose cell the bucket holds nothing of
-    /// ([`Opening::new`]), as the cell's own tests' is: refused if its write-ahead log had
-    /// anything acknowledged.
+    /// cladefs: opens the cell in `dir`, which `description` describes, and whose bucket holds
+    /// nothing of it ([`Opening::new`]), as the cell's own tests' is: refused if any commit of
+    /// it was acknowledged.
     #[cfg(any(test, feature = "unkept"))]
-    pub fn open(dir: D, options: Options) -> Result<Self, Error> {
-        let recovering = Self::recover(dir)?;
-        let cell = recovering.cell();
-        recovering.open(options, Opening::new(cell))
+    pub fn open(dir: D, description: Description, options: Options) -> Result<Self, Error> {
+        Self::recover(dir, description)?.open(options, Opening::new(description.cell))
     }
 
-    /// Takes the cell in `dir` for this process ([`Dir::take`]), and claims it for an opening
-    /// ([`Dir::claim`]), and recovers its write-ahead log ([`crate::wal`]), to be opened as the
-    /// bucket holds its cell ([`Recovering::open`]). Fails while another process has it open, or
-    /// this one; and with [`Unmade`] if its maker never made it whole (TASK-196).
-    pub fn recover(dir: D) -> Result<Recovering<D>, Error> {
-        match dir.open(UNMADE, false) {
-            // cladefs: unmade on the disk, but whole here, its durability deferred (board 7420).
-            Ok(_) if dir.made_deferred() => {}
-            Ok(_) => return Err(Unmade.into()),
-            Err(err) if not_found(&err) => {}
-            Err(err) => return Err(err.into()),
-        }
-        Self::recover_unmade(dir)
+    /// Takes `dir`, the directory of the cell `described`, for this process ([`Dir::take`]), and claims
+    /// it for an opening ([`Dir::claim`]), to be opened as the bucket holds the cell
+    /// ([`Recovering::open`]). Fails while this process has it open.
+    pub fn recover(dir: D, described: impl Into<Described>) -> Result<Recovering<D>, Error> {
+        Self::recover_as(dir, || Ok(described.into()))
     }
 
-    /// Recovers the cell in `dir` as [`LocalCell::recover`] does, unmade or not: its maker's
-    /// Reads only the cell's description file without claiming the directory or parsing its local
-    /// WAL, returning its `(CellId, bucket_url)` (doc-29, Hotbed review 118).
-    pub fn peek_bucket(dir: &D) -> Result<(CellId, Option<String>), Error> {
-        let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-        let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-            .context("reading the description")?;
-        let parsed = CellFile::parse(&text)?;
-        Ok((parsed.cell, parsed.bucket))
-    }
-
-    /// Claims `dir` strictly read-only for metadata inspection, reading ONLY its description file
-    /// without parsing or mutating the local WAL (board 16190, review 724 #4455). Fails with
-    /// [`Unmade`] if its maker never made it whole, or if the cell is ephemeral.
-    pub fn claim_read_only(dir: D) -> Result<ClaimedReadOnly<D>, Error> {
-        match dir.open(UNMADE, false) {
-            Ok(_) if dir.made_deferred() => {}
-            Ok(_) => return Err(Unmade.into()),
-            Err(err) if not_found(&err) => {}
-            Err(err) => return Err(err.into()),
-        }
+    /// Claims `dir` strictly read-only for metadata inspection, without reading what
+    /// the directory has (board 16190, review 724 #4455): the directory of the cell that `described` gives once it
+    /// is claimed, which is to be no ephemeral one.
+    pub fn claim_read_only(
+        dir: D,
+        described: impl FnOnce() -> Result<Described, Error>,
+    ) -> Result<ClaimedReadOnly<D>, Error> {
         dir.take().context("taking the cell directory")?;
         let dir = Arc::new(dir);
         let taken = Arc::new(TakenDir(dir.clone()));
         dir.claim().context("taking the cell directory")?;
         let claim = Claim(dir.clone());
-        let file = {
-            let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-            let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-                .context("reading the description")?;
-            CellFile::parse(&text)?
-        };
-        ensure!(
-            !file.ephemeral,
-            "ephemeral cells are opened via open_ephemeral, not read-only inspect"
-        );
-        Ok(ClaimedReadOnly { dir, _taken: taken, _claim: claim, file })
+        let file = described()?;
+        ensure!(!file.ephemeral, "an ephemeral cell is looked at in memory alone");
+        let index = dir.index();
+        Ok(ClaimedReadOnly { dir, _taken: taken, _claim: claim, file, index })
     }
 
-    /// opening.
-    pub fn recover_unmade(dir: D) -> Result<Recovering<D>, Error> {
+    /// [`LocalCell::recover`], the cell being what `described` gives once its directory is claimed: as
+    /// no one removes it from then on, nor places it.
+    pub(crate) fn recover_as(
+        dir: D,
+        described: impl FnOnce() -> Result<Described, Error>,
+    ) -> Result<Recovering<D>, Error> {
         dir.take().context("taking the cell directory")?;
         let dir = Arc::new(dir);
         // Dropped, as an opening that fails drops them, they let the directory go.
         let taken = Arc::new(TakenDir(dir.clone()));
         dir.claim().context("taking the cell directory")?;
         let claim = Claim(dir.clone());
-        let file = {
-            let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-            let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-                .context("reading the description")?;
-            CellFile::parse(&text)?
-        };
-        // cladefs: an ephemeral cell's checkpoint cut short finished first (TASK-698.2, board 6905).
-        let ephemeral =
-            if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
-        let index = on_host(&*dir).and_then(|(host, path)| host.brought.get(path));
-        let brought = index.is_some();
-        let wal = match index {
-            Some(index) => crate::wal::Recovered::brought(&*dir, file.cell, &index)?,
-            None => crate::wal::recover(&*dir, file.cell, ephemeral)?,
-        };
-        Ok(Recovering { dir, taken, claim, file, wal, brought, bucket_ratchet: None })
+        let file = described()?;
+        let index = dir.index();
+        Ok(Recovering { dir, taken, claim, file, index, bucket_ratchet: None })
     }
 }

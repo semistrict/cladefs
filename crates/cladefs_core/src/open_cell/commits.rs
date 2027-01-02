@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Writing a cell and committing what was written: what a commit waits for, and what it makes of a
-//! guest's commits that they be local, on the cell's backup peer, or uploaded.
+//! guest's commits that they be on the cell's backup peer, or uploaded.
 
 use super::*;
 
@@ -51,10 +51,10 @@ pub enum UploadLag {
 /// When a commit completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commit {
-    /// Once ordered: the open cell makes it local soon after.
+    /// Once ordered: a crash of the open cell's daemon loses it until it is uploaded, soon after.
     Ordered,
     /// Once uploaded (`COMMIT_UPLOADED`): its segments acknowledged by the bucket, if the open
-    /// cell has one; local, if not.
+    /// cell is kept in one; ordered, if not, as an ephemeral cell, which goes with its daemon.
     Uploaded,
 }
 
@@ -141,7 +141,6 @@ impl LiveCell {
 
     /// cladefs: commits as [`LiveCell::commit`] does, but completing once ordered: a barrier,
     /// ordering what came before before what comes after (`COMMIT` without `COMMIT_UPLOADED`).
-    /// [`LiveCell::flush`] makes the commits ordered so far local.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         self.commit_with(root, Commit::Ordered).await
     }
@@ -165,8 +164,8 @@ impl LiveCell {
 
     /// cladefs: returns once the commits ordered so far are crash-durable: replicated to Peer WAL
     /// for a `Fsync::Wal` cell ([`LiveCell::waits_for_wal`]), else uploaded to the bucket
-    /// ([`LiveCell::make_uploaded`], or flushed locally if the cell has no uploader). What
-    /// [`LiveCell::commit_ordered_unwaited`] leaves to its caller.
+    /// ([`LiveCell::make_uploaded`]). What [`LiveCell::commit_ordered_unwaited`] leaves to its
+    /// caller.
     pub async fn durable(&self) -> Result<()> {
         if self.waits_for_wal() {
             self.make_wal_durable().await
@@ -191,20 +190,7 @@ impl LiveCell {
     pub async fn frame_open_segment(&self) -> Result<()> {
         self.local.close_segment().map_err(errno)?;
         self.commit_ordered(None).await?;
-        self.local.flush().await.map_err(errno)?;
         self.local.wait_framed().await.map_err(errno)
-    }
-
-    /// Makes the commits ordered so far durable on the host's local disk (`cell_dir`).
-    pub async fn flush(&self) -> Result<()> {
-        self.local.flush().await.map_err(errno)
-    }
-
-    /// cladefs: makes the commits ordered so far local, and does nothing more
-    /// ([`LocalCell::flush_commits`](local_cell::LocalCell::flush_commits)): failing, it leaves the
-    /// cell as good as it was, unless the disk's error is none that passes.
-    pub async fn flush_commits(&self) -> Result<()> {
-        self.local.flush_commits().await.map_err(|refused| errno(refused.into_cause()))
     }
 
     /// Makes the commits ordered so far durable on the Peer WAL and guarantees
@@ -226,15 +212,14 @@ impl LiveCell {
         Ok(())
     }
 
-    /// cladefs: makes the commits ordered so far Wal, for a cell whose guests' `fsync`s are
-    /// ([`LiveCell::waits_for_wal`]): on its backup peer, or in the bucket, so that losing this host
-    /// loses none; Local, for any other. What answers a request that commits and isn't a guest's
-    /// `COMMIT`, a resize or a version, waits for: before, those of a `Wal` cell were answered
-    /// Local, and went with the host.
-    pub async fn make_wal_or_local(&self) -> Result<()> {
+    /// cladefs: has the commits ordered so far reach the cell's level ([`LiveCell::level`]): Wal, on
+    /// its backup peer or in the bucket, so that losing this host loses none, for a cell whose
+    /// guests' `fsync`s wait for that; Ordered, which they are, for any other. What answers a request
+    /// that commits and isn't a guest's `COMMIT`, a resize or a version, waits for it.
+    pub async fn reach_level(&self) -> Result<()> {
         match self.waits_for_wal() {
             true => self.sync_ordered_wal().await,
-            false => self.flush().await,
+            false => Ok(()),
         }
     }
 
@@ -254,9 +239,9 @@ impl LiveCell {
         self.uploader.as_ref().and_then(|uploader| uploader.wal_peer())
     }
 
-    /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
+    /// Makes the commits ordered so far uploaded, if the open cell is kept in a bucket.
     pub(super) async fn make_uploaded(&self) -> Result<()> {
-        let epoch = self.make_local().await?;
+        let epoch = self.committed()?;
         match self.uploader.as_ref() {
             Some(uploader) => {
                 let uploaded = uploader.uploaded(epoch);
@@ -266,15 +251,7 @@ impl LiveCell {
         }
     }
 
-    /// cladefs: makes every commit ordered so far local, and returns the commit number of the
-    /// latest: what [`LiveCell::uploaded`] waits for. It blocks on the open cell's I/O.
-    pub async fn make_local(&self) -> Result<u64> {
-        let epoch = self.local.last_commit().map_err(errno)?;
-        self.flush().await?;
-        Ok(epoch)
-    }
-
-    /// cladefs: returns once the commits up to `epoch` ([`LiveCell::make_local`]) are in
+    /// cladefs: returns once the commits up to `epoch` ([`LiveCell::committed`]) are in
     /// object storage, as [`LiveCell::wait_uploaded`] does: a future, which holds no thread
     /// while it waits (TASK-43.6). `ENOTSUP` without an uploader.
     pub fn uploaded(
@@ -396,7 +373,7 @@ impl LiveCell {
                     let committing = std::time::Instant::now();
                     let out = admitted
                         .local()
-                        .write_and_commit_ordered_deferred(extent, slices, root, capacity)
+                        .write_and_commit_deferred(extent, slices, root, capacity)
                         .await
                         .map_err(|(err_phase, err)| {
                             phase = err_phase;
@@ -439,40 +416,9 @@ impl LiveCell {
         res.map_err(|e| (phase, e))
     }
 
-    /// Whether commits ordered are not yet durable on local disk: waiting for
-    /// [`LiveCell::flush`], or taken by a flush in flight, which it waits for.
-    pub fn flush_pending(&self) -> bool {
-        self.local.flush_pending()
-    }
-
-    /// Whether periodic background local flushing (`flush_behind`) still has work for this cell.
-    pub fn background_flush_pending(&self, _grace: std::time::Duration) -> bool {
-        self.local.flush_pending()
-    }
-
-    /// cladefs: a listener told once a commit is ordered after it was made
-    /// ([`LocalCell::listen_ordered`](local_cell::LocalCell::listen_ordered)): what its daemon's
-    /// flusher sleeps on while nothing is pending.
-    pub fn listen_ordered(&self) -> event_listener::EventListener {
-        self.local.listen_ordered()
-    }
-
-    /// cladefs: counts a turn its daemon took at making its commits local, whether or not it
-    /// flushed: a commit made before a turn began is local once the turn ends (TASK-110).
-    pub fn flush_turned(&self) {
-        self.flush_turns.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-
-    /// cladefs: the turns its daemon has taken at making its commits local ([`flush_turned`]).
-    ///
-    /// [`flush_turned`]: LiveCell::flush_turned
-    pub fn flush_turns(&self) -> u64 {
-        self.flush_turns.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     /// cladefs: in a span of its own, `store.commit` (`bucket_cell::trace`, TASK-258), whose
-    /// children are its phases: `commit.seal` and `commit.write`, the open cell's; then, local or
-    /// uploaded, `store.flush`, and `commit.upload_wait` as it waits for object storage.
+    /// children are its phases: `commit.seal` and `commit.write`, the open cell's; then
+    /// `commit.upload_wait`, as it waits for its backup peer or object storage.
     pub(super) async fn commit_with(&self, root: Option<&[u8]>, commit: Commit) -> Result<()> {
         self.commit_request(root, None, CommitRequest::Commit(commit)).await
     }
@@ -508,7 +454,7 @@ impl LiveCell {
         .await
     }
 
-    /// Commits, and waits as `request` says: for the uploader's lag, the host's disk, or object
+    /// Commits, and waits as `request` says: for the uploader's lag, its backup peer, or object
     /// storage; the commit's phases, each counted ([`stats::Stats::commits`]).
     async fn commit_and_wait(
         &self,
@@ -519,10 +465,8 @@ impl LiveCell {
     ) -> Result<()> {
         let committing = std::time::Instant::now();
         match capacity {
-            Some(cap) => {
-                admitted.local().commit_ordered_with_capacity(root, cap).await.map_err(errno)?
-            }
-            None => admitted.local().commit_ordered(root).await.map_err(errno)?,
+            Some(cap) => admitted.local().commit_with_capacity(root, cap).await.map_err(errno)?,
+            None => admitted.local().commit(root).await.map_err(errno)?,
         }
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();

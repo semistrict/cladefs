@@ -3,7 +3,7 @@
 ## Trust boundaries: check untrusted input once, where it enters
 
 The user's rule (2026-11-21, board 5702).
-These are untrusted, whoever made them: a VM process's requests (the extent daemon's wire, `cladefsd::codec`); a guest's virtio chains (the VMM, `virtio_extent`); a peer's replica logs, migration files and parts; what the host's own disk holds when read back (logs, frames, descriptions, journals), and a bucket's objects before their MACs are checked; an image's layers; a snapshot's state; and, in the guest, a disk image or a shared version another tenant may have crafted.
+These are untrusted, whoever made them: a VM process's requests (the extent daemon's wire, `cladefsd::codec`); a guest's virtio chains (the VMM, `virtio_extent`); a peer's replica logs, migration files and parts; what the host's own disk holds when read back (logs, frames, journals), and a bucket's objects before their MACs are checked; an image's layers; a snapshot's state; and, in the guest, a disk image or a shared version another tenant may have crafted.
 A compromised or buggy sender must never panic, wrap, hang or exhaust what reads them, as one daemon serves every tenant on its host.
 
 On production hosts and in architectural design, cladefs has full root / `CAP_SYS_ADMIN` / host-kernel configuration access: only guests and jailed VM processes are untrusted.
@@ -35,7 +35,7 @@ The user's rule (2026-11-15, TASK-433): cladefs holds what it caches in memory o
 The host's page cache is a second memory, counted as free by the governor, unbudgeted by cladefs, holding the same bytes again: two budgets of one memory end badly.
 So every file holding a cell's data, or a cache's, is read and written bypassing it (`O_DIRECT` on Linux, `F_NOCACHE` on macOS; `bucket_cell::direct`, `local_cell::HostDir`).
 What the host's page cache gave (write-behind, reads of what was just written, batching into large writes), get from `local_cell::pages`, which does it under the budget; a new data path that needs caching or buffering uses it, or a budgeted holder of its own the governor counts, never the host's.
-Small metadata (a lock file, a description) may go through it; data, never.
+Small metadata (a lock file, a key file) may go through it; data, never.
 A file system that can't bypass it fails the opening (`HostDir`, the part cache: `bucket_cell::direct::bypass` returns an error, and no read or write takes a `direct: bool`), never falling back; tests refuse it with the `direct::bypass` failpoint.
 Every directory a cell opens holds its data files in the page cache (`local_cell::CachedDir`: `HostDir` in the process's, `MemDir` in a small one of its own with no flusher), so that no test, crash rounds and Shuttle schedules included, runs a cell around it.
 Tests that read a cell's files behind its back write the page cache back first (`pages::shared().write_back_all()`, or a `MemDir`'s `files()`).

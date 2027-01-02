@@ -552,12 +552,11 @@ mod tests {
 
         let dir = MemDir::new();
         let desc = Description { block_size: 4096, capacity: 1 << 24, cell: cell_id };
-        LocalCell::make(&dir, desc, None, None).unwrap();
-        let cell = LocalCell::recover_unmade(dir)
+        LocalCell::make(&dir, desc).unwrap();
+        let cell = LocalCell::recover(dir, desc)
             .unwrap()
             .open(crate::Options::default(), crate::Opening::new(cell_id))
             .unwrap();
-        cell.made().unwrap();
         let uploads = Budget::new(Limits::UNBOUNDED);
         let budgets = Budgets { uploads: &uploads, fetching: None, cache: None };
         let pins = Pins::default();
@@ -602,12 +601,11 @@ mod tests {
 
         let dir = MemDir::new();
         let desc = Description { block_size: 4096, capacity: 1 << 24, cell: cell_id };
-        LocalCell::make(&dir, desc, None, None).unwrap();
-        let cell = LocalCell::recover_unmade(dir)
+        LocalCell::make(&dir, desc).unwrap();
+        let cell = LocalCell::recover(dir, desc)
             .unwrap()
             .open(crate::Options::default(), crate::Opening::new(cell_id))
             .unwrap();
-        cell.made().unwrap();
         let uploads = Budget::new(Limits::UNBOUNDED);
         let pins = Pins::default();
         let mode = RoundMode { relocate: false, inline_cleanup: true, take_leftovers: false };

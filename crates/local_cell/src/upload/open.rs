@@ -5,13 +5,12 @@
 //! Cell opening, durability inspection, and ephemeral cell creation/opening.
 
 use super::*;
-use formats::TypeFingerprint;
 
 /// Opens the cell `recovering` recovered, keeping its cell in `bucket` (see the module's
 /// docs): as `holder` of the cell's head, which must differ from every other taking's, with
 /// `cell_options`, its uploader uploading as `options` say, on `runtime`. Returns the cell and
-/// its uploader; or why it can't be opened: its log diverged, its cell deleted, a later
-/// placement's, or out of reach. cladefs: once its uploader, a task, opened it, holding no thread
+/// its uploader; or why it can't be opened: its cell deleted, a later placement's, or out of
+/// reach. cladefs: once its uploader, a task, opened it, holding no thread
 /// meanwhile (TASK-685.3); dropped before, the uploader stops, as the opener is gone.
 pub async fn open<D: Dir>(
     recovering: Recovering<D>,
@@ -261,57 +260,16 @@ pub async fn open_first_cancellable<D: Dir>(
     Ok((opened, uploader))
 }
 
-/// cladefs: an ephemeral cell's keys, as its local checkpoint keeps them (doc-25, TASK-698.3): its
-/// owner, and what its fork gave it, wrapped, as a fork's head holds them: its cell's KEK under its
-/// tenant's, its first DEK and the keys it inherits under its cell's KEK. cladefs: they say the
-/// cell directory's version, of their own (doc-28, hotbed review 87).
-#[derive(Debug, serde::Serialize, serde::Deserialize, TypeFingerprint)]
-pub(super) struct EphemeralKeys {
-    pub(super) owner: u64,
-    pub(super) kek: Option<keys::Kek>,
-    pub(super) deks: Vec<keys::Dek>,
-    pub(super) inherited: Vec<keys::InheritedDek>,
-}
-
-/// cladefs: the corpus's ephemeral keys (doc-28): a KEK, a DEK and a DEK inherited, wrapped bytes
-/// of no key's.
-#[cfg(test)]
-pub(crate) fn golden_keys() -> Vec<u8> {
-    let wrapped = |byte: u8| extent_keys::Wrapped(vec![byte; 40]);
-    let dek = keys::Dek { generation: 1, kek: 1, wrapped: wrapped(0xd1) };
-    let keys = EphemeralKeys {
-        owner: 0xfedc_ba98,
-        kek: Some(keys::Kek { generation: 1, wrapped: wrapped(0xc1) }),
-        deks: vec![dek.clone()],
-        inherited: vec![keys::InheritedDek { cell: CellId { tenant: 0x2f, id: 3 }, dek }],
-    };
-    crate::layout::versioned(&keys)
-}
-
-/// cladefs: an ephemeral cell's keys, `bytes`, as this build reads them, as their `{:#?}`.
-#[cfg(test)]
-pub(crate) fn keys_said(bytes: &[u8]) -> Result<String, anyhow::Error> {
-    crate::layout::read_versioned::<EphemeralKeys>(bytes).map(|keys| format!("{keys:#?}"))
-}
-
-/// cladefs: the layout of an ephemeral cell's keys' types.
-#[cfg(test)]
-pub(crate) fn keys_fingerprint() -> String {
-    <EphemeralKeys as TypeFingerprint>::fingerprint()
-}
-
-/// cladefs: creates the initial bucket head (an ephemeral cell's, where `on` says), local
-/// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
-/// `capacity` bytes.
+/// cladefs: creates the initial bucket head (an ephemeral cell's, where `on` says), encryption
+/// ring, and ring hold for a new standalone (parentless) ephemeral cell.
 pub async fn create_standalone_ephemeral(
     bucket: &ObjectBucket,
     runtime: &Runtime,
     cell: CellId,
-    capacity: u64,
     owner: u64,
     kind: bucket_cell::cell::Kind,
     on: lifecycle::OnHost,
-) -> Result<(crate::LocalCheckpoint, Arc<Ring>, RingHold), Failure> {
+) -> Result<(Arc<Ring>, RingHold), Failure> {
     let (kek_secret, kek) = keys::new_cell_kek(&runtime.keys.kms, cell).await?;
     let dek =
         keys::wrap_dek((&kek_secret, kek.generation), cell, 1, &extent_frame::Secret::random());
@@ -320,12 +278,6 @@ pub async fn create_standalone_ephemeral(
         deks: Some((vec![dek.clone()], Vec::new())),
     };
     lifecycle::create_ephemeral(bucket, cell, owner, kind, on, Some(given)).await?;
-    let ephemeral_keys = EphemeralKeys {
-        owner,
-        kek: Some(kek.clone()),
-        deks: vec![dek.clone()],
-        inherited: Vec::new(),
-    };
     let mut head = Head::of(bucket_cell::record::Made::Root, owner);
     head.epoch = 1;
     head.holder = bucket_cell::Bucket::random_u64(bucket);
@@ -342,13 +294,7 @@ pub async fn create_standalone_ephemeral(
         }
     };
     let holding = runtime.keys.ring.hold(ring.clone());
-    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
-        .map_err(bucket_cell::Error::from)?;
-    let checkpoint = crate::LocalCheckpoint::root(
-        capacity,
-        crate::layout::versioned_as(&ephemeral_keys, dir_format),
-    );
-    Ok((checkpoint, ring, holding))
+    Ok((ring, holding))
 }
 
 /// Read-only durability metadata observed on a closed bucket-backed cell without starting a live
@@ -405,7 +351,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
 }
 
 /// As [`inspect_cancellable_on`], distinguishing a take still mid-way after the retries
-/// (None) from a stale placement or diverged log. Only the former needs recovery.
+/// (None) from a stale placement. Only the former needs recovery.
 pub async fn inspect_for_read_on<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
     host: Option<&crate::Host>,
@@ -570,44 +516,27 @@ pub async fn inspect_for_read_with_head_on<D: Dir>(
     Err(bucket_cell::Error::Stale.into())
 }
 
-/// cladefs: opens the ephemeral cell `recovering` recovered (doc-25, TASK-698.3), with
-/// `cell_options`: its keys, as its local checkpoint keeps them, unwrapped through the host's KMS
-/// as its fork's head would give them; for a forked ephemeral cell, its parent's state at its
-/// version recovered from `bucket`, its parent's, under them; for a standalone (parentless)
-/// ephemeral cell, zero bucket I/O and an empty lower layer. No uploader: nothing of it goes to a
-/// bucket. Its parent's extents are read through `cache`, the host's, if it has one. Its keys are
-/// held among the host's while what it returns with the cell is, so that the host's fetchers read
-/// what it inherits, and forgetting its tenant or cell drops them (TASK-698.7).
-/// Stops pre-open KMS/bucket waits with [`Failure::Cancelled`] if
-/// `cancel` resolves before opening the local cell (board 14867).
+/// cladefs: opens the ephemeral cell `recovering` (doc-25, TASK-698.3), whose head in `bucket` is
+/// `head`, with `cell_options`: its keys, which its head holds, unwrapped through the host's KMS;
+/// for a forked ephemeral cell, its parent's state at its version recovered from `bucket`, its
+/// parent's, under them; for a standalone (parentless) ephemeral cell, an empty lower layer. No
+/// uploader: nothing of it goes to a bucket. Its parent's extents are read through `cache`, the
+/// host's, if it has one. Its keys are held among the host's while what it returns with the cell is,
+/// so that the host's fetchers read what it inherits, and forgetting its tenant or cell drops them
+/// (TASK-698.7). Stops pre-open KMS/bucket waits with [`Failure::Cancelled`] if `cancel` resolves
+/// before opening the local cell (board 14867).
 pub async fn open_ephemeral_cancellable<D: Dir>(
-    recovering: Recovering<D>,
+    mut recovering: Recovering<D>,
     cell_options: crate::Options,
-    bucket: Arc<ObjectBucket>,
+    (bucket, mut head): (Arc<ObjectBucket>, Head),
     runtime: &Runtime,
     (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
     let mut cancel = Cancel::new(cancel);
-    let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
-    let (parent, cell) = (checkpoint.parent(), recovering.cell());
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
-            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
-    let origin =
-        parent.map(|parent| Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch });
-    let made = match origin {
-        Some(origin) => bucket_cell::record::Made::Clone(origin),
-        None => bucket_cell::record::Made::Root,
-    };
-    let mut head = Head::of(made, owner);
-    // cladefs: use a fresh non-zero taking `(epoch, holder)` on every ephemeral reopen so
-    // `CachingKms::kek` unwraps afresh instead of reusing a cached `(0, 0)` unwrap from an
-    // earlier open (board 5410).
+    let (cell, origin) = (recovering.cell(), head.origin());
     head.epoch = 1;
     head.holder = bucket_cell::Bucket::random_u64(&*bucket);
-    head.keks.extend(kek);
-    (head.deks, head.inherited) = (deks, inherited);
     // cladefs: every ephemeral open gets a fresh taking so reopening after a tenant KEK is
     // destroyed unwraps through the KMS instead of reusing a cached `(0, 0)` taking (board 5410,
     // board 2704).
@@ -623,7 +552,6 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
         None => (None, None),
     };
     cancel.check()?;
-    let mut recovering = recovering;
     recovering.with_bucket_ratchet(bucket.ratchet_shared());
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };

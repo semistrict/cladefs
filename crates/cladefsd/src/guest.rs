@@ -298,7 +298,7 @@ impl Guest {
     }
 
     /// Quiesces its cell, as a VM paused to be migrated, or to release its cells, does before its
-    /// memory goes: everything it was told committed is local once this is answered.
+    /// memory goes: a cell that failed, with what its VM was answered for, says so now.
     pub async fn quiesce(&self) -> Result<(), Errno> {
         self.call(&Request::Mappings { quiescent: true, release: false }).await.map(drop)
     }

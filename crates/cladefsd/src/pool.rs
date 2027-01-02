@@ -6,9 +6,7 @@
 //! many as requests run at once, up to a bound the host's processors set, not a set of threads per
 //! connection. A thread idle for a while goes. Requests block: on the cell's disk, a page-in, a
 //! guest's acknowledgement, an upload a durable commit waits for. None waits for a request queued
-//! behind it, so a full pool delays requests, and deadlocks none. cladefs: and pools of their own
-//! for the work every cell's flushes do behind it (`server::flush_behind`, TASK-92.49), as many
-//! threads as do it at once, up to a bound, not one each.
+//! behind it, so a full pool delays requests, and deadlocks none.
 
 #[cfg(not(madsim))]
 use {

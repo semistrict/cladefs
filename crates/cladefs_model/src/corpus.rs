@@ -815,9 +815,8 @@ fn lost_commit_seeds() -> Vec<Aimed> {
     ];
     let without_its_wal: Then =
         vec![(vec![away, read, sync], &["wal_force_dropped", "settled_by_a_sync"])];
-    // Not here: a sync on host 3 and then the cell back home with that copy still there, as host 1
-    // goes on from its own log then (board 20923).
     let from_a_fenced_daemon: Then = vec![
+        (vec![sync, home, read, sync, away, read], &["settled_by_a_sync"]),
         (vec![version, home, read], &["settled_by_a_version"]),
         (vec![drop_left, sync, read, away, read], &["stale_copy_dropped", "settled_by_a_sync"]),
         (

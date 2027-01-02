@@ -626,19 +626,13 @@ fn run_workload_inner(
                 cell_id,
                 &format!("cold-{}", cell_id.id),
                 500_000 + cell_base + i as u64,
-                2,
                 cfg.part_cache_size > 0,
             )?;
             cold_hosts.push(cold_host);
             active_cells.push(cold_disk);
         } else {
-            let warm_disk = env.reopen_warm_disk_cell(
-                cfg,
-                cell_id,
-                cell_dir,
-                200_000 + cell_base + i as u64,
-                2,
-            )?;
+            let warm_disk =
+                env.reopen_warm_disk_cell(cfg, cell_id, cell_dir, 200_000 + cell_base + i as u64)?;
             active_cells.push(warm_disk);
         }
     }
@@ -782,7 +776,6 @@ fn run_workload_inner(
                     cell_id,
                     &format!("verify-{}", cell_id.id),
                     700_000 + cell_base + i as u64,
-                    3,
                     false,
                 )?;
                 oracle.verify(&v_disk.blocks, cfg.working_set)?;

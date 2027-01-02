@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::control::proto::{PreCopyCellHandoverRequest, PreCopyCellHandoverResponse};
+use local_cell::Described;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tokio::{sync::watch, time::Instant};
@@ -35,7 +36,9 @@ struct Grant {
 pub(super) struct Scratch {
     key: Key,
     pub(super) path: PathBuf,
-    pub(super) disk: Arc<ManagedDisk>,
+    disk: Arc<ManagedDisk>,
+    /// Its directory, there from when its source first said what the cell is ([`Self::making`]).
+    pub(super) making: Option<MakingDir>,
     /// Keeps the sweep off it.
     pub(super) hold: AloneHold,
     /// The fingerprints of its pieces ([`fingerprints`]).
@@ -44,24 +47,44 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    /// A new directory for the cell of `p`, empty.
+    /// A new one of the cell of `p`, with nothing of it yet.
     pub(super) async fn new(d: &Arc<Daemon>, p: &Plan) -> Result<Self, Status> {
         let pool = pool(d)?;
         let disk = pool.pick_disk().map_err(errno)?;
         let path = DiskPool::dir_of(&disk, p.cell, p.draw_copy()).await.map_err(errno)?;
         // Before the pool knows it: a sweep that found it first would take it for one that is gone.
         let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        pool.set(p.cell, &path, CopyState::Staged(None));
-        match aio::create_dir(&path).await.map_err(failed) {
-            Ok(()) => {
-                let (key, have, at) = (p.live, Vec::new(), Instant::now());
-                Ok(Self { key, path, disk, hold, have, at })
+        pool.set(&path, CopyState::Staged(None));
+        let (key, have, at) = (p.live, Vec::new(), Instant::now());
+        Ok(Self { key, path, disk, making: None, hold, have, at })
+    }
+
+    /// Its directory, made unless it was before, for the cell that its source says is `described`:
+    /// `ESTALE` if it said otherwise then.
+    pub(super) async fn making(
+        &mut self,
+        d: &Daemon,
+        described: Described,
+    ) -> Result<&MakingDir, Status> {
+        let making = match self.making.take() {
+            Some(making) => making,
+            None => {
+                let begin = || MakingDir::begin(d.host.local(), &self.path, described.clone());
+                host_fs::blocking_async(begin).await.map_err(failed)?
             }
-            Err(err) => {
-                discard(d, p.cell, &path).await;
-                Err(err)
-            }
+        };
+        let making = self.making.insert(making);
+        match making.described() == described {
+            true => Ok(making),
+            false => Err(stale()),
         }
+    }
+
+    /// The cell that it brought, whole: its directory is a cell's from now on.
+    pub(super) fn staged(self) -> Staged {
+        let Self { path, disk, making, hold, .. } = self;
+        making.expect("a directory, what was brought being in it").made();
+        Staged { path, disk, _hold: hold }
     }
 }
 
@@ -145,7 +168,7 @@ pub(super) fn take(d: &Daemon, cell: CellId, key: Key) -> Option<Scratch> {
 
 async fn forget(d: &Daemon, cell: CellId, key: Key) {
     if let Some(scratch) = take(d, cell, key) {
-        discard(d, cell, &scratch.path).await;
+        discard(d, scratch).await;
     }
 }
 
@@ -230,7 +253,7 @@ pub(crate) async fn pre_copy(
                     return Err(stale());
                 }
                 let _reservation = pool(d)?.reserve_cell(p.cell).map_err(errno)?;
-                refuse_a_cell_here(&pool(d)?.copies(p.cell)).await?;
+                refuse_a_cell_here(&pool(d)?.copies(p.cell))?;
                 let state = &d.migrations.pre_copy;
                 let other = state.scratch.lock().unwrap().get(&p.cell).map(|s| s.key);
                 if let Some(key) = other.filter(|&key| key != p.live) {
@@ -240,10 +263,8 @@ pub(crate) async fn pre_copy(
                     Some(scratch) => scratch,
                     None => Scratch::new(d, &p).await?,
                 };
-                let have = std::mem::take(&mut scratch.have);
                 let round = async {
-                    let into = (scratch.path.as_path(), have);
-                    let (pulled, _) = pull(d, &p, &req.peer, None, into).await?;
+                    let pulled = pull(d, &p, &req.peer, None, &mut scratch).await?;
                     // The next round's, computed while the VM still runs, never on the cutover path.
                     Ok((pulled, fingerprints(d, &scratch.path).await?))
                 };
@@ -260,7 +281,7 @@ pub(crate) async fn pre_copy(
                         counts
                     }
                     Err(err) => {
-                        discard(d, p.cell, &scratch.path).await;
+                        discard(d, scratch).await;
                         return Err(err);
                     }
                 }
@@ -291,8 +312,8 @@ impl Counts {
     }
 }
 
-// Bind saved bytes to their exact location. File length is deliberately absent:
-// appending to a log need not retransmit all its earlier complete chunks.
+// Bind saved bytes to their exact location. File length is deliberately absent: a file that grew need
+// not have all its earlier whole pieces sent again.
 fn fingerprint(path: &str, offset: u64, bytes: &[u8]) -> Key {
     Sha256::new()
         .chain_update((path.len() as u64).to_le_bytes())
@@ -394,7 +415,7 @@ mod tests {
             offset in prop_oneof![Just(0), Just(1), Just(1 << 20), Just(u64::MAX), any::<u64>()],
             len in prop_oneof![Just(0), Just(1), Just(1 << 20), Just((1 << 20) + 1), Just(1 << 30), Just((1 << 30) + 1), Just(u64::MAX), any::<u64>()],
             reused in prop_oneof![Just(1), Just(1 << 20), Just((1 << 20) + 1), Just(u32::MAX), 1..u32::MAX],
-            path in prop::sample::select(vec!["segments/one", "store.deleted", "../file", "logs/", "/absolute"]),
+            path in prop::sample::select(vec!["segments/one", "../file", "logs/", "/absolute"]),
             payload in any::<bool>(),
         ) {
             let msg = MigrateFileRequest {

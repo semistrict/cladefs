@@ -362,10 +362,11 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         let mut hosts_with_pending_staged = BTreeSet::new();
         for h in 1..=self.host_count() {
-            let node = Cluster::node_handle(self.cluster.host_node(h));
+            self.serving_healed(h).await;
+            let node = self.cluster.host_node(h);
             let host_boot_id = self.incarnation(h).unwrap_or(0);
             loop {
-                let mut earlier = boots_on(node.id());
+                let mut earlier = boots_on(node);
                 earlier.remove(&host_boot_id);
                 if earlier.is_empty() {
                     break;
@@ -376,9 +377,8 @@ impl ExecCtx {
             }
             let mut kept = false;
             loop {
-                let (left, had_exempted) = left_over_except(&node, pending_heads)
-                    .await
-                    .unwrap_or_else(|err| panic!("host {h}: {err}"));
+                let daemon = self.cluster.state.daemon(h).expect("a healed host has its daemon");
+                let (left, had_exempted) = left_over_except(node, &daemon, pending_heads);
                 if left.is_empty() {
                     if kept && !self.cluster.config.peers {
                         self.observer().milestone("final_leftover_swept_without_peers");

@@ -19,10 +19,9 @@
 //! start. It replaces the retired Fxfs mount (`CLADEFSD_MOUNT`, its Mount service): one mount, no
 //! RPC of its own.
 //!
-//! - **What it lists.** The root lists the tenants with a directory on the daemon's disks; a
-//!   tenant's directory, its disk cells there, by their descriptions' kind (`local_cell::host_kind`):
-//!   neither its cells of other kinds, nor versions, which no one writes. A cell kept on another
-//!   host's disks isn't here: a host shows what it holds.
+//! - **What it lists.** The root lists the tenants with a cell on the daemon's disks; a tenant's
+//!   directory, its disk cells there: neither its cells of other kinds, nor versions, which no one
+//!   writes. A cell kept on another host's disks isn't here: a host shows what it holds.
 //! - **Opening loads the cell.** `open(2)` of a cell's `volume.img` opens the cell in the daemon's
 //!   process as its writer (an embedded cell, `crate::embedded`), as a VM process's connection
 //!   opens it, and its image with it ([`crate::disk_image`]): `EBUSY` while a VM process, another
@@ -45,11 +44,10 @@
 //!   it in the host's page cache, which would hold a cell's data outside the daemon's budget);
 //!   `fsync(2)`, `fdatasync(2)` and a write `O_SYNC` or `O_DSYNC` (a file's, or `RWF_DSYNC`)
 //!   commit what was written, then wait for the commit's level:
-//!   **local**, on the host's disk (`[fuse].fsync = "local"`, the default, what a VM's flush waits
-//!   for), or **uploaded**, in the bucket (`"uploaded"`, for a host whose disk doesn't outlive it).
-//!   Between, every [`FLUSH_EVERY`] bytes of blocks written or discarded in part commit ordered,
-//!   bounding what an image holds in memory unwritten, and the daemon makes ordered commits local behind them, within the crash
-//!   bound (`server::flush_behind`).
+//!   the **cell**'s own (`[fuse].fsync = "cell"`, the default), what a VM's flush waits for, or
+//!   **uploaded**, in the bucket (`"uploaded"`), whatever the cell's is. Between, every
+//!   [`FLUSH_EVERY`] bytes of blocks written or discarded in part commit ordered, bounding what an
+//!   image holds in memory unwritten.
 //! - **Holes.** What the image never had written, or had discarded, reads as zeros, fetching
 //!   nothing. `fallocate(2)`'s `FALLOC_FL_PUNCH_HOLE` and `FALLOC_FL_ZERO_RANGE` discard (a loop
 //!   device's discard is a punched hole): whole blocks become holes, which commits store as
@@ -78,7 +76,8 @@ use crate::embedded::EmbeddedCell;
 use crate::{Daemon, cells};
 use block_device::BlockDevice;
 use cladefs_config::{FuseConfig, FuseSync};
-use cladefs_core::{CellId, Errno, OpenCell, copies};
+use cladefs_core::{CellId, Errno, OpenCell};
+use local_cell::{CellDir, Stage};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -476,7 +475,7 @@ impl State {
     /// nothing).
     fn mounted(&self) -> Mounted {
         self.mounted.get().copied().unwrap_or_else(|| Mounted {
-            fsync: FuseSync::Local,
+            fsync: FuseSync::Cell,
             at: std::time::UNIX_EPOCH,
             owner: daemon_owner(),
             mode: FuseConfig::DEFAULT_MODE,
@@ -583,8 +582,8 @@ fn mount(_: &Arc<Daemon>, mountpoint: &Path) -> Result<(), Errno> {
 }
 
 /// Stops `daemon`'s FUSE mount, as its drain does (see the module docs): every request but a
-/// release fails from now on; each image open, once its requests under way are done, is committed,
-/// made local, and let go of, its cell closing; and the mount is detached, lazily if something has
+/// release fails from now on; each image open, once its requests under way are done, is committed
+/// and let go of, its cell closing; and the mount is detached, lazily if something has
 /// it open still. How many images failed to commit.
 pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
     daemon.fuse.stopped.store(true, Ordering::Release);
@@ -617,11 +616,7 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
     let mut failed = 0;
     for (committed, disk) in shut {
         let cell = disk.embedded.id();
-        let local = match committed {
-            Ok(()) => disk.embedded.open_cell().flush().await,
-            Err(errno) => Err(errno),
-        };
-        if let Err(errno) = local {
+        if let Err(errno) = committed {
             log::error!("cladefsd: draining: committing {cell}'s disk file: {errno}");
             failed += 1;
         }
@@ -735,52 +730,22 @@ fn id(name: &str) -> Result<u64, Errno> {
     }
 }
 
-/// The daemon's disks' cell roots: `ENOTSUP` if it manages none.
-fn roots(daemon: &Daemon) -> Result<Vec<PathBuf>, Errno> {
-    Ok(daemon.disk_pool().ok_or(Errno::ENOTSUP)?.cell_roots())
+/// The cells on the daemon's disks, of every kind: `ENOTSUP` if it manages none.
+fn cells_here(daemon: &Daemon) -> Result<BTreeSet<CellId>, Errno> {
+    let roots = daemon.disk_pool().ok_or(Errno::ENOTSUP)?.cell_roots();
+    let dirs = roots.iter().flat_map(|root| daemon.host.local().cell_dirs_in(root));
+    let cells = dirs.filter(|(_, dir)| !matches!(dir.stage, Stage::Removing { .. }));
+    Ok(cells.map(|(_, dir)| dir.described.cell).collect())
 }
 
-/// The names in `dir` that `parse` reads, with what it reads of each: none if `dir` isn't there.
-fn listed(dir: &Path, parse: impl Fn(&str) -> Option<u64>) -> Result<Vec<u64>, Errno> {
-    // cladefs: outside the simulation: FUSE, never built under madsim.
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            log::warn!("cladefsd: listing {} for its disk files: {err}", dir.display());
-            return Err(Errno::EIO);
-        }
-    };
-    let mut ids = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            log::warn!("cladefsd: listing {} for its disk files: {err}", dir.display());
-            Errno::EIO
-        })?;
-        if let Some(id) = entry.file_name().to_str().and_then(&parse) {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
-}
-
-/// The tenants with a directory on the daemon's disks.
+/// The tenants with a cell on the daemon's disks.
 fn tenants(daemon: &Daemon) -> Result<BTreeSet<u64>, Errno> {
-    let mut tenants = BTreeSet::new();
-    for root in roots(daemon)? {
-        tenants.extend(listed(&root, base32_id::parse_padded)?);
-    }
-    Ok(tenants)
+    Ok(cells_here(daemon)?.into_iter().map(|cell| cell.tenant).collect())
 }
 
 /// `tenant`'s disk cells on the daemon's disks.
 fn disk_cells(daemon: &Daemon, tenant: u64) -> Result<BTreeSet<CellId>, Errno> {
-    let mut cells = BTreeSet::new();
-    for root in roots(daemon)? {
-        let dir = root.join(base32_id::Padded(tenant).to_string());
-        let ids = listed(&dir, |name| copies::parse(name).map(|(id, _)| id))?;
-        cells.extend(ids.into_iter().map(|id| CellId { tenant, id }));
-    }
+    let cells = cells_here(daemon)?.into_iter().filter(|cell| cell.tenant == tenant);
     // Which of a cell's directories is the cell, if any here is, the pool says.
     let mut disks = BTreeSet::new();
     for cell in cells {
@@ -793,48 +758,21 @@ fn disk_cells(daemon: &Daemon, tenant: u64) -> Result<BTreeSet<CellId>, Errno> {
     Ok(disks)
 }
 
-/// Whether the cell directory at `path` keeps the disk cell `cell`, not a version of one, nor
-/// another cell, as one misplaced under another tenant's directory is (review 634 #3999): what
-/// its description says (none if it has none, a cell not yet made or being removed).
-fn is_disk_at(path: &Path, cell: CellId) -> Result<bool, Errno> {
-    let described = local_cell::host_kind(path)
-        .and_then(|kind| Ok((kind, local_cell::host_version(path)?, local_cell::host_cell(path)?)));
-    match described {
-        Ok((kind, version, described)) => {
-            if described != cell {
-                log::error!(
-                    "cladefsd: {} names cell {described}, not {cell}: not shown",
-                    path.display()
-                );
-            }
-            Ok(kind == Some(local_cell::Kind::Disk) && version.is_none() && described == cell)
-        }
-        Err(err) if is_not_found(&err) => Ok(false),
-        Err(err) => {
-            log::warn!("cladefsd: reading {}'s description: {err:#}", path.display());
-            Err(Errno::EIO)
-        }
-    }
-}
-
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
 /// The directory of `cell` on the daemon's disks: `ENOENT` if none keeps it.
 fn cell_dir(daemon: &Daemon, cell: CellId) -> Result<PathBuf, Errno> {
-    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_sync(cell)?.ok_or(Errno::ENOENT)
+    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_unasked(cell)?.ok_or(Errno::ENOENT)
 }
 
-/// `Ok` if `cell` is a disk cell on the daemon's disks, else `ENOENT`.
+/// `Ok` if `cell` is a disk cell on the daemon's disks, whole, and not a version of one, else
+/// `ENOENT`.
 fn is_disk(daemon: &Daemon, cell: CellId) -> Result<(), Errno> {
-    match is_disk_at(&cell_dir(daemon, cell)?, cell)? {
-        true => Ok(()),
-        false => Err(Errno::ENOENT),
+    match daemon.host.local().cell_dir(&cell_dir(daemon, cell)?) {
+        Some(CellDir { described, stage: Stage::Made })
+            if described.kind == Some(local_cell::Kind::Disk) && described.version.is_none() =>
+        {
+            Ok(())
+        }
+        _ => Err(Errno::ENOENT),
     }
 }
 
@@ -1260,7 +1198,7 @@ fn wait_for(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Er
     // cladefs: outside the simulation: FUSE, never built under madsim.
     daemon.block_on(daemon.run(async move {
         match level {
-            FuseSync::Local => open_cell.flush().await,
+            FuseSync::Cell => open_cell.reach_level().await,
             FuseSync::Uploaded => cells::uploaded(&open_cell).await,
         }
     }))

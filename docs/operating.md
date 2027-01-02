@@ -607,7 +607,7 @@ Before moving a snapshot, pause and capture the VM, then sync each persistent ce
 `FSYNC_LEVEL_WAL` removes object-storage writes from the fast `fsync` commit path without requiring Kubernetes StatefulSets, EBS/PD volumes, or any external consensus cluster (see [docs/design/peer-wal.md](design/peer-wal.md)).
 Compute nodes run purely on stateless ephemeral local NVMe over the existing mTLS peer network:
 
-- **Process-scoped backup scratch:** on every startup, `cladefsd` mints a fresh random RFC 9562 UUIDv7 incarnation (`GetStatsResponse.wal_id`) and keeps replicas in its own [boot directory](#what-is-on-a-disk), which no later daemon reads.
+- **Process-scoped backup scratch:** on every startup, `cladefsd` mints a fresh random [boot ID](glossary.md), its Peer WAL incarnation (`GetStatsResponse.wal_id`, as a UUID) and keeps replicas in its own [boot directory](#what-is-on-a-disk), which no later daemon reads.
   Backup replicas are written with `O_DIRECT` (no `fdatasync`), keeping the simplicity of RAM with the capacity of local NVMe and no persisted on-disk replica format.
   A host needs `[peers].address` to create, take or fork a cell at this level (`ENOTSUP` otherwise).
   An ephemeral cell can't use it (`EINVAL`).
@@ -981,7 +981,7 @@ There is no suspending, stopping or restarting a VM and going on with its epheme
 - **The VM moves to another host:** its cells move with it, [as below](#peer-live-migration-of-ephemeral-cells).
   The VM process, paused on the source, can take them back if the move is given up.
 - **The VM process exited,** whatever the reason: call `DeleteCell` for each of its ephemeral cells.
-  Nothing else can be done with them: opening one, or beginning a hand-over of it, fails with `ESTALE`.
+  Nothing else is to be done with them: what they held is kept for no other VM.
 - **The daemon or its host ended:** they are lost ([what the control plane does](#what-the-control-plane-keeps-and-does)).
 
 To stop a VM and go on later, give it persistent cells, and [save its RAM as a version](#snapshotting-and-restoring-across-hosts) if that is to be kept.
@@ -1631,7 +1631,7 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 | Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen from `1` | Refused at open. Unknown fields are read past and kept. |
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen from `1` | Global control-plane bucket events. |
 | WAL loss declarations (`bucket_cell::wal_loss::FORMAT`) | Frozen from `2` | The declaration authorizes nothing. |
-| Cell directories (`local_cell::layout::FORMAT`) | Frozen from `22` | `store`, WAL slots, segment logs, local checkpoints. Refused with `ENOTSUP`. |
+| Cell directories (`local_cell::layout::FORMAT`) | Frozen from `22` | WAL slots, segment logs, local checkpoints, ephemeral keys. Refused with `ENOTSUP`. |
 | Extent frames (`extent_frame::FORMAT`) | Frozen from `3` | Framed object trailers (`cladefs3`). |
 | Block devices (`block_device::format::FORMAT`) | Frozen from `3` | Disk, SQLite, and memory cell B-trees. |
 | KMS objects & wrapped keys (`extent_keys::kms`) | Frozen from `bucket` 1, `bucket wrapped` 2, `local`/`real`/`aws`/`openbao` 1 | Refused as unauthentic before calling external KMS. |
@@ -1673,8 +1673,8 @@ This build neither reads nor writes 13, so there is **no rolling upgrade** from 
    It converts everything once without writing first, as the dry run does, and writes nothing if a single cell or object is blocked: so it reads the whole bucket twice.
    If it is stopped or fails, run it again: it goes on with what is left, and until it is done neither build opens the bucket.
    Convert the root bucket and every other bucket of the system.
-5. **Empty each host's cell directories** (`<disk>/cells`): everything in them is in the bucket.
-   A daemon that finds one of the old build's names it and refuses to boot.
+5. **Leave each host's disks as they are.**
+   The daemon deletes the old build's cell directories (`<disk>/cells`) as it boots, so make sure first that everything in them is in the bucket.
    The part caches (`<disk>/part-cache`) can stay: the daemon drops the old build's objects from them as it boots.
 6. **Start the new build** on every host, then `cladefs-gc`.
    Take each cell again as after any host change (`CreateCell` at a higher token).

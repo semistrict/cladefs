@@ -5,8 +5,8 @@
 //! Synchronous [`BlockBacking`] implementations for the macOS FSKit `unkernel` engine (`kwblk`):
 //! - [`FileBacking`]: local ext4 disk image file (`.img`, `.ext4`)
 //! - [`CallbackBacking`]: FSKit `FSBlockDeviceResource` via C read/write/flush callbacks
-//! - [`CladefsCellBacking`]: a `cladefs` `Kind::Disk` cell opened from a local cell directory,
-//!   an immutable bucket-backed cell version (`cladefs://version/...`), or a `cladefsd` VM socket.
+//! - [`CladefsCellBacking`]: a `cladefs` `Kind::Disk` cell served by a `cladefsd`, or an immutable
+//!   bucket-backed cell version (`cladefs://version/...`).
 
 use anyhow::{Context, Result, bail, ensure};
 use block_device::BlockDevice;
@@ -46,8 +46,6 @@ const STANDALONE_PART_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub enum ResourceTarget {
     /// Local raw ext4 disk image file (`.img`, `.ext4`).
     File(PathBuf),
-    /// Standalone `cladefs` cell directory (local, S3, or GCS bucket referenced by its descriptor).
-    CladefsDir { dir: PathBuf },
     /// Live `cladefsd` VM Unix socket serving a specific `Kind::Disk` cell.
     CladefsSocket { socket: PathBuf, cell: CellId },
     /// Persistent `Kind::Disk` cell (`cladefs://cell/<tenant>/<cell>[?grpc=<sock>]`) served
@@ -68,18 +66,13 @@ pub enum ResourceTarget {
 impl ResourceTarget {
     /// Parses either a filesystem path, a `file://` URL, or a `cladefs://` URL:
     /// - `/path/to/disk.img` or `file:///path/to/disk.img` -> [`Self::File`]
-    /// - `cladefs://dir/path/to/cell_dir` or `cladefs://local/path/to/cell_dir` -> [`Self::CladefsDir`]
     /// - `cladefs://socket/path/to/vm.sock?cell=<cell_id>` -> [`Self::CladefsSocket`]
     pub fn parse(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         ensure!(!trimmed.is_empty(), "empty mount target");
 
         if !trimmed.contains("://") {
-            let p = PathBuf::from(trimmed);
-            if p.is_dir() {
-                return Ok(Self::CladefsDir { dir: p });
-            }
-            return Ok(Self::File(p));
+            return Self::image(PathBuf::from(trimmed));
         }
 
         let parsed = url::Url::parse(trimmed).with_context(|| format!("invalid URL: {trimmed}"))?;
@@ -88,16 +81,12 @@ impl ResourceTarget {
                 let p = parsed
                     .to_file_path()
                     .map_err(|()| anyhow::anyhow!("invalid file:// URL: {trimmed}"))?;
-                if p.is_dir() { Ok(Self::CladefsDir { dir: p }) } else { Ok(Self::File(p)) }
+                Self::image(p)
             }
             "cladefs" => {
                 let host = parsed.host_str().unwrap_or("");
                 let raw_path = percent_decode(parsed.path())?;
                 match host {
-                    "dir" | "local" => {
-                        ensure!(!raw_path.is_empty(), "cladefs://{host} requires a directory path");
-                        Ok(Self::CladefsDir { dir: PathBuf::from(raw_path) })
-                    }
                     "file" | "image" => {
                         ensure!(!raw_path.is_empty(), "cladefs://{host} requires a file path");
                         Ok(Self::File(PathBuf::from(raw_path)))
@@ -170,16 +159,27 @@ impl ResourceTarget {
                         Ok(Self::CladefsVersion { cell, version, bucket, config_dir, grpc })
                     }
                     "" => {
-                        // `cladefs:///path/to/cell_dir` shorthand
+                        // `cladefs:///path/to/disk.img` shorthand
                         ensure!(!raw_path.is_empty(), "cladefs:/// requires a path");
-                        let p = PathBuf::from(raw_path);
-                        if p.is_dir() { Ok(Self::CladefsDir { dir: p }) } else { Ok(Self::File(p)) }
+                        Self::image(PathBuf::from(raw_path))
                     }
                     other => bail!("unsupported cladefs:// target host '{other}'"),
                 }
             }
             other => bail!("unsupported URL scheme '{other}'"),
         }
+    }
+
+    /// The disk image file at `path`: no directory, as a daemon's of a cell is, which says nothing
+    /// to anyone but that daemon.
+    fn image(path: PathBuf) -> Result<Self> {
+        ensure!(
+            !path.is_dir(),
+            "{} is a directory, not a disk image: a cell is mounted by its cladefs://cell/ or \
+             cladefs://version/ URL",
+            path.display()
+        );
+        Ok(Self::File(path))
     }
 }
 
@@ -872,7 +872,7 @@ enum CellBackend {
     Daemon(DaemonBlockBacking),
 }
 
-/// `cladefs` `Kind::Disk` cell backing (either standalone cell directory or `cladefsd` VM socket).
+/// `cladefs` `Kind::Disk` cell backing: a `cladefsd`'s, or a version of one read from its bucket.
 pub struct CladefsCellBacking {
     backend: CellBackend,
     size: u64,
@@ -893,39 +893,6 @@ impl CladefsCellBacking {
             blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell has disk size {size} < 4 KiB");
         Ok(Self { backend: CellBackend::Local(blocks), size, read_only, _owner: owner })
-    }
-
-    /// Opens a standalone `cladefs` cell directory (backing bucket may be local, S3, or GCS).
-    pub fn open_dir(dir: &Path, read_only: bool) -> Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("cladefs-fskit-cell")
-            .build()
-            .context("starting tokio runtime for cladefs cell")?;
-        let host = Host::new();
-        let device = if read_only {
-            rt.block_on(Storage::read_disk_on(&host, dir))
-        } else {
-            rt.block_on(Storage::open_on(&host, dir)).map(Storage::into_device)
-        }
-        .with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
-        let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
-        let blocks = if read_only {
-            BlockDevice::open_read_only(device, opts)
-        } else {
-            BlockDevice::open(device, opts)
-        }
-        .map_err(|e| anyhow::anyhow!("opening BlockDevice on {}: {e:#}", dir.display()))?;
-        let size =
-            blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
-        ensure!(size >= DAX_PAGE_SIZE, "cell {} has disk size {size} < 4 KiB", dir.display());
-        Ok(Self {
-            backend: CellBackend::Local(blocks),
-            size,
-            read_only,
-            _owner: Some(Box::new((host, rt))),
-        })
     }
 
     /// Connects to a `cladefsd` VM Unix socket and attaches `cell`'s daemon-managed block image.
@@ -1088,14 +1055,14 @@ impl CladefsCellBacking {
             capacity: u64::from(cladefs_core::open_cell::OpenCell::BLOCK_SIZE),
             cell,
         };
-        cladefs_core::open_cell::OpenCell::create_at_version_with_on(
+        rt.block_on(cladefs_core::open_cell::OpenCell::create_at_version_with_on(
             &host,
             &ver_dir,
             (&bucket_url, bucket_cell::cell::Kind::Disk),
             desc,
             version,
             || Ok(()),
-        )
+        ))
         .map_err(|e| {
             anyhow::anyhow!("creating version dir for {cell}@{version} in {bucket_url}: {e:#}")
         })?;
@@ -1541,9 +1508,6 @@ impl BlockBacking for CladefsCellBacking {
 pub fn open_target(target: &ResourceTarget, read_only: bool) -> Result<Arc<dyn BlockBacking>> {
     match target {
         ResourceTarget::File(path) => Ok(Arc::new(FileBacking::open(path, read_only)?)),
-        ResourceTarget::CladefsDir { dir } => {
-            Ok(Arc::new(CladefsCellBacking::open_dir(dir, read_only)?))
-        }
         ResourceTarget::CladefsSocket { socket, cell } => {
             Ok(Arc::new(CladefsCellBacking::open_socket(socket, *cell, read_only)?))
         }

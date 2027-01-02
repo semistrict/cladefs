@@ -1,12 +1,12 @@
 # Frozen Formats and Storage-Version Ratchets
 
-The user's rule (2026-11-23, updated 2026-12-24; doc-28): every persistent on-disk and bucket format family (bucket layout, bucket events, bucket metadata, WAL loss declarations, cell directories, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot extent state, and machine snapshot metadata) is pinned by its golden corpus under `formats/<family>/`, while upgrade gating uses a single monotonic ratchet number stored in each bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every version the bucket may hold objects of).
+The user's rule (2026-11-23, updated 2026-12-24; doc-28): every persistent on-disk and bucket format family (bucket layout, bucket events, bucket metadata, WAL loss declarations, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot extent state, and machine snapshot metadata) is pinned by its golden corpus under `formats/<family>/`, while upgrade gating uses a single monotonic ratchet number stored in each bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every version the bucket may hold objects of).
 
 ## Baseline (2026-12-24)
 
 cladefs was not in production yet, so every version before 2026-12-22's was dropped, once (hotbed question 742), and then storage version 13 for 14 (hotbed question 744): each family's `oldest` is its version of that day, and `OLDEST_STORAGE` is 14.
 A bucket at 13 is converted, with its hosts stopped, by `cladefsctl sweep-storage` (`bucket_cell::upgrade`), the only code that reads it, which goes with the next storage version.
-On 2027-01-02 the user agreed to drop cell records, as no later daemon reads what one before it kept of its cells (question uq_8nK14NVdFFX2900S).
+On 2027-01-02 the user agreed to drop cell directories and cell records, as no later daemon reads what one before it kept of its cells (question uq_8nK14NVdFFX2900S).
 Everything below holds from there on; that a format is young, or that "nothing uses it yet", is no reason to drop another version.
 
 ## Versioning and upgrade rules

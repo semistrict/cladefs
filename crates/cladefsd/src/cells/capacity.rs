@@ -142,15 +142,15 @@ pub(super) async fn check_capacity_readonly(
 
 /// Sets `open_cell`'s capacity to `capacity` bytes. For a `Kind::Disk` cell whose `BlockDevice`
 /// image is already initialized (`size > 0`), also grows and flushes the `BlockDevice` root so the
-/// next VM (or fork/version) sees the grown disk size. Returns once it is Wal or Local, as the
-/// cell's level says ([`OpenCell::make_wal_or_local`]), whether this call committed anything or
+/// next VM (or fork/version) sees the grown disk size. Returns once it is at the
+/// cell's level ([`OpenCell::reach_level`]), whether this call committed anything or
 /// found the capacity set: by an earlier call, which may have failed waiting for the same.
 pub(crate) async fn set_open_capacity(
     open_cell: &Arc<OpenCell>,
     capacity: u64,
 ) -> Result<(), Errno> {
     commit_open_capacity(open_cell, capacity).await?;
-    open_cell.make_wal_or_local().await
+    open_cell.reach_level().await
 }
 
 /// [`set_open_capacity`], before its wait.
@@ -273,7 +273,7 @@ pub(crate) async fn resize(
         |writer, cap| async move { writer.resize(cap).await },
         |hold| async {
             let hold = Arc::new(hold.ok_or(Errno::EBUSY)?);
-            if hold.cell().is_none() && !exists(&key).await? {
+            if hold.cell().is_none() && !is_cell(daemon, &key) {
                 return Err(Errno::ENOENT);
             }
             let open_cell = work_on(daemon, &key, &hold).await.map_err(|err| err.errno)?;

@@ -260,7 +260,8 @@ The next daemon deletes it and never reads it; only the part cache beside it goe
 _Avoid_: store, store directory
 
 **Cell directory**: The directory holding a cell's segments on a managed disk (`<boot directory>/cells/<TENANT>/<CELL>.<COPY>`), of one **copy** of the cell.
-It is room for data that the daemon's memory points to: which of its bytes are the cell's, and where they belong, is in that memory alone (the cell's **index**), so nothing ever works out a cell from its directory.
+It is room for data that the daemon's memory points to, and nothing ever works out a cell from its directory.
+That memory alone has which cell it is, whether that is being made, is whole or is being removed, which of its bytes are the cell's, and where they belong (the cell's **index**).
 Control RPCs identify it by tenant and cell ID.
 _Avoid_: store, store directory
 
@@ -330,7 +331,7 @@ Dropping a version that has children keeps its data until they go.
 It belongs to one VM for as long as it lives: it moves with that VM to another host, by hand-over, and can't be stopped, suspended or opened by another VM process.
 It ends with its daemon, and otherwise only as it is deleted.
 It is ephemeral until then.
-_Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
+_Avoid_: local cell (`local_cell` is the extent store's crate), scratch, overlay, upper
 
 **Half promoted**: Of a cell whose promotion a build before 2026-12-26 began and didn't end.
 To **promote** an ephemeral cell was to turn it into a persistent one under the same ID; no build does it any more (`dead-ends/in-place-promotion-of-ephemeral-cells.md`).
@@ -407,9 +408,9 @@ The record carries `wal_peer` (`Option<WalPeer>`), naming the backup peer `(epoc
 The operator must confirm the peer is permanently lost first.
 
 **Peer WAL**: Process-scoped `f = 1` primary-backup WAL replication (`local_cell::peer_wal`, [design](design/peer-wal.md)).
-A writer replicates each `Fsync::Wal` commit over mTLS peer gRPC (`PeerWalStream`) to one backup peer's process-scoped `O_DIRECT` local NVMe scratch (`<disk>/peer-wal/`, wiped on startup with a fresh RFC 9562 UUIDv7 **peer WAL incarnation**), recording `(epoch, incarnation, addr)` in `<C>head.wal_peer`.
+A writer replicates each `Fsync::Wal` commit over mTLS peer gRPC (`PeerWalStream`) to one backup peer's process-scoped `O_DIRECT` local NVMe scratch (in its **boot directory**, which no later daemon reads, its **boot ID** the **peer WAL incarnation**), recording `(epoch, incarnation, addr)` in `<C>head.wal_peer`.
 Controlled backup `SIGTERM` drain uses make-before-break `B1 -> B2` handoff with zero `fsync` pause.
-_Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), WAL volume (retired EBS/PVC WAL), durable volume, local log (a cell directory's per-cell commit log)
+_Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), WAL volume (retired EBS/PVC WAL), durable volume, local log (retired: a cell directory's per-cell commit log, 2027-01-02)
 
 **Taking record**: A cell's one mutable head object (`<C>head`, `layout::Record`): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen only on a take (the claim), deletion, or attaching/swapping/detaching `wal_peer`.
 _Avoid_: head (for the object alone), lease
@@ -445,10 +446,10 @@ _Avoid_: fenced
 
 **Segment**: Sealed extents packed in commit order, with a footer saying what each commit did; an object in the bucket.
 
-**Open segment**: The segment an open cell is writing, raw, with its log of commits.
+**Open segment**: The segment an open cell is writing, raw, its commits in the open cell's memory.
 
-**Write-ahead log**: In the cell directory, the closed segments awaiting bucket acknowledgement.
-_Avoid_: log (the log is an open segment's)
+**Write-ahead log**: An open cell's closed segments awaiting bucket acknowledgement, their data in the cell directory.
+_Avoid_: log (a backup peer's records are its **replica**)
 
 **Own extent**: An extent large enough to be an object of its own rather than part of a segment.
 _Avoid_: large extent
@@ -621,7 +622,7 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
 - **store**: retired for a cell on a host, in code too (2026-11-21, board 5622): its directory is the **cell directory** (`cell_dir`), the cell opened from it an **open cell** (`OpenCell`), and else just the **cell**.
   Left to the **extent store**, the component (`local_cell`, the daemon's storage).
   A CPU's is a **write** (a **store instruction** where a syscall's write could be meant).
-  The cell directory's files (`store`, `store.deleted`), some metric names and proto fields keep the word.
+  Some metric names and proto fields keep the word.
 - **volume**: retired.
   A cell's array of blocks, with no filesystem, is its **block device** (`block_device::BlockDevice`).
   `lost-wal-volumes/` and a disk root's `volume.sb` keep the word.
@@ -629,7 +630,7 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
   A cell's named state is a **version**; the daemon's counters are **stats** (no `GetSnapshot`).
 - **version**: a cell's past state alone; a format's is its **format**, a tool's a **pinned version**.
 - **epoch**: a taking's number alone.
-  A commit's number is a **commit number**, in StatCell's `committed`, `LocalCell::last_commit_held` and the trace's `cladefs.commit`.
+  A commit's number is a **commit number**, in StatCell's `committed`, `LocalCell::last_commit` and the trace's `cladefs.commit`.
 - **fence**: being cut off by a later taking alone (a writer, a placement, a collector pass).
   An open cell stopped after a panic or a shred is **halted** (`cladefs_core::halt`).
 - **lease**: only the collector's; writers have none since TASK-407.

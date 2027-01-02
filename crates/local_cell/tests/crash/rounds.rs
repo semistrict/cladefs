@@ -2,16 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The crash tests' rounds: a cell's random workloads, crashing at random versions, and what it
-//! recovers checked; each a function of its seed and of the directory it is given, as long as the
-//! directory's file system fails, and its crashes keep, what the cell's calls decide alone. The
+//! The crash tests' rounds: a cell's random workloads, its disk failing at random operations, and what
+//! it is once closed and opened again checked; each a function of its seed and of the directory it is
+//! given, as long as the directory's file system fails at what the cell's calls decide alone. The
 //! crash tests run them in a serial directory ([`MemDir::serial`]); the Shuttle tests with the
 //! cell's threads, on schedules of Shuttle's seeded by the rounds (tests/shuttle/crash.rs).
 
 use bucket_cell::layout::NewVersion;
 use extent_device::{ExtentId, SealedExtent};
 use local_cell::{
-    Description, Dir as _, EphemeralOpening, File as _, LocalCell, LocalCheckpoint, MemDir, Options,
+    Described, Description, Dir as _, EphemeralOpening, File as _, LocalCell, MemDir, Opening,
+    Options,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -19,11 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const BLOCK: usize = 4096;
 pub const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(3);
-/// How many recovering rounds the tests run.
+/// How many closing rounds the tests run.
 pub const ROUNDS: u64 = 300;
 const STEPS: usize = 200;
 /// The operations of a workload that its round's file system may fail from.
 pub const FAILING: u64 = 600;
+/// How often a round's cell closes, and is opened again.
+const LIVES: usize = 3;
 
 /// Small segments, large extents and index files, so that workloads make many of each. cladefs:
 /// and extents small enough that a segment fills between commits, holding a segment and an extent
@@ -35,8 +38,6 @@ pub const OPTIONS: Options = Options {
     segment_age: std::time::Duration::from_secs(3600),
     large_extent: 24 << 10,
     open_files: 3,
-    // cladefs: flushes of either kind, holding their runs or checking them (TASK-301).
-    held_most: 8 << 10,
 };
 
 /// cladefs: what a round's cell is.
@@ -44,41 +45,33 @@ pub const OPTIONS: Options = Options {
 pub enum Kept {
     /// A persistent cell, which the bucket holds nothing of.
     Persistent,
-    /// An ephemeral cell: its closed segments covered by a local checkpoint as they add up, which
-    /// its openings go on from, and what it let go of given back.
-    #[allow(
-        dead_code,
-        reason = "the crash test's rounds have some; Shuttle's, sharing these, none"
-    )]
+    /// An ephemeral cell.
     Ephemeral,
 }
+
+/// The rounds' cells.
+pub const DESCRIPTION: Description =
+    Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
 
 impl Kept {
     /// A new cell in `dir`.
     fn made(self, dir: MemDir) -> LocalCell<MemDir> {
-        let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
-        if self == Self::Persistent {
-            return LocalCell::create(dir, description, OPTIONS).unwrap();
-        }
-        let checkpoint = LocalCheckpoint::root(description.capacity, Vec::new());
-        let encrypting = bucket_cell::testing::encrypting(CELL);
-        LocalCell::make_ephemeral(&dir, description, None, None, &checkpoint, encrypting, |_| {
-            Ok(())
-        })
-        .unwrap();
-        let cell = self.opened(dir).unwrap();
-        cell.made().unwrap();
-        cell
+        LocalCell::make(&dir, DESCRIPTION).unwrap();
+        self.opened(dir).unwrap()
     }
 
-    /// The cell in `dir`, opened.
+    /// The cell in `dir`, opened as it closed there.
     fn opened(self, dir: MemDir) -> anyhow::Result<LocalCell<MemDir>> {
-        if self == Self::Persistent {
-            return LocalCell::open(dir, OPTIONS);
+        let ephemeral = self == Self::Ephemeral;
+        let closed = LocalCell::recover(dir, Described { ephemeral, ..DESCRIPTION.into() })?;
+        if !ephemeral {
+            return closed.open(OPTIONS, Opening::new(CELL));
         }
         let keys = bucket_cell::testing::ring([CELL]);
-        let opening = EphemeralOpening { parent: None, keys, cache: None, held: None };
-        LocalCell::recover_unmade(dir)?.open_ephemeral(OPTIONS, opening)
+        closed.open_ephemeral(
+            OPTIONS,
+            EphemeralOpening { parent: None, keys, cache: None, held: None },
+        )
     }
 }
 
@@ -144,8 +137,6 @@ struct Run<'a> {
     cell: &'a LocalCell<MemDir>,
     epochs: &'a mut Vec<Model>,
     model: Model,
-    /// The last commit made durable.
-    durable: usize,
     /// The extents written since the last commit.
     open: Vec<ExtentId>,
     next_sequence: u64,
@@ -154,7 +145,7 @@ struct Run<'a> {
 }
 
 /// cladefs: a version a workload made: its commit's index in its epochs, the version, and the
-/// commit `commit_version` returned, if it did, which made it local.
+/// commit `commit_version` returned, if it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Made {
     pub epoch: usize,
@@ -204,34 +195,15 @@ impl Run<'_> {
         result
     }
 
-    /// A commit, durable or only ordered, setting the root or not.
+    /// A commit, setting the root or not.
     async fn commit(&mut self, rng: &mut StdRng) -> anyhow::Result<()> {
-        let ordered = rng.random_bool(0.5);
         let root = rng.random_bool(0.5).then(|| format!("root {}", self.epochs.len()));
         if let Some(root) = &root {
             self.model.root = root.clone().into_bytes();
         }
         self.epochs.push(self.model.clone());
         self.open.clear();
-        let root = root.as_deref().map(str::as_bytes);
-        let cell = self.cell;
-        let result = match ordered {
-            true => cell.commit_ordered(root).await,
-            false => cell.commit(root).await,
-        };
-        if result.is_ok() && !ordered {
-            self.durable = self.epochs.len() - 1;
-        }
-        result
-    }
-
-    /// The commits only ordered so far made durable.
-    async fn flush(&mut self) -> anyhow::Result<()> {
-        let result = self.cell.flush().await;
-        if result.is_ok() {
-            self.durable = self.epochs.len() - 1;
-        }
-        result
+        self.cell.commit(root.as_deref().map(str::as_bytes)).await
     }
 
     /// cladefs: a version of what it committed, its commit closing the open segment. A version's
@@ -249,9 +221,6 @@ impl Run<'_> {
         let versions = self.versions.as_mut().expect("a versioning workload");
         self.epochs.push(self.epochs.last().expect("initial epoch").clone());
         let epoch = self.epochs.len() - 1;
-        if result.is_ok() {
-            self.durable = epoch;
-        }
         let commit = result.as_ref().ok().copied();
         versions.push(Made { epoch, cut, commit });
         result.map(drop)
@@ -289,19 +258,16 @@ impl Run<'_> {
     }
 }
 
-/// Runs a random workload on `cell`, which holds `model`, committed or not, and whose commits up
-/// to `durable` are durable, until it ends or the cell fails, recording in `epochs` what each
-/// commit began with, and returns the epoch of the last commit made durable, and what the cell
-/// holds then, committed or not. The commits after `durable` may be ordered only, as a workload
-/// before this one may have ended on such commits.
+/// Runs a random workload on `cell`, which holds `model`, as its last commit has it, until it ends or
+/// the cell fails, recording in `epochs` what each commit began with. What it wrote since its last
+/// commit is the cell's still.
 pub async fn workload(
     rng: &mut StdRng,
     cell: &LocalCell<MemDir>,
     epochs: &mut Vec<Model>,
     model: Model,
-    durable: usize,
-) -> (usize, Model) {
-    workload_uploading(rng, cell, epochs, (model, durable), None).await
+) {
+    workload_uploading(rng, cell, epochs, model, None).await
 }
 
 /// cladefs: what a workload waits for at chosen steps: at each step in `.0`, a burst whose commit
@@ -321,15 +287,14 @@ pub async fn workload_uploading(
     rng: &mut StdRng,
     cell: &LocalCell<MemDir>,
     epochs: &mut Vec<Model>,
-    (model, durable): (Model, usize),
+    model: Model,
     uploading: Option<Uploading<'_>>,
-) -> (usize, Model) {
-    let (durable, model, _) = run(rng, cell, epochs, (model, durable), uploading, false).await;
-    (durable, model)
+) {
+    run(rng, cell, epochs, model, uploading, false).await;
 }
 
 /// cladefs: runs a random workload as [`workload`] does, which also makes versions now and then:
-/// returns those it made too.
+/// returns those it made.
 #[allow(
     dead_code,
     reason = "the crash test's rounds make versions; Shuttle's, sharing these, don't"
@@ -339,9 +304,8 @@ pub async fn workload_versioning(
     cell: &LocalCell<MemDir>,
     epochs: &mut Vec<Model>,
     model: Model,
-    durable: usize,
-) -> (usize, Model, Vec<Made>) {
-    run(rng, cell, epochs, (model, durable), None, true).await
+) -> Vec<Made> {
+    run(rng, cell, epochs, model, None, true).await
 }
 
 /// The workloads' steps: as [`workload_uploading`] says, making versions if `versioning`, drawing
@@ -350,13 +314,13 @@ async fn run(
     rng: &mut StdRng,
     cell: &LocalCell<MemDir>,
     epochs: &mut Vec<Model>,
-    (model, durable): (Model, usize),
+    model: Model,
     uploading: Option<Uploading<'_>>,
     versioning: bool,
-) -> (usize, Model, Vec<Made>) {
+) -> Vec<Made> {
     let next_sequence = cell.info().unwrap().next_sequence;
     let versions = versioning.then(Vec::new);
-    let mut run = Run { cell, epochs, model, durable, open: Vec::new(), next_sequence, versions };
+    let mut run = Run { cell, epochs, model, open: Vec::new(), next_sequence, versions };
     for step in 0..STEPS {
         if versioning && rng.random_ratio(1, 12) {
             if run.version().await.is_err() {
@@ -378,12 +342,9 @@ async fn run(
             0..=3 => run.write_new(random_data(rng, 8)).await,
             4..=5 if !run.open.is_empty() => run.write_more(rng).await,
             6..=7 if !run.model.extents.is_empty() => run.free(rng),
-            // Cleaning, which commits durably, or a commit, durable or only ordered, setting the
-            // root or not.
-            8..=11 => run.commit(rng).await,
-            12 => run.flush().await,
-            // cladefs: the open segment closed between commits, as an uploader has it closed: its
-            // footer names commits only ordered, maybe (TASK-92.16).
+            8..=12 => run.commit(rng).await,
+            // cladefs: the open segment closed between commits, as an uploader has it closed
+            // (TASK-92.16).
             13 => cell.close_now().await.map(drop),
             // cladefs: a burst, a quarter of the time: each writes more than two segments.
             14 if rng.random_ratio(1, 4) => run.burst(rng).await,
@@ -393,7 +354,7 @@ async fn run(
             break;
         }
     }
-    (run.durable, run.model, run.versions.unwrap_or_default())
+    run.versions.unwrap_or_default()
 }
 
 /// What `cell` holds.
@@ -407,73 +368,9 @@ fn contents(cell: &LocalCell<MemDir>) -> Model {
     Model { extents, root: cell.root().unwrap() }
 }
 
-/// Round `round`'s first crash: a cell made in `dir`, a random workload run on it until its file
-/// system fails, from a random version on, as the host crashes, and the directory that crash
-/// leaves. Returns that, what each commit began with, the last made durable, and the round's RNG,
-/// to carry on.
-///
-/// cladefs: an ephemeral cell's first [`FAILING`] rounds fail from each operation of one workload in
-/// turn, those just after a checkpoint is put in place among them, which a random one all but never
-/// is.
-async fn crashed_round(
-    round: u64,
-    dir: MemDir,
-    first: First,
-    kept: Kept,
-) -> (MemDir, Vec<Model>, usize, StdRng) {
-    let mut rng = StdRng::seed_from_u64(if swept(round, kept) { 0 } else { round });
-    let cell = kept.made(dir.clone());
-    let mut epochs = vec![Model::default()];
-    let failing = rng.random_range(0..FAILING);
-    dir.fail_after(Some(if swept(round, kept) { round } else { failing }));
-    let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
-    drop(cell);
-    let crashed = stopped(&dir, first, round);
-    (crashed, epochs, durable, rng)
-}
-
-/// cladefs: whether round `round` is one of those that fail at each operation in turn
-/// ([`crashed_round`]).
-fn swept(round: u64, kept: Kept) -> bool {
-    kept == Kept::Ephemeral && round < FAILING
-}
-
-/// cladefs: how a round's cell first stops (board 5744).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum First {
-    /// Its host losing power: what its writes made durable kept, and any of the rest.
-    PowerLoss,
-    /// Its process killed, its host up: all it wrote kept, durable or not, its writes since their
-    /// syncs at the next power loss's mercy still.
-    #[allow(dead_code, reason = "the crash test's rounds kill; Shuttle's, sharing these, crash")]
-    Kill,
-    /// cladefs: its host losing power, what it kept of its unsynced writes garbage or torn at
-    /// times ([`MemDir::crash_corrupting`], TASK-680); and so its second crash.
-    #[allow(dead_code, reason = "the crash test's rounds tear; Shuttle's, sharing these, don't")]
-    TornPowerLoss,
-}
-
-/// cladefs: `dir` as `first` leaves it, its crash's seed `seed`.
-fn stopped(dir: &MemDir, first: First, seed: u64) -> MemDir {
-    match first {
-        First::PowerLoss => dir.crash(seed),
-        First::Kill => dir.killed(),
-        First::TornPowerLoss => dir.crash_corrupting(seed),
-    }
-}
-
-/// cladefs: `dir` as a second crash after `first` leaves it, its seed `seed`: torn as the first
-/// was, or not.
-fn crashed_again(dir: &MemDir, first: First, seed: u64) -> MemDir {
-    match first {
-        First::TornPowerLoss => dir.crash_corrupting(seed),
-        First::PowerLoss | First::Kill => dir.crash(seed),
-    }
-}
-
 /// What a directory holds: each file's path, with its length and a hash of its contents; and each
 /// directory's, with neither. cladefs: of a framed file's data, opened under the cell's keys
-/// (`UNKEPT_DEK`'s); of no other file's, its length alone: every raw file, log and framed object is
+/// (`UNKEPT_DEK`'s); of no other file's, its length alone: every raw file and framed object is
 /// encrypted under salts drawn at random (TASK-411.28), so their bytes differ from run to run, but
 /// not their lengths, nor what they hold.
 type Digest = BTreeMap<String, Option<(u64, u64)>>;
@@ -515,8 +412,7 @@ fn digest(dir: &MemDir) -> Digest {
     digest
 }
 
-/// The directories a round left, each named, in order: those its crashes left, and the one it
-/// ended with.
+/// The directories a round left, each named, in order: as each of its closings left it.
 pub type Left = Vec<(&'static str, Digest)>;
 
 /// What `run` returned, run twice at once, two futures of the test's task: a round's two runs, in
@@ -536,165 +432,123 @@ pub fn same(round: u64, first: &Left, second: &Left) {
     }
 }
 
-/// Round `round` of the recovering rounds, its cell in `dir`: it crashes in a random workload,
-/// recovers a prefix of its commits, carries on, and crashes again after a flush, keeping what it
-/// committed. Returns the directories it left, and whether its first crash was in a commit.
-pub async fn recovering(round: u64, dir: MemDir) -> (Left, bool) {
-    let Recovered { left, mid_commit, .. } =
-        recovering_after(round, dir, First::PowerLoss, Kept::Persistent).await;
-    (left, mid_commit)
+/// Files of a cell's that it did not close with, `has` being those it did, as an opening or a process
+/// before may have left: whatever they are called, they are nothing of the cell's, and go as it opens.
+fn leave_strays(dir: &MemDir, has: &BTreeSet<String>) {
+    let cell = base32_id::Padded(CELL.id);
+    for kind in ["segments", "extents", "open-segments", "open-extents"] {
+        for number in [0, 1, 2, 1000].map(base32_id::Padded) {
+            let path = format!("{kind}/{cell}/{number}");
+            if !has.contains(&path) && dir.open(&path, false).is_err() {
+                let stray = dir.create(&path, true).unwrap();
+                stray.write_at(&[0xa5; BLOCK], 0).unwrap();
+            }
+        }
+    }
 }
 
-/// What a recovering round saw.
-pub struct Recovered {
+/// `cell`, in `dir`, closed and opened again, as `kept` says, files left beside those it closed with:
+/// none if it can't be closed whole.
+async fn reopened(kept: Kept, cell: LocalCell<MemDir>, dir: &MemDir) -> Option<LocalCell<MemDir>> {
+    cell.close().await.ok()?;
+    drop(cell);
+    let files = dir.index().map(|index| index.files(CELL.id)).unwrap_or_default();
+    leave_strays(dir, &files);
+    let cell = kept.opened(dir.clone()).expect("a cell closed whole opens");
+    let data = |path: &String| path.starts_with("segments/") || path.starts_with("extents/");
+    let left = dir.files().into_iter().map(|(path, _)| path);
+    assert!(left.filter(data).all(|path| files.contains(&path)), "a file it closed without stays");
+    Some(cell)
+}
+
+/// What a closing round saw.
+pub struct Closed {
     /// The directories it left.
     pub left: Left,
-    /// Whether its first crash was in a commit.
-    pub mid_commit: bool,
-    /// cladefs: whether its cell recovered from a local checkpoint that a power loss could still
-    /// have undone, bringing back the one before it.
-    #[allow(dead_code, reason = "the crash test's ephemeral rounds count it; Shuttle has none")]
-    pub unsynced_checkpoint: bool,
+    /// Whether its cell closed whole each time.
+    pub whole: bool,
+    /// Whether its disk failed a thread of the cell's own first, framing ([`MemDir::failed_elsewhere`]).
+    #[allow(
+        dead_code,
+        reason = "Shuttle's rounds count them; the crash test's, sharing these, don't"
+    )]
+    pub elsewhere: bool,
 }
 
-/// cladefs: whether a power loss could bring back another local checkpoint than `dir` holds.
-fn has_unsynced_checkpoint(dir: &MemDir) -> bool {
-    let held = |dir: &MemDir| dir.files().into_iter().find(|(path, _)| path == "local-checkpoint");
-    let now = held(dir);
-    (0..8).any(|seed| held(&dir.crash(seed)) != now)
-}
-
-/// Round `round` of the recovering rounds, its cell first stopping as `first` says, then as
-/// [`recovering`] says. cladefs: killed first, its host up, it recovers past what it made durable,
-/// to what its unsynced writes hold: a power loss after it carried on and flushed keeps what it
-/// committed since (board 5744). And one as soon as it recovered leaves what opens as a prefix too:
-/// recovering removed nothing that only what it read, durable or not, says is not needed.
-pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept) -> Recovered {
-    let (crashed, epochs, durable, mut rng) = crashed_round(round, dir, first, kept).await;
-    let mut left = vec![("its first crash", digest(&crashed))];
-    let mid_commit = durable + 1 < epochs.len();
-
-    let unsynced_checkpoint = kept == Kept::Ephemeral && has_unsynced_checkpoint(&crashed);
-    // Those that fail at each operation in turn look for the few that leave such a checkpoint.
-    if swept(round, kept) && !unsynced_checkpoint {
-        return Recovered { left, mid_commit, unsynced_checkpoint };
+/// Round `round` of the closing rounds, its cell, kept as `kept` says, in `dir`: after each of its
+/// random workloads it closes, and opens again as of its last commit, nothing else that its directory
+/// has of it. Half the rounds' disks fail from a random operation of the first workload on: then it
+/// closes whole, or says that it can't.
+pub async fn closing(round: u64, dir: MemDir, kept: Kept) -> Closed {
+    let mut rng = StdRng::seed_from_u64(round);
+    let mut left = Vec::new();
+    let mut cell = kept.made(dir.clone());
+    let mut model = Model::default();
+    let failing = rng.random_range(0..FAILING);
+    dir.fail_after(rng.random_bool(0.5).then_some(failing));
+    let mut elsewhere = false;
+    for life in ["its first closing", "its second", "its third"] {
+        let before = cell.last_commit().unwrap();
+        let mut epochs = vec![model.clone()];
+        workload(&mut rng, &cell, &mut epochs, model).await;
+        let failed = dir.has_failed();
+        elsewhere |= dir.failed_elsewhere();
+        dir.fail_after(None);
+        // One that failed closes whole only if it had committed nothing.
+        let last = cell.last_commit().unwrap_or(before);
+        let Some(opened) = reopened(kept, cell, &dir).await else {
+            assert!(failed, "round {round}: a cell whose disk failed it nothing didn't close");
+            return Closed { left, whole: false, elsewhere };
+        };
+        cell = opened;
+        let epoch = (last - before) as usize;
+        model = epochs.swap_remove(epoch);
+        assert_eq!(contents(&cell), model, "round {round}, {life}: epoch {epoch} differs");
+        left.push((life, digest(&dir)));
+        // What it holds is sealed, and minting resumes past it.
+        let info = cell.info().unwrap();
+        for (extent, _) in cell.extents().unwrap() {
+            assert!(extent.sequence < info.next_sequence, "round {round}, {life}");
+            let error = cell.write(extent, 0, &[0; BLOCK]).await.expect_err("rewrote an extent");
+            assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(extent)));
+        }
     }
-    let recovered = |dir: MemDir, after: &str| {
-        let cell = (kept.opened(dir))
-            .unwrap_or_else(|e| panic!("round {round}, {after}: the cell doesn't open: {e:?}"));
-        let epoch = cell.last_commit().unwrap() as usize;
-        assert!(
-            (durable..epochs.len()).contains(&epoch),
-            "round {round}, {after}: recovered epoch {epoch}, of {durable}..{}",
-            epochs.len()
-        );
-        assert_eq!(contents(&cell), epochs[epoch], "round {round}, {after}: epoch {epoch} differs");
-        (cell, epoch)
-    };
-    let (cell, epoch) = recovered(crashed.clone(), "crashed");
-    // Of what recovering from a checkpoint not synced left, a power loss keeps what it will: the
-    // checkpoint before it, say, and the removal of a segment that one alone names.
-    for seed in 0..if unsynced_checkpoint { 64 } else { 1 } {
-        let lost = crashed_again(&crashed, first, round + (2 + seed) * ROUNDS);
-        drop(recovered(lost, "crashed as it recovered"));
-    }
-    // What it recovered is sealed, and minting resumes past it.
-    let info = cell.info().unwrap();
-    for (extent, _) in cell.extents().unwrap() {
-        assert!(extent.sequence < info.next_sequence, "round {round}");
-        let error = cell.write(extent, 0, &[0; BLOCK]).await.expect_err("rewrote a sealed extent");
-        assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(extent)));
-    }
-
-    // It carries on, and crashing again after a flush keeps what it committed. Its write-ahead
-    // log's footers, the open segment closed by a last commit of what it wrote since, say what
-    // it holds, and spent: the frees of extents freed while open among them (TASK-160.15), which
-    // the cell's audit replays at each closing (TASK-165.9).
-    let recovered = epochs[epoch].clone();
-    let mut epochs = vec![recovered.clone()];
-    let (_, model) = workload(&mut rng, &cell, &mut epochs, recovered, 0).await;
-    cell.flush().await.unwrap_or_else(|e| panic!("round {round}: a commit failed: {e:?}"));
-    epochs.push(model);
-    rebuilds(round, &cell).await;
-    let durable = epochs.len() - 1;
-    drop(cell);
-    let crashed = crashed_again(&crashed, first, round + ROUNDS);
-    left.push(("its second crash", digest(&crashed)));
-    let cell = kept.opened(crashed.clone()).unwrap();
-    assert_eq!(contents(&cell), epochs[durable], "round {round}: carrying on");
-    // And closing its open segment, its footers say what it holds.
-    rebuilds(round, &cell).await;
-    drop(cell);
-    left.push(("its last directory", digest(&crashed)));
-    Recovered { left, mid_commit, unsynced_checkpoint }
-}
-
-/// Checks that `cell`'s footers, its open segment closed by a commit, say what it holds as of that
-/// commit: its extents, its root, and what it spent, which its audit asserts as it closes it
-/// (TASK-165.9's AC #5).
-async fn rebuilds(round: u64, cell: &LocalCell<MemDir>) {
+    assert_eq!(left.len(), LIVES);
+    // Its open segment closed by a commit, its footers say what it holds as of that commit, which its
+    // audit asserts as it closes it (TASK-165.9's AC #5).
     cell.close_segment().unwrap();
     cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: a commit failed: {e:?}"));
+    Closed { left, whole: true, elsewhere }
 }
 
-/// cladefs: round `round` of the versioning rounds: a cell crashing in a random workload that
-/// makes versions, stopping first as `first` says, recovers a prefix of its commits, as
-/// [`recovering`] checks, and holds the versions of that prefix's commits, each it made local
-/// among them, none lost and none of a commit it lost; carrying on and crashing again, it holds
-/// every version made local still (TASK-476).
+/// cladefs: round `round` of the versioning rounds: a cell that makes versions in its random workloads
+/// has them, each at its commit, once closed and opened again, as long as its bucket lacks them
+/// (TASK-476).
 #[allow(
     dead_code,
     reason = "the crash test's rounds make versions; Shuttle's, sharing these, don't"
 )]
-pub async fn versioning(round: u64, first: First) {
+pub async fn versioning(round: u64) {
     let mut rng = StdRng::seed_from_u64(round);
     let dir = MemDir::serial();
-    let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
-    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
-    let mut epochs = vec![Model::default()];
-    dir.fail_after(Some(rng.random_range(0..600)));
-    let (durable, _, made) =
-        workload_versioning(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
-    drop(cell);
-    let crashed = stopped(&dir, first, round);
-    let cell = LocalCell::open(crashed.clone(), OPTIONS)
-        .unwrap_or_else(|e| panic!("round {round} ({first:?}): the cell doesn't open: {e:?}"));
-    let epoch = cell.last_commit().unwrap() as usize;
-    assert!(
-        (durable..epochs.len()).contains(&epoch),
-        "round {round} ({first:?}): recovered epoch {epoch}, of {durable}..{}",
-        epochs.len()
-    );
-    assert_eq!(contents(&cell), epochs[epoch], "round {round} ({first:?}): epoch {epoch} differs");
-    for made in made.iter().filter(|made| made.commit.is_some()) {
-        assert_eq!(made.commit, Some(made.epoch as u64), "round {round}: {made:?}'s commit");
-        assert!(made.epoch <= epoch, "round {round} ({first:?}): {made:?} local, past {epoch}");
+    let kept = Kept::Persistent;
+    let mut cell = kept.made(dir.clone());
+    let mut model = Model::default();
+    let mut expected: Vec<(u64, NewVersion)> = Vec::new();
+    for life in 0..LIVES {
+        let before = cell.last_commit().unwrap();
+        let mut epochs = vec![model.clone()];
+        let made = workload_versioning(&mut rng, &cell, &mut epochs, model).await;
+        for made in &made {
+            let commit = before + made.epoch as u64;
+            assert_eq!(made.commit, Some(commit), "round {round}, life {life}: {made:?}'s commit");
+            expected.push((commit, made.cut));
+        }
+        let last = cell.last_commit().unwrap();
+        cell = reopened(kept, cell, &dir).await.expect("a disk that failed nothing");
+        model = epochs.swap_remove((last - before) as usize);
+        assert_eq!(cell.last_commit().unwrap(), last, "round {round}, life {life}");
+        assert_eq!(contents(&cell), model, "round {round}, life {life}");
+        assert_eq!(cell.local_versions(0), expected, "round {round}, life {life}");
     }
-    let mut expected: Vec<(u64, NewVersion)> = (made.iter())
-        .filter(|made| made.epoch <= epoch)
-        .map(|made| (made.epoch as u64, made.cut))
-        .collect();
-    assert_eq!(
-        cell.local_versions(0),
-        expected,
-        "round {round} ({first:?}): the versions recovered at epoch {epoch}, of {made:?}"
-    );
-
-    // Carrying on, making more, then a commit and a crash: every version made local is there.
-    let mut later = vec![epochs[epoch].clone()];
-    let (_, model, more) =
-        workload_versioning(&mut rng, &cell, &mut later, epochs[epoch].clone(), 0).await;
-    cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: a commit failed: {e:?}"));
-    let last = cell.last_commit().unwrap();
-    for made in &more {
-        let commit = epoch as u64 + made.epoch as u64;
-        assert_eq!(made.commit, Some(commit), "round {round}: {made:?}'s commit");
-        expected.push((commit, made.cut));
-    }
-    drop(cell);
-    let crashed = crashed_again(&crashed, first, round + ROUNDS);
-    let cell = LocalCell::open(crashed.clone(), OPTIONS).unwrap();
-    assert_eq!(cell.last_commit().unwrap(), last, "round {round} ({first:?}): carrying on");
-    assert_eq!(contents(&cell), model, "round {round} ({first:?}): carrying on");
-    assert_eq!(cell.local_versions(0), expected, "round {round} ({first:?}): carrying on");
 }

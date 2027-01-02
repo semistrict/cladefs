@@ -319,8 +319,7 @@ struct Batch<'a> {
 }
 
 impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
-    /// Adds the segments of the cell's write-ahead log whose commits are durable to the writer, to
-    /// be uploaded as they are, after those uploading (`in_flight`), as many as may upload at once
+    /// Adds the cell's closed segments to the writer, to be uploaded as they are, after those uploading (`in_flight`), as many as may upload at once
     /// with them: the rest stay in the cell, unread, until those are uploaded. If `close`, the
     /// cell closes its open segment first if fewer wait: for a commit waiting for its upload, a
     /// fork, the interval up, or the uploader stopping; for no other, as the commits no one waits
@@ -351,23 +350,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cell = self.cell();
         let mut untake = UntakeOnDrop { cell, numbers: Vec::new() };
         let room = in_flight.room();
-        // What a waiter wants is durable; then closed, if fewer segments wait than may upload, and
-        // what the closing closed durable too. Skip when nothing is pending so the uploader's
-        // startup probe (`upload_closed = true`) does not immediately settle a freshly restored
-        // fork's deferred durability (board 7420). If flushing a newer commit fails transiently,
-        // still try taking any already-durable earlier WAL prefix first so uploads can release
-        // local storage before retrying the flush (review 257 #1405).
-        let mut flush_err: Option<Failure> = None;
-        let pre_flush_res: Option<Result<(), anyhow::Error>> =
-            if cell.flush_pending() { Some(cell.flush().await) } else { None };
-        if let Some(Err(err)) = pre_flush_res {
-            if is_transient_io(&err) {
-                flush_err = Some(err.into());
-            } else {
-                return Err(err.into());
-            }
-        }
-        // Take ready segments without blocking inside `wait_for_writings` so the uploader run loop
+        // Take ready segments without waiting for their framings so the uploader run loop
         // keeps polling in-flight uploads and acknowledgements while a background framer retries
         // transient disk errors (review 250 #1343, review 255 #1389).
         let crate::cell::ClosedForUpload {
@@ -375,18 +358,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             mut waiting_for_background_framer,
             mut deferred_retry,
         } = cell.take_closed_or_pending(room).await?;
-        if let Some(err) = flush_err {
-            if closed.is_empty() {
-                return Err(err);
-            }
-            log::warn!(
-                "cladefs: deferring flush error for cell {} while uploading {} already-durable \
-                 WAL segment(s): {err}",
-                cell.description().cell,
-                closed.len()
-            );
-            deferred_retry = true;
-        }
         untake.numbers.extend(closed.iter().map(|seg| seg.number));
         let mut closing =
             close && closed.len() < room && !waiting_for_background_framer && !deferred_retry;
@@ -410,7 +381,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     false => cell.start_close_for_upload(true).await?,
                 };
-                cell.flush().await?;
                 let more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
                 Ok::<_, anyhow::Error>((closed_now, more_ready))
             }

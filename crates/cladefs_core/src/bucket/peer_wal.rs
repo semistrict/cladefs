@@ -25,7 +25,7 @@ use local_cell::peer_wal::{
 use object_store::memory::InMemory;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -194,8 +194,8 @@ impl Cluster {
         Ok(ManuallyDrop::new(kept_in(path, of, &self.bucket, self.keeping()).await?))
     }
 
-    /// The cell as the first host has it, with commit 1 in the bucket, and commit 2 on that host's
-    /// disk alone: made while no peer was to be found and the bucket took no segments, it was
+    /// The cell as the first host has it, with commit 1 in the bucket, and commit 2 on that host
+    /// alone: made while no peer was to be found and the bucket took no segments, it was
     /// answered to nobody, and who asked gave up. The peer is back since; the bucket isn't.
     async fn with_commit_2_on_its_host_alone(&self) -> ManuallyDrop<OpenCell> {
         let open = self.opened_by("first").await.unwrap();
@@ -207,16 +207,6 @@ impl Cluster {
         assert!(answer.is_err(), "answered with no peer and no bucket: {answer:?}");
         self.peer.away.store(false, Relaxed);
         open
-    }
-
-    /// The cell opened again by the first host's next daemon, from what the last one, killed, left
-    /// on its disk.
-    async fn restarted(&self, killed: ManuallyDrop<OpenCell>) -> ManuallyDrop<OpenCell> {
-        let to = self.dir.path().join("restarted");
-        // A copy: the killed daemon's open cell, in this process still, holds the directory's lock.
-        host_fs::blocking_async(|| local_cell::pages::shared().write_back_all()).await.unwrap();
-        copy_dir(killed.path().to_owned(), to.clone()).await;
-        ManuallyDrop::new(reopened(to, self.keeping()).await.unwrap())
     }
 
     /// Commits on after commit 2, which `open`'s host alone has. No commit is answered until the
@@ -271,31 +261,6 @@ impl Cluster {
 async fn commit(open: &OpenCell, n: u8) -> Result<(), Errno> {
     write(open, n.into(), &pattern(n, BLOCK)).await;
     open.commit_ordered(Some(&[n])).await
-}
-
-async fn copy_dir(from: PathBuf, to: PathBuf) {
-    let mut dirs = vec![(from, to)];
-    while let Some((from, to)) = dirs.pop() {
-        aio::create_dir(&to).await.unwrap();
-        let mut entries = aio::read_dir(&from).await.unwrap();
-        while let Some(entry) = entries.next_entry().await.unwrap() {
-            let to = to.join(entry.file_name());
-            if entry.file_type().await.unwrap().is_dir() {
-                dirs.push((entry.path(), to));
-            } else {
-                aio::copy(entry.path(), to).await.unwrap();
-            }
-        }
-    }
-}
-
-/// A commit the daemon recovered from its host's disk was never sent to a peer.
-#[tokio::test(flavor = "multi_thread")]
-async fn no_peer_answers_past_a_commit_recovered_from_the_disk() {
-    let cluster = Cluster::new().await;
-    let killed = cluster.with_commit_2_on_its_host_alone().await;
-    let open = cluster.restarted(killed).await;
-    cluster.commits_past_commit_2(open).await;
 }
 
 /// A commit whose `fsync` gave up waiting was taken to be sent to a peer, and never was.
@@ -520,35 +485,32 @@ async fn a_taker_whose_peer_goes_away_midway_finds_all_of_the_cell_later() {
     cluster.a_taker_finds(last).await;
 }
 
-/// The names in the directory of `cell`'s files of `kind` in `dir`, a host's of the cell, but the
-/// spare logs it keeps, which hold nothing.
+/// The names in the directory of `cell`'s files of `kind` in `dir`, a host's of the cell.
 async fn listed(dir: &Path, kind: &str, cell: CellId) -> Vec<OsString> {
     let of = dir.join(kind).join(base32_id::Padded(cell.id).to_string());
     let (mut entries, mut names) = (aio::read_dir(of).await.unwrap(), Vec::new());
     while let Some(entry) = entries.next_entry().await.unwrap() {
         names.push(entry.file_name());
     }
-    names.retain(|name| !name.as_encoded_bytes().starts_with(b"spare-"));
     names
 }
 
-/// A host that has a log of the cell from before, as one it lost and got back would, goes by its
-/// peer's all the same: its own, which ends before that, goes before the cell is opened, and a
-/// takeover cut short leaves nothing of either, nor does what an earlier one left count.
+/// A host that had the cell before, and has files of it still, goes by the bucket and its peer once it
+/// gets the cell back: neither its own files count, nor what a takeover cut short left, and they go
+/// as the cell opens.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_host_whose_log_is_behind_its_peers_reads_its_peers() {
+async fn a_host_with_files_from_before_reads_its_peer() {
     let cluster = Cluster::new().await;
-    let open = cluster.opened_by("first").await.unwrap();
+    let before = cluster.dir.path().join("before");
+    let open = ManuallyDrop::into_inner(cluster.opened_by("before").await.unwrap());
     write(&open, 1, &pattern(1, BLOCK)).await;
     open.commit(Some(&[1])).await.unwrap();
+    open.close().await.unwrap();
+    let open = cluster.opened_by("first").await.unwrap();
     cluster.gated.no_segments.store(true, Relaxed);
     for n in 2..=4 {
         commit(&open, n).await.unwrap();
     }
-    let behind = cluster.dir.path().join("behind");
-    host_fs::blocking_async(|| local_cell::pages::shared().write_back_all()).await.unwrap();
-    copy_dir(open.path().to_owned(), behind.clone()).await;
-    assert_ne!(listed(&behind, "logs", cluster.cell).await, [""; 0], "it has no log of its own");
     // Large enough for a file of its own.
     write(&open, 5, &pattern(5, 4 << 20)).await;
     open.commit_ordered(Some(&[5])).await.unwrap();
@@ -556,22 +518,20 @@ async fn a_host_whose_log_is_behind_its_peers_reads_its_peers() {
     for n in 6..=9 {
         commit(&open, n).await.unwrap();
     }
-    // As a crash left it of a takeover before.
-    let extents = behind.join("extents").join(base32_id::Padded(cluster.cell.id).to_string());
-    aio::write(extents.join(base32_id::Padded(900).to_string()), b"stopped").await.unwrap();
+    // As a takeover before left it.
+    let extents = before.join("extents").join(base32_id::Padded(cluster.cell.id).to_string());
+    let stopped = extents.join(base32_id::Padded(900).to_string());
+    aio::write(&stopped, b"stopped").await.unwrap();
     for lost_after in [3, 7] {
         cluster.peer.lost_after.store(lost_after, Relaxed);
-        let refused = reopened(behind.clone(), cluster.keeping()).await.map(|_| ()).unwrap_err();
+        let refused = reopened(before.clone(), cluster.keeping()).await.map(|_| ()).unwrap_err();
         assert_eq!(refused.errno(), Some(Errno::EBUSY), "{refused:?}");
-        for kind in ["segments", "extents", "logs", "open-segments", "open-extents"] {
-            let left = listed(&behind, kind, cluster.cell).await;
-            assert_eq!(left, [""; 0], "{kind}, its peer lost after {lost_after} records");
-        }
     }
 
     cluster.peer.lost_after.store(0, Relaxed);
-    let found = ManuallyDrop::new(reopened(behind, cluster.keeping()).await.unwrap());
+    let found = ManuallyDrop::new(reopened(before, cluster.keeping()).await.unwrap());
     assert_eq!(found.root(), Ok(vec![9]));
+    assert!(!stopped.exists(), "a file of no extent of the cell's stayed");
     let mut data = vec![0; 4 << 20];
     let extent = ExtentId { cell: cluster.cell.id, sequence: 5 };
     found.read(extent, 0, &mut [VolatileSliceMut::from(&mut data[..])]).await.unwrap();

@@ -596,14 +596,13 @@ impl Vm {
     pub(super) fn version(&self) -> Result<serde_json::Value, Error> {
         let cell = self.cell().cell();
         if self.cell().is_ephemeral() {
-            // Its VM, paused, is about to go elsewhere: what it was answered for is local before it
-            // does, or it is told now, while it is whole and can go on here, as its disks' cells
-            // are (`Request::Mappings`).
+            // Its VM, paused, is about to go elsewhere: a cell that failed says so now, as its disks'
+            // cells do (`Request::Mappings`).
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             (self.runtime)
                 .block_on(Box::pin(async {
                     self.cell().commit_image_frees().await?;
-                    self.cell().flush_commits().await
+                    self.cell().committed().map(drop)
                 }))
                 .map_err(|errno| Error::cell("committing its memory cell", errno))?;
             return Ok(serde_json::json!({

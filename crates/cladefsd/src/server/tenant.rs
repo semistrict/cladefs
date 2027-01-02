@@ -468,14 +468,14 @@ impl Tenant {
     }
 
     /// cladefs: `EACCES` if it is granted and the cell at `path` is another tenant's cell, or
-    /// cell (TASK-364), as its description says, read before it is opened, which would take its
-    /// cell from its writer: the daemon makes its own cells alone in its directory, but
-    /// for the versions of others' its VM manager gives it, which it restores from, as forks of its
-    /// own; and a cell put there by other means is no more its than it was.
+    /// cell (TASK-364), asked before it is opened, which would take its cell from its writer: the
+    /// daemon makes its own cells alone in its directory, but for the versions of others' its VM
+    /// manager gives it, which it restores from, as forks of its own; and a cell put there by other
+    /// means is no more its than it was.
     pub(super) fn reaches(&self, path: &Path) -> Result<(), Errno> {
         let Some(id) = self.granted() else { return Ok(()) };
-        match local_cell::upload::blocking(|| local_cell::host_cell(path)) {
-            Ok(cell) if cell.tenant != id => Err(Errno::EACCES),
+        match self.daemon.host.local().cell_at(path) {
+            Some(described) if described.cell.tenant != id => Err(Errno::EACCES),
             // No cell yet, which it makes of its own cell; or one its opening fails, saying why.
             _ => Ok(()),
         }

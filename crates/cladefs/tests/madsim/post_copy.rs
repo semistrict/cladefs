@@ -801,6 +801,14 @@ pub(super) async fn paused_writer(
         .unwrap()
 }
 
+/// Has the open segment of `cell`, which a guest on this host has open, close: what it committed is
+/// in files from now on that change no more, which a move takes along for as long as the bucket lacks
+/// them.
+async fn close_segment(cell: CellId) {
+    let open = serving().await.simulated_open_cell(cell).await.unwrap();
+    open.local().close_now().await.unwrap();
+}
+
 #[madsim::test]
 async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     let (bucket, gate) = world();
@@ -1330,6 +1338,8 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                     source.allow_cell_pre_copy(allow).await.unwrap();
                 }
                 sqlite::migration_marker(&sqlite, db_id, true).await;
+                close_segment(disk_id).await;
+                close_segment(db_id).await;
                 for req in &copies {
                     let warm = target.pre_copy_cell_handover(req.clone()).await.unwrap();
                     let warm = warm.into_inner();
@@ -1393,14 +1403,38 @@ async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
     let mgr = manager();
     let mut plans = Vec::new();
     for (kind, secret) in [(CellKind::Disk, 91), (CellKind::Sqlite, 92)] {
-        let plan = placing_idle(secret, made_cell(&mgr, kind, FsyncLevel::Ordered).await, (10, 12));
+        let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
+        plans.push(placing_idle(secret, cell, (10, 12)));
+    }
+    // What the bucket has of a cell doesn't go with it.
+    gate.hold_writes(Some(holds_data));
+    let [disk, db] = [0, 1].map(|n: usize| CellId { tenant: 0, id: plans[n].cells[0].cell });
+    nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(disk).await.unwrap();
+            let sequence = g.next_sequence().await.unwrap();
+            let extent = cladefs::ExtentId { cell: disk.id, sequence };
+            g.write(extent, 0, &block_of(91, sequence)).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            close_segment(disk).await;
+            g.close();
+            let writing = madsim::task::spawn_local(async move {
+                let g = sqlite::seed_database(db).await;
+                close_segment(db).await;
+                Arc::into_inner(g).unwrap().close();
+            });
+            writing.await.unwrap();
+        })
+        .await
+        .unwrap();
+    for plan in &plans {
         let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
         mgr.spawn(async move { connect(1).await.allow_cell_pre_copy(grant).await.unwrap() })
             .await
             .unwrap();
-        plans.push(plan);
     }
-    let mut cold = [None; 2];
+    let mut cold = [0; 2];
     for attempt in 0..2 {
         if attempt == 1 {
             restart_host(nodes[1].id()).await;
@@ -1424,7 +1458,7 @@ async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
             let stats = copied.await.unwrap().unwrap().into_inner();
             assert_eq!((stats.rounds, stats.reused_bytes), (1, 0));
             assert!(stats.transferred_bytes > 0);
-            assert_eq!(*cold.get_or_insert(stats.transferred_bytes), stats.transferred_bytes);
+            *cold = stats.transferred_bytes;
         }
     }
     let bad = plans[1].cells[0].cell;
@@ -1432,19 +1466,26 @@ async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
     let staged = cell_dirs(&nodes[1], &roots[1]).await;
     let cells: std::collections::BTreeSet<_> = staged.iter().map(|&(cell, _)| cell).collect();
     assert_eq!(cells, plans.iter().map(|plan| plan.cells[0].cell).collect());
+    let (damaged, stale): (Vec<_>, Vec<_>) = staged.into_iter().partition(|&(cell, _)| cell == bad);
+    // The segments, which the cell moves with.
+    let segments: Vec<PathBuf> = host_fs::walk_disk(nodes[1].id())
+        .into_iter()
+        .filter(|(_, stat)| !stat.dir && stat.len > 0)
+        .map(|(path, _)| Path::new("/").join(path))
+        .filter(|path| damaged.iter().any(|(_, stage)| path.starts_with(stage.join("segments"))))
+        .collect();
+    assert!(!segments.is_empty(), "a live copy has no closed segment: {damaged:?}");
     nodes[1]
         .spawn(async move {
             host_fs::may_block(|| {
-                for (cell, stage) in staged {
-                    if cell == bad {
-                        let store = stage.join(local_cell::DESCRIPTION);
-                        let mut bytes = host_fs::read(&store).unwrap();
-                        bytes[0] ^= 1;
-                        host_fs::write(&store, &bytes).unwrap();
-                    } else {
-                        // Stale files left by an earlier round must disappear.
-                        host_fs::write(stage.join("obsolete"), b"old").unwrap();
-                    }
+                for segment in segments {
+                    let mut bytes = host_fs::read(&segment).unwrap();
+                    bytes[0] ^= 1;
+                    host_fs::write(&segment, &bytes).unwrap();
+                }
+                for (_, stage) in stale {
+                    // Stale files left by an earlier round must disappear.
+                    host_fs::write(stage.join("obsolete"), b"old").unwrap();
                 }
             });
         })
@@ -1461,10 +1502,7 @@ async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
         } else {
             let Received { answer: installed, at_once } =
                 received(&mgr, &offered, 2).await.unwrap();
-            assert!(
-                !at_once
-                    || (installed.reused_bytes > 0 && installed.transferred_bytes < cold.unwrap())
-            );
+            assert!(!at_once || (installed.reused_bytes > 0 && installed.transferred_bytes < cold));
         }
         let head = head::get(&*bucket, id).await.unwrap().unwrap();
         assert_eq!(head.token, 12);
@@ -1479,10 +1517,9 @@ async fn a_restarted_receiver_rechecks_a_copy_before_accepting() {
     }
 }
 
-// Reusing disposable data must meet the same placement and recovery
-// conditions as a fresh hand-over, even after a failed directory removal.
+// Reusing disposable data must meet the same placement conditions as a fresh hand-over.
 #[madsim::test]
-async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
+async fn a_draining_disk_prevents_installation() {
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, DiskPlacementMode, PreCopyCellHandoverRequest,
         SetDiskGovernanceRequest,
@@ -1523,50 +1560,27 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
         .await
         .unwrap();
     let staged = cell_dirs(&nodes[1], &roots[1]).await;
-    let [(_, stage)] = &staged[..] else { panic!("one live copy expected: {staged:?}") };
-    let stage = stage.clone();
-    nodes[1]
-        .spawn(async move {
-            host_fs::may_block(|| {
-                let bytes = host_fs::read(stage.join(local_cell::DESCRIPTION)).unwrap();
-                host_fs::write(stage.join(local_cell::DELETED), &bytes).unwrap();
-            });
-        })
-        .await
-        .unwrap();
+    assert_eq!(staged.len(), 1, "one live copy expected: {staged:?}");
     let request = mgr
         .spawn(async move {
             let mut dst = connect(2).await;
-            for placement in
-                [DiskPlacementMode::DiskPlacementReadWrite, DiskPlacementMode::DiskPlacementDrain]
-            {
-                dst.set_disk_governance(SetDiskGovernanceRequest {
-                    id: "disk-0".into(),
-                    placement: Some(placement as i32),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-                let err = receive_cell(req.clone()).await.unwrap_err();
-                if placement == DiskPlacementMode::DiskPlacementReadWrite {
-                    assert!(err.message().contains("reserved control file"), "{err}");
-                } else {
-                    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
-                }
-            }
-            dst.set_disk_governance(SetDiskGovernanceRequest {
+            let placing = |placement: DiskPlacementMode| SetDiskGovernanceRequest {
                 id: "disk-0".into(),
-                placement: Some(DiskPlacementMode::DiskPlacementReadWrite as i32),
+                placement: Some(placement as i32),
                 ..Default::default()
-            })
-            .await
-            .unwrap();
+            };
+            let drain = placing(DiskPlacementMode::DiskPlacementDrain);
+            dst.set_disk_governance(drain).await.unwrap();
+            let err = receive_cell(req.clone()).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+            let read_write = placing(DiskPlacementMode::DiskPlacementReadWrite);
+            dst.set_disk_governance(read_write).await.unwrap();
             req
         })
         .await
         .unwrap();
     let h = head::get(&*bucket, CellId { tenant: 0, id: cell }).await.unwrap().unwrap();
-    assert_eq!(h.token, 10, "moved with neither its disk nor its files as they must be");
+    assert_eq!(h.token, 10, "moved to a disk that drains");
     mgr.spawn(async move {
         receive_cell(request).await.unwrap();
     })
@@ -1810,6 +1824,9 @@ async fn cancel_during_destination_setup_prevents_the_next_round() {
     let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    // Its files have something to copy for as long as its bucket lacks it.
+    gate.hold_writes(Some(holds_data));
+    paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let plan = CellHandover {
         tenant: 0,
         secret: vec![73; 32],
@@ -2679,34 +2696,39 @@ async fn an_abort_asked_where_an_old_copy_is_fences_no_writer() {
 }
 
 /// A target whose disk fails as it gives up a copy it had staged may keep any part of it (board 19979).
-/// Asked again for the same offer once the disk is back, it moves the cell to a whole copy: that one,
-/// if it could not even begin to remove it.
+/// Asked again for the same offer once the disk is back, it moves the cell to a new copy, whole, and
+/// removes what the disk kept of the others.
 #[madsim::test]
 async fn a_staged_copy_removed_in_part_becomes_no_cell() {
     use cladefs::cladefsd::migration::TargetFault;
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
+    let mut in_part = 0;
     for ephemeral in [true, false, true, false] {
         let (plan, written) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
+        let cell = plan.cells[0].cell;
+        let copies = async || {
+            let dirs = cell_dirs(&nodes[1], &roots[1]).await;
+            dirs.into_iter().filter(|&(of, _)| of == cell).count()
+        };
         let offered = mgr.spawn(start(plan)).await.unwrap();
-        loop {
+        let receiving = || {
+            let offered = offered.clone();
+            mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await })
+        };
+        for _ in 0..8 {
             arm(&nodes[1], Some(TargetFault::StagedWhole)).await;
-            let asked = offered.clone();
-            let mut receiving =
-                mgr.spawn(async move { connect(2).await.receive_cell_handover(asked).await });
-            // It is held once it staged a copy, or moves the cell to one staged before.
+            let mut receiving = receiving();
             tokio::select! {
                 biased;
                 () = held(&nodes[1], 1) => {}
-                moved = &mut receiving => match moved.unwrap() {
-                    Ok(_) => break,
-                    Err(failed) => {
-                        assert!(failed.message().contains("buggify: failed"), "{failed}");
-                        continue;
-                    }
-                },
+                failed = &mut receiving => {
+                    let failed = failed.unwrap().unwrap_err();
+                    assert!(failed.message().contains("buggify: failed"), "{failed}");
+                    continue;
+                }
             }
             host_fs::faults::set(host_fs::faults::Odds { fail: 0.5, reads: 0.0 });
             arm(&nodes[1], None).await;
@@ -2715,8 +2737,20 @@ async fn a_staged_copy_removed_in_part_becomes_no_cell() {
             assert!(failed.message().contains("interrupted as it staged"), "{failed}");
         }
         arm(&nodes[1], None).await;
+        in_part += copies().await;
+        while let Err(failed) = receiving().await.unwrap() {
+            assert!(failed.message().contains("buggify: failed"), "{failed}");
+        }
         written.check(&nodes[1]).await;
+        let removed = async {
+            while copies().await > 1 {
+                madsim::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let removed = madsim::time::timeout(Duration::from_secs(600), removed).await;
+        removed.expect("what the disk kept of the copies given up stays");
     }
+    assert!(in_part > 0, "every removal went through, on a disk that fails every other call");
 }
 
 /// A host that made a version of a cell still opens it once the cell was handed over and what it

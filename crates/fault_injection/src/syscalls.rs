@@ -106,6 +106,13 @@ pub fn sync_calls() -> Vec<Call> {
         .collect()
 }
 
+/// The calls that take a file or a directory out of the directory it is in: those a disk failing, or
+/// read-only for a while, fails (`EIO`, `EROFS`), leaving the file. Their first argument is that
+/// directory's descriptor ([`Rule::under`]), as where a whole tree is removed.
+pub fn removal_calls() -> Vec<Call> {
+    vec![Call::any(libc::SYS_unlinkat)]
+}
+
 /// Which threads a rule fails the calls of, by the name each has (`/proc/<tid>/comm`, 15 bytes at
 /// most): each name a prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]

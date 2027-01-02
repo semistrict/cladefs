@@ -48,8 +48,8 @@ impl LiveCell {
             cell,
             owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
         };
-        let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
-            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
+        let inherited = |to: &HostDir| -> anyhow::Result<()> {
+            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, to)?)
         };
         let forking = host_cell::fork_ephemeral_on(
             &self.host,
@@ -88,7 +88,7 @@ impl LiveCell {
 
     /// cladefs: forks the open cell into a pre-allocated `cell` after checking cross-tenant fork
     /// permission ([`host_cell::may_fork_into`]), so daemon restore forks can place directly at
-    /// `<disk>/cells/<TENANT>/<CELL>` without losing deferred durability (board 7420).
+    /// `<disk>/cells/<TENANT>/<CELL>`.
     pub async fn fork_into(&self, path: impl AsRef<Path>, cell: CellId) -> Result<(), Error> {
         let forking = async {
             let admitted = self.admit(Changing::Cell)?;
@@ -136,8 +136,8 @@ impl LiveCell {
         };
         // cladefs: what is attached to it stays attached to the fork, a restored VM's too; and what
         // is public of it, and what it was forked from.
-        let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
-            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
+        let inherited = |to: &HostDir| -> anyhow::Result<()> {
+            Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, to)?)
         };
         host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
         host_cell::fork_on(&self.host, admitted.local(), uploader, path, child, inherited).await

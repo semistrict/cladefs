@@ -52,8 +52,7 @@ mod cladefs_direct_io_guard {
     // `sched_process_exec` untags the child TGID). `build_open_flags` strips `__FMODE_EXEC` on
     // userspace `open(2)`.
     const FMODE_EXEC: u32 = 0x20;
-    // Allows tiny metadata markers (21 B `.unmade.new`, small key files) while failing any
-    // buffered cell/WAL/cache read or write.
+    // Allows small key files while failing any buffered cell/WAL/cache read or write.
     const BUFFERED_IO_FAIL_MIN_BYTES: i64 = 512;
 
     #[fexit(function = "ext4_buffered_write_iter")]

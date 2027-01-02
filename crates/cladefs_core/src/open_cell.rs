@@ -58,8 +58,6 @@ use std::sync::Arc;
 
 mod commits;
 mod forks;
-mod last_commits;
-pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST};
 mod live;
 mod offering;
 mod versions;

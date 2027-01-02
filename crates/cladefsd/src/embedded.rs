@@ -26,9 +26,6 @@
 //! that process is gone ([`EmbeddedCell::serve_to`]), as a connection is once its VM process hangs
 //! up: what asks for its cell then waits for the backend to let it go, rather than being refused
 //! `EBUSY` for a writer whose VM process the daemon has yet to see gone (board 17483).
-//!
-//! Its ordered commits are made local in the background by [`crate::server::flush_behind`], as a
-//! connection's are, and stopped before it lets its cell go.
 
 use crate::Daemon;
 use crate::cells::{self, CellWriter};
@@ -290,8 +287,6 @@ pub struct EmbeddedCell {
     daemon: Arc<Daemon>,
     /// Its cell, once open.
     open_cell: OnceLock<Arc<OpenCell>>,
-    /// Its background flusher (`flush_behind`), stopped and awaited before releasing `open_cell`.
-    behind: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     /// Whether it is going, its cell to be let go to the next that asks: from its drop on.
     going: AtomicBool,
     /// cladefs: the process it is served to, if it is ([`EmbeddedCell::serve_to`]): going too
@@ -427,15 +422,9 @@ impl Drop for EmbeddedCell {
     /// drops it last waiting for nothing in its drop, which blocks.
     fn drop(&mut self) {
         self.going.store(true, Ordering::Release);
-        let behind = self.behind.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let open_cell = self.open_cell.take();
         let doing = self.doing.take();
         drop(self.daemon.spawn(async move {
-            if let Some((stop, task)) = behind {
-                drop(stop);
-                // Joining on shutdown. The task may already be cancelled.
-                let _ = task.await;
-            }
             if let Some(open_cell) = open_cell {
                 cladefs_core::open_cell::release(open_cell).await;
             }
@@ -588,7 +577,6 @@ async fn embed(
     let embedded = Arc::new(EmbeddedCell {
         daemon: Arc::clone(daemon),
         open_cell: OnceLock::new(),
-        behind: Mutex::new(None),
         going: AtomicBool::new(false),
         served_to: OnceLock::new(),
         capacity_held,
@@ -605,14 +593,6 @@ async fn embed(
         cladefs_core::open_cell::release(open_cell).await;
         return Err(err);
     }
-    open_cell.answers_for_commits();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = daemon.spawn(crate::server::flush_behind(
-        Arc::clone(daemon),
-        Arc::clone(&open_cell),
-        stopped,
-    ));
-    *embedded.behind.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, task));
     assert!(embedded.open_cell.set(open_cell).is_ok(), "an embedded cell opened twice");
     Ok(embedded)
 }

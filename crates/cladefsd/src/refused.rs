@@ -15,7 +15,7 @@
 
 use block_device::BlockDevice;
 use cladefs_core::Errno;
-use cladefs_core::open_cell::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST, OpenCell, is_cell_full};
+use cladefs_core::open_cell::{OpenCell, is_cell_full};
 use std::time::Duration;
 
 /// How long a batch is tried again that the cell itself has no room for, once no uploads are under
@@ -27,8 +27,13 @@ const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 /// the bucket is out of reach, and what waits behind the batch is told that there is no room.
 const UPLOADS_STALLED_AFTER: Duration = Duration::from_secs(5);
 
-/// How long a disk refuses a batch before that is no blip, and what waits behind it is told: as long
-/// as a cell's close is patient with its last commits.
+/// How long a batch's first wait is before it is tried again.
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+
+/// How long its waits grow to, doubling.
+const LONGEST_WAIT: Duration = Duration::from_millis(250);
+
+/// How long a disk refuses a batch before that is no blip, and what waits behind it is told.
 const STUCK_AFTER: Duration = Duration::from_secs(1);
 
 /// Extracts the most specific POSIX errno from a `BlockDevice` error chain so `ENOSPC` stays
@@ -94,7 +99,7 @@ struct Tries {
 impl Tries {
     /// Refused just now, once.
     fn new() -> Self {
-        Self { began: tokio::time::Instant::now(), wait: FLUSH_RETRY_FIRST }
+        Self { began: tokio::time::Instant::now(), wait: FIRST_WAIT }
     }
 
     /// Whether that is past a blip of the disk's, and what waits for the batch is to be told.
@@ -105,7 +110,7 @@ impl Tries {
     /// How long to wait before the next.
     fn wait(&mut self) -> Duration {
         let wait = self.wait;
-        self.wait = (wait * 2).min(FLUSH_RETRY_MOST);
+        self.wait = (wait * 2).min(LONGEST_WAIT);
         wait
     }
 }

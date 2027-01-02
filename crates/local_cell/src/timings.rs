@@ -2,38 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: how long this process's cells' flushes and framings took, phase by phase: where the
-//! time commits wait to be made durable goes ([`crate::Lags`], TASK-165.9).
+//! cladefs: how long this process's cells' framings took, phase by phase (TASK-165.9).
 
-use crate::durability::FileSyncs;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// The phases of a flush ([`crate::LocalCell::flush`]): waiting for the flush before it; syncing
-/// its commits' data files; syncing the directories whose entries they changed; appending their
-/// records to the segments' logs; removing the files they let go of; and removing the raw files and
-/// logs of the segments framed whose commits are durable.
-pub const FLUSH_PHASES: [&str; 6] = ["wait", "data", "dirs", "logs", "gone", "raw"];
+/// The phases of a framing ([`crate::LocalCell::framing`]): cladefs: reading its raw data, part by
+/// part, each checksummed and sampled if it may be framed in place (`framing::read`), but for the
+/// parts looks ahead saw as it filled, read only for a copy (TASK-400); compressing them, if it is
+/// to be framed in a copy (`framing::pack`); writing its framed file, or its tail (TASK-336: one
+/// phase, `write`, said nothing of whether a framing's second went to the host's CPUs or its
+/// disk); and writing that back to the host's disk.
+pub const FRAMING_PHASES: [&str; 4] = ["read", "compress", "write", "back"];
 
-/// The phases of a framing ([`crate::LocalCell::framing`]): syncing the extents stored on their own
-/// its footer names; cladefs: reading its raw data, part by part, each checksummed and
-/// sampled if it may be framed in place (`framing::read`), but for the parts looks ahead saw as it
-/// filled, read only for a copy (TASK-400); compressing them, if it is to be framed
-/// in a copy (`framing::pack`); and writing its framed file, or its tail
-/// (TASK-336: one phase, `write`, said nothing of whether a framing's second went to the host's
-/// CPUs or its disk). cladefs: its framed file is written back and made durable after, with others
-/// framed meanwhile ([`DURABLE_PHASES`], TASK-310, TASK-401).
-pub const FRAMING_PHASES: [&str; 4] = ["own", "read", "compress", "write"];
-
-/// cladefs: the phases of making segments framed durable together (`segments::make_durable`,
-/// TASK-310): the time the first of them waited for it, framed; syncing the directories of raw
-/// files and logs, if segments opened since they were; writing their framed files back, a piece at
-/// a time (TASK-401), and syncing them; and renaming them theirs and syncing the directory of
-/// framed files.
-pub const DURABLE_PHASES: [&str; 4] = ["wait", "entries", "files", "dirs"];
-
-/// Something timed, phase by phase, in microseconds: [`FLUSH_PHASES`], [`FRAMING_PHASES`] or
-/// [`DURABLE_PHASES`]. cladefs: and of that time, how long the threads it ran on waited to run,
+/// Something timed, phase by phase, in microseconds: [`FRAMING_PHASES`]. cladefs: and of that time, how long the threads it ran on waited to run,
 /// runnable, the host's CPUs busy with others' ([`Waits`], TASK-336): what tells a phase that took
 /// long for want of a CPU from one waiting for the host's disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +63,7 @@ impl<const N: usize> Phases<N> {
 /// cladefs: how long the calling thread has waited to run, runnable, in nanoseconds, since it
 /// started, as the host's scheduler counts it (Linux's `/proc/thread-self/schedstat`, its second
 /// field); 0 where it doesn't (TASK-336). A read of a file of /proc's, a few microseconds: once or
-/// twice per thing timed, of a segment's framing, a flush, or a making durable.
+/// twice per thing timed.
 pub fn runnable_ns() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -203,69 +185,21 @@ impl<const N: usize> Timed<N> {
     }
 }
 
-/// How long this process's cells' flushes and framings took; cladefs: and making their segments
-/// framed durable, so many at a time, `durable_segments` of them in all (TASK-310); and, of the
-/// files flushes synced, how long the longest sync of an extent's own file, and of a segment's raw
-/// file, took.
+/// How long this process's cells' framings took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timings {
-    pub flushes: Timed<6>,
     pub framings: Timed<4>,
-    pub durable: Timed<4>,
-    pub durable_segments: u64,
-    pub own_sync_max_us: u64,
-    pub raw_sync_max_us: u64,
 }
 
 /// [`Timings`] of this process's cells.
-static TIMINGS: Mutex<Timings> = Mutex::new(Timings {
-    flushes: Timed::NONE,
-    framings: Timed::NONE,
-    durable: Timed::NONE,
-    durable_segments: 0,
-    own_sync_max_us: 0,
-    raw_sync_max_us: 0,
-});
+static TIMINGS: Mutex<Timings> = Mutex::new(Timings { framings: Timed::NONE });
 
-/// A flush, as timed: its phases, its commits, and the files it synced.
-#[derive(Default)]
-pub(crate) struct Flush {
-    pub phases: Phases<6>,
-    pub commits: usize,
-    pub synced: FileSyncs,
-}
-
-/// cladefs: how long this process's cells' flushes and framings took ([`Timings`]).
+/// cladefs: how long this process's cells' framings took ([`Timings`]).
 pub fn timings() -> Timings {
     *TIMINGS.lock().unwrap()
 }
 
-/// A flush of a cell of this process's, `flush`, of cell `cell`, ended: one past cladefsd's
-/// turn said as it happens, what it synced with it, which a daemon killed leaves in its log.
-pub(crate) fn flushed(cell: u64, flush: &Flush) {
-    let Flush { phases, commits, synced } = flush;
-    if phases.total_us() > 50_000 {
-        let ms = |us: u64| us as f64 / 1000.0;
-        log::warn!(
-            "extent store: cell {}'s flush of {commits} commits took {:.1} ms ({}); \
-             synced {} own extents' files, the longest {:.1} ms, and {} raw files, the longest \
-             {:.1} ms",
-            base32_id::Short(cell),
-            ms(phases.total_us()),
-            named(&FLUSH_PHASES, *phases),
-            synced.files,
-            ms(synced.longest_file_us),
-            synced.cached,
-            ms(synced.longest_cached_us),
-        );
-    }
-    let mut timings = TIMINGS.lock().unwrap();
-    timings.flushes.record(*phases);
-    timings.own_sync_max_us = timings.own_sync_max_us.max(synced.longest_file_us);
-    timings.raw_sync_max_us = timings.raw_sync_max_us.max(synced.longest_cached_us);
-}
-
-/// `phases`, named by `names`, as a slow flush's or framing's warning says them, in milliseconds:
+/// `phases`, named by `names`, as a slow framing's warning says them, in milliseconds:
 /// cladefs: and how long of them its threads waited to run (TASK-336).
 fn named<const N: usize>(names: &[&str; N], phases: Phases<N>) -> String {
     let ms = |us: u64| us as f64 / 1000.0;
@@ -275,8 +209,8 @@ fn named<const N: usize>(names: &[&str; N], phases: Phases<N>) -> String {
 }
 
 /// A framing of a cell of this process's, of `segment`, took `phases`: one past cladefsd's turn
-/// said as it happens, as a slow flush is ([`flushed`]); cladefs: with `how` it framed it, in place
-/// or not, and what of it it read (TASK-400).
+/// said as it happens; cladefs: with `how` it framed it, in place or not, and what of it it read
+/// (TASK-400).
 pub(crate) fn framed(
     segment: impl std::fmt::Debug,
     how: impl std::fmt::Display,
@@ -290,24 +224,6 @@ pub(crate) fn framed(
         );
     }
     TIMINGS.lock().unwrap().framings.record(phases);
-}
-
-/// cladefs: making `segments` segments of cell `cell` framed durable together took `phases`
-/// (`segments::make_durable`, TASK-310): past cladefsd's turn, said as it happens, as a slow
-/// framing is ([`framed`]).
-pub(crate) fn made_durable(cell: u64, segments: usize, phases: Phases<4>) {
-    if phases.total_us() > 50_000 {
-        log::warn!(
-            "extent store: making cell {}'s {segments} segments framed durable took \
-             {:.1} ms ({})",
-            base32_id::Short(cell),
-            phases.total_us() as f64 / 1000.0,
-            named(&DURABLE_PHASES, phases)
-        );
-    }
-    let mut timings = TIMINGS.lock().unwrap();
-    timings.durable.record(phases);
-    timings.durable_segments += segments as u64;
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -364,28 +280,10 @@ mod tests {
     }
 }
 
-/// The indices of [`FLUSH_PHASES`].
-pub(crate) mod flush {
-    pub const WAIT: usize = 0;
-    pub const DATA: usize = 1;
-    pub const DIRS: usize = 2;
-    pub const LOGS: usize = 3;
-    pub const GONE: usize = 4;
-    pub const RAW: usize = 5;
-}
-
 /// The indices of [`FRAMING_PHASES`].
 pub(crate) mod framing {
-    pub const OWN: usize = 0;
-    pub const READ: usize = 1;
-    pub const COMPRESS: usize = 2;
-    pub const WRITE: usize = 3;
-}
-
-/// cladefs: the indices of [`DURABLE_PHASES`].
-pub(crate) mod durable {
-    pub const WAIT: usize = 0;
-    pub const ENTRIES: usize = 1;
-    pub const FILES: usize = 2;
-    pub const DIRS: usize = 3;
+    pub const READ: usize = 0;
+    pub const COMPRESS: usize = 1;
+    pub const WRITE: usize = 2;
+    pub const BACK: usize = 3;
 }

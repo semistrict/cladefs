@@ -291,8 +291,8 @@ impl<D: Dir> LocalCell<D> {
 
     /// The raw file of `extent`, not open, made for its writes until it is sealed. cladefs: one
     /// left at its path holds nothing the extent does, as no open extent's writes go to it: a
-    /// free's, of the extent while it was open, which the next commit's flush removes. It makes
-    /// way, so that the extent may be written anew before that flush (TASK-79.5). cladefs:
+    /// free's, of the extent while it was open, which the cell's tidying removes. It makes
+    /// way, so that the extent may be written anew before that (TASK-79.5). cladefs:
     /// encrypted under its cell's newest DEK, from a salt of its own kept in memory alone, as the
     /// file never outlives the process: an opening removes those left (TASK-411.5).
     fn create_raw(&self, extent: ExtentId, opening: u64) -> Result<RawFile<D::File>, Error> {

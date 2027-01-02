@@ -1061,8 +1061,6 @@ async fn drain_one_orphan(
         base32_id::Padded(cell.id),
         writer_epoch,
     ));
-    // Best-effort cleanup of any stale scratch dir from a prior orphan-drain attempt.
-    let _ = host_fs::aio::remove_dir_all(&scratch).await;
     let kind = head.kind.unwrap_or(bucket_cell::cell::Kind::Disk);
     let Some(drain_holder) = store.get_or_set_self_drain_holder(cell, writer_epoch, || {
         bucket_cell::Bucket::random_u64(&*bucket).max(1)
@@ -1097,13 +1095,13 @@ async fn drain_one_orphan(
             log::info!("cladefsd: peer WAL orphan drainer skipped {cell}: {err}");
         }
     }
+    // What it had is the bucket's, or the replica's still, which a drain counts as such. What fails to
+    // go does before the next try, which makes the directory anew.
+    daemon.host.local().begin_removal(&scratch, None);
+    cladefs_core::host_cell::clear_given_up_on(&daemon.host, &scratch).await;
     if !succeeded {
         store.defer_orphan_drain(cell, writer_epoch);
     }
-    // Best-effort removal of ephemeral orphan-drain scratch dir; wiped again on next boot.
-    let _ = host_fs::aio::remove_dir_all(&scratch).await;
-    // What it had is the bucket's, or the replica's still, which a drain counts as such.
-    daemon.host.local().strike_closed(&scratch);
 }
 
 #[cfg(test)]

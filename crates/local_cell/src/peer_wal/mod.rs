@@ -15,6 +15,7 @@
 //! - Trimming unlinks acknowledged `<seg>.log` files in O(1) and releases `HostDisk::wal` charges.
 
 mod outbox;
+pub(crate) mod record;
 mod recovery;
 pub mod replicator;
 pub(crate) use outbox::Outbox;
@@ -184,8 +185,7 @@ impl ReplicaRecord {
         if self.commit_seq == 0 {
             return Err(PeerWalError::Invalid("commit_seq must be non-zero".into()));
         }
-        if !self.log_header.is_empty() && self.log_header.len() != crate::wal::LOG_RECORDS as usize
-        {
+        if !self.log_header.is_empty() && self.log_header.len() != record::LOG_RECORDS as usize {
             return Err(PeerWalError::Invalid(format!(
                 "invalid log_header length {}",
                 self.log_header.len()
@@ -1598,7 +1598,7 @@ mod tests {
         ReplicaRecord {
             commit_seq,
             segment,
-            log_header: vec![0x11; crate::wal::LOG_RECORDS as usize],
+            log_header: vec![0x11; record::LOG_RECORDS as usize],
             framed_record: vec![0x22; 128],
             own_extents: vec![(7, vec![0x33; 64])],
             completes_commit: true,

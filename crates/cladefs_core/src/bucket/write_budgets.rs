@@ -36,7 +36,6 @@ fn delta(before: Written, after: Written) -> Written {
         copied: after.copied - before.copied,
         framed: after.framed - before.framed,
         own: after.own - before.own,
-        log: after.log - before.log,
         relocated: after.relocated - before.relocated,
         writes: after.writes - before.writes,
     }
@@ -126,7 +125,6 @@ async fn a_hosts_cell_writes_what_its_design_says() {
             write(&open_cell, next(), &data[at % data.len()]).await;
         }
         open_cell.commit_ordered(None).await.unwrap();
-        open_cell.flush().await.unwrap();
     }
     // The last commit's copies framed too, as the open segment closes for its upload.
     open_cell.frame_open_segment().await.unwrap();
@@ -143,7 +141,6 @@ async fn a_hosts_cell_writes_what_its_design_says() {
             write(&open_cell, next(), &data).await;
         }
         open_cell.commit_ordered(None).await.unwrap();
-        open_cell.flush().await.unwrap();
     }
     // Their segment framed, as it closes for its upload.
     open_cell.frame_open_segment().await.unwrap();
@@ -165,7 +162,6 @@ async fn a_hosts_cell_writes_what_its_design_says() {
             + bucket_cell::layout::own_extent_footer(extent).len() as u64;
     }
     open_cell.commit_ordered(None).await.unwrap();
-    open_cell.flush().await.unwrap();
     let own = delta(before, local_cell::written());
 
     let guests = (BURSTS as usize * BURST) as u64;
@@ -193,7 +189,7 @@ async fn a_hosts_cell_writes_what_its_design_says() {
     // The small files: each in one run of the open segment, sealed where it is, never copied nor
     // in a file of its own; framed once, compressed, no larger than raw but for the framing's own.
     assert_eq!((small.copied, small.own), (0, 0));
-    let bound = small.raw + framing_overhead(small.raw) + small.log;
+    let bound = small.raw + framing_overhead(small.raw);
     assert!(small.framed <= bound, "small files framed in {} bytes: {bound} at most", small.framed);
     // The large extents: each byte written once, raw, to its own file, never copied; framed in
     // place, as none of its parts compresses, its tail alone written: its parts' table, the
@@ -210,7 +206,7 @@ async fn a_hosts_cell_writes_what_its_design_says() {
     #[cfg(target_os = "linux")]
     {
         let (all, io) = (delta(start, local_cell::written()), io_written() - io_before);
-        let counted = [all.raw, all.copied, all.framed, all.own, all.log].iter().sum::<u64>();
+        let counted = [all.raw, all.copied, all.framed, all.own].iter().sum::<u64>();
         let bound = counted + all.writes * crate::pages::page_size();
         assert!(
             io <= bound,

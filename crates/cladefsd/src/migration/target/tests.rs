@@ -5,16 +5,14 @@
 use super::*;
 
 #[test]
-fn validate_file_request_rejects_reserved_names_escapes_and_oversized_files() {
+fn validate_file_request_rejects_escapes_and_oversized_files() {
     let staged = Path::new("/tmp/staged");
     for bad in [
-        MigrateFileRequest { path: "store.deleted".into(), ..Default::default() },
-        MigrateFileRequest { path: "unmade".into(), ..Default::default() },
         MigrateFileRequest { path: "../escape".into(), ..Default::default() },
         MigrateFileRequest { path: "/abs".into(), ..Default::default() },
         MigrateFileRequest { path: "segments/".into(), ..Default::default() },
         MigrateFileRequest {
-            path: "store".into(),
+            path: "ancestry".into(),
             len: MAX_METADATA_FILE_BYTES + 1,
             ..Default::default()
         },
