@@ -3067,6 +3067,7 @@ fn f_disk_vm_outlives_an_outage_it_is_synced_in() {
 #[test]
 fn f_disk_vm_outlives_an_outage_it_asks_nothing_in() {
     a_vm_outlives_a_bucket_outage(LONG_OUTAGE, Asks::Nothing);
+}
 
 /// Regression test for `ci-f6af6b4c` (`20270101203545`, `20270101204654`):
 /// offering a directory that still carries `STAGED` (e.g. after `copies::settle` returned `path`
