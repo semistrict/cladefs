@@ -181,5 +181,5 @@ impl CellMove {
 pub async fn incarnation(client: &mut CladefsdClient<Channel>) -> Result<Response<u64>, Status> {
     let stats =
         client.get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() }).await?;
-    Ok(Response::new(stats.into_inner().incarnation))
+    Ok(Response::new(stats.into_inner().boot_id))
 }

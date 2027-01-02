@@ -7914,7 +7914,7 @@ type HandoverCell struct {
 	// QuiesceCellHandover.
 	// Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
 	SourceIncarnation uint64 `protobuf:"varint,7,opt,name=source_incarnation,json=sourceIncarnation,proto3" json:"source_incarnation,omitempty"`
-	// Destination host incarnation (GetStats). An ephemeral cell's hand-over needs it. A persistent
+	// Destination host's boot_id (GetStats). An ephemeral cell's hand-over needs it. A persistent
 	// cell's should have it: the destination refuses a plan that names another host (ESTALE), and
 	// StartCellHandover waits for uploads if this is the cell's backup peer, or zero.
 	TargetIncarnation uint64 `protobuf:"varint,8,opt,name=target_incarnation,json=targetIncarnation,proto3" json:"target_incarnation,omitempty"`

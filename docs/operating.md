@@ -1158,7 +1158,7 @@ For **each VM**, use the following sequence.
 1. Record a `CellHandover` plan for each of this VM's writable disks and SQLite cells in the control plane's durable inventory, not on either host.
    No two plans may claim the same cell.
    Use a fresh secret of 32 random bytes in each.
-   A persistent cell's names its current placement token and a strictly higher target token, and should name the destination's incarnation as `target_incarnation` (`GetStats` there returns it as `incarnation`).
+   A persistent cell's names its current placement token and a strictly higher target token, and should name the destination as `target_incarnation` (`GetStats` there returns it as `boot_id`, whether or not that host keeps ephemeral cells).
    The destination may be the backup peer of a `WAL` cell, and a source that can't tell has to [wait for uploads](#a-cell-never-moves-onto-its-only-backup).
    An ephemeral cell's names the two hosts' incarnations instead, with both tokens zero ([Peer live migration of ephemeral cells](#peer-live-migration-of-ephemeral-cells)).
    Keep secrets and tickets out of logs.

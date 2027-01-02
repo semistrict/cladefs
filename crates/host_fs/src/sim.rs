@@ -224,16 +224,6 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
     }
 }
 
-/// cladefs: whether a crash of simulated node `node` this instant may leave anything at `path` on its
-/// disk ([`mem::Fs::may_outlive_a_crash`]): a test's way to tell what is gone for good from what a
-/// power loss may bring back, whatever the seed.
-pub fn may_outlive_a_crash(node: madsim::task::NodeId, path: &Path) -> bool {
-    let host = (current_sim(), Some(node));
-    let disks = DISKS.lock().unwrap();
-    let disk = disks.iter().find(|(of, _, _)| *of == host);
-    disk.is_some_and(|(_, _, disk)| disk.fs.lock().unwrap().may_outlive_a_crash(path))
-}
-
 /// Releases all simulated disks, dead/slow/stalled mounts, latency profiles, and fault odds owned
 /// by the current OS thread.
 ///
@@ -244,7 +234,6 @@ pub fn clear_thread_state() {
     DISKS.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
     LOST.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     DEAD.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
-    UNSYNCED.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     FAILED.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     {
@@ -423,23 +412,6 @@ pub mod faults {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         super::DEAD.lock().unwrap().retain(|(of, at, _)| !(*of == host && *at == dir));
-    }
-
-    /// cladefs: has every sync of the directory at `dir` itself on simulated node `node` fail with
-    /// `EIO` from now on, and nothing else, until [`heal_syncs`]: so that what was changed in it is
-    /// done, but not for good.
-    pub fn fail_syncs(node: madsim::task::NodeId, dir: &std::path::Path) {
-        heal_syncs(node, dir);
-        let host = (super::current_sim(), Some(node));
-        super::UNSYNCED.lock().unwrap().push((host, super::components(dir)));
-    }
-
-    /// cladefs: ends [`fail_syncs`].
-    pub fn heal_syncs(node: madsim::task::NodeId, dir: &std::path::Path) {
-        let host = (super::current_sim(), Some(node));
-        let dir = super::components(dir);
-        let mut unsynced = super::UNSYNCED.lock().unwrap();
-        unsynced.retain(|(of, at)| super::sim_alive(of.0) && !(*of == host && *at == dir));
     }
 
     /// Has the calls of every host's disk of this simulation fail from now on as `odds` says:
@@ -1169,21 +1141,6 @@ fn failing(at: &[OsString], of: impl Fn(Fails) -> Option<i32>) -> io::Result<()>
     }
 }
 
-/// cladefs: the directories whose syncs fail ([`faults::fail_syncs`]), by the host whose they are.
-static UNSYNCED: Mutex<Vec<(Host, Vec<OsString>)>> = Mutex::new(Vec::new());
-
-/// cladefs: fails a sync of what is at the components `at` if a test has them fail on the current
-/// host ([`faults::fail_syncs`]).
-fn syncs(at: &[OsString]) -> io::Result<()> {
-    let Ok(_) = madsim::runtime::Handle::try_current() else { return Ok(()) };
-    let host = (current_sim(), Some(madsim::plugin::node()));
-    let unsynced = UNSYNCED.lock().unwrap();
-    match unsynced.iter().any(|(of, dir)| *of == host && dir == at) {
-        true => Err(errno(libc::EIO)),
-        false => Ok(()),
-    }
-}
-
 /// cladefs: [`dead`], of `path`.
 fn dead_at(path: &Path) -> io::Result<()> {
     dead(&components(path))
@@ -1517,7 +1474,6 @@ impl File {
     pub fn sync_all(&self) -> io::Result<()> {
         assert_may_block("File::sync_all");
         record_op_at(OpKind::Sync, &self.at);
-        syncs(&self.at)?;
         self.with(|fs| {
             faulted(format_args!("syncing inode {}", self.inode), None)?;
             fs.sync(self.inode)

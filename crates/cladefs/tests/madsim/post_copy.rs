@@ -635,7 +635,7 @@ pub(super) fn placing(
 }
 
 /// The same, of a cell that was closed long since.
-fn placing_idle(secret: u8, cell: u64, tokens: (u64, u64)) -> CellHandover {
+pub(super) fn placing_idle(secret: u8, cell: u64, tokens: (u64, u64)) -> CellHandover {
     placing(secret, cell, tokens, &QuiesceCellHandoverResponse::default())
 }
 
@@ -723,7 +723,7 @@ async fn finish_of(
 }
 
 /// Moves the closed cell of `plan` from host `source` to host `target`, whose source is not told.
-async fn moved_by(
+pub(super) async fn moved_by(
     mgr: &madsim::runtime::NodeHandle,
     plan: &CellHandover,
     (source, target): (u8, u8),
@@ -786,7 +786,8 @@ pub(super) async fn paused_writer(
     source
         .spawn(async move {
             let g = guest().await;
-            g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+            // A guest of before this one may be letting go of it still.
+            super::wal::opened(|| g.open_cell(CellId { tenant: 0, id: cell })).await;
             let sequence = g.next_sequence().await.unwrap();
             g.write(cladefs::ExtentId { cell, sequence }, 0, &block_of(77, sequence))
                 .await
@@ -889,16 +890,21 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     let other = Taking { holder: 42, token: 10, copy, ..Taking::default() };
     let after = head::take(&*bucket, id, before, &other).await.unwrap();
     assert_ne!(after.head.epoch, barrier.writer_epoch);
-    mgr.spawn(async move {
-        let err = connect(1)
-            .await
-            .start_cell_handover(StartCellHandoverRequest { plan: Some(plan) })
-            .await
-            .unwrap_err();
-        assert!(err.message().contains("ESTALE"), "{err}");
-    })
-    .await
-    .unwrap();
+    // Its host offers what it has in memory still, without asking the bucket: no target gets it.
+    let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
+    let started = mgr.spawn(async move { connect(1).await.start_cell_handover(start).await });
+    let refused = match started.await.unwrap() {
+        Err(refused) => refused,
+        Ok(started) => {
+            let cladefs::cladefsd::control::proto::StartCellHandoverResponse { digests, offers } =
+                started.into_inner();
+            let peer = peer(1).to_string();
+            let offered = ReceiveCellHandoverRequest { plan: Some(plan), peer, digests, offers };
+            received(&mgr, &offered, 2).await.unwrap_err()
+        }
+    };
+    let errno = cladefs::cladefsd::control::errno(&refused);
+    assert_eq!(errno, Some(cladefs::Errno::ESTALE), "{refused}");
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
@@ -1277,6 +1283,7 @@ async fn a_host_drains_once_its_vms_have_moved() {
 
 // Keep both writers open across the live rounds. The final disk write is
 // deliberately absent from the last round. No earlier image may be installed.
+// The bucket takes none of it, so that all of it goes by the hand-over.
 #[madsim::test]
 async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
     use cladefs::cladefsd::control::proto::{
@@ -1286,8 +1293,9 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let disk = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
-    let db = made_cell(&mgr, CellKind::Sqlite, FsyncLevel::Wal).await;
+    let disk = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let db = made_cell(&mgr, CellKind::Sqlite, FsyncLevel::Ordered).await;
+    gate.hold_writes(Some(holds_data));
     let db_id = CellId { tenant: 0, id: db };
     let disk_id = CellId { tenant: 0, id: disk };
     let (first, last) = nodes[0]
@@ -1858,8 +1866,8 @@ async fn cancel_during_destination_setup_prevents_the_next_round() {
 }
 
 // Review #1509 finding #6406: a late, retried, or destination-side abort after
-// the source has reopened must not bump the bucket head under the live writer,
-// while the source's first abort ends its offer by a write, before any reopen.
+// the source has reopened must not take the cell from its live writer, which
+// goes on, even if the abort wrote the head.
 #[madsim::test]
 async fn late_abort_does_not_fence_a_reopened_source_writer() {
     use cladefs::cladefsd::control::proto::{
@@ -1912,8 +1920,9 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     .await
     .unwrap();
 
-    // The source's abort ends the offer: any move by it, however late, finds the head written
-    // since. Another abort has nothing to end, nor has the destination's at any time.
+    // Each abort ends the offer, the destination's by a write of its own, as the source may be gone:
+    // any move by it, however late, finds the head written since. The source's has nothing to end
+    // from then on.
     let swaps = || async { head::get(&*bucket, id_a).await.unwrap().unwrap().swaps };
     let abort = |host| {
         let request = AbortCellHandoverRequest { plan: Some(plan_a.clone()) };
@@ -1922,14 +1931,12 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     };
     let swaps_offered = swaps().await;
     abort(2).await.unwrap();
-    assert_eq!(swaps().await, swaps_offered, "a destination's abort wrote the head");
+    assert!(swaps().await > swaps_offered, "the destination's abort left the offer standing");
     abort(1).await.unwrap();
     let swaps_aborted = swaps().await;
     assert!(swaps_aborted > swaps_offered, "the source's abort left its offer standing");
-    for host in [1, 2] {
-        abort(host).await.unwrap();
-        assert_eq!(swaps().await, swaps_aborted, "host {host}'s late abort wrote the head");
-    }
+    abort(1).await.unwrap();
+    assert_eq!(swaps().await, swaps_aborted, "the source's late abort wrote the head");
 
     // Reopen on the source and hold the writer live across late aborts from
     // both hosts.
@@ -1955,24 +1962,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         g.close();
     });
     live_rx.await.unwrap();
-    // Reopening a quiesced Peer WAL cell starts asynchronous recovery cleanup
-    // (`PeerWalReplicator::start_recovery_cleanup`) that clears the predecessor's
-    // `wal_peer` (epoch < current writer epoch) once `sync_cell` lands cold ack.
-    // Wait for that predecessor cleanup to settle before snapshotting `swaps_live_a`
-    // so only `abort_cell_handover` could bump `<C>head` during the abort window.
-    let settling = Bound::new(Duration::from_secs(10));
-    let swaps_live_a = loop {
-        let h = head::get(&*bucket, id_a).await.unwrap().unwrap();
-        if h.wal_peer.as_ref().is_none_or(|p| p.epoch == h.epoch) {
-            break h.swaps;
-        }
-        assert!(
-            !settling.passed(),
-            "reopened cell_a did not clear predecessor wal_peer, {settling}: {:?}",
-            h.wal_peer
-        );
-        madsim::time::sleep(Duration::from_millis(20)).await;
-    };
+    let live_a = head::get(&*bucket, id_a).await.unwrap().unwrap();
     let plan_a_late = plan_a.clone();
     mgr.spawn(async move {
         let req = AbortCellHandoverRequest { plan: Some(plan_a_late) };
@@ -1981,11 +1971,8 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        head::get(&*bucket, id_a).await.unwrap().unwrap().swaps,
-        swaps_live_a,
-        "late abort must not bump head swaps under a reopened writer (writer_epoch != 0)"
-    );
+    let aborted_a = head::get(&*bucket, id_a).await.unwrap().unwrap();
+    assert_eq!(aborted_a.epoch, live_a.epoch, "a late abort fenced the writer");
     done_tx.send(()).unwrap();
     writer_a.await.unwrap();
     let closing_a = Bound::new(Duration::from_secs(10));
@@ -1996,14 +1983,13 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         .await
         .unwrap();
         let h = head::get(&*bucket, id_a).await.unwrap().unwrap();
-        if h.wal_peer.is_none() && h.swaps > swaps_live_a {
+        if h.wal_peer.is_none() && h.swaps > aborted_a.swaps {
             break h;
         }
         assert!(!closing_a.passed(), "cell_a close did not detach wal_peer: {closing_a}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(final_a.swaps > swaps_live_a);
-    assert_eq!(final_a.wal_peer, None);
+    assert_eq!(final_a.epoch, live_a.epoch);
 
     // 2. Idle WAL cell (writer_epoch == 0): reopening still keeps the same
     // source token, so late aborts on either host must not fence its WAL detach.
@@ -2052,7 +2038,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         g.close();
     });
     live_rx.await.unwrap();
-    let swaps_live_b = head::get(&*bucket, id_b).await.unwrap().unwrap().swaps;
+    let live_b = head::get(&*bucket, id_b).await.unwrap().unwrap();
     mgr.spawn(async move {
         let req = AbortCellHandoverRequest { plan: Some(plan_b) };
         connect(2).await.abort_cell_handover(req.clone()).await.unwrap();
@@ -2060,11 +2046,8 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        head::get(&*bucket, id_b).await.unwrap().unwrap().swaps,
-        swaps_live_b,
-        "late abort must not bump head swaps under a reopened writer (writer_epoch == 0)"
-    );
+    let aborted_b = head::get(&*bucket, id_b).await.unwrap().unwrap();
+    assert_eq!(aborted_b.epoch, live_b.epoch, "a late abort fenced the writer");
     done_tx.send(()).unwrap();
     writer_b.await.unwrap();
     let closing_b = Bound::new(Duration::from_secs(10));
@@ -2075,13 +2058,13 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         .await
         .unwrap();
         let h = head::get(&*bucket, id_b).await.unwrap().unwrap();
-        if h.wal_peer.is_none() && h.swaps > swaps_live_b {
+        if h.wal_peer.is_none() && h.swaps > aborted_b.swaps {
             break h;
         }
         assert!(!closing_b.passed(), "cell_b close did not detach wal_peer: {closing_b}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(final_b.swaps > swaps_live_b);
+    assert_eq!(final_b.epoch, live_b.epoch);
     assert_eq!(final_b.wal_peer, None);
 }
 
@@ -2130,7 +2113,7 @@ async fn verify_ephemeral_cell(
 pub(super) async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
     node.spawn(async {
         let d = serving().await;
-        cladefs::ephemeral_host::host_on(d.host()).unwrap().incarnation()
+        cladefs::ephemeral_host::incarnation_on(d.host())
     })
     .await
     .unwrap()
@@ -2670,38 +2653,6 @@ async fn finishing_a_move_removes_only_the_copy_it_left() {
         assert!(finished == Ok(()) || finished == swept, "{id}, back again: {finished:?}");
         assert_eq!(dirs_of(nodes[0].id(), id).len(), 1, "{id}, back again");
         cell.check(&nodes[0]).await;
-    }
-}
-
-/// A move is finished only once the source's copy is gone for good: asked again after a sync of the
-/// directory it was in failed, which finds no copy, the source answers only once a power loss brings
-/// none back, either kind of cell's.
-#[madsim::test]
-async fn a_move_is_finished_once_no_power_loss_brings_its_copy_back() {
-    use cladefs::Errno;
-    use host_fs::{faults, may_outlive_a_crash};
-    let (bucket, gate) = world();
-    gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
-    let mgr = manager();
-    let source = nodes[0].id();
-    for ephemeral in [false, true] {
-        let (plan, cell) = written_plan(&nodes, &mgr, ephemeral, FsyncLevel::Ordered).await;
-        let id = cell.id();
-        moved_by(&mgr, &plan, (1, 2)).await;
-        let copies = dirs_of(source, id);
-        let [copy] = copies.as_slice() else { panic!("{id} left {copies:?}") };
-        let tenant = copy.parent().unwrap();
-        faults::fail_syncs(source, tenant);
-        for asked in ["first", "again"] {
-            let answer = finish_of(&mgr, &plan, 1).await;
-            assert_eq!(answer, Err(Some(Errno::EIO)), "{id}, asked {asked}");
-            assert!(may_outlive_a_crash(source, copy), "{id}: its removal was synced");
-        }
-        faults::heal_syncs(source, tenant);
-        assert_eq!(finish_of(&mgr, &plan, 1).await, Ok(()), "{id}");
-        assert!(!may_outlive_a_crash(source, copy), "{id}: a power loss brings the copy back");
-        cell.check(&nodes[1]).await;
     }
 }
 

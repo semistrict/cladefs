@@ -389,7 +389,8 @@ fn may_move(kind: Option<bucket_cell::cell::Kind>, ephemeral: bool) -> bool {
 }
 
 /// Offers the cell of the plan `req` to its target: returns the digest of what that is to bring, and the
-/// offer, both of which it needs to [`receive`] the cell. Asked again, it returns the same.
+/// offer, both of which it needs to [`receive`] the cell. Asked again, it returns the same while that
+/// offer stands, and another once it ended with the cell here still.
 pub(crate) async fn start(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
@@ -412,10 +413,17 @@ pub(crate) async fn start(
             ));
         }
         let head = held_cancelable(&b, p.cell).await?.head;
-        return match offer(standing.swaps).is_live(&head) {
-            true => Ok((standing.digest, offer(standing.swaps))),
-            false => Err(offer_ended(p.cell)),
-        };
+        if offer(standing.swaps).is_live(&head) {
+            return Ok((standing.digest, offer(standing.swaps)));
+        }
+        // Its head was written since, as an abort asked of another host does, which ended that offer.
+        // The cell is as it was, and is offered anew, unless it is another writer's now.
+        let writer = hold.cell().and_then(|live| live.writer_epoch());
+        if writer.is_some_and(|epoch| epoch != head.epoch) {
+            return Err(stale());
+        }
+        let (swaps, digest) = stands(d, &p, &path, &head, standing.index.clone()).await?;
+        return Ok((digest, offer(swaps)));
     }
     let (swaps, digest) = offered(d, &b, &p, &path, &hold).await?;
     count(&COUNTS.offered, 1);
@@ -432,10 +440,11 @@ async fn offered(
     path: &Path,
     hold: &Arc<Hold>,
 ) -> Result<(u64, Digest32), Status> {
-    let live = cells::to_offer(d, path, hold).await.map_err(|err| match err.errno {
-        Errno::EIO => Status::data_loss(err.to_string()),
-        errno => saying(errno, err.to_string()),
-    })?;
+    let live =
+        cells::to_offer(d, path, hold, p.is_ephemeral()).await.map_err(|err| match err.errno {
+            Errno::EIO => Status::data_loss(err.to_string()),
+            errno => saying(errno, err.to_string()),
+        })?;
     let Some(live) = live else {
         // All of it is in its bucket: the cell is what its head says.
         let head = unwritten_head(d, b, p.cell).await?;

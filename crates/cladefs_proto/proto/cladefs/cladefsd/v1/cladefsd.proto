@@ -1723,7 +1723,7 @@ message HandoverCell {
   // QuiesceCellHandover.
   // Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
   uint64 source_incarnation = 7;
-  // Destination host incarnation (GetStats). An ephemeral cell's hand-over needs it. A persistent
+  // Destination host's boot_id (GetStats). An ephemeral cell's hand-over needs it. A persistent
   // cell's should have it: the destination refuses a plan that names another host (ESTALE), and
   // StartCellHandover waits for uploads if this is the cell's backup peer, or zero.
   uint64 target_incarnation = 8;

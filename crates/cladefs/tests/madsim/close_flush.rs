@@ -994,7 +994,11 @@ impl Scene {
     /// nothing has it open; and what its VM's memory held. The bucket takes no segment until told
     /// to ([`Gate::hold_writes`]).
     async fn moved_with_a_backlog(closed: usize) -> (Self, Memory) {
-        let mut scene = Self::kept_in_the_bucket().await;
+        use cladefs::cladefsd::control::proto::{CellKind, FsyncLevel};
+        let mut scene = Self::without_a_cell().await;
+        let making = post_copy::made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered);
+        scene.child = making.await;
+        scene.directory = scene.directories(1).await.remove(0);
         let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
         scene.bucket.hold_writes(Some(post_copy::holds_data));
         for _ in 0..closed {
@@ -1003,8 +1007,8 @@ impl Scene {
         }
         drop(open);
         let memory = vm.goes();
-        let moving = scene.migrate().await;
-        scene.manager.spawn(handed_over((1, 2), moving)).await.unwrap().unwrap();
+        let plan = post_copy::placing_idle(0x5b, scene.child, (10, 12));
+        post_copy::moved_by(&scene.manager, &plan, (1, 2)).await;
         scene.at = 2;
         scene.directory = scene.directories(2).await.remove(0);
         (scene, memory)

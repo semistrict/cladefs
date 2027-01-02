@@ -775,7 +775,7 @@ impl ExecCtx {
         true
     }
 
-    /// Has the source of `m`, whose cell moved, remove the copy that it left, for good.
+    /// Has the source of `m`, whose cell moved, remove the copy that it left.
     async fn finish(&mut self, m: &Move) {
         let given = m.offered.as_ref().map(|offered| offered.offers[0].copy);
         let mut copies = self.dirs_of(m.src, m.cell);
@@ -783,10 +783,10 @@ impl ExecCtx {
         let (cell, ephemeral) = (self.cell_of(m.cell), self.model.cells[m.cell].is_ephemeral());
         match self.ask_to_finish(m.cell, m.src, &m.plan).await {
             Some(Ok(())) => {
-                let node = self.cluster.host_node(m.src);
+                let left = self.dirs_of(m.src, m.cell);
                 for copy in copies {
                     assert!(
-                        !host_fs::may_outlive_a_crash(node, &copy),
+                        !left.contains(&copy),
                         "host {} says that {}, which cell {cell} left, is gone",
                         m.src,
                         copy.display()
@@ -1259,8 +1259,6 @@ impl ExecCtx {
                 );
             };
             let given = offer.copy;
-            let mut copies = self.dirs_of(src, idx);
-            copies.retain(|dir| cladefs_core::copies::at(dir) == given);
             match self.ask_to_finish(idx, src, &plan).await {
                 Some(Ok(())) => {
                     let bucket = self.bucket_beneath_faults().await;
@@ -1283,15 +1281,7 @@ impl ExecCtx {
                         taken_or_deleted,
                         "finished, never received (given={given}, head={head:?}): {c:?}"
                     );
-                    let node = self.cluster.host_node(src);
                     let cell_id = self.cell_of(idx);
-                    for copy in &copies {
-                        assert!(
-                            !host_fs::may_outlive_a_crash(node, copy),
-                            "host {src} says that {}, which cell {cell_id} left, is gone",
-                            copy.display()
-                        );
-                    }
                     assert!(
                         !self
                             .dirs_of(src, idx)

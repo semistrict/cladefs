@@ -126,16 +126,17 @@ pub(super) async fn work_on(
 }
 
 /// The cell at `path`, which `hold` holds, in memory, for an offer of it to another host: brought there
-/// if its bucket may lack commits it has here. None if all it has is in its bucket, and it isn't in
-/// memory.
+/// if its bucket may lack commits it has here, as it does any of an `ephemeral` cell's. None if all it
+/// has is in its bucket, and it isn't in memory.
 pub(crate) async fn to_offer(
     daemon: &Arc<Daemon>,
     path: &Path,
     hold: &Arc<Hold>,
+    ephemeral: bool,
 ) -> Result<Option<Arc<LiveCell>>, CellError> {
     if hold.cell().is_none() {
         check_whole(daemon, path).await?;
-        if left_to_upload(daemon, path).await.is_none() {
+        if !ephemeral && left_to_upload(daemon, path).await.is_none() {
             return Ok(None);
         }
     }
