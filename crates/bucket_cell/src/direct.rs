@@ -53,6 +53,112 @@ pub fn bypass(file: &File, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Verifies via Linux `statx(STATX_DIOALIGN)` that `fd` actually supports `O_DIRECT` I/O with
+/// alignment compatible with [`DIRECT_BLOCK`].
+///
+/// Linux `ext4` sets `FMODE_CAN_ODIRECT` on open even for files where `ext4_dio_alignment()`
+/// returns `0` (e.g. `data=journal`, `fs-verity`, inline data), so `fcntl(F_SETFL, O_DIRECT)` can
+/// succeed while reads still fall back to buffered page-cache I/O. Checking `STATX_DIOALIGN`
+/// rejects unsupported or incompatible files before reading or writing (fail-hard, TASK-433).
+#[cfg(target_os = "linux")]
+pub fn verify_linux_dio_align(fd: std::os::fd::RawFd, path: &Path) -> io::Result<()> {
+    #[cfg(madsim)]
+    {
+        let _ = (fd, path);
+        Ok(())
+    }
+    #[cfg(not(madsim))]
+    {
+        const STATX_DIOALIGN: u32 = 0x2000;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct StatxTimestamp {
+            tv_sec: i64,
+            tv_nsec: u32,
+            __reserved: i32,
+        }
+
+        #[repr(C)]
+        struct LinuxStatx {
+            stx_mask: u32,
+            stx_blksize: u32,
+            stx_attributes: u64,
+            stx_nlink: u32,
+            stx_uid: u32,
+            stx_gid: u32,
+            stx_mode: u16,
+            __spare0: [u16; 1],
+            stx_ino: u64,
+            stx_size: u64,
+            stx_blocks: u64,
+            stx_attributes_mask: u64,
+            stx_atime: StatxTimestamp,
+            stx_btime: StatxTimestamp,
+            stx_ctime: StatxTimestamp,
+            stx_mtime: StatxTimestamp,
+            stx_rdev_major: u32,
+            stx_rdev_minor: u32,
+            stx_dev_major: u32,
+            stx_dev_minor: u32,
+            stx_mnt_id: u64,
+            stx_dio_mem_align: u32,
+            stx_dio_offset_align: u32,
+            stx_subvol: u64,
+            stx_atomic_write_unit_min: u32,
+            stx_atomic_write_unit_max: u32,
+            stx_atomic_write_segments_max: u32,
+            stx_dio_read_offset_align: u32,
+            stx_atomic_write_unit_max_opt: u32,
+            __spare2: [u32; 1],
+            __spare3: [u64; 8],
+        }
+        const _: () = assert!(std::mem::size_of::<LinuxStatx>() == 256);
+
+        // SAFETY: `LinuxStatx` is a plain-old-data C struct matching Linux UAPI `struct statx`.
+        let mut stx: LinuxStatx = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open file descriptor, `""` is NUL-terminated, and `stx` is writable.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                fd,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                STATX_DIOALIGN,
+                &raw mut stx,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOSYS) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if (stx.stx_mask & STATX_DIOALIGN) != 0 {
+            let mem = u64::from(stx.stx_dio_mem_align);
+            let off = u64::from(stx.stx_dio_offset_align);
+            if mem == 0
+                || off == 0
+                || mem > DIRECT_BLOCK
+                || off > DIRECT_BLOCK
+                || !DIRECT_BLOCK.is_multiple_of(mem)
+                || !DIRECT_BLOCK.is_multiple_of(off)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{}: incompatible O_DIRECT alignment from statx \
+                         (mem={mem}, offset={off}, direct_block={DIRECT_BLOCK})",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether I/O on `file` bypasses the host's page cache from now on, as it asked.
 #[cfg(not(madsim))]
 fn bypassed(file: &File) -> bool {

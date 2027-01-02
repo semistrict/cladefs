@@ -484,7 +484,6 @@ pub struct DiskImporter {
     /// Append-only spill file storing non-zero regular file chunks from tar streams, bypassing the
     /// host OS page cache (`O_DIRECT` / `F_NOCACHE`).
     spill: Option<SpillFile>,
-    spill_len: u64,
     /// Cumulative logical regular-file bytes accepted across tar layers, bounded by
     /// `max_spill_bytes` so all-zero tar bombs cannot bypass the spill budget (board 15283).
     logical_bytes: u64,
@@ -531,7 +530,6 @@ impl DiskImporter {
             kept: BTreeMap::new(),
             chunk: vec![0u8; CHUNK].into_boxed_slice(),
             spill: None,
-            spill_len: 0,
             logical_bytes: 0,
             max_spill_bytes,
             decompressed_bytes: 0,
@@ -942,8 +940,8 @@ impl DiskImporter {
             let runs: Vec<_> = data_runs(&self.chunk[..len]).collect();
             for run in runs {
                 let run_len = (run.end - run.start) as u64;
-                let next_spill = self
-                    .spill_len
+                let spill_offset = self.spill.as_ref().map_or(0, SpillFile::len);
+                let next_spill = spill_offset
                     .checked_add(run_len)
                     .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
                 if next_spill > self.max_spill_bytes {
@@ -953,12 +951,10 @@ impl DiskImporter {
                         self.max_spill_bytes
                     )));
                 }
-                let spill_offset = self.spill_len;
                 let spill = open_spill_file(&self.scratch, &mut self.spill)?;
                 spill
                     .append(&self.chunk[run.start..run.end])
                     .context("writing regular file data to spill file")?;
-                self.spill_len = next_spill;
                 let logical_offset = offset + run.start as u64;
                 if let Some(last) = chunks.last_mut()
                     && last.logical_offset.checked_add(last.len) == Some(logical_offset)
@@ -1514,12 +1510,11 @@ impl DiskImporter {
             bucket_cell::buggify::probe("import_ext4_debugfs");
             let debugfs = find_tool("debugfs")?;
             let cmd_path = self.scratch.path().join("debugfs.cmd");
-            let mut script = String::new();
+            let mut cmd_writer = super::DirectFileWriter::create(&cmd_path)?;
             for line in &debugfs_cmds {
-                script.push_str(line);
+                cmd_writer.write_all(line.as_bytes())?;
             }
-            super::write_file_direct(&cmd_path, script.as_bytes())
-                .with_context(|| format!("writing {}", cmd_path.display()))?;
+            cmd_writer.finish()?;
 
             let mut spawn = Spawn::new(&debugfs);
             spawn.command().arg("-w").arg("-f").arg(&cmd_path).arg(image_path);
@@ -1851,6 +1846,10 @@ impl SpillFile {
         })
     }
 
+    fn len(&self) -> u64 {
+        self.len
+    }
+
     fn append(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt as _;
         let block = bucket_cell::direct::DIRECT_BLOCK as usize;
@@ -1859,14 +1858,19 @@ impl SpillFile {
             if tail_len > 0 || bytes.len() < block {
                 let take = bytes.len().min(block - tail_len);
                 self.tail.bytes_mut()[tail_len..tail_len + take].copy_from_slice(&bytes[..take]);
-                tail_len += take;
-                self.len += take as u64;
-                bytes = &bytes[take..];
-                if tail_len == block {
+                if tail_len + take == block {
+                    // Only advance `flushed_len`/`len` once the aligned block write succeeds so
+                    // an I/O error never leaves `len - flushed_len == block` or shifts subsequent
+                    // offsets if the importer is reused after an error.
                     self.file.write_all_at(self.tail.bytes(), self.flushed_len)?;
                     self.flushed_len += block as u64;
+                    self.len = self.flushed_len;
                     tail_len = 0;
+                } else {
+                    tail_len += take;
+                    self.len += take as u64;
                 }
+                bytes = &bytes[take..];
             } else {
                 let whole = (bytes.len() / block) * block;
                 let chunk_cap = super::DIRECT_READ_CHUNK;
@@ -1878,7 +1882,7 @@ impl SpillFile {
                     dst.copy_from_slice(&bytes[pos..pos + take]);
                     self.file.write_all_at(dst, self.flushed_len)?;
                     self.flushed_len += take as u64;
-                    self.len += take as u64;
+                    self.len = self.flushed_len;
                     pos += take;
                 }
                 bytes = &bytes[whole..];
@@ -1887,10 +1891,7 @@ impl SpillFile {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(any(test, all(target_os = "linux", not(madsim)))),
-        allow(dead_code, reason = "used on non-madsim Linux and proptests")
-    )]
+    #[cfg(any(test, all(target_os = "linux", not(madsim))))]
     fn read_exact_at(&self, mut out: &mut [u8], mut off: u64) -> std::io::Result<()> {
         let end = off.checked_add(out.len() as u64).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "spill read overflow")
@@ -2014,6 +2015,18 @@ fn stream_sparse_image_to_block_device(
         pos = aligned_end;
     }
 
+    // Revalidate the image file's length right before committing so a page-aligned truncation
+    // between `SEEK_DATA` ranges cannot commit a zero-filled tail.
+    let final_len = file
+        .metadata()
+        .with_context(|| format!("re-stating disk image {}", image_path.display()))?
+        .len();
+    if final_len != file_len {
+        return Err(anyhow::Error::new(Errno::EIO).context(format!(
+            "disk image {} length changed from {file_len} to {final_len} during import",
+            image_path.display()
+        )));
+    }
     blocks.flush().context("committing block device image")?;
     Ok(())
 }
@@ -2448,11 +2461,13 @@ mod direct_io_tests {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd as _;
-            let is_direct = super::super::bypass_disk_page_cache(&spill.file, &path).unwrap();
-            // SAFETY: `spill.file` owns a valid open descriptor.
-            let flags = unsafe { libc::fcntl(spill.file.as_raw_fd(), libc::F_GETFL) };
+            // Observe `F_GETFL` immediately after `SpillFile::create` using a read-only `fstatfs`
+            // check rather than calling the mutating `bypass_disk_page_cache` helper.
+            let fd = spill.file.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             assert!(flags >= 0);
-            if is_direct {
+            let ram_backed = super::super::is_ram_backed_fs(fd, &path).unwrap();
+            if !ram_backed {
                 assert_ne!(flags & libc::O_DIRECT, 0, "ext4/disk spill file must use O_DIRECT");
             }
         }
@@ -2513,5 +2528,32 @@ mod direct_io_tests {
             reader.read_to_end(&mut second).unwrap();
             assert_eq!(second, data, "rewound read mismatch for len={len}");
         }
+    }
+
+    #[test]
+    fn direct_file_reader_distinguishes_short_reads_and_truncation_from_eof() {
+        use super::super::DirectFileReader;
+        // Short partial-block read before EOF on non-direct descriptor continues cleanly.
+        let (next, eof) =
+            DirectFileReader::classify_read_result(0, 1024, false, 8192, || Ok(8192)).unwrap();
+        assert_eq!((next, eof), (1024, false));
+
+        // Short partial-block read before EOF on O_DIRECT descriptor fails instead of truncating.
+        let err =
+            DirectFileReader::classify_read_result(0, 1024, true, 8192, || Ok(8192)).unwrap_err();
+        assert!(err.to_string().contains("before EOF"), "unexpected err: {err}");
+
+        // Concurrent truncation (partial or zero read below expected_len) fails with UnexpectedEof.
+        let err =
+            DirectFileReader::classify_read_result(0, 1024, true, 8192, || Ok(1024)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let err =
+            DirectFileReader::classify_read_result(4096, 0, true, 8192, || Ok(4096)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Genuine partial-block EOF at exact expected_len succeeds and marks EOF.
+        let (next, eof) =
+            DirectFileReader::classify_read_result(4096, 784, true, 4880, || Ok(4880)).unwrap();
+        assert_eq!((next, eof), (4880, true));
     }
 }

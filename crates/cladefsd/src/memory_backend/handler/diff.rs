@@ -260,6 +260,19 @@ fn configure_diff_fd(file: &File, path: &std::path::Path, direct_io: bool) -> Re
             return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
         }
     }
+    #[cfg(target_os = "linux")]
+    if direct_io {
+        // Verify the file actually supports `O_DIRECT` with `DIRECT_BLOCK`-compatible alignment
+        // (rejecting ext4 `data=journal`, fs-verity, etc. where `F_SETFL` succeeds but reads
+        // silently fall back to buffered I/O).
+        if let Err(err) = bucket_cell::direct::verify_linux_dio_align(fd, path) {
+            log::warn!(
+                "cladefsd: verifying O_DIRECT alignment on diff file {}: {err}",
+                path.display()
+            );
+            return Err(err.raw_os_error().map_or(Errno::EINVAL, Errno::from_raw));
+        }
+    }
     #[cfg(target_os = "macos")]
     if direct_io {
         // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
@@ -275,11 +288,7 @@ fn configure_diff_fd(file: &File, path: &std::path::Path, direct_io: bool) -> Re
 /// Reads an exact `DIRECT_BLOCK`-aligned slice at `offset` from `file`, failing with
 /// `UnexpectedEof` on a short or mid-block truncated read rather than issuing an unaligned
 /// follow-up `O_DIRECT` `pread`.
-fn read_exact_aligned_at(
-    file: &std::fs::File,
-    mut buf: &mut [u8],
-    mut offset: u64,
-) -> std::io::Result<()> {
+fn read_exact_aligned_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
     // External VM diff files are read outside the simulation.
     use std::os::unix::fs::FileExt as _;
     let block = bucket_cell::direct::DIRECT_BLOCK;
@@ -517,7 +526,13 @@ mod tests {
             .custom_flags(libc::O_NONBLOCK)
             .open(&path)
             .unwrap();
-        let needs_direct = verify_sparse_filesystem(&file, ps).unwrap();
+        // When `TMPDIR` is on a non-allowlisted filesystem (e.g. OverlayFS), `verify_sparse_filesystem`
+        // returns `ENOTSUP`; still verify descriptor flag clearing and aligned reads cleanly.
+        let needs_direct = match verify_sparse_filesystem(&file, ps) {
+            Ok(direct) => direct,
+            Err(Errno::ENOTSUP) => false,
+            Err(err) => panic!("unexpected verify_sparse_filesystem error: {err:?}"),
+        };
         configure_diff_fd(&file, &path, needs_direct).unwrap();
 
         // SAFETY: `file` owns a valid open descriptor.

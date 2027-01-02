@@ -366,6 +366,10 @@ struct OracleState {
     eph_cells: Vec<EphemeralCellModel>,
     mem_cells: Vec<MemoryCellModel>,
     mem_base: Option<(String, String)>,
+    /// Imported memory cells whose immediate `stat` hit a transient error (e.g. `EIO`/`ETIMEDOUT`
+    /// under `S3_FAULTS=1`/partitions); re-checked during the final recovery pass so a permanently
+    /// unreadable cell never slips past `import_mem_corrupt`, then deleted.
+    pending_import_mem_checks: Vec<(usize, String)>,
     takeovers: u64,
     migrations: u64,
     gc_runs: u64,
@@ -2299,6 +2303,7 @@ fn op_import_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) 
              if [ $RC -eq 0 ]; then \
                CID=$(printf '%s\\n' \"$OUT\" | tail -n 1 | awk '{{print $1}}'); \
                if [ -n \"$CID\" ]; then \
+                 printf 'IMPORT_MEM_CID %s\\n' \"$CID\"; \
                  cladefsctl --timeout 1 stat \"$CID\" >/dev/null || exit 98; \
                  cladefsctl --timeout 1 delete \"$CID\" >/dev/null 2>&1 || true; \
                fi; \
@@ -2313,6 +2318,15 @@ fn op_import_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) 
                 let transient = is_transient_block_op_error(&out);
                 if (rc == 98 && !transient) || is_hard_corruption(&out) {
                     chaos_fail("import_mem_corrupt", &format!("h{host} rc={rc}: {out}"));
+                }
+                if rc == 98
+                    && let Some(cid) = out
+                        .lines()
+                        .find_map(|l| l.strip_prefix("IMPORT_MEM_CID "))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    st.pending_import_mem_checks.push((host, cid.to_owned()));
                 }
                 bucket_cell::buggify::falsim_device::probe("op_import_fuzz_mem_err");
             }
@@ -3886,6 +3900,7 @@ pub fn run(opts: ChaosOracleOptions) -> Result<()> {
         eph_cells: Vec::new(),
         mem_cells: Vec::new(),
         mem_base: None,
+        pending_import_mem_checks: Vec::new(),
         takeovers: 0,
         migrations: 0,
         gc_runs: 0,
@@ -4238,6 +4253,55 @@ pub fn run(opts: ChaosOracleOptions) -> Result<()> {
     for i in 0..st.sqlite_cells.len() {
         if final_up[st.sqlite_cells[i].owner] {
             op_verify_sqlite(&mut st, i);
+        }
+    }
+    let pending_mem = std::mem::take(&mut st.pending_import_mem_checks);
+    for (host, cid) in pending_mem {
+        if !final_up[host] {
+            continue;
+        }
+        let mut verified = false;
+        let mut reachable_failures = 0u32;
+        let mut last_out = String::new();
+        for _ in 0..8 {
+            let cmd = format!(
+                "if cladefsctl --timeout 2 stat {cid} >/dev/null; then \
+                   cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true; \
+                   exit 0; \
+                 fi; \
+                 RC=$?; \
+                 if nc -z -w 1 10.0.0.1 9000 2>/dev/null; then echo S3_REACHABLE; fi; \
+                 exit $RC"
+            );
+            match agent_exec(&st.hosts[host], 2500, &cmd) {
+                AgentReply::Ok(0, _) => {
+                    verified = true;
+                    break;
+                }
+                AgentReply::Ok(rc, out) => {
+                    let transient = is_transient_block_op_error(&out);
+                    if !transient || is_hard_corruption(&out) {
+                        chaos_fail(
+                            "import_mem_corrupt",
+                            &format!("h{host} {cid} final stat rc={rc}: {out}"),
+                        );
+                    }
+                    if out.contains("S3_REACHABLE") {
+                        reachable_failures += 1;
+                    }
+                    last_out = out;
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !verified && reachable_failures >= 6 {
+            chaos_fail(
+                "import_mem_corrupt",
+                &format!(
+                    "h{host} {cid} persistent stat failure ({reachable_failures}/8 with S3 reachable): {last_out}"
+                ),
+            );
         }
     }
     // For its PANIC check, which fails the run; which hosts are up matters no more.
