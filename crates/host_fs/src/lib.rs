@@ -50,7 +50,7 @@ pub use sim::{
 #[cfg(madsim)]
 pub use sim::{
     FileExt, MetadataExt, OpCounts, OpenOptionsExt, Volume, attach_volume, clear_thread_state,
-    copy_disk, detach_crashed_volume, faults, lose, losses, may_outlive_a_crash, op_counts,
+    copy_disk, detach_crashed_volume, faults, lose, losses, may_outlive_a_crash, mount, op_counts,
     sim_uuid_v7_source, walk_disk,
 };
 

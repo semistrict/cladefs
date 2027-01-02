@@ -244,6 +244,7 @@ pub fn clear_thread_state() {
     DISKS.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
     LOST.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     DEAD.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
+    MOUNTS.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
     UNSYNCED.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     FAILED.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
@@ -1135,6 +1136,41 @@ pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
     out
 }
 
+/// cladefs: the directories that are disks of their own ([`mount`]), by the host whose they are, at
+/// their components, each with its device.
+static MOUNTS: Mutex<Vec<(Host, Vec<OsString>, u64)>> = Mutex::new(Vec::new());
+
+/// cladefs: has what is under `dir` on simulated node `node`, not started yet, be on a disk of its
+/// own, as `stat` says it: another device than the rest, so that a host of several disks counts,
+/// caps and picks each apart. None mounted, they are all one device.
+pub fn mount(node: madsim::task::NodeId, dir: &Path) {
+    let host = (current_sim(), Some(node));
+    let mut mounts = MOUNTS.lock().unwrap();
+    mounts.retain(|((s, _), _, _)| sim_alive(*s));
+    let device = DEVICE + 1 + mounts.iter().filter(|(on, _, _)| *on == host).count() as u64;
+    mounts.push((host, components(dir), device));
+}
+
+/// Fails with `EXDEV`, as no name is moved or linked from a disk to another, if `from` and `to` are
+/// on two ([`mount`]).
+fn one_disk(from: &Path, to: &Path) -> io::Result<()> {
+    match device_of(&components(from)) == device_of(&components(to)) {
+        true => Ok(()),
+        false => Err(errno(libc::EXDEV)),
+    }
+}
+
+/// The device of what is at the components `at` of the current host's disks: of the innermost
+/// directory mounted that holds it.
+fn device_of(at: &[OsString]) -> u64 {
+    let Ok(_) = madsim::runtime::Handle::try_current() else { return DEVICE };
+    let host = (current_sim(), Some(madsim::plugin::node()));
+    let mounts = MOUNTS.lock().unwrap();
+    let holds = mounts.iter().filter(|(on, dir, _)| *on == host && at.starts_with(dir));
+    let mounted = holds.max_by_key(|(_, dir, _)| dir.len());
+    mounted.map_or(DEVICE, |&(_, _, device)| device)
+}
+
 /// cladefs: the disks dead ([`faults::kill_disk`]) or full ([`faults::fill_disk`]): by the host whose
 /// they are, at the components of the directories they are mounted at, with which calls fail.
 static DEAD: Mutex<Vec<(Host, Vec<OsString>, Fails)>> = Mutex::new(Vec::new());
@@ -1294,12 +1330,13 @@ pub struct Metadata {
     inode: u64,
     allocated: u64,
     modified: SystemTime,
+    device: u64,
 }
 
 impl Metadata {
-    fn of(stat: mem::Stat) -> Self {
+    fn of(stat: mem::Stat, device: u64) -> Self {
         let mem::Stat { inode, dir, len, allocated, modified } = stat;
-        Self { kind: FileType { dir }, len, inode, allocated, modified }
+        Self { kind: FileType { dir }, len, inode, allocated, modified, device }
     }
 
     pub fn file_type(&self) -> FileType {
@@ -1462,7 +1499,8 @@ impl OpenOptions {
         let position = Arc::new(Mutex::new(0));
         let direct_align = Arc::new(AtomicU64::new(0));
         let at = Arc::new(components(path));
-        Ok(File { disk, inode, opening, append: self.append, position, direct_align, at })
+        let device = device_of(&at);
+        Ok(File { disk, inode, opening, append: self.append, position, direct_align, at, device })
     }
 }
 
@@ -1482,6 +1520,8 @@ pub struct File {
     /// cladefs: the components of the path it was opened at, which a dead disk holding it fails
     /// its calls by ([`dead`]).
     at: Arc<Vec<OsString>>,
+    /// The device it was opened on ([`mount`]), whoever asks.
+    device: u64,
 }
 
 impl std::fmt::Debug for Disk {
@@ -1556,7 +1596,7 @@ impl File {
     pub fn metadata(&self) -> io::Result<Metadata> {
         assert_may_block("File::metadata");
         record_op_at(OpKind::Meta, &self.at);
-        self.with(|fs| Ok(Metadata::of(fs.stat(self.inode)?)))
+        self.with(|fs| Ok(Metadata::of(fs.stat(self.inode)?, self.device)))
     }
 
     pub fn try_clone(&self) -> io::Result<File> {
@@ -1569,6 +1609,7 @@ impl File {
             position: self.position.clone(),
             direct_align: self.direct_align.clone(),
             at: self.at.clone(),
+            device: self.device,
         })
     }
 
@@ -1709,7 +1750,7 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     read_faulted(format_args!("a stat of {}", path.display()))?;
-    with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?)))
+    with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?, device_of(&components(path)))))
 }
 
 /// As [`metadata`]: a disk in memory has no symbolic links.
@@ -1803,6 +1844,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     record_op_paths(OpKind::MutMeta, from, to);
     dead_at(from)?;
     dead_at(to)?;
+    one_disk(from, to)?;
     with(|fs| {
         read_only(&components(from))?;
         read_only(&components(to))?;
@@ -1818,6 +1860,7 @@ pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()>
     record_op_paths(OpKind::MutMeta, from, to);
     dead_at(from)?;
     dead_at(to)?;
+    one_disk(from, to)?;
     with(|fs| {
         faulted(
             format_args!("linking {} at {}", from.display(), to.display()),
@@ -1872,7 +1915,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
         let read = (fs.list(path)?.into_iter())
             .map(|(name, stat)| DirEntry {
                 path: path.join(&name),
-                metadata: Metadata::of(stat),
+                metadata: Metadata::of(stat, device_of(&components(&path.join(&name)))),
                 name,
             })
             .collect::<Vec<_>>();
@@ -1958,7 +2001,7 @@ pub trait MetadataExt {
 
 impl MetadataExt for Metadata {
     fn dev(&self) -> u64 {
-        DEVICE
+        self.device
     }
 
     fn ino(&self) -> u64 {

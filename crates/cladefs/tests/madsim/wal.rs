@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "wal_disks.rs"]
+mod disks;
 #[path = "wal_lost.rs"]
 mod lost;
 #[path = "staging.rs"]
