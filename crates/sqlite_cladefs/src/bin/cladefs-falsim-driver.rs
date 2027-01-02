@@ -354,6 +354,7 @@ mod linux_main {
                 )
                 .with_context(|| format!("connecting to {addr} to tell of commits"))?;
                 acks.set_nodelay(true)?;
+                acks.set_read_timeout(Some(Duration::from_secs(5)))?;
                 Some((acks, req_flag(flags, "--ack-as")?))
             }
             None => None,
@@ -413,15 +414,17 @@ mod linux_main {
                 bail!("commit ({commit_level}) failed at seq {seq}: {err:?}");
             }
             manifest = next_manifest;
-            if let Some((acks, name)) = &mut acks {
-                writeln!(acks, "{name} {}", manifest.commits).context("telling of a commit")?;
-            }
             writeln!(
                 stdout,
                 "COMMIT_ACK commits={} seq={seq} mode={commit_level} tag={tag}",
                 manifest.commits
             )?;
             stdout.flush()?;
+            // Heard before the next is written: what is only sent, a crash may take along.
+            if let Some((acks, name)) = &mut acks {
+                writeln!(acks, "{name} {}", manifest.commits).context("telling of a commit")?;
+                acks.read_exact(&mut [0]).context("waiting for a commit to be heard of")?;
+            }
 
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));

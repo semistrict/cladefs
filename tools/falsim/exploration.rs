@@ -1072,7 +1072,8 @@ fn mark_daemon() -> (u64, String) {
 const ACKS_ADDR: &str = "10.0.0.10:9300";
 
 /// The commits acknowledged to the guests, each with its attempt's mark, as they came: a host that
-/// crashes takes with it what the agent would have answered.
+/// crashes takes with it what the agent would have answered. The guest waits for a byte back before
+/// it writes on, so that at most the last is missed.
 #[derive(Clone, Default)]
 struct Acks(Arc<Mutex<Vec<(u64, u64)>>>);
 
@@ -1082,14 +1083,19 @@ impl Acks {
         let acks = Self::default();
         let heard = acks.clone();
         std::thread::spawn(move || {
-            for guest in listener.incoming().flatten() {
+            for mut guest in listener.incoming().flatten() {
                 let heard = heard.clone();
                 std::thread::spawn(move || {
-                    for line in BufReader::new(guest).lines().map_while(std::io::Result::ok) {
+                    let Ok(lines) = guest.try_clone().map(BufReader::new) else { return };
+                    for line in lines.lines().map_while(std::io::Result::ok) {
                         if let Some((mark, commits)) = line.split_once(' ')
                             && let (Ok(mark), Ok(commits)) = (mark.parse(), commits.parse())
                         {
                             heard.0.lock().expect("no holder panics").push((mark, commits));
+                            // A guest that is gone has nothing more to write.
+                            if guest.write_all(b"\n").is_err() {
+                                return;
+                            }
                         }
                     }
                 });
@@ -1456,11 +1462,14 @@ impl Faults {
         sim::call("heal", json!({}))?;
         self.calm = true;
         let status = sim::call("status", json!({}))?;
-        for (name, paused, down, _) in Self::hosts(&status)? {
-            if env_parse("EXPLORE_IO_ERROR_PPM", 0u32)? != 0 {
-                // For good: nothing here knows the rest of the configuration to put it back.
+        let hosts_now = Self::hosts(&status)?;
+        if env_parse("EXPLORE_IO_ERROR_PPM", 0u32)? != 0 {
+            // For good: nothing here knows the rest of the configuration to put it back.
+            for name in hosts_now.iter().map(|host| host.0.as_str()).chain(["bucket"]) {
                 sim::call("set-disk-faults", json!({ "node": name, "faults": {} }))?;
             }
+        }
+        for (name, paused, down, _) in hosts_now {
             // Only one that is down: restarting another would crash it, and lose what a backup peer
             // alone holds.
             if down {
@@ -1470,23 +1479,32 @@ impl Faults {
             }
         }
         for &host in hosts {
-            Self::wait_ready(hosts, host, Duration::from_secs(30))?;
+            // A partition that a fork had scheduled comes even so, and nothing else heals it.
+            let mut left = 6;
+            while let Err(err) = Self::wait_ready(hosts, host, Duration::from_secs(5)) {
+                left -= 1;
+                ensure!(left > 0, "{host} doesn't serve with no faults: {err}");
+                sim::call("heal", json!({}))?;
+            }
         }
         let status = sim::call("status", json!({}))?;
         self.boots = Self::hosts(&status)?.into_iter().map(|host| host.3).collect();
         Ok(())
     }
 
-    /// Whether they have been off ever since [`Faults::stop`]: nothing injects any, and no host
-    /// booted again.
+    /// Whether they have been off ever since [`Faults::stop`]: nothing injects any, none that was
+    /// scheduled came since, and no host booted again.
     fn are_over(&self) -> Result<bool> {
         let status = sim::call("status", json!({}))?;
         let on = |what: &str| status[what].as_bool().with_context(|| format!("no {what}"));
-        let boots = Self::hosts(&status)?.into_iter().map(|host| host.3);
+        let partitions = status["active_partitions"].as_array().context("no active_partitions")?;
+        let hosts = Self::hosts(&status)?;
         Ok(self.calm
             && !on("nemesis_enabled")?
             && !on("buggify_enabled")?
-            && boots.eq(self.boots.iter().copied()))
+            && partitions.is_empty()
+            && hosts.iter().all(|host| !host.1 && !host.2)
+            && hosts.iter().map(|host| host.3).eq(self.boots.iter().copied()))
     }
 
     /// Lets faults on again for the next phase, if it is not too late.
