@@ -10,7 +10,7 @@ use std::hash::Hash;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use stateright::{Checker, Model, Property, Representative};
+use stateright::{Checker, Model, Path, Property, Representative};
 
 fn trace_enabled() -> bool {
     // Process-wide env flag for model-checker timing logs, outside the simulation.
@@ -169,12 +169,11 @@ pub fn check_mutation<M, F>(
         pred: invariant,
     };
     let checker = wrapped.checker().threads(threads).spawn_bfs().join();
-    assert!(
-        checker.discovery(expected_invariant).is_some(),
-        "mutation {label} must violate {expected_invariant}"
-    );
+    let path = checker.discovery(expected_invariant);
+    assert!(path.is_some(), "mutation {label} must violate {expected_invariant}");
     if trace_enabled() {
-        eprintln!("mutation {label}: {:.3}s", t0.elapsed().as_secs_f64());
+        let steps = path.map(Path::into_actions);
+        eprintln!("mutation {label}: {:.3}s, by {steps:?}", t0.elapsed().as_secs_f64());
     }
 }
 
@@ -196,12 +195,11 @@ pub fn check_reaches<M, F>(
     let wrapped =
         DynSingleProp { inner: model, name: witness_name, is_sometimes: true, pred: witness };
     let checker = wrapped.checker().threads(threads).spawn_bfs().join();
-    assert!(
-        checker.discovery(witness_name).is_some(),
-        "reachability witness {label} ({witness_name}) was never reached"
-    );
+    let path = checker.discovery(witness_name);
+    assert!(path.is_some(), "reachability witness {label} ({witness_name}) was never reached");
     if trace_enabled() {
-        eprintln!("reaches {label}: {:.3}s", t0.elapsed().as_secs_f64());
+        let steps = path.map(Path::into_actions);
+        eprintln!("reaches {label}: {:.3}s, by {steps:?}", t0.elapsed().as_secs_f64());
     }
 }
 

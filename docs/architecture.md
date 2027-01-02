@@ -169,5 +169,5 @@ So it ends with its daemon, a crash and restart on the same disk included, unles
 
 For a live hand-over, the target copies segments while the guest runs.
 Then the source offers the cell, the target gets the rest of its files and its index, and moves the cell with one conditional write of its record, which names the host and the one copy (`<CELL>.<COPY>`) that is the cell.
-The [hand-over model](../crates/spec_models/src/handover.rs) checks this against crashes, late writes, aborts and decommissioned hosts, and the [VM move model](../crates/spec_models/src/vm_move.rs) what a manager does with several cells.
+The [hand-over model](../crates/spec_models/src/handover.rs) checks this against daemons that crash or drain, writes that land late, aborts and decommissioned hosts, and the [VM move model](../crates/spec_models/src/vm_move.rs) what a manager does with several cells when a move stops part way.
 See [ephemeral migration](operating.md#peer-live-migration-of-ephemeral-cells) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).
