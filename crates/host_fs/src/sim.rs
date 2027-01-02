@@ -1153,12 +1153,14 @@ fn one_disk(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// The device of what is at the components `at` of the current host's disks.
+/// The device of what is at the components `at` of the current host's disks: of the innermost
+/// directory mounted that holds it.
 fn device_of(at: &[OsString]) -> u64 {
     let Ok(_) = madsim::runtime::Handle::try_current() else { return DEVICE };
     let host = (current_sim(), Some(madsim::plugin::node()));
     let mounts = MOUNTS.lock().unwrap();
-    let mounted = mounts.iter().find(|(on, dir, _)| *on == host && at.starts_with(dir));
+    let holds = mounts.iter().filter(|(on, dir, _)| *on == host && at.starts_with(dir));
+    let mounted = holds.max_by_key(|(_, dir, _)| dir.len());
     mounted.map_or(DEVICE, |&(_, _, device)| device)
 }
 
@@ -1314,10 +1316,8 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    /// Of what is at the components `at`.
-    fn of(stat: mem::Stat, at: &[OsString]) -> Self {
+    fn of(stat: mem::Stat, device: u64) -> Self {
         let mem::Stat { inode, dir, len, allocated, modified } = stat;
-        let device = device_of(at);
         Self { kind: FileType { dir }, len, inode, allocated, modified, device }
     }
 
@@ -1478,7 +1478,8 @@ impl OpenOptions {
         let position = Arc::new(Mutex::new(0));
         let direct_align = Arc::new(AtomicU64::new(0));
         let at = Arc::new(components(path));
-        Ok(File { disk, inode, opening, append: self.append, position, direct_align, at })
+        let device = device_of(&at);
+        Ok(File { disk, inode, opening, append: self.append, position, direct_align, at, device })
     }
 }
 
@@ -1498,6 +1499,8 @@ pub struct File {
     /// cladefs: the components of the path it was opened at, which a dead disk holding it fails
     /// its calls by ([`dead`]).
     at: Arc<Vec<OsString>>,
+    /// The device it was opened on ([`mount`]), whoever asks.
+    device: u64,
 }
 
 impl std::fmt::Debug for Disk {
@@ -1571,7 +1574,7 @@ impl File {
     pub fn metadata(&self) -> io::Result<Metadata> {
         assert_may_block("File::metadata");
         record_op_at(OpKind::Meta, &self.at);
-        self.with(|fs| Ok(Metadata::of(fs.stat(self.inode)?, &self.at)))
+        self.with(|fs| Ok(Metadata::of(fs.stat(self.inode)?, self.device)))
     }
 
     pub fn try_clone(&self) -> io::Result<File> {
@@ -1584,6 +1587,7 @@ impl File {
             position: self.position.clone(),
             direct_align: self.direct_align.clone(),
             at: self.at.clone(),
+            device: self.device,
         })
     }
 
@@ -1723,7 +1727,7 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     read_faulted(format_args!("a stat of {}", path.display()))?;
-    with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?, &components(path))))
+    with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?, device_of(&components(path)))))
 }
 
 /// As [`metadata`]: a disk in memory has no symbolic links.
@@ -1883,7 +1887,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
         let read = (fs.list(path)?.into_iter())
             .map(|(name, stat)| DirEntry {
                 path: path.join(&name),
-                metadata: Metadata::of(stat, &components(&path.join(&name))),
+                metadata: Metadata::of(stat, device_of(&components(&path.join(&name)))),
                 name,
             })
             .collect::<Vec<_>>();
