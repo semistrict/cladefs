@@ -358,11 +358,20 @@ struct HeadWrite<'a> {
     answered: bool,
 }
 
+/// What came of asking `<C>head` to name a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    /// A conditional write named it, after which none asked for before can land.
+    Written,
+    /// It was named already, as the writer's last reading of the head says: one asked for before, of
+    /// another peer, may land still.
+    Already,
+    /// The head names another.
+    Other,
+}
+
 impl HeadWrite<'_> {
-    async fn run<F>(mut self, write: F) -> Result<bool, bucket_cell::Error>
-    where
-        F: Future<Output = Result<bool, bucket_cell::Error>>,
-    {
+    async fn run<T>(mut self, write: impl Future<Output = T>) -> T {
         let answer = write.await;
         self.answered = true;
         answer
@@ -485,7 +494,8 @@ impl PeerWalReplicator {
         &self,
         answer: Result<bool, bucket_cell::Error>,
     ) -> Result<bool, bucket_cell::Error> {
-        if answer.is_ok() {
+        // Else nothing was written, and a write asked for before may land still.
+        if matches!(answer, Ok(true)) {
             self.lock_state().maybe_named.clear();
         }
         answer
@@ -545,10 +555,15 @@ impl PeerWalReplicator {
         write: F,
     ) -> Result<bool, bucket_cell::Error>
     where
-        F: Future<Output = Result<bool, bucket_cell::Error>>,
+        F: Future<Output = Result<Named, bucket_cell::Error>>,
     {
         // Until it is answered, which a caller that gives up on this never hears.
-        self.lock_state().maybe_named.push(stream.peer().clone());
+        {
+            let maybe_named = &mut self.lock_state().maybe_named;
+            if !maybe_named.contains(stream.peer()) {
+                maybe_named.push(stream.peer().clone());
+            }
+        }
         let named = admitted
             .run(async {
                 let named = write.await;
@@ -560,18 +575,16 @@ impl PeerWalReplicator {
             })
             .await;
         match &named {
-            Ok(true) => self.lock_state().maybe_named.clear(),
-            Ok(false) => {
-                self.lock_state().maybe_named.clear();
-                stream.close(true).await;
-            }
+            Ok(Named::Written) => self.lock_state().maybe_named.clear(),
+            Ok(Named::Already) => {}
+            Ok(Named::Other) => stream.close(true).await,
             // Returned below.
             Err(_) => {
                 bucket_cell::buggify::probe("peer_wal.kept_as_maybe_named");
                 stream.close(false).await;
             }
         }
-        named
+        Ok(named? != Named::Other)
     }
 
     /// Sleeps for `bucket_cell::buggify::hold(dur)` unless `closing` becomes true first.
@@ -812,8 +825,11 @@ impl PeerWalReplicator {
             // Rule `cas_before_ack`: publish `wal_peer` in `<C>head` BEFORE using `stream` to ACK.
             // Written or not, the head then names the peer: false says that it did already.
             let named = self.head.set_wal_peer(Some(peer));
-            self.name_on_head(admitted, &stream, async { named.await.map(|_written| true) })
-                .await?;
+            let named = async {
+                let written = named.await?;
+                Ok(if written { Named::Written } else { Named::Already })
+            };
+            self.name_on_head(admitted, &stream, named).await?;
             let closing = {
                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.closing {
@@ -1506,7 +1522,11 @@ impl PeerWalReplicator {
 
         // Swap `<C>head.wal_peer: old -> new_peer` while dual-acking continues (`zero pause`).
         let swap = self.head.swap_wal_peer(Some(draining_peer.clone()), Some(new_peer));
-        let swapped = self.name_on_head(admitted, &new_stream, swap).await;
+        let named = async {
+            let swapped = swap.await?;
+            Ok(if swapped { Named::Written } else { Named::Other })
+        };
+        let swapped = self.name_on_head(admitted, &new_stream, named).await;
         match swapped {
             Ok(true) => {
                 {
@@ -2380,6 +2400,41 @@ mod tests {
         assert!(!rep.ensure_attached().await.unwrap());
         let again = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
         assert!(!again.dropped.load(Ordering::Acquire), "the head names it");
+    }
+
+    /// An attach finds its peer on the head already, where one before it, never heard of, put it:
+    /// nothing was written, so a write of another peer's, asked for before too, may land still, and
+    /// that peer isn't to drop its replica. Once a write lands, it may.
+    #[tokio::test]
+    async fn a_peer_named_already_settles_no_earlier_write() {
+        let head = Arc::new(MockHead::default());
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let cell = CellId { tenant: 1, id: 84 };
+        let rep =
+            PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        head.lose_next_set.store(true, Ordering::Release);
+        let given_up = tokio::spawn({
+            let rep = Arc::clone(&rep);
+            async move { rep.ensure_attached().await }
+        });
+        settle().await;
+        given_up.abort();
+        let other = TrackedStream::new(client.open_stream(cell, 1, 0, "peer2:9100").await.unwrap());
+        rep.lock_state().maybe_named.push(other.peer().clone());
+
+        assert!(rep.ensure_attached().await.unwrap());
+        rep.give_up(&other).await;
+        let stream = client.streams.lock().unwrap().get("peer2:9100").unwrap().clone();
+        assert!(!stream.dropped.load(Ordering::Acquire), "its write may land still");
+
+        rep.detach_and_close(0).await.unwrap();
+        rep.give_up(&other).await;
+        assert!(stream.dropped.load(Ordering::Acquire), "no write before the last can land");
     }
 
     /// A writer that fails over hears that another took the cell, whose head names the peer still: a
