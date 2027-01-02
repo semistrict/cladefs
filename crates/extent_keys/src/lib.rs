@@ -33,6 +33,8 @@ pub use zeroize::Zeroizing;
 pub mod kms;
 #[cfg(any(all(feature = "pure-crypto", not(feature = "crypto")), all(test, feature = "crypto"),))]
 mod pure_crypto;
+#[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+pub use pure_crypto::{HostGcm, set_host_gcm};
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub mod random;
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
@@ -580,6 +582,52 @@ mod tests {
         let mut flipped = tag;
         flipped[0] ^= 0x80;
         assert_eq!(aead.verify_tag(9, &[b"a part's bytes"], &flipped), refused);
+    }
+
+    /// What a WebAssembly module's host does (`pure_crypto::HostGcm`), by aws-lc.
+    fn aws_lc_as_host() -> pure_crypto::HostGcm {
+        fn sealing(key: &[u8; KEY_LEN]) -> LessSafeKey {
+            LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).unwrap())
+        }
+        pure_crypto::HostGcm {
+            seal: |key, iv, aad, in_out| {
+                let iv = Nonce::assume_unique_for_key(*iv);
+                let tag = sealing(key).seal_in_place_separate_tag(iv, Aad::from(aad), in_out);
+                tag.ok()?.as_ref().try_into().ok()
+            },
+            open: |key, iv, aad, in_out, tag| {
+                let iv = Nonce::assume_unique_for_key(*iv);
+                let plain =
+                    sealing(key).open_in_place_separate_tag(iv, Aad::from(aad), tag, in_out);
+                Some(plain.is_ok())
+            },
+        }
+    }
+
+    #[test]
+    fn a_host_seals_and_opens_as_pure_crypto_does_and_may_fail() {
+        let key = key(0x11);
+        let iv = nonce_bytes(7);
+        let failing = pure_crypto::HostGcm { seal: |_, _, _, _| None, open: |_, _, _, _, _| None };
+        let engines = [None, Some(aws_lc_as_host()), Some(failing)]
+            .map(|host| pure_crypto::PureAead::with_host(key.expose(), host));
+        for len in [0usize, 1023, 1024, 65537] {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 37 + i / 251) as u8).collect();
+            let sealed = engines.each_ref().map(|engine| {
+                let mut bytes = plain.clone();
+                let tag = engine.seal(&iv, b"part", &mut bytes);
+                (bytes, tag)
+            });
+            assert!(sealed.iter().all(|it| *it == sealed[0]), "{len} bytes");
+            for engine in &engines {
+                let (mut bytes, mut tag) = sealed[0].clone();
+                tag[0] ^= 1;
+                assert!(engine.open(&iv, b"part", &mut bytes.clone(), &tag).is_err());
+                tag[0] ^= 1;
+                assert_eq!(engine.open(&iv, b"part", &mut bytes, &tag), Ok(()));
+                assert_eq!(bytes, plain);
+            }
+        }
     }
 
     /// Cross-verifies `pure_crypto` (used on `wasm32` browser/Worker builds) byte-for-byte

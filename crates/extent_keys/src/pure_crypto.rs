@@ -13,7 +13,8 @@ use crate::{KEY_LEN, MAC_LEN, TAG_LEN, Unauthentic, WRAPPED_LEN};
 use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt as _, BlockCipherEncrypt as _, KeyInit as _};
 use sha2::{Digest as _, Sha256};
-use zeroize::Zeroize as _;
+use std::sync::OnceLock;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Constant-time equality over equal-length slices.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -185,20 +186,55 @@ fn gf128_mul_ct(x: u128, h: u128) -> u128 {
     z
 }
 
+/// AES-256-GCM of the process around a WebAssembly module, which has no instructions for AES and
+/// carry-less multiplication itself: [`PureAead`]'s own takes some 50 ms for a part's 1 MiB there,
+/// and that of `node:crypto` one.
+#[derive(Clone, Copy)]
+pub struct HostGcm {
+    /// Seals the last argument in place under the key and the nonce, authenticating the associated
+    /// data with it: its tag. None if the host failed, having changed nothing.
+    pub seal: fn(&[u8; KEY_LEN], &[u8; 12], &[u8], &mut [u8]) -> Option<[u8; TAG_LEN]>,
+    /// Opens the same in place: whether it is authentic. None if the host failed, having changed
+    /// nothing.
+    pub open: fn(&[u8; KEY_LEN], &[u8; 12], &[u8], &mut [u8], &[u8; TAG_LEN]) -> Option<bool>,
+}
+
+// The process's: what it runs in has one AES-GCM. The simulator doesn't build this (`pure-crypto`).
+static HOST_GCM: OnceLock<HostGcm> = OnceLock::new();
+
+/// Has `host` seal and open from now on. The first one given stays.
+#[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+pub fn set_host_gcm(host: HostGcm) {
+    // Each seals the same bytes, so it is no error that another one came first.
+    let _ = HOST_GCM.set(host);
+}
+
+/// The bytes from which a call to the host takes less than [`PureAead`]'s own work.
+const HOST_GCM_FROM: usize = 1024;
+
 /// Pure-Rust constant-time AES-256-GCM / GMAC engine.
 pub(crate) struct PureAead {
     cipher: Aes256,
     h: u128,
+    host: Option<(HostGcm, Zeroizing<[u8; KEY_LEN]>)>,
 }
 
 impl PureAead {
     pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
+        Self::with_host(key, HOST_GCM.get().copied())
+    }
+
+    pub(crate) fn with_host(key: &[u8; KEY_LEN], host: Option<HostGcm>) -> Self {
         let cipher = Aes256::new(key.into());
         let mut h_block = [0u8; 16];
         cipher.encrypt_block((&mut h_block).into());
         let h = u128::from_be_bytes(h_block);
         h_block.zeroize();
-        Self { cipher, h }
+        Self { cipher, h, host: host.map(|host| (host, Zeroizing::new(*key))) }
+    }
+
+    fn host_for(&self, len: usize) -> Option<&(HostGcm, Zeroizing<[u8; KEY_LEN]>)> {
+        self.host.as_ref().filter(|_| len >= HOST_GCM_FROM)
     }
 
     /// Multiplies `x` by `H` in GF(2^128) in constant time (zero secret-dependent table indexing).
@@ -299,6 +335,11 @@ impl PureAead {
             in_out.len(),
             MAX_GCM_DATA_BYTES
         );
+        if let Some((host, key)) = self.host_for(in_out.len())
+            && let Some(tag) = (host.seal)(key, nonce, aad, in_out)
+        {
+            return tag;
+        }
         self.gctr(nonce, in_out);
         let mut tag = self.ghash(&[aad], in_out);
         let mask = self.tag_mask(nonce);
@@ -317,6 +358,11 @@ impl PureAead {
     ) -> Result<(), Unauthentic> {
         if (in_out.len() as u64) > MAX_GCM_DATA_BYTES {
             return Err(Unauthentic("a ciphertext exceeding AES-GCM message limit"));
+        }
+        if let Some((host, key)) = self.host_for(in_out.len())
+            && let Some(authentic) = (host.open)(key, nonce, aad, in_out, tag)
+        {
+            return if authentic { Ok(()) } else { Err(Unauthentic("sealed bytes, by their tag")) };
         }
         let mut expected = self.ghash(&[aad], in_out);
         let mask = self.tag_mask(nonce);
