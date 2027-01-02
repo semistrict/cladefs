@@ -703,25 +703,29 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     use cladefs::Errno;
     let mut forked = forked(1);
 
-    // The source's, as it allows a hand-over and as it starts one: of a persistent cell it just made,
-    // whose head it reads first as it is asked.
-    for starts in [false, true] {
-        forked.restart_with(0, &[("FAILPOINTS", "head::record_read=1*return->off")]);
-        let client = CellClient::connect_new(&forked.source.vms, 0, CAPACITY).unwrap();
-        let made = CellId { tenant: 0, id: client.cell() };
-        write(&client, ExtentId { cell: made.id, sequence: 1 });
-        drop(client);
-        let source = (TOKEN, forked.peers[0][0].as_str());
-        let mut moving =
-            CellMove::new_persistent(made, source, (TOKEN + 1, forked.target.incarnation()));
-        let failed = match starts {
-            false => forked.source.allow(&moving).unwrap_err(),
-            true => forked.source.start(&mut moving).unwrap_err(),
-        };
+    // The source's, of a persistent cell it just made, which reads no head: more reads fail than what
+    // the daemon reads behind, whenever it does, takes of them.
+    const FAILING: usize = 20;
+    let failing = format!("head::record_read={FAILING}*return->off");
+    forked.restart_with(0, &[("FAILPOINTS", &failing)]);
+    let client = CellClient::connect_new(&forked.source.vms, 0, CAPACITY).unwrap();
+    let made = CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: made.id, sequence: 1 });
+    drop(client);
+    let source = (TOKEN, forked.peers[0][0].as_str());
+    let mut moving =
+        CellMove::new_persistent(made, source, (TOKEN + 1, forked.target.incarnation()));
+    let failed = forked.source.allow(&moving).unwrap_err();
+    assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
+    let failed = forked.source.start(&mut moving).unwrap_err();
+    assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
+    let mut asked = 0;
+    while let Err(failed) = forked.source.start(&mut moving) {
         assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-        forked.source.start(&mut moving).unwrap();
-        forked.source.abort(&moving).unwrap();
+        asked += 1;
+        assert!(asked < FAILING, "the bucket answers, and the hand-over doesn't go on");
     }
+    forked.source.abort(&moving).unwrap();
 
     // The target's: a read of the bucket, then a step of its own failing with an errno that would
     // say, were it an answer, that it refuses the cell or who holds it: the hand-over is neither

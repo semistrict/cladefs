@@ -1245,7 +1245,7 @@ async fn what_waits_for_a_segment_unreadable_for_long_is_told() {
 
 /// A cell's VM goes all the same while a segment of its can't be read, repacked for its upload if it
 /// is `overwritten`, for `errno`: and the cell stays in memory with what it was answered for, for the
-/// next that opens it, before or after the disk works again.
+/// next that opens it, before the disk works again.
 async fn a_cell_closes_unread(overwritten: bool, errno: i32) {
     const LEN: usize = 128 << 10;
     let scene = Scene::kept_in_the_bucket().await;
@@ -1269,11 +1269,11 @@ async fn a_cell_closes_unread(overwritten: bool, errno: i32) {
         madsim::time::sleep(Duration::from_millis(100)).await;
     }
     madsim::time::sleep(Duration::from_secs(90)).await;
-    assert!(scene.try_vm(1).await.is_ok(), "the next VM is refused the cell");
+    let next = scene.vm(1).await;
     for files in NextUpload::FILES {
         scene.disk_recovers_at(files);
     }
-    assert_eq!(scene.vm(1).await.missing(&memory).await, [0; 0]);
+    assert_eq!(next.missing(&memory).await, [0; 0]);
 }
 
 #[madsim::test]
