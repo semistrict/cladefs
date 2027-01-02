@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: a segment of the cell's write-ahead log, for its uploader to upload ([`Closed`]).
+//! cladefs: a closed segment of the cell's, for its uploader to upload ([`Closed`]).
 
 use crate::dir::File;
 use crate::framed::read_object;

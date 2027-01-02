@@ -537,10 +537,7 @@ impl<D: Dir> LocalCell<D> {
         dir.claim().context("taking the cell directory")?;
         let claim = Claim(dir.clone());
         let file = described()?;
-        ensure!(
-            !file.ephemeral,
-            "an ephemeral cell is looked at in memory alone"
-        );
+        ensure!(!file.ephemeral, "an ephemeral cell is looked at in memory alone");
         let index = on_host(&*dir).and_then(|(host, path)| host.indexes.get(path));
         Ok(ClaimedReadOnly { dir, _taken: taken, _claim: claim, file, index })
     }

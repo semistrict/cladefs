@@ -84,7 +84,10 @@ impl<D: Dir> Recovering<D> {
         };
         for extent in &index.freed {
             let freed = extents.remove(extent);
-            ensure!(freed.is_some(), "{extent:?}, which cell {cell} freed, is none it was forked with");
+            ensure!(
+                freed.is_some(),
+                "{extent:?}, which cell {cell} freed, is none it was forked with"
+            );
         }
         let mut tracked: BTreeMap<SegmentId, (u64, bool)> = BTreeMap::new();
         for &Run { sequence, segment, offset, len } in &index.extents {

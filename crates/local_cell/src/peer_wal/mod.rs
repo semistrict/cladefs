@@ -185,8 +185,7 @@ impl ReplicaRecord {
         if self.commit_seq == 0 {
             return Err(PeerWalError::Invalid("commit_seq must be non-zero".into()));
         }
-        if !self.log_header.is_empty() && self.log_header.len() != record::LOG_RECORDS as usize
-        {
+        if !self.log_header.is_empty() && self.log_header.len() != record::LOG_RECORDS as usize {
             return Err(PeerWalError::Invalid(format!(
                 "invalid log_header length {}",
                 self.log_header.len()

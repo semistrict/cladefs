@@ -252,11 +252,7 @@ impl<D: Dir> LocalCell<D> {
 }
 
 /// Removes every file of a cell's in its directory `dir` but those that `index` has, if it has any.
-pub(super) fn keep_indexed<D: Dir>(
-    dir: &D,
-    cell: u64,
-    index: Option<&Index>,
-) -> Result<(), Error> {
+pub(super) fn keep_indexed<D: Dir>(dir: &D, cell: u64, index: Option<&Index>) -> Result<(), Error> {
     let kept = index.map(|index| index.files(cell)).unwrap_or_default();
     for kind in KINDS {
         let of = cell_dir(kind, cell);

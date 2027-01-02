@@ -19,8 +19,8 @@ use crate::held::Hold;
 use crate::layout::{
     Change, Data, Piece, SegmentId, framing_path, held_frees, open_segment_path, segment_path,
 };
-use crate::raw::{RawEncryption, RawFile};
 use crate::peer_wal::record::new_salt;
+use crate::raw::{RawEncryption, RawFile};
 use crate::timings::{self, Timing, framing as framing_phase};
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use bucket_cell::keys::Ring;
@@ -1116,7 +1116,8 @@ impl<F: File> Segments<F> {
     /// Whether segment `number`'s raw file, once it is framed, stays for records of commits past
     /// `recorded` ([`Segments::retire`]).
     pub fn raw_stays(&self, number: SegmentId, recorded: Option<u64>) -> bool {
-        let Some(Phase::Framing { last, .. }) = self.tracked.get(&number).map(|of| &of.phase) else {
+        let Some(Phase::Framing { last, .. }) = self.tracked.get(&number).map(|of| &of.phase)
+        else {
             return false;
         };
         recorded.is_some_and(|recorded| *last > recorded)

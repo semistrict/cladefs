@@ -17,19 +17,16 @@ use crate::layout::{
     cell_dir, create_cell_dirs, extent_path, open_extent_path, open_segment_path, segment_path,
 };
 use crate::pool::{Turn, spawn_turns};
+use crate::queue::{Queue, Queued};
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
-use crate::segments::{
-    self, Behind, PreparedOpen, SECTOR, Segments, Unframed, Unsectored,
-};
+use crate::segments::{self, Behind, PreparedOpen, SECTOR, Segments, Unframed, Unsectored};
 use crate::shared::SharedLock;
 use crate::state::{
     Framing, Gate, Granted, Holding, Job, Life, Locked, OwnFiles, Packing, Readable, Reader, Space,
     Standing, State, StateSnapshot, Uncommitted, Writable,
 };
 use crate::sync::{AsyncMutex, AsyncMutexGuard, Event, Mutex, rules};
-use crate::queue::{Queue, Queued};
-use crate::timings;
 use crate::uploads::Closed;
 use crate::written;
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
@@ -60,7 +57,7 @@ pub(crate) mod takeover;
 mod write;
 
 pub use ephemeral::EphemeralOpening;
-use index::{Index, keep_indexed};
+use index::Index;
 pub use punch::PunchPins;
 use punch::{LocalPunchState, ReadPins};
 
@@ -316,7 +313,7 @@ pub(crate) enum AckSpec {
 }
 
 impl AckSpec {
-    fn numbers(&self) -> &[u64] {
+    pub(crate) fn numbers(&self) -> &[u64] {
         match self {
             Self::Single { number, .. } => std::slice::from_ref(number),
             Self::Continued => &[],
@@ -767,13 +764,14 @@ pub struct InspectedMetadata {
 }
 
 /// A closed bucket-backed cell directory claimed strictly read-only for metadata inspection: holds
-/// `dir`, `taken`, `claim`, and the cell it is the directory of, without touching or parsing the
-/// local WAL yet (board 16190, review 724 #4455). Local WAL recovery runs lazily during inspection.
+/// `dir`, `taken`, `claim`, the cell it is the directory of, and the index of what the bucket may lack
+/// of it, whose segments an inspection reads (board 16190, review 724 #4455).
 pub struct ClaimedReadOnly<D: Dir> {
     dir: Arc<D>,
     _taken: Arc<TakenDir<D>>,
     _claim: Claim<D>,
     file: Described,
+    index: Option<Arc<Index>>,
 }
 
 /// cladefs: what an opening found of a cell, from which it is put together
@@ -1516,7 +1514,7 @@ impl<D: Dir> LocalCell<D> {
                             for (start, end, source) in paint(&overlays, offset, held_end) {
                                 match source {
                                     Some((number, at)) => {
-                                        if self.ephemeral.is_some() || self.local_punch_enabled {
+                                        if self.ephemeral || self.local_punch_enabled {
                                             pins.pin(number.number);
                                         }
                                         let source = self.segment_file(state, number)?;
@@ -1553,7 +1551,7 @@ impl<D: Dir> LocalCell<D> {
                     match source {
                         None => parts.push(Located::Zeros(end - start)),
                         Some((number, at)) => {
-                            if self.ephemeral.is_some() || self.local_punch_enabled {
+                            if self.ephemeral || self.local_punch_enabled {
                                 pins.pin(number.number);
                             }
                             let source = self.segment_file(state, number)?;

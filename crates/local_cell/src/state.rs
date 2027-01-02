@@ -12,9 +12,9 @@
 //! ([`Locked`]), which the builds of the tests audit as it lets it go ([`State::audit`],
 //! TASK-160.16).
 
+use crate::cell::capture::Capture;
 #[cfg(any(test, feature = "audit"))]
 use crate::cell::covered;
-use crate::cell::capture::Capture;
 use crate::cell::{Info, NoSpace, TooSmall};
 use crate::dir::{Dir, File};
 use crate::extents::{Entry, Extents};

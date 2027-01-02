@@ -4,14 +4,14 @@
 
 //! What a cell keeps in its directory. See the crate's docs.
 
-use crate::dir::{Dir, not_found};
-use anyhow::{Context as _, Error, anyhow, ensure};
+use crate::dir::Dir;
+use anyhow::{Context as _, Error};
 use base32_id::Padded;
 use extent_device::ExtentId;
 use extent_frame::segment::CellId;
 use extent_frame::segment::Location;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 /// The storage version a cell's bucket is at: `bucket_ratchet`'s, a routed bucket's own, or its
 /// host's bucket's.

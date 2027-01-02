@@ -20,8 +20,8 @@
 //!   `Options::segment_age` old, when asked to ([`LocalCell::close_segment`]), and at a fork; then
 //!   it is framed as objects in object storage are (`extent_frame`), its data in parts compressed
 //!   with zstd, with its footer: what the commits since it opened changed. cladefs: framed on a
-//!   thread of its own, which the commit's flush waits for, not the commit, nor the writes behind
-//!   it; read from its raw file until then. Its raw file goes once that commit is local. cladefs:
+//!   thread of its own, which neither the commit waits for nor the writes behind it; read from its
+//!   raw file until then, which goes once it is framed. cladefs:
 //!   one compressing would save less than an eighth of is framed in place, its parts stored raw,
 //!   its raw file, its tail appended, linked as its framed file: its data written once (TASK-310).
 //!   Between commits, full, holding a segment and an extent (`Options::max_extent`), it takes no
@@ -37,15 +37,15 @@
 //!   in files of their own, framed so; written raw in `open-extents/<cell>/<sequence>` until
 //!   sealed, if large from their first write. cladefs: one none of whose parts compresses is framed
 //!   in place, its raw file renamed its framed file, its tail appended: its data written once
-//!   (TASK-310);
-//! - `logs/<cell>/<n>`: each segment's log of the commits made in it, a record each, appended as
-//!   they are made local, until it is framed and they are; and `wal`, its write-ahead log's
-//!   start, the cell's commit its first segment goes on from (TASK-165.9: the `wal` module has
-//!   the write-ahead log).
+//!   (TASK-310).
 //!
-//! What the directory itself is, its block size, its cell, and the bucket the cell is kept in, no
-//! file says: its host keeps that in memory ([`Host::cell_dir`]), as the process that has a cell
-//! directory is always the one that made it.
+//! **A cell's state is in memory alone.** Its files are room for data that memory points to: none
+//! says what the cell is, which extents it has or which commits were made in it, and none is synced.
+//! What the directory itself is, its block size, its cell, and the bucket the cell is kept in, its
+//! host keeps in memory too ([`Host::cell_dir`]), as the process that has a cell directory is always
+//! the one that made it. A process that ends leaves files that mean nothing, which the next deletes:
+//! the cell is as its bucket has it, with the commits that its backup peer has past that
+//! ([`peer_wal`]).
 //!
 //! A cell is opened by one process at a time ([`Dir::take`]), and once in it. On a host,
 //! [`MakingDir`] makes the cell directory and [`recover_host_on`] takes it for opening.
@@ -54,24 +54,18 @@
 //! **Commits.** A commit is a barrier: it seals the extents written before it, copying each whose
 //! pieces are not one run in the open segment, cladefs: or in a segment filled since the last
 //! commit, into one there, or into a file of its own if it is large, and orders what came before it
-//! before what comes after. Its level follows ([`LocalCell::flush`], or [`LocalCell::commit`],
-//! which waits for it): commits become local in order, several at once, which syncs the data
-//! written since the last flush, and the directories whose entries changed, then appends the
-//! commits' records to the logs of the segments they were made in and syncs those. Only then do the
-//! files they made unreferenced go.
+//! before what comes after. It is made in memory ([`LocalCell::commit`]), which every later read and
+//! opening of the cell in this process finds. What makes it outlive the process is its upload
+//! ([`upload`]), or before that the backup peer of a cell of level Wal, which is given the records of
+//! its commits, made from their segments as the peer is to have them ([`peer_wal`]).
 //!
-//! **Recovery.** Opening a cell recovers its write-ahead log from its directory (the `wal`
-//! module): the segments framed whole, and those a crash left open or torn closed again from their
-//! raw data and the records of their logs that are whole, which are the commits made local, at
-//! least. Its cell is the bucket's, recovered by its uploader, after whose end the log is put
-//! by its commits ([`Recovering::open`], `bucket_cell::Wal::rebase`); the cell's state is the
-//! cell's and its log's segments' after it. cladefs: a closed segment's raw file goes only once
-//! the commits its footer names are local, so that one closed by a commit not local has it
-//! still, holding what the local commits wrote, whatever its framed file holds (TASK-79.33). So
-//! a crash at any point leaves each cell as of a prefix of its commits, one at least as late as
-//! the last made local. A cell taken from a writer lost, whose backup peer has commits that the
-//! bucket doesn't, is opened with no log: those commits are made again in it, in memory, before
-//! anybody has it ([`peer_wal`]).
+//! **Opening.** A cell opens as its bucket has it, recovered by its uploader ([`upload::open`]). One
+//! that closed in this process before the bucket had all of it, or that moved here from another
+//! host, comes with an index of the segments that the bucket lacks ([`Index`]), whose files are in
+//! its directory: they are put after the cell's end by their commits ([`Recovering::open`]), and
+//! every other file goes. A cell taken from a writer lost, whose backup peer has commits that the
+//! bucket doesn't, opens with no index: those commits are made again in it, in memory, before anybody
+//! has it ([`peer_wal`]).
 //!
 //! **Footers.** A closed segment's footer is the one segments in object storage have
 //! (`extent_frame::segment`), so that a closed segment is the object its cell keeps there, byte for
@@ -89,8 +83,7 @@
 //! ([`LocalCell::acknowledged`], TASK-165.8), the extents sealed in it, and those stored on their
 //! own its footer names, held or kept, are the bucket's: read there ([`BucketData`]), and their
 //! files leave the cell, into the host's cache of the bucket's objects if the uploader gave one,
-//! the segment's once no write is in progress in it. Locally: the write-ahead log's start records
-//! it, after the commits local so far. So the cell's files are what is not acknowledged yet, and
+//! the segment's once no write is in progress in it. So the cell's files are what is not acknowledged yet, and
 //! the open segment: what the upload lag bound bounds, with the segment's room, and the cache's
 //! capacity. Nothing cleans the cell's segments here: what no extent is in leaves with them, the
 //! bucket's collector's to take back. What writes since the last commit wasted, writing over what
@@ -106,10 +99,10 @@
 //! ([`Located`]).
 //!
 //! The cell works in a [`Dir`]: a directory of the host's ([`HostDir`]), or of memory
-//! ([`MemDir`]), which simulates crashes for tests.
+//! ([`MemDir`]), for tests.
 //!
 //! **Concurrency tests.** With the `shuttle` feature the cell's locks are Shuttle's, whose
-//! scheduler chooses every interleaving of its writers, closer, flusher and uploader; and the
+//! scheduler chooses every interleaving of its writers, closer, framer and uploader; and the
 //! rules its concurrency relies on ([`Rules`]) can be turned off to see the tests fail
 //! (tests/shuttle/).
 
@@ -175,8 +168,8 @@ pub use held::{HeldCounts, HeldParts};
 mod cell;
 mod cell_dirs;
 pub use cell_dirs::{
-    CellDir, Described, MakingDir, NoCell, PlacedLater, Stage, claim_host_read_only_on, clear_dir_on,
-    create_host_on, delete_host_on, place_open_cell, recover_host_on,
+    CellDir, Described, MakingDir, NoCell, PlacedLater, Stage, claim_host_read_only_on,
+    clear_dir_on, create_host_on, delete_host_on, place_open_cell, recover_host_on,
 };
 mod host;
 mod kept;
@@ -217,15 +210,14 @@ pub use cached::{CachedDir, CachedFile};
 pub use cell::UNKEPT_DEK;
 pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
-    InspectedMetadata, LastSequence, LocalCell, LocatedParts,
-    NoSpace, NotQuiescent, Opening, Options, PartlyRelocated, Recovering, Relocated,
-    Relocating, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind,
-    WriteCommitPhase, WriteCommitResult,
+    InspectedMetadata, LastSequence, LocalCell, LocatedParts, NoSpace, NotQuiescent, Opening,
+    Options, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
+    Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
     index::{CellIndex, EphemeralIndex, Index, Punched, Run},
 };
 pub use dir::{
-    Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_LOG_BYTES,
-    MAX_RAW_SEGMENT_BYTES, closed_on, unclaimed_on,
+    Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES,
+    closed_on, unclaimed_on,
 };
 /// cladefs: where a cell is: its tenant's cell, and its ID there (TASK-364).
 pub use extent_frame::segment::CellId;

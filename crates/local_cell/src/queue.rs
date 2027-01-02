@@ -156,17 +156,6 @@ impl Queue {
             && self.segments.iter().zip(numbers).all(|(queued, number)| queued.number == *number)
     }
 
-    /// Longest prefix of `self.segments` up to `max_len` that ends at a complete commit boundary
-    /// (not mid-continuation), so that what the bucket acknowledged is let go of even while a later
-    /// segment is still being framed (review 256 #1403).
-    pub fn complete_prefix(&self, max_len: usize) -> usize {
-        let mut len = max_len.min(self.segments.len());
-        while len > 0 && self.segments[len - 1].continues {
-            len -= 1;
-        }
-        len
-    }
-
     /// Overrides the bucket `(segment, epoch)` for a queued segment whose bucket number shifted
     /// after an earlier coalesced upload group and marks it `restamped = true` (board 17309).
     pub fn set_shifted(&mut self, number: u64, bucket_segment: u64, bucket_epoch: u64) {
@@ -191,11 +180,7 @@ impl Queue {
         self.start = queued.commit_end.or(self.start);
         let continues = queued.continues;
         self.held.push(queued);
-        if continues {
-            Some(Vec::new())
-        } else {
-            Some(std::mem::take(&mut self.held))
-        }
+        if continues { Some(Vec::new()) } else { Some(std::mem::take(&mut self.held)) }
     }
 }
 

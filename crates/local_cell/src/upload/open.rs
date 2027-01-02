@@ -5,7 +5,6 @@
 //! Cell opening, durability inspection, and ephemeral cell creation/opening.
 
 use super::*;
-use formats::TypeFingerprint;
 
 /// Opens the cell `recovering` recovered, keeping its cell in `bucket` (see the module's
 /// docs): as `holder` of the cell's head, which must differ from every other taking's, with

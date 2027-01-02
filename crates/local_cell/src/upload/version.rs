@@ -250,37 +250,16 @@ impl VersionSource {
             (on, keys::Parents::Held(&sealing)),
             hint,
         );
-        let head = match forking.await {
+        match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
-            Ok(head) if head.copy == Some(on.copy) => head,
+            Ok(head) if head.copy == Some(on.copy) => {}
             // Made before, by a call whose answer was lost, in another directory.
             Ok(_) => return Err(bucket_cell::Error::Stale.into()),
-        };
+        }
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-        let keys = EphemeralKeys {
-            owner: child.owner,
-            kek: head.keks.first().cloned(),
-            deks: head.deks.clone(),
-            inherited: head.inherited.clone(),
-        };
         inheriting.made();
-        let cell_keys = CellKeys::fresh(child.cell, &head, self.keys.kms.clone());
-        let ring = keys::ring(&*self.bucket, &cell_keys, child.cell, &head, true).await?;
-        let parent = crate::Parent {
-            cell: at.origin.parent,
-            version: at.version,
-            at: at.origin.at,
-            epoch: at.origin.epoch,
-        };
-        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage())
-            .map_err(bucket_cell::Error::from)?;
-        let checkpoint = crate::LocalCheckpoint::fork(
-            parent,
-            &at.state,
-            crate::layout::versioned_as(&keys, dir_format),
-        );
-        Ok((checkpoint, ring))
+        Ok(())
     }
 
     pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {

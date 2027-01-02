@@ -98,6 +98,12 @@ impl<F: File> State<F> {
             self.unreferenced.extend(capture.done(commit));
         }
     }
+
+    /// The raw files of the segments framed that no record is to be made from any more, to be removed.
+    pub fn retire_raw(&mut self) -> framer::RetiredRaw<F> {
+        let recorded = self.recorded();
+        self.segments.retire(recorded)
+    }
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -172,7 +178,7 @@ impl<D: Dir> LocalCell<D> {
         }
         drop(outbox);
         state.need_no_record(commit);
-        let retired = state.segments.retire(state.recorded());
+        let retired = state.retire_raw();
         self.tidy_behind(&mut state);
         drop(state);
         framer::remove_raw(&*self.dir, retired);

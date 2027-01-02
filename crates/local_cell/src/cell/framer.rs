@@ -5,8 +5,8 @@
 //! What a cell does to its directory behind its callers ([`Framer`]): it frames the segments that
 //! closed, and removes the files that nothing refers to any more; and the waits for it.
 
-use super::*;
 use super::punch::give_back;
+use super::*;
 use crate::state::Refused;
 use std::ops::ControlFlow;
 
@@ -217,7 +217,7 @@ impl<D: Dir> Framer<D> {
         state.framing.tidy |= state.untidy();
         self.idle.notify(usize::MAX);
         self.wake_uploader();
-        state.segments.retire(state.recorded())
+        state.retire_raw()
     }
 
     /// Removes the files that nothing the cell holds refers to any more, and gives back the runs of
@@ -340,7 +340,7 @@ impl<D: Dir> Framer<D> {
 }
 
 /// The raw files of segments framed, to be removed, with the handles on them open still.
-type RetiredRaw<F> = Vec<(SegmentId, Option<Arc<RawFile<F>>>)>;
+pub(super) type RetiredRaw<F> = Vec<(SegmentId, Option<Arc<RawFile<F>>>)>;
 
 /// Whether segment `number`'s raw file stays once it is framed, for records to be made from it.
 fn raw_stays<F: File>(state: &State<F>, number: SegmentId) -> bool {

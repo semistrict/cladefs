@@ -5,8 +5,8 @@
 //! What a cell gives back to the host's disk of segments that stay ([`give_back`]), once no read is
 //! in them ([`PunchPins`]); and its plans for those closed that its bucket doesn't have yet.
 
-use super::*;
 use super::index::Punched;
+use super::*;
 
 /// Maximum segment span (`f_idx - s_idx + 1 <= MAX_PUNCH_SPAN_SEGMENTS`) across which
 /// local hole-punching may punch a dead 1 MiB part in segment `S` based on a free in segment `F`.
@@ -129,7 +129,9 @@ pub(super) fn give_back<D: Dir>(
         };
         for (offset, len) in runs {
             if let Err(err) = file.punch(offset, len) {
-                log::warn!("extent store: giving back {len} bytes at {offset} of {segment:?}: {err:#}");
+                log::warn!(
+                    "extent store: giving back {len} bytes at {offset} of {segment:?}: {err:#}"
+                );
                 later.push((segment, offset, len));
             }
         }
@@ -262,7 +264,10 @@ impl LocalPunchState {
                     "the cell's index gives back foreign cell extent {ext:?} in cell {}",
                     cell.id
                 );
-                ensure!(extents.get(&ext).is_none(), "the cell's index gives back still-live extent {ext:?}");
+                ensure!(
+                    extents.get(&ext).is_none(),
+                    "the cell's index gives back still-live extent {ext:?}"
+                );
                 if unuploaded_runs.contains(&ext) {
                     let Some(&(seal_idx, seal_seg, free_idx, free_commit)) = freed_after.get(&ext)
                     else {

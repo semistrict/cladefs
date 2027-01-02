@@ -179,103 +179,30 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: segment `number`, which [`LocalCell::closed`] gave, the first not acknowledged, is
-    /// acknowledged in the bucket: the extents sealed in it, and those stored on their own its
-    /// footer names, are read there from now on ([`BucketData`]), and their files leave the cell
-    /// for the host's cache, or go: the extents' own files, and the segment's, once no extent's data
-    /// is in it here (TASK-165.8). The frees of its commits are the bucket's to keep.
+    /// acknowledged in the bucket, as it is: see [`LocalCell::acknowledged_specs`].
     pub async fn acknowledged(&self, number: u64) -> Result<(), Error> {
-        self.wait_framed_through(number).await?;
-        let spec = AckSpec::Single { number, shifted: None, reencoded: None };
-        self.finish_acknowledged_specs(&[&spec], &[number]).await
+        self.acknowledged_specs(&[&AckSpec::Single { number, shifted: None, reencoded: None }])
+            .await
     }
 
-    /// Non-blocking acknowledgement for a batch of [`AckSpec`]s (supporting verbatim, shifted, and
-    /// coalesced multi-segment upload groups; board 17309).
-    ///
-    /// Returns `(specs_acknowledged, background_worker_running)`.
-    pub(crate) async fn try_acknowledged_specs(
-        &self,
-        specs: &[&AckSpec],
-    ) -> Result<(usize, bool), Error> {
-        if specs.is_empty() {
-            return Ok((0, false));
-        }
-        let (ready_specs, ready_numbers, worker_running) =
-            crate::upload::blocking(|| -> Result<(usize, Vec<u64>, bool), Error> {
-                let mut state = self.lock();
-                let deferred_err = self.kick_framing(&mut state);
-                for spec in specs {
-                    for &number in spec.numbers() {
-                        let segment = SegmentId { cell: self.cell.id, number };
-                        if let Some(error) = state.segments.framing_failure(segment) {
-                            bail!("framing segment {}: {error}", Short(number));
-                        }
-                    }
-                }
-                let mut ready_specs = 0usize;
-                let mut ready_numbers = Vec::new();
-                for spec in specs {
-                    let max_num = spec.numbers().iter().copied().max();
-                    if let Some(max_num) = max_num
-                        && state
-                            .segments
-                            .framings()
-                            .iter()
-                            .any(|s| s.cell == self.cell.id && s.number <= max_num)
-                    {
-                        break;
-                    }
-                    ready_specs += 1;
-                    ready_numbers.extend_from_slice(spec.numbers());
-                }
-                // Never split a local multi-segment continuation when only a partial prefix is
-                // ready, and never acknowledge a leading `Continued` spec without its ending
-                // `Coalesced` spec.
-                if ready_specs < specs.len() {
-                    let complete_nums = state.wal.complete_prefix(ready_numbers.len());
-                    while ready_numbers.len() > complete_nums && ready_specs > 0 {
-                        ready_specs -= 1;
-                        let drop_n = specs[ready_specs].numbers().len();
-                        ready_numbers.truncate(ready_numbers.len().saturating_sub(drop_n));
-                    }
-                    while ready_specs > 0 && matches!(specs[ready_specs - 1], AckSpec::Continued) {
-                        ready_specs -= 1;
-                    }
-                }
-                let worker_running = state.framing.running;
-                let overdue = self.framings_overdue(&state);
-                if ready_specs == 0 && (!worker_running || overdue.is_some()) {
-                    let last =
-                        specs.iter().rev().find_map(|s| s.numbers().last().copied()).unwrap_or(0);
-                    let err = overdue
-                        .or(deferred_err)
-                        .unwrap_or_else(|| anyhow!("deferred framing for segment {}", Short(last)));
-                    return Err(err.context(format!("framing segment {}", Short(last))));
-                }
-                Ok((ready_specs, ready_numbers, worker_running))
-            })?;
-        if ready_specs == 0 {
-            return Ok((0, worker_running));
-        }
-        if !ready_numbers.is_empty() {
-            self.finish_acknowledged_specs(&specs[..ready_specs], &ready_numbers).await?;
-        }
-        Ok((ready_specs, worker_running))
-    }
-
-    /// What `specs` say of the segments `numbers`, the first not acknowledged, all framed, is so.
-    async fn finish_acknowledged_specs(
-        &self,
-        specs: &[&AckSpec],
-        numbers: &[u64],
-    ) -> Result<(), Error> {
+    /// cladefs: the segments of `specs`, which the cell gave ([`LocalCell::closed`]), the first not
+    /// acknowledged, are acknowledged in the bucket, as `specs` say (board 17309): the extents sealed in
+    /// them, and those stored on their own that their footers name, are read there from now on
+    /// ([`BucketData`]), and their files leave the cell for the host's cache, or go: the extents' own
+    /// files, and a segment's, once no extent's data is in it here (TASK-165.8). The frees of their
+    /// commits are the bucket's to keep.
+    pub(crate) async fn acknowledged_specs(&self, specs: &[&AckSpec]) -> Result<(), Error> {
+        let numbers: Vec<u64> = specs.iter().flat_map(|spec| spec.numbers()).copied().collect();
+        let Some(&first) = numbers.first() else {
+            return Ok(());
+        };
         let leaving = host_fs::blocking_async(|| {
             let mut state = self.state()?;
             let state = &mut *state;
             ensure!(
-                state.wal.begins_with(numbers),
+                state.wal.begins_with(&numbers),
                 "segment {} is not the next to be acknowledged",
-                Short(numbers[0])
+                Short(first)
             );
             let mut leaving = Vec::new();
             for spec in specs {
@@ -286,10 +213,10 @@ impl<D: Dir> LocalCell<D> {
             let reaped = state.segments.reap().into_iter();
             leaving.extend(reaped.map(|(number, key)| (segment_path(number), key)));
             let after = state.wal.start();
-            self.acknowledge_punch(state, numbers, after);
+            self.acknowledge_punch(state, &numbers, after);
             // Nor does the backup peer need what the bucket has.
             state.need_no_record(after.map_or(0, epoch_of));
-            let retired = state.segments.retire(state.recorded());
+            let retired = state.retire_raw();
             self.tidy_behind(state);
             Ok::<_, Error>((leaving, retired))
         })
@@ -313,7 +240,7 @@ impl<D: Dir> LocalCell<D> {
         let mut leaving = Vec::new();
         // cladefs: those whose acknowledgements are whole, of a commit spanning segments all once
         // its last is acknowledged (`Queue::acknowledge`, TASK-338).
-        let mut whole = |state: &mut State<D::File>, number| {
+        let whole = |state: &mut State<D::File>, number| {
             let whole = state.wal.acknowledge(number).expect("the first, as found");
             for queued in &whole {
                 state.release_kept(queued.last_commit);

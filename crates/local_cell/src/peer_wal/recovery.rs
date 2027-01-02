@@ -15,8 +15,8 @@
 //! keeps its own until the bucket has it all, so that a takeover that stops before leaves nothing
 //! that matters, and this host, or another, makes it anew.
 
-use super::{MAX_RECOVERY_BYTES, PeerWalClient, PeerWalError, ReplicaRecord, ReplicaRecords};
 use super::record::{Bytes, LOG_RECORDS, LogHeader, LogRecord, Runs};
+use super::{MAX_RECOVERY_BYTES, PeerWalClient, PeerWalError, ReplicaRecord, ReplicaRecords};
 use crate::cell::takeover::Replay;
 use crate::dir::Dir;
 use crate::layout::SegmentId;
@@ -333,9 +333,8 @@ impl Log {
         keys: &Ring,
     ) -> Result<Part, Error> {
         let bytes = &record.framed_record;
-        let encryption = Some(&*self.encryption);
         let (records, whole) =
-            LogRecord::decode_from(bytes, self.end, self.salt, segment, encryption)?;
+            LogRecord::decode_from(bytes, self.end, self.salt, segment, &self.encryption)?;
         ensure!(whole == bytes.len(), "{segment:?}'s log: its record at {} is torn", self.end);
         let end = self.end.checked_add(whole as u64).filter(|&end| end <= MAX_LOG_BYTES);
         self.end = end.with_context(|| format!("{segment:?}'s log is past {MAX_LOG_BYTES}"))?;
