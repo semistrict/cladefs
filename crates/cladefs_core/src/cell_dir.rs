@@ -402,8 +402,11 @@ pub fn unmark_many_on(
     dir: &Path,
     names: &[&str],
 ) -> Result<()> {
-    let opened = local_cell::HostDir::new_on(local, dir)
-        .map_err(|err| failed(dir, "ending what a hand-over says", err))?;
+    let opened = match local_cell::HostDir::new_on(local, dir) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(failed(dir, "ending what a hand-over says", err)),
+    };
     for name in names {
         match opened.remove(name) {
             Ok(()) => {}
