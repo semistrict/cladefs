@@ -430,7 +430,11 @@ async fn offer_for<'a>(p: &Plan, live: &'a LiveCell) -> Result<UntoldOffer<'a>, 
     let gone = || errno(Errno::ECONNABORTED);
     loop {
         let offer = until_gone(live.offer()).await.ok_or_else(gone)?;
-        let offer = offer.map_err(|err| failed(anyhow::Error::from(err)))?;
+        let offer = offer.map_err(|err| match err.errno() {
+            // Another writer took it, or deleted it: this host just finds out.
+            Some(Errno::EROFS) => stale(),
+            _ => failed(anyhow::Error::from(err)),
+        })?;
         if !p.may_be_to_backup_of(offer.cell()) {
             return Ok(offer);
         }

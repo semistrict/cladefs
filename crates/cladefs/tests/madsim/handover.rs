@@ -53,12 +53,20 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
     // The taker's placement token is the plan's source's or a later one: the first is told by its
     // epoch alone. The source's own directory stays the head's when it takes the cell again: only
     // what the head says of its writer then tells a start that the plan is stale.
-    for (round, by_source, token) in
-        [(1u8, false, 10), (2, false, 11), (3, true, 10), (4, true, 11)]
-    {
+    // A source with commits to upload still finds out as it makes its offer, by a write of the head,
+    // that another has the cell.
+    use cladefs::Commit::{Ordered, Uploaded};
+    for (round, by_source, token, commit) in [
+        (1u8, false, 10, Uploaded),
+        (2, false, 11, Uploaded),
+        (3, true, 10, Uploaded),
+        (4, true, 11, Uploaded),
+        (5, false, 10, Ordered),
+        (6, false, 11, Ordered),
+    ] {
         let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
         let id = CellId { tenant: 0, id: cell };
-        let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
+        let (_, barrier) = paused_writer(&nodes[0], cell, commit).await;
         let plan = placing(90 + round, cell, (10, 12), &barrier);
         let moving = plan.clone();
         mgr.spawn(async move {
