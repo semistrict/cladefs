@@ -59,7 +59,7 @@ use event_listener::Event;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::FuturesUnordered;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -673,7 +673,75 @@ struct Refusals {
     overdue: Option<Failure>,
 }
 
+/// An object to upload that the cell's disk goes on failing to read.
+struct Unreadable {
+    /// The last commit that can be acknowledged without it: none after is, until it is read.
+    after: u64,
+    /// Which of [`Progress::unread`] its last failure was, how many of them were its, and how it
+    /// failed.
+    last: u64,
+    times: u64,
+    why: Failure,
+}
+
+/// The reads of a segment for its upload, as the bucket's writer asks about those that fail
+/// (board 19948): tried until the disk works, or the uploader stops, which then gives up on them as
+/// soon as it has tried as often as it does on a disk that fails ([`MAX_LOCAL_EIO_RETRIES`]), so that
+/// its cell closes. What waits for a commit it holds up is told of each try that fails once the disk
+/// has failed for so long, as by [`Refusals::overdue`].
+struct ReadsSegment<D: Dir, B: bucket_cell::Bucket> {
+    shared: std::sync::Weak<Shared<D, B>>,
+    /// The last commit that the segments before it end.
+    after: u64,
+}
+
+impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::Reading for ReadsSegment<D, B> {
+    fn goes_on(&self, unread: &bucket_cell::Unread<'_>) -> bool {
+        let Some(shared) = self.shared.upgrade() else { return false };
+        {
+            let mut progress = shared.progress();
+            if (progress.stop || progress.failed.is_some()) && unread.times > MAX_LOCAL_EIO_RETRIES
+            {
+                return false;
+            }
+            // A shortage is waited out, as by all else.
+            if unread.error.raw_os_error() != Some(libc::EIO)
+                || unread.eio <= bucket_cell::MAX_BODY_EIO_RETRIES
+            {
+                return true;
+            }
+            let error = std::io::Error::from_raw_os_error(libc::EIO);
+            let why = Failure::local(error, format!("reading {} for its upload", unread.key));
+            progress.unread += 1;
+            let last = progress.unread;
+            let times = progress.unreadable.get(unread.key).map_or(0, |before| before.times) + 1;
+            let unreadable = Unreadable { after: self.after, last, times, why };
+            progress.unreadable.insert(unread.key.to_owned(), unreadable);
+        }
+        shared.changed.notify(usize::MAX);
+        true
+    }
+
+    fn read(&self, key: &str) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.progress().unreadable.remove(key);
+        }
+    }
+}
+
 impl Progress {
+    /// How the disk failed a read that `awaited` waits for, since there were `unread` such failures.
+    fn unread_since(&self, unread: u64, awaited: Awaited) -> Option<Failure> {
+        let holds_up = |unreadable: &&Unreadable| {
+            let waits = match awaited {
+                Awaited::Uploaded(epoch) => unreadable.after < epoch,
+                Awaited::Lag => true,
+            };
+            waits && unreadable.last > unread
+        };
+        self.unreadable.values().find(holds_up).map(|unreadable| unreadable.why.clone())
+    }
+
     fn refusals(&mut self, step: Step) -> &mut Refusals {
         match step {
             Step::Gathering => &mut self.gathering,
@@ -696,9 +764,14 @@ struct Progress {
     /// How the cell's disk refuses what the uploader does on it, by step ([`Shared::refused`]).
     gathering: Refusals,
     recording: Refusals,
-    /// How often the disk failed a read of a segment's for its upload, past what the bucket's writer
-    /// tries without asking, and how it last did ([`Shared::goes_on_reading`]).
-    unreadable: (u64, Option<Failure>),
+    /// How often it refused one that no upload goes on without, each time once it was
+    /// [`Refusals::overdue`].
+    held_up: u64,
+    /// The objects to upload that the disk has failed to read for about a minute, by their keys, until
+    /// it reads them ([`ReadsSegment`]).
+    unreadable: BTreeMap<String, Unreadable>,
+    /// How often it failed to, for any of them.
+    unread: u64,
     /// Whether uploads wait for the recording, as many as may be go unrecorded
     /// ([`MAX_UNRECORDED_SEGMENTS`]).
     uploads_wait_for_records: bool,
@@ -1214,7 +1287,19 @@ impl<D: Dir> Uploader<D> {
     /// future under the 4 KiB TASK-707 size cap.
     pub fn make_wal_durable(&self, through: u64) -> BoxFuture<'static, Result<(), Failure>> {
         let shared = self.shared.clone();
-        async move { shared.make_wal_durable_inner(through).await }.boxed()
+        async move {
+            let kept = shared.kept_from_upload(through);
+            futures::pin_mut!(kept);
+            let durable = shared.make_wal_durable_inner(through);
+            futures::pin_mut!(durable);
+            // Dropped so, as with its caller, it leaves a commit that no backup peer may have: those
+            // after it don't join what a peer has, and wait for the bucket.
+            match futures::future::select(durable, kept).await {
+                futures::future::Either::Left((durable, _)) => durable,
+                futures::future::Either::Right((why, _)) => Err(why),
+            }
+        }
+        .boxed()
     }
 
     /// What has the uploader, once it stops, or as it is stopping, stop at once (TASK-216): as a
@@ -1629,28 +1714,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let cell = self.cell().description().cell;
             log::warn!("cladefs: cell {cell}: {step:?}, for its upload: {err:#}: trying again");
         }
+        let is_overdue = refusals.overdue.is_some();
+        // As [`Shared::reached`] goes by it.
+        let holds_up = match step {
+            Step::Gathering => is_overdue,
+            Step::Recording => is_overdue && progress.uploads_wait_for_records,
+        };
+        progress.held_up += u64::from(holds_up);
         drop(progress);
-        if first_overdue {
+        if first_overdue || holds_up {
             self.changed.notify(usize::MAX);
         }
-        true
-    }
-
-    /// Whether the bucket's writer is to go on trying to read the object at `key` off the cell's disk,
-    /// which has failed to with `err` for about a minute (board 19948): until it does, or the uploader
-    /// stops. Nothing after it is acknowledged meanwhile, so what waits for an upload is told each time
-    /// ([`Shared::wait`]).
-    fn goes_on_reading(&self, key: &str, err: &std::io::Error) -> bool {
-        {
-            let mut progress = self.progress();
-            if progress.stop || progress.failed.is_some() {
-                return false;
-            }
-            let errno = std::io::Error::from_raw_os_error(err.raw_os_error().unwrap_or(libc::EIO));
-            let why = Failure::local(errno, format!("reading {key} for its upload"));
-            progress.unreadable = (progress.unreadable.0 + 1, Some(why));
-        }
-        self.changed.notify(usize::MAX);
         true
     }
 
@@ -1769,7 +1843,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Awaited::Lag => {
                 failed().or_else(|| match self.within_lag(progress.head_acknowledged) {
                     Ok(true) => Some(Ok(())),
-                    Ok(false) => gathering().or_else(recording),
+                    Ok(false) => gathering()
+                        .or_else(recording)
+                        .or_else(|| progress.unread_since(0, awaited).map(Err)),
                     Err(err) => Some(Err(err)),
                 })
             }
@@ -1812,8 +1888,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// cladefs: returns once the progress has what `awaited` waits for, done or failed, holding no
     /// thread while it waits (TASK-685.3). Listener is registered before checking state so
     /// lock-free fast-WAL / replicator durability updates can never lose a wakeup. Fails if the cell's
-    /// disk fails a read for an upload meanwhile, as it has for long ([`Shared::goes_on_reading`]):
-    /// not for one before it waited, as the disk may work by now.
+    /// disk fails a read for the upload meanwhile, as it has for long ([`ReadsSegment`]): not for one
+    /// before it waited, as the disk may work by now.
     async fn wait(&self, awaited: Awaited) -> Result<(), Failure> {
         struct LagWaitGuard<'a> {
             host: Option<&'a crate::Host>,
@@ -1830,7 +1906,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             host: self.host.as_deref(),
             started: std::time::Instant::now(),
         });
-        let unread = self.progress().unreadable.0;
+        let unread = self.progress().unread;
         loop {
             let changed = self.changed.listen();
             {
@@ -1838,10 +1914,42 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if let Some(reached) = self.reached(&progress, awaited) {
                     return reached;
                 }
-                if let (times, Some(why)) = &progress.unreadable
-                    && *times > unread
-                {
-                    return Err(why.clone());
+                if let Some(why) = progress.unread_since(unread, awaited) {
+                    return Err(why);
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// Returns how the cell's disk keeps the commits up to `through` from being uploaded, once it did
+    /// for seconds meanwhile: it failed one object's read twice, a pause of the bucket's writer apart,
+    /// or refused a step of the uploader's [`HELD_UP`] times. Longer than a backup peer that works
+    /// takes to have a commit, as a rule, which needs no upload.
+    async fn kept_from_upload(&self, through: u64) -> Failure {
+        let (before, held_up) = {
+            let progress = self.progress();
+            let before: BTreeMap<String, u64> = (progress.unreadable.iter())
+                .map(|(key, unreadable)| (key.clone(), unreadable.times))
+                .collect();
+            (before, progress.held_up)
+        };
+        loop {
+            let changed = self.changed.listen();
+            {
+                let progress = self.progress();
+                let twice = progress.unreadable.iter().find(|(key, unreadable)| {
+                    let before = before.get(*key).copied().unwrap_or(0);
+                    unreadable.after < through && unreadable.times >= before + 2
+                });
+                if let Some((_, unreadable)) = twice {
+                    return unreadable.why.clone();
+                }
+                // That it does still: what else holds them up is no error.
+                let refused = progress.gathering.overdue.as_ref();
+                let refused = refused.or(progress.recording.overdue.as_ref());
+                if let Some(why) = refused.filter(|_| progress.held_up >= held_up + HELD_UP) {
+                    return why.clone();
                 }
             }
             changed.await;
@@ -2195,7 +2303,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     async fn gather_step(
-        &self,
+        self: &Arc<Self>,
         writer: &Arc<Writer<B>>,
         state: &mut UploadLoop,
         stop: bool,
@@ -3141,12 +3249,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         (placement, whole): (u64, Option<WholeLog>),
     ) -> Result<Arc<Writer<B>>, Failure> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
-        let shared = Arc::downgrade(self);
-        let writer =
-            writer.uploading_within(self.uploads.clone()).while_unreadable(move |key, err| {
-                shared.upgrade().is_some_and(|shared| shared.goes_on_reading(key, err))
-            });
-        let writer = Arc::new(writer);
+        let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
         let keys = writer.keys().clone();
         // Propagate the target cell's owning bucket storage ratchet into `LocalCell` framing and
         // WAL recovery so routed member cells respect their member bucket's ratchet (board 15225)
@@ -3821,6 +3924,8 @@ struct InFlight {
     /// `Queue::acknowledge` never mixes `AckSpec::Single` and `AckSpec::Coalesced` (High #9).
     verbatim_continuation: bool,
     segments: VecDeque<Uploading>,
+    /// The last commit that the segments submitted so far end, acknowledged or not.
+    ended: u64,
     uploads: FuturesUnordered<BoxFuture<'static, Result<u64, bucket_cell::Error>>>,
     /// Segment numbers (in `Writer`'s numbering) whose PUTs finished and await acknowledgement.
     uploaded: BTreeSet<u64>,
@@ -3837,8 +3942,9 @@ impl InFlight {
     /// Uploads `segments`, which `writer` took, after those uploading, spawning each upload on
     /// `spawn` so per-segment disk reads, repacking, and HTTP PUTs run concurrently without
     /// serializing inside the single uploader coordinator task (board 17253).
-    fn upload<B: bucket_cell::Bucket>(
+    fn upload<D: Dir, B: bucket_cell::Bucket>(
         &mut self,
+        shared: &std::sync::Weak<Shared<D, B>>,
         writer: &Arc<Writer<B>>,
         spawn: &Spawn,
         stop_token: &std::sync::OnceLock<std::sync::Weak<RunningUploader>>,
@@ -3853,6 +3959,10 @@ impl InFlight {
         for uploading in segments {
             let (writer, writer_drain, segment) =
                 (writer.clone(), writer.clone(), uploading.segment);
+            let reading = ReadsSegment { shared: shared.clone(), after: self.ended };
+            if !uploading.continues {
+                self.ended = uploading.epoch();
+            }
             let (tx, rx) = futures::channel::oneshot::channel();
             let (abort, reg) = futures::future::AbortHandle::new_pair();
             let child_token = stop_token.get().and_then(std::sync::Weak::upgrade);
@@ -3860,7 +3970,9 @@ impl InFlight {
                 ChildGuard {
                     future: async move {
                         let work = futures::future::Abortable::new(
-                            async move { writer.upload(segment).await.map(|()| segment) },
+                            async move {
+                                writer.upload_reading(segment, &reading).await.map(|()| segment)
+                            },
                             reg,
                         );
                         if let Ok(result) = work.await {
@@ -3974,6 +4086,11 @@ const LOCAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 /// How often the uploader tries again what the cell's disk refuses with `EIO` before what waits for it
 /// is told ([`Refusals::overdue`]).
 const MAX_LOCAL_EIO_RETRIES: u32 = 20;
+
+/// How often a step of the uploader's that a cell's disk refuses is tried while a commit waits for a
+/// backup peer or the bucket, [`LOCAL_RETRY_BACKOFF`] apart, before the commit is told
+/// ([`Shared::kept_from_upload`]): about 5 s.
+const HELD_UP: u64 = 100;
 
 /// Reads `cell`'s persisted bucket head durability level (`Head::level`), returning `Ok(None)` if
 /// the cell has no published head or uses the default `Ordered` level.

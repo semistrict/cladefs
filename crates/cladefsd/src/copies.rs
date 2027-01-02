@@ -19,7 +19,7 @@ use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
 use bucket_cell::layout::Head;
 use bucket_cell::object_bucket::ObjectBucket;
-use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED, unmark_on};
+use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED, unmark_many_on, unmark_on};
 use cladefs_core::{CellId, Errno, copies};
 use futures::StreamExt as _;
 use std::path::Path;
@@ -120,7 +120,9 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
 }
 
 /// Takes `marker` out of the directory at `path`, held, which is the cell: here from now on, if a
-/// hand-over brought it.
+/// hand-over brought it. When clearing `OFFERED`, removes any leftover `STAGED` marker first so
+/// `CopyState::Cell` can never strand `STAGED` on disk (which blocks opens/uploads with `EBUSY`
+/// and hides the directory from `pool.unsettled()`).
 pub(crate) async fn unmark(
     d: &Daemon,
     pool: &DiskPool,
@@ -129,7 +131,14 @@ pub(crate) async fn unmark(
     marker: &'static str,
 ) -> Result<(), Errno> {
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
-    blocking(move || unmark_on(&local, &dir, marker)).await?;
+    blocking(move || {
+        if marker == OFFERED {
+            unmark_many_on(&local, &dir, &[STAGED, OFFERED])
+        } else {
+            unmark_on(&local, &dir, marker)
+        }
+    })
+    .await?;
     pool.set(cell, path, CopyState::Cell);
     let counts = &crate::migration::COUNTS;
     crate::migration::count(
@@ -137,6 +146,14 @@ pub(crate) async fn unmark(
         1,
     );
     Ok(())
+}
+
+/// Removes an obsolete `STAGED` marker from `path`, held, without altering its `DiskPool` state
+/// (for directories already proven to be the cell or `CopyState::Left` that still carry a stale
+/// `STAGED` file).
+pub(crate) async fn remove_stale_staged(d: &Daemon, path: &Path) -> Result<(), Errno> {
+    let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
+    blocking(move || unmark_on(&local, &dir, STAGED)).await
 }
 
 /// Whether the cell directory at `path` is closed for a hand-over: only an opening for a guest
@@ -161,6 +178,7 @@ pub(crate) async fn reclaim(d: &Arc<Daemon>, path: &Path) -> Result<(), Errno> {
     match HandOver::of(path, OFFERED).await? {
         Some(said) => take_back(d, cell, path, &said).await?.map_or(Err(Errno::ENOENT), Ok),
         None => {
+            remove_stale_staged(d, path).await?;
             pool(d)?.set(cell, path, CopyState::Cell);
             Ok(())
         }
@@ -357,13 +375,21 @@ async fn swept(
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            _ => {
+                if said.staged.is_some() {
+                    remove_stale_staged(d, path).await?;
+                }
+                Ok(())
+            }
         },
         Fate::Wait if mode == SweepMode::Draining => {
             fence_and_remove_staged(d, pool, cell, path, &bucket, &said, head).await
         }
         Fate::Wait => Ok(()),
         Fate::Left => {
+            if said.staged.is_some() {
+                remove_stale_staged(d, path).await?;
+            }
             if dead {
                 log::warn!(
                     "cladefsd: keeping {}, a copy of cell {cell} as this host handed it over: the \
