@@ -618,6 +618,7 @@ pub(crate) async fn make_version(
         if keep_last.is_some() {
             match uploaded {
                 Ok(_) => on.versions.settled(live.cell(), epoch),
+                // Returned below: here it only says that the head may drop them yet.
                 Err(_) => on.versions.unsettled(live.cell(), epoch),
             }
         }

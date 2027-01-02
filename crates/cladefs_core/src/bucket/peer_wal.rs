@@ -531,7 +531,7 @@ async fn a_host_with_files_from_before_reads_its_peer() {
     cluster.peer.lost_after.store(0, Relaxed);
     let found = ManuallyDrop::new(reopened(before, cluster.keeping()).await.unwrap());
     assert_eq!(found.root(), Ok(vec![9]));
-    assert!(!stopped.exists(), "a file of no extent of the cell's stayed");
+    assert!(!aio::exists(&stopped).await.unwrap(), "a file of no extent of the cell's stayed");
     let mut data = vec![0; 4 << 20];
     let extent = ExtentId { cell: cluster.cell.id, sequence: 5 };
     found.read(extent, 0, &mut [VolatileSliceMut::from(&mut data[..])]).await.unwrap();
