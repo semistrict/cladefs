@@ -11,7 +11,7 @@
 
 use super::punch::MAX_PUNCHED_EXTENTS;
 use super::*;
-use crate::layout::{KINDS, parse_number};
+use crate::layout::{KINDS, is_framed};
 
 /// What a cell's files have of it. See the module's docs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,15 +114,12 @@ impl Index {
 /// what `files`, its index's, has ([`Index::files`]), or, of a cell that goes on meanwhile, every file
 /// framed; and whatever else there is, as what it was forked from.
 pub fn handed_over(path: &str, files: Option<&BTreeSet<String>>) -> bool {
-    let Some((kind, rest)) = path.split_once('/').filter(|(kind, _)| KINDS.contains(kind)) else {
+    if !path.split_once('/').is_some_and(|(kind, _)| KINDS.contains(&kind)) {
         return true;
-    };
+    }
     match files {
         Some(files) => files.contains(path),
-        None => {
-            let number = rest.split_once('/').and_then(|(_cell, name)| parse_number(name));
-            [SEGMENTS, EXTENTS].contains(&kind) && number.is_some()
-        }
+        None => is_framed(path),
     }
 }
 

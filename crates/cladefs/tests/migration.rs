@@ -717,14 +717,18 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
         CellMove::new_persistent(made, source, (TOKEN + 1, forked.target.incarnation()));
     let failed = forked.source.allow(&moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-    let failed = forked.source.start(&mut moving).unwrap_err();
-    assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-    let mut asked = 0;
-    while let Err(failed) = forked.source.start(&mut moving) {
-        assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-        asked += 1;
-        assert!(asked < FAILING, "the bucket answers, and the hand-over doesn't go on");
+    // A cell still in memory is offered with no read of the bucket; the offer asked for again reads
+    // the cell's head each time.
+    let mut failures = 0;
+    for _ in 0..FAILING {
+        if let Err(failed) = forked.source.start(&mut moving) {
+            assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
+            failures += 1;
+        }
     }
+    assert_ne!(failures, 0, "no start of the hand-over read the bucket");
+    // `allow` failed by one of the reads, so that none fails now.
+    forked.source.start(&mut moving).unwrap();
     forked.source.abort(&moving).unwrap();
 
     // The target's: a read of the bucket, then a step of its own failing with an errno that would

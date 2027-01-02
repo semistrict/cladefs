@@ -100,6 +100,15 @@ pub(crate) fn framing_path(segment: SegmentId) -> String {
     format!("{}/framing-{}", cell_dir(SEGMENTS, segment.cell), Padded(segment.number))
 }
 
+/// Whether `path`, in a cell directory, is of a segment or an extent framed whole: one still being framed
+/// has another name ([`framing_path`]), and raw files are of other kinds.
+pub fn is_framed(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(kind, rest)| {
+        let number = rest.split_once('/').and_then(|(_cell, name)| parse_number(name));
+        [SEGMENTS, EXTENTS].contains(&kind) && number.is_some()
+    })
+}
+
 /// The directories of a cell's files, each a directory for each cell's: what a cell directory has, by
 /// which the guest tests' harness tells one from others.
 pub const KINDS: [&str; 4] = [SEGMENTS, EXTENTS, OPEN_SEGMENTS, OPEN_EXTENTS];

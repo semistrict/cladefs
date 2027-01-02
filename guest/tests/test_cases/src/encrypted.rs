@@ -11,8 +11,7 @@
 //!   that wrote objects has a DEK; every framed object (segments,
 //!   own extents, checkpoints, moves) says in its trailer it is encrypted or authenticated, none in
 //!   the clear.
-//! - **The cells' directories**: no framed file in the clear, no segment's log headed so
-//!   (`local_cell::on_disk`).
+//! - **The cells' directories**: no framed file in the clear, nor one that is no frame.
 //! - **Known plaintext**: no file of the directories checked, cells, buckets, part caches and all,
 //!   nor object of the buckets, holds a run of [`crate::canary`]'s bytes, which the cases write
 //!   into their guests' filesystems.
@@ -24,8 +23,9 @@
 use anyhow::Context as _;
 use bucket_cell::Bucket as _;
 use bucket_cell::layout;
+use extent_frame::{Corrupt, Frame};
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// The variable scripts/test-e2e.sh sets when the run's cells are to be encrypted, which the runner
@@ -120,7 +120,7 @@ pub fn run(buckets: &[String], dirs: &[PathBuf]) -> anyhow::Result<Report> {
 }
 
 /// Walks `dir`: every regular file searched for known plaintext; each cell directory, which has one
-/// for each kind of a cell's files, checked (`local_cell::on_disk`); each file bucket, a directory
+/// for each kind of a cell's files, checked ([`cell_dir`]); each file bucket, a directory
 /// holding the local bucket's locks, put in `buckets`.
 fn walk(
     dir: &Path,
@@ -160,15 +160,68 @@ fn walk(
     Ok(())
 }
 
-/// Checks the cell directory `dir`.
+/// Checks the cell directory `dir`: each file framed whole says in its trailer that it is encrypted.
+/// Raw files say nothing of it, and are searched for known plaintext alone.
 fn cell_dir(dir: &Path, report: &mut Report) -> anyhow::Result<()> {
-    let host = local_cell::HostDir::new(dir).with_context(|| dir.display().to_string())?;
-    let on_disk = local_cell::on_disk(&host).with_context(|| dir.display().to_string())?;
     report.cell_dirs += 1;
-    for file in on_disk.clear {
-        report.clear.push(format!("{}/{}: {}, in the clear", dir.display(), file.path, file.what));
+    for kind in local_cell::KINDS {
+        for cell in names(&dir.join(kind))? {
+            for file in names(&dir.join(kind).join(&cell))? {
+                let path = format!("{kind}/{cell}/{file}");
+                if !local_cell::is_framed(&path) {
+                    continue;
+                }
+                let path = dir.join(path);
+                let Some(trailer) = trailer(&path).with_context(|| path.display().to_string())?
+                else {
+                    continue;
+                };
+                let frame = Frame::of_trailer(&trailer);
+                check_frame(&trailer, frame, || path.display().to_string(), report);
+            }
+        }
     }
     Ok(())
+}
+
+/// The names in the directory `dir`, none if it is gone, as what a cell being served has may be.
+fn names(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| dir.display().to_string()),
+    };
+    let named = entries.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()));
+    named.collect::<std::io::Result<_>>().with_context(|| dir.display().to_string())
+}
+
+/// The last bytes of the framed file at `path`, as many as a trailer has or all there are, or none if
+/// it is gone.
+fn trailer(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(extent_frame::TRAILER)))?;
+    let mut trailer = Vec::new();
+    file.read_to_end(&mut trailer)?;
+    Ok(Some(trailer))
+}
+
+/// Checks the framed file or object at `at`, which ends in `bytes`: `frame` is what they parse as.
+fn check_frame(
+    bytes: &[u8],
+    frame: Result<Frame, Corrupt>,
+    at: impl Fn() -> String,
+    report: &mut Report,
+) {
+    if extent_frame::in_the_clear(bytes) {
+        report.clear.push(format!("{}: framed in the clear", at()));
+    } else if let Err(err) = frame {
+        report.clear.push(format!("{}: not a frame: {err}", at()));
+    }
 }
 
 /// Checks the buckets at `urls`.
@@ -238,11 +291,7 @@ async fn bucket(url: &str, finder: &Finder, report: &mut Report) -> anyhow::Resu
         report.objects += 1;
         report.bytes += object.bytes.len() as u64;
         if framed {
-            if extent_frame::in_the_clear(&object.bytes) {
-                report.clear.push(format!("{}: framed in the clear", at()));
-            } else if let Err(err) = extent_frame::Frame::of(&object.bytes) {
-                report.clear.push(format!("{}: not a frame: {err}", at()));
-            }
+            check_frame(&object.bytes, Frame::of(&object.bytes), at, report);
         }
         if let Some(offset) = finder.find(&object.bytes) {
             report.clear.push(format!("{}: holds known plaintext at {offset}", at()));
@@ -380,6 +429,47 @@ mod tests {
         let held = dir.path().join("sub/held");
         // Found at the first place in it, the second chunk's first byte.
         assert_eq!(report.clear, [format!("{}: holds known plaintext at {CHUNK}", held.display())]);
+        assert!(report.verdict().is_err());
+    }
+
+    /// Of a cell directory, the files framed whole are checked by their trailers: not those still
+    /// being framed, nor raw ones.
+    #[test]
+    fn a_cells_framed_files_are_checked() {
+        let dir = tempfile::Builder::new().prefix("encrypted-cell").tempdir().unwrap();
+        let secret = extent_keys::Secret::from_bytes(&[5; extent_keys::KEY_LEN]);
+        let key = extent_keys::KeyId { cell: 1, generation: 1 };
+        let whole = extent_frame::Packer::new((&secret, key)).finish(b"footer");
+        let mut clear = whole.clone();
+        let kind = clear.len() - extent_frame::TRAILER as usize + 28;
+        clear[kind] = 0;
+        assert!(extent_frame::in_the_clear(&clear));
+        // As `base32_id::Padded` names the files of numbers below 10.
+        let name = |number: u64| format!("{number:013}");
+        let cell = dir.path().join("cell");
+        for kind in local_cell::KINDS {
+            let of = cell.join(kind).join(name(1));
+            std::fs::create_dir_all(&of).unwrap();
+            std::fs::write(of.join(name(1)), &whole).unwrap();
+            std::fs::write(of.join(name(2)), &clear).unwrap();
+            std::fs::write(of.join(name(3)), b"no frame").unwrap();
+            std::fs::write(of.join(format!("framing-{}", name(4))), b"no frame yet").unwrap();
+        }
+        let report = case(dir.path()).unwrap();
+        assert_eq!(report.cell_dirs, 1);
+        let mut found = report.clear.clone();
+        found.sort();
+        let at = |kind: &str, number| cell.join(kind).join(name(1)).join(name(number));
+        let (in_the_clear, no_frame) = ("framed in the clear", "not a frame");
+        let meant = ["extents", "segments"].into_iter().flat_map(|kind| {
+            [(2, in_the_clear), (3, no_frame)]
+                .map(|(number, why)| format!("{}: {why}", at(kind, number).display()))
+        });
+        let meant: Vec<String> = meant.collect();
+        assert_eq!(found.len(), meant.len(), "{found:?}");
+        for (found, meant) in found.iter().zip(&meant) {
+            assert!(found.starts_with(meant), "{found}, not {meant}");
+        }
         assert!(report.verdict().is_err());
     }
 

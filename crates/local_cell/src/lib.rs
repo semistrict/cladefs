@@ -229,7 +229,7 @@ pub use framing::{
     evict_buffers_to as evict_framing_buffers_to,
 };
 pub use host::{Host, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, UploadHostStats};
-pub use layout::{Description, KINDS, Place};
+pub use layout::{Description, KINDS, Place, is_framed};
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use pool::set_idle_thread_hook;
 pub use raw::{RawFile, SECTOR};

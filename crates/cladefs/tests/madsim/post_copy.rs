@@ -2691,7 +2691,8 @@ async fn an_abort_asked_where_an_old_copy_is_fences_no_writer() {
     let after = head::get(&*bucket, id).await.unwrap().unwrap().swaps;
     assert_eq!(after, before + 1, "the abort ended no offer");
     nodes[1].spawn(async move { commit(writer).await.close() }).await.unwrap();
-    // The writer writes the head too, as it is let go of by a move.
+    // As it closes, its writer may write its head yet, which would end an offer made before.
+    mgr.spawn(quiesce_at(2, 12, cell)).await.unwrap();
     moved_by(&mgr, &next, (2, 1)).await;
 }
 
