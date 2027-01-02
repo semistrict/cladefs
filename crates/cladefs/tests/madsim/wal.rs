@@ -920,8 +920,7 @@ async fn peer_wal_replica_whose_drop_is_lost_goes_without_it() {
     let lost = LostWriter::after(vec![4096]).await;
     let backup = lost.nodes[usize::from(lost.backup) - 1].clone();
     let held = || daemon_on(backup.id()).unwrap().peer_wal_store().unwrap().held_replicas();
-    let losing = RemoveFailpoint("peer_wal::drop");
-    fail::cfg("peer_wal::drop", "return").unwrap();
+    bucket_cell::buggify::force("peer_wal.drop_lost");
     let (bucket, cell) = (lost.bucket.clone(), lost.cell);
     lost.is_taken_whole().await;
     wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
@@ -932,7 +931,6 @@ async fn peer_wal_replica_whose_drop_is_lost_goes_without_it() {
         matches!(&left[..], [one] if one.promised_epoch > one.writer_epoch && !one.connected),
         "the replica was dropped, or not fenced: {left:?}"
     );
-    drop(losing);
     // The grace period, and some polls.
     madsim::time::sleep(Duration::from_secs(70)).await;
     let left = held();
@@ -1778,8 +1776,7 @@ async fn peer_wal_orphan_drain_retries_after_transient_upload_failure() {
 
     // Fail the FIRST `upload::gather` call after `drain_one_orphan` takes `<C>head` (`E1 -> E2`),
     // forcing `open_cell.wait_uploaded()` to return `Errno(EIO)` while `wal_peer` is still set.
-    let _clear_gather = RemoveFailpoint("upload::gather");
-    fail::cfg("upload::gather", "1*return").unwrap();
+    bucket_cell::buggify::force_once("upload::gather");
 
     // Controlled drain on the backup peer must retry orphan self-drain (`E2 -> E3`), upload `s3`,
     // clear `<C>head.wal_peer`, drop its replica, and finish cleanly instead of wedging.
@@ -1793,7 +1790,6 @@ async fn peer_wal_orphan_drain_retries_after_transient_upload_failure() {
         drained.is_ok(),
         "backup peer wedged during SIGTERM drain after transient upload::gather failure: {drained:?}"
     );
-    drop(_clear_gather);
 
     wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
 

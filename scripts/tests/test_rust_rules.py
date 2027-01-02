@@ -69,15 +69,15 @@ tokio::select! { _ = a => {} _ = b => {} }
         with tempfile.TemporaryDirectory() as tmp:
             sim_file = Path(tmp) / "crates/cladefs/tests/sim/rpc.rs"
             sim_file.parent.mkdir(parents=True)
-            sim_file.write_text("let _ = CreateCellRequest { id: 1, ..Default::default() };\n")
+            sim_file.write_text("let _ = CreateCellRequest { id: 1, ..Default::default() };\n"
+                                'fail::cfg("upload::gather", "1*return").unwrap();\n')
             sleep_file = Path(tmp) / "crates/cladefs/tests/new_test.rs"
             sleep_file.write_text("// Arrange\nstd::thread::sleep(Duration::from_millis(1));\n")
             hits = rules.check([tmp])
-            self.assertEqual(
-                {m.rule for m in hits},
-                {"sim-no-default-request", "no-real-time-wait-in-tests", "no-low-value-comments"},
-            )
-            seen.update({"sim-no-default-request", "no-real-time-wait-in-tests", "no-low-value-comments"})
+            expected = {"sim-no-default-request", "no-real-time-wait-in-tests",
+                        "no-low-value-comments", "no-failpoint-of-the-process-in-simulations"}
+            self.assertEqual({m.rule for m in hits}, expected)
+            seen.update(expected)
         self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
 
     def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
@@ -878,6 +878,24 @@ class NoRealTimeWaitInTests(unittest.TestCase):
                     Path("crates/cladefs/tests/legacy.rs"), src)],
                 [2],
             )
+
+
+class NoFailpointOfTheProcessInSimulations(unittest.TestCase):
+    """A simulation's test fails a step of its own simulation, not of every one in its process."""
+
+    def test_flags_a_simulations_and_allows_callbacks_and_other_tests(self):
+        src = textwrap.dedent("""\
+            fail::cfg("upload::gather", "1*return").unwrap();
+            fail::cfg_callback("peer_wal::read", move || {}).unwrap();
+            // Not by `fail::cfg(`.
+        """)
+        for path, lines in [("crates/cladefs/tests/madsim/wal.rs", [1]),
+                            ("crates/cladefs/tests/madsim.rs", [1]),
+                            ("crates/cladefs/tests/sim/cluster.rs", [1]),
+                            ("crates/cladefs/tests/control.rs", []),
+                            ("crates/cladefsd/src/tests/transient.rs", [])]:
+            hits = rules.no_failpoint_of_the_process_in_simulations(Path(path), src)
+            self.assertEqual([m.line for m in hits], lines, path)
 
 
 class NoLowValueComments(unittest.TestCase):

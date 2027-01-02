@@ -65,7 +65,7 @@ use std::time::{Duration, SystemTime};
 
 /// A step of the uploader's, which the failpoint of its name fails (the `fail` crate's): the
 /// function it is in returns a [`Failure`] there, or whatever a test set the failpoint to do
-/// happens.
+/// happens; or a simulation forces, alone (`bucket_cell::buggify::force_once`).
 macro_rules! failing {
     // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
     // keep it under explicit `fail` control only so Falsim BUGGIFY never panics daemon startup.
@@ -76,6 +76,9 @@ macro_rules! failing {
     };
     ($name:literal) => {{
         fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
+        if bucket_cell::buggify::forced($name) {
+            return Err(Failure::msg(concat!("forced failpoint ", $name)));
+        }
         #[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
         if bucket_cell::buggify::fails_named($name, 0.10) {
             return Err(Failure::msg(concat!("buggify failpoint ", $name)));
