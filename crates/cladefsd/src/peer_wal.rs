@@ -894,10 +894,7 @@ impl PeerWalClient for GrpcPeerWalClient {
             }
             // Sent once, and lost as its peer or its sender is: the peer then sees to it itself
             // (`spawn_orphan_drainer`).
-            fail::fail_point!("peer_wal::drop", |_| {
-                Err(PeerWalError::Unavailable("failpoint: the drop is lost".into()))
-            });
-            if bucket_cell::buggify!(0.25) {
+            if bucket_cell::buggify!(0.25, "peer_wal.drop_lost") {
                 return Err(PeerWalError::Unavailable("buggify: the drop is lost".into()));
             }
             let Some(daemon) = daemon else {

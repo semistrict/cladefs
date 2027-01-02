@@ -1091,6 +1091,25 @@ def no_real_time_wait_in_tests(path, text):
             "`S3Server::start(Some(rate))` instead of sleeping (or justify with `real-time-wait:`)")
 
 
+FAILPOINT_SET = re.compile(r"\bfail::cfg\(")
+
+
+def no_failpoint_of_the_process_in_simulations(path, text):
+    """`fail::cfg` in a simulation's test: the `fail` crate's failpoints are the process's, which runs
+    many tests' simulations at once, so another's takes the failure, or this one's never comes.
+    `bucket_cell::buggify::force` and `force_once` are the simulation's own; a `fail::cfg_callback`
+    that returns unless it is on the simulation's thread does too."""
+    rel = _crates_rel_key(path.as_posix())
+    if rel is None or not re.search(r"^crates/[^/]+/tests/(madsim|sim)\b", rel):
+        return
+    for number, line in enumerate(text.splitlines(), 1):
+        if FAILPOINT_SET.search(line.split("//", 1)[0]):
+            yield Match(
+                path, number, "no-failpoint-of-the-process-in-simulations",
+                "`fail::cfg` sets every simulation's failpoint in this process: "
+                "`bucket_cell::buggify::force_once` sets this one's")
+
+
 DIVIDER_COMMENT = re.compile(r"^\s*//(?![/!])\s*(?:[-=*#~_+]{3,}.*|.*[-=*#~_+]{3,})\s*$")
 TEST_STEP_COMMENT = re.compile(r"^\s*//(?![/!])\s*(?:arrange|act|assert|given|when|then)\s*[:.]?\s*$", re.I)
 
@@ -1131,6 +1150,7 @@ RULES = [
     (unbiased_select, []),
     (sim_no_default_request, []),
     (no_real_time_wait_in_tests, []),
+    (no_failpoint_of_the_process_in_simulations, []),
     (no_low_value_comments, []),
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
