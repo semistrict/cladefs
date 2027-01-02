@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) const CELLS_SUBDIR: &str = "cells";
 /// Subdirectory inside each managed disk root holding that disk's part-cache shard.
 pub(crate) const PART_CACHE_SUBDIR: &str = "part-cache";
-/// The file made in a managed disk's root, and removed, as its daemon boots ([`takes_writes`]).
+/// The directory made in a managed disk's root, and removed, as its daemon boots ([`takes_writes`]).
 const PROBE: &str = ".cladefsd-probe";
 
 /// One managed local disk inside [`DiskPool`].
@@ -211,16 +211,34 @@ async fn own(root: &std::path::Path) -> Result<host_fs::aio::Flock, String> {
     })
 }
 
-/// Makes a file on the disk at `root`, locked, and removes it: one that takes no writes, a file
+/// Makes a directory on the disk at `root`, locked, and removes it: one that takes no writes, a file
 /// system its kernel made read-only, fails that, whatever its mount's options say, where making the
 /// directories it has already doesn't. A full one takes writes, once it has room.
+///
+/// A directory, as neither making nor removing one touches what else has that name: a crash may have
+/// left this one, and anything else there is refused.
 async fn takes_writes(root: &Path) -> std::io::Result<()> {
     let probe = root.join(PROBE);
-    match host_fs::aio::File::create(&probe).await {
-        Ok(_) => host_fs::aio::remove_file(&probe).await,
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => Ok(()),
-        Err(err) => Err(err),
+    match host_fs::aio::create_dir(&probe).await {
+        Ok(()) => {}
+        // A full disk isn't a read-only one.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
+            return Ok(());
+        }
+        // Left by a boot cut short: removing it is a write too.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
     }
+    host_fs::aio::remove_dir(&probe).await?;
+    // For good: one that a loss of power brings back is there until the next boot.
+    host_fs::aio::sync_dir(root).await
+}
+
+/// Whether more than one of `copies`, a cell's directories, may be the cell, so that only its head
+/// says which is: a disk that was offline while the cell left this host and came back to another
+/// disk has one that nothing marks, whatever a hand-over marked the other.
+fn contended(copies: &[CellCopy]) -> bool {
+    copies.iter().filter(|copy| copy.state != CopyState::Left).count() > 1
 }
 
 /// A configured multi-disk JBOD entry that failed at boot with `EIO`, or takes no writes (`EROFS`,
@@ -380,7 +398,8 @@ impl DiskPool {
                     );
                     part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
                     // Its part cache's shard is used again once it is back, as it was configured.
-                    HostDisk::expect_on(host.bucket(), &entry.path, policy.clone());
+                    let shard = entry.path.join(PART_CACHE_SUBDIR);
+                    HostDisk::expect_on(host.bucket(), &shard, policy.clone());
                     degraded.push(DegradedDisk { id, policy });
                     last_eio = Some(msg);
                 }
@@ -765,9 +784,7 @@ impl DiskPool {
         self.told(cell)?;
         let mut ask = false;
         let (copies, whole) = self.look(cell);
-        // Two that nothing marks: one was on a disk that was offline while the cell left this host
-        // and came back to another disk. Its head says which is the cell.
-        let unmarked = copies.iter().filter(|copy| copy.state == CopyState::Cell).count();
+        let contended = contended(&copies);
         for CellCopy { path, state } in copies {
             if state == CopyState::Left || !there(&path).await? {
                 continue;
@@ -775,7 +792,7 @@ impl DiskPool {
             // Its making may have begun since: it is reserved from before it has a directory.
             self.told(cell)?;
             match state {
-                CopyState::Cell if unmarked == 1 => return Ok(Found::Cell(path)),
+                CopyState::Cell if !contended => return Ok(Found::Cell(path)),
                 _ => ask = true,
             }
         }
@@ -810,6 +827,12 @@ impl DiskPool {
         // task may list it meanwhile ([`Self::list_rest`]).
         let whole = !self.partial();
         (self.copies(cell), whole)
+    }
+
+    /// Whether only its head says which of `cell`'s directories is the cell ([`contended`]).
+    #[cfg(not(madsim))]
+    pub(crate) fn is_contended(&self, cell: CellId) -> bool {
+        contended(&self.copies(cell))
     }
 
     /// Every directory of `cell`'s that is known.

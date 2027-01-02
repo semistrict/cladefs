@@ -364,7 +364,7 @@ pub struct HostDisk {
 pub(crate) struct Disks {
     disks: Arc<Mutex<Vec<Weak<HostDisk>>>>,
     woken: Arc<(Mutex<bool>, Condvar)>,
-    /// The policies of disks not registered yet, by their roots ([`HostDisk::expect_on`]).
+    /// The policies of disks not registered yet, by a directory on each ([`HostDisk::expect_on`]).
     expected: Arc<Mutex<Vec<(PathBuf, DiskPolicy)>>>,
 }
 
@@ -389,10 +389,11 @@ impl HostDisk {
         Self::of_disks_async(&host.disks, path).await
     }
 
-    /// Has the disk at `root`, which can't be registered yet, be under `policy` from when it is, by
-    /// whatever path below `root`: one that was offline as its daemon booted, and is back.
-    pub fn expect_on(host: &crate::Host, root: &Path, policy: DiskPolicy) {
-        host.disks.expected.lock().unwrap().push((root.to_owned(), policy));
+    /// Has the disk that `dir` is on, which can't be registered yet, be under `policy` from when it
+    /// is, by `dir` or a path below it: one that was offline as its daemon booted, and is back.
+    /// `dir` is one that no other disk is mounted below, as a part cache shard's is.
+    pub fn expect_on(host: &crate::Host, dir: &Path, policy: DiskPolicy) {
+        host.disks.expected.lock().unwrap().push((dir.to_owned(), policy));
     }
 
     fn find_live_disk(disks: &Disks, dev: u64) -> Option<Arc<Self>> {
@@ -409,7 +410,7 @@ impl HostDisk {
     ) -> Arc<Self> {
         let expected = {
             let expected = disks.expected.lock().unwrap();
-            expected.iter().find(|(root, _)| path.starts_with(root)).map(|(_, of)| of.clone())
+            expected.iter().find(|(dir, _)| path.starts_with(dir)).map(|(_, of)| of.clone())
         };
         let mut live = disks.disks.lock().unwrap();
         live.retain(|disk| disk.strong_count() > 0);
@@ -934,18 +935,20 @@ mod tests {
     fn a_disk_registered_late_is_under_the_policy_expected_of_it() {
         let dir = tempfile::tempdir().unwrap();
         let shard = dir.path().join("disk/part-cache");
-        std::fs::create_dir_all(&shard).unwrap();
-        for (root, its) in [(dir.path().join("disk"), true), (dir.path().join("dis"), false)] {
+        let files = shard.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        // That of a disk mounted below another is not the other's.
+        for (expected, its) in [(shard, true), (dir.path().join("part-cache"), false)] {
             let host = crate::Host::new();
             let policy = DiskPolicy {
                 cache_cap: Some(1 << 20),
                 placement: DiskPlacement::ReadOnly,
                 ..DiskPolicy::default()
             };
-            HostDisk::expect_on(&host, &root, policy);
-            let disk = HostDisk::of_on(&host, &shard).unwrap();
-            assert_eq!(disk.cache_cap(), its.then_some(1 << 20), "{}", root.display());
-            assert_eq!(disk.placement() == DiskPlacement::ReadOnly, its, "{}", root.display());
+            HostDisk::expect_on(&host, &expected, policy);
+            let disk = HostDisk::of_on(&host, &files).unwrap();
+            assert_eq!(disk.cache_cap(), its.then_some(1 << 20), "{}", expected.display());
+            assert_eq!(disk.placement() == DiskPlacement::ReadOnly, its, "{}", expected.display());
         }
     }
 }

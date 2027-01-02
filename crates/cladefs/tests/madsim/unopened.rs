@@ -972,6 +972,15 @@ async fn a_disk_come_back_hides_no_cell_that_came_back_first() {
     restart_host(node).await;
     scene.serves(SOURCE).await;
     scene.has(SOURCE, &cell).await;
+
+    // Offered to a host that never takes it, and its own cut short: the one marked is the cell still.
+    let opening = cell.clone();
+    let guest = scene.node(SOURCE).spawn(async move { opened(&opening).await }).await.unwrap();
+    let plan = scene.quiesced_at(SOURCE, MADE + 92, &cell, guest).await;
+    drop(scene.offered(plan, SOURCE).await);
+    restart_host(node).await;
+    scene.serves(SOURCE).await;
+    scene.has(SOURCE, &cell).await;
     scene.drained(SOURCE, DRAIN).await.unwrap_or_else(|left| panic!("{left}"));
 }
 
