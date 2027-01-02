@@ -1138,6 +1138,7 @@ impl PeerWalCell {
         let mut last = String::new();
         while Instant::now() < deadline {
             check_panics(hosts)?;
+            Faults::mend()?;
             let made = agent_exec(
                 host,
                 6_000,
@@ -1170,7 +1171,6 @@ impl PeerWalCell {
                 }
             } else {
                 last = exec_text(&made).to_owned();
-                Faults::replace_unbootable()?;
             }
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -1362,7 +1362,7 @@ impl PeerWalCell {
                 deadline = Instant::now() + calm_limit;
             }
             last = format!("verify: {} take: {took}", exec_text(&verified));
-            Faults::replace_unbootable()?;
+            Faults::mend()?;
             std::thread::sleep(Duration::from_millis(200));
         }
         let msg = format!(
@@ -1412,14 +1412,22 @@ struct Faults {
 }
 
 impl Faults {
-    /// Replaces each host that could not boot, as its pod would be: Falsim's init leaves a node with
-    /// 127 that it can't set up. It comes back with an empty disk.
+    /// Mends what nothing else does, wherever the suite waits or tries again.
+    ///
+    /// A partition that a fork had scheduled comes also once the nemesis is off, which alone would
+    /// heal it. And a host that could not boot is replaced, as its pod would be: Falsim's init
+    /// leaves a node with 127 that it can't set up. It comes back with an empty disk.
     ///
     /// That excuses nothing: what it held for a peer went with its daemon, in the crash before, and
     /// what it held as a writer its peer must give, or [`Readback::DoubleLoss`] has to be proven.
-    fn replace_unbootable() -> Result<()> {
+    fn mend() -> Result<()> {
         static REPLACED: AtomicU64 = AtomicU64::new(0);
         let status = sim::call("status", json!({}))?;
+        let nemesis = status["nemesis_enabled"].as_bool().context("no nemesis_enabled")?;
+        let partitions = status["active_partitions"].as_array().context("no active_partitions")?;
+        if !nemesis && !partitions.is_empty() {
+            sim::call("heal", json!({}))?;
+        }
         for node in status["nodes"].as_array().context("the simulation names no nodes")? {
             if let Some(name) = node["name"].as_str()
                 && name.starts_with("host-")
@@ -1445,7 +1453,7 @@ impl Faults {
                 Ok(()) => return Ok(()),
                 Err(err) => ensure!(Instant::now() < deadline, "after {limit:?}: {err}"),
             }
-            Self::replace_unbootable()?;
+            Self::mend()?;
         }
     }
 
@@ -1491,13 +1499,7 @@ impl Faults {
             }
         }
         for &host in hosts {
-            // A partition that a fork had scheduled comes even so, and nothing else heals it.
-            let mut left = 6;
-            while let Err(err) = Self::wait_ready(hosts, host, Duration::from_secs(5)) {
-                left -= 1;
-                ensure!(left > 0, "{host} doesn't serve with no faults: {err}");
-                sim::call("heal", json!({}))?;
-            }
+            Self::wait_ready(hosts, host, Duration::from_secs(30))?;
         }
         let status = sim::call("status", json!({}))?;
         self.boots = Self::hosts(&status)?.into_iter().map(|host| host.3).collect();
