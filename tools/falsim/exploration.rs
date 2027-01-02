@@ -1662,7 +1662,10 @@ fn peer_wal_reachability() -> Result<()> {
         }
         // A failpoint's error is meant to stop it, and says so in what the cell's daemon logged.
         if refused && !said.contains("buggify failpoint") && room.acker_is_gone() == Some(false) {
-            stopped = Some(said.to_owned());
+            // What stopped it may have come before this attempt, which only found it stopped.
+            let before = format!("grep -F {id} /tmp/logs/cladefsd.log | tail -n 3 | cut -c1-300");
+            let before = agent_exec(host_b, 3_000, &before);
+            stopped = Some(format!("{said}\nlast_logged: {}", exec_text(&before)));
         }
         if room.read_back(&hosts, host_b, None, &mut faults)? == Readback::DoubleLoss {
             break;
