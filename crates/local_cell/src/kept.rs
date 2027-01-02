@@ -83,6 +83,14 @@ impl KeptExtents {
         }
     }
 
+    /// Takes out `extent`, if it is kept as freed by a commit to come ([`PENDING`]), and returns it.
+    pub fn take_pending(&mut self, extent: &ExtentId) -> Option<Kept> {
+        self.kept.get(extent).filter(|kept| kept.freed == PENDING)?;
+        let kept = self.kept.remove(extent)?;
+        self.unindex(*extent, &kept);
+        Some(kept)
+    }
+
     /// The uploader needs those the commits up to `epoch` freed no more.
     pub fn release(&mut self, epoch: u64) {
         if epoch <= self.released_to {

@@ -2271,12 +2271,14 @@ async fn a_cell_whose_target_died_once_it_moved_is_taken_from_its_bucket() {
     received(&mgr, &offered, 2).await.unwrap_err();
     restart_host(nodes[1].id()).await;
     nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
-    gate.hold_writes(None);
 
     let refused = received(&mgr, &offered, 2).await.map(drop).unwrap_err();
     assert_eq!(errno(&refused), Some(Errno::ESTALE), "{refused}");
     assert_eq!(abort_of(&mgr, &plan, 1).await, Err(Some(Errno::EEXIST)));
     assert_eq!(finish_of(&mgr, &plan, 1).await, Ok(()));
+    // Nor does an upload that its source began before land any more.
+    kill_down(nodes[0].id()).await;
+    gate.hold_writes(None);
     let taking = CreateCellRequest {
         tenant: 0,
         cell,
@@ -2286,10 +2288,10 @@ async fn a_cell_whose_target_died_once_it_moved_is_taken_from_its_bucket() {
         fsync: FsyncLevel::Ordered as i32,
         ..Default::default()
     };
-    let taken = mgr.spawn(async move { connect(1).await.create_cell(taking).await });
+    let taken = mgr.spawn(async move { connect(2).await.create_cell(taking).await });
     taken.await.unwrap().unwrap();
-    Written::Persistent { cell, sequence: uploaded }.check(&nodes[0]).await;
-    let reading = nodes[0].spawn(async move {
+    Written::Persistent { cell, sequence: uploaded }.check(&nodes[1]).await;
+    let reading = nodes[1].spawn(async move {
         let g = guest().await;
         g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
         g.read(cladefs::ExtentId { cell, sequence: ordered }, 0, 4096).await
@@ -2451,11 +2453,15 @@ async fn a_plan_of_two_cells_is_refused() {
     assert_eq!(errno(&refused), Some(cladefs::Errno::EINVAL));
     assert!(refused.message().contains("a plan of its own"), "{refused}");
     for written in [first, second] {
-        let before = head::get(&*bucket, written.id()).await.unwrap().unwrap().swaps;
+        // Whose it is: its host goes on uploading it meanwhile.
+        let owner = async || {
+            let head = head::get(&*bucket, written.id()).await.unwrap().unwrap();
+            (head.epoch, head.token, head.ephemeral_owner)
+        };
+        let before = owner().await;
         let (moved, _) = written_plan(&nodes, &mgr, true, FsyncLevel::Ordered).await;
         moved_by(&mgr, &moved, (1, 2)).await;
-        let after = head::get(&*bucket, written.id()).await.unwrap().unwrap().swaps;
-        assert_eq!(after, before);
+        assert_eq!(owner().await, before);
         written.check(&nodes[0]).await;
     }
 }

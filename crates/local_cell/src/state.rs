@@ -573,6 +573,23 @@ impl<F: File> State<F> {
         self.kept.release(epoch);
     }
 
+    /// The cell, `cell`, holds again what was freed since its last commit, no extent being open.
+    pub fn take_back_frees(&mut self, cell: CellId) {
+        for change in self.uncommitted.take() {
+            let Change::Free(extent) = change else { continue };
+            // One freed while open was no commit's.
+            let Some(Kept { entry, .. }) = self.kept.take_pending(&extent) else { continue };
+            let own = extent.cell == cell.id;
+            self.space.entered(own);
+            self.space.grew(entry.len, own);
+            if own {
+                self.spent.take_back(extent.sequence);
+            }
+            self.segments.place(extent, &entry.data);
+            self.extents.insert(extent, entry);
+        }
+    }
+
     /// What the cell holds, as doc-4's `INFO` reports it.
     pub fn info(&self) -> Info {
         self.space.info(self.next_sequence, self.uncommitted.wasted())

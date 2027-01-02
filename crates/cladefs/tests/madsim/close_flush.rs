@@ -420,11 +420,56 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     scene.arrives_with(moving, &memory).await;
 }
 
+/// A VM that goes between its changes and their commit leaves its cell as of its last commit to the
+/// next, which finds it in memory: what that commit's root names is there, though the VM freed it
+/// since, and what it wrote since is not; and the next may free it, and commit that.
+#[madsim::test]
+async fn a_vm_finds_its_cell_as_of_the_last_commit_of_the_one_before() {
+    let scene = Scene::placed().await;
+    scene.bucket.hold_writes(Some(post_copy::holds_data));
+    let (cell, id) = (scene.cell(), scene.child);
+    let extent = move |sequence| ExtentId { cell: id, sequence };
+    let host = scene.host();
+    let crashed = host.spawn(async move {
+        let guest = guest().await;
+        guest.open_cell(cell).await.unwrap();
+        for sequence in [1, 2] {
+            guest.write(extent(sequence), 0, &block_of(1, sequence)).await.unwrap();
+        }
+        guest.commit(Commit::Ordered).await.unwrap();
+        guest.free(extent(1)).await.unwrap();
+        guest.write(extent(3), 0, &block_of(1, 3)).await.unwrap();
+        guest.write(extent(4), 0, &block_of(1, 4)).await.unwrap();
+        guest.free(extent(4)).await.unwrap();
+    });
+    crashed.await.unwrap();
+    let next = host.spawn(async move {
+        let guest = guest().await;
+        super::wal::opened(|| guest.open_cell(cell)).await;
+        let read = async |sequence| guest.read(extent(sequence), 0, 4096).await;
+        for sequence in [1, 2] {
+            assert!(read(sequence).await == Ok(block_of(1, sequence)), "extent {sequence}");
+        }
+        for sequence in [3, 4] {
+            assert!(read(sequence).await.is_err(), "extent {sequence} was never committed");
+        }
+        guest.free(extent(1)).await.unwrap();
+        guest.commit(Commit::Ordered).await.unwrap();
+        assert!(read(1).await.is_err(), "extent 1 was freed");
+        assert!(read(2).await == Ok(block_of(1, 2)), "extent 2");
+    });
+    next.await.unwrap();
+    scene.bucket.hold_writes(None);
+    promptly(scene.sync()).await.unwrap();
+}
+
 /// What is left of a cell that lost commits it had answered for is not the cell: its host refuses to
 /// work on it or to move it, saying so, and keeps it until it is dropped.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved() {
-    use cladefs::cladefsd::control::proto::{PreCopyCellHandoverRequest, StartCellHandoverRequest};
+    use cladefs::cladefsd::control::proto::{
+        AllowCellPreCopyRequest, PreCopyCellHandoverRequest, StartCellHandoverRequest,
+    };
     let scene = Scene::placed().await;
     scene.bucket.hold_writes(Some(post_copy::holds_data));
     scene.loses_commits().await;
@@ -435,6 +480,9 @@ async fn a_cell_that_lost_commits_is_not_moved() {
     assert_eq!(cladefs::cladefsd::control::errno(&published), Some(Errno::EIO), "{published:?}");
     // Neither its live copy nor the cell itself.
     let plan = Some(scene.moving());
+    let allowing = AllowCellPreCopyRequest { plan: plan.clone() };
+    let allowed = async move { connect(1).await.allow_cell_pre_copy(allowing).await };
+    scene.manager.spawn(allowed).await.unwrap().unwrap();
     let copying = PreCopyCellHandoverRequest {
         plan: plan.clone(),
         peer: peer(1).to_string(),

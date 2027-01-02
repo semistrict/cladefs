@@ -57,6 +57,17 @@ impl Spent {
         self.runs.insert(start, end);
     }
 
+    /// `sequence`, spent or not, is not spent.
+    pub fn take_back(&mut self, sequence: u64) {
+        let Some((&start, &end)) = self.runs.range(..=sequence).next_back() else { return };
+        if sequence >= end {
+            return;
+        }
+        self.runs.remove(&start);
+        self.insert_run(start, sequence);
+        self.insert_run(sequence.saturating_add(1), end);
+    }
+
     /// The runs, in order: each's first, and its end, past its last.
     pub fn runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.runs.iter().map(|(&start, &end)| (start, end))
@@ -70,5 +81,28 @@ impl Spent {
     /// Whether no sequence numbers have been marked spent.
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever is spent, one sequence taken back is not, and the others are as they were, their
+    /// runs as if it never had been.
+    #[test]
+    fn a_sequence_taken_back_is_not_spent() {
+        let of = |mask: u32| {
+            let mut spent = Spent::default();
+            (0..6).filter(|at| mask & (1 << at) != 0).for_each(|at| spent.insert(at));
+            spent
+        };
+        for mask in 0..64u32 {
+            for sequence in 0..6 {
+                let mut spent = of(mask);
+                spent.take_back(sequence);
+                assert_eq!(spent, of(mask & !(1 << sequence)), "{mask:b} without {sequence}");
+            }
+        }
     }
 }

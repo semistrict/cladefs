@@ -55,6 +55,23 @@ impl<D: Dir> LocalCell<D> {
         self.commit_locked(&committing, None, None).await
     }
 
+    /// Takes back what changed since the cell's last commit, as a crash of its guest does of a disk
+    /// that the guest finds again: the extents opened since go, and those freed are held again, which
+    /// the root of that commit names. For who gets the cell after a guest that went at any time.
+    pub async fn take_back_uncommitted(&self) -> Result<(), Error> {
+        if self.state()?.uncommitted.is_quiet() {
+            return Ok(());
+        }
+        let committing = self.committing.lock().await;
+        let open = self.between_writes(&committing).await?.uncommitted.open_extents();
+        host_fs::blocking_async(|| {
+            open.into_iter().try_for_each(|extent| self.free(extent))?;
+            self.writable()?.take_back_frees(self.cell);
+            Ok(())
+        })
+        .await
+    }
+
     /// Writes `slices` at offset 0 of `extent` and immediately makes a commit setting `root`
     /// (and optional `capacity`), holding `committing` and the write gate across both steps so no
     /// concurrent writer can interleave on `extent`.
