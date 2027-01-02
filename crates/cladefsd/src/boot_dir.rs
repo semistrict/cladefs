@@ -38,9 +38,9 @@ pub(crate) async fn make(root: &Path, boot_id: u64) -> io::Result<PathBuf> {
 /// What `make` makes on a disk on which `earlier` is what earlier daemons left: on a full one, once
 /// enough of that is deleted, as its daemon, which would delete it in the background, has to boot
 /// first.
-pub(crate) async fn with_room<T>(
+pub(crate) async fn with_room<T, F: Future<Output = io::Result<T>>>(
     earlier: &mut Vec<PathBuf>,
-    make: impl AsyncFn() -> io::Result<T>,
+    make: impl Fn() -> F,
 ) -> io::Result<T> {
     let mut stays = Vec::new();
     let made = loop {
@@ -300,21 +300,21 @@ mod tests {
             std::fs::create_dir_all(of(boot).join("cells")).unwrap();
         }
         let gone = root.path().join("gone");
-        let full = async || match of(2).exists() {
-            true => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
-            false => Ok(()),
+        let failing =
+            |errno| std::future::ready(io::Result::<()>::Err(io::Error::from_raw_os_error(errno)));
+        let full = || match of(2).exists() {
+            true => failing(libc::ENOSPC),
+            false => std::future::ready(Ok(())),
         };
         let mut left = vec![of(1), of(2), gone, of(3)];
         with_room(&mut left, full).await.unwrap();
         assert!(of(1).exists() && !of(2).exists() && !of(3).exists());
         assert_eq!(left[0], of(1));
 
-        let never = async || io::Result::<()>::Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        assert!(with_room(&mut left, never).await.is_err());
-        let read_only = async || io::Result::<()>::Err(io::Error::from_raw_os_error(libc::EROFS));
+        assert!(with_room(&mut left, || failing(libc::ENOSPC)).await.is_err());
         let mut left = vec![of(4)];
         std::fs::create_dir(of(4)).unwrap();
-        assert!(with_room(&mut left, read_only).await.is_err());
+        assert!(with_room(&mut left, || failing(libc::EROFS)).await.is_err());
         assert!(of(4).exists() && left == [of(4)], "deleted for no room");
     }
 

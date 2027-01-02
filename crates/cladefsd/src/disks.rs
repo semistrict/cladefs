@@ -300,12 +300,12 @@ impl DiskPool {
                 // read-only fails, whatever its mount's options say.
                 let mut earlier =
                     crate::boot_dir::earlier(&root).await.map_err(|err| failed(&root, err))?;
-                let make = async || crate::boot_dir::make(&root, host.boot_id()).await;
+                let make = || crate::boot_dir::make(&root, host.boot_id());
                 let boot_dir = crate::boot_dir::with_room(&mut earlier, make)
                     .await
                     .map_err(|err| failed(&root, err))?;
                 let cells_dir = boot_dir.join(CELLS_SUBDIR);
-                let make = async || host_fs::aio::create_dir(&cells_dir).await;
+                let make = || host_fs::aio::create_dir(&cells_dir);
                 crate::boot_dir::with_room(&mut earlier, make)
                     .await
                     .map_err(|err| failed(&cells_dir, err))?;

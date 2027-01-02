@@ -727,8 +727,8 @@ async fn a_read_only_disk_keeps_no_other_from_serving() {
         let listing = async move { connect(SOURCE).await.list_disks(ListDisksRequest {}).await };
         let disks = scene.manager.spawn(listing).await.unwrap().unwrap().into_inner().disks;
         assert_eq!(disks.len(), 2, "{disks:?}");
-        let offline = |disk: &&_| disk.state == DiskHealthMode::DiskHealthOffline as i32;
-        disks.iter().filter(offline).count()
+        let offline = DiskHealthMode::DiskHealthOffline as i32;
+        disks.iter().filter(|disk| disk.state == offline).count()
     };
     assert!(on_it(cell.id()).await, "where the cell was made");
     let node = scene.node(SOURCE).id();
