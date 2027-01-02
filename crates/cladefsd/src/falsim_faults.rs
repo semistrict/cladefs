@@ -22,9 +22,8 @@
 /// callbacks.
 #[cfg(all(falsim_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 const SAFE_YIELD_FAILPOINTS: &[&str] = &[
-    // local_cell (18)
+    // local_cell (16)
     "pages::closed",
-    "dir::renaming",
     "dir::claim_waits",
     "cell::looking_ahead",
     "cell::closing",
@@ -36,7 +35,6 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     "framing::packing_ahead",
     "delete::cell",
     "local_cell::sync_parent_after_rmdir",
-    "deferral::settle",
     "upload::stopped",
     "upload::turn",
     "upload::checkpointing",

@@ -18,7 +18,6 @@ use crate::layout::{
     files_of, list_numbers, log_path, numbered_path, open_extent_path, open_segment_path,
     segment_path, spare_path,
 };
-use crate::making::Making;
 use crate::pool::{Turn, spawn_turns};
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
@@ -486,7 +485,7 @@ struct Pending<F> {
 /// Safe for `EIO` too because `local_cell` opens files `O_DIRECT` and keeps dirty pages in its own
 /// userspace `PageCache` (`crate::pages`), which leaves pages dirty on write-back failure instead
 /// of discarding them like the Linux page cache.
-pub(crate) fn is_transient_os_error(err: &io::Error) -> bool {
+fn is_transient_os_error(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::StorageFull || host_fs::transient_errno(err, true)
 }
 
@@ -1621,29 +1620,12 @@ impl<D: Dir> LocalCell<D> {
             true => Some(self.flushing.lock().await),
             false => None,
         };
-        let flushed = match &mut flushing {
+        let mut flushed = match &mut flushing {
             Some(_) if !self.flush_pending() => Ok(()),
             Some(flushing) => self.flush_locked(flushing, &mut Flush::default()).await,
             // With the rule off, as if the commits a flush in flight took were durable.
             None if !self.durability.with(Mutex::lock).queued() => Ok(()),
             None => self.flush().await,
-        };
-        // cladefs: its durability deferred, and no flush to make it durable, made durable as it
-        // closes, whether or not its flush failed, as a fork's making would have: whole on the
-        // disk for its next opening (board 7420).
-        let settled = host_fs::blocking_async(|| self.dir.settle()).await;
-        let mut flushed = match (flushed, settled) {
-            (Ok(()), settled) => {
-                settled.context("making the cell durable as it closes, its durability deferred")
-            }
-            (Err(error), Err(settled)) => {
-                log::error!(
-                    "extent store: making cell {} durable as it closes, its flush failed: {settled}",
-                    self.cell
-                );
-                Err(error)
-            }
-            (flushed, Ok(())) => flushed,
         };
         // cladefs: put back by the flush that failed, its commits are whole, and its directory its
         // own: closed again, it goes on from there.

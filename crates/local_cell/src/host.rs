@@ -242,7 +242,7 @@ pub(crate) struct LeftUnmadeEntry;
 /// Explicit per-host state for `local_cell` (board 10962): owns the `bucket_cell::Host`, page
 /// cache, directory locks/claims, disk footprints, uploader count, bucket Tokio runtime,
 /// durability lag histogram, staged commit buffer budget, failed-making unmade set, unpacked
-/// part cache, deferred-durability table, and host-wide flush concurrency semaphore.
+/// part cache, and host-wide flush concurrency semaphore.
 pub struct Host {
     bucket: Arc<bucket_cell::Host>,
     pages: OnceLock<Arc<crate::pages::PageCache>>,
@@ -254,7 +254,6 @@ pub struct Host {
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
     pub(crate) left_unmade: Mutex<HashMap<PathBuf, Arc<LeftUnmadeEntry>>>,
     unpacked: Arc<crate::framed::Unpacked>,
-    pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
     pub(crate) flush_turns: tokio::sync::Semaphore,
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
@@ -347,7 +346,6 @@ impl Host {
             durability_lags: Mutex::new(crate::durability::Lags::new()),
             left_unmade: Mutex::new(HashMap::new()),
             unpacked,
-            deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
             makings: crate::takings::Makings::default(),
@@ -534,19 +532,19 @@ impl Host {
     /// [`Host::unuploaded`]: one it was closed for, or one whose move here may land from now on,
     /// whether or not this host hears that it did.
     pub fn count_handing_over(&self, cell_dir: &Path, cell: CellId) {
-        self.unuploaded.set(&crate::deferral::key(cell_dir), cell, false);
+        self.unuploaded.set(&crate::by_dir::key(cell_dir), cell, false);
     }
 
     /// cladefs: the cell in the directory at `cell_dir`, looked at while nobody had it open, has no
     /// commits here that its bucket lacks, or is this host's no more.
     pub fn strike_closed(&self, cell_dir: &Path) {
-        self.unuploaded.remove_closed(&crate::deferral::key(cell_dir));
+        self.unuploaded.remove_closed(&crate::by_dir::key(cell_dir));
     }
 
     /// cladefs: the cell in the directory at `cell_dir`, if it is one of [`Host::unuploaded`] whose
     /// uploader doesn't run.
     pub fn unattended_at(&self, cell_dir: &Path) -> Option<CellId> {
-        self.unuploaded.unattended_at(&crate::deferral::key(cell_dir))
+        self.unuploaded.unattended_at(&crate::by_dir::key(cell_dir))
     }
 
     /// cladefs: the commits the cell in the directory at `cell_dir` had answered for and closed
@@ -554,7 +552,7 @@ impl Host {
     /// to be taken for the cell's, as a hand-over of it to another host would (board 19668). It asks
     /// the disk where `cell_dir` is.
     pub fn lost_commits(&self, cell_dir: &Path) -> Option<crate::LostCommits> {
-        self.lost.get(&crate::deferral::key(cell_dir))
+        self.lost.get(&crate::by_dir::key(cell_dir))
     }
 
     /// cladefs: what this host's cells closed without, of the commits they had answered for, their
@@ -575,7 +573,7 @@ impl Host {
     ) -> Result<(), Error> {
         crate::layout::create_cell_dirs(&HostDir::new_on(self, cell_dir)?, cell.id)?;
         if let Some(index) = index {
-            self.brought.set(&crate::deferral::key(cell_dir), Arc::new(index));
+            self.brought.set(&crate::by_dir::key(cell_dir), Arc::new(index));
         }
         Ok(())
     }
@@ -617,15 +615,14 @@ pub fn create_host_on(
 }
 
 /// cladefs: makes a new cell at `path` on `host` as [`create_host_on`] does, `extra` writing what
-/// else its directory holds into its making first, made durable with its description at once
-/// ([`Making`](crate::Making), board 7420).
+/// else its directory holds first, before its description.
 pub fn create_host_with_on(
     host: &Arc<Host>,
     path: &Path,
     description: Description,
     bucket: &str,
     kind: Kind,
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+    extra: impl FnOnce(&HostDir) -> Result<(), Error>,
 ) -> Result<(), Error> {
     LocalCell::make_with(
         &HostDir::new_on(host, path)?,
@@ -638,8 +635,8 @@ pub fn create_host_with_on(
 }
 
 /// Like [`create_host_with_on`], writing the encoded [`bucket_cell::lifecycle::UnmadeHead`]
-/// ownership marker into `UNMADE` through `HostDir` before `store` (honoring [`crate::deferral`]
-/// with zero extra syncs; board 15718, review 437 #2765, review 439 #2793, review 444 #2812/#2813).
+/// ownership marker into `UNMADE` through `HostDir` before `store` (board 15718, review 439 #2793,
+/// review 444 #2812/#2813).
 pub fn create_host_owned_head_with_on(
     host: &Arc<Host>,
     path: &Path,
@@ -647,7 +644,7 @@ pub fn create_host_owned_head_with_on(
     bucket: &str,
     kind: Kind,
     head: bucket_cell::lifecycle::UnmadeHead,
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+    extra: impl FnOnce(&HostDir) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let marker = encode_unmade_marker(head);
     LocalCell::make_with_unmade_marker(
@@ -668,7 +665,7 @@ pub fn create_host_owned_with_on(
     description: Description,
     bucket: &str,
     kind: Kind,
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+    extra: impl FnOnce(&HostDir) -> Result<(), Error>,
 ) -> Result<(), Error> {
     create_host_owned_head_with_on(
         host,
@@ -688,7 +685,7 @@ pub fn create_host_with(
     description: Description,
     bucket: &str,
     kind: Kind,
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+    extra: impl FnOnce(&HostDir) -> Result<(), Error>,
 ) -> Result<(), Error> {
     create_host_with_on(Host::process(), path, description, bucket, kind, extra)
 }
@@ -715,21 +712,11 @@ pub fn create_host_at_version_on(
 /// cladefs: the cell at `path` on `host` is whole, as its maker made it ([`LocalCell::made`],
 /// TASK-196): the file saying it is not goes, durably, its maker having let it go.
 pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
-    let key = crate::deferral::key(path);
+    let key = crate::by_dir::key(path);
     // Snapshot any pre-existing `left_unmade` registration before marking the cell whole so a
     // concurrent replacement failure registered after `made_host_on` started is never cleared
     // (board 16814, review 959 #5483).
     let prior = host.left_unmade.lock().unwrap().get(&key).cloned();
-    // cladefs: its durability deferred, its `UNMADE` file goes as it settles (board 7420).
-    if crate::deferral::of_on(host, path).is_some_and(|deferral| deferral.mark_made()) {
-        if let Some(prior) = prior {
-            let mut left = host.left_unmade.lock().unwrap();
-            if left.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &prior)) {
-                left.remove(&key);
-            }
-        }
-        return Ok(());
-    }
     let dir = HostDir::new_on(host, path)?;
     let made = match dir.remove(UNMADE) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -948,7 +935,7 @@ fn left_unmade_entry_of_path(path: &Path) -> std::io::Result<Option<LeftUnmadeEn
 }
 
 fn left_unmade_matches(host: &Host, path: &Path) -> std::io::Result<bool> {
-    let key = crate::deferral::key(path);
+    let key = crate::by_dir::key(path);
     let want = host.left_unmade.lock().unwrap().get(&key).cloned();
     let Some(want) = want else { return Ok(false) };
     #[cfg(all(unix, not(madsim)))]
@@ -1047,7 +1034,7 @@ pub fn left_unmade_with_ownership_on(
             }
         };
         if let Some(entry) = entry {
-            let key = crate::deferral::key(path);
+            let key = crate::by_dir::key(path);
             let mut left = host.left_unmade.lock().unwrap();
             // Only an open pinned descriptor proves `(dev, ino)` could not have been recycled by
             // a replacement directory; preserve `Pinned` on transient open failure, but replace
@@ -1068,7 +1055,7 @@ pub fn left_unmade_with_ownership_on(
         host.left_unmade
             .lock()
             .unwrap()
-            .insert(crate::deferral::key(path), Arc::new(LeftUnmadeEntry));
+            .insert(crate::by_dir::key(path), Arc::new(LeftUnmadeEntry));
     }
     let marked = (|| -> std::io::Result<()> {
         if let Some(head) = owned_head {
@@ -1110,10 +1097,6 @@ pub fn unmade_host_on(host: &Host, path: &Path) -> std::io::Result<bool> {
     if matches!(left_unmade, Ok(true)) {
         return Ok(true);
     }
-    // cladefs: whole here, its durability deferred (board 7420).
-    if crate::deferral::made_here_on(host, path) {
-        return left_unmade;
-    }
     // Independent on-disk evidence (`UNMADE` marker or missing `DESCRIPTION`) still classifies
     // the directory as unmade even if `left_unmade_matches` was indeterminate (review 961 #5493).
     if host_fs::is_dir(path)?
@@ -1135,9 +1118,6 @@ pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> 
     let left_unmade = left_unmade_matches(host, path);
     if matches!(left_unmade, Ok(true)) {
         return Ok(true);
-    }
-    if crate::deferral::made_here_on(host, path) {
-        return left_unmade;
     }
     // Independent on-disk `UNMADE` marker still classifies the directory as unmade even if
     // `left_unmade_matches` was indeterminate (review 961 #5493).
@@ -1505,10 +1485,10 @@ pub const DELETED: &str = "store.deleted";
 /// failed making left there, and what its cell's log was: not uploaded, short of commits as it
 /// closed, or handed over, which went with it. What is made there next is what it is.
 fn dir_gone(host: &Host, cell_dir: &Path) {
-    key_gone(host, &crate::deferral::key(cell_dir));
+    key_gone(host, &crate::by_dir::key(cell_dir));
 }
 
-/// [`dir_gone`], of the directory whose key ([`crate::deferral::key`]) is `key`.
+/// [`dir_gone`], of the directory whose key ([`crate::by_dir::key`]) is `key`.
 fn key_gone(host: &Host, key: &Path) {
     host.left_unmade.lock().unwrap().remove(key);
     host.unuploaded.remove(key);
@@ -1516,8 +1496,8 @@ fn key_gone(host: &Host, key: &Path) {
     host.brought.remove(key);
 }
 
-/// Removes the cell directory at `cell_dir` by `removal`, and forgets what `host` keeps of it: that
-/// its durability is deferred, its footprint, and what it keeps by its path ([`dir_gone`]), if it
+/// Removes the cell directory at `cell_dir` by `removal`, and forgets what `host` keeps of it: its
+/// footprint, and what it keeps by its path ([`dir_gone`]), if it
 /// went. That it did is the removal's to say, whole or but for its parent's sync: another look at
 /// the path could fail, and leave its cell on the drain's record for the daemon's life. The path is
 /// looked at only once the removal failed otherwise, as another's may have ended it.
@@ -1526,9 +1506,7 @@ fn removing_dir_on(
     cell_dir: &Path,
     removal: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let key = crate::deferral::key(cell_dir);
-    // cladefs: its durability deferred no more: gone (board 7420).
-    crate::deferral::forget_on(host, cell_dir);
+    let key = crate::by_dir::key(cell_dir);
     let removed = crate::footprint::removing_on(host, cell_dir, removal);
     let went = match &removed {
         Ok(()) => true,
@@ -1541,21 +1519,19 @@ fn removing_dir_on(
     removed
 }
 
-/// Retires `host`'s path-keyed bookkeeping (`deferral`, `left_unmade`, `unuploaded`, `lost`,
+/// Retires `host`'s path-keyed bookkeeping (`left_unmade`, `unuploaded`, `lost`,
 /// `brought`) for a cell directory moved out of the cell namespace before local-only removal
 /// (review #2133 #8580).
 pub fn forget_removed_dir_on(host: &Host, path: &Path) {
-    let key = crate::deferral::key(path);
-    crate::deferral::forget_on(host, path);
+    let key = crate::by_dir::key(path);
     key_gone(host, &key);
 }
 
 /// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])
-/// and forgets its footprint and durability deferral on `host` so subsequent inode reuse never
+/// and forgets its footprint on `host` so subsequent inode reuse never
 /// inherits a stale footprint entry (board 16199).
 pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
-    let key = crate::deferral::key(path);
-    crate::deferral::forget_on(host, path);
+    let key = crate::by_dir::key(path);
     let removed = crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path));
     // As [`removing_dir_on`] says.
     if removed.is_ok() || matches!(host_fs::exists(path), Ok(false)) {
@@ -1668,7 +1644,6 @@ fn remove_verified_unmade_dir_unix(
             }
             let removed = unlinkat_rmdir(parent_fd, name)?;
             if removed {
-                crate::deferral::forget_on(host, cell_dir);
                 dir_gone(host, cell_dir);
             }
             Ok(removed)
@@ -1804,7 +1779,6 @@ fn discard_created_unmade_dir_unix(
             }
             let removed = unlinkat_rmdir(parent_fd, name)?;
             if removed {
-                crate::deferral::forget_on(host, cell_dir);
                 dir_gone(host, cell_dir);
             }
             Ok(removed)
@@ -1845,7 +1819,7 @@ fn discard_created_unmade_dir_unix(
                     host.left_unmade
                         .lock()
                         .unwrap()
-                        .insert(crate::deferral::key(cell_dir), Arc::new(entry));
+                        .insert(crate::by_dir::key(cell_dir), Arc::new(entry));
                 }
                 Ok(())
             }) {
@@ -1930,7 +1904,7 @@ pub fn preserve_created_unmade_with_store_on(
                 host.left_unmade
                     .lock()
                     .unwrap()
-                    .insert(crate::deferral::key(cell_dir), Arc::new(entry));
+                    .insert(crate::by_dir::key(cell_dir), Arc::new(entry));
             }
             Ok(())
         }) {
@@ -2341,7 +2315,7 @@ impl TombstonedDir {
             // mismatch: if this descriptor was displaced (e.g. renamed aside while a replacement
             // directory failed at `self.path`), the map entry belongs to the replacement (review
             // 959 #5482).
-            let key = crate::deferral::key(&self.path);
+            let key = crate::by_dir::key(&self.path);
             let want = host.left_unmade.lock().unwrap().get(&key).cloned();
             let left_unmade: std::io::Result<bool> = match want {
                 Some(want) if (want.dev, want.ino) == self.id => match &want.guard {
@@ -2369,9 +2343,6 @@ impl TombstonedDir {
             };
             if matches!(left_unmade, Ok(true)) {
                 return Ok(true);
-            }
-            if crate::deferral::made_here_on(host, &self.path) {
-                return left_unmade;
             }
             // Independent on-disk `UNMADE` marker still classifies this locked directory as unmade
             // even if `left_unmade` was indeterminate (review 961 #5493).
@@ -2401,7 +2372,7 @@ impl TombstonedDir {
                 return Err(io_ebusy("live store appeared in locked directory").into());
             }
             self.check_tombstone(expected)?;
-            // Check path identity BEFORE clearing deferral/footprint or modifying any entries
+            // Check path identity BEFORE clearing its footprint or modifying any entries
             // inside `fd` (hotbed review 406 #2482). If `self.path` was replaced or our directory
             // was moved away (`nlink > 0`), leave the displaced directory intact and return
             // `EBUSY`; only report `Ok(())` when `self.path` is gone and our directory is already
@@ -2436,7 +2407,6 @@ impl TombstonedDir {
                     Err(err) => Err(err),
                 }
             };
-            crate::deferral::forget_on(host, &self.path);
             let mut local_removed = false;
             let removed = crate::footprint::removing_on(host, &self.path, || {
                 // The description went before this, by a removal that may have been killed before
@@ -2513,8 +2483,7 @@ impl TombstonedDir {
     }
 
     /// Whether the tombstone, if any, is one `expected` allows: `EBUSY` if not. Any at all goes
-    /// unread, as one of a cell whose durability was deferred may have been torn by a crash, which
-    /// must not keep its directory for good (board 19989).
+    /// unread, as one a crash tore must not keep its directory for good (board 19989).
     fn check_tombstone(&self, expected: ExpectedTombstone) -> Result<(), Error> {
         let allowed = match expected {
             ExpectedTombstone::Any => true,
@@ -2573,7 +2542,6 @@ impl TombstonedDir {
                     Ok(())
                 });
             if local_removed {
-                crate::deferral::forget_on(host, &self.path);
                 dir_gone(host, &self.path);
             }
             match removed {
@@ -2642,7 +2610,6 @@ impl TombstonedDir {
                     Ok(())
                 });
             if local_removed {
-                crate::deferral::forget_on(host, &self.path);
                 dir_gone(host, &self.path);
             }
             match removed {
@@ -3354,9 +3321,8 @@ pub enum UnmadeDescription {
     Absent,
     /// It is no whole description, for the reason said: a crash tore it before the making synced
     /// it (board 19787). It names no cell for certain, nor will it later. The bucket may hold one
-    /// all the same, if it was a fork's, published before its directory was made, or one whose
-    /// durability was deferred ([`crate::defer_durability_on`]): only the directory's path may
-    /// tell which.
+    /// all the same, if it was a fork's, published before its directory was made: only the
+    /// directory's path may tell which.
     Torn(String),
     /// It is whole.
     Whole(UnmadeCell),
@@ -3427,7 +3393,7 @@ pub fn create_host_ephemeral_on(
     kind: Kind,
     checkpoint: &crate::LocalCheckpoint,
     encrypting: impl bucket_cell::layout::KeyArg,
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+    extra: impl FnOnce(&HostDir) -> Result<(), Error>,
 ) -> Result<(), Error> {
     LocalCell::make_ephemeral(
         &HostDir::new_on(host, path)?,

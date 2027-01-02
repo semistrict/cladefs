@@ -48,8 +48,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 "cannot make uncommitted epoch {through} WAL-durable (local commit is {local_epoch})"
             )));
         }
-        // No commit is durable before its cell directory is (board 7420).
-        self.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
         if self.progress().head_acknowledged >= through || replicator.durable_through() >= through {
             return Ok(());
         }

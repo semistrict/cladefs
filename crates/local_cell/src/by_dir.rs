@@ -9,8 +9,21 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+/// The key of the cell directory at `path`, which may not be there yet: its parent's canonical
+/// path and its name, as the parent is there; as it is spelled, if the parent isn't.
+pub(crate) fn key(path: &Path) -> PathBuf {
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    // sync host_fs: one look at a path, on a thread told that it blocks.
+    let canonical =
+        crate::upload::blocking(|| host_fs::canonicalize(parent.unwrap_or(Path::new("."))));
+    match (canonical, path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => path.to_owned(),
+    }
+}
+
 /// A `T` of each of some of a host's cells, by their directories' canonical paths
-/// ([`crate::footprint::Footprint::path`], [`crate::deferral::key`]): one cell may be open in two,
+/// ([`crate::footprint::Footprint::path`], [`key`]): one cell may be open in two,
 /// as another placement takes it here while the first's closes.
 pub(crate) struct ByDir<T>(Mutex<BTreeMap<PathBuf, T>>);
 

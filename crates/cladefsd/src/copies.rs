@@ -384,7 +384,7 @@ pub(crate) async fn remove_local_only(
             return Err(Errno::EIO);
         }
     }
-    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `brought`, `deferral`) and any
+    // Retire path-keyed local-cell bookkeeping (`unuploaded`, `lost`, `brought`) and any
     // leftover entry for the original cell path now that it has left the cell namespace (review
     // #2133 #8580, review #2137 #8618).
     local_cell::forget_removed_dir_on(d.host.local(), path);

@@ -552,23 +552,22 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: makes a new cell's directory in `dir` as [`LocalCell::make_copy`] does, `extra`
-    /// writing what else it holds into its making first, before its description, made durable
-    /// with it ([`Making`], board 7420).
+    /// writing what else it holds into the directory first, before its description. Nothing of a
+    /// making is synced: a cell directory is no one's after the process that made it.
     pub fn make_with(
         dir: &D,
         description: Description,
         bucket: Option<&str>,
         kind: Option<Kind>,
         version: Option<u64>,
-        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
+        extra: impl FnOnce(&D) -> Result<(), Error>,
     ) -> Result<(), Error> {
         Self::make_described(dir, description, bucket, kind, (version, false, None), extra)
     }
 
-    /// Like [`LocalCell::make_with`], writing `unmade_marker` into `UNMADE` through `dir` before
-    /// syncing it (respecting [`crate::deferral`] with zero extra syncs; board 15718, review 437
-    /// #2765, review 439 #2793) so abandoned unmade cleanup knows both that this directory owns a
-    /// newly created/forked bucket child and which bucket head state it may retire.
+    /// Like [`LocalCell::make_with`], writing `unmade_marker` into `UNMADE` through `dir` so that
+    /// abandoned unmade cleanup knows both that this directory owns a newly created/forked bucket
+    /// child and which bucket head state it may retire (board 15718, review 439 #2793).
     pub fn make_with_unmade_marker(
         dir: &D,
         description: Description,
@@ -576,7 +575,7 @@ impl<D: Dir> LocalCell<D> {
         kind: Option<Kind>,
         version: Option<u64>,
         unmade_marker: &[u8],
-        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
+        extra: impl FnOnce(&D) -> Result<(), Error>,
     ) -> Result<(), Error> {
         Self::make_described(
             dir,
@@ -590,15 +589,14 @@ impl<D: Dir> LocalCell<D> {
 
     /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make_copy`] does, its
     /// description saying `version` and whether its cell is ephemeral, as `described` says;
-    /// `extra` writes what else it holds first, before its description (TASK-698.2), into its
-    /// making, which makes it durable with the description at once ([`Making`], board 7420).
+    /// `extra` writes what else it holds first, before its description (TASK-698.2).
     pub(super) fn make_described(
         dir: &D,
         description: Description,
         bucket: Option<&str>,
         kind: Option<Kind>,
         (version, ephemeral, unmade_marker): (Option<u64>, bool, Option<&[u8]>),
-        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
+        extra: impl FnOnce(&D) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let Description { block_size, capacity, cell } = description;
         ensure!(
@@ -617,15 +615,7 @@ impl<D: Dir> LocalCell<D> {
                 unmade.write_at(marker, 0)?;
             }
             create_cell_dirs(dir, cell.id)?;
-            // Its name too, at once with its bytes: a crash that kept what follows and not it would
-            // leave a directory that nothing says is unmade.
-            let mut marking = Making::new(dir);
-            marking.file(UNMADE, unmade);
-            marking.dir_entries("");
-            marking.sync()?;
-            // Unmade from here on, durably: what follows is synced at once, its description too.
-            let mut making = Making::new(dir);
-            extra(&mut making)?;
+            extra(dir)?;
             let file = dir.create(DESCRIPTION, false)?;
             let bucket = bucket.map(str::to_owned);
             let described = CellFile {
@@ -643,11 +633,7 @@ impl<D: Dir> LocalCell<D> {
             };
             let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
             file.write_at(text.as_bytes(), 0)?;
-            making.file(DESCRIPTION, file);
-            making.dir_entries("");
-            making.sync()?;
-            dir.barrier()?;
-            Ok(())
+            Ok(file.sync()?)
         };
         let made = made();
         dir.let_go();
@@ -661,8 +647,7 @@ impl<D: Dir> LocalCell<D> {
             Err(err) if !not_found(&err) => return Err(err.into()),
             _ => {}
         }
-        self.dir.sync_dir("")?;
-        Ok(self.dir.barrier()?)
+        Ok(self.dir.sync_dir("")?)
     }
 
     /// cladefs: places this already-open cell at `token` through its held directory lock
@@ -698,8 +683,6 @@ impl<D: Dir> LocalCell<D> {
     /// this one; and with [`Unmade`] if its maker never made it whole (TASK-196).
     pub fn recover(dir: D) -> Result<Recovering<D>, Error> {
         match dir.open(UNMADE, false) {
-            // cladefs: unmade on the disk, but whole here, its durability deferred (board 7420).
-            Ok(_) if dir.made_deferred() => {}
             Ok(_) => return Err(Unmade.into()),
             Err(err) if not_found(&err) => {}
             Err(err) => return Err(err.into()),
@@ -723,7 +706,6 @@ impl<D: Dir> LocalCell<D> {
     /// [`Unmade`] if its maker never made it whole, or if the cell is ephemeral.
     pub fn claim_read_only(dir: D) -> Result<ClaimedReadOnly<D>, Error> {
         match dir.open(UNMADE, false) {
-            Ok(_) if dir.made_deferred() => {}
             Ok(_) => return Err(Unmade.into()),
             Err(err) if not_found(&err) => {}
             Err(err) => return Err(err.into()),

@@ -6,7 +6,7 @@
 //! (TASK-160.13): what it was forked from ([`ancestry`]) and the cells marked public
 //! ([`public_cells`]). Each record is written one way
 //! ([`write_on`], [`mark_on`]): whole or not at all, the file and its directory synced; or, a fork's,
-//! into its cell's making, with its description ([`inherit`], board 7420). And each is read
+//! plainly, as its directory is made ([`inherit`]). And each is read
 //! by one rule ([`read`]): missing, it is none; unreadable, or not what it says, the cell's opening
 //! fails with `EIO`, logged, rather than going on as if there were none, as a public base opening
 //! private would (TASK-160.10).
@@ -17,7 +17,7 @@
 
 use crate::error::{Errno, Result};
 use base32_id::{Padded, Short};
-use local_cell::{Dir as _, File as _};
+use local_cell::{Dir as _, File as _, HostDir};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ pub fn write_on(
     name: &str,
     text: &str,
 ) -> io::Result<()> {
-    let dir = local_cell::HostDir::new_on(local, dir)?;
+    let dir = HostDir::new_on(local, dir)?;
     dir.replace(name, text.as_bytes())?;
     dir.sync_dir("")
 }
@@ -63,7 +63,7 @@ fn mark_on(
     dir: &Path,
     names: impl IntoIterator<Item = String>,
 ) -> io::Result<()> {
-    let dir = local_cell::HostDir::new_on(local, dir)?;
+    let dir = HostDir::new_on(local, dir)?;
     for name in names {
         match dir.create(&name, false) {
             Ok(file) => file.sync()?,
@@ -151,7 +151,7 @@ pub fn public_cells(dir: &Path) -> Result<BTreeSet<u64>> {
             Err(io::Error::from_raw_os_error(libc::EMFILE))
         });
         let mut public = BTreeSet::new();
-        // sync host_fs: synchronous helper for `inherit` inside `Making`; async callers use
+        // sync host_fs: synchronous helper for `inherit`, inside a making; async callers use
         // `public_cells_async`.
         for entry in host_fs::read_dir(dir)? {
             if let Some(cell) = parse_public_cell_name(&entry?.file_name()) {
@@ -212,28 +212,18 @@ fn public(cell: u64) -> String {
 }
 
 /// What a fork of the cell in `from`, of `cell`, forked from `forked_from` itself, inherits of
-/// what cladefs keeps beside it, written into the making of its child's cell, `making`, before the
-/// child's description, durable with it at once (board 7420): the cells marked public, its own and
-/// those it inherited from, whose pages the fork's are of the default arena for; and what it was
-/// forked from, it nearest (TASK-165.7). Written plainly, not each whole or not at all: a crash before
-/// the child is made whole leaves its directory for deleting.
-pub fn inherit(
-    from: &Path,
-    cell: u64,
-    forked_from: &[(u64, PathBuf)],
-    making: &mut local_cell::Making<'_, local_cell::HostDir>,
-) -> Result<()> {
-    let to = making.dir().path().to_owned();
-    let mut write = |name: &str, text: &str, what: &str| {
-        making.write(name, text.as_bytes()).map_err(|err| {
-            log::error!("cladefs: {what} of {}: {err:#}", to.display());
-            Errno::EIO
-        })
+/// what cladefs keeps beside it, written into `to`, its child's directory as it is made: the cells
+/// marked public, its own and those it inherited from, whose pages the fork's are of the default
+/// arena for; and what it was forked from, it nearest (TASK-165.7). Written plainly, not each whole or
+/// not at all: nothing reads the child's directory before it is whole.
+pub fn inherit(from: &Path, cell: u64, forked_from: &[(u64, PathBuf)], to: &HostDir) -> Result<()> {
+    let write = |name: &str, text: &str, what: &str| {
+        to.write_new(name, text.as_bytes()).map_err(|err| failed(to.path(), what, err))
     };
     for public_cell in public_cells(from)? {
         write(&public(public_cell), "", "marking cells public")?;
     }
-    // sync host_fs: `inherit` runs inside synchronous `Making` callbacks during cell fork.
+    // sync host_fs: `inherit` runs inside a fork's making, on a thread that may block.
     let from = host_fs::canonicalize(&from)
         .map_err(|err| failed(from, "finding the cell directory", err))?;
     let ancestry: Vec<_> = [(cell, from)].into_iter().chain(forked_from.iter().cloned()).collect();
@@ -241,12 +231,9 @@ pub fn inherit(
 }
 
 /// A version has no parent directory to record in local ancestry.
-pub(crate) fn inherit_version(
-    cells: &BTreeSet<u64>,
-    making: &mut local_cell::Making<'_, local_cell::HostDir>,
-) -> anyhow::Result<()> {
+pub(crate) fn inherit_version(cells: &BTreeSet<u64>, to: &HostDir) -> anyhow::Result<()> {
     for &cell in cells {
-        making.write(&public(cell), b"")?;
+        to.write_new(&public(cell), b"")?;
     }
     Ok(())
 }
@@ -316,7 +303,7 @@ mod tests {
             description,
             "memory:///cells",
             bucket_cell::cell::Kind::Disk,
-            |making| Ok(inherit(from.path(), 4, &older, making)?),
+            |to| Ok(inherit(from.path(), 4, &older, to)?),
         );
         made.unwrap();
         assert_eq!(public_cells(to.path()), Ok(BTreeSet::from([5])));

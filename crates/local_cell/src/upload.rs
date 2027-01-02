@@ -805,14 +805,7 @@ impl<D: Dir> Uploader<D> {
         &self,
         epoch: u64,
     ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
-        let uploaded = self.awaiting(self.waiting_uploaded(epoch));
-        let shared = self.shared.clone();
-        async move {
-            // Settle any deferred local cell directory (board 7420) so a cell acknowledged synced
-            // or uploaded at rest is durable locally even when `head_acknowledged >= epoch`.
-            shared.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
-            uploaded.await
-        }
+        self.awaiting(self.waiting_uploaded(epoch))
     }
 
     /// Whether the bucket acknowledged the commits up to `epoch`, asking for nothing.

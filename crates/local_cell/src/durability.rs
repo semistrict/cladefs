@@ -153,19 +153,6 @@ impl<T> Durability<T> {
         self.requeued
     }
 
-    /// Marks that a flush failed transiently before taking from `queue` (for example settling a
-    /// deferred directory), so subsequent commits retry flushing before ordering more epochs
-    /// (board 15015, review 250).
-    pub fn mark_requeued(&mut self) {
-        self.requeued = true;
-    }
-
-    /// Clears `requeued` once a flush completes with no pending commits left (for example after a
-    /// deferred directory settles with an empty queue).
-    pub fn clear_requeued(&mut self) {
-        self.requeued = false;
-    }
-
     /// The commits up to `last`, a flush's, are durable.
     pub fn finish(&mut self, last: u64, host: Option<&crate::Host>) {
         debug_assert!(last > self.durable && last <= self.ordered, "flushes finish in order");

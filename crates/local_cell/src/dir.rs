@@ -93,6 +93,12 @@ pub trait Dir: Send + Sync + 'static {
     /// keep out of its page cache.
     fn create(&self, path: &str, data: bool) -> io::Result<Self::File>;
 
+    /// cladefs: writes `bytes` as the new file `path`, which holds no extents: plainly, neither at
+    /// once nor synced, for a directory nobody reads before its maker says it is whole.
+    fn write_new(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.create(path, false)?.write_at(bytes, 0)
+    }
+
     /// Opens the file at `path` for reading and writing; `data` as for `create`.
     fn open(&self, path: &str, data: bool) -> io::Result<Self::File>;
 
@@ -151,24 +157,6 @@ pub trait Dir: Send + Sync + 'static {
 
     /// Makes everything synced durable, past any cache the host's storage keeps.
     fn barrier(&self) -> io::Result<()>;
-
-    /// cladefs: whether its syncs are skipped now, its durability deferred by its maker
-    /// ([`crate::defer_durability_on`], board 7420).
-    fn defers(&self) -> bool {
-        false
-    }
-
-    /// cladefs: whether it is whole in this process, unmade on the disk as its durability is
-    /// deferred ([`crate::defer_durability_on`]).
-    fn made_deferred(&self) -> bool {
-        false
-    }
-
-    /// cladefs: makes it durable, its durability deferred ([`crate::defer_durability_on`]): what
-    /// a cell's first flush and its close do first.
-    fn settle(&self) -> io::Result<()> {
-        Ok(())
-    }
 
     /// Takes the directory, held while its cell is open, or opened or deleted, counted in the
     /// process. cladefs: no other process takes a cell's directory: one extent daemon owns a
@@ -376,8 +364,6 @@ pub struct DiskDir {
     id: DirId,
     /// cladefs: the disk of its filesystem (doc-22).
     disk: Arc<bucket_cell::host_disk::HostDisk>,
-    /// cladefs: its durability's deferral, if its maker defers it ([`crate::defer_durability_on`]).
-    deferral: Option<Arc<crate::deferral::Deferral>>,
     /// Per-directory mutex (shared across all openings of `id` on `host`) serializing
     /// [`DiskDir::replace`] so separate handles cannot collide on `{path}.new` (review 469 #2968,
     /// review 470 #2973). Wrapped in `Option` so [`DiskDir::drop`] can drop the handle's `Arc`
@@ -406,7 +392,6 @@ impl DiskDir {
         let metadata = handle.metadata()?;
         let id = (metadata.dev(), metadata.ino());
         let disk = bucket_cell::host_disk::HostDisk::of_on(host.bucket(), path)?;
-        let deferral = crate::deferral::of_on(host, path);
         let replacing = host.dirs.replace_lock(id);
         Ok(Self {
             host: Arc::clone(host),
@@ -414,7 +399,6 @@ impl DiskDir {
             handle,
             id,
             disk,
-            deferral,
             replacing: Some(replacing),
         })
     }
@@ -426,19 +410,6 @@ impl DiskDir {
         Self::new_on(crate::Host::process(), path)
     }
 
-    /// cladefs: a rename of a file in it, in flight until what is returned goes, if its
-    /// durability is deferred: begun once no settling is, and waited for by the next
-    /// ([`crate::defer_durability_on`]).
-    fn renaming(&self) -> Option<crate::deferral::Renaming<'_>> {
-        self.deferral.as_ref().map(|deferral| deferral.renaming())
-    }
-
-    /// cladefs: whether a sync of its, or of a file of its, is skipped now
-    /// ([`crate::defer_durability_on`]).
-    fn skips(deferral: &Option<Arc<crate::deferral::Deferral>>) -> bool {
-        deferral.as_ref().is_some_and(|deferral| deferral.skips())
-    }
-
     /// `file`, opened at `path`, bypassing the host's page cache, or refused, naming it, if its
     /// file system refuses that (`InvalidInput`, [`bucket_cell::direct::bypass`]).
     fn file(&self, path: &str, file: host_fs::File) -> io::Result<DiskFile> {
@@ -447,13 +418,7 @@ impl DiskDir {
         let meta = file.metadata()?;
         let inode = (meta.dev(), meta.ino());
         let tail = self.host.dirs.file_tail(inode);
-        Ok(DiskFile {
-            host: Arc::clone(&self.host),
-            inode,
-            file,
-            tail: Some(tail),
-            deferral: self.deferral.clone(),
-        })
+        Ok(DiskFile { host: Arc::clone(&self.host), inode, file, tail: Some(tail) })
     }
 }
 
@@ -520,13 +485,10 @@ impl Dir for DiskDir {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let _renaming = self.renaming();
-        fail::fail_point!("dir::renaming");
         host_fs::rename(self.path.join(from), self.path.join(to))
     }
 
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
-        let _renaming = self.renaming();
         host_fs::hard_link(self.path.join(from), self.path.join(to))
     }
 
@@ -573,7 +535,6 @@ impl Dir for DiskDir {
         let replaced = (|| -> io::Result<()> {
             file.write_at(bytes, 0)?;
             file.sync()?;
-            let _renaming = self.renaming();
             host_fs::rename(self.path.join(&new), self.path.join(path))
         })();
         if replaced.is_err() {
@@ -604,9 +565,6 @@ impl Dir for DiskDir {
     }
 
     fn sync_dir(&self, path: &str) -> io::Result<()> {
-        if Self::skips(&self.deferral) {
-            return Ok(());
-        }
         let dir = host_fs::File::open(self.path.join(path))?;
         #[cfg(target_os = "macos")]
         {
@@ -647,9 +605,6 @@ impl Dir for DiskDir {
     }
 
     fn barrier(&self) -> io::Result<()> {
-        if Self::skips(&self.deferral) {
-            return Ok(());
-        }
         #[cfg(target_os = "macos")]
         {
             host_fs::sync_with(&self.handle, &[libc::F_FULLFSYNC])
@@ -659,18 +614,6 @@ impl Dir for DiskDir {
             let _ = &self.handle;
             Ok(())
         }
-    }
-
-    fn defers(&self) -> bool {
-        Self::skips(&self.deferral)
-    }
-
-    fn made_deferred(&self) -> bool {
-        self.deferral.as_ref().is_some_and(|deferral| deferral.made())
-    }
-
-    fn settle(&self) -> io::Result<()> {
-        self.deferral.as_ref().map_or(Ok(()), |deferral| deferral.settle())
     }
 
     fn disk(&self) -> Option<&Arc<bucket_cell::host_disk::HostDisk>> {
@@ -884,18 +827,6 @@ macro_rules! delegate_dir_passthrough {
             self.shared.dir.barrier()
         }
 
-        fn defers(&self) -> bool {
-            self.shared.dir.defers()
-        }
-
-        fn made_deferred(&self) -> bool {
-            self.shared.dir.made_deferred()
-        }
-
-        fn settle(&self) -> io::Result<()> {
-            self.shared.dir.settle()
-        }
-
         fn claim(&self) -> io::Result<()> {
             self.shared.dir.claim()
         }
@@ -933,9 +864,6 @@ pub struct DiskFile {
     inode: DirId,
     file: host_fs::File,
     tail: Option<Arc<Mutex<bucket_cell::direct::Tail>>>,
-    /// cladefs: its directory's durability's deferral, if its maker defers it
-    /// ([`crate::defer_durability_on`]).
-    deferral: Option<Arc<crate::deferral::Deferral>>,
 }
 
 impl DiskFile {
@@ -995,9 +923,6 @@ impl File for DiskFile {
             // single-writer framed file.
             let mut tail = self.tail_lock();
             bucket_cell::direct::flush_pending_len(&self.file, &mut tail)?;
-        }
-        if DiskDir::skips(&self.deferral) {
-            return Ok(());
         }
         #[cfg(target_os = "macos")]
         {

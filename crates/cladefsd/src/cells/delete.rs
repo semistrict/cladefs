@@ -53,10 +53,9 @@ pub(super) async fn held_deleted(
         return;
     }
     // `mark_unmade_owned_head_on` failed (e.g. `EROFS`). If `UNMADE` is still on disk (the usual
-    // case since `open_with_head_on` persisted `owned-holder:<holder>` before `head::take` and the
-    // caller abandoned deferral), `remove_unmade_bucket_cell` still performs holder-bound bucket
-    // retirement before attempting local removal. If `UNMADE` was already settled before `EROFS`,
-    // retire our holder's bucket head directly while reachable.
+    // case, as its caller left it unmade), `remove_unmade_bucket_cell` still performs holder-bound
+    // bucket retirement before attempting local removal. If `UNMADE` is gone, retire our holder's
+    // bucket head directly while reachable.
     let check_host = daemon.host.clone();
     let check_path = path.to_owned();
     match blocking(move || unmade_on(&check_host, &check_path)).await {

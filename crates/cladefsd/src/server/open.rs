@@ -355,7 +355,7 @@ impl Connection {
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
-                        // directly in its directory under `defer_durability_on` (board 7420).
+                        // directly in its directory.
                         // `0/0` on the default tenant's socket: of the version's tenant.
                         let child_tenant = match req_cell.tenant {
                             0 => tenant,
@@ -500,11 +500,6 @@ impl Connection {
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
                 cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
-                // cladefs: a restore's fork, made and opened syncing nothing: durable by its first
-                // flush or its close, before any commit of its VM is (board 7420, the user's
-                // call). A host crash before leaves it unmade, as if the restore never was.
-                // cladefs: a crash of the daemon's too, its VM processes going with it.
-                let deferring = local_cell::defer_durability_on(daemon.host.local(), path);
                 cells::fork_version(
                     daemon,
                     forked,
@@ -525,11 +520,16 @@ impl Connection {
                         .holder()
                         .map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
                         .unwrap_or(bucket_cell::lifecycle::UnmadeHead::Untaken);
-                    // Abandon deferral BEFORE the cell closes so neither `LocalCell::close` nor
-                    // `Drop for Deferring` settles/unlinks `UNMADE` (carrying
-                    // `owned-holder:<holder>`); cleanup retires via holder-bound
-                    // `delete_unmade_child` without writing `store.deleted` (review 446 #2817).
-                    deferring.abandon();
+                    // Unmade again before the cell closes, so that its cleanup retires its head
+                    // holder-bound (`delete_unmade_child`; review 446 #2817).
+                    host_fs::blocking_async(|| {
+                        local_cell::left_unmade_with_ownership_on(
+                            daemon.host.local(),
+                            path,
+                            Some(expected_head),
+                        );
+                    })
+                    .await;
                     open_cell.give_up();
                     cladefs_core::open_cell::release(open_cell).await;
                     if let Err(errno) = cells::close_held(daemon, hold).await {
@@ -538,7 +538,6 @@ impl Connection {
                     cells::delete_held_bucket_cell(daemon, path, expected_head).await;
                     return Err(err);
                 }
-                deferring.opened();
                 open_cell
             }
             (None, codec::Opening::Create(capacity, kind)) => {

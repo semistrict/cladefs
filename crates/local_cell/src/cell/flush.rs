@@ -121,29 +121,9 @@ impl<D: Dir> LocalCell<D> {
                 // Retry any framing or durable-sync work deferred on the caller-thread path.
                 let _ = self.kick_framing(&mut state);
             }
-            // cladefs: its durability deferred, all of it made durable first, before anything of the
-            // flush: no commit is durable before its cell is (board 7420). Transient OS errors stay
-            // retryable without poisoning the cell (board 15015) and mark `durability` requeued so
-            // callers flush before ordering more epochs (review 250 #1344); other failures fail the
-            // cell.
-            if let Err(err) = self.dir.settle() {
-                let transient = is_transient_os_error(&err);
-                let error =
-                    Error::new(err).context("making the cell durable, its durability deferred");
-                if transient {
-                    self.durability.with(Mutex::lock).mark_requeued();
-                } else {
-                    self.lock().fail(&error);
-                }
-                return Err(error);
-            }
             let batch = self.durability.with(Mutex::lock).take();
             let (durable, leaving) = match batch {
-                None => {
-                    let mut durability = self.durability.with(Mutex::lock);
-                    durability.clear_requeued();
-                    (durability.local(), None)
-                }
+                None => (self.durability.with(Mutex::lock).local(), None),
                 Some(Due { last, mut commits }) => {
                     let flushing = Flushing::of(self.dir.footprint(), &commits);
                     let midway = Midway(Some(self));
@@ -632,32 +612,5 @@ impl<D: Dir> LocalCell<D> {
     /// Highest commit epoch already durable on local disk.
     pub(crate) fn local_durable(&self) -> u64 {
         self.durability.with(Mutex::lock).local()
-    }
-
-    /// Makes a cell directory whose durability was deferred (board 7420) durable on disk before
-    /// acknowledging any commit or sync at rest, matching [`LocalCell::flush`] without syncing
-    /// raw segment logs. Fast-paths to zero locks/I/O once settled or on non-deferred cells.
-    pub async fn settle_deferred(&self) -> Result<(), Error> {
-        if !self.dir.made_deferred() {
-            return Ok(());
-        }
-        {
-            let state = self.state()?;
-            if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
-                return Ok(());
-            }
-        }
-        let settled = host_fs::blocking_async(|| self.dir.settle()).await;
-        if let Err(err) = settled {
-            let transient = is_transient_os_error(&err);
-            let error = Error::new(err).context("making the cell durable, its durability deferred");
-            if transient {
-                self.durability.with(Mutex::lock).mark_requeued();
-            } else {
-                self.lock().fail(&error);
-            }
-            return Err(error);
-        }
-        Ok(())
     }
 }

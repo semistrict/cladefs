@@ -400,7 +400,6 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
 # — including any newly added file — is denied synchronous `host_fs` by default. Never add files
 # here (guarded by `scripts/test-weakening.py`); remove entries as each legacy file migrates.
 SYNC_HOST_FS_LEGACY_FILES = (
-    "/local_cell/src/deferral.rs",
     "/local_cell/src/dir.rs",
     "/local_cell/src/footprint.rs",
     "/local_cell/src/host.rs",

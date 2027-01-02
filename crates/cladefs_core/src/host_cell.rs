@@ -31,7 +31,7 @@ use bucket_cell::layout::{CellId, Child};
 use bucket_cell::lifecycle::OnHost;
 use bucket_cell::object_bucket::ObjectBucket;
 use local_cell::upload::{self, Failure, Uploader};
-use local_cell::{Description, HostDir, LocalCell, Making, Options, Recovering};
+use local_cell::{Description, HostDir, LocalCell, Options, Recovering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -793,10 +793,6 @@ pub async fn create_unmade_with_kind_on(
             Ok(())
         })
         .await?;
-        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
-        host_fs::aio::sync_dir(parent.unwrap_or(Path::new(".")))
-            .await
-            .map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
         let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
             Ok(LocalCell::recover_unmade(host_dir_on(host, path)?)?)
         })
@@ -1046,8 +1042,8 @@ async fn open_with_initial_head_on(
     .await;
     match recovered {
         Ok(recovering) => {
-            // If opening a freshly forked `OwnedUntaken` child directory for the first time (e.g.
-            // under `defer_durability_on` in `OPEN_FORK`), bind the intended non-zero taking
+            // If opening a freshly forked `OwnedUntaken` child directory for the first time, bind
+            // the intended non-zero taking
             // `holder` in `UNMADE` before `head::take` so a crash or error after the epoch-1 take
             // can still retire our own take without matching any other host's writer (review 444
             // #2812).
@@ -1371,7 +1367,7 @@ pub async fn fork_on(
     uploader: &Uploader<HostDir>,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     fork_with_on(
         host,
@@ -1434,7 +1430,7 @@ pub(crate) async fn fork_with_on<F>(
     source: ForkSource<'_>,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
     record: impl FnOnce(Child, bucket_cell::keys::Inheriting) -> F,
 ) -> Result<(), Error>
 where
@@ -1565,7 +1561,7 @@ pub async fn fork_ephemeral_on(
     uploader: &Uploader<HostDir>,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
     if !uploader.is_at_version() {
@@ -1588,7 +1584,7 @@ pub(crate) async fn fork_ephemeral_from(
     uploader: &upload::VersionSource,
     path: &Path,
     child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     let host = crate::ephemeral_host::host_on(host_ctx)?;
     let on = OnHost { incarnation: host.incarnation(), copy: copies::at(path) };
@@ -1609,11 +1605,7 @@ pub(crate) async fn fork_ephemeral_from(
                     kind,
                     &checkpoint,
                     ring.try_encrypting()?,
-                    |making| {
-                        prepare(making)?;
-                        durable_in_parent(making, path);
-                        Ok(())
-                    },
+                    prepare,
                 )
                 .with_context(|| format!("forking to ephemeral cell {cell}: its cell directory"))?;
                 local_cell::made_host_on(host_ctx.local(), path)?;
@@ -1723,10 +1715,7 @@ pub async fn create_ephemeral_unmade_on(
             kind,
             &checkpoint,
             ring.try_encrypting()?,
-            |making| {
-                durable_in_parent(making, path);
-                Ok(())
-            },
+            |_| Ok(()),
         )
         .with_context(|| {
             format!("creating standalone ephemeral cell {cell}: its cell directory")
@@ -1863,33 +1852,25 @@ fn make_child_on(
     ChildBase { capacity, url, kind }: ChildBase,
     path: &Path,
     cell: CellId,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()>,
+    prepare: impl FnOnce(&HostDir) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-    // cladefs: in a span of its own, its files and directories synced on the host's disk, which a
-    // fork's caller waits for: a disk that stalls a sync shows as what the fork waited for (board
-    // 16616).
+    // cladefs: in a span of its own, which a fork's caller waits for: a disk that stalls shows as
+    // what the fork waited for (board 16616).
     let span = bucket_cell::trace::Span::start("store.make_child");
     span.set_cell(cell);
     span.run(|| {
-        local_cell::create_host_owned_with_on(host.local(), path, description, &url, kind, |m| {
-            prepare(m)?;
-            durable_in_parent(m, path);
-            Ok(())
-        })?;
+        local_cell::create_host_owned_with_on(
+            host.local(),
+            path,
+            description,
+            &url,
+            kind,
+            prepare,
+        )?;
         local_cell::made_host_on(host.local(), path)?;
         Ok(())
     })
-}
-
-/// cladefs: has `making`, of the cell directory at `path`, make the directory's entry in its parent
-/// durable with the rest of it (board 7420): a fork's, which its maker made.
-fn durable_in_parent(making: &mut Making<'_, HostDir>, path: &Path) {
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.unwrap_or(Path::new(".")).to_owned();
-    // sync host_fs: `Making::also` takes a synchronous callback for parent-dir fsync during sync
-    // cell creation.
-    making.also("the cell directory's parent", move || host_fs::File::open(&parent)?.sync_all());
 }
 
 /// Maps `local_cell::TombstonedDir` I/O contention errors (`WouldBlock` / `EBUSY`) to
