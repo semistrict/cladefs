@@ -535,7 +535,7 @@ pub(super) async fn delete_alone(
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
     // #1953/#1957).
-    let (child, taking, held) = loop {
+    let (taking, held) = loop {
         let child = match peek_ephemeral_child(&path).await {
             Ok(child) => child,
             Err(errno) => return failed(errno.into()),
@@ -553,17 +553,11 @@ pub(super) async fn delete_alone(
             Err(err) => return failed(err),
         };
         match peek_ephemeral_child(&path).await {
-            Ok(again) if again == child => break (child, taking, held),
+            Ok(again) if again == child => break (taking, held),
             Ok(_) => {}
             Err(errno) => return failed(errno.into()),
         }
     };
-    // One that a build before left half promoted is not refused, whatever its marker says (board
-    // 19835; `local_cell::PROMOTING_MARKER`): while its head says it is ephemeral,
-    // `OpenCell::delete_on` ends the head; once it is persistent, the bucket holds every commit of
-    // the cell, and a drop removes the copy alone ([`persistent_beside`]); and with no `store`, it
-    // is what a removal cut short left. But a deletion is, of one whose head is persistent and whose
-    // `store` isn't: dropped here first, it is deleted wherever it is taken.
     let ephemeral_on_disk = match is_ephemeral_dir(&path).await {
         Ok(ephemeral) => ephemeral,
         Err(errno) => return failed(errno.into()),
@@ -572,33 +566,22 @@ pub(super) async fn delete_alone(
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held);
     // Offered to another host, whose move may land yet, or never: this may be all there is of its
-    // last commits. What ends its branch too ends the offer with it.
+    // last commits. What ends its branch too ends the offer with it. Or brought by a hand-over that
+    // isn't done.
     if !delete_bucket
         && !is_ephemeral
-        && let Err(errno) = crate::copies::refuse_offered(daemon, &path)
+        && let Err(errno) = crate::copies::refuse_handed_over(daemon, &path)
     {
         return failed(errno.into());
     }
     // Ephemeral cells have no durable copy outside this host, so `DropCell` destroys them and must
     // end `<child>head` in the bucket just like `DeleteCell` (storage v11).
     let bucket = match delete_bucket || is_ephemeral {
-        true => {
-            let bucket = match cladefs_core::caller::until_gone(bucket_of(daemon, &path)).await {
-                Some(Ok(bucket)) => bucket,
-                Some(Err(errno)) => return failed(errno.into()),
-                None => return failed(Errno::ECONNABORTED.into()),
-            };
-            let left = match child {
-                Some(cell) if !delete_bucket => {
-                    match persistent_beside(daemon, &path, &bucket, cell).await {
-                        Ok(left) => left,
-                        Err(errno) => return failed(errno.into()),
-                    }
-                }
-                _ => false,
-            };
-            (!left).then_some(bucket)
-        }
+        true => match cladefs_core::caller::until_gone(bucket_of(daemon, &path)).await {
+            Some(Ok(bucket)) => Some(bucket),
+            Some(Err(errno)) => return failed(errno.into()),
+            None => return failed(Errno::ECONNABORTED.into()),
+        },
         false => None,
     };
     let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
@@ -629,56 +612,6 @@ pub(super) async fn delete_alone(
     }
     let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
     DeleteResult { outcome, local_removed }
-}
-
-/// Whether the cell `cell`, whose directory at `path` still says it is ephemeral, is persistent: a
-/// promotion of a build before, which marked the directory once all of it was uploaded and nothing
-/// might commit to it any more, was cut short after the cell's state in its bucket, `bucket`, held
-/// it all. The directory is a left copy then, wherever the cell went on to; as is one whose drop, having
-/// found that, was itself cut short, whose bucket its tombstone names.
-async fn persistent_beside(
-    daemon: &Daemon,
-    path: &Path,
-    bucket: &bucket_cell::object_bucket::ObjectBucket,
-    cell: CellId,
-) -> Result<bool, Errno> {
-    let deleting = path.to_owned();
-    let deleted = blocking(move || {
-        local_cell::host_deleted_ephemeral_cell(&deleting).map_err(|err| {
-            log::warn!("cladefsd: reading {}'s tombstone: {err:#}", deleting.display());
-            Errno::EIO
-        })
-    })
-    .await?;
-    let named = match deleted {
-        Some((_, Some(url))) => {
-            let loading = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &url);
-            Some(
-                cladefs_core::caller::until_gone(loading)
-                    .await
-                    .ok_or(Errno::ECONNABORTED)?
-                    .map_err(|err| {
-                        log::warn!(
-                            "cladefsd: opening bucket {url}, of the cell at {}: {err:#}",
-                            path.display()
-                        );
-                        Errno::EIO
-                    })?,
-            )
-        }
-        Some((_, None)) => None,
-        None if exists(&path.join(local_cell::PROMOTING_MARKER)).await? => None,
-        None => return Ok(false),
-    };
-    let bucket = named.as_deref().unwrap_or(bucket);
-    let head = cladefs_core::caller::until_gone(bucket_cell::head::get(bucket, cell))
-        .await
-        .ok_or(Errno::ECONNABORTED)?
-        .map_err(|err| {
-            log::warn!("cladefsd: the head of {cell}, whose copy is dropped: {err:#}");
-            cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
-        })?;
-    Ok(head.is_some_and(|head| !head.deleted() && head.ephemeral_owner.is_none()))
 }
 
 /// Removes the cell directory at `path` if a crash cut its making short with its description torn,

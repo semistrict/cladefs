@@ -4,6 +4,7 @@
 
 //! Opening, recovering and inspecting cell directories.
 
+use super::index::CellIndex;
 use super::*;
 
 impl<D: Dir> Recovering<D> {
@@ -159,6 +160,11 @@ impl<D: Dir> Recovering<D> {
         self.wal.start_file.write(dir, None)?;
         dir.barrier()?;
         self.wal.start = None;
+        if std::mem::take(&mut self.brought)
+            && let Some((host, path)) = on_host(dir)
+        {
+            host.brought.remove(path);
+        }
         Ok(())
     }
 
@@ -183,7 +189,7 @@ impl<D: Dir> Recovering<D> {
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, brought, bucket_ratchet } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
@@ -236,7 +242,6 @@ impl<D: Dir> Recovering<D> {
             leaving.push(segment_path(segment));
             leaving.extend(footer.own().map(|(extent, _)| extent_path(extent)));
         }
-        remove_leaving(&*dir, leaving);
 
         // The cell: the bucket's state, the log's footers applied over it. cladefs: the bucket's
         // map of its extents its layer, shared, not copied, the log's its own over it (TASK-453).
@@ -311,8 +316,16 @@ impl<D: Dir> Recovering<D> {
         if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
         }
-        let local_punch =
-            LocalPunchState::recover(&*dir, &wal, found.as_ref(), cell, &extents, &mut segments)?;
+        let punched = recovered.punched;
+        let local_punch = LocalPunchState::recover(
+            &*dir,
+            punched.clone(),
+            &wal,
+            found.as_ref(),
+            cell,
+            &extents,
+            &mut segments,
+        )?;
         // cladefs: the sealed extents in each, read in the bucket once it is acknowledged there
         // (TASK-165.8).
         for (extent, entry) in extents.own() {
@@ -338,6 +351,13 @@ impl<D: Dir> Recovering<D> {
         // cladefs: the versions its log's segments cut, which its cell's head names once their
         // segments are acknowledged (TASK-476).
         let cuts = version_cuts(&wal);
+        // Nothing fails from here on: an opening that did left the directory as its index has it, to
+        // be opened again.
+        remove_leaving(&*dir, leaving);
+        let queue = Queue::new(wal.start(), queued);
+        if brought && let Some((host, path)) = on_host(&*dir) {
+            host.brought.set(path, Arc::new(CellIndex::of(&queue, recovered.next, punched)));
+        }
         let assembled = Assembled {
             options,
             extents,
@@ -350,7 +370,7 @@ impl<D: Dir> Recovering<D> {
             spent,
             segments,
             own_sizes,
-            queue: Queue::new(wal.start(), queued),
+            queue,
             version: found.is_none(),
             cuts,
             start_file,
@@ -369,6 +389,12 @@ impl<D: Dir> Recovering<D> {
             assembled,
         ))
     }
+}
+
+/// The host of the cell directory `dir`, and the key by which it keeps what it does of it: none of one
+/// in memory.
+fn on_host<D: Dir>(dir: &D) -> Option<(&Arc<crate::Host>, &std::path::Path)> {
+    Some((dir.host()?, dir.footprint()?.path()?))
 }
 
 fn version_cuts<T>(wal: &Wal<T>) -> BTreeMap<u64, NewVersion> {
@@ -772,7 +798,12 @@ impl<D: Dir> LocalCell<D> {
         // cladefs: an ephemeral cell's checkpoint cut short finished first (TASK-698.2, board 6905).
         let ephemeral =
             if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
-        let wal = crate::wal::recover(&*dir, file.cell, ephemeral)?;
-        Ok(Recovering { dir, taken, claim, file, wal, bucket_ratchet: None })
+        let index = on_host(&*dir).and_then(|(host, path)| host.brought.get(path));
+        let brought = index.is_some();
+        let wal = match index {
+            Some(index) => crate::wal::Recovered::brought(&*dir, file.cell, &index)?,
+            None => crate::wal::recover(&*dir, file.cell, ephemeral)?,
+        };
+        Ok(Recovering { dir, taken, claim, file, wal, brought, bucket_ratchet: None })
     }
 }

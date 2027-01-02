@@ -89,7 +89,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   extent_requests/backend.rs extent_requests/buffers.rs extent_requests/guest.rs
   extent_requests/interpret.rs extent_requests/mod.rs extent_requests/protocol.rs faults.rs
   halt.rs heap.rs hearing.rs host.rs host_cell.rs hydrate.rs lib.rs memory.rs open_cell.rs
-  open_cell/commits.rs open_cell/forks.rs open_cell/live.rs open_cell/versions.rs
+  open_cell/commits.rs open_cell/forks.rs open_cell/live.rs open_cell/offering.rs open_cell/versions.rs
   open_cell/window.rs
   open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
   shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
@@ -202,6 +202,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/host_lease.rs online_sw
   host_lease.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/tests.rs a_plan_decodes_to_what_it_says_or_is_refused
   migration/handover/tests.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/migration/handover/index.rs indexes_come_as_they_were_sent
+  migration/handover/index.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
   memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
@@ -347,8 +349,8 @@ hostile //crates/libmachine_firecracker:libmachine_firecracker_test libmachine_f
 crate local_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it
   by_dir.rs lost.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_guest_needs_no_lost_backup_peer
-  whole.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_move_waits_for_no_upload
+  cell/index.rs upload/offering.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   cached.rs cell.rs cell/commit.rs cell/ephemeral.rs cell/flush.rs cell/framer.rs
   cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs

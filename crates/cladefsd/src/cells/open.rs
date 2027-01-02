@@ -162,7 +162,7 @@ async fn opened_at(
     bucket_cell::buggify::maybe_yield("cells::open_cell_at").await;
     if there {
         // For a guest, whose writes a hand-over still under way must not leave behind.
-        crate::copies::reclaim(daemon, path).await?;
+        crate::copies::reclaim(daemon, path, hold).await?;
     }
     let new = new.filter(|_| !there);
     let bring = move |opening: Opening, path: PathBuf| async move {

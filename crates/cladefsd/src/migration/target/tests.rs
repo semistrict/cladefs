@@ -10,11 +10,9 @@ fn validate_file_request_rejects_reserved_names_escapes_and_oversized_files() {
     for bad in [
         MigrateFileRequest { path: "store.deleted".into(), ..Default::default() },
         MigrateFileRequest { path: "unmade".into(), ..Default::default() },
-        MigrateFileRequest { path: "offered".into(), ..Default::default() },
-        MigrateFileRequest { path: "staged".into(), ..Default::default() },
         MigrateFileRequest { path: "../escape".into(), ..Default::default() },
         MigrateFileRequest { path: "/abs".into(), ..Default::default() },
-        MigrateFileRequest { path: "logs/".into(), len: 1, ..Default::default() },
+        MigrateFileRequest { path: "segments/".into(), ..Default::default() },
         MigrateFileRequest {
             path: "store".into(),
             len: MAX_METADATA_FILE_BYTES + 1,
@@ -37,26 +35,12 @@ fn validate_file_request_rejects_reserved_names_escapes_and_oversized_files() {
         assert!(validate_file_request(staged, &bad).is_err(), "accepted {bad:?}");
     }
 
-    assert_eq!(
-        validate_file_request(
-            staged,
-            &MigrateFileRequest { path: "segments/".into(), ..Default::default() },
-        )
-        .unwrap(),
-        Some("segments")
-    );
-    assert_eq!(
-        validate_file_request(
-            staged,
-            &MigrateFileRequest {
-                path: "segments/0001".into(),
-                offset: 0,
-                bytes: vec![1, 2, 3, 4],
-                len: 4,
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-        None
-    );
+    let good = MigrateFileRequest {
+        path: "segments/0001".into(),
+        offset: 0,
+        bytes: vec![1, 2, 3, 4],
+        len: 4,
+        ..Default::default()
+    };
+    assert!(validate_file_request(staged, &good).is_ok());
 }

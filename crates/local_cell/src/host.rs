@@ -265,8 +265,8 @@ pub struct Host {
     pub(crate) unuploaded: crate::unuploaded::Unuploaded,
     /// cladefs: its cells that closed without commits they answered for.
     pub(crate) lost: crate::lost::Lost,
-    /// cladefs: its closed cells whose logs are whole.
-    pub(crate) whole: crate::whole::WholeLogs,
+    /// cladefs: what hand-overs brought of cells, which no opening here had yet ([`Host::bring`]).
+    pub(crate) brought: crate::by_dir::ByDir<Arc<crate::CellIndex>>,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
@@ -353,7 +353,7 @@ impl Host {
             makings: crate::takings::Makings::default(),
             unuploaded: crate::unuploaded::Unuploaded::default(),
             lost: crate::lost::Lost::default(),
-            whole: crate::whole::WholeLogs::default(),
+            brought: crate::by_dir::ByDir::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
             lease_open: Mutex::new(LeaseOpen::default()),
@@ -563,34 +563,21 @@ impl Host {
         self.lost.all().into_iter().map(|(_, lost)| lost).collect()
     }
 
-    /// cladefs: the last commit of the closed cell in the directory at `cell_dir`, which is `copy`,
-    /// if this host knows, by `head`, the cell's, that the directory and the bucket hold every
-    /// commit of it answered for: none if a backup peer may be alone in having some.
-    pub fn whole_through(
-        &self,
+    /// cladefs: a hand-over brought the files of `cell` into the directory at `cell_dir`, all that the
+    /// cell has there ([`crate::handed_over`]), and `index` of what of it its bucket lacks, unless it is
+    /// an ephemeral cell: openings of the directory go by that, until the cell is open, or the
+    /// directory goes. It counts for nothing until the cell's head names the directory.
+    pub fn bring(
+        self: &Arc<Self>,
         cell_dir: &Path,
-        copy: u64,
-        head: &bucket_cell::layout::Head,
-    ) -> Option<u64> {
-        self.whole_of(&crate::deferral::key(cell_dir), Some(copy), head)
-    }
-
-    /// cladefs: [`Host::whole_through`], of the directory whose key is `dir`.
-    pub(crate) fn whole_of(
-        &self,
-        dir: &Path,
-        copy: Option<u64>,
-        head: &bucket_cell::layout::Head,
-    ) -> Option<u64> {
-        // One of a cell that closed without commits is not, whatever a hand-over said of it before.
-        let whole = || self.whole.through(dir, copy, head);
-        self.lost.get(dir).is_none().then(whole).flatten()
-    }
-
-    /// cladefs: a hand-over brings the directory at `cell_dir`, whole up to the commit `through` as
-    /// its source says ([`Host::whole_through`] there), at the epoch `epoch` of the cell's head.
-    pub fn brought_whole(&self, cell_dir: &Path, through: u64, epoch: u64) {
-        self.whole.brought(&crate::deferral::key(cell_dir), through, epoch);
+        cell: CellId,
+        index: Option<crate::CellIndex>,
+    ) -> Result<(), Error> {
+        crate::layout::create_cell_dirs(&HostDir::new_on(self, cell_dir)?, cell.id)?;
+        if let Some(index) = index {
+            self.brought.set(&crate::deferral::key(cell_dir), Arc::new(index));
+        }
+        Ok(())
     }
 
     /// How long this host's cells' commits waited to be made durable.
@@ -1516,7 +1503,7 @@ pub const DELETED: &str = "store.deleted";
 
 /// Forgets what `host` keeps by the path of the cell directory at `cell_dir`, which is gone: what a
 /// failed making left there, and what its cell's log was: not uploaded, short of commits as it
-/// closed, or whole, which went with it. What is made there next is what it is.
+/// closed, or handed over, which went with it. What is made there next is what it is.
 fn dir_gone(host: &Host, cell_dir: &Path) {
     key_gone(host, &crate::deferral::key(cell_dir));
 }
@@ -1526,7 +1513,7 @@ fn key_gone(host: &Host, key: &Path) {
     host.left_unmade.lock().unwrap().remove(key);
     host.unuploaded.remove(key);
     host.lost.remove(key);
-    host.whole.remove(key);
+    host.brought.remove(key);
 }
 
 /// Removes the cell directory at `cell_dir` by `removal`, and forgets what `host` keeps of it: that
@@ -1555,7 +1542,7 @@ fn removing_dir_on(
 }
 
 /// Retires `host`'s path-keyed bookkeeping (`deferral`, `left_unmade`, `unuploaded`, `lost`,
-/// `whole`) for a cell directory moved out of the cell namespace before local-only removal
+/// `brought`) for a cell directory moved out of the cell namespace before local-only removal
 /// (review #2133 #8580).
 pub fn forget_removed_dir_on(host: &Host, path: &Path) {
     let key = crate::deferral::key(path);

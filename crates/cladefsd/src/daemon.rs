@@ -1165,6 +1165,14 @@ impl Daemon {
         crate::cells::pin_version(self, (cell, version)).await.map_err(|err| err.errno)
     }
 
+    /// The directories on its disks that hand-overs brought, which aren't known to be their cells yet:
+    /// each with its cell, and, once it is whole, the writes of the cell's head that its offer was made
+    /// after.
+    #[cfg(madsim)]
+    pub fn staged(&self) -> Vec<(cladefs_core::CellId, PathBuf, Option<u64>)> {
+        self.disk_pool().map_or_else(Vec::new, |pool| pool.staged())
+    }
+
     /// Injects `bucket` as this daemon's bucket before any cell opens (tests and `madsim`).
     #[cfg(any(test, madsim))]
     pub fn use_bucket(self: &Arc<Self>, bucket: Arc<ObjectBucket>) {

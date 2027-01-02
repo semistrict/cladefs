@@ -64,14 +64,18 @@ service Peer {
 // The version of each format family the sender writes, which the receiver checks that it reads
 // (`formats::Format::check`; doc-28, board 10054). Zero means absent and is refused.
 message Formats {
-  // Cell directory format (`local_cell::FORMAT`: store, WAL, segment logs, local checkpoints).
+  // Cell directory format. Never set since 2027-01, so that a build of before, which would look for
+  // the cell's commits in its files alone, refuses the cell (`hand_over`).
   uint32 cell_directory = 1;
-  // cladefs's records in a cell directory (`cladefs::cell_dir::FORMAT`).
+  // cladefs's records in a cell directory. Never set since 2027-01, as `cell_directory`.
   uint32 cell_records = 2;
   // Extent frame format (`extent_frame::FORMAT`).
   uint32 extent_frame = 4;
   // Bucket layout format (`bucket_cell::layout::FORMAT`).
   uint32 bucket_layout = 5;
+  // What a hand-over sends of a cell: its index, and the files of its directory
+  // (`cladefsd`'s `peers::HAND_OVER`). Absent from a build of before 2027-01.
+  uint32 hand_over = 6;
 }
 
 // A range of a file.
@@ -163,6 +167,27 @@ message CellTailChunk {
   MigrateFileRequest piece = 2;
   bytes digest = 3;
   uint32 reused = 4; // length of a matching chunk, no payload
+  // The next piece of an encoded CellIndex, all of them before the first file: of a persistent cell
+  // offered, never of a live copy nor of an ephemeral cell.
+  bytes index = 5;
+}
+
+// What a persistent cell offered to another host has on its host's disk, which the bucket lacks, in
+// the files sent with it: a cell's state is in its daemon's memory alone, so nothing else says it
+// (`local_cell::CellIndex`).
+message CellIndex {
+  // The cell's commit that the segments go on from: absent if the bucket has acknowledged none.
+  optional uint64 start = 1;
+  // A number past every segment's, for the next.
+  uint64 next = 2;
+  // The segments' numbers, ascending.
+  repeated uint64 segments = 3;
+  // The sequence numbers of the extents of theirs stored in files of their own, ascending.
+  repeated uint64 extents = 4;
+  // If some of the segments' data was punched out, as nothing refers to it any more: the last commit
+  // that freed some, and the sequence numbers of the extents freed, ascending.
+  optional uint64 punched_through = 5;
+  repeated uint64 punched = 6;
 }
 
 // One own-extent `(sequence, framed_bytes)` carried alongside a Peer WAL commit record.

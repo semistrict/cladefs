@@ -1,11 +1,12 @@
 # Frozen Formats and Storage-Version Ratchets
 
-The user's rule (2026-11-23, updated 2026-12-24; doc-28): every persistent on-disk and bucket format family (bucket layout, bucket events, bucket metadata, WAL loss declarations, cell directories, cell records, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot extent state, and machine snapshot metadata) is pinned by its golden corpus under `formats/<family>/`, while upgrade gating uses a single monotonic ratchet number stored in each bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every version the bucket may hold objects of).
+The user's rule (2026-11-23, updated 2026-12-24; doc-28): every persistent on-disk and bucket format family (bucket layout, bucket events, bucket metadata, WAL loss declarations, cell directories, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot extent state, and machine snapshot metadata) is pinned by its golden corpus under `formats/<family>/`, while upgrade gating uses a single monotonic ratchet number stored in each bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every version the bucket may hold objects of).
 
 ## Baseline (2026-12-24)
 
 cladefs was not in production yet, so every version before 2026-12-22's was dropped, once (hotbed question 742), and then storage version 13 for 14 (hotbed question 744): each family's `oldest` is its version of that day, and `OLDEST_STORAGE` is 14.
 A bucket at 13 is converted, with its hosts stopped, by `cladefsctl sweep-storage` (`bucket_cell::upgrade`), the only code that reads it, which goes with the next storage version.
+On 2027-01-02 the user agreed to drop cell records, as no later daemon reads what one before it kept of its cells (question uq_8nK14NVdFFX2900S).
 Everything below holds from there on; that a format is young, or that "nothing uses it yet", is no reason to drop another version.
 
 ## Versioning and upgrade rules
@@ -33,7 +34,7 @@ Everything below holds from there on; that a format is young, or that "nothing u
 - **The corpus is append-only.**
   An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1` on the family's corpus test writes the missing ones) and never edits, deletes or moves an old case, nor raises `oldest`.
   `scripts/format-freeze.py` refuses corpus edits, deletions, and raised `oldest` bounds in the commit-msg hook and in CI.
-  The only way past it is a `Breaks-format:` line naming the hotbed question in which the user agreed to that break.
+  The only way past it is a `Breaks-format:` line naming the question in which the user agreed to that break: `question uq_...`, a D7 question's ID, or `hotbed question N`, one from before.
 - **Protocols between builds only grow.**
   The control, peer and machined APIs are held to the last build's by `buf breaking` (CI's `formats` job, `go/compat.sh`): a field is added, never changed or reused.
   Peers tell each other the range of versions they read and the one they write.

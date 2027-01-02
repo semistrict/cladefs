@@ -8451,18 +8451,15 @@ func (x *StartCellHandoverRequest) GetPlan() *CellHandover {
 	return nil
 }
 
-// A cell as its source closed it, for one move of it. Any write of the cell's head since
-// ends it: its move, an abort, or the cell's next opening at the source.
+// A cell as its source offers it, for one move of it. Any write of the cell's head since
+// ends it: its move, an abort, or its VM's coming back to the source.
 type CellOffer struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Copy  uint64                 `protobuf:"varint,1,opt,name=copy,proto3" json:"copy,omitempty"`   // the source's directory of the cell
 	Swaps uint64                 `protobuf:"varint,2,opt,name=swaps,proto3" json:"swaps,omitempty"` // the writes of the cell's head so far
-	// The last commit of the cell's log, if the source knows that the directory and the bucket hold
-	// every commit answered for: absent, the cell's backup peer may be alone in having some, and the
-	// target opens the cell only with that peer.
+	// Never set since 2027-01: the source sends the cell's index with its files.
 	WholeThrough *uint64 `protobuf:"varint,3,opt,name=whole_through,json=wholeThrough,proto3,oneof" json:"whole_through,omitempty"`
-	// The epoch of the cell's last writer: with a backup peer of a later one, whole_through no longer
-	// holds. 0 from a build before it.
+	// Never set since 2027-01, as whole_through.
 	Epoch         uint64 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

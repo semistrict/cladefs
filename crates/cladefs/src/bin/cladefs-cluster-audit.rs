@@ -29,7 +29,6 @@
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod imp {
     use anyhow::{Context, Result, anyhow, bail};
-    use cladefs_core::cell_dir;
     use falsim_harness::cluster_audit::{one_line, parse_http_endpoint};
     use serde_json::Value;
     use std::fs;
@@ -252,9 +251,6 @@ mod imp {
         cells_scanned: usize,
         ephemeral_files: usize,
         unmade: usize,
-        promoting: usize,
-        offered: usize,
-        staged: usize,
         store_deleted: usize,
     }
 
@@ -262,32 +258,14 @@ mod imp {
         let has_store = dir.join(local_cell::DESCRIPTION).is_file();
         let has_store_deleted = dir.join("store.deleted").is_file();
         let has_unmade = dir.join("unmade").exists();
-        let has_promoting = dir.join(local_cell::PROMOTING_MARKER).exists();
-        let has_offered = dir.join(cell_dir::OFFERED).exists();
-        let has_staged = dir.join(cell_dir::STAGED).exists();
 
-        if !(has_store
-            || has_store_deleted
-            || has_unmade
-            || has_promoting
-            || has_offered
-            || has_staged)
-        {
+        if !(has_store || has_store_deleted || has_unmade) {
             return;
         }
 
         stats.cells_scanned += 1;
         if has_unmade {
             stats.unmade += 1;
-        }
-        if has_promoting {
-            stats.promoting += 1;
-        }
-        if has_offered {
-            stats.offered += 1;
-        }
-        if has_staged {
-            stats.staged += 1;
         }
         if has_store_deleted {
             stats.store_deleted += 1;
@@ -595,16 +573,13 @@ mod imp {
 
         println!(
             "HOST_AUDIT_OK pid={} fds={} drained_ms={} cells={} eph_files={} \
-             transient=(unmade={},promoting={},offered={},staged={},deleted={})",
+             transient=(unmade={},deleted={})",
             pid.map_or_else(|| "none".to_owned(), |p| p.to_string()),
             observed_fds.map_or_else(|| "none".to_owned(), |n| n.to_string()),
             drained_ms.map_or_else(|| "skip".to_owned(), |ms| ms.to_string()),
             stats.cells_scanned,
             stats.ephemeral_files,
             stats.unmade,
-            stats.promoting,
-            stats.offered,
-            stats.staged,
             stats.store_deleted,
         );
         Ok(())

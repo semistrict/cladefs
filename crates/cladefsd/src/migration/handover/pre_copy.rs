@@ -2,10 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Live rounds produce disposable files only, in a directory of their own marked `staged`, with no
-//! offer to move it by, held by its [`Scratch`] until it is done with: a sweep removes it from then
-//! on, and the next boot's what a daemon that died left. The source may upload,
-//! rewrite or unlink a file during a round. Only the closed source manifest
+//! Live rounds produce disposable files only, in a directory of their own, `staged` by no offer yet to
+//! move it by, held by its [`Scratch`] until it is done with: a sweep removes it from then on. The
+//! source may upload, rewrite or unlink a file during a round. Only what the source offers, whole,
 //! authorizes a hand-over, including every byte reused from a live round.
 
 use super::*;
@@ -32,35 +31,28 @@ struct Grant {
     at: Instant,
 }
 
-/// What the target has of a cell before its source closed it.
+/// What the target has of a cell before its source offered it.
 pub(super) struct Scratch {
     key: Key,
     pub(super) path: PathBuf,
     pub(super) disk: Arc<ManagedDisk>,
     /// Keeps the sweep off it.
     pub(super) hold: AloneHold,
-    /// The fingerprints of its pieces ([`index`]).
+    /// The fingerprints of its pieces ([`fingerprints`]).
     pub(super) have: Vec<u8>,
     at: Instant,
 }
 
 impl Scratch {
-    /// A new directory for the cell of `p`, empty but for its marker.
+    /// A new directory for the cell of `p`, empty.
     pub(super) async fn new(d: &Arc<Daemon>, p: &Plan) -> Result<Self, Status> {
         let pool = pool(d)?;
         let disk = pool.pick_disk().map_err(errno)?;
         let path = DiskPool::dir_of(&disk, p.cell, p.draw_copy()).await.map_err(errno)?;
         // Before the pool knows it: a sweep that found it first would take it for one that is gone.
         let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        pool.set(p.cell, &path, CopyState::Staged);
-        let made = async {
-            aio::create_dir(&path).await.map_err(failed)?;
-            aio::sync_dir(path.parent().ok_or_else(invalid)?).await.map_err(failed)?;
-            let target = p.target_incarnation();
-            let said = HandOver { plan: p.id, swaps: None, target, digest: [0; 32] };
-            mark(d, &path, STAGED, said).await
-        };
-        match made.await {
+        pool.set(p.cell, &path, CopyState::Staged(None));
+        match aio::create_dir(&path).await.map_err(failed) {
             Ok(()) => {
                 let (key, have, at) = (p.live, Vec::new(), Instant::now());
                 Ok(Self { key, path, disk, hold, have, at })
@@ -97,8 +89,7 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     if !p.at_source(&h) {
         return Err(stale());
     }
-    let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
-    refuse_half_promoted(&path).await?;
+    cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
     if cladefs_core::caller::is_gone() {
         return Err(errno(Errno::ECONNABORTED));
     }
@@ -257,9 +248,9 @@ pub(crate) async fn pre_copy(
                 let have = std::mem::take(&mut scratch.have);
                 let round = async {
                     let into = (scratch.path.as_path(), have);
-                    let pulled = pull(d, &p, &req.peer, None, into).await?;
+                    let (pulled, _) = pull(d, &p, &req.peer, None, into).await?;
                     // The next round's, computed while the VM still runs, never on the cutover path.
-                    Ok((pulled, index(d, &scratch.path).await?))
+                    Ok((pulled, fingerprints(d, &scratch.path).await?))
                 };
                 let pulled = tokio::select! {
                     biased;
@@ -342,9 +333,9 @@ impl Have {
 }
 
 /// The fingerprints of the pieces at `root`, within the budget all live copies share.
-async fn index(d: &Daemon, root: &Path) -> Result<Vec<u8>, Status> {
+async fn fingerprints(d: &Daemon, root: &Path) -> Result<Vec<u8>, Status> {
     let mut keys = Vec::new();
-    for (path, len) in files(root).await.map_err(failed)? {
+    for (path, len) in files(root, false).await.map_err(failed)? {
         let full = root.join(&path);
         let file = aio::File::open(&full).await.map_err(failed)?;
         bucket_cell::direct::aio::bypass(&file, &full).await.map_err(failed)?;
@@ -374,30 +365,23 @@ pub(super) fn piece_len(msg: &MigrateFileRequest, reused: u32) -> Result<u64, St
     if !msg.bytes.is_empty()
         || !msg.offset.is_multiple_of(PIECE as u64)
         || msg.len.checked_sub(msg.offset).map(|left| left.min(PIECE as u64)) != Some(n)
-        || target::validate_file_request(Path::new(""), msg)?.is_some()
     {
         return Err(invalid());
     }
+    target::validate_file_request(Path::new(""), msg)?;
     Ok(n)
 }
 
-// An upload or compaction can remove files between any two rounds. Never
-// let a stale log from staging participate in recovery.
+// An upload or compaction can remove files between any two rounds: what is staged is what the source
+// has, file for file. Directories that are empty now say nothing.
 pub(super) async fn prune(
     dir: &local_cell::HostDir,
     seen: &std::collections::BTreeSet<String>,
 ) -> Result<(), Status> {
     use local_cell::Dir as _;
-    let tmp = dir.path();
-    let (directories, documents) = super::super::list_cell(tmp, false).await.map_err(failed)?;
-    for (path, _) in documents {
+    for (path, _) in files(dir.path(), false).await.map_err(failed)? {
         if !seen.contains(&path) {
             host_fs::blocking_async(|| dir.remove(&path)).await.map_err(failed)?;
-        }
-    }
-    for path in directories.into_iter().rev() {
-        if !seen.contains(&format!("{path}/")) {
-            aio::remove_dir(tmp.join(path)).await.map_err(failed)?;
         }
     }
     Ok(())

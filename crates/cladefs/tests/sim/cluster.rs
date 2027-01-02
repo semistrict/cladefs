@@ -365,14 +365,6 @@ pub fn cells_on(node: madsim::task::NodeId) -> BTreeSet<CellId> {
     dirs.filter_map(|(dir, _)| cell_named(&dir)).collect()
 }
 
-/// Those of [`cells_on`] with a directory that has the file `marker`; and its length, of the
-/// last such directory.
-pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId, u64> {
-    let files = host_fs::walk_disk(node).into_iter();
-    let marked = files.filter(|(path, _)| path.ends_with(marker));
-    marked.filter_map(|(path, stat)| Some((cell_named(path.parent()?)?, stat.len))).collect()
-}
-
 /// Those of [`cells_on`] with a directory whose removal began, and is past its point of no return,
 /// or whose making has just begun: described by a tombstone, or by nothing, whatever else they hold.
 pub fn cells_half_removed(node: madsim::task::NodeId) -> BTreeSet<CellId> {

@@ -179,7 +179,6 @@ pub use deferral::{Deferring, defer_durability_on};
 mod making;
 pub use making::Making;
 mod layout;
-#[cfg(any(test, feature = "testing"))]
 pub use layout::LocalPunchTail;
 mod lost;
 pub use lost::LostCommits;
@@ -208,7 +207,6 @@ mod unuploaded;
 pub mod upload;
 mod uploads;
 mod wal;
-mod whole;
 mod written;
 pub use written::{Written, relocations_committed, written};
 
@@ -219,9 +217,10 @@ pub use cell::UNKEPT_DEK;
 pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
-    NoSpace, NotQuiescent, Opening, Options, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering,
-    Relocated, Relocating, SpentExtent, TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write,
+    NoSpace, NotQuiescent, Opening, Options, Parent, PartlyRelocated, Recovering, Relocated,
+    Relocating, SpentExtent, TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write,
     WriteBehind, WriteCommitPhase, WriteCommitResult,
+    index::{CellIndex, handed_over},
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,

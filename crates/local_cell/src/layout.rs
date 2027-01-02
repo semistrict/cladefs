@@ -4,7 +4,7 @@
 
 //! What a cell keeps in its directory. See the crate's docs.
 
-use crate::dir::Dir;
+use crate::dir::{Dir, not_found};
 use anyhow::{Context as _, Error, anyhow, ensure};
 use base32_id::Padded;
 use bucket_cell::cell::Kind;
@@ -321,6 +321,18 @@ pub struct LocalPunchTail {
 }
 
 impl LocalPunchTail {
+    /// The tail that `dir` holds ([`LOCAL_PUNCH`]), if any.
+    pub(crate) fn read<D: Dir>(dir: &D) -> Result<Option<Self>, Error> {
+        let file = match dir.open(LOCAL_PUNCH, false) {
+            Ok(file) => file,
+            Err(err) if not_found(&err) => return Ok(None),
+            Err(err) => return Err(Error::new(err).context("opening local-punch tail")),
+        };
+        let raw = crate::dir::read_file(&file, MAX_LOCAL_PUNCH_BYTES as u64)
+            .context("reading local-punch tail")?;
+        Self::decode(&raw).context("decoding local-punch tail").map(Some)
+    }
+
     /// Encodes `self` as a cell-directory record with a trailing CRC32C checksum, at the version a
     /// bucket at `storage` has, one this build writes.
     pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {

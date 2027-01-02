@@ -345,7 +345,7 @@ _Avoid_: take (a bucket cell's, by its head), failover
 
 **Copy** (of a cell): One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good.
 The ID of one that a hand-over's target makes says which plan it was made for, by a digest in its lower half.
-The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover`, the **sweep of copies** or `DropCell`.
+The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover` or the **sweep of copies**.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 
 **Offer** (of a cell): What a hand-over's source says of the cell it stopped, good for one move: its copy, and how many writes its record has had (`swaps`).
@@ -357,7 +357,7 @@ One quiesced for a hand-over uploads nothing for some minutes, which leaves it t
 A drain waits for every one of them.
 
 **Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).
-It removes a hand-over's leftovers at boot and from time to time, whether or not anyone finishes the hand-over; but a persistent cell's old copy stays for `FinishCellHandover` or `DropCell`.
+It removes a hand-over's leftovers from time to time, whether or not anyone finishes the hand-over.
 _Avoid_: collection (a bucket's), reap
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.

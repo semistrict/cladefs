@@ -226,20 +226,20 @@ type CladefsdClient interface {
 	// Drop a live grant or disposable staging before quiescence. No head changes.
 	CancelCellPreCopy(ctx context.Context, in *CancelCellPreCopyRequest, opts ...grpc.CallOption) (*CancelCellPreCopyResponse, error)
 	PreCopyCellHandover(ctx context.Context, in *PreCopyCellHandoverRequest, opts ...grpc.CallOption) (*PreCopyCellHandoverResponse, error)
-	// With the guest paused, make its last commit local and skip the upload
-	// wait on release. Release and reopen even when cancelling the move.
+	// With the guest paused, name its last commit and its writer, for the move's plan.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
-	// an offer is good for one move, until the cell is next opened here or anything else writes its
-	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
+	// isn't written. The cell stays in the source's memory as it is: a VM that comes back to it here
+	// ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
+	// none of a cell that is open (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
-	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// On the destination, pull the cell whole, then move it with one write of its head.
 	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
 	// it has, end the move with FinishCellHandover on the source.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// On the source, once the destination received the cell: removes the copy that the plan moved it
-	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+	// from, which is of no more use, and which the source removes by itself later otherwise. Succeeds
 	// once that copy is gone for good, and again when retried. However late, it removes no other copy
 	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
 	// host, so that success says only that the host asked has no copy that this plan left, not where
@@ -248,9 +248,7 @@ type CladefsdClient interface {
 	// Peer WAL backup had are in that copy alone, and go with it.
 	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
 	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
-	// cell itself, as the destination does; or if the host that got an ephemeral cell was
-	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
-	// as of a disk (EIO): ask again.
+	// cell itself, as the destination does. Any other failure, as of a disk (EIO): ask again.
 	FinishCellHandover(ctx context.Context, in *FinishCellHandoverRequest, opts ...grpc.CallOption) (*FinishCellHandoverResponse, error)
 	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
 	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)
@@ -1169,20 +1167,20 @@ type CladefsdServer interface {
 	// Drop a live grant or disposable staging before quiescence. No head changes.
 	CancelCellPreCopy(context.Context, *CancelCellPreCopyRequest) (*CancelCellPreCopyResponse, error)
 	PreCopyCellHandover(context.Context, *PreCopyCellHandoverRequest) (*PreCopyCellHandoverResponse, error)
-	// With the guest paused, make its last commit local and skip the upload
-	// wait on release. Release and reopen even when cancelling the move.
+	// With the guest paused, name its last commit and its writer, for the move's plan.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Offer a closed cell from the source. No SyncCell is required, and the bucket isn't written:
-	// an offer is good for one move, until the cell is next opened here or anything else writes its
-	// head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
+	// Offer a cell from the source, once its VM let it go. No SyncCell is required, and the bucket
+	// isn't written. The cell stays in the source's memory as it is: a VM that comes back to it here
+	// ends the offer, as does anything else that writes its head. One offer of a cell at a time, and
+	// none of a cell that is open (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
-	// On the destination, pull the cell whole and sync it, then move it with one write of its head.
+	// On the destination, pull the cell whole, then move it with one write of its head.
 	// Retry the same request after an error, a restart or a lost reply; or abort on the source,
 	// which says whether it moved. Start a VM only once this succeeded for each of its cells. Once
 	// it has, end the move with FinishCellHandover on the source.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// On the source, once the destination received the cell: removes the copy that the plan moved it
-	// from, which is of no more use, and a persistent one's holds up the source's drain. Succeeds
+	// from, which is of no more use, and which the source removes by itself later otherwise. Succeeds
 	// once that copy is gone for good, and again when retried. However late, it removes no other copy
 	// of the cell. Ask the host that StartCellHandover was asked of: a persistent cell's plan names no
 	// host, so that success says only that the host asked has no copy that this plan left, not where
@@ -1191,9 +1189,7 @@ type CladefsdServer interface {
 	// Peer WAL backup had are in that copy alone, and go with it.
 	// FAILED_PRECONDITION (EBUSY) if the cell has yet to move; INTERNAL (EAGAIN) while the copy is in
 	// use; ESTALE if there is no such copy, and this plan didn't move the cell or the host asked has the
-	// cell itself, as the destination does; or if the host that got an ephemeral cell was
-	// decommissioned, and the copy may be the last there is: DropCell removes it. Any other failure,
-	// as of a disk (EIO): ask again.
+	// cell itself, as the destination does. Any other failure, as of a disk (EIO): ask again.
 	FinishCellHandover(context.Context, *FinishCellHandoverRequest) (*FinishCellHandoverResponse, error)
 	// Cancel a move that hasn't happened: end one that has with FinishCellHandover.
 	// Takes the cell back on the source, so that no late move of it lands. ALREADY_EXISTS (EEXIST)

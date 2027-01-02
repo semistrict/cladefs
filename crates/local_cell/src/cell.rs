@@ -58,11 +58,12 @@ pub(crate) mod ephemeral;
 mod flush;
 mod framer;
 mod handoff;
+pub(crate) mod index;
 mod opening;
 mod punch;
 mod write;
 
-pub use ephemeral::{EphemeralOpening, LocalCheckpoint, PROMOTING_MARKER, Parent};
+pub use ephemeral::{EphemeralOpening, LocalCheckpoint, Parent};
 pub use punch::PunchPins;
 use punch::{LocalPunchState, ReadPins};
 
@@ -900,6 +901,8 @@ pub struct Recovering<D: Dir> {
     claim: Claim<D>,
     file: CellFile,
     wal: Recovered,
+    /// Whether `wal` is as a hand-over's index has it ([`index::CellIndex`]), not as the directory does.
+    brought: bool,
     /// Owning bucket's live storage ratchet, when known from `Bucket::ratchet_shared`
     /// (board 15225).
     bucket_ratchet: Option<Arc<formats::Ratchet>>,
@@ -1549,9 +1552,6 @@ impl<D: Dir> LocalCell<D> {
         };
         let dir = self.dir.footprint().and_then(|footprint| footprint.path());
         if committed == local {
-            if let (Some(host), Some(dir)) = (self.dir.host(), dir) {
-                host.whole.closed(dir, local);
-            }
             return None;
         }
         let lost = crate::LostCommits { cell: self.cell, committed, local };

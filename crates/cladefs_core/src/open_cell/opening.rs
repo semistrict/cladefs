@@ -18,39 +18,6 @@ use local_cell::{HostDir, LocalCell};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The markers of a cell directory that nothing opens for its writes: closed for a hand-over, its
-/// cell offered to a target (whoever opens it withdraws the offer first), brought by one that isn't
-/// done, or left half promoted by a build before (boards 11369, 14722, 14975).
-const OPENED: &[&str] = &[cell_dir::OFFERED, cell_dir::STAGED, local_cell::PROMOTING_MARKER];
-
-/// Those of [`OPENED`] of one that nothing reads either.
-const READ: &[&str] = &[cell_dir::STAGED, local_cell::PROMOTING_MARKER];
-
-/// Whether the cell directory at `path` is of a cell that a build before left half promoted: it neither
-/// opens nor moves, as its target couldn't open it either.
-pub async fn half_promoted(path: &Path) -> Result<bool, Error> {
-    marked(path, &[local_cell::PROMOTING_MARKER]).await
-}
-
-/// Whether the cell directory at `path` has one of `markers`: a `stat` that fails is its error, as
-/// a directory opened that shouldn't be is a cell with two owners.
-async fn marked(path: &Path, markers: &[&str]) -> Result<bool, Error> {
-    for marker in markers {
-        if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
-            if *marker == local_cell::PROMOTING_MARKER {
-                log::warn!(
-                    "cladefs: neither opening nor moving {}: a build before left it half \
-                     promoted; its cell is in the bucket once its head says it is persistent, and \
-                     this copy is to be dropped; else only deleting the cell is left",
-                    path.display()
-                );
-            }
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Where an opening may place data. Only default-tenant and published
 /// cells may use the default arena for their own pages.
 #[derive(Clone)]
@@ -194,12 +161,6 @@ impl Opening {
         span.set_with(trace::STORE, || path.display().to_string());
         let inspected = async {
             let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            // Reading a persistent cell writes nothing to its directory, offered to a target or not.
-            let inspected = if ephemeral { OPENED } else { READ };
-            let busy = marked(path, inspected).await?;
-            if busy {
-                return Err(Errno::EBUSY.into());
-            }
             if ephemeral {
                 return self.inspect_opened(path, &span).await.map(Some);
             }
@@ -308,10 +269,6 @@ impl Opening {
         let opened = async {
             // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3).
             let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            let busy = marked(path, OPENED).await?;
-            if busy {
-                return Err(Errno::EBUSY.into());
-            }
             let live = match ephemeral {
                 true => {
                     let (local, bucket, keys, forked) =
@@ -378,6 +335,9 @@ impl Opening {
         // review 701 #4352).
         fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
         live.check_live()?;
+        if live.is_offered() {
+            return Err(Errno::EBUSY.into());
+        }
         let host = &self.host;
         host.cache().relieve_pressure();
         let (cell, public) = (live.cell(), live.public().clone());
@@ -572,8 +532,6 @@ impl Opening {
         // again (TASK-449).
         let existing = if !host_fs::aio::exists(path).await.map_err(Error::new)? {
             None
-        } else if marked(path, OPENED).await? {
-            return Err(Errno::EBUSY.into());
         } else {
             Some(
                 host_fs::blocking_async(|| local_cell::host_cell(path))

@@ -33,13 +33,13 @@ for protos in crates/cladefs_proto/proto crates/machined/proto; do
         continue
     fi
     agreed=$(git -C "$root" log --format=%B "$base..HEAD" -- "$protos" |
-        grep -E '^Breaks-format:[[:space:]]*hotbed question [0-9]+' || true)
+        grep -E '^Breaks-format:[[:space:]]*(hotbed question [0-9]+|question uq_)' || true)
     if [[ -n $agreed ]]; then
         echo "$protos: breaks a caller of $base's, as the user agreed: $agreed"
         continue
     fi
     echo "$protos: breaks a caller of $base's, and no commit since changing it names the user's" \
-        "agreement (a 'Breaks-format: hotbed question N' line, doc-28): a change that breaks a" \
+        "agreement (a 'Breaks-format: question uq_...' line, doc-28): a change that breaks a" \
         "caller is v2, served beside v1" >&2
     status=1
 done

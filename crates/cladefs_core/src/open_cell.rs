@@ -30,7 +30,7 @@ mod opening;
 #[cfg(test)]
 mod tests;
 
-pub use opening::{ArenaChoice, InspectedCell, Opening, half_promoted};
+pub use opening::{ArenaChoice, InspectedCell, Opening};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
@@ -61,6 +61,7 @@ mod forks;
 mod last_commits;
 pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST};
 mod live;
+mod offering;
 mod versions;
 mod window;
 
@@ -69,6 +70,7 @@ pub use live::LiveCell;
 #[cfg(any(test, feature = "testing"))]
 pub use live::unclosed_drops;
 use live::{Admitted, Parts};
+pub use offering::{OfferedCell, UntoldOffer};
 pub use versions::*;
 pub use window::*;
 

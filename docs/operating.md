@@ -1033,7 +1033,7 @@ What to do with each outcome:
 
 - **A cell that a `CreateCell` took has what the bucket had of it, and what its Peer WAL backup did**, unlike one that a plan moved, which has all.
   Other commits, which the source never uploaded, are in the source's copy alone, and the cell can't have them back.
-  `FinishCellHandover` removes them with that copy, as `DropCell` does: until then a persistent cell's fail the source's drain.
+  They go with that copy, which the source drops once it finds the cell taken.
 - **An offer ends with its daemon,** as the cell's files do.
   If the source's daemon ended before the cell moved, an ephemeral cell is lost, and a persistent one is [taken from the bucket](#starting-a-stopped-vm-on-another-host).
   Abort the hand-over on the source all the same: it then makes sure that no late move lands.
@@ -1045,11 +1045,9 @@ What to do with each outcome:
   A copy made ahead by another plan is no offer: it stops nothing, and is dropped.
 
 `FinishCellHandover` is how the source's copy goes at a time you know: once it succeeds, the copy is gone.
-The source removes a copy of an ephemeral cell by itself too, once the head names another host, at the latest a quarter of `[peers].migration_idle_secs` later.
-A persistent cell's stays until then, or until `DropCell`, and [holds up the source's drain](#moving-a-hosts-vms).
+The source removes its copy by itself too, once the head names another, at the latest a quarter of `[peers].migration_idle_secs` later.
 However late it is asked, `FinishCellHandover` removes the directory that its own plan left and no other, so that it never harms a cell that came back.
-The source keeps its copy of an ephemeral cell if the winner is decommissioned (`DecommissionHost`, below), as its copy may be the last.
-If the source was lost before the cell moved, the target keeps the copy it made until the source is decommissioned.
+If the source was lost before the cell moved, the target keeps the copy it made until the hand-over is aborted, something else writes the cell's head, or the target drains.
 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
 It doesn't say whether the target took the cell.
@@ -1251,7 +1249,6 @@ The VM manager then brings the VM together again, forward or back:
    Another move of the VM then takes a new RAM ticket and fresh plans.
 5. If the destination is lost for good, its bucket-backed cells can be taken at a higher token as after any host's loss, up to the commits that reached the bucket or a Peer WAL backup.
    Its ephemeral cells go with it: `DecommissionHost`.
-   The source keeps its directory of a cell that a decommissioned host won.
 
 `StatCell` on the destination confirms which cells it has.
 
@@ -1261,7 +1258,6 @@ To resume the source after aborts that found every cell there, revoke the RAM ex
 Use fresh plans, with fresh secrets, for another move.
 Never force-drop the WAL to unblock migration.
 
-The source keeps its copy of a bucket-backed cell after the move until `FinishCellHandover`, `DropCell`, or its daemon's end.
 `DropCell` of a cell that is offered and hasn't moved is refused with `EBUSY`: abort its hand-over first.
 
 The bucket must be reachable for metadata operations.
@@ -1616,7 +1612,6 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen from `1` | Global control-plane bucket events. |
 | WAL loss declarations (`bucket_cell::wal_loss::FORMAT`) | Frozen from `2` | The declaration authorizes nothing. |
 | Cell directories (`local_cell::layout::FORMAT`) | Frozen from `22` | `store`, WAL slots, segment logs, local checkpoints. Refused with `ENOTSUP`. |
-| Cell records (`cladefs_core::cell_dir::FORMAT`) | Frozen from `1` | `ancestry`, and a hand-over's `offered` and `staged` records, in cell directories. |
 | Extent frames (`extent_frame::FORMAT`) | Frozen from `3` | Framed object trailers (`cladefs3`). |
 | Block devices (`block_device::format::FORMAT`) | Frozen from `3` | Disk, SQLite, and memory cell B-trees. |
 | KMS objects & wrapped keys (`extent_keys::kms`) | Frozen from `bucket` 1, `bucket wrapped` 2, `local`/`real`/`aws`/`openbao` 1 | Refused as unauthentic before calling external KMS. |

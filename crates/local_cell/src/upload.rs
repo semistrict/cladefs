@@ -621,14 +621,6 @@ pub(crate) enum Awaited {
     Lag,
 }
 
-/// cladefs: that a cell's directory and its bucket held every commit of its up to `through`, the
-/// last, as its head was of `epoch` ([`crate::Host::whole_through`]).
-#[derive(Clone, Copy)]
-struct WholeLog {
-    through: u64,
-    epoch: u64,
-}
-
 /// What the uploader does on its cell's disk, which may refuse it for a while.
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -700,6 +692,8 @@ struct Progress {
     in_bucket: u64,
     /// Since when the cell's commits not uploaded wait, as the uploader saw them.
     ages: Ages,
+    /// The offer of the cell to another host, which pauses the uploader while it stands.
+    offering: Offering,
 }
 
 /// cladefs: a cell's versions ([`Remote::versions`], TASK-476), by their commits' levels.
@@ -1291,6 +1285,8 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::host_disk::Urge for Shared<D, 
 }
 
 mod gather;
+mod offering;
+use offering::Offering;
 
 // BUGGIFY hashes the source path and line to choose active sites for each seed.
 // Keep the pre-split upload.rs identities (board 17558), including separate
@@ -2048,6 +2044,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
             }
+            if !stop && self.offer_wanted() {
+                match self.offering(&writer, &mut state).await {
+                    Ok(()) => continue,
+                    Err(err) => return self.fail(&writer, err),
+                }
+            }
             match self.gather_step(&writer, &mut state, stop).await {
                 GatherStep::Proceed => {}
                 GatherStep::Continue => continue,
@@ -2126,6 +2128,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         replicator.uploads_ended(Failure::msg("opener dropped before upload loop"));
                     }
                     return None;
+                }
+                // The cell is in memory from here on, which has all that the index had.
+                if let Some((host, dir)) = self.on_host() {
+                    host.brought.remove(dir);
                 }
                 Some(writer)
             }
@@ -2790,7 +2796,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.options.force_drop_wal || head::peer_lost(&**bucket, &found).await?;
             head::check_takeable(cell, &found, placement, recovering.kind())?;
             self.options.still.check(&found, self.options.copy)?;
-            let whole = self.whole_log(&found, &recovering);
+            // A hand-over's directory has all that the bucket lacks of a cell whose head names it:
+            // none but its writer, and its backup peer of that writer's commits, added any since.
+            let whole = recovering.is_brought() && found.is_in(self.options.copy);
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
             // Peer WAL enabled so a non-WAL host never fences a live writer before failing.
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
@@ -2808,7 +2816,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // `skip_peer_only_if_whole`): the cell opens without it, lost or not.
             if let Some(peer) = &found.wal_peer
                 && !wal_lost
-                && whole.is_none()
+                && !whole
             {
                 let Some(client) = &self.options.peer_wal else {
                     return Err(Failure::WalUnavailable);
@@ -3067,29 +3075,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.options.inline_cleanup,
         )
         .await?;
-        let opening = self.opened(writer, bucket, recovering, options, (placement, None));
+        let opening = self.opened(writer, bucket, recovering, options, (placement, false));
         let opened = Box::pin(opening).await?;
         Ok(Some(opened))
     }
 
-    /// cladefs: what this host knows of the log of the cell `recovering` recovers, by `head`, the
-    /// cell's, before it is taken: none unless it is whole ([`crate::whole`]).
-    fn whole_log(&self, head: &Head, recovering: &Recovering<D>) -> Option<WholeLog> {
-        let dir = recovering.dir().footprint()?.path()?;
-        let through = self.host.as_deref()?.whole_of(dir, self.options.copy, head)?;
-        Some(WholeLog { through, epoch: head.epoch })
-    }
-
     /// cladefs: the cell `recovering` recovered, opened with `writer`, which holds its head, taken
-    /// with the fencing token `placement`, then the cell opened as the writer found it, its log
-    /// `whole` as of the head the taking was to go over, if it was. Returns the writer.
+    /// with the fencing token `placement`, then the cell opened as the writer found it, its log with
+    /// the bucket `whole`, or not for all its host knows. Returns the writer.
     async fn opened(
         self: &Arc<Self>,
         writer: Writer<B>,
         bucket: &Arc<B>,
         mut recovering: Recovering<D>,
         options: crate::Options,
-        (placement, whole): (u64, Option<WholeLog>),
+        (placement, whole): (u64, bool),
     ) -> Result<Arc<Writer<B>>, Failure> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
         let shared = Arc::downgrade(self);
@@ -3121,12 +3121,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // uploaded before `<C>head.wal_peer` is cleared (`upload_before_clear`).
         //
         // Rule `skip_peer_only_if_whole`: a peer that has nothing the log here and the bucket lack
-        // is not asked, and so may be lost. Not if another writer took the cell since the head was
-        // read, which this taking then went over, nor if the log no longer reads as far as it did.
-        let held = recovering.last_commit_held().map_or(0, epoch_of).max(cold_acked);
-        let whole = whole.is_some_and(|whole| {
-            writer.epoch().saturating_sub(whole.epoch) <= 1 && held >= whole.through
-        });
+        // is not asked, and so may be lost.
         let mut recovered_peer_commit: u64 = 0;
         if let Some(peer) = &head_wal_peer
             && !whole
@@ -3236,9 +3231,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
 
         assert!(self.cell.set(open_cell).is_ok(), "an uploader opens its cell once");
-        if is_wal && let Some((host, dir)) = self.on_host() {
-            host.whole.opened(dir, writer.epoch());
-        }
         // Always register segment-written/durable notifications (not only when `upload_closed` is
         // true) so `waiting_for_framing` and `waiting_for_ack_framing` wake reliably when an
         // urgent/interval/shutdown close rotates a segment (review 255 #1388/#1391).

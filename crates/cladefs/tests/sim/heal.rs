@@ -243,7 +243,7 @@ impl ExecCtx {
         // Before any host's disk is wiped: each clears what failed makings left with no restart.
         // Persistent cells whose source's daemon ended have not been taken yet (taking happens in
         // `verify_surviving_cell`), so ONLY a genuinely still-pending offer (`staged.swaps >=
-        // head.swaps`, matching `copies::fate`'s `Fate::Wait`) may remain until taken. Preserve
+        // head.swaps`, matching `copies::fate`'s `Fate::Moving`) may remain until taken. Preserve
         // any host holding such a pending copy through evacuation so the final strict
         // `verify_nothing_left_over()` verifies cleanup on the running daemon without restart
         // (review #2118 #8485).
@@ -376,7 +376,7 @@ impl ExecCtx {
             }
             let mut kept = false;
             loop {
-                let (left, had_exempted) = left_over_except(&node, pending_heads, host_boot_id)
+                let (left, had_exempted) = left_over_except(&node, pending_heads)
                     .await
                     .unwrap_or_else(|err| panic!("host {h}: {err}"));
                 if left.is_empty() {

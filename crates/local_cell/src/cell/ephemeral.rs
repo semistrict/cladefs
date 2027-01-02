@@ -36,14 +36,6 @@ use extent_frame::spent::Spent;
 use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
-/// cladefs: the marker file of an ephemeral cell's directory whose promotion, moving the cell into
-/// the bucket in place, a build before began to cut over and never finished (board 14975; the user,
-/// 2026-12-26: promotion is gone). Nothing writes it any more, and nothing opens such a directory:
-/// the bucket may hold all of the cell, or be about to, a write of that build's in flight, so that
-/// a commit made here could be lost. Deleting the cell deletes it, or, once its head says it is
-/// persistent, the directory alone.
-pub const PROMOTING_MARKER: &str = "promoting";
-
 /// The version of a cell kept in the bucket an ephemeral cell was forked from: what its opener
 /// reads its parent's state of ([`EphemeralOpening::parent`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -605,7 +597,7 @@ impl<D: Dir> Recovering<D> {
         mut options: Options,
         opening: EphemeralOpening,
     ) -> Result<LocalCell<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet, brought: _ } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");

@@ -114,7 +114,7 @@ pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_s
 /// either used directly (where allowed) or refused `EBUSY` immediately (for exclusive ops like
 /// `DeleteCell`), mounted cells fail `EBUSY` immediately, and caller disconnects still abort the
 /// RPC promptly via `until_gone`.
-const CLOSE_WAIT: std::time::Duration = std::time::Duration::MAX;
+pub(crate) const CLOSE_WAIT: std::time::Duration = std::time::Duration::MAX;
 
 /// The path that names the cell at `path` in the daemon's [`table`]: whichever way a request
 /// names it.

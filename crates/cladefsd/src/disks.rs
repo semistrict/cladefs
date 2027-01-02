@@ -111,17 +111,29 @@ pub(crate) struct GovernanceUpdate {
 }
 
 /// What a cell directory is, as far as is known without a read of its cell's head.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopyState {
     /// The cell; or, by its other files, what its making or its deletion left of it.
     Cell,
-    /// Closed for a hand-over ([`cell_dir::OFFERED`]): the cell, for as long as its head names it.
-    Offered,
-    /// Brought, or being brought, by a hand-over ([`cell_dir::STAGED`]): the cell once its head
-    /// names it.
-    Staged,
-    /// The cell no more, which it won't be again: kept for `DropCell`.
-    Left,
+    /// Offered to another host by this hand-over: the cell, for as long as its head names it.
+    Offered(Arc<HandOver>),
+    /// Brought by this hand-over, or being brought, if it says none yet: the cell once its head names
+    /// it.
+    Staged(Option<Arc<HandOver>>),
+}
+
+/// A hand-over of the cell in a directory, as its source ([`CopyState::Offered`]) or its target
+/// ([`CopyState::Staged`]) knows it (`spec_models::handover`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandOver {
+    /// Its plan, by its digest.
+    pub plan: [u8; 32],
+    /// The writes of the cell's head as of the offer (`bucket_cell::head::handover::Offer`).
+    pub swaps: u64,
+    /// The digest of what the target is to have: the index, and the directory's files.
+    pub digest: [u8; 32],
+    /// What the files hold that the cell's bucket lacks: none of an ephemeral cell's, which say it.
+    pub index: Option<local_cell::CellIndex>,
 }
 
 /// What a [`CellReservation`] is for.
@@ -615,7 +627,7 @@ impl DiskPool {
         Ok(match found {
             Found::Cell(path) => Some(path),
             Found::AskHead => {
-                let offered = |copy: &CellCopy| copy.state == CopyState::Offered;
+                let offered = |copy: &CellCopy| matches!(copy.state, CopyState::Offered(_));
                 self.copies(cell).into_iter().find(offered).map(|copy| copy.path)
             }
             Found::Nowhere => None,
@@ -629,7 +641,7 @@ impl DiskPool {
         self.told(cell)?;
         let mut ask = false;
         for CellCopy { path, state } in self.copies(cell) {
-            if state == CopyState::Left || !there(&path).await? {
+            if !there(&path).await? {
                 continue;
             }
             // Its making may have begun since: it is reserved from before it has a directory.
@@ -651,25 +663,6 @@ impl DiskPool {
         self.copies.lock().unwrap().get(&cell).cloned().unwrap_or_default()
     }
 
-    /// Makes what was removed of `cell`'s directories gone for good, on every disk: a removal whose
-    /// sync failed leaves nothing else to say so once its daemon restarts.
-    pub(crate) async fn sync_tenant(&self, cell: CellId) -> Result<(), Errno> {
-        for disk in &self.disks {
-            let tenant = disk.cells_dir.join(base32_id::Padded(cell.tenant).to_string());
-            let synced = async {
-                match host_fs::aio::exists(&tenant).await? {
-                    true => host_fs::aio::sync_dir(&tenant).await,
-                    false => Ok(()),
-                }
-            };
-            synced.await.map_err(|err| {
-                log::warn!("cladefsd: syncing {}: {err}", tenant.display());
-                Errno::EIO
-            })?;
-        }
-        Ok(())
-    }
-
     /// Fails (`EBUSY`) if `cell` is a new one whose ID nobody was told yet ([`Self::reserve_untold`]).
     fn told(&self, cell: CellId) -> Result<(), Errno> {
         let held = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -679,19 +672,34 @@ impl DiskPool {
         }
     }
 
-    /// The cells with a directory that a hand-over closed or brought, which a sweep looks at
+    /// The cells with a directory that a hand-over offered or brought, which a sweep looks at
     /// ([`crate::copies::sweep`]).
     pub(crate) fn unsettled(&self) -> Vec<CellId> {
-        let unsettled =
-            |copy: &CellCopy| matches!(copy.state, CopyState::Offered | CopyState::Staged);
+        let unsettled = |copy: &CellCopy| copy.state != CopyState::Cell;
         let copies = self.copies.lock().unwrap();
         copies.iter().filter(|(_, of)| of.iter().any(unsettled)).map(|(&cell, _)| cell).collect()
     }
 
+    /// The directories that hand-overs brought ([`crate::Daemon::staged`]).
+    #[cfg(madsim)]
+    pub(crate) fn staged(&self) -> Vec<(CellId, PathBuf, Option<u64>)> {
+        let copies = self.copies.lock().unwrap();
+        let staged = copies.iter().flat_map(|(&cell, of)| of.iter().map(move |copy| (cell, copy)));
+        staged
+            .filter_map(|(cell, CellCopy { path, state })| match state {
+                CopyState::Staged(over) => {
+                    Some((cell, path.clone(), over.as_ref().map(|over| over.swaps)))
+                }
+                CopyState::Cell | CopyState::Offered(_) => None,
+            })
+            .collect()
+    }
+
     /// The directory at `path` is `cell`'s, and `state`. One that is the cell from now on, as a
-    /// hand-over brought it, or left it here, holds commits that its bucket may lack
-    /// ([`local_cell::Host::unuploaded`]): said here, where it becomes so, whoever has it do so.
+    /// hand-over brought it, holds commits that its bucket may lack ([`local_cell::Host::unuploaded`]):
+    /// said here, where it becomes so, whoever has it do so.
     pub(crate) fn set(&self, cell: CellId, path: &Path, state: CopyState) {
+        let is_the_cell = state == CopyState::Cell;
         let before = {
             let mut copies = self.copies.lock().unwrap();
             let of = copies.entry(cell).or_default();
@@ -703,19 +711,15 @@ impl DiskPool {
                 }
             }
         };
-        match (before, state) {
-            (Some(CopyState::Staged | CopyState::Offered), CopyState::Cell) => {
-                self.host.count_handing_over(path, cell);
-            }
-            (_, CopyState::Left) => self.host.strike_closed(path),
-            _ => {}
+        if is_the_cell && matches!(before, Some(CopyState::Staged(_))) {
+            self.host.count_handing_over(path, cell);
         }
     }
 
     /// What the directory at `path`, of `cell`'s, is: none if it is not known.
     pub(crate) fn state(&self, cell: CellId, path: &Path) -> Option<CopyState> {
         let copies = self.copies.lock().unwrap();
-        copies.get(&cell)?.iter().find(|copy| copy.path == path).map(|copy| copy.state)
+        copies.get(&cell)?.iter().find(|copy| copy.path == path).map(|copy| copy.state.clone())
     }
 
     /// The directory at `path`, of `cell`'s, is gone.

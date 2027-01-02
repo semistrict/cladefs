@@ -52,16 +52,6 @@ pub struct Disks {
     pub part_cache: Vec<PathBuf>,
 }
 
-/// The directories on a disk listed as `disk` that a hand-over brought, and that are not known to be
-/// their cells yet, relative to its root (excluding `.removing-*` directories already moved out of
-/// the cell namespace for local-only removal).
-fn staged(disk: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> Vec<&Path> {
-    marked(disk, cladefs_core::cell_dir::STAGED)
-        .into_iter()
-        .filter(|dir| super::cluster::removing_cell_named(dir).is_none())
-        .collect()
-}
-
 /// The directories on `disk` that hold a file named `marker`.
 fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> Vec<&'a Path> {
     (disk.keys())
@@ -71,54 +61,28 @@ fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> 
 }
 
 /// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
-/// nobody, exempting ONLY genuinely still-pending `staged` offers matching
-/// `copies::fate`'s `Fate::Wait` predicate (`said.swaps.is_some_and(|s| head_swaps <= s)` and
-/// `said.target == 0 || said.target == host_boot_id`) for lost-disk persistent cells in
-/// `pending_heads` (pre-copy markers without `swaps` and obsolete offers are never exempted).
-/// Returns `(unexempted_leftovers, had_exempted_pending_staged)` so callers can preserve any host
-/// carrying a pending staged copy until after `verify_surviving_cell` takes the cell (review
+/// nobody, but for copies that a hand-over may move a cell to yet, which its daemon is to keep: whole
+/// ones, offered since the last write of the cell's head, of the cells in `pending_heads`, whose
+/// sources lost their disks, by the writes of their heads. Returns whether there are such too, so
+/// that callers keep the host with them until after `verify_surviving_cell` takes the cell (review
 /// #2118 #8485).
 pub async fn left_over_except(
     node: &madsim::runtime::NodeHandle,
     pending_heads: &BTreeMap<CellId, u64>,
-    host_boot_id: u64,
 ) -> Result<(Vec<String>, bool), String> {
-    let disk = host_fs::walk_disk(node.id());
-    let staged_dirs: Vec<PathBuf> = staged(&disk).into_iter().map(Path::to_owned).collect();
-    let mut brought = Vec::new();
-    let mut had_exempted = false;
-    for dir in staged_dirs {
-        let pending_swaps =
-            super::cluster::cell_named(&dir).and_then(|cell| pending_heads.get(&cell).copied());
-        let exempted = if let Some(head_swaps) = pending_swaps {
-            let abs = Path::new("/").join(&dir);
-            let said = node
-                .spawn(async move {
-                    cladefs_core::cell_dir::HandOver::of(&abs, cladefs_core::cell_dir::STAGED).await
-                })
-                .await
-                .map_err(|err| format!("reading staged marker for {}: {err}", dir.display()))?;
-            matches!(
-                said,
-                Ok(Some(said))
-                    if said.swaps.is_some_and(|swaps| head_swaps <= swaps)
-                        && (said.target == 0 || said.target == host_boot_id)
-            )
-        } else {
-            false
-        };
-        if exempted {
-            had_exempted = true;
-        } else {
-            brought.push(format!("/{}, staged", dir.display()));
-        }
-    }
+    let staged = super::cluster::daemon_on(node.id()).map(|daemon| daemon.staged());
+    let (pending, brought): (Vec<_>, Vec<_>) =
+        staged.unwrap_or_default().into_iter().partition(|(cell, _, offered)| {
+            let head = pending_heads.get(cell);
+            head.zip(offered.as_ref()).is_some_and(|(head, offered)| head <= offered)
+        });
+    let brought = brought.into_iter().map(|(_, dir, _)| format!("{}, staged", dir.display()));
     let half = super::cluster::cells_half_removed(node.id())
         .into_iter()
         .map(|cell| format!("cell {cell}: half removed"));
     Ok((
         unmade_for_nobody(node).await?.into_iter().chain(brought).chain(half).collect(),
-        had_exempted,
+        !pending.is_empty(),
     ))
 }
 

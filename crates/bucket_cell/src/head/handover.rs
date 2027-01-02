@@ -5,15 +5,15 @@
 //! A cell's hand-over from one host to another: one conditional write of its record
 //! (`spec_models::handover`).
 //!
-//! The source closes the cell and makes an [`Offer`]: which local directory the cell is
+//! The source has the cell change no more, and makes an [`Offer`]: which local directory the cell is
 //! ([`Head::copy`]), and how many times its record was written ([`Head::swaps`]). The target copies
-//! the directory into one of its own, of a copy drawn at random, then writes the record from the
-//! offer's to itself and that copy ([`move_cell`]). Nothing is reserved before, and nothing is left
-//! to finish after.
+//! what the cell has there into a directory of its own, of a copy drawn at random, then writes the
+//! record from the offer's to itself and that copy ([`move_cell`]). Nothing is reserved before, and
+//! nothing is left to finish after.
 //!
 //! - **An offer is good for one move, of the record it was made of.** Any write of the record since
 //!   ends it: the move itself, a deletion, a take, or the source's own
-//!   ([`withdraw`]), which it makes before it opens the cell again.
+//!   ([`withdraw`]), which it makes before the cell changes again.
 //! - **The record alone tells how it went.** A move changes the copy for good, whoever has the cell
 //!   next, so a host finds that the cell left it by the record not naming its directory.
 //! - **Several cells are several moves**, each its own, at the same time. Whoever moves them takes
@@ -29,22 +29,13 @@ pub struct Offer {
     pub copy: u64,
     /// The writes of its record before this offer: one more ends it.
     pub swaps: u64,
-    /// The epoch of its last writer before this offer: a backup peer attached since is of a later one.
-    pub epoch: u64,
-    /// The last commit of its log, if its source knows that the directory and the bucket hold every
-    /// commit of the cell's answered for: its backup peer ([`Head::wal_peer`]) has nothing that they
-    /// lack. None says that the peer may.
-    pub whole_through: Option<u64>,
 }
 
 impl Offer {
-    /// An offer of the cell of `head`, which says nothing of its log: [`Error::Stale`] if no host has
-    /// it in a directory of its own.
+    /// An offer of the cell of `head`: [`Error::Stale`] if no host has it in a directory of its own.
     pub fn of(head: &Head) -> Result<Self, Error> {
         match head.copy {
-            Some(copy) if !head.deleted() => {
-                Ok(Self { copy, swaps: head.swaps, epoch: head.epoch, whole_through: None })
-            }
+            Some(copy) if !head.deleted() => Ok(Self { copy, swaps: head.swaps }),
             _ => Err(Error::Stale),
         }
     }
@@ -58,15 +49,6 @@ impl Offer {
     pub fn is_live(&self, head: &Head) -> bool {
         self.holds(head) && head.swaps == self.swaps
     }
-
-    /// What this offer's source said of the log ([`Self::whole_through`]), if it holds by `head`, the
-    /// cell's since a move by this offer: no writer since answers for commits by a backup peer of its
-    /// own, whether or not one took the cell (`spec_models::peer_wal`'s rule `said_while_same_peer`).
-    /// None too of a head that names no peer: there is none to do without.
-    pub fn whole_since(&self, head: &Head) -> Option<u64> {
-        let same_peer = head.wal_peer.as_ref().is_some_and(|peer| peer.epoch <= self.epoch);
-        self.whole_through.filter(|_| same_peer)
-    }
 }
 
 /// Whom a hand-over gives a cell.
@@ -76,7 +58,7 @@ pub struct Target {
     pub holder: u64,
     /// The fencing token of the writer's placement: 0 for a cell of an incarnation's.
     pub token: u64,
-    /// The local directory it staged the cell in, whole and synced: a copy drawn for this attempt.
+    /// The local directory it staged the cell in, whole: a copy drawn for this attempt.
     pub copy: u64,
 }
 
@@ -105,7 +87,7 @@ fn moved(head: &Head, target: Target) -> Result<Head, Error> {
 ///
 /// [`Error::Stale`] if the offer ended first: the cell was moved, taken, withdrawn or
 /// deleted. [`Error::Decommissioned`] if the target's host was: its disk is taken for lost, so a
-/// cell given to it would be too. The target's directory must be synced before; it is no cell's
+/// cell given to it would be too. The target's directory must be whole before; it is no cell's
 /// until this lands.
 pub async fn move_cell(
     bucket: &impl Bucket,
@@ -149,7 +131,7 @@ pub enum Withdrawn {
     Left(Option<Head>),
 }
 
-/// Ends `offer`, for its source to open `cell` again: writes the record as it is, so that a move
+/// Ends `offer`, for `cell` to change again at its source: writes the record as it is, so that a move
 /// still under way finds it written since. Writes nothing if something else ended the offer.
 pub async fn withdraw(
     bucket: &impl Bucket,

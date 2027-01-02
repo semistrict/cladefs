@@ -907,8 +907,8 @@ async fn a_disk_back_within_a_drain_holds_it_up_no_longer() {
     scene.found_by(2, &cell).await;
 }
 
-/// Regression test for ci-d554adc1 (Cluster F): when a persistent cell's source directory has lost
-/// its `OFFERED` marker (e.g. reclaimed back to `CopyState::Cell`) and another host then takes the
+/// Regression test for ci-d554adc1 (Cluster F): when a persistent cell's source directory is offered no
+/// more (e.g. reclaimed back to `CopyState::Cell`) and another host then takes the
 /// cell via `CreateCell`, `FinishCellHandover` on the source must refuse with `ESTALE` rather than
 /// returning `Ok(())` while leaving the directory on disk.
 #[madsim::test]
@@ -918,7 +918,7 @@ async fn finish_cell_handover_refuses_stale_when_source_copy_remains_unmarked() 
     bucket_cell::buggify::disable();
     let (cell, plan) = scene.closed(FsyncLevel::Ordered).await;
     let _offered = scene.offered(plan.clone(), SOURCE).await;
-    // Reclaiming the cell on SOURCE unmarks `OFFERED` and returns the copy to `CopyState::Cell`.
+    // Reclaiming the cell on SOURCE returns the copy to `CopyState::Cell`.
     scene.has(SOURCE, &cell).await;
     // Ordered, what the bucket lacks as another host takes the cell is lost.
     scene.uploaded(SOURCE, &cell).await;

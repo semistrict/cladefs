@@ -32,7 +32,7 @@ pub(crate) async fn place(
 ) -> Result<bucket_cell::layout::Fsync, CellError> {
     // Which a hand-over's offer of the cell holds too.
     let hold = Arc::new(hold_within(daemon, &path, CLOSE_WAIT).await?);
-    crate::copies::refuse_offered(daemon, &path)?;
+    crate::copies::refuse_handed_over(daemon, &path)?;
     if let Some(live) = hold.cell() {
         if let Some(level) = place_in_memory(daemon, &hold, &live, token, placing).await? {
             return Ok(level);
@@ -41,9 +41,6 @@ pub(crate) async fn place(
     }
     unclaimed(daemon, &path).await?;
     let host = daemon.host.clone();
-    if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
-        return Err(Errno::EBUSY.into());
-    }
     if !exists(&path).await? {
         return Err(Errno::ENOENT.into());
     }

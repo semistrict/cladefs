@@ -5,8 +5,7 @@
 //! Tier 2 persistent on-disk format fuzzers and Tier 3A stateful crash-recovery reference-model
 //! fuzzer for `local_cell`:
 //! - Cell directory, WAL start/log, local checkpoint, and framed file formats seeded from
-//!   `formats/cell-directory` and `formats/cell-records`, and with live-encoded sample objects,
-//!   with hash/CRC-repairing fixup.
+//!   `formats/cell-directory`, and with live-encoded sample objects, with hash/CRC-repairing fixup.
 //! - Tier 3A stateful crash-recovery reference-model fuzzing driving `LocalCell<MemDir>` through
 //!   writes, overwrites, reads, frees, commits (durable & ordered), flushes, segment closes,
 //!   version cuts, and clean/killed/power-loss/torn crashes + reopens against a `BTreeMap` model.
@@ -163,7 +162,6 @@ fn fuzz_cell_directory_and_framed_formats() {
     let cfg = FuzzConfig::new("local_cell_directory")
         .max_len(16 * 1024)
         .seed_dir(formats_seed_dir("cell-directory"))
-        .seed_dir(formats_seed_dir("cell-records"))
         .seeds(sample_cell_directory_seeds(&valid_store))
         .dictionary([
             local_cell::DESCRIPTION_HEADER.as_bytes().to_vec(),

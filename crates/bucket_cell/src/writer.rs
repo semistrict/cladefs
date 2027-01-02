@@ -160,6 +160,34 @@ impl Drop for HeldGuard<'_> {
     }
 }
 
+/// A writer's cell offered to another host ([`Writer::offer`]), the writer paused: it writes nothing of
+/// the head, nor counts anything uploaded by it, until the offer is withdrawn or this is dropped. Its
+/// uploads go on.
+///
+/// Dropped as it is, a move by the offer may land yet: only what ends the writer for good drops it so.
+#[must_use]
+pub struct Offered<'a, B: Bucket> {
+    writer: &'a Writer<B>,
+    held: HeldGuard<'a>,
+}
+
+impl<B: Bucket> Offered<'_, B> {
+    /// The head, as the cell moves from it ([`crate::head::handover::Offer::of`]).
+    pub fn head(&self) -> &crate::layout::Head {
+        &self.held.head
+    }
+
+    /// Ends the offer, by one write of the head as it is, so that no move by the offer lands any more:
+    /// the writer writes on. So it does if another ended the offer first, as a target does that gives
+    /// the cell up. It stops if this fails: [`Error::Fenced`] if the cell moved, or another took it, or
+    /// it was deleted.
+    pub async fn withdraw(mut self) -> Result<(), Error> {
+        failpoint!("handover::withdraw");
+        let withdrawn = self.writer.swap_head(&mut self.held, |_as_it_is| {}).await;
+        withdrawn.map_err(|error| self.writer.stop(error))
+    }
+}
+
 /// RAII guard tracking an active state publication under `Writer::held` (board 16672).
 struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
 
@@ -707,35 +735,41 @@ impl<B: Bucket> Writer<B> {
         if !self.inner().head_uncertain {
             return Ok(());
         }
-        let read = match head::read(&*self.bucket, self.cell).await {
-            Ok(read) => read,
-            Err(error) => return Err(self.stop(Error::from(error))),
-        };
-        let refreshed = match read.into_held() {
-            Ok(Some(refreshed))
-                if (refreshed.head.epoch, refreshed.head.holder) == (self.epoch, self.holder)
-                    && !refreshed.head.deleted()
-                    && !refreshed.head.shredded =>
-            {
-                refreshed
-            }
-            Ok(_) => return Err(self.stop(Error::Fenced)),
-            Err(error) => return Err(self.stop(error)),
-        };
-        let opens_later = held.opens_later;
-        let remote_wal_peer = refreshed.head.wal_peer.clone();
-        *held = refreshed;
-        held.opens_later = opens_later;
-        let mut inner = self.inner();
-        inner.wal_peer = remote_wal_peer;
-        inner.head_uncertain = false;
+        self.reread(held).await.map_err(|error| self.stop(error))?;
+        self.inner().head_uncertain = false;
         Ok(())
     }
 
-    /// Swaps the head, which the writer last left as `held` says, to `next`, held so from then on.
+    /// Reads the head, written since `held` was: [`Error::Fenced`] if it isn't of the writer's taking
+    /// any more, or the cell is no more.
+    async fn reread(&self, held: &mut head::Held) -> Result<(), Error> {
+        let read = head::read(&*self.bucket, self.cell).await?;
+        let ours = |found: &head::Held| {
+            (found.head.epoch, found.head.holder) == (self.epoch, self.holder)
+                && !found.head.deleted()
+                && !found.head.shredded
+        };
+        let refreshed = read.into_held()?.filter(ours).ok_or(Error::Fenced)?;
+        let opens_later = held.opens_later;
+        self.inner().wal_peer = refreshed.head.wal_peer.clone();
+        *held = refreshed;
+        held.opens_later = opens_later;
+        Ok(())
+    }
+
+    /// Makes `change` to the head, which the writer last left as `held` says, held so from then on.
+    ///
+    /// A write of another's that left the cell with this taking is taken over, and the change made to
+    /// what it left: whoever ends an offer of the cell writes the head as it is, which fences nobody
+    /// ([`crate::head::handover::withdraw`]). [`Error::Fenced`] once the head is another taking's.
+    ///
     /// Dropped amid its write, nobody knows whether it landed: the next swap asks the head first
     /// ([`Writer::reconcile_if_uncertain`]).
-    async fn swap_head(&self, held: &mut head::Held, next: layout::Head) -> Result<(), Error> {
+    async fn swap_head(
+        &self,
+        held: &mut head::Held,
+        change: impl Fn(&mut layout::Head) + Send + Sync,
+    ) -> Result<(), Error> {
         struct Uncertain<'a, B: Bucket>(Option<&'a Writer<B>>);
         impl<B: Bucket> Drop for Uncertain<'_, B> {
             fn drop(&mut self) {
@@ -745,7 +779,19 @@ impl<B: Bucket> Writer<B> {
             }
         }
         let mut uncertain = Uncertain(Some(self));
-        let swapped = head::swap(&*self.bucket, self.cell, held, next).await;
+        let swapped = loop {
+            let mut next = held.head.clone();
+            change(&mut next);
+            match head::swap(&*self.bucket, self.cell, held, next).await {
+                Err(Error::Fenced) => {
+                    if let Err(error) = self.reread(held).await {
+                        break Err(error);
+                    }
+                    crate::buggify::probe("bucket_head_written_as_it_is");
+                }
+                swapped => break swapped,
+            }
+        };
         uncertain.0 = None;
         *held = swapped?;
         Ok(())
@@ -763,8 +809,18 @@ impl<B: Bucket> Writer<B> {
         if held.head.token >= token {
             return Ok(());
         }
-        let next = layout::Head { token, ..held.head.clone() };
-        self.swap_head(&mut held, next).await.map_err(|error| self.stop(error))
+        self.swap_head(&mut held, |head| head.token = token).await.map_err(|error| self.stop(error))
+    }
+
+    /// Offers the cell to another host as its head is now, asking the bucket for nothing unless a write
+    /// of the head was cut short before. What changes the head waits until the offer ends.
+    pub async fn offer(&self) -> Result<Offered<'_, B>, Error> {
+        let mut held = self.held.lock().await;
+        if let Some(error) = self.stopped() {
+            return Err(error);
+        }
+        self.reconcile_if_uncertain(&mut held).await?;
+        Ok(Offered { writer: self, held })
     }
 
     /// The `Record::wal_peer` currently recorded on `<C>head` for this writer's taking.
@@ -815,9 +871,7 @@ impl<B: Bucket> Writer<B> {
                 return Ok(false);
             }
         }
-        let mut next = held.head.clone();
-        next.open_host = Some(boot_id);
-        match self.swap_head(&mut held, next).await {
+        match self.swap_head(&mut held, |head| head.open_host = Some(boot_id)).await {
             Ok(()) => {
                 let actual = held.head.open_host.unwrap_or(0);
                 self.open_host.store(actual, std::sync::atomic::Ordering::Release);
@@ -848,9 +902,7 @@ impl<B: Bucket> Writer<B> {
                 return Ok(true);
             }
         }
-        let mut next = held.head.clone();
-        next.open_host = None;
-        match self.swap_head(&mut held, next).await {
+        match self.swap_head(&mut held, |head| head.open_host = None).await {
             Ok(()) => {
                 self.open_host.store(0, std::sync::atomic::Ordering::Release);
                 Ok(true)
@@ -907,12 +959,13 @@ impl<B: Bucket> Writer<B> {
             self.inner().wal_peer = wal_peer;
             return Ok(false);
         }
-        let mut next = held.head.clone();
-        next.wal_peer = wal_peer.clone();
-        if clear_open_host {
-            next.open_host = None;
-        }
-        match self.swap_head(&mut held, next).await {
+        let change = |head: &mut layout::Head| {
+            head.wal_peer = wal_peer.clone();
+            if clear_open_host {
+                head.open_host = None;
+            }
+        };
+        match self.swap_head(&mut held, change).await {
             Ok(()) => {
                 if clear_open_host {
                     self.open_host.store(0, std::sync::atomic::Ordering::Release);

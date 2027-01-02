@@ -57,6 +57,8 @@ pub struct LiveCell {
     last_commits: Arc<last_commits::LastCommits>,
     /// Whether its VM is to open it soon ([`LiveCell::expect_its_vm`]).
     vm_expected: tokio::sync::watch::Sender<bool>,
+    /// Whether it is offered to another host ([`LiveCell::offer`]), so that nothing changes it.
+    pub(super) offered: tokio::sync::watch::Sender<bool>,
     /// Whether its close began, from when on nothing changes it.
     closing: std::sync::atomic::AtomicBool,
     /// How its close ended, once it did.
@@ -150,6 +152,7 @@ impl LiveCell {
             halt,
             last_commits: Default::default(),
             vm_expected: tokio::sync::watch::Sender::new(false),
+            offered: tokio::sync::watch::Sender::new(false),
             closing: Default::default(),
             closed: OnceCell::new(),
             incarnation: node_local::Incarnation::now(),
@@ -607,7 +610,8 @@ impl LiveCell {
 
     /// cladefs: `Ok` if the open cell takes a request changing `what` of it: the one gate every
     /// such request passes first, each refused for the same reasons, the first that holds: the open
-    /// cell closed, halted ([`crate::halt`]), which serves nothing more; its role ([`CellAccess`]);
+    /// cell closed, halted ([`crate::halt`]), which serves nothing more; offered to another host
+    /// ([`LiveCell::offer`]), which would lack the change; its role ([`CellAccess`]);
     /// or its uploader failed for good ([`LiveCell::uploading`]), whose open cell's commits, and
     /// what they would hold, are its cell's no more (doc-4: `EROFS` on `WRITE`, `FREE` and `COMMIT`
     /// once another host took the head). Requests passing their own checks, each its own, let a
@@ -618,6 +622,9 @@ impl LiveCell {
             return Err(Errno::EBADF);
         }
         self.check_live()?;
+        if self.is_offered() {
+            return Err(Errno::EBUSY);
+        }
         let access = self.access();
         match what {
             Changing::Contents => access.may_write(),

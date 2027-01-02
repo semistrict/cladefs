@@ -6807,8 +6807,6 @@ mod linux_main {
                                     json!({
                                         "copy": o.copy,
                                         "swaps": o.swaps,
-                                        "whole_through": o.whole_through,
-                                        "epoch": o.epoch,
                                     })
                                 })
                                 .collect();
@@ -6846,8 +6844,7 @@ mod linux_main {
                         offers.push(proto::CellOffer {
                             copy: req_u64(item, "copy", 0),
                             swaps: req_u64(item, "swaps", 0),
-                            whole_through: req_opt_u64(item, "whole_through"),
-                            epoch: req_u64(item, "epoch", 0),
+                            ..Default::default()
                         });
                     }
                 }

@@ -54,12 +54,13 @@
 //! stamped as they were, or provisionally for those closed again: opening the cell puts the log
 //! after the cell's end by its commits (`bucket_cell::Wal::rebase`), and stamps them anew.
 
+use crate::cell::index::CellIndex;
 use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_frame, read_whole};
 use crate::layout::{
-    FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
-    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
-    segment_path, versioned_as,
+    FORMAT, FRAMING, LOGS, LocalPunchTail, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir,
+    decode_with, extent_path, format_for_dir, frame_salted, list_numbers, log_path,
+    open_segment_path, read_versioned, segment_path, versioned_as,
 };
 use crate::raw::{RawEncryption, SECTOR};
 use crate::segments::{fold, footer_last, segment_footer};
@@ -893,9 +894,31 @@ pub(crate) struct Recovered {
     pub segments: Vec<(Footer, u64)>,
     pub next: u64,
     pub closing: BTreeMap<u64, Vec<Contents>>,
+    /// What of its segments' data was punched out.
+    pub punched: Option<LocalPunchTail>,
 }
 
 impl Recovered {
+    /// The WAL that `index` has of `cell`, its segments in `dir`: each must be there whole, as it was
+    /// handed over so.
+    pub fn brought<D: Dir>(dir: &D, cell: CellId, index: &CellIndex) -> Result<Self, Error> {
+        let mut segments = Vec::with_capacity(index.segments.len());
+        for &number in &index.segments {
+            let segment = SegmentId { cell: cell.id, number };
+            let footer = whole_footer(dir, segment, false, None)?
+                .with_context(|| format!("{segment:?}, handed over, isn't whole"))?;
+            segments.push((footer, number));
+        }
+        Ok(Self {
+            start: index.start,
+            start_file: StartFile::read(dir)?.0,
+            segments,
+            next: index.next,
+            closing: BTreeMap::new(),
+            punched: index.punched.clone(),
+        })
+    }
+
     /// cladefs: frames the segments recovery closed again ([`Recovered::closing`]), in `dir`, of
     /// `cell`, holding `keys`, the cell's: encrypted under its cell's newest DEK, or as in-place
     /// `Encryption::Sectors` if `sectors` (for ephemeral cells, board 6905); each from its raw
@@ -1504,7 +1527,8 @@ fn recover_mode<D: Dir>(
     };
     let next = after_files.max(after_through);
     let start_file = removals.start_file.into_inner();
-    Ok(Recovered { start, start_file, segments, next, closing })
+    let punched = LocalPunchTail::read(dir)?;
+    Ok(Recovered { start, start_file, segments, next, closing, punched })
 }
 
 /// The footer of `segment`'s framed file, if it is whole: checked whole, data and all, if `left`,
@@ -1877,6 +1901,16 @@ impl Queue {
     /// board 17310).
     pub fn queued_segments(&self) -> &VecDeque<Queued> {
         &self.segments
+    }
+
+    /// The cell's commit before the first: the last acknowledged.
+    pub fn start(&self) -> Option<u64> {
+        self.start
+    }
+
+    /// The segments in order, those acknowledged that are held among them.
+    pub fn all(&self) -> impl Iterator<Item = &Queued> {
+        self.held.iter().chain(&self.segments)
     }
 
     /// Returns whether the queue holds no un-acknowledged closed segments.

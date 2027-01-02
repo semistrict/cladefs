@@ -21,6 +21,16 @@ pub(super) async fn hold_within(
     daemon.table.hold_async(&cell_dir_key(path), wait).await
 }
 
+/// Holds the cell at `path` for `daemon` as it is, in memory or not, as [`hold`] does, waiting at most
+/// `wait`.
+pub(crate) async fn hold_as_it_is(
+    daemon: &Daemon,
+    path: &Path,
+    wait: Duration,
+) -> Result<Arc<Hold>, Errno> {
+    hold_within(daemon, path, wait).await.map(Arc::new)
+}
+
 /// A cell held that isn't in memory: its directory is all there is of it here.
 pub(crate) struct AloneHold {
     _hold: Arc<Hold>,
@@ -81,7 +91,7 @@ pub(crate) async fn check_whole(daemon: &Daemon, path: &Path) -> Result<(), Cell
 /// does), for what needs it gone from memory, waiting at most `wait` for a writer going or the
 /// daemon to let it go (`ECONNABORTED` if the caller gives up, board 16427). One in memory is closed
 /// once all it has is uploaded, which is waited for with the cell let go, for its VM to come back to
-/// meanwhile; or left so, with no `wait` (`EBUSY`).
+/// meanwhile; or left so, with no `wait`, or if it is offered to another host (`EBUSY`).
 pub(super) async fn hold_alone_within(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -90,7 +100,7 @@ pub(super) async fn hold_alone_within(
     loop {
         let hold = Arc::new(hold_within(daemon, path, wait).await?);
         let Some(live) = hold.cell() else { return Ok(AloneHold { _hold: hold }) };
-        if wait.is_zero() {
+        if wait.is_zero() || live.is_offered() {
             return Err(Errno::EBUSY);
         }
         if !live.is_usable() || live.is_ephemeral() || live.is_uploaded()? {
@@ -107,18 +117,6 @@ pub(super) async fn hold_alone_within(
     }
 }
 
-/// Holds the cell at `path`, which nothing has open, closed at once, whatever of it isn't uploaded
-/// yet: for a hand-over, which takes that along.
-pub(crate) async fn hold_closed(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
-    let hold = Arc::new(hold_within(daemon, path, CLOSE_WAIT).await?);
-    if let Some(live) = hold.cell() {
-        live.cut_short();
-    }
-    close_held(daemon, &hold).await?;
-    unclaimed(daemon, path).await?;
-    Ok(AloneHold { _hold: hold })
-}
-
 /// Holds the cell at `path`, which nothing has open, and nobody needs any more, whatever it holds:
 /// closed at once, if it was in memory, its last commits left as they are. Ended in its bucket
 /// first if `ending`, as it is there still, and left as it is should that fail.
@@ -133,13 +131,25 @@ pub(super) async fn hold_given_up(
             let refused = |err| error_of(format_args!("deleting {}", path.display()), err);
             live.delete().await.map_err(refused)?;
         }
+    }
+    give_up_held(daemon, path, &hold).await?;
+    Ok(AloneHold { _hold: hold })
+}
+
+/// Has the cell at `path`, which `hold` holds and nobody needs any more, gone from memory, if it is
+/// there: closed at once, its last commits left as they are.
+pub(crate) async fn give_up_held(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    hold: &Arc<Hold>,
+) -> Result<(), Errno> {
+    if let Some(live) = hold.cell() {
         live.give_up();
     }
-    if let Err(errno) = close_held(daemon, &hold).await {
+    if let Err(errno) = close_held(daemon, hold).await {
         log::warn!("cladefsd: closing {}, given up: {errno}", path.display());
     }
-    unclaimed(daemon, path).await?;
-    Ok(AloneHold { _hold: hold })
+    unclaimed(daemon, path).await
 }
 
 /// Closes the cell that `hold` holds, if it is in memory: in a task of `daemon`'s, which goes on with

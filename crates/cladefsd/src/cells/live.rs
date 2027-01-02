@@ -8,8 +8,9 @@
 //! A cell stays in memory from the first use of it here until all it committed is in its bucket and
 //! nobody has it, not its VM nor the daemon: whoever comes meanwhile, as a VM that comes back, gets
 //! it as it is. So a cell closed is one uploaded, and nobody waits for a close but what needs the
-//! cell gone: a deletion, a move ([`close_held`]). An ephemeral cell, which no bucket keeps, stays
-//! for as long as it is.
+//! cell gone: a deletion ([`close_held`]). An ephemeral cell, which no bucket keeps, stays for as long
+//! as it is. And a cell offered to another host stays until it has left, or is offered no more
+//! ([`offered_no_more`]).
 
 use super::*;
 use crate::drain::Phase;
@@ -122,14 +123,70 @@ pub(super) async fn work_on(
     view(&here(daemon, keeping_for(daemon)?), &live, hold).await
 }
 
-/// Closes `live`, just brought into memory at `key`, once all it committed is uploaded and nobody
-/// has it: in a task of `daemon`'s, which its drain waits for. Never, if it is an ephemeral one.
+/// The cell at `path`, which `hold` holds, in memory, for an offer of it to another host: brought there
+/// if its bucket may lack commits it has here. None if all it has is in its bucket, and it isn't in
+/// memory.
+pub(crate) async fn to_offer(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    hold: &Arc<Hold>,
+) -> Result<Option<Arc<LiveCell>>, CellError> {
+    if hold.cell().is_none() {
+        check_whole(daemon, path).await?;
+        if left_to_upload(daemon, path).await.is_none() {
+            return Ok(None);
+        }
+    }
+    let bring = |opening: Opening, path: PathBuf| async move { opening.open_live(&path).await };
+    in_memory(daemon, hold, path, bring).await.map(Some)
+}
+
+/// Has `live`, the cell that `hold` holds, which was offered to another host, go on as it is, offered no
+/// more ([`LiveCell::withdraw`]).
+pub(crate) async fn offered_no_more(
+    daemon: &Arc<Daemon>,
+    hold: &Hold,
+    live: &Arc<LiveCell>,
+) -> Result<(), Errno> {
+    let what = || live.path().display();
+    let withdrawn = live.withdraw().await;
+    withdrawn.map_err(|err| errno_of(format_args!("withdrawing the offer of {}", what()), err))?;
+    close_once_uploaded(daemon, hold.key(), live);
+    Ok(())
+}
+
+/// Closes the cell at `path`, which `hold` holds, if it is in memory, its writer done with, and has it
+/// opened anew for what its bucket lacks of it.
+pub(crate) async fn reopens(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    hold: &Arc<Hold>,
+) -> Result<(), Errno> {
+    if hold.cell().is_some() {
+        // Logged by the close itself: what it leaves here goes on as it opens again.
+        let _ = close_held(daemon, hold).await;
+        if left_to_upload(daemon, path).await.is_some() {
+            go_on_uploading(daemon, path, AGAIN_FIRST);
+        }
+    }
+    Ok(())
+}
+
+/// The cell at `path` in memory on `daemon`, whoever holds it, if it is there.
+pub(crate) fn in_memory_at(daemon: &Daemon, path: &Path) -> Option<Arc<LiveCell>> {
+    daemon.table.cell(&cell_dir_key(path))
+}
+
+/// Closes `live`, just brought into memory at `key`, or offered no more, once all it committed is
+/// uploaded and nobody has it: in a task of `daemon`'s, which its drain waits for, and which ends should
+/// the cell be offered to another host. Never, if it is an ephemeral one.
 fn close_once_uploaded(daemon: &Arc<Daemon>, key: &Path, live: &Arc<LiveCell>) {
     if live.is_ephemeral() {
         return;
     }
     let closing = daemon.closing_work.track();
     let (table, key, cell) = (daemon.table.clone(), key.to_owned(), Arc::downgrade(live));
+    let offered = live.until_offered();
     // Not the daemon itself, whose cells the task would keep.
     let (weak, phase) = (Arc::downgrade(daemon), daemon.drain_phase.subscribe());
     drop(daemon.spawn(async move {
@@ -164,7 +221,11 @@ fn close_once_uploaded(daemon: &Arc<Daemon>, key: &Path, live: &Arc<LiveCell>) {
                 go_on_uploading(&daemon, &path, AGAIN_FIRST);
             }
         };
-        table.close_once_unheld(&key, cell, uploaded, close).await;
+        tokio::select! {
+            biased;
+            () = offered => {}
+            () = table.close_once_unheld(&key, cell, uploaded, close) => {}
+        }
     }));
 }
 
@@ -227,18 +288,11 @@ pub(crate) async fn uploaded(live: &LiveCell) -> Result<(), Errno> {
     live.uploaded(epoch).await
 }
 
-/// How long a cell closed for a hand-over is left to it: longer than whoever moves its VM takes to
-/// begin the hand-over, and once one is given up, to begin another, or have the VM go on here.
-/// Taking the cell sooner would end its writer's epoch, which the plan names, and have every plan
-/// of it refused. Its commits are as safe as its paused VM's memory meanwhile; and a drain, which no
-/// plan outlives, takes it at once.
-pub(crate) const HAND_OVER_FIRST: Duration = Duration::from_secs(300);
-
 /// How long a cell that a hand-over brought is left to its VM, whose opening takes it.
 pub(crate) const GUEST_FIRST: Duration = Duration::from_secs(1);
 
-/// Has the cell at `path`, closed with commits its bucket may lack, as a hand-over leaves it at its
-/// source or brings it to its target, come into memory, and so go on uploading, unless somebody had
+/// Has the cell at `path`, closed with commits its bucket may lack, as a hand-over brings it to its
+/// target, come into memory, and so go on uploading, unless somebody had
 /// it do so within `wait`: in a task of `daemon`'s, which its drain waits for.
 pub(crate) fn go_on_uploading(daemon: &Arc<Daemon>, path: &Path, wait: Duration) {
     let closing = daemon.closing_work.track();

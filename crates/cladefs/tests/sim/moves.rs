@@ -10,7 +10,7 @@
 //! a cell until it is settled: its answer, or the abort that `docs/operating.md` prescribes when
 //! there is none, says where it is, and the cell's head must agree.
 
-use super::cluster::{self, Cluster, cells_marked, peer};
+use super::cluster::{self, Cluster, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::SimCommit;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, taking, verify_extents_on_guest};
@@ -478,12 +478,12 @@ impl ExecCtx {
     async fn open_on_target(&mut self, idx: usize, dst: u8) -> bool {
         let cell = self.cell_of(idx);
         let mut opened = self.open_as_it_comes(idx, dst).await;
-        // Held up perhaps, with a whole copy that is no cell's: its daemon stops, and finds it.
+        if matches!(opened, Err(Errno::ENOENT)) && self.has_staged(dst, idx) {
+            self.observer().milestone("staged_copy_is_no_cell");
+        }
+        // Held up perhaps, with a whole copy that is no cell's, which goes with its daemon.
         if opened.is_err() && self.stop_process(dst).await {
             opened = self.open_as_it_comes(idx, dst).await;
-            if matches!(opened, Err(Errno::ENOENT)) && self.has_staged(dst, idx) {
-                self.observer().milestone("staged_copy_is_no_cell");
-            }
         }
         let Ok(guest) = opened else { return !self.is_host_down(dst) };
         // While the guest has it: no move lands on a directory in use.
@@ -580,14 +580,12 @@ impl ExecCtx {
         cluster::dirs_of(self.cluster.host_node(host), self.cell_of(idx))
     }
 
-    /// Whether a directory of the cell on `host`'s disks is one that a hand-over staged there.
+    /// Whether `host` has a copy of the cell, whole, that a hand-over brought and hasn't moved the cell
+    /// to.
     fn has_staged(&self, host: u8, idx: usize) -> bool {
-        let disk = host_fs::walk_disk(self.cluster.host_node(host));
-        let staged = |dir: &PathBuf| {
-            let marker = dir.join(cladefs_core::cell_dir::STAGED);
-            disk.keys().any(|path| Path::new("/").join(path) == marker)
-        };
-        self.dirs_of(host, idx).iter().any(staged)
+        let of = self.cell_of(idx);
+        let staged = self.cluster.state.daemon(host).map(|daemon| daemon.staged());
+        staged.into_iter().flatten().any(|(cell, _, offered)| cell == of && offered.is_some())
     }
 
     /// Takes the disk of `host`'s that has the cell out, or its first if none has.

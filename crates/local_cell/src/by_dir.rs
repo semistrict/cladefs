@@ -20,7 +20,7 @@ impl<T> Default for ByDir<T> {
     }
 }
 
-impl<T: Copy> ByDir<T> {
+impl<T: Clone> ByDir<T> {
     fn map(&self) -> MutexGuard<'_, BTreeMap<PathBuf, T>> {
         // Each change is one call on the map, which a panic leaves whole.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -30,13 +30,8 @@ impl<T: Copy> ByDir<T> {
         self.map().insert(dir.to_owned(), of);
     }
 
-    /// [`Self::set`], if there is none of `dir`.
-    pub(crate) fn set_if_none(&self, dir: &Path, of: T) {
-        self.map().entry(dir.to_owned()).or_insert(of);
-    }
-
     pub(crate) fn get(&self, dir: &Path) -> Option<T> {
-        self.map().get(dir).copied()
+        self.map().get(dir).cloned()
     }
 
     pub(crate) fn remove(&self, dir: &Path) -> Option<T> {
@@ -46,20 +41,20 @@ impl<T: Copy> ByDir<T> {
     /// Has the one of `dir`, if there is one, be as `change` makes it.
     pub(crate) fn update(&self, dir: &Path, change: impl FnOnce(T) -> T) {
         if let Some(of) = self.map().get_mut(dir) {
-            *of = change(*of);
+            *of = change(of.clone());
         }
     }
 
     /// Removes the one of `dir`, if `of` says to of it.
     pub(crate) fn remove_if(&self, dir: &Path, of: impl FnOnce(T) -> bool) {
         let mut map = self.map();
-        if map.get(dir).copied().is_some_and(of) {
+        if map.get(dir).cloned().is_some_and(of) {
             map.remove(dir);
         }
     }
 
     /// Every one, in their directories' order.
     pub(crate) fn all(&self) -> Vec<(PathBuf, T)> {
-        self.map().iter().map(|(dir, &of)| (dir.clone(), of)).collect()
+        self.map().iter().map(|(dir, of)| (dir.clone(), of.clone())).collect()
     }
 }

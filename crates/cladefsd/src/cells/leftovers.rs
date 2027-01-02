@@ -260,13 +260,10 @@ async fn clean_leftover_held(daemon: &Arc<Daemon>, cell: CellId, path: &Path) ->
     if exists(&path.join(local_cell::DESCRIPTION)).await? {
         return Ok(());
     }
-    // An unmade creation never holds handover markers (`OFFERED`/`STAGED`); if one is present,
-    // this directory came from a handover copy whose removal was interrupted, so route it through
-    // the durable rename-out-of-namespace protocol rather than unlinking in place (review #2133
-    // #8582).
-    let from_handover = exists(&path.join(cladefs_core::cell_dir::OFFERED)).await?
-        || exists(&path.join(cladefs_core::cell_dir::STAGED)).await?;
-    if from_handover {
+    // No hand-over offers or brings an unmade creation: this is a copy of one's whose removal was
+    // interrupted, so route it through the durable rename-out-of-namespace protocol rather than
+    // unlinking in place (review #2133 #8582).
+    if crate::copies::refuse_handed_over(daemon, path).is_err() {
         return crate::copies::remove_local_only(
             daemon,
             daemon.disk_pool().map(Arc::as_ref),

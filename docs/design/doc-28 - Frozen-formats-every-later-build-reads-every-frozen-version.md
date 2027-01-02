@@ -55,7 +55,7 @@ What isn't frozen is refused unless it is this build's.
 | Class | Formats | Frozen? |
 |---|---|---|
 | Only copy, in the bucket | cell heads, collector leases, the bucket's identity and registry, references, retired marks, mirrors, pins, holds, the ephemeral index and tombstones (keys), checkpoints, segment and moves footers, marks, objectid blocks, read evidence; `metadata.json`; bucket events; WAL loss declarations; extent frames; KMS objects and wrapped keys of every backend; the key grammar | Yes |
-| Only copy, on a host's disk | cell directories (`store`, segments and their open logs, local checkpoints, ephemeral keys) and cladefs's records in them (ancestry, public marks, hand-over records); ephemeral host directories; block devices' roots and nodes | Yes |
+| Only copy, on a host's disk | cell directories (`store`, segments and their open logs, local checkpoints, ephemeral keys) and cladefs's records in them (ancestry, public marks); ephemeral host directories; block devices' roots and nodes | Yes |
 | Only copy, inside a cell | block devices | Yes |
 | Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds); machine snapshots' metadata (`machined`) | Yes |
 | Wire across builds | the peer service (a rolling upgrade's hosts), the control and mount APIs (a VM manager upgraded apart) | Grows only, checked (`buf breaking` in CI, `go/compat.sh`) |
